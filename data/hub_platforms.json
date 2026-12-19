@@ -1,0 +1,2975 @@
+{
+  "version": "1.0",
+  "description": "Top-25 hub platform & island-parity table (GTFS child_stop_id -> track/island) + Nov 1-23 empirical p_swap.",
+  "same_platform_walk_min": 2,
+  "same_platform_floor_min": 1,
+  "same_island_walk_min": 2,
+  "same_island_floor_min": 2,
+  "platform_swap_penalty_min": 3.0,
+  "p_swap_by_hub_cat": {
+    "berlin hbf": {
+      "ICE": 0.2721,
+      "S": 0.0,
+      "RB": 0.2593,
+      "RE": 0.1905,
+      "IC": 0.3339
+    },
+    "berlin ostkreuz": {
+      "RE": 0.0488,
+      "IC": 0.0412,
+      "S": 0.0029,
+      "RB": 0.1034
+    },
+    "berlin suedkreuz": {
+      "RE": 0.0655,
+      "IC": 0.1905,
+      "ICE": 0.1496,
+      "S": 0.0003,
+      "RB": 0.1822
+    },
+    "bremen hbf": {
+      "IC": 0.1034,
+      "ICE": 0.1861,
+      "RE": 0.1268,
+      "RB": 0.1532
+    },
+    "dortmund hbf": {
+      "RE": 0.2209,
+      "S": 0.0756,
+      "RB": 0.1262,
+      "ICE": 0.2343,
+      "IC": 0.2593
+    },
+    "dresden hbf": {
+      "ICE": 0.0659,
+      "S": 0.0899,
+      "RB": 0.1874,
+      "RE": 0.5127,
+      "IC": 0.1261
+    },
+    "duesseldorf hbf": {
+      "S": 0.1407,
+      "RB": 0.1354,
+      "RE": 0.167,
+      "IC": 0.2146,
+      "ICE": 0.3297
+    },
+    "erfurt hbf": {
+      "RB": 0.1145,
+      "S": 0.0924,
+      "RE": 0.1464,
+      "ICE": 0.137,
+      "IC": 0.1323
+    },
+    "essen hbf": {
+      "ICE": 0.3229,
+      "S": 0.1306,
+      "RB": 0.2239,
+      "RE": 0.1878,
+      "IC": 0.3527
+    },
+    "frankfurt am main flughafen fernbahnhof": {
+      "IC": 0.0,
+      "ICE": 0.0,
+      "S": 0.0,
+      "RB": 0.0
+    },
+    "frankfurt main hbf": {
+      "ICE": 0.2282,
+      "IC": 0.2885,
+      "RB": 0.1234,
+      "RE": 0.1528,
+      "S": 0.0364
+    },
+    "hamburg hbf": {
+      "RE": 0.1639,
+      "S": 0.0341,
+      "RB": 0.1869,
+      "ICE": 0.3797,
+      "IC": 0.4356
+    },
+    "hannover hbf": {
+      "RB": 0.1057,
+      "RE": 0.3432,
+      "IC": 0.2875,
+      "ICE": 0.2457
+    },
+    "karlsruhe hbf": {
+      "RE": 0.0779,
+      "IC": 0.1171,
+      "ICE": 0.1083,
+      "RB": 0.1143,
+      "S": 0.0732
+    },
+    "koeln hbf": {
+      "IC": 0.256,
+      "ICE": 0.2691,
+      "RB": 0.1786,
+      "RE": 0.198,
+      "S": 0.0083
+    },
+    "koeln messe deutz": {
+      "RB": 0.1255,
+      "S": 0.0058,
+      "RE": 0.1119,
+      "ICE": 0.0326
+    },
+    "leipzig hbf": {
+      "IC": 0.1203,
+      "ICE": 0.1229,
+      "S": 0.0036,
+      "RE": 0.0969,
+      "RB": 0.0758
+    },
+    "mainz hbf": {
+      "IC": 0.156,
+      "ICE": 0.1426,
+      "S": 0.1753,
+      "RE": 0.2178,
+      "RB": 0.1638
+    },
+    "mannheim hbf": {
+      "RE": 0.0608,
+      "RB": 0.1343,
+      "S": 0.0625,
+      "ICE": 0.1066,
+      "IC": 0.1854
+    },
+    "muenchen hbf": {
+      "RB": 0.0521,
+      "S": 0.0036,
+      "RE": 0.0992,
+      "ICE": 0.2096,
+      "IC": 0.0945
+    },
+    "muenster westf hbf": {
+      "ICE": 0.2189,
+      "IC": 0.0978,
+      "RE": 0.0702,
+      "RB": 0.1025
+    },
+    "nuernberg hbf": {
+      "S": 0.0456,
+      "RB": 0.1509,
+      "RE": 0.1598,
+      "IC": 0.0368,
+      "ICE": 0.2213
+    },
+    "stuttgart hbf": {
+      "RE": 0.1809,
+      "RB": 0.1616,
+      "S": 0.004,
+      "ICE": 0.1759,
+      "IC": 0.1831
+    },
+    "ulm hbf": {
+      "ICE": 0.051,
+      "RE": 0.0513,
+      "RB": 0.0546,
+      "IC": 0.0222
+    },
+    "wuerzburg hbf": {
+      "RE": 0.0265,
+      "IC": 0.1733,
+      "ICE": 0.0664,
+      "RB": 0.0383
+    }
+  },
+  "hub_islands": {
+    "berlin hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3",
+        "4"
+      ],
+      [
+        "5",
+        "6"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "11",
+        "12"
+      ],
+      [
+        "13",
+        "14"
+      ],
+      [
+        "15",
+        "16"
+      ]
+    ],
+    "berlin ostkreuz": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3",
+        "4"
+      ],
+      [
+        "5",
+        "6"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "11",
+        "12"
+      ],
+      [
+        "13",
+        "14"
+      ]
+    ],
+    "berlin suedkreuz": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3",
+        "4"
+      ],
+      [
+        "5",
+        "6"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "11",
+        "12"
+      ]
+    ],
+    "bremen hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3",
+        "5"
+      ],
+      [
+        "6",
+        "7"
+      ],
+      [
+        "8",
+        "9"
+      ],
+      [
+        "10"
+      ]
+    ],
+    "dortmund hbf": [
+      [
+        "2",
+        "3"
+      ],
+      [
+        "4",
+        "5"
+      ],
+      [
+        "6",
+        "7"
+      ],
+      [
+        "8",
+        "10"
+      ],
+      [
+        "11",
+        "16"
+      ],
+      [
+        "18",
+        "20"
+      ],
+      [
+        "21",
+        "23"
+      ],
+      [
+        "26",
+        "31"
+      ]
+    ],
+    "dresden hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3"
+      ],
+      [
+        "8",
+        "9"
+      ],
+      [
+        "10",
+        "11"
+      ],
+      [
+        "12",
+        "13"
+      ],
+      [
+        "14"
+      ]
+    ],
+    "duesseldorf hbf": [
+      [
+        "4",
+        "5"
+      ],
+      [
+        "6",
+        "7"
+      ],
+      [
+        "9",
+        "10"
+      ],
+      [
+        "11",
+        "12"
+      ],
+      [
+        "13",
+        "14"
+      ],
+      [
+        "15",
+        "16"
+      ],
+      [
+        "17",
+        "18"
+      ],
+      [
+        "19",
+        "20"
+      ]
+    ],
+    "erfurt hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3",
+        "4"
+      ],
+      [
+        "5",
+        "6"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "9",
+        "10"
+      ]
+    ],
+    "essen hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "4",
+        "6"
+      ],
+      [
+        "7",
+        "9"
+      ],
+      [
+        "10",
+        "12"
+      ],
+      [
+        "21",
+        "22"
+      ]
+    ],
+    "frankfurt am main flughafen fernbahnhof": [
+      [
+        "4",
+        "5"
+      ],
+      [
+        "6",
+        "7"
+      ]
+    ],
+    "frankfurt main hbf": [
+      [
+        "1"
+      ],
+      [
+        "2",
+        "3"
+      ],
+      [
+        "4",
+        "5"
+      ],
+      [
+        "6",
+        "7"
+      ],
+      [
+        "8",
+        "9"
+      ],
+      [
+        "10",
+        "11"
+      ],
+      [
+        "12",
+        "13"
+      ],
+      [
+        "14",
+        "15"
+      ],
+      [
+        "16",
+        "17"
+      ],
+      [
+        "18",
+        "19"
+      ],
+      [
+        "20",
+        "21"
+      ],
+      [
+        "22",
+        "23"
+      ],
+      [
+        "24"
+      ],
+      [
+        "101",
+        "102"
+      ],
+      [
+        "103",
+        "104"
+      ]
+    ],
+    "hamburg hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3",
+        "4"
+      ],
+      [
+        "5",
+        "6"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "11",
+        "12"
+      ],
+      [
+        "13",
+        "14"
+      ]
+    ],
+    "hannover hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3",
+        "4"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "9",
+        "10"
+      ],
+      [
+        "11",
+        "12"
+      ],
+      [
+        "13",
+        "14"
+      ]
+    ],
+    "karlsruhe hbf": [
+      [
+        "1"
+      ],
+      [
+        "2",
+        "3"
+      ],
+      [
+        "4",
+        "5"
+      ],
+      [
+        "6",
+        "7"
+      ],
+      [
+        "8",
+        "9"
+      ],
+      [
+        "10",
+        "11"
+      ],
+      [
+        "12",
+        "13"
+      ],
+      [
+        "14"
+      ],
+      [
+        "101",
+        "102"
+      ]
+    ],
+    "koeln hbf": [
+      [
+        "1"
+      ],
+      [
+        "2",
+        "3"
+      ],
+      [
+        "4",
+        "5"
+      ],
+      [
+        "6",
+        "7"
+      ],
+      [
+        "8",
+        "9"
+      ],
+      [
+        "10",
+        "11"
+      ]
+    ],
+    "koeln messe deutz": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "4",
+        "5"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "9",
+        "10"
+      ],
+      [
+        "11",
+        "12"
+      ]
+    ],
+    "leipzig hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "6",
+        "7"
+      ],
+      [
+        "8",
+        "9"
+      ],
+      [
+        "10",
+        "11"
+      ],
+      [
+        "12",
+        "13"
+      ],
+      [
+        "14",
+        "15"
+      ],
+      [
+        "16",
+        "17"
+      ],
+      [
+        "18",
+        "19"
+      ],
+      [
+        "20",
+        "21"
+      ],
+      [
+        "22",
+        "23"
+      ]
+    ],
+    "mainz hbf": [
+      [
+        "1"
+      ],
+      [
+        "2",
+        "3"
+      ],
+      [
+        "4",
+        "5"
+      ],
+      [
+        "6",
+        "8"
+      ],
+      [
+        "11"
+      ]
+    ],
+    "mannheim hbf": [
+      [
+        "1"
+      ],
+      [
+        "2",
+        "3"
+      ],
+      [
+        "4",
+        "5"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "9",
+        "10"
+      ],
+      [
+        "11",
+        "12"
+      ]
+    ],
+    "muenchen hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "5",
+        "6"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "9",
+        "10"
+      ],
+      [
+        "11",
+        "12"
+      ],
+      [
+        "13",
+        "14"
+      ],
+      [
+        "15",
+        "16"
+      ],
+      [
+        "17",
+        "18"
+      ],
+      [
+        "19",
+        "20"
+      ],
+      [
+        "21",
+        "22"
+      ],
+      [
+        "23",
+        "24"
+      ],
+      [
+        "25",
+        "26"
+      ],
+      [
+        "27",
+        "28"
+      ],
+      [
+        "29",
+        "30"
+      ],
+      [
+        "31",
+        "32"
+      ],
+      [
+        "33",
+        "34"
+      ],
+      [
+        "35",
+        "36"
+      ]
+    ],
+    "muenster westf hbf": [
+      [
+        "2",
+        "3"
+      ],
+      [
+        "4",
+        "8"
+      ],
+      [
+        "9",
+        "12"
+      ],
+      [
+        "14",
+        "17"
+      ]
+    ],
+    "nuernberg hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3",
+        "4"
+      ],
+      [
+        "5",
+        "6"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "9"
+      ],
+      [
+        "12",
+        "13"
+      ],
+      [
+        "14",
+        "15"
+      ],
+      [
+        "16",
+        "17"
+      ],
+      [
+        "18",
+        "19"
+      ],
+      [
+        "20",
+        "21"
+      ],
+      [
+        "22",
+        "23"
+      ]
+    ],
+    "stuttgart hbf": [
+      [
+        "1",
+        "2"
+      ],
+      [
+        "3",
+        "4"
+      ],
+      [
+        "5",
+        "6"
+      ],
+      [
+        "7",
+        "8"
+      ],
+      [
+        "9",
+        "10"
+      ],
+      [
+        "11",
+        "12"
+      ],
+      [
+        "13",
+        "14"
+      ],
+      [
+        "15",
+        "16"
+      ],
+      [
+        "101",
+        "102"
+      ]
+    ],
+    "ulm hbf": [
+      [
+        "1"
+      ],
+      [
+        "2",
+        "3"
+      ],
+      [
+        "4",
+        "5"
+      ],
+      [
+        "6",
+        "7"
+      ],
+      [
+        "8"
+      ]
+    ],
+    "wuerzburg hbf": [
+      [
+        "1"
+      ],
+      [
+        "2",
+        "3"
+      ],
+      [
+        "4",
+        "5"
+      ],
+      [
+        "6",
+        "7"
+      ],
+      [
+        "8",
+        "9"
+      ],
+      [
+        "10",
+        "11"
+      ]
+    ]
+  },
+  "child_platforms": {
+    "10d9": {
+      "hub": "leipzig hbf",
+      "track": "21",
+      "island": "island_8:20/21"
+    },
+    "11gs": {
+      "hub": "ulm hbf",
+      "track": "6",
+      "island": "island_3:6/7"
+    },
+    "154v": {
+      "hub": "stuttgart hbf",
+      "track": "6",
+      "island": "island_2:5/6"
+    },
+    "177q": {
+      "hub": "nuernberg hbf",
+      "track": "12",
+      "island": "island_5:12/13"
+    },
+    "18fu": {
+      "hub": "muenchen hbf",
+      "track": "25",
+      "island": "island_11:25/26"
+    },
+    "18s9": {
+      "hub": "frankfurt main hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "1acv": {
+      "hub": "hamburg hbf",
+      "track": "6",
+      "island": "island_2:5/6"
+    },
+    "1b5y": {
+      "hub": "wuerzburg hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "1blk": {
+      "hub": "duesseldorf hbf",
+      "track": "17",
+      "island": "island_6:17/18"
+    },
+    "1cfy": {
+      "hub": "stuttgart hbf",
+      "track": "14",
+      "island": "island_6:13/14"
+    },
+    "1cs1": {
+      "hub": "ulm hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "1en1": {
+      "hub": "mainz hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "1ezd": {
+      "hub": "mainz hbf",
+      "track": "6",
+      "island": "island_3:6/8"
+    },
+    "1fbt": {
+      "hub": "muenchen hbf",
+      "track": "12",
+      "island": "island_4:11/12"
+    },
+    "1fzr": {
+      "hub": "nuernberg hbf",
+      "track": "13",
+      "island": "island_5:12/13"
+    },
+    "1g97": {
+      "hub": "muenster westf hbf",
+      "track": "4",
+      "island": "island_1:4/8"
+    },
+    "1j53": {
+      "hub": "koeln messe deutz",
+      "track": "7",
+      "island": "island_2:7/8"
+    },
+    "1jtu": {
+      "hub": "mannheim hbf",
+      "track": "7",
+      "island": "island_3:7/8"
+    },
+    "1ju3": {
+      "hub": "nuernberg hbf",
+      "track": "20",
+      "island": "island_9:20/21"
+    },
+    "1kqw": {
+      "hub": "frankfurt main hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "1l1y": {
+      "hub": "leipzig hbf",
+      "track": "15",
+      "island": "island_5:14/15"
+    },
+    "1lg2": {
+      "hub": "berlin hbf",
+      "track": "4",
+      "island": "island_1:3/4"
+    },
+    "1lyv": {
+      "hub": "leipzig hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "1mm1": {
+      "hub": "mainz hbf",
+      "track": "11",
+      "island": "island_4:11"
+    },
+    "1ne1": {
+      "hub": "frankfurt main hbf",
+      "track": "101",
+      "island": "island_13:101/102"
+    },
+    "1p6e": {
+      "hub": "hamburg hbf",
+      "track": "7",
+      "island": "island_3:7/8"
+    },
+    "1r6b": {
+      "hub": "frankfurt main hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "1tqq": {
+      "hub": "stuttgart hbf",
+      "track": "15",
+      "island": "island_7:15/16"
+    },
+    "1u7h": {
+      "hub": "koeln hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "1v28": {
+      "hub": "nuernberg hbf",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "1v5p": {
+      "hub": "ulm hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "1xs0": {
+      "hub": "wuerzburg hbf",
+      "track": "9",
+      "island": "island_4:8/9"
+    },
+    "1ykj": {
+      "hub": "nuernberg hbf",
+      "track": "4",
+      "island": "island_1:3/4"
+    },
+    "1zdo": {
+      "hub": "ulm hbf",
+      "track": "8",
+      "island": "island_4:8"
+    },
+    "22e": {
+      "hub": "hamburg hbf",
+      "track": "5",
+      "island": "island_2:5/6"
+    },
+    "24y6": {
+      "hub": "nuernberg hbf",
+      "track": "7",
+      "island": "island_3:7/8"
+    },
+    "253k": {
+      "hub": "dresden hbf",
+      "track": "3",
+      "island": "island_1:3"
+    },
+    "25qw": {
+      "hub": "nuernberg hbf",
+      "track": "5",
+      "island": "island_2:5/6"
+    },
+    "276k": {
+      "hub": "frankfurt main hbf",
+      "track": "17",
+      "island": "island_8:16/17"
+    },
+    "279w": {
+      "hub": "karlsruhe hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "27gz": {
+      "hub": "nuernberg hbf",
+      "track": "13",
+      "island": "island_5:12/13"
+    },
+    "28bu": {
+      "hub": "hamburg hbf",
+      "track": "11",
+      "island": "island_4:11/12"
+    },
+    "28k1": {
+      "hub": "mannheim hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "2bi9": {
+      "hub": "bremen hbf",
+      "track": "6",
+      "island": "island_2:6/7"
+    },
+    "2csa": {
+      "hub": "bremen hbf",
+      "track": "5",
+      "island": "island_1:3/5"
+    },
+    "2f9h": {
+      "hub": "bremen hbf",
+      "track": "7",
+      "island": "island_2:6/7"
+    },
+    "2fc0": {
+      "hub": "frankfurt main hbf",
+      "track": "14",
+      "island": "island_7:14/15"
+    },
+    "2gbw": {
+      "hub": "nuernberg hbf",
+      "track": "15",
+      "island": "island_6:14/15"
+    },
+    "2hi4": {
+      "hub": "koeln hbf",
+      "track": "6",
+      "island": "island_3:6/7"
+    },
+    "2i97": {
+      "hub": "essen hbf",
+      "track": "9",
+      "island": "island_2:7/9"
+    },
+    "2jl5": {
+      "hub": "koeln hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "2nou": {
+      "hub": "koeln hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "2qps": {
+      "hub": "koeln messe deutz",
+      "track": "7",
+      "island": "island_2:7/8"
+    },
+    "2s2d": {
+      "hub": "hannover hbf",
+      "track": "11",
+      "island": "island_4:11/12"
+    },
+    "2sza": {
+      "hub": "frankfurt main hbf",
+      "track": "16",
+      "island": "island_8:16/17"
+    },
+    "2t3z": {
+      "hub": "bremen hbf",
+      "track": "10",
+      "island": "island_4:10"
+    },
+    "2v39": {
+      "hub": "nuernberg hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "2vne": {
+      "hub": "wuerzburg hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "2vr0": {
+      "hub": "ulm hbf",
+      "track": "6",
+      "island": "island_3:6/7"
+    },
+    "2vu2": {
+      "hub": "hamburg hbf",
+      "track": "6",
+      "island": "island_2:5/6"
+    },
+    "2wn3": {
+      "hub": "stuttgart hbf",
+      "track": "4",
+      "island": "island_1:3/4"
+    },
+    "2xk2": {
+      "hub": "leipzig hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "2zyl": {
+      "hub": "muenster westf hbf",
+      "track": "9",
+      "island": "island_2:9/12"
+    },
+    "31q8": {
+      "hub": "hamburg hbf",
+      "track": "12",
+      "island": "island_4:11/12"
+    },
+    "32e6": {
+      "hub": "ulm hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "346i": {
+      "hub": "frankfurt main hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "34gz": {
+      "hub": "wuerzburg hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "36ab": {
+      "hub": "mannheim hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "38mf": {
+      "hub": "frankfurt main hbf",
+      "track": "20",
+      "island": "island_10:20/21"
+    },
+    "38mu": {
+      "hub": "muenster westf hbf",
+      "track": "2",
+      "island": "island_0:2/3"
+    },
+    "38p6": {
+      "hub": "mannheim hbf",
+      "track": "9",
+      "island": "island_4:9/10"
+    },
+    "396f": {
+      "hub": "leipzig hbf",
+      "track": "12",
+      "island": "island_4:12/13"
+    },
+    "3auc": {
+      "hub": "muenchen hbf",
+      "track": "25",
+      "island": "island_11:25/26"
+    },
+    "3bbx": {
+      "hub": "karlsruhe hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "3f7k": {
+      "hub": "bremen hbf",
+      "track": "6",
+      "island": "island_2:6/7"
+    },
+    "3f99": {
+      "hub": "nuernberg hbf",
+      "track": "6",
+      "island": "island_2:5/6"
+    },
+    "3gkq": {
+      "hub": "koeln hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "3h3x": {
+      "hub": "koeln hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "3ju2": {
+      "hub": "dresden hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "3lui": {
+      "hub": "bremen hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "3o8a": {
+      "hub": "stuttgart hbf",
+      "track": "13",
+      "island": "island_6:13/14"
+    },
+    "3oo6": {
+      "hub": "bremen hbf",
+      "track": "5",
+      "island": "island_1:3/5"
+    },
+    "3p5q": {
+      "hub": "nuernberg hbf",
+      "track": "14",
+      "island": "island_6:14/15"
+    },
+    "3peq": {
+      "hub": "karlsruhe hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "3pi0": {
+      "hub": "dortmund hbf",
+      "track": "18",
+      "island": "island_5:18/20"
+    },
+    "3q78": {
+      "hub": "stuttgart hbf",
+      "track": "12",
+      "island": "island_5:11/12"
+    },
+    "3q9j": {
+      "hub": "nuernberg hbf",
+      "track": "18",
+      "island": "island_8:18/19"
+    },
+    "3qix": {
+      "hub": "essen hbf",
+      "track": "6",
+      "island": "island_1:4/6"
+    },
+    "3r8p": {
+      "hub": "muenchen hbf",
+      "track": "28",
+      "island": "island_12:27/28"
+    },
+    "3rer": {
+      "hub": "muenchen hbf",
+      "track": "17",
+      "island": "island_7:17/18"
+    },
+    "3sq5": {
+      "hub": "dortmund hbf",
+      "track": "4",
+      "island": "island_1:4/5"
+    },
+    "3x21": {
+      "hub": "dortmund hbf",
+      "track": "8",
+      "island": "island_3:8/10"
+    },
+    "3yrj": {
+      "hub": "stuttgart hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "3yu5": {
+      "hub": "duesseldorf hbf",
+      "track": "15",
+      "island": "island_5:15/16"
+    },
+    "3zdd": {
+      "hub": "dresden hbf",
+      "track": "10",
+      "island": "island_3:10/11"
+    },
+    "43hz": {
+      "hub": "nuernberg hbf",
+      "track": "6",
+      "island": "island_2:5/6"
+    },
+    "45qg": {
+      "hub": "ulm hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "46cp": {
+      "hub": "nuernberg hbf",
+      "track": "21",
+      "island": "island_9:20/21"
+    },
+    "46mj": {
+      "hub": "koeln hbf",
+      "track": "9",
+      "island": "island_4:8/9"
+    },
+    "484b": {
+      "hub": "nuernberg hbf",
+      "track": "22",
+      "island": "island_10:22/23"
+    },
+    "4bq1": {
+      "hub": "mainz hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "4de9": {
+      "hub": "karlsruhe hbf",
+      "track": "14",
+      "island": "island_7:14"
+    },
+    "4ee7": {
+      "hub": "koeln messe deutz",
+      "track": "10",
+      "island": "island_3:9/10"
+    },
+    "4fza": {
+      "hub": "leipzig hbf",
+      "track": "8",
+      "island": "island_2:8/9"
+    },
+    "4ibo": {
+      "hub": "wuerzburg hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "4j3p": {
+      "hub": "berlin hbf",
+      "track": "15",
+      "island": "island_6:15/16"
+    },
+    "4jws": {
+      "hub": "bremen hbf",
+      "track": "8",
+      "island": "island_3:8/9"
+    },
+    "4m6q": {
+      "hub": "essen hbf",
+      "track": "12",
+      "island": "island_3:10/12"
+    },
+    "4mcx": {
+      "hub": "nuernberg hbf",
+      "track": "17",
+      "island": "island_7:16/17"
+    },
+    "4nj1": {
+      "hub": "nuernberg hbf",
+      "track": "4",
+      "island": "island_1:3/4"
+    },
+    "4o0q": {
+      "hub": "mannheim hbf",
+      "track": "11",
+      "island": "island_5:11/12"
+    },
+    "4pzt": {
+      "hub": "wuerzburg hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "4v72": {
+      "hub": "muenchen hbf",
+      "track": "7",
+      "island": "island_2:7/8"
+    },
+    "4w15": {
+      "hub": "duesseldorf hbf",
+      "track": "16",
+      "island": "island_5:15/16"
+    },
+    "4ws7": {
+      "hub": "stuttgart hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "4yek": {
+      "hub": "koeln hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "4zgd": {
+      "hub": "koeln hbf",
+      "track": "11",
+      "island": "island_5:10/11"
+    },
+    "4zzf": {
+      "hub": "leipzig hbf",
+      "track": "11",
+      "island": "island_3:10/11"
+    },
+    "51a0": {
+      "hub": "bremen hbf",
+      "track": "8",
+      "island": "island_3:8/9"
+    },
+    "53m2": {
+      "hub": "mainz hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "55fq": {
+      "hub": "koeln hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "57ez": {
+      "hub": "hannover hbf",
+      "track": "3",
+      "island": "island_1:3/4"
+    },
+    "599u": {
+      "hub": "ulm hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "5a70": {
+      "hub": "leipzig hbf",
+      "track": "13",
+      "island": "island_4:12/13"
+    },
+    "5boa": {
+      "hub": "dortmund hbf",
+      "track": "11",
+      "island": "island_4:11/16"
+    },
+    "5bvq": {
+      "hub": "koeln hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "5bzd": {
+      "hub": "frankfurt main hbf",
+      "track": "11",
+      "island": "island_5:10/11"
+    },
+    "5fpx": {
+      "hub": "nuernberg hbf",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "5g6c": {
+      "hub": "essen hbf",
+      "track": "21",
+      "island": "island_4:21/22"
+    },
+    "5hcn": {
+      "hub": "wuerzburg hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "5hut": {
+      "hub": "dortmund hbf",
+      "track": "10",
+      "island": "island_3:8/10"
+    },
+    "5ih3": {
+      "hub": "karlsruhe hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "5k8x": {
+      "hub": "leipzig hbf",
+      "track": "12",
+      "island": "island_4:12/13"
+    },
+    "5nc7": {
+      "hub": "stuttgart hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "5omb": {
+      "hub": "essen hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "5ows": {
+      "hub": "frankfurt main hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "5p0c": {
+      "hub": "koeln hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "5q4l": {
+      "hub": "frankfurt main hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "5qsc": {
+      "hub": "frankfurt main hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "5scr": {
+      "hub": "hamburg hbf",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "5tlq": {
+      "hub": "wuerzburg hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "5wq0": {
+      "hub": "muenchen hbf",
+      "track": "14",
+      "island": "island_5:13/14"
+    },
+    "5x2i": {
+      "hub": "berlin suedkreuz",
+      "track": "4",
+      "island": "island_1:3/4"
+    },
+    "5x8k": {
+      "hub": "frankfurt main hbf",
+      "track": "19",
+      "island": "island_9:18/19"
+    },
+    "60x6": {
+      "hub": "koeln messe deutz",
+      "track": "4",
+      "island": "island_1:4/5"
+    },
+    "61o2": {
+      "hub": "leipzig hbf",
+      "track": "8",
+      "island": "island_2:8/9"
+    },
+    "61om": {
+      "hub": "karlsruhe hbf",
+      "track": "6",
+      "island": "island_3:6/7"
+    },
+    "63ug": {
+      "hub": "frankfurt main hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "65ab": {
+      "hub": "koeln messe deutz",
+      "track": "4",
+      "island": "island_1:4/5"
+    },
+    "66rj": {
+      "hub": "nuernberg hbf",
+      "track": "30",
+      "island": "track_30"
+    },
+    "67mp": {
+      "hub": "muenster westf hbf",
+      "track": "12",
+      "island": "island_2:9/12"
+    },
+    "67re": {
+      "hub": "koeln hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "68oq": {
+      "hub": "mainz hbf",
+      "track": "8",
+      "island": "island_3:6/8"
+    },
+    "6a90": {
+      "hub": "berlin hbf",
+      "track": "5",
+      "island": "island_2:5/6"
+    },
+    "6dmh": {
+      "hub": "berlin hbf",
+      "track": "16",
+      "island": "island_6:15/16"
+    },
+    "6efh": {
+      "hub": "frankfurt main hbf",
+      "track": "13",
+      "island": "island_6:12/13"
+    },
+    "6hmk": {
+      "hub": "dresden hbf",
+      "track": "12",
+      "island": "island_4:12/13"
+    },
+    "6pce": {
+      "hub": "wuerzburg hbf",
+      "track": "9",
+      "island": "island_4:8/9"
+    },
+    "6qp8": {
+      "hub": "mannheim hbf",
+      "track": "7",
+      "island": "island_3:7/8"
+    },
+    "6sbu": {
+      "hub": "dortmund hbf",
+      "track": "16",
+      "island": "island_4:11/16"
+    },
+    "6se2": {
+      "hub": "bremen hbf",
+      "track": "3",
+      "island": "island_1:3/5"
+    },
+    "6t5m": {
+      "hub": "leipzig hbf",
+      "track": "10",
+      "island": "island_3:10/11"
+    },
+    "6vo8": {
+      "hub": "dresden hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "6vqn": {
+      "hub": "muenster westf hbf",
+      "track": "8",
+      "island": "island_1:4/8"
+    },
+    "6xx0": {
+      "hub": "berlin hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "6ysm": {
+      "hub": "koeln hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "6yw9": {
+      "hub": "koeln hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "712c": {
+      "hub": "ulm hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "71ii": {
+      "hub": "hamburg hbf",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "729c": {
+      "hub": "duesseldorf hbf",
+      "track": "9",
+      "island": "island_2:9/10"
+    },
+    "72bd": {
+      "hub": "nuernberg hbf",
+      "track": "4",
+      "island": "island_1:3/4"
+    },
+    "72ou": {
+      "hub": "mannheim hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "73uw": {
+      "hub": "muenchen hbf",
+      "track": "18",
+      "island": "island_7:17/18"
+    },
+    "76l3": {
+      "hub": "essen hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "771r": {
+      "hub": "koeln hbf",
+      "track": "6",
+      "island": "island_3:6/7"
+    },
+    "77cg": {
+      "hub": "frankfurt main hbf",
+      "track": "9",
+      "island": "island_4:8/9"
+    },
+    "77da": {
+      "hub": "wuerzburg hbf",
+      "track": "11",
+      "island": "island_5:10/11"
+    },
+    "77h4": {
+      "hub": "frankfurt main hbf",
+      "track": "21",
+      "island": "island_10:20/21"
+    },
+    "78f9": {
+      "hub": "karlsruhe hbf",
+      "track": "9",
+      "island": "island_4:8/9"
+    },
+    "79y7": {
+      "hub": "wuerzburg hbf",
+      "track": "11",
+      "island": "island_5:10/11"
+    },
+    "7ads": {
+      "hub": "dresden hbf",
+      "track": "13",
+      "island": "island_4:12/13"
+    },
+    "7b3c": {
+      "hub": "dortmund hbf",
+      "track": "7",
+      "island": "island_2:6/7"
+    },
+    "7dyu": {
+      "hub": "nuernberg hbf",
+      "track": "12",
+      "island": "island_5:12/13"
+    },
+    "7ect": {
+      "hub": "hamburg hbf",
+      "track": "5",
+      "island": "island_2:5/6"
+    },
+    "7f2a": {
+      "hub": "koeln hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "7lfi": {
+      "hub": "berlin ostkreuz",
+      "track": "7",
+      "island": "island_3:7/8"
+    },
+    "7lfl": {
+      "hub": "nuernberg hbf",
+      "track": "30",
+      "island": "track_30"
+    },
+    "7nto": {
+      "hub": "nuernberg hbf",
+      "track": "16",
+      "island": "island_7:16/17"
+    },
+    "7nzi": {
+      "hub": "stuttgart hbf",
+      "track": "10",
+      "island": "island_4:9/10"
+    },
+    "7ruf": {
+      "hub": "leipzig hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "7trq": {
+      "hub": "karlsruhe hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "7txr": {
+      "hub": "hamburg hbf",
+      "track": "13",
+      "island": "island_5:13/14"
+    },
+    "7usu": {
+      "hub": "koeln hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "7xfa": {
+      "hub": "koeln hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "7xil": {
+      "hub": "berlin suedkreuz",
+      "track": "3",
+      "island": "island_1:3/4"
+    },
+    "7xzx": {
+      "hub": "frankfurt main hbf",
+      "track": "20",
+      "island": "island_10:20/21"
+    },
+    "820v": {
+      "hub": "frankfurt main hbf",
+      "track": "104",
+      "island": "island_14:103/104"
+    },
+    "82kk": {
+      "hub": "duesseldorf hbf",
+      "track": "12",
+      "island": "island_3:11/12"
+    },
+    "830d": {
+      "hub": "berlin hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "84kd": {
+      "hub": "dortmund hbf",
+      "track": "6",
+      "island": "island_2:6/7"
+    },
+    "84y4": {
+      "hub": "frankfurt main hbf",
+      "track": "19",
+      "island": "island_9:18/19"
+    },
+    "87bi": {
+      "hub": "koeln hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "87ug": {
+      "hub": "wuerzburg hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "8a1t": {
+      "hub": "berlin hbf",
+      "track": "16",
+      "island": "island_6:15/16"
+    },
+    "8ec6": {
+      "hub": "muenster westf hbf",
+      "track": "2",
+      "island": "island_0:2/3"
+    },
+    "8edg": {
+      "hub": "karlsruhe hbf",
+      "track": "13",
+      "island": "island_6:12/13"
+    },
+    "8enz": {
+      "hub": "mainz hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "8evh": {
+      "hub": "muenchen hbf",
+      "track": "29",
+      "island": "island_13:29/30"
+    },
+    "8fyg": {
+      "hub": "nuernberg hbf",
+      "track": "3",
+      "island": "island_1:3/4"
+    },
+    "8hwi": {
+      "hub": "dresden hbf",
+      "track": "13",
+      "island": "island_4:12/13"
+    },
+    "8kmh": {
+      "hub": "koeln messe deutz",
+      "track": "5",
+      "island": "island_1:4/5"
+    },
+    "8qm4": {
+      "hub": "koeln hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "8qm5": {
+      "hub": "muenchen hbf",
+      "track": "12",
+      "island": "island_4:11/12"
+    },
+    "8qxp": {
+      "hub": "frankfurt main hbf",
+      "track": "23",
+      "island": "island_11:22/23"
+    },
+    "8rhd": {
+      "hub": "leipzig hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "8tb5": {
+      "hub": "duesseldorf hbf",
+      "track": "6",
+      "island": "island_1:6/7"
+    },
+    "8via": {
+      "hub": "koeln hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "8ydc": {
+      "hub": "hamburg hbf",
+      "track": "7",
+      "island": "island_3:7/8"
+    },
+    "8ykx": {
+      "hub": "frankfurt main hbf",
+      "track": "11",
+      "island": "island_5:10/11"
+    },
+    "91cg": {
+      "hub": "nuernberg hbf",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "92o": {
+      "hub": "leipzig hbf",
+      "track": "11",
+      "island": "island_3:10/11"
+    },
+    "94or": {
+      "hub": "leipzig hbf",
+      "track": "12",
+      "island": "island_4:12/13"
+    },
+    "95ka": {
+      "hub": "nuernberg hbf",
+      "track": "4",
+      "island": "island_1:3/4"
+    },
+    "9bsa": {
+      "hub": "essen hbf",
+      "track": "4",
+      "island": "island_1:4/6"
+    },
+    "9cg8": {
+      "hub": "berlin ostkreuz",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "9dlc": {
+      "hub": "duesseldorf hbf",
+      "track": "10",
+      "island": "island_2:9/10"
+    },
+    "9ghl": {
+      "hub": "leipzig hbf",
+      "track": "22",
+      "island": "island_9:22/23"
+    },
+    "9gmw": {
+      "hub": "dortmund hbf",
+      "track": "10",
+      "island": "island_3:8/10"
+    },
+    "9h59": {
+      "hub": "wuerzburg hbf",
+      "track": "11",
+      "island": "island_5:10/11"
+    },
+    "9iph": {
+      "hub": "bremen hbf",
+      "track": "6",
+      "island": "island_2:6/7"
+    },
+    "9jwx": {
+      "hub": "mainz hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "9khd": {
+      "hub": "muenchen hbf",
+      "track": "13",
+      "island": "island_5:13/14"
+    },
+    "9mha": {
+      "hub": "frankfurt main hbf",
+      "track": "19",
+      "island": "island_9:18/19"
+    },
+    "9nvw": {
+      "hub": "koeln hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "9o83": {
+      "hub": "koeln hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "9oal": {
+      "hub": "frankfurt main hbf",
+      "track": "22",
+      "island": "island_11:22/23"
+    },
+    "9qti": {
+      "hub": "wuerzburg hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "9s6d": {
+      "hub": "muenchen hbf",
+      "track": "15",
+      "island": "island_6:15/16"
+    },
+    "9uyr": {
+      "hub": "mainz hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "9vw7": {
+      "hub": "koeln hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "9vy5": {
+      "hub": "duesseldorf hbf",
+      "track": "17",
+      "island": "island_6:17/18"
+    },
+    "9x03": {
+      "hub": "dortmund hbf",
+      "track": "23",
+      "island": "island_6:21/23"
+    },
+    "9ycu": {
+      "hub": "mainz hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "9yj3": {
+      "hub": "mainz hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "9ysh": {
+      "hub": "nuernberg hbf",
+      "track": "7",
+      "island": "island_3:7/8"
+    },
+    "9yy3": {
+      "hub": "stuttgart hbf",
+      "track": "6",
+      "island": "island_2:5/6"
+    },
+    "a05z": {
+      "hub": "mannheim hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "a101": {
+      "hub": "bremen hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "a4mk": {
+      "hub": "karlsruhe hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "a6o4": {
+      "hub": "duesseldorf hbf",
+      "track": "14",
+      "island": "island_4:13/14"
+    },
+    "a84m": {
+      "hub": "wuerzburg hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "a89b": {
+      "hub": "hannover hbf",
+      "track": "4",
+      "island": "island_1:3/4"
+    },
+    "a9g1": {
+      "hub": "ulm hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "a9ki": {
+      "hub": "hannover hbf",
+      "track": "7",
+      "island": "island_2:7/8"
+    },
+    "aanb": {
+      "hub": "duesseldorf hbf",
+      "track": "14",
+      "island": "island_4:13/14"
+    },
+    "aba8": {
+      "hub": "frankfurt main hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "acv3": {
+      "hub": "muenster westf hbf",
+      "track": "14",
+      "island": "island_3:14/17"
+    },
+    "afln": {
+      "hub": "dortmund hbf",
+      "track": "10",
+      "island": "island_3:8/10"
+    },
+    "ag9f": {
+      "hub": "muenster westf hbf",
+      "track": "2",
+      "island": "island_0:2/3"
+    },
+    "agcy": {
+      "hub": "stuttgart hbf",
+      "track": "11",
+      "island": "island_5:11/12"
+    },
+    "ah2u": {
+      "hub": "dresden hbf",
+      "track": "9",
+      "island": "island_2:8/9"
+    },
+    "aho5": {
+      "hub": "hannover hbf",
+      "track": "12",
+      "island": "island_4:11/12"
+    },
+    "ainf": {
+      "hub": "hannover hbf",
+      "track": "9",
+      "island": "island_3:9/10"
+    },
+    "aivw": {
+      "hub": "nuernberg hbf",
+      "track": "5",
+      "island": "island_2:5/6"
+    },
+    "aj2o": {
+      "hub": "hannover hbf",
+      "track": "8",
+      "island": "island_2:7/8"
+    },
+    "ak7j": {
+      "hub": "essen hbf",
+      "track": "22",
+      "island": "island_4:21/22"
+    },
+    "akv": {
+      "hub": "karlsruhe hbf",
+      "track": "101",
+      "island": "island_8:101/102"
+    },
+    "an5r": {
+      "hub": "stuttgart hbf",
+      "track": "101",
+      "island": "island_8:101/102"
+    },
+    "anel": {
+      "hub": "hannover hbf",
+      "track": "4",
+      "island": "island_1:3/4"
+    },
+    "anls": {
+      "hub": "wuerzburg hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "aop8": {
+      "hub": "mainz hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "arpy": {
+      "hub": "mannheim hbf",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "asrp": {
+      "hub": "dresden hbf",
+      "track": "14",
+      "island": "island_5:14"
+    },
+    "ayne": {
+      "hub": "hamburg hbf",
+      "track": "14",
+      "island": "island_5:13/14"
+    },
+    "az31": {
+      "hub": "essen hbf",
+      "track": "7",
+      "island": "island_2:7/9"
+    },
+    "azkc": {
+      "hub": "muenster westf hbf",
+      "track": "17",
+      "island": "island_3:14/17"
+    },
+    "b0bk": {
+      "hub": "stuttgart hbf",
+      "track": "101",
+      "island": "island_8:101/102"
+    },
+    "b372": {
+      "hub": "muenchen hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "b5no": {
+      "hub": "karlsruhe hbf",
+      "track": "12",
+      "island": "island_6:12/13"
+    },
+    "b7d0": {
+      "hub": "muenchen hbf",
+      "track": "12",
+      "island": "island_4:11/12"
+    },
+    "b7lb": {
+      "hub": "koeln hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "b8r": {
+      "hub": "ulm hbf",
+      "track": "27",
+      "island": "track_27"
+    },
+    "ba9s": {
+      "hub": "ulm hbf",
+      "track": "6",
+      "island": "island_3:6/7"
+    },
+    "bas6": {
+      "hub": "frankfurt main hbf",
+      "track": "9",
+      "island": "island_4:8/9"
+    },
+    "bbqv": {
+      "hub": "berlin ostkreuz",
+      "track": "14",
+      "island": "island_5:13/14"
+    },
+    "bcrb": {
+      "hub": "wuerzburg hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "bg3v": {
+      "hub": "frankfurt main hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "bg5p": {
+      "hub": "muenchen hbf",
+      "track": "24",
+      "island": "island_10:23/24"
+    },
+    "bjun": {
+      "hub": "leipzig hbf",
+      "track": "13",
+      "island": "island_4:12/13"
+    },
+    "bk57": {
+      "hub": "frankfurt main hbf",
+      "track": "9",
+      "island": "island_4:8/9"
+    },
+    "bk9q": {
+      "hub": "frankfurt main hbf",
+      "track": "23",
+      "island": "island_11:22/23"
+    },
+    "bljn": {
+      "hub": "mannheim hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "bmlc": {
+      "hub": "leipzig hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "bqb": {
+      "hub": "dortmund hbf",
+      "track": "26",
+      "island": "island_7:26/31"
+    },
+    "brd9": {
+      "hub": "karlsruhe hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "btbi": {
+      "hub": "frankfurt main hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "btzo": {
+      "hub": "stuttgart hbf",
+      "track": "9",
+      "island": "island_4:9/10"
+    },
+    "bv9c": {
+      "hub": "mannheim hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "bwz4": {
+      "hub": "ulm hbf",
+      "track": "28",
+      "island": "track_28"
+    },
+    "bxgs": {
+      "hub": "ulm hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "by0g": {
+      "hub": "mannheim hbf",
+      "track": "10",
+      "island": "island_4:9/10"
+    },
+    "c1bp": {
+      "hub": "frankfurt main hbf",
+      "track": "12",
+      "island": "island_6:12/13"
+    },
+    "c2jj": {
+      "hub": "nuernberg hbf",
+      "track": "23",
+      "island": "island_10:22/23"
+    },
+    "c2q4": {
+      "hub": "muenchen hbf",
+      "track": "16",
+      "island": "island_6:15/16"
+    },
+    "c426": {
+      "hub": "wuerzburg hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "c6jk": {
+      "hub": "ulm hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "c71r": {
+      "hub": "leipzig hbf",
+      "track": "18",
+      "island": "island_7:18/19"
+    },
+    "c7j1": {
+      "hub": "mannheim hbf",
+      "track": "12",
+      "island": "island_5:11/12"
+    },
+    "c83l": {
+      "hub": "mannheim hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "c936": {
+      "hub": "nuernberg hbf",
+      "track": "3",
+      "island": "island_1:3/4"
+    },
+    "c9tr": {
+      "hub": "essen hbf",
+      "track": "7",
+      "island": "island_2:7/9"
+    },
+    "c9vq": {
+      "hub": "hamburg hbf",
+      "track": "13",
+      "island": "island_5:13/14"
+    },
+    "ca0g": {
+      "hub": "mainz hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "capz": {
+      "hub": "dortmund hbf",
+      "track": "7",
+      "island": "island_2:6/7"
+    },
+    "cc9b": {
+      "hub": "nuernberg hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "cdzf": {
+      "hub": "frankfurt main hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "ce4t": {
+      "hub": "wuerzburg hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "cem0": {
+      "hub": "ulm hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "cet6": {
+      "hub": "muenchen hbf",
+      "track": "15",
+      "island": "island_6:15/16"
+    },
+    "chl7": {
+      "hub": "berlin ostkreuz",
+      "track": "13",
+      "island": "island_5:13/14"
+    },
+    "chto": {
+      "hub": "muenchen hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "clvl": {
+      "hub": "muenster westf hbf",
+      "track": "3",
+      "island": "island_0:2/3"
+    },
+    "cnid": {
+      "hub": "ulm hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "cowk": {
+      "hub": "hamburg hbf",
+      "track": "11",
+      "island": "island_4:11/12"
+    },
+    "cp82": {
+      "hub": "koeln hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "cr5v": {
+      "hub": "muenchen hbf",
+      "track": "23",
+      "island": "island_10:23/24"
+    },
+    "cs6o": {
+      "hub": "koeln hbf",
+      "track": "9",
+      "island": "island_4:8/9"
+    },
+    "csd9": {
+      "hub": "frankfurt main hbf",
+      "track": "21",
+      "island": "island_10:20/21"
+    },
+    "cu6s": {
+      "hub": "dortmund hbf",
+      "track": "5",
+      "island": "island_1:4/5"
+    },
+    "cuoy": {
+      "hub": "stuttgart hbf",
+      "track": "16",
+      "island": "island_7:15/16"
+    },
+    "cw5e": {
+      "hub": "hamburg hbf",
+      "track": "12",
+      "island": "island_4:11/12"
+    },
+    "cxw0": {
+      "hub": "muenster westf hbf",
+      "track": "14",
+      "island": "island_3:14/17"
+    },
+    "cxxf": {
+      "hub": "essen hbf",
+      "track": "10",
+      "island": "island_3:10/12"
+    },
+    "cy0m": {
+      "hub": "frankfurt main hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "czbj": {
+      "hub": "wuerzburg hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "czv": {
+      "hub": "dresden hbf",
+      "track": "10",
+      "island": "island_3:10/11"
+    },
+    "d1u8": {
+      "hub": "dresden hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "d3zo": {
+      "hub": "wuerzburg hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "d64f": {
+      "hub": "mainz hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "d8lt": {
+      "hub": "stuttgart hbf",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "d9oj": {
+      "hub": "dortmund hbf",
+      "track": "31",
+      "island": "island_7:26/31"
+    },
+    "d9xx": {
+      "hub": "wuerzburg hbf",
+      "track": "9",
+      "island": "island_4:8/9"
+    },
+    "ddja": {
+      "hub": "karlsruhe hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "dew5": {
+      "hub": "essen hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "dfhw": {
+      "hub": "karlsruhe hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "dhtu": {
+      "hub": "koeln messe deutz",
+      "track": "9",
+      "island": "island_3:9/10"
+    },
+    "dmva": {
+      "hub": "duesseldorf hbf",
+      "track": "12",
+      "island": "island_3:11/12"
+    },
+    "dn4x": {
+      "hub": "dresden hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "dngh": {
+      "hub": "frankfurt main hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "dovf": {
+      "hub": "hannover hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "dpp4": {
+      "hub": "duesseldorf hbf",
+      "track": "18",
+      "island": "island_6:17/18"
+    },
+    "dq1v": {
+      "hub": "hannover hbf",
+      "track": "10",
+      "island": "island_3:9/10"
+    },
+    "dqox": {
+      "hub": "hannover hbf",
+      "track": "7",
+      "island": "island_2:7/8"
+    },
+    "dsyy": {
+      "hub": "hannover hbf",
+      "track": "8",
+      "island": "island_2:7/8"
+    },
+    "dvpn": {
+      "hub": "nuernberg hbf",
+      "track": "3",
+      "island": "island_1:3/4"
+    },
+    "dxhh": {
+      "hub": "koeln messe deutz",
+      "track": "5",
+      "island": "island_1:4/5"
+    },
+    "e05w": {
+      "hub": "nuernberg hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "e2gl": {
+      "hub": "hamburg hbf",
+      "track": "14",
+      "island": "island_5:13/14"
+    },
+    "e2o4": {
+      "hub": "hamburg hbf",
+      "track": "13",
+      "island": "island_5:13/14"
+    },
+    "e2t7": {
+      "hub": "stuttgart hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "e39t": {
+      "hub": "frankfurt main hbf",
+      "track": "6",
+      "island": "island_3:6/7"
+    },
+    "e4up": {
+      "hub": "mannheim hbf",
+      "track": "10",
+      "island": "island_4:9/10"
+    },
+    "e5mo": {
+      "hub": "bremen hbf",
+      "track": "8",
+      "island": "island_3:8/9"
+    },
+    "e8yg": {
+      "hub": "karlsruhe hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "e9cf": {
+      "hub": "nuernberg hbf",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "eaes": {
+      "hub": "dortmund hbf",
+      "track": "2",
+      "island": "island_0:2/3"
+    },
+    "eaoq": {
+      "hub": "frankfurt main hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "eccy": {
+      "hub": "wuerzburg hbf",
+      "track": "10",
+      "island": "island_5:10/11"
+    },
+    "ech5": {
+      "hub": "dresden hbf",
+      "track": "3",
+      "island": "island_1:3"
+    },
+    "ecrd": {
+      "hub": "frankfurt main hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "edsz": {
+      "hub": "dresden hbf",
+      "track": "11",
+      "island": "island_3:10/11"
+    },
+    "edu8": {
+      "hub": "mainz hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "eem": {
+      "hub": "frankfurt main hbf",
+      "track": "17",
+      "island": "island_8:16/17"
+    },
+    "ef9b": {
+      "hub": "koeln hbf",
+      "track": "1",
+      "island": "island_0:1"
+    },
+    "eg5y": {
+      "hub": "koeln hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "eh75": {
+      "hub": "essen hbf",
+      "track": "11",
+      "island": "track_11"
+    },
+    "ej9f": {
+      "hub": "muenchen hbf",
+      "track": "29",
+      "island": "island_13:29/30"
+    },
+    "ejt3": {
+      "hub": "frankfurt main hbf",
+      "track": "5",
+      "island": "island_2:4/5"
+    },
+    "elj5": {
+      "hub": "muenchen hbf",
+      "track": "20",
+      "island": "island_8:19/20"
+    },
+    "enh5": {
+      "hub": "muenchen hbf",
+      "track": "25",
+      "island": "island_11:25/26"
+    },
+    "er2j": {
+      "hub": "hamburg hbf",
+      "track": "11",
+      "island": "island_4:11/12"
+    },
+    "erk1": {
+      "hub": "frankfurt main hbf",
+      "track": "8",
+      "island": "island_4:8/9"
+    },
+    "esg5": {
+      "hub": "frankfurt main hbf",
+      "track": "23",
+      "island": "island_11:22/23"
+    },
+    "etcm": {
+      "hub": "hamburg hbf",
+      "track": "5",
+      "island": "island_2:5/6"
+    },
+    "eubc": {
+      "hub": "karlsruhe hbf",
+      "track": "102",
+      "island": "island_8:101/102"
+    },
+    "eum8": {
+      "hub": "nuernberg hbf",
+      "track": "19",
+      "island": "island_8:18/19"
+    },
+    "eun2": {
+      "hub": "hamburg hbf",
+      "track": "12",
+      "island": "island_4:11/12"
+    },
+    "evrs": {
+      "hub": "stuttgart hbf",
+      "track": "5",
+      "island": "island_2:5/6"
+    },
+    "evw5": {
+      "hub": "muenchen hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "ewtw": {
+      "hub": "wuerzburg hbf",
+      "track": "2",
+      "island": "island_1:2/3"
+    },
+    "eyvd": {
+      "hub": "duesseldorf hbf",
+      "track": "9",
+      "island": "island_2:9/10"
+    },
+    "gz6": {
+      "hub": "muenchen hbf",
+      "track": "11",
+      "island": "island_4:11/12"
+    },
+    "igr": {
+      "hub": "ulm hbf",
+      "track": "3",
+      "island": "island_1:2/3"
+    },
+    "j78": {
+      "hub": "hannover hbf",
+      "track": "1",
+      "island": "island_0:1/2"
+    },
+    "jj2": {
+      "hub": "wuerzburg hbf",
+      "track": "6",
+      "island": "island_3:6/7"
+    },
+    "lce": {
+      "hub": "duesseldorf hbf",
+      "track": "9",
+      "island": "island_2:9/10"
+    },
+    "mga": {
+      "hub": "hamburg hbf",
+      "track": "8",
+      "island": "island_3:7/8"
+    },
+    "n4d": {
+      "hub": "frankfurt main hbf",
+      "track": "14",
+      "island": "island_7:14/15"
+    },
+    "o6d": {
+      "hub": "dresden hbf",
+      "track": "14",
+      "island": "island_5:14"
+    },
+    "py5": {
+      "hub": "dortmund hbf",
+      "track": "31",
+      "island": "island_7:26/31"
+    },
+    "rxf": {
+      "hub": "koeln hbf",
+      "track": "7",
+      "island": "island_3:6/7"
+    },
+    "ttf": {
+      "hub": "wuerzburg hbf",
+      "track": "4",
+      "island": "island_2:4/5"
+    },
+    "u7b": {
+      "hub": "leipzig hbf",
+      "track": "2",
+      "island": "island_0:1/2"
+    },
+    "uep": {
+      "hub": "berlin hbf",
+      "track": "3",
+      "island": "island_1:3/4"
+    },
+    "ug6": {
+      "hub": "muenchen hbf",
+      "track": "26",
+      "island": "island_11:25/26"
+    },
+    "ugt": {
+      "hub": "leipzig hbf",
+      "track": "17",
+      "island": "island_6:16/17"
+    },
+    "vpl": {
+      "hub": "duesseldorf hbf",
+      "track": "5",
+      "island": "island_0:4/5"
+    },
+    "wqq": {
+      "hub": "bremen hbf",
+      "track": "9",
+      "island": "island_3:8/9"
+    },
+    "xkq": {
+      "hub": "frankfurt main hbf",
+      "track": "12",
+      "island": "island_6:12/13"
+    },
+    "yjo": {
+      "hub": "koeln messe deutz",
+      "track": "2",
+      "island": "island_0:1/2"
+    }
+  }
+}

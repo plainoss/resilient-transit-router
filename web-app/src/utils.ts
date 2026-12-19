@@ -1,0 +1,1378 @@
+import { useEffect, useState } from 'react';
+import type {
+  ArrivalDensity,
+  ArrivalPeak,
+  FallbackOption,
+  LegInfo,
+  PlannerSearch,
+  ResilientItinerary,
+  RouteApiResponse,
+  StylePreset,
+  TransferNode,
+} from './types';
+
+export const DEFAULT_FROM = 'Schifferstadt';
+export const DEFAULT_TO = 'Bondorf (b Herrenberg)';
+
+export const LEG_COLORS = ['var(--leg-1)', 'var(--leg-2)', 'var(--leg-3)', 'var(--leg-4)'];
+
+export type TransitProduct = 'ice' | 'ic' | 're' | 'rb' | 's' | 'u' | 'tram' | 'bus' | 'ferry';
+
+export function classifyTransitProduct(routeShort?: string, trainCat?: string): TransitProduct {
+  const raw = (routeShort || '').trim().toUpperCase();
+  const cat = (trainCat || '').trim().toUpperCase();
+
+  if (
+    raw.startsWith('ICE') ||
+    raw.startsWith('ECE') ||
+    raw.startsWith('TGV') ||
+    raw.startsWith('RJ') ||
+    raw.startsWith('ES') ||
+    cat === 'ICE'
+  ) {
+    return 'ice';
+  }
+  if (
+    raw.startsWith('IC') ||
+    raw.startsWith('EC') ||
+    raw.startsWith('FLX') ||
+    raw.startsWith('NJ') ||
+    raw.startsWith('EN') ||
+    raw.startsWith('BTE') ||
+    cat === 'IC'
+  ) {
+    return 'ic';
+  }
+  if (/^U\s?\d/.test(raw) || raw === 'U') return 'u';
+  if (raw.startsWith('TRAM') || raw.startsWith('STR') || raw.startsWith('STB') || /^T\s?\d/.test(raw)) {
+    return 'tram';
+  }
+  if (raw.startsWith('BUS') || raw.startsWith('SEV') || raw.startsWith('SB') || /^X\s?\d/.test(raw)) {
+    return 'bus';
+  }
+  if (raw.startsWith('FÄHRE') || raw.startsWith('FAHRE') || raw.startsWith('FERRY') || /^F\s?\d/.test(raw)) {
+    return 'ferry';
+  }
+  if (/^S\s?\d/.test(raw) || cat === 'S') return 's';
+  if (
+    raw.startsWith('RE') ||
+    raw.startsWith('IRE') ||
+    raw.startsWith('MEX') ||
+    raw.startsWith('FEX') ||
+    raw.startsWith('RRX') ||
+    cat === 'RE'
+  ) {
+    return 're';
+  }
+  return 'rb';
+}
+
+export function productColors(prod: TransitProduct): { bg: string; fg: string; stroke: string } {
+  switch (prod) {
+    case 'ice':
+      return { bg: 'var(--db-prod-ice-bg)', fg: 'var(--db-prod-ice-fg)', stroke: 'var(--db-prod-ice-bg)' };
+    case 'ic':
+      return { bg: 'var(--db-prod-ic-bg)', fg: 'var(--db-prod-ic-fg)', stroke: 'var(--db-prod-ic-bg)' };
+    case 's':
+      return { bg: 'var(--db-prod-s-bg)', fg: 'var(--db-prod-s-fg)', stroke: 'var(--db-prod-s-bg)' };
+    case 'u':
+      return { bg: 'var(--db-prod-u-bg)', fg: 'var(--db-prod-u-fg)', stroke: 'var(--db-prod-u-bg)' };
+    case 'tram':
+      return { bg: 'var(--db-prod-tram-bg)', fg: 'var(--db-prod-tram-fg)', stroke: 'var(--db-prod-tram-bg)' };
+    case 'bus':
+      return { bg: 'var(--db-prod-bus-bg)', fg: 'var(--db-prod-bus-fg)', stroke: 'var(--db-prod-bus-bg)' };
+    case 'ferry':
+      return { bg: 'var(--db-prod-ferry-bg)', fg: 'var(--db-prod-ferry-fg)', stroke: 'var(--db-prod-ferry-bg)' };
+    case 're':
+    case 'rb':
+    default:
+      return { bg: 'var(--db-prod-reg-bg)', fg: 'var(--db-prod-reg-fg)', stroke: 'var(--db-prod-reg-bg)' };
+  }
+}
+
+export const STYLE_PARAMS: Record<StylePreset, { theta: number; miss: number; label: string }> = {
+  fast: { theta: 0.005, miss: 2, label: 'Speed-first' },
+  balanced: { theta: 0.025, miss: 10, label: 'Balanced' },
+  safe: { theta: 0.06, miss: 25, label: 'Play safe' },
+};
+
+export const POPULAR_ROUTES: Array<{ from: string; to: string; label: string }> = [
+  { from: 'Schifferstadt', to: 'Bondorf (b Herrenberg)', label: 'Schifferstadt → Bondorf' },
+  { from: 'München Hbf', to: 'Hamburg Hbf', label: 'München → Hamburg' },
+  { from: 'Berlin Hbf', to: 'Köln Hbf', label: 'Berlin → Köln' },
+  { from: 'Freiburg (Breisgau) Hbf', to: 'Berlin Hbf', label: 'Freiburg → Berlin' },
+  { from: 'Frankfurt (Main) Hbf', to: 'Stuttgart Hbf', label: 'Frankfurt → Stuttgart' },
+];
+
+export const HIST10_GROUPS = [[0], [1, 2], [3], [4, 5], [6], [7], [8], [9], [10], [11, 12, 13, 14]];
+export const HIST10_CENTERS = [0, 1.5, 3.5, 7, 11.5, 16, 22, 30, 43, 58];
+export const HIST10_EDGES = [0, 0.5, 2.5, 4.5, 9.5, 14, 19, 26, 36, 50, 70];
+
+export function hist10XFrac(minutes: number): number {
+  const m = Math.max(0, Math.min(70, minutes));
+  const n = HIST10_CENTERS.length;
+  for (let i = 0; i < n; i++) {
+    const lo = HIST10_EDGES[i];
+    const hi = HIST10_EDGES[i + 1];
+    if (m <= hi || i === n - 1) {
+      const local = (m - lo) / Math.max(0.5, hi - lo);
+      return (i + Math.max(0, Math.min(1, local))) / n;
+    }
+  }
+  return 1;
+}
+
+export function useCompactView(maxWidth = 720): boolean {
+  const query = `(max-width: ${maxWidth}px)`;
+  const [compact, setCompact] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia(query).matches : false
+  );
+  useEffect(() => {
+    const mql = window.matchMedia(query);
+    const onChange = () => setCompact(mql.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, [query]);
+  return compact;
+}
+
+export function todayLocalISO(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export function currentLocalMin(): number {
+  const d = new Date();
+  return d.getHours() * 60 + d.getMinutes();
+}
+
+export function parseHHMM(s?: string): number | null {
+  if (!s) return null;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim());
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
+export function fmtTime(mins: number): string {
+  const m = Math.round(mins);
+  const dayPlus = m >= 1440 ? '+1d ' : '';
+  const mm = ((m % 1440) + 1440) % 1440;
+  return `${dayPlus}${String(Math.floor(mm / 60)).padStart(2, '0')}:${String(mm % 60).padStart(2, '0')}`;
+}
+
+export function fmtShortTime(mins: number): string {
+  const m = Math.round(mins);
+  const mm = ((m % 1440) + 1440) % 1440;
+  return `${String(Math.floor(mm / 60)).padStart(2, '0')}:${String(mm % 60).padStart(2, '0')}`;
+}
+
+export function fmtDur(mins: number): string {
+  const m = Math.max(0, Math.round(mins));
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+}
+
+export function fmtDelta(deltaMin: number): string {
+  const m = Math.round(deltaMin);
+  return m <= 0 ? 'Fastest' : `+${m}m`;
+}
+
+export function pct(x: number): string {
+  return `${(x * 100).toFixed(0)}%`;
+}
+
+export function pct1(x: number): string {
+  return `${(x * 100).toFixed(1)}%`;
+}
+
+export function shortHubName(name: string): string {
+  return String(name || '')
+    .replace(/\s*\(Main\)\s*/g, ' ')
+    .replace(/\s*\(b Herrenberg\)\s*/g, '')
+    .replace(/\s*\(Breisgau\)\s*/g, '')
+    .replace(/\s+Hbf$/i, '')
+    .replace(/\s+Hauptbahnhof$/i, '')
+    .trim();
+}
+
+export function targetProb(it: ResilientItinerary, data: RouteApiResponse | null): number {
+  if (data && data.deadline_min != null && it.metrics.prob_arrive_by_deadline != null) {
+    return it.metrics.prob_arrive_by_deadline;
+  }
+  return it.metrics.prob_within_fastest_20m;
+}
+
+export function targetColor(p: number): string {
+  const r = Math.round(p * 100);
+  if (r >= 75) return 'var(--good)';
+  if (r >= 50) return 'var(--mid)';
+  return 'var(--bad)';
+}
+
+export function isTopTier(it: ResilientItinerary): boolean {
+  return Boolean(it.metrics.is_pareto_optimal && !it.metrics.is_fsd_dominated);
+}
+
+export function legEffDep(lg: LegInfo): number {
+  const shift = lg.live_dep_delay_min ?? lg.live_delay_min ?? 0;
+  return shift > 0 ? lg.dep_min + shift : lg.dep_min;
+}
+
+export function legEffArr(lg: LegInfo): number {
+  const shift = lg.live_delay_min ?? (lg.is_delayed_earlier_catch ? lg.live_dep_delay_min ?? 0 : 0);
+  return shift > 0 ? lg.arr_min + shift : lg.arr_min;
+}
+
+export function itinEffDep(it: ResilientItinerary): number {
+  return it.effective_dep_min ?? it.dep_min;
+}
+
+export function itinEffArr(it: ResilientItinerary): number {
+  return it.effective_arr_min ?? it.scheduled_arr_min;
+}
+
+export function itinEffDur(it: ResilientItinerary): number {
+  return it.effective_duration_min ?? it.scheduled_duration_min;
+}
+
+export type DelayTone = 'good' | 'mid' | 'bad';
+
+export function delayTone(delayMin: number): DelayTone {
+  const m = Math.max(0, Math.round(delayMin));
+  if (m >= 10) return 'bad';
+  if (m >= 1) return 'mid';
+  return 'good';
+}
+
+export function legEstDepDelay(lg: LegInfo): number {
+  if (lg.live_canceled) return 0;
+  return Math.max(0, Math.round(lg.expected_dep_delay_min ?? lg.live_dep_delay_min ?? lg.live_delay_min ?? 0));
+}
+
+export function legEstArrDelay(lg: LegInfo): number {
+  if (lg.live_canceled) return 0;
+  return Math.max(0, Math.round(lg.expected_arr_delay_min || 0));
+}
+
+export function legEstDepMin(lg: LegInfo): number {
+  return lg.dep_min + legEstDepDelay(lg);
+}
+
+export function legEstArrMin(lg: LegInfo): number {
+  return lg.arr_min + legEstArrDelay(lg);
+}
+
+export function legDbArrDelay(lg: LegInfo): number | null {
+  if (lg.live_canceled || lg.is_telemetry_missing || lg.live_delay_min == null) return null;
+  return Math.max(0, Math.round(lg.live_delay_min));
+}
+
+export function legDbDepDelay(lg: LegInfo): number | null {
+  if (lg.live_canceled || lg.is_telemetry_missing || lg.live_dep_delay_min == null) return null;
+  return Math.max(0, Math.round(lg.live_dep_delay_min));
+}
+
+export function legDbDiffers(lg: LegInfo): boolean {
+  const db = legDbArrDelay(lg);
+  return db != null && Math.abs(legEstArrDelay(lg) - db) >= 2;
+}
+
+export function legDbAgrees(lg: LegInfo): boolean {
+  const db = legDbArrDelay(lg);
+  return db != null && Math.abs(legEstArrDelay(lg) - db) < 2;
+}
+
+export function fmtDbStatus(delayMin: number): string {
+  const m = Math.max(0, Math.round(delayMin));
+  return m <= 0 ? 'on time' : `+${m}m`;
+}
+
+export function fmtFeedFreshness(feedTimestamp?: number | null): string | null {
+  if (!feedTimestamp || !Number.isFinite(feedTimestamp) || feedTimestamp < 1_000_000_000) {
+    return null;
+  }
+  const ageMin = Math.max(0, Math.round((Date.now() / 1000 - feedTimestamp) / 60));
+  if (ageMin <= 0) return 'Live · just now';
+  if (ageMin < 60) return `Live · ${ageMin}m ago`;
+  return `Live · ${Math.floor(ageMin / 60)}h ago`;
+}
+
+export function itinEstDepMin(it: ResilientItinerary): number {
+  return it.legs.length ? legEstDepMin(it.legs[0]) : itinEffDep(it);
+}
+
+export function itinEstArrMin(it: ResilientItinerary): number {
+  return it.legs.length ? legEstArrMin(it.legs[it.legs.length - 1]) : itinEffArr(it);
+}
+
+export function itinTopDbDivergence(
+  it: ResilientItinerary
+): { route: string; dbArrD: number; estArrD: number } | null {
+  let best: { route: string; dbArrD: number; estArrD: number; gap: number } | null = null;
+  for (const lg of it.legs) {
+    const dbArrD = legDbArrDelay(lg);
+    if (dbArrD == null) continue;
+    const estArrD = legEstArrDelay(lg);
+    const gap = Math.abs(estArrD - dbArrD);
+    if (gap < 2) continue;
+    if (!best || gap > best.gap || (gap === best.gap && estArrD > best.estArrD)) {
+      best = { route: lg.route_short, dbArrD, estArrD, gap };
+    }
+  }
+  return best ? { route: best.route, dbArrD: best.dbArrD, estArrD: best.estArrD } : null;
+}
+
+export type TopFallback = FallbackOption & { splitArr: number };
+
+export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
+  let best: TopFallback | null = null;
+  let bestMass = 0.03;
+  (it.transfer_nodes || []).forEach((tn, idx) => {
+    const leg = it.legs[idx];
+    const fb = tn.fallbacks?.[0];
+    if (!fb || !leg) return;
+    const mass = fb.joint_prob ?? fb.trigger_prob ?? 0;
+    if (mass > bestMass) {
+      bestMass = mass;
+      best = { ...fb, splitArr: legEffArr(leg) };
+    }
+  });
+  return best;
+}
+
+export function legExpectedOverrun(lg: LegInfo): number {
+  const raw = lg.live_delay_min != null ? Math.max(lg.live_delay_min, lg.expected_arr_delay_min) : lg.expected_arr_delay_min;
+  return Math.max(0, Math.round(raw || 0));
+}
+
+export function legResidualOverrun(lg: LegInfo): number {
+  const full = legExpectedOverrun(lg);
+  if (!lg.is_delayed_earlier_catch) return full;
+  const liveShift = Math.max(0, lg.live_delay_min ?? lg.live_dep_delay_min ?? 0);
+  return Math.max(0, full - liveShift);
+}
+
+export function legShadowOverrun(lg: LegInfo): number {
+  const full = legExpectedOverrun(lg);
+  const shownShift = Math.max(0, legEffArr(lg) - lg.arr_min);
+  return Math.max(0, full - shownShift);
+}
+
+export function hasUnabsorbedChronicTrain(it: ResilientItinerary): boolean {
+  return (it.legs || []).some((lg, i) => {
+    if (i >= (it.transfer_nodes?.length || 0)) return false;
+    const tn = it.transfer_nodes[i];
+    if (tn.is_delayed_earlier_catch) return false;
+    const expDelay = legResidualOverrun(lg);
+    const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
+    const puf = buf - tn.min_transfer_min;
+    return expDelay >= 12 && expDelay > puf - 1;
+  });
+}
+
+export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode, idx: number) {
+  const leg = it.legs[idx];
+  const nextLeg = it.legs[idx + 1];
+  const cp = tn.catch_prob;
+  const fb0 = tn.fallbacks?.[0];
+  const fbPenalty = fb0
+    ? Math.max(fb0.wait_added_min, Math.round(fb0.expected_added_delay_min))
+    : null;
+  const withFallback = (base: string) =>
+    fbPenalty != null && fbPenalty >= 20 ? `${base} · +${fbPenalty}m fallback` : base;
+
+  if (tn.is_delayed_earlier_catch) {
+    const recMiss = tn.recovery_miss_prob ?? 0;
+    if (recMiss >= 0.15) {
+      return {
+        level: cp < 0.7 ? ('bad' as const) : ('mid' as const),
+        reason: `${pct(recMiss)} miss risk if ${nextLeg?.route_short || 'train'} recovers early`,
+      };
+    }
+    if (cp < 0.35) {
+      return { level: 'bad' as const, reason: withFallback('likely miss') };
+    }
+    if (cp < 0.5) {
+      return { level: 'bad' as const, reason: withFallback('high miss risk') };
+    }
+    if (cp < 0.72) {
+      return { level: 'mid' as const, reason: 'delayed earlier catch' };
+    }
+    return {
+      level: 'good' as const,
+      reason: `catches delayed ${nextLeg?.route_short || 'train'}`,
+    };
+  }
+  const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
+  const puf = buf - tn.min_transfer_min;
+  const schedBuf = tn.scheduled_buffer_min ?? buf;
+  const schedPuf = schedBuf - tn.min_transfer_min;
+  const liveArrDelay = (leg?.live_delay_min ?? 0) > 0 ? leg!.live_delay_min! : 0;
+  const nextLiveDep = (nextLeg?.live_dep_delay_min ?? 0) > 0 ? nextLeg!.live_dep_delay_min! : 0;
+  const netLiveOverrun = liveArrDelay - nextLiveDep;
+  if (liveArrDelay > 0 && netLiveOverrun > schedPuf) {
+    return {
+      level: 'bad' as const,
+      reason: `Likely miss · ${leg?.route_short || 'train'} live +${liveArrDelay}m breaks ${schedBuf}m gap`,
+    };
+  }
+  const expDelay = leg ? legResidualOverrun(leg) : 0;
+  const telemMissing = Boolean(leg?.is_telemetry_missing);
+  const isLiveDriven = Boolean(
+    leg && !telemMissing && leg.live_delay_min != null && leg.live_delay_min >= 12 && expDelay <= liveArrDelay + 1
+  );
+  const hasTelemetry = Boolean(
+    leg &&
+      !telemMissing &&
+      (leg.is_ml_forecast ||
+        leg.live_delay_min != null ||
+        leg.live_dep_delay_min != null ||
+        leg.live_upstream_delay_min != null)
+  );
+  const delayTag = telemMissing ? 'no live feed · hist. avg' : isLiveDriven ? 'live' : hasTelemetry ? 'est.' : 'hist. avg';
+  if (expDelay >= 12 && expDelay > puf - 1) {
+    return {
+      level: 'bad' as const,
+      reason: `${leg?.route_short || 'train'} ${delayTag} +${expDelay}m breaks ${buf}m gap`,
+    };
+  }
+  if (cp < 0.35) {
+    return { level: 'bad' as const, reason: withFallback('likely miss') };
+  }
+  if (cp < 0.5) {
+    return { level: 'bad' as const, reason: withFallback('high miss risk') };
+  }
+  if (cp < 0.72 && (fbPenalty == null || fbPenalty >= 45)) {
+    return {
+      level: 'bad' as const,
+      reason: fbPenalty != null ? `tight · +${fbPenalty}m fallback` : 'tight · no fallback',
+    };
+  }
+  if (cp < 0.72) {
+    return {
+      level: 'mid' as const,
+      reason: fbPenalty != null && fbPenalty > 0 ? `+${fbPenalty}m fallback` : 'tight transfer',
+    };
+  }
+  if (cp < 0.85) {
+    return {
+      level: 'mid' as const,
+      reason: fbPenalty != null && fbPenalty >= 45 ? `+${fbPenalty}m fallback` : 'moderate risk',
+    };
+  }
+  if (expDelay >= 12 && expDelay <= puf) {
+    return {
+      level: 'good' as const,
+      reason: `${buf}m gap absorbs ${leg?.route_short || 'train'} ${telemMissing ? 'hist. avg' : isLiveDriven ? 'live' : hasTelemetry ? 'est.' : 'avg'} +${expDelay}m`,
+    };
+  }
+  return { level: 'good' as const, reason: '' };
+}
+
+export function connectionOkColor(it: ResilientItinerary): string {
+  const ok = it.transfers === 0 ? 1 : it.metrics.prob_no_missed_transfer;
+  const worstRisk = (it.transfer_nodes || []).some((tn, i) => transferRiskAssessment(it, tn, i).level === 'bad');
+  if (worstRisk || ok < 0.5) return 'var(--bad)';
+  if (ok < 0.8) return 'var(--mid)';
+  return 'var(--good)';
+}
+
+export function computeWindowRanking(shown: ResilientItinerary[], wActive: boolean) {
+  const active = shown.filter((x) => !x.is_canceled);
+  if (!active.length) {
+    return {
+      winScore: () => 0,
+      arrivalDominatedBy: new Map<string, ResilientItinerary>(),
+      bestInWinId: null as string | null,
+    };
+  }
+  const winMinExp = Math.min(...active.map((x) => x.metrics.expected_duration_min));
+  const winScore = (r: ResilientItinerary) => {
+    const exp = r.metrics.expected_duration_min;
+    const cvar = r.metrics.cvar90_duration_min;
+    const speedExcess = Math.max(0, exp - (winMinExp + 18));
+    return exp + 0.16 * (cvar - exp) + 0.8 * speedExcess;
+  };
+  const arrivalDominatedBy = new Map<string, ResilientItinerary>();
+  if (wActive) {
+    for (const r of active) {
+      let bestDom: ResilientItinerary | null = null;
+      for (const a of active) {
+        if (
+          a.dep_min < r.dep_min &&
+          a.metrics.expected_arr_min <= r.metrics.expected_arr_min &&
+          a.metrics.cvar90_arr_min <= r.metrics.cvar90_arr_min + 5 &&
+          a.metrics.expected_duration_min <= r.metrics.expected_duration_min + 30
+        ) {
+          if (!bestDom || a.dep_min < bestDom.dep_min) bestDom = a;
+        }
+      }
+      if (bestDom) arrivalDominatedBy.set(r.id, bestDom);
+    }
+  }
+  const nonDom = active.filter((r) => !arrivalDominatedBy.has(r.id));
+  const pool = nonDom.length ? nonDom : active;
+  const bestInWinId = [...pool].sort((a, b) => winScore(a) - winScore(b) || a.dep_min - b.dep_min)[0]?.id || null;
+  return { winScore, arrivalDominatedBy, bestInWinId };
+}
+
+export function effectiveStyleParams(s: PlannerSearch) {
+  const style: StylePreset = s.style || 'balanced';
+  const preset = STYLE_PARAMS[style] || STYLE_PARAMS.balanced;
+  return {
+    style,
+    theta: s.theta != null && Number.isFinite(s.theta) ? s.theta : preset.theta,
+    miss: s.miss != null && Number.isFinite(s.miss) ? s.miss : preset.miss,
+  };
+}
+
+export function collapsePmf10(pmf15?: number[]): number[] | null {
+  if (!pmf15 || pmf15.length < 15) return null;
+  return HIST10_GROUPS.map((idxs) => idxs.reduce((acc, idx) => acc + (pmf15[idx] || 0), 0));
+}
+
+export function hist10Zone(tn: TransferNode, centerMin: number) {
+  const maxCatch = tn.max_catch_delay_min ?? Math.max(0, tn.scheduled_buffer_min - tn.min_transfer_min);
+  if (centerMin <= maxCatch) return { outcomeIdx: 0, tone: 'var(--good)' };
+  const fbs = tn.fallbacks || [];
+  for (let fi = 0; fi < fbs.length; fi++) {
+    const maxD = fbs[fi].max_trigger_delay_min ?? 999;
+    if (centerMin <= maxD || fi === fbs.length - 1) {
+      return { outcomeIdx: fi + 1, tone: fi === 0 ? 'var(--mid)' : 'var(--bad)' };
+    }
+  }
+  return { outcomeIdx: 1, tone: 'var(--bad)' };
+}
+
+export function matchPeakIdx(peaks: ArrivalPeak[], tn: TransferNode | null, outcomeIdx: number): number {
+  if (!peaks.length) return 0;
+  if (outcomeIdx === 0) {
+    const idx = peaks.findIndex((p) => p.is_plan_a);
+    return idx >= 0 ? idx : 0;
+  }
+  const fb = tn?.fallbacks?.[outcomeIdx - 1];
+  if (!fb) return 0;
+  let bestIdx = 0;
+  let bestDiff = Infinity;
+  peaks.forEach((p, pi) => {
+    const diff = Math.abs(p.arr_min - fb.expected_final_arr_min);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = pi;
+    }
+  });
+  return bestIdx;
+}
+
+export interface CascadeSeg {
+  a: number;
+  b: number;
+  l: number;
+  t: string;
+  dim?: boolean;
+  overrun?: number;
+}
+
+export interface CascadeWait {
+  a: number;
+  b: number;
+  txt: string;
+  err?: boolean;
+  dim?: boolean;
+}
+
+export interface CascadeScenario {
+  id: string;
+  title: string;
+  sub: string;
+  probVal: number;
+  prob: string;
+  arrMin: number;
+  expArrMin?: number;
+  totalDurMin: number;
+  delta: string;
+  isRare: boolean;
+  impact: string;
+  branchMin?: number;
+  keepPrefix?: number;
+  segs: CascadeSeg[];
+  waits: CascadeWait[];
+  delayExt?: { a: number; b: number; minDelay: number; missedCuts: number[] };
+}
+
+export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[] {
+  const planEffDep = itinEffDep(it);
+  const planEffArr = itinEffArr(it);
+  const planSchedArr = it.has_delayed_earlier_catch ? planEffArr : it.scheduled_arr_min;
+  const planExpArr = Math.round(it.metrics.expected_arr_min);
+  const planEffDur = itinEffDur(it);
+  const scens: CascadeScenario[] = [
+    {
+      id: 'A',
+      title: 'Plan A',
+      sub: it.has_delayed_earlier_catch ? 'Live catch' : 'On schedule',
+      probVal: it.transfers === 0 ? 1.0 : it.metrics.prob_no_missed_transfer,
+      prob: it.transfers === 0 ? '100%' : pct(it.metrics.prob_no_missed_transfer),
+      arrMin: planSchedArr,
+      expArrMin: Math.abs(planExpArr - planSchedArr) >= 2 ? planExpArr : undefined,
+      totalDurMin: Math.max(1, planEffDur),
+      delta: it.has_delayed_earlier_catch ? 'Live plan' : 'On plan',
+      isRare: false,
+      impact: it.transfers
+        ? `Holds if ${(it.transfer_nodes || []).map((t) => shortHubName(t.station_name)).join(' and ')} catch`
+        : 'Direct train to destination',
+      keepPrefix: it.legs.length,
+      segs: it.legs.map((lg, i) => ({
+        a: legEffDep(lg),
+        b: legEffArr(lg),
+        l: i,
+        t: lg.route_short,
+        overrun: legShadowOverrun(lg),
+      })),
+      waits: (it.transfer_nodes || []).map((tn, i) => {
+        const risk = transferRiskAssessment(it, tn, i);
+        const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
+        return {
+          a: legEffArr(it.legs[i]),
+          b: legEffDep(it.legs[i + 1]),
+          txt: `${buf}m`,
+          err: risk.level === 'bad',
+        };
+      }),
+    },
+  ];
+
+  const ocf = it.origin_cancel_fallbacks?.[0];
+  if (ocf) {
+    const jp = ocf.joint_prob ?? ocf.trigger_prob ?? 0;
+    const fSegs: CascadeSeg[] = (ocf.fallback_legs || []).map((fl, k) => ({
+      a: fl.dep_min,
+      b: fl.arr_min,
+      l: Math.min(3, k),
+      t: fl.route_short,
+    }));
+    if (fSegs.length) {
+      const schedArrM =
+        ocf.scheduled_final_arr_min ??
+        (fSegs.length ? fSegs[fSegs.length - 1].b : Math.round(ocf.expected_final_arr_min));
+      const expArrM = Math.round(ocf.expected_final_arr_min);
+      const slip = schedArrM - planSchedArr;
+      const slipTxt = slip < 0 ? `${Math.abs(slip)}m earlier` : slip === 0 ? 'Same arrival' : `+${slip}m later`;
+      const fWaits: CascadeWait[] = [{ a: planEffDep, b: fSegs[0].a, txt: `${Math.max(0, fSegs[0].a - planEffDep)}m wait`, err: true }];
+      for (let j = 0; j + 1 < fSegs.length; j++) {
+        fWaits.push({ a: fSegs[j].b, b: fSegs[j + 1].a, txt: `${Math.max(0, fSegs[j + 1].a - fSegs[j].b)}m` });
+      }
+      scens.push({
+        id: 'C0',
+        title: `${ocf.next_route_short} ${fmtTime(ocf.next_dep_min)}`,
+        sub: 'If cancelled',
+        probVal: jp,
+        prob: jp > 0 && jp < 0.005 ? '<1%' : pct(jp),
+        arrMin: schedArrM,
+        expArrMin: Math.abs(expArrM - schedArrM) >= 2 ? expArrM : undefined,
+        totalDurMin: Math.max(1, schedArrM - planEffDep),
+        delta: slipTxt,
+        isRare: jp < 0.05,
+        impact: ocf.trigger_label,
+        branchMin: planEffDep,
+        keepPrefix: 0,
+        segs: fSegs,
+        waits: fWaits,
+      });
+    }
+  }
+
+  (it.transfer_nodes || []).forEach((tn, ti) => {
+    const incLeg = it.legs[ti];
+    const missedLeg = it.legs[ti + 1];
+    const sortedFbs = (tn.fallbacks || [])
+      .map((fb, origFi) => ({ fb, origFi }))
+      .sort(
+        (a, b) =>
+          (a.fb.next_eff_dep_min ?? a.fb.next_dep_min) -
+          (b.fb.next_eff_dep_min ?? b.fb.next_dep_min)
+      );
+    const missTrainDep = fbFirstDep(sortedFbs[0]?.fb.missed_dep_min, missedLeg ? legEffDep(missedLeg) : undefined);
+
+    sortedFbs.forEach(({ fb, origFi }, fi) => {
+      if (!fb.fallback_legs?.length) return;
+      const condP = fb.trigger_prob ?? 0;
+      const jp = fb.joint_prob ?? condP;
+      const fbEffDep = fb.next_eff_dep_min ?? fb.next_dep_min;
+      const prevArr = legEffArr(incLeg);
+      const maxCatchTn = tn.max_catch_delay_min ?? Math.max(0, tn.scheduled_buffer_min - tn.min_transfer_min);
+      const isCancelFb =
+        !fb.is_recovery_fallback &&
+        Boolean(fb.is_delayed_earlier_catch) &&
+        fb.max_trigger_delay_min != null &&
+        fb.max_trigger_delay_min <= maxCatchTn;
+      const minD = fb.min_trigger_delay_min ?? Math.max(1, (missTrainDep - prevArr - tn.min_transfer_min) + 1);
+      const prefixSegs: CascadeSeg[] = it.legs.slice(0, ti + 1).map((lg, k) => ({
+        a: legEffDep(lg),
+        b: legEffArr(lg),
+        l: k,
+        t: lg.route_short,
+        dim: true,
+      }));
+      let prevTailB = prevArr;
+      const tailSegs: CascadeSeg[] = fb.fallback_legs.map((fl, k) => {
+        const isLiveLaterStep = k > 0 && (fl.live_dep_delay_min ?? 0) > 0 && fl.dep_min < prevTailB;
+        const shiftLive = (k === 0 && fb.is_delayed_earlier_catch) || isLiveLaterStep;
+        const shiftDep = shiftLive ? Math.max(0, fl.live_dep_delay_min ?? 0) : 0;
+        const shiftArr = shiftLive ? Math.max(0, fl.live_arr_delay_min ?? fl.live_dep_delay_min ?? 0) : 0;
+        const segA = k === 0 && fb.is_delayed_earlier_catch ? fbEffDep : fl.dep_min + shiftDep;
+        const segB = fl.arr_min + shiftArr;
+        prevTailB = segB;
+        return {
+          a: segA,
+          b: segB,
+          l: Math.min(3, ti + 1 + k),
+          t: fl.route_short,
+        };
+      });
+
+      const waits: CascadeWait[] = [];
+      for (let k = 0; k < ti; k++) {
+        const bufK = it.transfer_nodes[k].effective_buffer_min ?? it.transfer_nodes[k].scheduled_buffer_min;
+        waits.push({ a: legEffArr(it.legs[k]), b: legEffDep(it.legs[k + 1]), txt: `${bufK}m`, dim: true });
+      }
+      const trigArr =
+        fb.is_recovery_fallback || isCancelFb
+          ? prevArr
+          : Math.max(prevArr + minD, fb.expected_trigger_arr_min ?? prevArr + minD);
+      const minTr = tn.min_transfer_min || 6;
+      const waitFromTrigger = Math.max(0, tailSegs[0].a - trigArr);
+      waits.push({
+        a: trigArr,
+        b: tailSegs[0].a,
+        txt: waitFromTrigger >= 8 ? `${waitFromTrigger}m wait` : '',
+      });
+
+      const missedCuts = [Math.max(prevArr, missTrainDep - minTr + 1)];
+      for (let pk = 0; pk < fi; pk++) {
+        const pkDep = sortedFbs[pk].fb.next_eff_dep_min ?? sortedFbs[pk].fb.next_dep_min;
+        missedCuts.push(Math.max(prevArr, pkDep - minTr + 1));
+      }
+      for (let j = 0; j + 1 < tailSegs.length; j++) {
+        const w = Math.max(0, tailSegs[j + 1].a - tailSegs[j].b);
+        waits.push({ a: tailSegs[j].b, b: tailSegs[j + 1].a, txt: w >= 25 ? `${w}m wait` : `${w}m` });
+      }
+
+      const schedArrM =
+        fb.scheduled_final_arr_min ??
+        (tailSegs.length ? tailSegs[tailSegs.length - 1].b : Math.round(fb.expected_final_arr_min));
+      const expArrM = Math.round(fb.expected_final_arr_min);
+      const slip = schedArrM - planSchedArr;
+      const slipTxt =
+        slip < 0 ? `${Math.abs(slip)}m earlier` : slip === 0 ? 'Same arrival' : `+${slip}m later`;
+      const headway = Math.max(0, fbEffDep - missTrainDep);
+      const baseSub = fb.is_recovery_fallback
+        ? `If ${fmtTime(fb.missed_dep_min ?? missTrainDep)} recovers`
+        : isCancelFb
+        ? 'If plan canceled'
+        : minD >= 10
+        ? `If ≥+${minD}m late`
+        : `${headway}m later`;
+      const subTxt = fb.is_crowded_fallback ? `${baseSub} · Crowded fallback risk` : baseSub;
+      const expNote = Math.abs(expArrM - schedArrM) >= 2 ? `, ~${fmtTime(expArrM)} exp.` : '';
+      scens.push({
+        id: `T${ti}F${origFi}`,
+        title: fb.is_delayed_earlier_catch
+          ? `${fb.next_route_short} ~${fmtTime(fbEffDep)}`
+          : `${fb.next_route_short} ${fmtTime(fb.next_dep_min)}`,
+        sub: subTxt,
+        probVal: jp,
+        prob: jp > 0 && jp < 0.005 ? '<1%' : pct(jp),
+        arrMin: schedArrM,
+        expArrMin: Math.abs(expArrM - schedArrM) >= 2 ? expArrM : undefined,
+        totalDurMin: Math.max(1, schedArrM - planEffDep),
+        delta: slipTxt,
+        isRare: jp < 0.05,
+        branchMin: prevArr,
+        keepPrefix: ti + 1,
+        impact: `${pct(jp)} overall (${pct(condP)} if aboard ${incLeg.route_short}): ${
+          fb.is_recovery_fallback
+            ? `if ${fb.missed_route_short || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)} recovers`
+            : isCancelFb
+            ? `if ${fb.missed_route_short || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)} canceled`
+            : `miss ${fb.missed_route_short || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)}`
+        } at ${shortHubName(tn.station_name)} → ${tailSegs.map((s) => `${s.t} ${fmtTime(s.a)}`).join(' → ')} (${fmtTime(schedArrM)}${expNote})`,
+        segs: [...prefixSegs, ...tailSegs],
+        waits,
+        delayExt: fb.is_recovery_fallback || isCancelFb ? undefined : { a: prevArr, b: trigArr, minDelay: minD, missedCuts },
+      });
+    });
+  });
+
+  return scens;
+}
+
+function fbFirstDep(a?: number, b?: number): number {
+  return a ?? b ?? 0;
+}
+
+export interface PruneWitness {
+  witness: ResilientItinerary;
+  reason: 'overtaken' | 'slower';
+}
+
+/**
+ * Deduplicate stop-skipping canceled itinerary variants that collide on the same ID
+ * (and drop canceled variants whose ID matches an active runnable itinerary).
+ */
+export function deduplicateItineraries(itins: ResilientItinerary[]): ResilientItinerary[] {
+  if (itins.length <= 1) return itins;
+  const activeIds = new Set<string>();
+  for (const it of itins) {
+    if (!it.is_canceled) activeIds.add(it.id);
+  }
+  const seenActive = new Set<string>();
+  const seenCanceled = new Set<string>();
+  const out: ResilientItinerary[] = [];
+  for (const it of itins) {
+    if (!it.is_canceled) {
+      if (!seenActive.has(it.id)) {
+        seenActive.add(it.id);
+        out.push(it);
+      }
+    } else if (!activeIds.has(it.id) && !seenCanceled.has(it.id)) {
+      seenCanceled.add(it.id);
+      out.push(it);
+    }
+  }
+  return out;
+}
+
+export function pruneSlowerConnections(
+  allItins: ResilientItinerary[],
+  opts: { bestTradeoffId?: string | null; deadlineMin?: number | null } = {}
+): { kept: ResilientItinerary[]; hiddenBy: Map<string, PruneWitness> } {
+  const hiddenBy = new Map<string, PruneWitness>();
+  if (!allItins.length) return { kept: [], hiddenBy };
+
+  const activeItins = allItins.filter((x) => !x.is_canceled);
+  const canceledItins = allItins.filter((x) => x.is_canceled);
+  if (!activeItins.length) {
+    return { kept: [...canceledItins], hiddenBy };
+  }
+
+  const dlActive =
+    opts.deadlineMin != null && activeItins.some((x) => (x.metrics.prob_arrive_by_deadline ?? 0) >= 0.05);
+
+  const okProb = (x: ResilientItinerary) => (x.transfers === 0 ? 1.0 : x.metrics.prob_no_missed_transfer);
+
+  // Reverse chronological order guarantees every pruned candidate has an already-kept witness departing at or after it
+  const desc = [...activeItins].sort(
+    (a, b) =>
+      b.dep_min - a.dep_min ||
+      a.metrics.expected_arr_min - b.metrics.expected_arr_min ||
+      a.scheduled_arr_min - b.scheduled_arr_min ||
+      a.metrics.cvar90_arr_min - b.metrics.cvar90_arr_min ||
+      a.transfers - b.transfers ||
+      a.id.localeCompare(b.id)
+  );
+
+  const keptDesc: ResilientItinerary[] = [];
+
+  for (const a of desc) {
+    let pruned: PruneWitness | null = null;
+    const pOkA = okProb(a);
+    const pDlA = a.metrics.prob_arrive_by_deadline ?? 0;
+    const aCatchable =
+      pOkA >= 0.05 ||
+      (a.transfer_nodes.length > 0 &&
+        !a.legs.some((l) => l.live_canceled || l.p_cancel >= 0.95) &&
+        a.transfer_nodes.every((tn, idx) => {
+          const leg = a.legs[idx];
+          const effBuf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
+          const floorWalk = tn.floor_walk_min ?? tn.min_transfer_min;
+          const liveD = Math.max(0, leg?.live_delay_min ?? 0);
+          const extraShift = Math.max(0, (leg?.expected_arr_delay_min ?? 0) - liveD);
+          return effBuf >= floorWalk && effBuf - extraShift >= -3;
+        }));
+
+    for (const b of keptDesc) {
+      const depDiff = b.dep_min - a.dep_min;
+      if (depDiff < 0) continue;
+
+      const arrSchedDiff = itinEffArr(b) - itinEffArr(a);
+      const arrExpDiff = b.metrics.expected_arr_min - a.metrics.expected_arr_min;
+      const arrCvarDiff = b.metrics.cvar90_arr_min - a.metrics.cvar90_arr_min;
+      const pOkB = okProb(b);
+      const okGain = pOkA - pOkB;
+      const durSchedExtra = itinEffDur(a) - itinEffDur(b);
+
+      // Guard 0: Arrive-by deadline protection
+      if (dlActive && pDlA >= 0.1 && pDlA - (b.metrics.prob_arrive_by_deadline ?? 0) >= 0.05) {
+        continue;
+      }
+
+      // Check 1: Strict / Stochastic overtake (no backup exemption)
+      const sameMinDup =
+        depDiff === 0 && arrSchedDiff <= 2 && arrExpDiff <= 2 && arrCvarDiff <= 5 && okGain < 0.1;
+      const blockStochOvertake =
+        (arrSchedDiff >= 15 && aCatchable) ||
+        (b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch);
+      const stochOvertake =
+        !blockStochOvertake &&
+        depDiff > 0 &&
+        arrExpDiff <= 2 &&
+        arrCvarDiff <= 5 &&
+        okGain <= 0.03;
+      if (sameMinDup || stochOvertake) {
+        pruned = { witness: b, reason: 'overtaken' };
+        break;
+      }
+
+      // Protect global best trade-off from heuristic cutoffs
+      if (a.id === opts.bestTradeoffId) continue;
+
+      const maxBackupLead = Math.min(45, Math.max(30, 0.25 * b.metrics.expected_duration_min));
+      const isDirectAdvantage = a.transfers === 0 && b.transfers >= 1 && depDiff <= 20;
+      const isResilientBackup =
+        depDiff <= maxBackupLead &&
+        (okGain >= 0.15 ||
+          arrCvarDiff >= 15 ||
+          arrExpDiff >= 10 ||
+          isDirectAdvantage ||
+          (b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch) ||
+          (okGain >= 0.05 && arrExpDiff >= 3) ||
+          (b.has_delayed_earlier_catch && (okGain >= 0.05 || arrExpDiff >= 5)));
+
+      // Check 2: Scheduled arrival-wave overtake
+      const nearArrTol = depDiff >= 15 ? 5 : 0;
+      if (depDiff > 0 && arrSchedDiff <= nearArrTol && !isResilientBackup) {
+        pruned = { witness: b, reason: 'overtaken' };
+        break;
+      }
+
+      // Check 3: Excessively slow non-overtaken detour
+      const minSlowExtra = Math.max(25, Math.min(45, 0.2 * itinEffDur(b)));
+      const maxSmallArrGain = Math.min(30, 0.35 * depDiff);
+      if (
+        depDiff > 0 &&
+        arrSchedDiff > nearArrTol &&
+        durSchedExtra >= minSlowExtra &&
+        arrSchedDiff <= maxSmallArrGain &&
+        arrExpDiff <= maxSmallArrGain &&
+        !isResilientBackup
+      ) {
+        pruned = { witness: b, reason: 'slower' };
+        break;
+      }
+    }
+
+    if (pruned) {
+      hiddenBy.set(a.id, pruned);
+    } else {
+      keptDesc.push(a);
+    }
+  }
+
+  const kept = [...keptDesc.reverse(), ...canceledItins].sort(
+    (a, b) =>
+      a.dep_min - b.dep_min ||
+      Number(Boolean(a.is_canceled)) - Number(Boolean(b.is_canceled)) ||
+      a.scheduled_arr_min - b.scheduled_arr_min
+  );
+  return { kept, hiddenBy };
+}
+
+export interface CurvePoint {
+  x: number;
+  y: number; // normalized 0..1
+}
+
+export interface ArrivalLobeZone {
+  peakIdx: number;
+  peak: ArrivalPeak;
+  startMin: number;
+  endMin: number;
+  crestMin: number;
+  crestY: number; // normalized 0..1
+  tone: string;
+  outOfRange: boolean;
+}
+
+export interface ArrivalDensityCurve {
+  xMin: number;
+  xMax: number;
+  points: CurvePoint[];
+  lobes: ArrivalLobeZone[];
+  ticks: number[];
+  tailProb: number;
+}
+
+/**
+ * Build a smooth continuous multimodal density curve on a true linear clock-time axis
+ * using boundary-reflected Gaussian KDE over the 2-minute Monte Carlo arrival_density bins.
+ */
+export function buildArrivalDensityCurve(
+  density: ArrivalDensity | undefined,
+  peaks: ArrivalPeak[],
+  scheduledArrMin: number,
+  p90ArrMin: number,
+  deadlineMin?: number | null
+): ArrivalDensityCurve | null {
+  const hasBins = Boolean(density && density.bins && density.bins.length > 0 && density.step_min > 0);
+  if (!hasBins && !peaks.length) return null;
+
+  let loBound: number;
+  let dataEnd: number;
+  let tailProb = 0;
+
+  if (hasBins && density) {
+    loBound = Math.min(density.start_min, scheduledArrMin);
+    let lastNz = 0;
+    for (let i = density.bins.length - 1; i >= 0; i--) {
+      if (density.bins[i] > 0) {
+        lastNz = i;
+        break;
+      }
+    }
+    dataEnd = density.start_min + (lastNz + 1) * density.step_min;
+    tailProb = density.tail_prob || 0;
+  } else {
+    loBound = Math.min(scheduledArrMin, ...peaks.map((p) => p.min_arr_min ?? p.arr_min));
+    dataEnd = Math.max(scheduledArrMin + 12, ...peaks.map((p) => p.max_arr_min ?? p.arr_min + 8));
+  }
+
+  const xMin = loBound;
+  let xMax = Math.max(xMin + 24, dataEnd + 6, Math.min(dataEnd + 36, p90ArrMin + 4));
+  if (deadlineMin != null && deadlineMin >= xMin - 6 && deadlineMin <= dataEnd + 45) {
+    xMax = Math.max(xMax, deadlineMin + 4);
+  }
+  const span = Math.max(24, xMax - xMin);
+  const h = Math.max(1.8, Math.min(4.2, span * 0.032));
+  const inv2h2 = 1 / (2 * h * h);
+
+  const nSamples = 96;
+  const xs: number[] = [];
+  const rawYs: number[] = [];
+
+  for (let i = 0; i <= nSamples; i++) {
+    const t = xMin + (span * i) / nSamples;
+    xs.push(t);
+    let val = 0;
+    if (hasBins && density) {
+      const bins = density.bins;
+      const step = density.step_min;
+      const start = density.start_min;
+      for (let k = 0; k < bins.length; k++) {
+        const cnt = bins[k];
+        if (cnt <= 0) continue;
+        const c = start + (k + 0.5) * step;
+        const d1 = t - c;
+        const d2 = t - (2 * loBound - c);
+        val += cnt * (Math.exp(-d1 * d1 * inv2h2) + Math.exp(-d2 * d2 * inv2h2));
+      }
+    } else {
+      for (const pk of peaks) {
+        const c = pk.arr_min;
+        const d1 = t - c;
+        const d2 = t - (2 * loBound - c);
+        val += pk.prob * (Math.exp(-d1 * d1 * inv2h2) + Math.exp(-d2 * d2 * inv2h2));
+      }
+    }
+    rawYs.push(val);
+  }
+
+  const maxY = Math.max(1e-9, ...rawYs);
+  const points: CurvePoint[] = xs.map((x, i) => ({ x, y: rawYs[i] / maxY }));
+
+  const evalIdx = (t: number) => Math.max(0, Math.min(nSamples, Math.round(((t - xMin) / span) * nSamples)));
+
+  // Partition visible peaks into contiguous non-overlapping clip zones separated at natural density valleys
+  const visibleEntries: Array<{ peakIdx: number; peak: ArrivalPeak }> = [];
+  const outOfRangeEntries: Array<{ peakIdx: number; peak: ArrivalPeak }> = [];
+  peaks.forEach((pk, pi) => {
+    const pkStart = pk.min_arr_min ?? pk.arr_min;
+    if (pk.is_tail && pkStart >= xMax - 1 && pk.arr_min > xMax) {
+      outOfRangeEntries.push({ peakIdx: pi, peak: pk });
+    } else {
+      visibleEntries.push({ peakIdx: pi, peak: pk });
+    }
+  });
+  visibleEntries.sort((a, b) => a.peak.arr_min - b.peak.arr_min);
+
+  const splits: number[] = [];
+  for (let i = 0; i + 1 < visibleEntries.length; i++) {
+    const a = visibleEntries[i].peak;
+    const b = visibleEntries[i + 1].peak;
+    const loS = Math.max(xMin, Math.min(a.arr_min, b.arr_min));
+    const hiS = Math.min(xMax, Math.max(a.arr_min, b.arr_min));
+    if (hiS - loS <= 2) {
+      splits.push((loS + hiS) / 2);
+      continue;
+    }
+    // Prefer searching for the density valley near the gap between a.max_arr_min and b.min_arr_min
+    const gapLo = Math.max(loS + 1, Math.min(hiS - 1, (a.max_arr_min ?? a.arr_min) - 3));
+    const gapHi = Math.min(hiS - 1, Math.max(gapLo, (b.min_arr_min ?? b.arr_min) + 3));
+    const i0 = evalIdx(gapLo);
+    const i1 = evalIdx(gapHi);
+    let minIdx = Math.floor((i0 + i1) / 2);
+    let minVal = Infinity;
+    for (let idx = i0; idx <= i1; idx++) {
+      if (points[idx].y < minVal) {
+        minVal = points[idx].y;
+        minIdx = idx;
+      }
+    }
+    splits.push(points[minIdx].x);
+  }
+
+  const lobes: ArrivalLobeZone[] = visibleEntries.map(({ peakIdx, peak }, vi) => {
+    const startMin = vi === 0 ? xMin : splits[vi - 1];
+    const endMin = vi === visibleEntries.length - 1 ? xMax : splits[vi];
+    const i0 = evalIdx(startMin);
+    const i1 = Math.max(i0, evalIdx(endMin));
+    // Prefer a genuine interior local maximum (or left chart boundary for the first lobe)
+    // so a lobe on the rising shoulder of a larger neighbor places its callout over its own center
+    // rather than piling onto the shared valley/border.
+    let crestIdx = -1;
+    let crestY = -1;
+    for (let idx = i0; idx <= i1; idx++) {
+      const y = points[idx].y;
+      const isLeftOk = idx === 0 || y >= points[idx - 1].y - 1e-6;
+      const isRightOk = idx === nSamples || y >= points[idx + 1].y - 1e-6;
+      const isInteriorPeak = idx > i0 && idx < i1 && isLeftOk && isRightOk;
+      const isOuterEdgePeak = (vi === 0 && idx === i0 && isRightOk) || (vi === visibleEntries.length - 1 && idx === i1 && isLeftOk);
+      if ((isInteriorPeak || isOuterEdgePeak) && y > crestY) {
+        crestY = y;
+        crestIdx = idx;
+      }
+    }
+    if (crestIdx < 0) {
+      const margin = (endMin - startMin) * 0.2;
+      const clampedArr = Math.max(startMin + margin, Math.min(endMin - margin, peak.arr_min));
+      crestIdx = Math.max(i0, Math.min(i1, evalIdx(clampedArr)));
+      crestY = points[crestIdx]?.y ?? 0;
+    }
+    const tone = peak.is_plan_a ? 'var(--good)' : peak.is_tail || vi >= 2 ? 'var(--bad)' : 'var(--mid)';
+    return {
+      peakIdx,
+      peak,
+      startMin,
+      endMin,
+      crestMin: points[crestIdx].x,
+      crestY: Math.max(0, crestY),
+      tone,
+      outOfRange: false,
+    };
+  });
+
+  outOfRangeEntries.forEach(({ peakIdx, peak }) => {
+    lobes.push({
+      peakIdx,
+      peak,
+      startMin: xMax,
+      endMin: xMax,
+      crestMin: xMax,
+      crestY: 0,
+      tone: 'var(--bad)',
+      outOfRange: true,
+    });
+  });
+
+  // Clean linear clock-time ticks (4-5 ticks)
+  const tickStep = span <= 35 ? 10 : span <= 65 ? 15 : span <= 95 ? 20 : span <= 150 ? 30 : 60;
+  const firstTick = Math.ceil(xMin / tickStep) * tickStep;
+  const ticks: number[] = [];
+  for (let t = firstTick; t <= xMax + 0.01; t += tickStep) {
+    ticks.push(t);
+  }
+  if (!ticks.length || ticks[0] - xMin > tickStep * 0.65) {
+    ticks.unshift(Math.round(xMin));
+  }
+
+  return { xMin, xMax, points, lobes, ticks, tailProb };
+}
+
+export interface DelayPdfZone {
+  outcomeIdx: number;
+  startMin: number;
+  endMin: number;
+  tone: string;
+}
+
+export interface DelayPdfCurve {
+  maxX: number;
+  points: CurvePoint[];
+  zones: DelayPdfZone[];
+  ticks: number[];
+  tailProb: number;
+}
+
+const DEFAULT_DELAY_BIN_UPPER = [0, 1, 2, 4, 6, 9, 13, 18, 25, 35, 50, 70, 95, 130, 10000];
+
+/**
+ * Reconstruct a smooth, non-negative continuous delay PDF from the 15-bin empirical PMF
+ * via Fritsch-Carlson monotone cubic Hermite (PCHIP) spline differentiation of the CDF.
+ */
+export function buildDelayPdfCurve(
+  pmf15: number[] | undefined,
+  binUpper: number[] | undefined,
+  maxCatch: number,
+  fallbacks: FallbackOption[] = [],
+  liveObs?: number | null
+): DelayPdfCurve | null {
+  if (!pmf15 || pmf15.length < 15) return null;
+  const upper = binUpper && binUpper.length >= 15 ? binUpper : DEFAULT_DELAY_BIN_UPPER;
+
+  // Build 16 empirical CDF knots: bin 0 (<=0m) collects censored early/on-time mass (-inf, 0.5].
+  // When bin 0 is an on-time mode (>=25% mass), give it a realistic 2-min on-time band [-1.5, 0.5].
+  // When bin 0 is merely the left-censored tail of a delayed train (<25% mass), match the
+  // adjacent bin-1 density so PCHIP never produces an artificial upturn/spike at x = 0.
+  const p0 = Math.max(0, pmf15[0] || 0);
+  const p1 = Math.max(0, pmf15[1] || 0);
+  const bin0Width =
+    p0 > 1e-6 && p0 < 0.25 && p1 > 1e-6 ? Math.max(2.0, Math.min(12.0, p0 / p1)) : 2.0;
+  const xs: number[] = [upper[0] + 0.5 - bin0Width];
+  for (let i = 0; i < 14; i++) {
+    xs.push(upper[i] + 0.5);
+  }
+  xs.push(190);
+
+  const rawCdf: number[] = [0];
+  let acc = 0;
+  for (let i = 0; i < 15; i++) {
+    acc += Math.max(0, pmf15[i] || 0);
+    rawCdf.push(acc);
+  }
+  const total = rawCdf[15] > 1e-9 ? rawCdf[15] : 1;
+  const Fs = rawCdf.map((v) => Math.min(1, v / total));
+  Fs[15] = 1;
+
+  // Fritsch-Carlson / Fritsch-Butland monotone PCHIP derivatives d[0..15]
+  const m = xs.length; // 16
+  const h: number[] = [];
+  const delta: number[] = [];
+  for (let k = 0; k < m - 1; k++) {
+    const hk = xs[k + 1] - xs[k];
+    h.push(hk);
+    delta.push(Math.max(0, (Fs[k + 1] - Fs[k]) / hk));
+  }
+
+  const d: number[] = new Array(m).fill(0);
+  for (let k = 1; k < m - 1; k++) {
+    if (delta[k - 1] <= 1e-12 || delta[k] <= 1e-12) {
+      d[k] = 0;
+    } else {
+      const w1 = 2 * h[k] + h[k - 1];
+      const w2 = h[k] + 2 * h[k - 1];
+      d[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k]);
+    }
+  }
+  // Flat left endpoint slope (no 3-point overshoot on left-censored <=0m bin)
+  d[0] = delta[0];
+  if (delta[m - 2] > 1e-12) {
+    const dn = ((2 * h[m - 2] + h[m - 3]) * delta[m - 2] - h[m - 2] * delta[m - 3]) / (h[m - 2] + h[m - 3]);
+    d[m - 1] = Math.max(0, Math.min(3 * delta[m - 2], dn));
+  }
+
+  const evalPdfAndCdf = (x: number): { pdf: number; cdf: number } => {
+    if (x <= xs[0]) return { pdf: 0, cdf: 0 };
+    if (x >= xs[m - 1]) return { pdf: 0, cdf: 1 };
+    let k = 0;
+    while (k + 1 < m - 1 && x > xs[k + 1]) k++;
+    const hk = h[k];
+    const t = Math.max(0, Math.min(1, (x - xs[k]) / hk));
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const pdf = Math.max(
+      0,
+      6 * t * (1 - t) * delta[k] + (3 * t2 - 4 * t + 1) * d[k] + (3 * t2 - 2 * t) * d[k + 1]
+    );
+    const h00 = 2 * t3 - 3 * t2 + 1;
+    const h10 = t3 - 2 * t2 + t;
+    const h01 = -2 * t3 + 3 * t2;
+    const h11 = t3 - t2;
+    const cdf = Math.max(0, Math.min(1, h00 * Fs[k] + h10 * hk * d[k] + h01 * Fs[k + 1] + h11 * hk * d[k + 1]));
+    return { pdf, cdf };
+  };
+
+  // Estimate 50th and 96th percentile delays to pick a well-proportioned linear x-axis maxX
+  let q50 = 0;
+  let q96 = 25;
+  for (let k = 0; k < m - 1; k++) {
+    if (Fs[k + 1] >= 0.5 && q50 === 0) {
+      const frac = Fs[k + 1] > Fs[k] ? (0.5 - Fs[k]) / (Fs[k + 1] - Fs[k]) : 0;
+      q50 = Math.max(0, xs[k] + frac * h[k]);
+    }
+    if (Fs[k + 1] >= 0.96) {
+      const frac = Fs[k + 1] > Fs[k] ? (0.96 - Fs[k]) / (Fs[k + 1] - Fs[k]) : 0;
+      q96 = Math.max(0, xs[k] + frac * h[k]);
+      break;
+    }
+  }
+  const fb0Max = fallbacks[0]?.max_trigger_delay_min;
+  const allowWideAxis = q50 > 45 || (liveObs != null && liveObs > 60) || maxCatch > 75;
+  const capLim = allowWideAxis ? 145 : 82;
+  let rawMax = Math.max(20, maxCatch + 10, Math.min(q96 + 8, capLim));
+  if (allowWideAxis && liveObs != null && liveObs > 0) {
+    rawMax = Math.max(rawMax, Math.min(liveObs + 15, 145));
+  }
+  if (fb0Max != null && fb0Max > maxCatch && fb0Max < 75) {
+    rawMax = Math.max(rawMax, Math.min(fb0Max + 8, capLim));
+  }
+  const niceCaps = allowWideAxis ? [20, 30, 40, 45, 60, 75, 90, 120, 150] : [20, 30, 40, 45, 60, 75, 90];
+  const maxX = niceCaps.find((c) => c >= rawMax) ?? niceCaps[niceCaps.length - 1];
+
+  const nSamples = 96;
+  const rawPoints: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i <= nSamples; i++) {
+    const x = (maxX * i) / nSamples;
+    rawPoints.push({ x, y: evalPdfAndCdf(x).pdf });
+  }
+  const maxY = Math.max(1e-9, ...rawPoints.map((p) => p.y));
+  const points: CurvePoint[] = rawPoints.map((p) => ({ x: p.x, y: p.y / maxY }));
+  const tailProb = Math.max(0, 1 - evalPdfAndCdf(maxX).cdf);
+
+  // Build exact cutoff clip zones aligned with Puf +Xm and non-recovery fallback max_trigger_delay_min
+  const zones: DelayPdfZone[] = [];
+  const cut0 = Math.min(maxX, maxCatch <= 0 ? 0.5 : maxCatch);
+  zones.push({ outcomeIdx: 0, startMin: 0, endMin: cut0, tone: 'var(--good)' });
+
+  const spatialFbs = fallbacks
+    .map((fb, fi) => ({ fb, fi }))
+    .filter(({ fb }) => fb.max_trigger_delay_min == null || fb.max_trigger_delay_min > cut0);
+  let cursor = cut0;
+  if (spatialFbs.length > 0) {
+    spatialFbs.forEach(({ fb, fi }, sIdx) => {
+      if (cursor >= maxX) return;
+      const isLast = sIdx === spatialFbs.length - 1;
+      const fbUpper = fb.max_trigger_delay_min != null ? Math.min(maxX, fb.max_trigger_delay_min) : maxX;
+      const zEnd = isLast ? maxX : Math.max(cursor, fbUpper);
+      if (zEnd > cursor) {
+        zones.push({
+          outcomeIdx: fi + 1,
+          startMin: cursor,
+          endMin: zEnd,
+          tone: sIdx === 0 ? 'var(--mid)' : 'var(--bad)',
+        });
+        cursor = zEnd;
+      }
+    });
+  }
+  if (cursor < maxX) {
+    zones.push({
+      outcomeIdx: Math.max(1, fallbacks.length),
+      startMin: cursor,
+      endMin: maxX,
+      tone: spatialFbs.length <= 1 ? 'var(--mid)' : 'var(--bad)',
+    });
+  }
+
+  const tickStep = maxX <= 20 ? 5 : maxX <= 40 ? 10 : maxX <= 60 ? 15 : maxX <= 90 ? 20 : 30;
+  const ticks: number[] = [];
+  for (let t = 0; t <= maxX; t += tickStep) {
+    ticks.push(t);
+  }
+  if (ticks[ticks.length - 1] !== maxX && maxX - ticks[ticks.length - 1] >= tickStep * 0.6) {
+    ticks.push(maxX);
+  }
+
+  return { maxX, points, zones, ticks, tailProb };
+}

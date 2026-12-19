@@ -1,0 +1,44 @@
+Resilient Transit Router — Third-Party Notices & Non-Affiliation Disclaimer
+
+This project is an independent open-source project. It is NOT affiliated with,
+endorsed by, or sponsored by Deutsche Bahn AG, DB InfraGO AG, DELFI e.V.,
+Trainline, or any transit operator. Product names such as ICE, IC, RE, RB, S,
+Flexpreis, Sparpreis, Zugbindung, BahnCard, and Deutschlandticket are used
+solely for descriptive purposes and remain the trademarks of their respective
+owners.
+
+Code vs. Data Licensing
+-----------------------
+The original source code in this repository is licensed under the MIT License
+(see `LICENSE`). Committed reference data files under `data/` and external
+data sources referenced by scripts remain subject to their respective upstream
+licenses. See `DATA_LICENSES.md` for the full source matrix.
+
+Key Third-Party Attributions
+----------------------------
+- DELFI e.V. / gtfs.de (static GTFS `fv_free.zip`, `rv_free.zip`):
+  Licensed under CC BY 4.0. Source: https://download.gtfs.de/
+- DELFI e.V. / realtime.gtfs.de (`realtime-free.pb`):
+  Licensed under CC BY-SA 4.0. Source: https://realtime.gtfs.de/
+  (Share-Alike applies to redistributed adapted material.)
+- piebro/deutsche-bahn-data (DB Timetables API v1 / DB IRIS archive):
+  Licensed under CC BY 4.0. Attribution: piebro/deutsche-bahn-data and
+  Deutsche Bahn AG. Source: https://huggingface.co/datasets/piebro/deutsche-bahn-data
+- trainline-eu/stations (`stations.csv`, used to generate
+  `data/cross_border_stations.json`):
+  Licensed under ODbL v1.0. Source: https://github.com/trainline-eu/stations
+  (`data/cross_border_stations.json` is made available under ODbL v1.0.)
+- Bahn-Vorhersage / Mobilithek (2024/2025 historical archives, training only):
+  Licensed under ODbL v1.0. Credits: Bahn-Vorhersage, Deutsche Bahn,
+  Trainline, DELFI.
+- OpenStreetMap contributors (`data/hub_platforms.json` station geometry
+  metadata): Licensed under ODbL v1.0. © OpenStreetMap contributors.
+- Deutscher Wetterdienst (DWD) / Bright Sky:
+  Licensed under GeoNutzV / CC BY 4.0.
+  Source: https://opendata.dwd.de/ & https://api.brightsky.dev/
+- Deutsche Bahn AG — Timetables API v1 (`timetables/v1/fchg`):
+  Licensed under CC BY 4.0 + DB API Marketplace Terms of Use.
+- Deutsche Bahn AG — OpenBoards API (`open-boards/v1`):
+  Optional, disabled unless credentials are configured. Governed by DB API
+  Marketplace Terms and Web Bahnhofstafel Terms (non-commercial restriction
+  without written permission from Deutsche Bahn).

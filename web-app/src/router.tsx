@@ -1,0 +1,263 @@
+import {
+  Link,
+  Outlet,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  useMatchRoute,
+} from '@tanstack/react-router';
+import { useEffect, useRef, useState } from 'react';
+import { RouteDataProvider, useRouteData } from './context/RouteDataContext';
+import { IconBolt } from './components/Icons';
+import { ConnectionDetailRoute } from './routes/ConnectionDetailRoute';
+import { HotspotsPage } from './routes/HotspotsPage';
+import { PlannerPage } from './routes/PlannerPage';
+import { TripTrajectoryRoute } from './routes/TripTrajectoryRoute';
+import type { PlannerSearch, SortMode, StylePreset, TicketMode, TimeMode, WalkPace } from './types';
+import { DEFAULT_FROM, DEFAULT_TO } from './utils';
+
+function formatFeedAge(feedTs?: number): string {
+  if (!feedTs) return '';
+  const ageSec = Math.max(0, Math.round(Date.now() / 1000 - feedTs));
+  if (ageSec < 90) return 'just now';
+  if (ageSec < 3600) return `${Math.round(ageSec / 60)}m ago`;
+  return `${Math.round(ageSec / 3600)}h ago`;
+}
+
+function formatFeedSource(src?: string): string {
+  if (!src) return '';
+  if (src === 'live:realtime.gtfs.de') return 'GTFS-RT feed';
+  if (src.startsWith('live:')) return src.slice(5);
+  return src;
+}
+
+function RootLayout() {
+  const { live, refreshRt, clearSim, simOverrides } = useRouteData();
+  const [rtOpen, setRtOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const liveWrapRef = useRef<HTMLDivElement>(null);
+  const matchRoute = useMatchRoute();
+  const isHotspots = Boolean(matchRoute({ to: '/hotspots' }));
+
+  const sims = Math.max(live?.simulated_trip_ids?.length || 0, Object.keys(simOverrides).length);
+  const matched = live?.matched_trips || 0;
+  const delayed = live?.delayed_trips || 0;
+  const ageTxt = formatFeedAge(live?.feed_timestamp);
+
+  useEffect(() => {
+    if (!rtOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (liveWrapRef.current && !liveWrapRef.current.contains(e.target as Node)) {
+        setRtOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRtOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [rtOpen]);
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="container topbar-inner">
+          <div className="brand-nav">
+            <Link to="/" className="brand-link" aria-label="Resilient Rail home">
+              <span className="brand-mark" aria-hidden="true">
+                <IconBolt size={18} />
+              </span>
+              <strong className="brand-text">Resilient Rail</strong>
+            </Link>
+            <nav className="top-nav" aria-label="Primary">
+              <Link
+                to="/"
+                className={`nav-link ${!isHotspots ? 'active' : ''}`}
+                aria-current={!isHotspots ? 'page' : undefined}
+              >
+                Planner
+              </Link>
+              <Link
+                to="/hotspots"
+                className={`nav-link ${isHotspots ? 'active' : ''}`}
+                aria-current={isHotspots ? 'page' : undefined}
+              >
+                Hotspots
+              </Link>
+            </nav>
+          </div>
+
+          <div className="live-wrap" ref={liveWrapRef}>
+            <button
+              type="button"
+              id="live-badge"
+              className={`live-pill md-assist-chip ${sims > 0 ? 'live-sim' : matched > 0 ? 'live-ok' : ''}`}
+              aria-expanded={rtOpen}
+              onClick={() => setRtOpen((v) => !v)}
+            >
+              <span className="live-dot" aria-hidden="true" />
+              <span className="live-label-full">
+                {sims > 0 ? `Sim (${sims})` : matched > 0 ? `${delayed.toLocaleString()} delayed` : 'Offline'}
+              </span>
+              <span className="live-label-short">
+                {sims > 0 ? `Sim ${sims}` : matched > 0 ? 'Live' : 'Offline'}
+              </span>
+            </button>
+
+            {rtOpen && (
+              <div className="live-popover" role="dialog" aria-label="Real-time feed status">
+                <div className="muted">
+                  {matched.toLocaleString()} trips · {delayed.toLocaleString()} delayed
+                  {ageTxt ? ` · ${ageTxt}` : ''}
+                  {live?.last_refresh_source ? ` · ${formatFeedSource(live.last_refresh_source)}` : ''}
+                </div>
+                <div className="live-popover-actions">
+                  <button
+                    type="button"
+                    id="refresh-rt-btn"
+                    className="btn btn-tonal btn-sm"
+                    disabled={refreshing}
+                    onClick={async () => {
+                      setRefreshing(true);
+                      try {
+                        await refreshRt();
+                      } finally {
+                        setRefreshing(false);
+                      }
+                    }}
+                  >
+                    {refreshing ? 'Refreshing…' : 'Refresh feed'}
+                  </button>
+                  {sims > 0 && (
+                    <button
+                      type="button"
+                      id="clear-sim-btn"
+                      className="btn btn-danger-outline btn-sm"
+                      onClick={() => clearSim()}
+                    >
+                      Clear sim
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="container main-content">
+        <Outlet />
+      </main>
+    </div>
+  );
+}
+
+const rootRoute = createRootRoute({
+  component: () => (
+    <RouteDataProvider>
+      <RootLayout />
+    </RouteDataProvider>
+  ),
+});
+
+function validatePlannerSearch(raw: Record<string, unknown>): PlannerSearch {
+  const str = (k: string) => (typeof raw[k] === 'string' && raw[k] ? (raw[k] as string) : undefined);
+  const num = (k: string) => {
+    const v = Number(raw[k]);
+    return raw[k] != null && raw[k] !== '' && Number.isFinite(v) ? v : undefined;
+  };
+  const bool = (k: string) =>
+    raw[k] === true || raw[k] === 'true' ? true : raw[k] === false || raw[k] === 'false' ? false : undefined;
+
+  const tm = str('timeMode');
+  const mode = str('mode');
+  const style = str('style');
+  const sort = str('sort');
+  const paceRaw = str('pace');
+  const walkNum = num('walk');
+  const pace: WalkPace | undefined =
+    paceRaw === 'fast' || paceRaw === 'normal' || paceRaw === 'relaxed3' || paceRaw === 'relaxed5'
+      ? paceRaw
+      : walkNum != null && walkNum < 0
+      ? 'fast'
+      : walkNum != null && walkNum >= 5
+      ? 'relaxed5'
+      : walkNum != null && walkNum > 0
+      ? 'relaxed3'
+      : undefined;
+
+  return {
+    from: str('from') || DEFAULT_FROM,
+    to: str('to') || DEFAULT_TO,
+    date: str('date'),
+    time: str('time'),
+    timeMode: tm === 'arr' ? ('arr' as TimeMode) : undefined,
+    mode: mode === 'sparpreis' || mode === 'regional' || mode === 'flex' ? (mode as TicketMode) : undefined,
+    transfers: num('transfers'),
+    walk: walkNum,
+    pace,
+    style: style === 'fast' || style === 'balanced' || style === 'safe' ? (style as StylePreset) : undefined,
+    theta: num('theta'),
+    miss: num('miss'),
+    sort: sort === 'best' ? ('best' as SortMode) : undefined,
+    pareto: bool('pareto'),
+    fastest: bool('fastest'),
+    chart: bool('chart'),
+    shadows: bool('shadows'),
+    winStart: num('winStart'),
+    winSpan: num('winSpan'),
+    sim: str('sim'),
+  };
+}
+
+export const plannerLayoutRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  id: '_planner',
+  validateSearch: validatePlannerSearch,
+  component: PlannerPage,
+});
+
+export const plannerIndexRoute = createRoute({
+  getParentRoute: () => plannerLayoutRoute,
+  path: '/',
+  component: () => null,
+});
+
+export const connectionRoute = createRoute({
+  getParentRoute: () => plannerLayoutRoute,
+  path: 'connection/$depId',
+  component: ConnectionDetailRoute,
+});
+
+export const tripRoute = createRoute({
+  getParentRoute: () => connectionRoute,
+  path: 'trip/$tripId',
+  component: TripTrajectoryRoute,
+});
+
+export const hotspotsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/hotspots',
+  component: HotspotsPage,
+});
+
+const routeTree = rootRoute.addChildren([
+  plannerLayoutRoute.addChildren([plannerIndexRoute, connectionRoute.addChildren([tripRoute])]),
+  hotspotsRoute,
+]);
+
+export const router = createRouter({
+  routeTree,
+  defaultPreload: 'intent',
+  scrollRestoration: true,
+});
+
+declare module '@tanstack/react-router' {
+  interface Register {
+    router: typeof router;
+  }
+}

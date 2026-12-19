@@ -1,0 +1,40 @@
+# Multi-stage build for the Rust routing engine + React/Vite SPA.
+# Runtime payload contains only the binary, static web assets, and static JSON configs;
+# mount data/raw (GTFS zips) and data/live (RTRP snapshot) as host volumes for live updates.
+
+FROM node:22-bookworm-slim AS web-builder
+WORKDIR /src/web-app
+COPY web-app/package.json web-app/package-lock.json ./
+RUN npm ci
+COPY web-app/ ./
+RUN npm run build
+
+FROM rust:1.85-bookworm AS rust-builder
+WORKDIR /src/engine
+COPY engine/Cargo.toml engine/Cargo.lock engine/build.rs ./
+COPY engine/src ./src
+RUN cargo build --release --locked
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --uid 10001 rtr
+
+WORKDIR /app
+COPY --from=rust-builder /src/engine/target/release/resilient-transit-router /app/resilient-transit-router
+COPY --from=web-builder /src/web-app/dist /app/web-app/dist
+COPY data/calendar_ferien_de.json data/cross_border_stations.json data/hub_platforms.json data/systemanschluss_holds.json data/transfer_times.json /app/data/
+COPY data/processed/delay_model.json /app/data/processed/delay_model.json
+
+RUN mkdir -p /app/data/raw /app/data/live /tmp/rt && chown -R rtr:rtr /app /tmp/rt
+USER rtr
+
+ENV HOST=0.0.0.0 \
+    PORT=8080 \
+    ADMIN_BIND=127.0.0.1:8081 \
+    RT_CACHE_DIR=/tmp/rt \
+    RTRP_SNAPSHOT_PATH=/app/data/live/live_snapshot.rtrp
+
+EXPOSE 8080
+ENTRYPOINT ["/app/resilient-transit-router"]

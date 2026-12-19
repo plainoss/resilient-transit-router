@@ -1,0 +1,15 @@
+[Unit]
+Description=Check Resilient Transit Router /api/health and RTRP/GTFS freshness
+After=rtr-engine.service
+
+[Service]
+Type=oneshot
+User=rtr
+Group=rtr
+ExecStart=/usr/bin/python3 /opt/resilient-transit-router/scripts/check_health.py \
+    --url http://127.0.0.1:8080/api/health \
+    --require-rtrp \
+    --max-rtrp-age 600 \
+    --min-gtfs-days 7 \
+    --min-matched-trips 100
+NoNewPrivileges=true

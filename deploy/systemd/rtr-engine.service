@@ -1,0 +1,24 @@
+[Unit]
+Description=Resilient Transit Router Rust Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rtr
+Group=rtr
+WorkingDirectory=/opt/resilient-transit-router
+# Defaults; EnvironmentFile overrides these per systemd.exec(5)
+Environment=RAYON_NUM_THREADS=2
+Environment=MAX_CONCURRENT_ROUTES=4
+EnvironmentFile=/opt/resilient-transit-router/.env
+ExecStart=/opt/resilient-transit-router/engine/target/release/resilient-transit-router
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/resilient-transit-router/data/live /tmp
+
+[Install]
+WantedBy=multi-user.target

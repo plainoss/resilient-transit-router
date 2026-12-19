@@ -1,0 +1,13 @@
+# Example Cloudflare Tunnel config for zero open inbound ports on your GCP/cloud VM.
+# Only public traffic on PORT=8080 is forwarded; ADMIN_BIND=127.0.0.1:8081 stays strictly local.
+
+tunnel: REPLACE_WITH_TUNNEL_UUID
+credentials-file: /etc/cloudflared/REPLACE_WITH_TUNNEL_UUID.json
+
+ingress:
+  - hostname: rail.example.com
+    service: http://127.0.0.1:8080
+    originRequest:
+      connectTimeout: 10s
+      noTLSVerify: false
+  - service: http_status:404

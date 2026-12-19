@@ -1,0 +1,932 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Resilient Transit Router — Model Generation v5 Research &amp; Benchmark Report</title>
+  <style>
+    :root {
+      --ink: #0f172a;
+      --ink-2: #334155;
+      --muted: #64748b;
+      --line: #cbd5e1;
+      --line-soft: #e2e8f0;
+      --surface: #ffffff;
+      --bg-page: #f1f5f9;
+      --bg-tint: #f8fafc;
+      --bg-blue: #eff6ff;
+      --primary: #005ac1;
+      --primary-dark: #004494;
+      --good: #15803d;
+      --good-bg: #f0fdf4;
+      --warn: #b45309;
+      --warn-bg: #fffbeb;
+      --bad: #b91c1c;
+      --bad-bg: #fef2f2;
+      --accent: #0f766e;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-page);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      font-size: 15px;
+      line-height: 1.55;
+      overflow-x: hidden;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+    }
+
+    header.hero {
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 65%, #005ac1 100%);
+      color: #ffffff;
+      border-radius: 16px;
+      padding: 32px 32px 28px;
+      margin-bottom: 24px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.14);
+    }
+
+    .hero-eyebrow {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #93c5fd;
+      margin-bottom: 8px;
+    }
+
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: clamp(1.5rem, 3vw, 2.25rem);
+      line-height: 1.2;
+      font-weight: 800;
+    }
+
+    .hero p.subtitle {
+      margin: 0 0 18px;
+      color: #dbeafe;
+      max-width: 78ch;
+      font-size: 0.98rem;
+    }
+
+    .meta-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.14);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--line-soft);
+      border-radius: 12px;
+      padding: 16px 18px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .kpi-value {
+      font-size: 1.65rem;
+      font-weight: 800;
+      color: var(--ink);
+      line-height: 1.15;
+      margin-bottom: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .kpi-sub {
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+
+    .badge-good {
+      color: var(--good);
+      font-weight: 700;
+    }
+
+    .badge-warn {
+      color: var(--warn);
+      font-weight: 700;
+    }
+
+    section.card {
+      background: var(--surface);
+      border: 1px solid var(--line-soft);
+      border-radius: 14px;
+      padding: 24px 26px;
+      margin-bottom: 20px;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+    }
+
+    h2 {
+      margin: 0 0 12px;
+      font-size: 1.25rem;
+      font-weight: 800;
+      color: var(--ink);
+      border-bottom: 2px solid var(--line-soft);
+      padding-bottom: 8px;
+    }
+
+    h3 {
+      margin: 18px 0 8px;
+      font-size: 1.02rem;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    p {
+      margin: 0 0 12px;
+      color: var(--ink-2);
+    }
+
+    .callout {
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin: 14px 0;
+      border-left: 4px solid var(--primary);
+      background: var(--bg-blue);
+      color: var(--ink);
+      font-size: 14px;
+    }
+
+    .callout.warn {
+      border-left-color: var(--warn);
+      background: var(--warn-bg);
+    }
+
+    .callout.good {
+      border-left-color: var(--good);
+      background: var(--good-bg);
+    }
+
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      margin: 12px 0 6px;
+      border: 1px solid var(--line-soft);
+      border-radius: 10px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      min-width: 680px;
+    }
+
+    th, td {
+      padding: 9px 11px;
+      text-align: right;
+      border-bottom: 1px solid var(--line-soft);
+      white-space: nowrap;
+    }
+
+    th:first-child, td:first-child {
+      text-align: left;
+      font-weight: 600;
+    }
+
+    thead th {
+      background: var(--bg-tint);
+      color: var(--ink);
+      font-weight: 700;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr.highlight {
+      background: #eff6ff;
+      font-weight: 700;
+    }
+
+    tbody tr.highlight td {
+      color: #0f172a;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+      align-items: start;
+    }
+
+    .svg-box {
+      width: 100%;
+      background: var(--bg-tint);
+      border: 1px solid var(--line-soft);
+      border-radius: 10px;
+      padding: 12px;
+      margin: 10px 0;
+    }
+
+    .svg-scroll {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .svg-box svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    @media (max-width: 720px) {
+      .svg-scroll svg.svg-wide {
+        min-width: 640px;
+      }
+    }
+
+    .svg-caption {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 6px;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12.5px;
+      background: #f1f5f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #0f172a;
+    }
+
+    ul.clean {
+      margin: 8px 0 12px;
+      padding-left: 20px;
+      color: var(--ink-2);
+    }
+
+    ul.clean li {
+      margin-bottom: 6px;
+    }
+
+    footer.foot {
+      margin-top: 28px;
+      text-align: center;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    @media (max-width: 860px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .two-col {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 560px) {
+      .container {
+        padding: 14px 12px 44px;
+      }
+      header.hero {
+        padding: 20px 18px;
+      }
+      section.card {
+        padding: 18px 16px;
+      }
+      .kpi-grid {
+        grid-template-columns: 1fr;
+      }
+      table {
+        min-width: 560px;
+        font-size: 12px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="hero">
+      <div class="hero-eyebrow">Resilient Transit Router · Empirical ML &amp; Cloud Systems Report</div>
+      <h1>Model Generation v5: True Causal Forecast Revision, Full-Year Seasonal Coverage &amp; Cloud Efficiency</h1>
+      <p class="subtitle">
+        Comprehensive evaluation of Model Generation <strong>v5</strong> trained on 12 months of Mobilithek
+        <em>Bahn-Vorhersage</em> timestamped forecast snapshots (<code>update_timestamp &lt;= t_now</code>, 28.5M total aligned rows),
+        paired with Apple Silicon <code>tl2cgen</code> compilation, heavy-tailed Student-t (&nu; = 8) dependency modeling,
+        OpenBoards live telemetry A/B auditing, and zero-leakage cross-era analysis.
+      </p>
+      <div class="meta-pills">
+        <span class="pill">Live Schema: v5.0 (200 features)</span>
+        <span class="pill">Active Tier: iter9_ens (6 models)</span>
+        <span class="pill">Benchmark A CRPS: 1.8242m</span>
+        <span class="pill">Act II Cloud Spend: $10.0018</span>
+        <span class="pill">Nebius Audit: 0/99 remaining</span>
+      </div>
+    </header>
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Benchmark A CRPS (v5 Ens)</div>
+        <div class="kpi-value">1.8242m</div>
+        <div class="kpi-sub">
+          <span class="badge-good">FV 3.6365m · RV 1.5655m</span><br />
+          5.50M causal test rows · E2E CRPS 4.9864m
+        </div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Transfer Catch AUC / Brier</div>
+        <div class="kpi-value">0.9292 / 0.0725</div>
+        <div class="kpi-sub">
+          <span class="badge-good">Student-t &nu; = 8 ECE 0.01342</span><br />
+          FV&rarr;RV Brier 0.08356 (400k pairs)
+        </div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Live v5 Sidecar + :8080</div>
+        <div class="kpi-value">25.8–35.7s</div>
+        <div class="kpi-sub">
+          <span class="badge-good">53/53 ARM64 tl2cgen (0.0 diff)</span><br />
+          11,018 trips / 137k events · 87–184ms route
+        </div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Act II Cloud Efficiency</div>
+        <div class="kpi-value">$10.0018</div>
+        <div class="kpi-sub">
+          <span class="badge-good">-37.5% spend vs Act I ($15.99)</span><br />
+          3.4&times; larger 12-mo corpus · 0/99 torn down
+        </div>
+      </div>
+    </div>
+
+    <section class="card">
+      <h2>1. Executive Findings &amp; Dual-Benchmark Framing</h2>
+      <p>
+        Act I (<code>v4</code>, 5-month HuggingFace/traines snapshots) demonstrated that adding domain features, sequence-aware
+        GNNs, and heavy-tailed copulas lowered test CRPS from <code>2.5229m</code> (<code>v3</code>) to <code>2.4867m</code>. However,
+        live production monitoring revealed a persistent mismatch: historical snapshots lacked true forecast issue timestamps
+        (<code>update_timestamp</code>), causing <code>v4</code> models to over-extrapolate upstream observed delays even when DB
+        forecasts already revised downward, and missing telemetry left <code>36.9%</code> of active long-distance trains unobserved in GTFS-RT.
+      </p>
+      <p>
+        Model Generation <strong>v5</strong> addresses both structural limits by switching training and Benchmark A evaluation to
+        12 months of Mobilithek <em>Bahn-Vorhersage: Geparste deutschlandweite Versp&auml;tungsdaten</em> (ODbL, <code>2025.tar</code>),
+        enforcing strict causal <code>update_timestamp &lt;= t_now</code> forecast reconstruction alongside 11 new forecast-revision,
+        IRIS disruption-code, and platform-change features (<code>schema_version = "5.0"</code>, 200 columns).
+      </p>
+      <div class="callout">
+        <strong>Two Complementary Benchmarks — Evaluated Separately:</strong><br />
+        <strong>Benchmark A</strong> evaluates all 6 <code>v5</code> families + super-ensemble on <code>5.50M</code> held-out causal
+        <code>2025</code> snapshots (<code>update_timestamp &lt;= t_now</code>, final 14 days).<br />
+        <strong>Benchmark B</strong> cross-evaluates <code>v5</code> tree &amp; MoLN heads zero-shot on frozen <code>v4</code> <code>snapshots_v2</code>
+        (<code>2026-11</code>, <code>2.05M</code> rows) where the 11 causal revision/message features are absent and all 3 GNNs cannot run
+        due to the <code>189 &rarr; 200</code> column schema expansion. Both benchmarks are reported verbatim below.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Benchmark A: 12-Month Causal Progression (5.50M Test Rows)</h2>
+      <p>
+        Across the 12-month causal holdout (<code>5,500,544</code> snapshot rows, <code>2,296,553</code> knock-on rows,
+        <code>400,000</code> transfer pairs, <code>720</code> multi-leg sample route legs), the 6-model super-ensemble
+        (<code>iter9_ens_v5</code> + Student-<code>t_8</code> copula) achieves the lowest overall CRPS (<strong>1.8242m</strong>),
+        first sub-5m end-to-end itinerary CRPS (<strong>4.9864m</strong>), and <strong>0.07247</strong> transfer Brier score.
+      </p>
+
+      <div class="svg-box">
+        <div class="svg-scroll">
+        <svg class="svg-wide" viewBox="0 0 860 270" role="img" aria-label="Benchmark A Model CRPS Comparison Chart">
+          <rect x="0" y="0" width="860" height="270" rx="8" fill="#ffffff" />
+          <text x="20" y="26" font-size="13" font-weight="700" fill="#0f172a">Benchmark A Held-Out Test CRPS (minutes, lower is better) — Overall vs. Long-Distance (FV)</text>
+          <!-- Grid: scale x = 165 + val * 140 -->
+          <line x1="165" y1="45" x2="165" y2="232" stroke="#cbd5e1" stroke-width="1" />
+          <line x1="305" y1="45" x2="305" y2="232" stroke="#e2e8f0" stroke-dasharray="3,3" />
+          <line x1="445" y1="45" x2="445" y2="232" stroke="#e2e8f0" stroke-dasharray="3,3" />
+          <line x1="585" y1="45" x2="585" y2="232" stroke="#e2e8f0" stroke-dasharray="3,3" />
+          <line x1="725" y1="45" x2="725" y2="232" stroke="#e2e8f0" stroke-dasharray="3,3" />
+          <text x="165" y="248" font-size="11" text-anchor="middle" fill="#64748b">0.0m</text>
+          <text x="305" y="248" font-size="11" text-anchor="middle" fill="#64748b">1.0m</text>
+          <text x="445" y="248" font-size="11" text-anchor="middle" fill="#64748b">2.0m</text>
+          <text x="585" y="248" font-size="11" text-anchor="middle" fill="#64748b">3.0m</text>
+          <text x="725" y="248" font-size="11" text-anchor="middle" fill="#64748b">4.0m</text>
+
+          <!-- hurdle_moln: overall 1.8649 (261.1), FV 3.7591 (526.3) -->
+          <text x="155" y="65" font-size="11.5" font-weight="600" text-anchor="end" fill="#334155">hurdle_moln_v5</text>
+          <rect x="165" y="51" width="526.3" height="9" rx="2" fill="#93c5fd" />
+          <rect x="165" y="61" width="261.1" height="10" rx="2" fill="#005ac1" />
+          <text x="699" y="62" font-size="10.5" fill="#475569">FV 3.76m / All 1.865m</text>
+
+          <!-- iter6: overall 1.8520 (259.3), FV 3.7807 (529.3) -->
+          <text x="155" y="91" font-size="11.5" font-weight="600" text-anchor="end" fill="#334155">iter6_v5</text>
+          <rect x="165" y="77" width="529.3" height="9" rx="2" fill="#93c5fd" />
+          <rect x="165" y="87" width="259.3" height="10" rx="2" fill="#005ac1" />
+          <text x="702" y="88" font-size="10.5" fill="#475569">FV 3.78m / All 1.852m</text>
+
+          <!-- iter5: overall 1.8481 (258.7), FV 3.7574 (526.0) -->
+          <text x="155" y="117" font-size="11.5" font-weight="600" text-anchor="end" fill="#334155">iter5_v5</text>
+          <rect x="165" y="103" width="526.0" height="9" rx="2" fill="#93c5fd" />
+          <rect x="165" y="113" width="258.7" height="10" rx="2" fill="#005ac1" />
+          <text x="699" y="114" font-size="10.5" fill="#475569">FV 3.76m / All 1.848m</text>
+
+          <!-- iter9: overall 1.8313 (256.4), FV 3.6598 (512.4) -->
+          <text x="155" y="143" font-size="11.5" font-weight="600" text-anchor="end" fill="#334155">iter9_v5 (Scaled GNN)</text>
+          <rect x="165" y="129" width="512.4" height="9" rx="2" fill="#93c5fd" />
+          <rect x="165" y="139" width="256.4" height="10" rx="2" fill="#005ac1" />
+          <text x="685" y="140" font-size="10.5" fill="#475569">FV 3.66m / All 1.831m</text>
+
+          <!-- iter7: overall 1.8302 (256.2), FV 3.6585 (512.2) -->
+          <text x="155" y="169" font-size="11.5" font-weight="600" text-anchor="end" fill="#334155">iter7_v5 (HetSTGATv2)</text>
+          <rect x="165" y="155" width="512.2" height="9" rx="2" fill="#93c5fd" />
+          <rect x="165" y="165" width="256.2" height="10" rx="2" fill="#005ac1" />
+          <text x="685" y="166" font-size="10.5" fill="#475569">FV 3.66m / All 1.830m</text>
+
+          <!-- seq_gnn: overall 1.8259 (255.6), FV 3.6459 (510.4) -->
+          <text x="155" y="195" font-size="11.5" font-weight="600" text-anchor="end" fill="#0f766e">seq_gnn_v5</text>
+          <rect x="165" y="181" width="510.4" height="9" rx="2" fill="#5eead4" />
+          <rect x="165" y="191" width="255.6" height="10" rx="2" fill="#0f766e" />
+          <text x="683" y="192" font-size="10.5" fill="#0f766e" font-weight="600">FV 3.65m / All 1.826m</text>
+
+          <!-- iter9_ens_v5: overall 1.8242 (255.4), FV 3.6365 (509.1) -->
+          <text x="155" y="221" font-size="11.5" font-weight="700" text-anchor="end" fill="#15803d">iter9_ens_v5 (Live)</text>
+          <rect x="165" y="207" width="509.1" height="9" rx="2" fill="#86efac" />
+          <rect x="165" y="217" width="255.4" height="10" rx="2" fill="#15803d" />
+          <text x="682" y="218" font-size="10.5" fill="#15803d" font-weight="700">FV 3.64m / All 1.824m</text>
+
+          <!-- Legend -->
+          <rect x="530" y="253" width="12" height="8" rx="2" fill="#93c5fd" />
+          <text x="546" y="261" font-size="11" fill="#475569">FV CRPS (Light)</text>
+          <rect x="655" y="253" width="12" height="8" rx="2" fill="#005ac1" />
+          <text x="671" y="261" font-size="11" fill="#475569">Overall CRPS (Solid)</text>
+        </svg>
+        </div>
+        <div class="svg-caption">Figure 1. Benchmark A held-out CRPS across all 6 trained v5 model families and final super-ensemble on 5.50M causal 2025 snapshots.</div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model Family (v5 Benchmark A)</th>
+              <th>CRPS</th>
+              <th>FV CRPS</th>
+              <th>RV CRPS</th>
+              <th>MAE</th>
+              <th>Cancel Brier</th>
+              <th>KO CRPS</th>
+              <th>Tr Brier</th>
+              <th>Tr AUC</th>
+              <th>Tr ECE</th>
+              <th>E2E CRPS</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>hurdle_moln_v5</code> (20-bin; cont 1.8603)</td>
+              <td>1.8649</td><td>3.7591</td><td>1.5946</td><td>2.7877</td><td>0.01305</td><td>2.1675</td><td>0.07372</td><td>0.9272</td><td>0.01994</td><td>5.0293</td>
+            </tr>
+            <tr>
+              <td><code>iter5_v5</code> (LGB + XGB + CB)</td>
+              <td>1.8481</td><td>3.7574</td><td>1.5755</td><td>2.8514</td><td>0.01279</td><td>2.1505</td><td>0.07330</td><td>0.9281</td><td>0.02123</td><td>5.1118</td>
+            </tr>
+            <tr>
+              <td><code>iter6_v5</code> (19-threshold Ordinal)</td>
+              <td>1.8520</td><td>3.7807</td><td>1.5767</td><td>2.8798</td><td>0.01279</td><td>2.1529</td><td>0.07328</td><td>0.9281</td><td>0.02238</td><td>5.0949</td>
+            </tr>
+            <tr>
+              <td><code>iter7_v5</code> (HetSTGATv2, 4 ep)</td>
+              <td>1.8302</td><td>3.6585</td><td>1.5692</td><td>2.8240</td><td>0.01278</td><td>2.1435</td><td>0.07277</td><td>0.9287</td><td>0.01487</td><td>5.0097</td>
+            </tr>
+            <tr>
+              <td><code>iter9_v5</code> (Scaled GNN, 4 ep)</td>
+              <td>1.8313</td><td>3.6598</td><td>1.5704</td><td>2.8509</td><td>0.01277</td><td>2.1474</td><td>0.07250</td><td><strong>0.9293</strong></td><td><strong>0.01260</strong></td><td>5.0351</td>
+            </tr>
+            <tr>
+              <td><code>seq_gnn_v5</code> (Sequence GNN, 4 ep)</td>
+              <td>1.8259</td><td>3.6459</td><td>1.5661</td><td><strong>2.7643</strong></td><td>0.01278</td><td>2.1395</td><td>0.07282</td><td>0.9288</td><td>0.01690</td><td>5.0090</td>
+            </tr>
+            <tr class="highlight">
+              <td><code>iter9_ens_v5</code> + Student-t (&nu; = 8)</td>
+              <td>1.8242</td><td>3.6365</td><td>1.5655</td><td>2.7748</td><td>0.01277</td><td>2.1394</td><td>0.07247</td><td>0.9292</td><td>0.01342</td><td>4.9864</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="two-col">
+        <div>
+          <h3>Super-Ensemble S1 Bucket Weights</h3>
+          <p>
+            Blocked-CV S1 stacking over Val GroupKFold (<code>OOF CRPS = 2.26295m</code>, <code>Cancel AUC = 0.92027</code>,
+            <code>kept_iter9 = true</code>) strongly concentrates probability mass on the neural Sequence-GNN and Hurdle-MoLN models:
+          </p>
+          <ul class="clean">
+            <li><strong>Long-distance (FV):</strong> <code>seq_gnn_v5</code> takes <code>0.427</code> (&le;30m) up to <code>0.654</code> (&gt;150m); <code>hurdle_moln_v5</code> contributes <code>0.237–0.353</code>; <code>iter7/iter9</code> add <code>0.102–0.221</code>.</li>
+            <li><strong>Regional (RV):</strong> <code>seq_gnn_v5</code> holds <code>0.818–0.883</code> across horizons; <code>hurdle_moln_v5</code> adds <code>0.152</code> (&le;30m) &amp; <code>0.102</code> (30–90m); <code>iter9</code> adds <code>0.086–0.104</code> &gt;90m.</li>
+            <li><strong>Student-t (&nu; = 8) Regime-Pair Copula:</strong> Tuned on <code>transfers_val</code> with regime-pair scales <code>FV&rarr;FV: 1.15</code>, <code>FV&rarr;RV: 1.00</code>, <code>RV&rarr;FV: 0.50</code>, <code>RV&rarr;RV: 0.85</code> (Test Brier <code>0.07247</code>, ECE <code>0.01342</code> vs. independent <code>0.01642</code>).</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Causal v5 Features &amp; Parity Architecture</h3>
+          <p>
+            Every inference feature in <code>feature_manifest_v5.json</code> (200 columns, <code>rv_gated_cols = [wx_temp_c, ferien_pop_share, dow_sin, dow_cos]</code>)
+            is computed strictly from <code>update_timestamp &lt;= t_now</code> and mirrored identically in live serving:
+          </p>
+          <ul class="clean">
+            <li><strong>Forecast Revision Velocity:</strong> <code>d_ris_vel_per_h</code>, <code>d_ris_update_count</code>, and <code>ris_fresh_x_obs</code> (service-date scoped <code>ris_rev_history</code> + explicit <code>TripUpdate.timestamp</code> gating).</li>
+            <li><strong>Disruption Reason Codes:</strong> <code>has_msg_code</code>, <code>n_msg_codes</code>, <code>msg_infra_fault</code>, <code>msg_rolling_stock</code>, <code>msg_dispatch_congestion</code>, <code>msg_weather_external</code>, <code>msg_cancellation_notice</code>.</li>
+            <li><strong>Platform Changes (Gleiswechsel):</strong> <code>platform_changed_upstream</code> with authoritative <code>fchg</code> reversion cleanup (<code>pp == cp</code> never resurrected).</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Multi-Generation Evolution &amp; Benchmark B (Cross-Era Frozen v4 Holdout)</h2>
+      <p>
+        Table 2 tracks all frozen generations on <code>snapshots_v2</code> (<code>2026-11-24..30</code>, <code>2.05M</code> rows) alongside
+        <strong>Benchmark B</strong> (<code>eval_v5_on_frozen_v4.py</code>). Understanding Benchmark B carefully prevents misinterpreting domain shift as regression:
+      </p>
+
+      <div class="callout warn">
+        <strong>Why Cross-Era Zero-Shot Benchmark B Differs from Benchmark A (<code>2.8534m</code> vs. <code>2.4867m</code>):</strong>
+        <ul class="clean" style="margin-bottom:0;">
+          <li><strong>All 3 Neural GNNs Excluded:</strong> <code>gnn_status.evaluated = false</code> (<code>schema_differs_v5_has_11_extra_cols_vs_v4</code>), removing <code>seq_gnn_v5</code>, <code>iter7_v5</code>, and <code>iter9_v5</code> — which supply <code>~65%–99%</code> of <code>iter9_ens_v5</code> weight — leaving only <code>iter5</code>, <code>iter6</code>, and <code>hurdle_moln</code> (where FV weights renormalized to <code>100% hurdle_moln</code>, pulling blend CRPS to <code>2.8534m</code> vs. standalone <code>iter6_v5</code> <code>2.7725m</code>).</li>
+          <li><strong>11 Causal Signals Missing in Frozen <code>v4</code>:</strong> <code>d_ris_vel_per_h</code> &amp; <code>ris_fresh_x_obs</code> were padded to <code>NaN</code>, and all 9 message/platform/update-count columns were padded to <code>0</code>.</li>
+          <li><strong>Historical <code>d_ris</code> Regime Shift:</strong> Frozen <code>snapshots_v2</code> uses post-hoc RIS without intermediate <code>update_timestamp</code> revisions, biasing <code>v5</code> (calibrated to true causal DB revisions) by <code>-0.79m</code> when evaluating legacy <code>snapshots_v2</code> directly.</li>
+        </ul>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Generation / Model (on Frozen v4 snapshots_v2)</th>
+              <th>CRPS</th>
+              <th>FV CRPS</th>
+              <th>RV CRPS</th>
+              <th>MAE</th>
+              <th>Cancel Brier</th>
+              <th>KO CRPS</th>
+              <th>Tr Brier</th>
+              <th>Tr AUC</th>
+              <th>Tr ECE</th>
+              <th>E2E CRPS</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>deterministic_timetable</code> (v0 baseline)</td>
+              <td>4.3600</td><td>14.6506</td><td>3.3668</td><td>4.3600</td><td>0.03748</td><td>4.8769</td><td>0.23395</td><td>0.5000</td><td>0.23395</td><td>13.9091</td>
+            </tr>
+            <tr>
+              <td><code>db_ris_live</code> (raw DB forecast)</td>
+              <td>4.2465</td><td>13.5990</td><td>3.3438</td><td>4.2465</td><td>0.02820</td><td>4.8718</td><td>0.19954</td><td>0.5761</td><td>0.19954</td><td>13.1928</td>
+            </tr>
+            <tr>
+              <td><code>poc_eb_live</code> (v1 Empirical Bayes)</td>
+              <td>2.8619</td><td>8.6907</td><td>2.2993</td><td>4.1215</td><td>0.02816</td><td>3.3740</td><td>0.12492</td><td>0.8046</td><td>0.02102</td><td>6.9237</td>
+            </tr>
+            <tr>
+              <td><code>bahn_vorhersage_xgb34</code> (external XGB baseline)</td>
+              <td>2.9004</td><td>9.0472</td><td>2.3072</td><td>4.1659</td><td>0.02820</td><td>3.2947</td><td>0.13600</td><td>0.7950</td><td>0.05262</td><td>7.6496</td>
+            </tr>
+            <tr>
+              <td><code>v2 iter9_ens</code> (Oct/Nov 2026)</td>
+              <td>2.5225</td><td>6.9504</td><td>2.0952</td><td>3.7528</td><td>0.02462</td><td>3.0790</td><td>0.10453</td><td>0.8743</td><td>0.00266</td><td>6.3649</td>
+            </tr>
+            <tr>
+              <td><code>v3 iter10_v3_ens</code> (<code>5fc1cf1</code>)</td>
+              <td>2.5229</td><td>6.9007</td><td>2.1003</td><td>3.6944</td><td>0.02445</td><td>3.0932</td><td>0.10371</td><td>0.8771</td><td>0.00293</td><td>6.2512</td>
+            </tr>
+            <tr>
+              <td><code>exp1</code> (Zero-retrain v2+v3 Val-locked blend)</td>
+              <td>2.5179</td><td>6.8936</td><td>2.0956</td><td>3.7051</td><td>0.02443</td><td>3.0841</td><td>0.10371</td><td>0.8769</td><td>0.00308</td><td>6.2578</td>
+            </tr>
+            <tr class="highlight">
+              <td><code>v4 iter9_ens_batchB</code> (Act I 7-model + t<sub>6</sub>)</td>
+              <td>2.4867</td><td>6.8712</td><td>2.0635</td><td>3.6385</td><td>0.02360</td><td>3.0286</td><td>0.10129</td><td>0.8821</td><td>0.00165</td><td>6.7005</td>
+            </tr>
+            <tr>
+              <td><code>v5 iter6</code> cross-era zero-shot on v4</td>
+              <td>2.7725</td><td>8.7246</td><td>2.1981</td><td>3.9979</td><td>0.02650</td><td>3.1937</td><td>0.12919</td><td>0.8310</td><td>0.05341</td><td>7.2937</td>
+            </tr>
+            <tr>
+              <td><code>v5 gbdt_moln_blend</code> zero-shot on v4 (no GNNs)</td>
+              <td>2.8534</td><td>8.9762</td><td>2.2625</td><td>3.9433</td><td>0.02643</td><td>3.2676</td><td>0.13103</td><td>0.8214</td><td>0.06317</td><td>7.1901</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Live OpenBoards 1.0.3 Telemetry &amp; Shadow A/B Findings</h2>
+      <p>
+        Prospective shadow A/B evaluation logged <code>548,969</code> total / <strong>382,311 settled</strong> paired predictions
+        comparing Arm A (GTFS-RT only) against Arm B (GTFS-RT + DB OpenBoards <code>open-boards/v1</code> backfill, IRIS disruption
+        causes, and platform changes) running under the live <code>v4</code> engine prior to the <code>v5</code> cutover:
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>OpenBoards Shadow A/B Slice</th>
+              <th>N Settled (Non-Can)</th>
+              <th>CRPS Arm A</th>
+              <th>CRPS Arm B</th>
+              <th>CRPS &Delta;</th>
+              <th>MAE Arm A</th>
+              <th>MAE Arm B</th>
+              <th>BrCan Arm A</th>
+              <th>BrCan Arm B</th>
+              <th>BrCan &Delta;</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>All Settled Events</td>
+              <td>382,311 (358,492)</td>
+              <td>5.1774</td><td>5.2190</td><td>+0.0415</td>
+              <td>7.3475</td><td>7.3552</td>
+              <td>0.03710</td><td>0.03693</td><td><span class="badge-good">-0.00016</span></td>
+            </tr>
+            <tr>
+              <td>Long-Distance (<code>is_fv=1</code>)</td>
+              <td>118,904 (112,756)</td>
+              <td>9.0438</td><td>9.1603</td><td>+0.1165</td>
+              <td>12.6253</td><td>12.7828</td>
+              <td>0.03441</td><td>0.03411</td><td><span class="badge-good">-0.00030</span></td>
+            </tr>
+            <tr>
+              <td>Regional (<code>is_fv=0</code>)</td>
+              <td>263,407 (245,736)</td>
+              <td>3.4034</td><td>3.4105</td><td>+0.0071</td>
+              <td>4.9258</td><td>4.8647</td>
+              <td>0.03831</td><td>0.03821</td><td><span class="badge-good">-0.00010</span></td>
+            </tr>
+            <tr>
+              <td><code>cause_or_plat</code> slice</td>
+              <td>376,762 (353,052)</td>
+              <td>5.2171</td><td>5.2309</td><td>+0.0138</td>
+              <td>7.3897</td><td>7.3531</td>
+              <td>0.03744</td><td>0.03738</td><td><span class="badge-good">-0.00006</span></td>
+            </tr>
+            <tr class="highlight">
+              <td><code>missing_gtfsrt_backfill</code></td>
+              <td>5,549 (5,440)</td>
+              <td>2.6047</td><td>4.4476</td><td><span class="badge-warn">+1.8430</span></td>
+              <td>4.6071</td><td>7.4881</td>
+              <td>0.01358</td><td>0.00656</td><td><span class="badge-good">-0.00701 (-51.7%)</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>
+        <strong>Actionable Takeaway:</strong> OpenBoards cut cancellation Brier across every slice and slashed unannounced
+        GTFS-RT-absent cancellation error by <strong>51.7%</strong> (<code>0.01358 &rarr; 0.00656</code>). Conversely, injecting
+        raw OpenBoards <code>d_ris</code> into <code>v4</code> hurt delay CRPS on the backfill slice (<code>2.60 &rarr; 4.45m</code>,
+        mean realized delay <code>3.56m</code>) because <code>v4</code> lacked causal <code>d_ris_vel_per_h</code> and
+        <code>ris_fresh_x_obs</code> training — directly motivating <code>v5</code>'s causal forecast-revision architecture.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Live Production Serving &amp; Parity Verification</h2>
+      <div class="two-col">
+        <div>
+          <h3>Verified Sidecar &amp; Rust MEAT Pipeline</h3>
+          <ul class="clean">
+            <li><strong>ARM64 Tree Compilation:</strong> <code>53/53</code> LightGBM boosters across <code>models_v5/iter5</code> and <code>models_v5/iter6</code> compiled to Apple Silicon <code>.dylib</code>s via <code>tl2cgen_cache_v5</code> with <code>max_abs_diff = 0.0</code> (&lt; <code>1e-5</code> threshold, <code>0</code> skipped).</li>
+            <li><strong>Zero-Skip Parity &amp; Leakage Tests:</strong> <code>pytest -q pipeline/tests/test_v4_live_parity.py pipeline/tests/test_v5_live_parity.py pipeline/tests/test_features_v5_leakage.py</code> passed <strong>12/12 tests (0 skipped)</strong>, including cross-day service-date isolation in <code>ris_rev_history</code>, authoritative <code>fchg pp == cp</code> platform-reversion non-resurrection, OpenBoards Arm-A restoration, and 188-col deterministic live-vs-offline equality (&lt; <code>1e-4</code>).</li>
+            <li><strong>Live Cutover Metrics:</strong> <code>rt_inference_daemon.py</code> running <code>active_tier=iter9_ens</code>, <code>schema=5.0</code>, <code>copula_nu=8</code> across <code>25+</code> live 180s cycles (up to <code>11,018</code> trips / <code>137,177</code> events / <code>9,316 KiB</code> RTRP, <code>25.8–35.7s</code> off-peak inference), feeding Rust <code>:8080</code> (<code>87.4ms</code> off-peak / <code>160–185ms</code> peak query time).</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Act I vs. Act II Cloud GPU Efficiency ($15.99 &rarr; $10.0018)</h3>
+          <div class="svg-box">
+            <svg viewBox="0 0 440 185" role="img" aria-label="Act I vs Act II Cloud Spend Breakdown">
+              <rect x="0" y="0" width="440" height="185" rx="8" fill="#ffffff" />
+              <text x="14" y="22" font-size="12" font-weight="700" fill="#0f172a">Cloud Compute Spend Breakdown (USD)</text>
+
+              <!-- Act I Bar ($15.99) -->
+              <text x="14" y="54" font-size="11.5" font-weight="600" fill="#334155">Act I (v4, 5 mo): $15.99 (8.88h RTX6000)</text>
+              <rect x="14" y="62" width="153" height="22" rx="3" fill="#f59e0b" />
+              <rect x="169" y="62" width="246" height="22" rx="3" fill="#3b82f6" />
+              <text x="20" y="77" font-size="10.5" fill="#ffffff" font-weight="700">~$6.12 CPU LGB on GPU</text>
+              <text x="176" y="77" font-size="10.5" fill="#ffffff" font-weight="700">~$9.87 ETL + CUDA/GNN</text>
+
+              <!-- Act II Bar ($10.0018) -->
+              <text x="14" y="116" font-size="11.5" font-weight="600" fill="#0f766e">Act II (v5, 12 mo): $10.0018 (-37.5% spend)</text>
+              <rect x="14" y="124" width="88" height="22" rx="3" fill="#0f766e" />
+              <rect x="104" y="124" width="162" height="22" rx="3" fill="#15803d" />
+              <text x="18" y="139" font-size="10" fill="#ffffff" font-weight="700">$3.51 CPU</text>
+              <text x="110" y="139" font-size="10" fill="#ffffff" font-weight="700">$6.50 GPU Burst (3.61h)</text>
+
+              <text x="14" y="170" font-size="11" fill="#475569">Nebius post-run sweep: 0/54 core · 0/99 extended (0 errors, $0/h active)</text>
+            </svg>
+            <div class="svg-caption">Figure 2. Moving CPU ETL and LightGBM to cpu-d3 ($1.056/h) + concurrent 3-GNN bf16 training cut spend 37.5% on 3.4&times; more training data.</div>
+          </div>
+          <ul class="clean">
+            <li><strong>CPU/GPU Decoupling:</strong> Act I wasted <code>~3.4h</code> (<code>~$6.12</code>) idling a <code>$1.80/h</code> Blackwell GPU during CPU LightGBM. Act II split Stage 1 (<code>27.6M</code> rows + <code>iter5/6_lgb</code> on <code>cpu-d3</code> for <code>$3.5055</code>) from Stage 2 (<code>3.61h</code> on <code>gpu-rtx6000-a</code> for <code>$6.4963</code> at <code>87–100%</code> GPU utilization).</li>
+            <li><strong>Resilience &amp; Hygiene:</strong> Survived a live Nebius <code>Recover Instance</code> reset via checkpointed <code>_parts/{lgb,gpu}/</code> resume guards; final audit verified <strong>0/99</strong> resources across all 9 Nebius projects.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>6. Model Generation v6 (2-Year Corpus + Modality Dropout) vs. v5</h2>
+      <p>
+        <code>v6</code> scales training to the full <strong>2-year Bahn-Vorhersage corpus</strong> (<code>2024.tar</code> + <code>2025.tar</code>,
+        <code>728</code> daily Parquets, <code>20,020,300</code> balanced train rows: <code>44.95%</code> FV / <code>55.05%</code> RV,
+        <code>200</code> causal features, Val <code>5.01M</code> rows <code>2025-12-04..16</code>, Test <code>5.49M</code> rows <code>2025-12-17..31</code>),
+        with modality dropout <code>p=0.5</code>, <code>variogram_weight=0.12</code>, and <code>transfer_brier_weight=0.20</code>.
+        Total Nebius spend: <strong>$15.2285</strong> (<code>$0.27</code> below <code>$15.50</code> hard cap; <code>0/0/0</code> across all 9 projects).
+      </p>
+
+      <h3>Benchmark A (2025-12-17..31, 5.49M rows, 400k transfers)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model / Metric</th>
+              <th>v5 (1-yr)</th>
+              <th>v6 (2-yr, md=0.5)</th>
+              <th>Delta (v6 &minus; v5)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>iter9_ens</code> CRPS (min)</td><td>1.8242</td><td>1.8259</td><td>+0.0017</td></tr>
+            <tr><td><code>iter9_ens</code> Brier(&gt;15m)</td><td>0.02793</td><td><strong>0.02789</strong></td><td><span class="badge-good">-0.00004</span></td></tr>
+            <tr><td><code>iter9_ens</code> Cancel Brier</td><td>0.01277</td><td><strong>0.01274</strong></td><td><span class="badge-good">-0.00003</span></td></tr>
+            <tr><td><code>iter9_ens</code> E2E Journey CRPS (min)</td><td>4.9864</td><td><strong>4.9035</strong></td><td><span class="badge-good">-0.0829</span></td></tr>
+            <tr><td><code>iter9_ens</code> Multi-leg Miss AUC</td><td>0.8160</td><td><strong>0.8229</strong></td><td><span class="badge-good">+0.0069</span></td></tr>
+            <tr><td>Student-t Transfers Overall Brier / AUC</td><td>0.07243 / 0.9294</td><td><strong>0.07047 / 0.9337</strong></td><td><span class="badge-good">-0.00196 / +0.0043</span></td></tr>
+            <tr><td>Student-t + Residual Head Brier / ECE / LogLoss</td><td>0.07228 / 0.01111 / 0.24694</td><td><strong>0.07034 / 0.01173 / 0.23932</strong></td><td><span class="badge-good">-0.00194 / -0.00762 LL</span></td></tr>
+            <tr><td>Transfers <code>FV&rarr;FV</code> Brier / AUC</td><td>0.07344 / 0.9302</td><td><strong>0.06948 / 0.9382</strong></td><td><span class="badge-good">-5.4% Br / +0.0080</span></td></tr>
+            <tr><td>Transfers <code>RV&rarr;FV</code> Brier / ECE</td><td>0.06056 / 0.00737</td><td><strong>0.05732 / 0.00581</strong></td><td><span class="badge-good">-5.3% Br / -21.2% ECE</span></td></tr>
+            <tr><td>Transfers <code>FV&rarr;RV</code> Brier / ECE</td><td>0.08353 / 0.02458</td><td><strong>0.08196 / 0.02077</strong></td><td><span class="badge-good">-1.9% Br / -15.5% ECE</span></td></tr>
+            <tr><td>Transfers <code>RV&rarr;RV</code> Brier / AUC</td><td>0.06524 / 0.9265</td><td><strong>0.06503 / 0.9293</strong></td><td><span class="badge-good">-0.00021 / +0.0028</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Live Vault Replay A/B (8 frames, 325,415 events, 120,000 transfers, 5/8 frames with OpenBoards)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>System / Slice</th>
+              <th>CRPS (All)</th>
+              <th>FV CRPS</th>
+              <th>RV CRPS</th>
+              <th>MAE / Bias</th>
+              <th>Cancel Brier</th>
+              <th>TrBrier / TrAUC / TrECE</th>
+              <th>150k Inference</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>v0_timetable</code></td><td>3.9008</td><td>16.3233</td><td>3.7295</td><td>3.9008 / -3.62</td><td>0.04983</td><td>0.20678 / 0.5000 / 0.20678</td><td>&mdash;</td></tr>
+            <tr><td><code>db_ris_live</code></td><td>3.5156</td><td>9.5752</td><td>3.4321</td><td>3.5156 / -3.06</td><td>0.03448</td><td>0.15219 / 0.6526 / 0.15219</td><td>&mdash;</td></tr>
+            <tr><td><code>v5</code> (live default)</td><td>2.5031</td><td><strong>6.6167</strong></td><td>2.4464</td><td>3.7141 / +0.35</td><td><strong>0.03210</strong></td><td><strong>0.12146 / 0.7871 / 0.03916</strong></td><td>63.8s</td></tr>
+            <tr><td><code>v6</code> (candidate)</td><td><strong>2.4976</strong></td><td>6.6305</td><td><strong>2.4405</strong></td><td><strong>3.6237 / +0.13</strong></td><td>0.03252</td><td>0.12420 / 0.7758 / 0.04381</td><td><strong>22.9s (2.8&times;)</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        <strong>Slice Insights &amp; Cutover Decision:</strong> On live traffic, <code>v6</code> shines on unobserved trains (<code>n=262,881</code>, CRPS <code>2.4506 &rarr; 2.4361</code>),
+        <code>h_90_210m</code> (<code>2.6543 &rarr; 2.6325</code>), <code>delayed_ris</code> (<code>5.2005 &rarr; 5.1614</code>), ICE recovery candidates (<code>6.6483 &rarr; 6.5733</code>, bias <code>+1.47 &rarr; +0.59</code>),
+        and runs <strong>2.8&times; faster</strong>. However, <code>v5</code> wins live <code>RV&rarr;RV</code> transfers (<code>n=115,347</code>, <code>0.12194</code> vs <code>0.12476</code>, <code>p&lt;0.0001</code>) because <code>v6</code>&rsquo;s
+        <code>RV&rarr;RV</code> <code>mean_pair_rho</code> jumped from <code>0.4579</code> to <code>0.5649</code> (+23% over-correlated), and <code>v5</code> edges out <code>h_5_30m</code> (<code>2.0133</code> vs <code>2.0460</code>)
+        and <code>obs_upstream</code> (<code>2.7163</code> vs <code>2.7468</code>). <strong><code>v5</code> remains the live default on <code>:8080</code></strong> while <code>v6</code> is wired via
+        <code>--models-dir data/processed/models_v6</code> (ready for a <code>$0</code> local cross-gen blend / <code>RV&rarr;RV</code> copula shrinkage experiment).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>7. Phase 1 ($0 Local Fixes, Diagnostics &amp; Gate 1) &amp; Phase 2 Vault Status</h2>
+      <p>
+        All Phase 1 improvements were executed locally at <strong>$0 cloud spend</strong> (Nebius remains <code>0/0/0</code>, cumulative spend unchanged at <code>$41.22</code>).
+        Frozen model directories (<code>models/</code>, <code>models_v4/</code>, <code>models_v5/</code>, <code>models_v6/</code>, <code>benchmarks*/</code>) were left untouched.
+      </p>
+
+      <h3>7A. OpenBoards Data-Loss Fixes (Counterfactual 6-Snapshot Replay)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th>Before (<code>HEAD</code>)</th>
+              <th>After (Phase 1A)</th>
+              <th>Improvement</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Latest OB record match rate</td><td>55.0% (3,098 / 5,634)</td><td><strong>82.2% (4,629 / 5,634)</strong></td><td><span class="badge-good">+27.2 pp</span></td></tr>
+            <tr><td>Dropped non-standard categories</td><td>30.6% (1,723 / 5,634)</td><td><strong>0.7% (41 / 5,634)</strong></td><td><span class="badge-good">-97.6%</span></td></tr>
+            <tr><td>GTFS <code>RB</code> stop match rate (6 snaps)</td><td>4.14% (1,707 / 41,263)</td><td><strong>10.61% (4,378 / 41,263)</strong></td><td><span class="badge-good">2.56&times;</span></td></tr>
+            <tr><td>Unmapped causes (6 snaps)</td><td>18.71% (3,185 / 17,022)</td><td><strong>1.08% (184 / 17,022)</strong></td><td><span class="badge-good">-94.2%</span></td></tr>
+            <tr><td>False cancel alarms on non-canceled stops</td><td>796</td><td><strong>53</strong></td><td><span class="badge-good">-93.3%</span></td></tr>
+            <tr><td>Polled hub coverage / window / cap</td><td>30/45 hubs, +120m, cap 50</td><td><strong>51/51 hubs, +240m, cap 150</strong></td><td><span class="badge-good">100% hub coverage</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Also fixed: <code>live_audit_gt.py</code> batching <code>4 &rarr; 15</code> EVAs/POST with HTTP 400 body logging; <code>DbTimetablesFchgPoller.KEEP_M_TYPES</code> adding <code>"d"</code>/<code>"q"</code>;
+        <code>StreckenInfoPoller</code> preserving <code>is_closure</code> and setting <code>has_iris_feed=1</code>; OpenBoards platform changes moved before <code>_update_ris_rev_dict</code>.
+        Sidecar lag investigation confirmed running PID <code>45188</code> predated commit <code>64e232e</code>&rsquo;s O(N&sup2;) cycle fix (taking <code>1,761s</code>/cycle while <code>inf=35s</code>).
+      </p>
+
+      <h3>7B. Upgraded Live Vault Replay (<code>frame_id &ge; 626</code>, <code>8/8</code> OB40, <code>308,791</code> events, <code>120,000</code> transfers)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>System</th>
+              <th>CRPS (All)</th>
+              <th>FV CRPS</th>
+              <th>P&gt;15 Br</th>
+              <th>Cancel Brier</th>
+              <th>TrBrier / Macro4Br</th>
+              <th>TrAUC / TrECE</th>
+              <th>Post-scale <code>&rho;</code></th>
+              <th>Cycle Time</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>v0_timetable</code></td><td>2.4805</td><td>6.8402</td><td>0.02809</td><td>0.03072</td><td>0.12694 / 0.20239</td><td>0.5000 / 0.12694</td><td>&mdash;</td><td>&mdash;</td></tr>
+            <tr><td><code>db_ris_live</code></td><td>2.3459</td><td>4.7315</td><td>0.02574</td><td>0.02171</td><td>0.09518 / 0.13214</td><td>0.6427 / 0.09518</td><td>&mdash;</td><td>&mdash;</td></tr>
+            <tr><td><code>v5</code> (live default)</td><td><strong>1.7625</strong></td><td>3.4960</td><td>0.02435</td><td><strong>0.02103</strong></td><td>0.08148 / 0.10730</td><td>0.7835 / 0.03090</td><td>0.2843</td><td>47.96s</td></tr>
+            <tr><td><code>v6</code> (default cfg)</td><td>1.7637</td><td><strong>3.4938</strong></td><td><strong>0.02419</strong></td><td>0.02117</td><td><strong>0.08136 / 0.10680</strong></td><td><strong>0.7851 / 0.02816</strong></td><td>0.4114</td><td><strong>22.68s</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        <strong>Post-Hoc Sweeps (P0&ndash;P3):</strong>
+        (P0) Shrinking <code>alpha_RV&rarr;RV</code> from <code>0.85 &rarr; 0.15</code> drops <code>v6</code> live <code>RV&rarr;RV</code> <code>&rho;</code> from <code>0.4400 &rarr; 0.0776</code> and <code>RV&rarr;RV TrBrier</code> from <code>0.069135 &rarr; 0.068974</code> (beating <code>v5</code>&rsquo;s best <code>0.069002</code>).
+        Offline <code>v6/seq_gnn</code> also beats <code>v6/iter7</code> on <code>RV&rarr;RV</code> (<code>0.064763</code> vs <code>0.064769</code>) with 24% lower <code>&rho;</code>.
+        (P1) Raising <code>cancel_logit_shift_obs</code> above <code>+2.5</code> overshoots <code>obs_CanBr</code> (<code>0.01537 &rarr; 0.01787</code> on <code>v6</code>); <code>OB tt=="REAL"</code> upstream recovers <code>15.86%</code> of future <code>FV</code> stops (<code>407/2,567</code>).
+        (P2) Offline <code>PIT=True</code> hurt <code>v6</code> <code>RV</code> CRPS (<code>1.55200 &rarr; 1.55366</code>), while capping <code>hurdle_moln &le; 0.25</code> hurt <code>RV|&le;30m|obs=1</code> (<code>0.98704 &rarr; 0.99291</code>); an oracle 50/50 <code>v5+v6</code> blend reached <code>1.7563</code> CRPS live.
+        (P3 + OB ON/OFF A/B) Discovered <strong><code>59/197</code> features in <code>scaler_stats.pt</code> have <code>std=1e-4</code></strong> (constant zero offline); while <code>het_st_gat.py</code> and <code>seq_gnn</code> clamp inputs to <code>[-10, 10]</code>, live OpenBoards/IRIS/weather values saturate at <code>+10&sigma;</code> at direct polled hubs (4-frame OB ON vs OFF: control delta <code>+0.00001</code>, direct hub <code>CanBr -0.00025</code>, <code>P&gt;15Br -0.00058</code>, but <code>Bias +0.39 &rarr; +0.85</code> and <code>&rho; 0.405 &rarr; 0.421</code>).
+      </p>
+      <p>
+        <strong>Gate 1 Verdict:</strong> <strong>HOLD <code>models_v5</code> as live default on <code>:8080</code>.</strong> Calibrated <code>v6</code> clears live <code>RV&rarr;RV TrBrier</code> (<code>0.06897 &le; 0.1215</code>), <code>FV</code>, <code>P&gt;15Br</code>, <code>TrAUC</code>, <code>TrECE</code>, and speed (<code>22.68s</code>),
+        but misses the strict <code>CanBr &le; v5</code> bar (<code>0.02115</code> vs <code>0.02102</code>, <code>+0.00014</code>, <code>p&lt;0.0001</code>, driven by unobserved <code>RV</code> discrimination rather than calibration shift).
+      </p>
+
+      <h3>7C. Phase 2 Passive Accumulation Status (Not Yet at Gate 2)</h3>
+      <p>
+        Current vault on disk holds <code>394</code> frames spanning <strong>44.41h (1.85 days)</strong> (<code>2026-12-17 14:20 .. 2026-12-19 10:45 CET</code>), with <strong>0 weekday AM rush (05:00&ndash;09:00) frames</strong> and rolling FIFO eviction active at the default <code>2 GB</code> cap (<code>DEFAULT_ROLLING_CAP_BYTES</code>).
+        Phase 2 requires <code>&ge; 7</code> full days / <code>&ge; 24</code> stratified frames before Gate 2 re-evaluation; <strong>no cloud GPU VM is warranted or booted.</strong>
+      </p>
+    </section>
+
+    <footer class="foot">
+      Generated from verified benchmark, SQLite audit, and live daemon artifacts on <code>2026-12-19</code> · Local repository <code>resilient-transit-router</code>
+    </footer>
+  </div>
+</body>
+</html>

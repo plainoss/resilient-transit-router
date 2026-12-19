@@ -1,0 +1,18 @@
+[Unit]
+Description=Fetch, validate, and hot-reload Germany static GTFS feeds
+After=network-online.target rtr-engine.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=rtr
+Group=rtr
+WorkingDirectory=/opt/resilient-transit-router
+EnvironmentFile=/opt/resilient-transit-router/.env
+ExecStart=/usr/bin/python3 /opt/resilient-transit-router/scripts/update_gtfs.py \
+    --raw-dir /opt/resilient-transit-router/data/raw \
+    --reload-url http://127.0.0.1:8081/api/admin/reload_feeds
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/resilient-transit-router/data/raw

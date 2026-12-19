@@ -1,0 +1,11 @@
+[Unit]
+Description=Run static GTFS update check every 6 hours and daily at 03:30 Europe/Berlin
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Europe/Berlin
+OnCalendar=*-*-* 09,15,21:30:00 Europe/Berlin
+Persistent=true
+RandomizedDelaySec=180
+
+[Install]
+WantedBy=timers.target

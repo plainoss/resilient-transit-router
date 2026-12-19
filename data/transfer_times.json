@@ -1,0 +1,267 @@
+{
+  "version": "1.0",
+  "description": "Curated official DB/VVS/MVV/RMV/HVV/VBB minimum transfer walk times (Mindestumsteigezeit, MUZ) and physical sprint floors for major German rail hubs, paired with parametric fallback for all other stations.",
+  "parametric_defaults": {
+    "base_min": 2.0,
+    "detour_factor": 1.3,
+    "walk_speed_m_per_min": 60.0,
+    "level_penalty_min": 2.0,
+    "floor_ratio": 0.55
+  },
+  "hubs": {
+    "stuttgart hbf": {
+      "same_zone_min": 7,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {
+        "tief": [3, 2]
+      },
+      "zone_pairs": [
+        {
+          "from_zone": "main",
+          "to_zone": "tief",
+          "walk_min": 12,
+          "floor_min": 7,
+          "note": "Stuttgart 21 interim concourse walk (~450m + escalator)",
+          "valid_until": "2027-12"
+        }
+      ]
+    },
+    "muenchen hbf": {
+      "same_zone_min": 8,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {
+        "Gl.5-10": [4, 2],
+        "Gl.27-36": [4, 2],
+        "tief": [3, 2]
+      },
+      "zone_pairs": [
+        {
+          "from_zone": "main",
+          "to_zone": "Gl.5-10",
+          "walk_min": 10,
+          "floor_min": 6,
+          "note": "Main concourse ↔ Holzkirchner Flügelbahnhof (Gl. 5-10)"
+        },
+        {
+          "from_zone": "main",
+          "to_zone": "Gl.27-36",
+          "walk_min": 10,
+          "floor_min": 6,
+          "note": "Main concourse ↔ Starnberger Flügelbahnhof (Gl. 27-36)"
+        },
+        {
+          "from_zone": "Gl.27-36",
+          "to_zone": "Gl.5-10",
+          "walk_min": 14,
+          "floor_min": 9,
+          "note": "Starnberger Flügelbahnhof ↔ Holzkirchner Flügelbahnhof (full hall traverse)"
+        },
+        {
+          "from_zone": "main",
+          "to_zone": "tief",
+          "walk_min": 10,
+          "floor_min": 6,
+          "note": "Surface concourse ↔ S-Bahn Stammstrecke (tief)"
+        },
+        {
+          "from_zone": "Gl.5-10",
+          "to_zone": "tief",
+          "walk_min": 12,
+          "floor_min": 7,
+          "note": "Holzkirchner Flügelbahnhof ↔ S-Bahn Stammstrecke (tief)"
+        },
+        {
+          "from_zone": "Gl.27-36",
+          "to_zone": "tief",
+          "walk_min": 12,
+          "floor_min": 7,
+          "note": "Starnberger Flügelbahnhof ↔ S-Bahn Stammstrecke (tief)"
+        }
+      ]
+    },
+    "frankfurt main hbf": {
+      "same_zone_min": 9,
+      "same_zone_floor_min": 5,
+      "zone_same_min": {
+        "tief": [3, 2]
+      },
+      "zone_pairs": [
+        {
+          "from_zone": "main",
+          "to_zone": "tief",
+          "walk_min": 10,
+          "floor_min": 6,
+          "note": "24-track Kopfbahnhof concourse ↔ underground S-Bahn (Gl. 101-104)"
+        }
+      ]
+    },
+    "hamburg hbf": {
+      "same_zone_min": 11,
+      "same_zone_floor_min": 6,
+      "zone_same_min": {
+        "S-Bahn": [4, 2]
+      },
+      "zone_pairs": [
+        {
+          "from_zone": "main",
+          "to_zone": "S-Bahn",
+          "walk_min": 12,
+          "floor_min": 7,
+          "note": "High-density Wandelhalle/Südsteg ↔ underground S-Bahn"
+        }
+      ]
+    },
+    "berlin hbf": {
+      "same_zone_min": 6,
+      "same_zone_floor_min": 3,
+      "zone_same_min": {
+        "oben": [6, 3],
+        "tief": [6, 3]
+      },
+      "zone_pairs": [
+        {
+          "from_zone": "oben",
+          "to_zone": "tief",
+          "walk_min": 9,
+          "floor_min": 5,
+          "note": "Stadtbahn upper level (+10m) ↔ Tiergartentunnel lower level (-15m)"
+        }
+      ]
+    },
+    "leipzig hbf": {
+      "same_zone_min": 8,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {
+        "tief": [3, 2]
+      },
+      "zone_pairs": [
+        {
+          "from_zone": "main",
+          "to_zone": "tief",
+          "walk_min": 9,
+          "floor_min": 5,
+          "note": "Kopfbahnhof main hall ↔ City-Tunnel S-Bahn (tief)"
+        }
+      ]
+    },
+    "koeln hbf": {
+      "same_zone_min": 9,
+      "same_zone_floor_min": 5,
+      "zone_same_min": {},
+      "zone_pairs": []
+    },
+    "koeln messe deutz": {
+      "same_zone_min": 5,
+      "same_zone_floor_min": 3,
+      "zone_same_min": {
+        "Gl.11-12": [3, 2]
+      },
+      "zone_pairs": [
+        {
+          "from_zone": "main",
+          "to_zone": "Gl.11-12",
+          "walk_min": 8,
+          "floor_min": 5,
+          "note": "Upper tracks (Gl. 1-10) ↔ lower ICE tracks (Gl. 11-12)"
+        }
+      ]
+    },
+    "hannover hbf": {
+      "same_zone_min": 8,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {},
+      "zone_pairs": []
+    },
+    "nuernberg hbf": {
+      "same_zone_min": 8,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {},
+      "zone_pairs": []
+    },
+    "mannheim hbf": {
+      "same_zone_min": 7,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {},
+      "zone_pairs": []
+    },
+    "duesseldorf hbf": {
+      "same_zone_min": 8,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {},
+      "zone_pairs": []
+    },
+    "karlsruhe hbf": {
+      "same_zone_min": 6,
+      "same_zone_floor_min": 3,
+      "zone_same_min": {
+        "Vorplatz": [3, 2],
+        "Albtalbahnhof": [3, 2]
+      },
+      "zone_pairs": [
+        {
+          "from_zone": "main",
+          "to_zone": "Vorplatz",
+          "walk_min": 6,
+          "floor_min": 4,
+          "note": "Main rail hall ↔ Bahnhofsvorplatz Stadtbahn"
+        },
+        {
+          "from_zone": "main",
+          "to_zone": "Albtalbahnhof",
+          "walk_min": 9,
+          "floor_min": 5,
+          "note": "Main rail hall ↔ Albtalbahnhof (~360m walk)"
+        },
+        {
+          "from_zone": "Vorplatz",
+          "to_zone": "Albtalbahnhof",
+          "walk_min": 6,
+          "floor_min": 4,
+          "note": "Bahnhofsvorplatz ↔ Albtalbahnhof"
+        }
+      ]
+    },
+    "dresden hbf": {
+      "same_zone_min": 7,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {},
+      "zone_pairs": []
+    },
+    "essen hbf": {
+      "same_zone_min": 7,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {},
+      "zone_pairs": []
+    },
+    "dortmund hbf": {
+      "same_zone_min": 8,
+      "same_zone_floor_min": 4,
+      "zone_same_min": {},
+      "zone_pairs": []
+    },
+    "frankfurt am main flughafen fernbahnhof": {
+      "same_zone_min": 5,
+      "same_zone_floor_min": 3,
+      "zone_same_min": {},
+      "zone_pairs": []
+    },
+    "frankfurt main flughafen regionalbahnhof": {
+      "same_zone_min": 4,
+      "same_zone_floor_min": 2,
+      "zone_same_min": {},
+      "zone_pairs": []
+    }
+  },
+  "cross_key_twins": [
+    {
+      "key_a": "frankfurt am main flughafen fernbahnhof",
+      "key_b": "frankfurt main flughafen regionalbahnhof",
+      "walk_min": 10,
+      "floor_min": 6,
+      "hub_label": "Frankfurt Flughafen",
+      "label_a": "Fernbf",
+      "label_b": "Regionalbf",
+      "note": "Frankfurt Airport skywalk between Fernbahnhof (ICE) and Regionalbahnhof (S-Bahn/RE)"
+    }
+  ]
+}

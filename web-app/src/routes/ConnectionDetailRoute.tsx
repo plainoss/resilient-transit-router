@@ -1,0 +1,1222 @@
+import { Link, Outlet, getRouteApi, useCanGoBack, useMatchRoute, useNavigate, useRouter } from '@tanstack/react-router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CascadeSection } from '../components/CascadeSection';
+import {
+  IconArrowBack,
+  IconBolt,
+  IconCheck,
+  IconChevronRight,
+  IconClose,
+  IconEdit,
+  IconExpandLess,
+  IconExpandMore,
+  IconSparkle,
+  IconWalk,
+  IconWarning,
+} from '../components/Icons';
+import { LedgerTimeCells } from '../components/LedgerStopCells';
+import { UnifiedHistograms } from '../components/UnifiedHistograms';
+import { useRouteData } from '../context/RouteDataContext';
+import type { LegInfo, TripTrajectoryResponse } from '../types';
+import {
+  buildCascadeScenarios,
+  classifyTransitProduct,
+  connectionOkColor,
+  fmtDelta,
+  fmtDur,
+  fmtFeedFreshness,
+  fmtTime,
+  itinEffDur,
+  itinEstArrMin,
+  itinEstDepMin,
+  legDbArrDelay,
+  legDbDepDelay,
+  legEstArrDelay,
+  legEstDepDelay,
+  pct,
+  pct1,
+  productColors,
+  shortHubName,
+  targetProb,
+  todayLocalISO,
+  transferRiskAssessment,
+  useCompactView,
+} from '../utils';
+
+const routeApi = getRouteApi('/_planner/connection/$depId');
+
+export function ConnectionDetailRoute() {
+  const { depId } = routeApi.useParams();
+  const search = routeApi.useSearch();
+  const router = useRouter();
+  const canGoBack = useCanGoBack();
+  const navigate = useNavigate();
+  const matchRoute = useMatchRoute();
+  const isTripView = Boolean(matchRoute({ to: '/connection/$depId/trip/$tripId', fuzzy: true }));
+  const { routeData, loading, live, simParam, hubWalks, simOverrides, injectDisruption, clearSim, setHubWalk, resetHubWalk, clearAllHubWalks } = useRouteData();
+  const compact = useCompactView(720);
+  const tripDate = search.date || todayLocalISO();
+  const freshnessLabel = fmtFeedFreshness(live?.feed_timestamp);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(
+    typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+  );
+  const restoreRafRef = useRef<number | null>(null);
+  const wasTripViewRef = useRef(false);
+
+  const it = useMemo(
+    () => (routeData?.itineraries || []).find((x) => x.id === depId) || null,
+    [routeData, depId]
+  );
+
+  const [selectedTransferIdx, setSelectedTransferIdx] = useState(0);
+  const [selectedCaseId, setSelectedCaseId] = useState('A');
+  const [selectedHistOutcome, setSelectedHistOutcome] = useState(0);
+  const [showRare, setShowRare] = useState(false);
+  const [simOpen, setSimOpen] = useState(false);
+  const [simLegIdx, setSimLegIdx] = useState(0);
+  const [histTab, setHistTab] = useState<'arrival' | 'transfer'>('arrival');
+  const [editingWalkIdx, setEditingWalkIdx] = useState<number | null>(null);
+  const [expandedInlineLegs, setExpandedInlineLegs] = useState<Record<number, boolean>>({});
+  const [legStopsCache, setLegStopsCache] = useState<
+    Record<string, { loading: boolean; error: string | null; data: TripTrajectoryResponse | null }>
+  >({});
+  const inlineAbortRef = useRef<Map<string, AbortController>>(new Map());
+
+  const legCacheKey = useCallback(
+    (lg: LegInfo) =>
+      `${lg.trip_id}|${lg.from_id}|${lg.to_id}|${tripDate}|${simParam || ''}|${live?.feed_timestamp || 0}`,
+    [tripDate, simParam, live?.feed_timestamp]
+  );
+
+  const fetchInlineStops = useCallback(
+    (lg: LegInfo) => {
+      const key = legCacheKey(lg);
+      inlineAbortRef.current.get(key)?.abort();
+      const ac = new AbortController();
+      inlineAbortRef.current.set(key, ac);
+
+      setLegStopsCache((prev) => ({
+        ...prev,
+        [key]: { loading: true, error: null, data: prev[key]?.data ?? null },
+      }));
+
+      const qs = new URLSearchParams({ trip_id: lg.trip_id, date: tripDate });
+      if (lg.from_id) qs.set('from_id', lg.from_id);
+      if (lg.to_id) qs.set('to_id', lg.to_id);
+      if (simParam) qs.set('sim', simParam);
+
+      fetch(`/api/trip?${qs.toString()}`, { signal: ac.signal })
+        .then(async (res) => {
+          if (!res.ok) throw new Error('load_failed');
+          return (await res.json()) as TripTrajectoryResponse;
+        })
+        .then((data) => {
+          if (ac.signal.aborted) return;
+          if (inlineAbortRef.current.get(key) === ac) {
+            inlineAbortRef.current.delete(key);
+          }
+          setLegStopsCache((prev) => ({
+            ...prev,
+            [key]: { loading: false, error: null, data },
+          }));
+        })
+        .catch(() => {
+          if (ac.signal.aborted) {
+            if (inlineAbortRef.current.get(key) === ac) {
+              inlineAbortRef.current.delete(key);
+              setLegStopsCache((prev) => {
+                const cur = prev[key];
+                if (!cur?.loading) return prev;
+                return { ...prev, [key]: { ...cur, loading: false } };
+              });
+            }
+            return;
+          }
+          if (inlineAbortRef.current.get(key) === ac) {
+            inlineAbortRef.current.delete(key);
+          }
+          setLegStopsCache((prev) => ({
+            ...prev,
+            [key]: { loading: false, error: "Couldn't load intermediate stops.", data: null },
+          }));
+        });
+    },
+    [legCacheKey, tripDate, simParam]
+  );
+
+  const toggleInlineStops = useCallback(
+    (li: number, lg: LegInfo) => {
+      const nextOpen = !expandedInlineLegs[li];
+      setExpandedInlineLegs((prev) => ({ ...prev, [li]: !prev[li] }));
+      if (nextOpen) {
+        const entry = legStopsCache[legCacheKey(lg)];
+        if (!entry || (!entry.loading && !entry.data)) {
+          fetchInlineStops(lg);
+        }
+      }
+    },
+    [expandedInlineLegs, legStopsCache, legCacheKey, fetchInlineStops]
+  );
+
+  useEffect(() => {
+    return () => {
+      inlineAbortRef.current.forEach((ac) => ac.abort());
+      inlineAbortRef.current.clear();
+    };
+  }, []);
+
+  // Refresh open inline stops if live feed updates in the background
+  useEffect(() => {
+    if (!it) return;
+    it.legs.forEach((lg, li) => {
+      if (!expandedInlineLegs[li]) return;
+      const entry = legStopsCache[legCacheKey(lg)];
+      if (!entry || (!entry.loading && !entry.data)) {
+        fetchInlineStops(lg);
+      }
+    });
+  }, [live?.feed_timestamp, it, expandedInlineLegs, legStopsCache, legCacheKey, fetchInlineStops]);
+
+  // Reset selections and pick riskiest transfer whenever depId changes
+  useEffect(() => {
+    setSelectedCaseId('A');
+    setSelectedHistOutcome(0);
+    setShowRare(false);
+    setSimLegIdx(0);
+    setHistTab('arrival');
+    setEditingWalkIdx(null);
+    setExpandedInlineLegs({});
+    inlineAbortRef.current.forEach((ac) => ac.abort());
+    inlineAbortRef.current.clear();
+    setLegStopsCache((prev) => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.loading) {
+          changed = true;
+          next[k] = { ...v, loading: false };
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (!it?.transfer_nodes?.length) {
+      setSelectedTransferIdx(0);
+      return;
+    }
+    let worstIdx = 0;
+    let worstProb = 2;
+    it.transfer_nodes.forEach((tn, idx) => {
+      if (tn.catch_prob < worstProb) {
+        worstProb = tn.catch_prob;
+        worstIdx = idx;
+      }
+    });
+    setSelectedTransferIdx(worstIdx);
+  }, [depId, it?.id, tripDate, simParam]);
+
+  const handleClose = useCallback(() => {
+    if (canGoBack) {
+      router.history.back();
+    } else {
+      navigate({ to: '/', search: () => search, resetScroll: false });
+    }
+  }, [canGoBack, router, navigate, search]);
+
+  const handleCloseToPlanner = useCallback(() => {
+    navigate({ to: '/', search: () => search, resetScroll: false });
+  }, [navigate, search]);
+
+  useEffect(() => {
+    if (restoreRafRef.current != null) {
+      cancelAnimationFrame(restoreRafRef.current);
+      restoreRafRef.current = null;
+    }
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    if (!dlg.open) {
+      try {
+        dlg.showModal();
+      } catch {
+        // Ignore if already open
+      }
+    }
+    if (!dlg.contains(document.activeElement)) {
+      const target = Array.from(
+        dlg.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input, select, [tabindex="0"]')
+      ).find((el) => el.offsetParent !== null);
+      target?.focus();
+    }
+    return () => {
+      if (dlg.open) dlg.close();
+      const prev = previousFocusRef.current;
+      if (prev && prev.isConnected) {
+        restoreRafRef.current = requestAnimationFrame(() => {
+          restoreRafRef.current = null;
+          if (!dialogRef.current?.open && prev.isConnected) prev.focus();
+        });
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (wasTripViewRef.current && !isTripView) {
+      const dlg = dialogRef.current;
+      if (dlg && !dlg.contains(document.activeElement)) {
+        const target = Array.from(
+          dlg.querySelectorAll<HTMLElement>(
+            '.itin-link-btn, .itin-stops-cue, .itin-inline-cta, .itin-transfer-row, #detail-modal-back, #detail-modal-close'
+          )
+        ).find((el) => el.offsetParent !== null);
+        target?.focus();
+      }
+    }
+    wasTripViewRef.current = isTripView;
+  }, [isTripView]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isTripView) {
+        e.preventDefault();
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleClose, isTripView]);
+
+  const scenarios = useMemo(() => (it ? buildCascadeScenarios(it) : []), [it]);
+
+  const handleSelectCase = (caseId: string) => {
+    setSelectedCaseId(caseId);
+    if (caseId === 'A') {
+      setSelectedHistOutcome(0);
+    } else {
+      const m = /^T(\d+)F(\d+)$/.exec(caseId);
+      if (m) {
+        setSelectedTransferIdx(Number(m[1]));
+        setSelectedHistOutcome(Number(m[2]) + 1);
+      }
+    }
+  };
+
+  const handleSelectPeak = (peakIdx: number) => {
+    if (!it) return;
+    const peaks = it.metrics.arrival_peaks || [];
+    const pk = peaks[peakIdx];
+    if (!pk) return;
+    if (pk.is_plan_a) {
+      setSelectedHistOutcome(0);
+      setSelectedCaseId('A');
+      return;
+    }
+    let bestHi = -1;
+    let bestFi = -1;
+    let bestScore = Infinity;
+    (it.transfer_nodes || []).forEach((n, hi) => {
+      (n.fallbacks || []).forEach((fb, fi) => {
+        const diff = Math.abs(fb.expected_final_arr_min - pk.arr_min);
+        const score = diff + (hi === selectedTransferIdx ? -1 : 0);
+        if (score < bestScore) {
+          bestScore = score;
+          bestHi = hi;
+          bestFi = fi;
+        }
+      });
+    });
+    if (bestHi >= 0) {
+      setSelectedTransferIdx(bestHi);
+      setSelectedHistOutcome(bestFi + 1);
+      setSelectedCaseId(`T${bestHi}F${bestFi}`);
+    }
+  };
+
+  const dlMode = routeData?.deadline_min != null;
+  const dlStr = dlMode && routeData?.deadline_min != null ? fmtTime(routeData.deadline_min) : '';
+  const dlImpossible =
+    dlMode && (routeData?.itineraries || []).every((x) => (x.metrics.prob_arrive_by_deadline ?? 0) < 0.05);
+
+  const simCount = Math.max(live?.simulated_trip_ids?.length || 0, Object.keys(simOverrides).length);
+  const hasSim = simCount > 0;
+  const simLeg = it ? it.legs[Math.min(simLegIdx, Math.max(0, it.legs.length - 1))] : null;
+
+  const okColor = it ? (it.is_canceled ? 'var(--bad)' : it.transfers === 0 ? 'var(--good)' : connectionOkColor(it)) : 'var(--good)';
+  const okTone =
+    okColor === 'var(--bad)' ? 'tone-bad' : okColor === 'var(--mid)' ? 'tone-mid' : 'tone-good';
+
+  const verdict = !it || !routeData
+    ? null
+    : it.is_canceled
+    ? { cls: 'badge-bad', kind: 'warn' as const, text: 'Canceled' }
+    : dlImpossible
+    ? { cls: 'badge-mid', kind: 'warn' as const, text: `Cannot arrive by ${dlStr}` }
+    : it.id === routeData.best_tradeoff_id
+    ? {
+        cls: 'badge-brand',
+        kind: 'best' as const,
+        text: `Best trade-off · ${
+          fmtDelta(it.metrics.delta_vs_fastest_min) === 'Fastest'
+            ? 'fastest overall'
+            : `${fmtDelta(it.metrics.delta_vs_fastest_min)} vs fastest`
+        }`,
+      }
+    : it.metrics.is_pareto_optimal && !it.metrics.is_fsd_dominated
+    ? { cls: 'badge-good', kind: 'good' as const, text: 'Top trade-off' }
+    : null;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      id="detail-overlay"
+      className="detail-dialog"
+      aria-modal="true"
+      aria-labelledby={isTripView ? 'trip-modal-title' : 'detail-modal-title'}
+      onCancel={(e) => {
+        e.preventDefault();
+        if (isTripView) {
+          if (canGoBack) {
+            router.history.back();
+          } else {
+            navigate({ to: '/connection/$depId', params: { depId }, search: () => search, resetScroll: false });
+          }
+        } else {
+          handleClose();
+        }
+      }}
+      onClick={(e) => {
+        if (e.target === dialogRef.current) {
+          if (isTripView) handleCloseToPlanner();
+          else handleClose();
+        }
+      }}
+    >
+      <div className="detail-shell">
+        {isTripView ? (
+          <Outlet />
+        ) : (
+          <>
+          <header className="detail-modal-head">
+            <button
+              id="detail-modal-back"
+              type="button"
+              className="btn-icon-standard detail-back-btn"
+              aria-label="Back to connections"
+              onClick={handleClose}
+            >
+              <IconArrowBack size={20} />
+            </button>
+
+            <div className="detail-modal-title-wrap">
+              <h3 id="detail-modal-title">
+                {routeData
+                  ? `${shortHubName(routeData.origin_name)} → ${shortHubName(routeData.dest_name)}`
+                  : 'Connection details'}
+              </h3>
+            </div>
+
+            <div className="detail-head-actions">
+              {it && it.legs.length > 0 && (
+                <button
+                  type="button"
+                  className={`md-assist-chip sim-toggle-btn ${hasSim ? 'is-sim-active' : ''}`}
+                  aria-expanded={simOpen}
+                  aria-controls="sim-drawer"
+                  onClick={() => setSimOpen((v) => !v)}
+                >
+                  <IconBolt size={15} />
+                  <span>What-if</span>
+                </button>
+              )}
+              <button
+                id="detail-modal-close"
+                type="button"
+                className="btn-icon-standard detail-close-btn"
+                aria-label="Close connection details"
+                onClick={handleClose}
+              >
+                <IconClose size={20} />
+              </button>
+            </div>
+          </header>
+
+          {/* Collapsible Inline What-If Simulator Drawer */}
+          {(hasSim || (it && simOpen)) && (
+            <div id="sim-drawer" className={`sim-drawer ${it && simOpen ? 'is-open' : 'is-banner'}`}>
+              {!it || !simOpen ? (
+                <div className="sim-banner-row">
+                  <span className="sim-banner-lbl">
+                    Live simulation active ({simCount} {simCount === 1 ? 'train' : 'trains'})
+                  </span>
+                  <div className="sim-banner-btns">
+                    {it && (
+                      <button type="button" className="btn btn-tonal btn-sm" onClick={() => setSimOpen(true)}>
+                        Edit
+                      </button>
+                    )}
+                    <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => clearSim()}>
+                      Reset
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="sim-drawer-top">
+                    <span className="muted">Simulate live delay or cancellation on leg:</span>
+                    {it.legs.length > 1 && (
+                      <div className="sim-leg-pills">
+                        {it.legs.map((lg, li) => (
+                          <button
+                            key={lg.trip_id + li}
+                            type="button"
+                            className="win-btn md-filter-chip"
+                            aria-pressed={li === simLegIdx}
+                            onClick={() => setSimLegIdx(li)}
+                          >
+                            {li === simLegIdx && <IconCheck size={14} />}
+                            <span>{lg.route_short}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  {simLeg && (() => {
+                    const activeLegSim = simOverrides[simLeg.trip_id];
+                    return (
+                      <div className="sim-action-row">
+                        <button
+                          type="button"
+                          className="btn btn-tonal sim-action-btn"
+                          aria-pressed={Boolean(activeLegSim && !activeLegSim.canceled && activeLegSim.delayMin === 15)}
+                          onClick={() => injectDisruption(simLeg.trip_id, 15, false)}
+                        >
+                          +15m on {simLeg.route_short}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-tonal sim-action-btn"
+                          aria-pressed={Boolean(activeLegSim && !activeLegSim.canceled && activeLegSim.delayMin === 30)}
+                          onClick={() => injectDisruption(simLeg.trip_id, 30, false)}
+                        >
+                          +30m
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger-outline sim-action-btn"
+                          aria-pressed={Boolean(activeLegSim?.canceled)}
+                          onClick={() => injectDisruption(simLeg.trip_id, 0, true)}
+                        >
+                          Cancel leg
+                        </button>
+                        {hasSim && (
+                          <button
+                            type="button"
+                            className="btn btn-outlined sim-action-btn"
+                            onClick={() => clearSim()}
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </>
+              )}
+            </div>
+          )}
+
+          <div id="detail-modal-body" className="detail-modal-body">
+            {!it || !routeData ? (
+              <div className="empty-state">
+                <p className="muted">
+                  {loading
+                    ? 'Loading route details…'
+                    : hasSim
+                    ? 'This connection was canceled or replanned under your active simulation.'
+                    : Object.keys(hubWalks).length > 0
+                    ? 'Departure unavailable for the selected filters or custom walk times.'
+                    : 'Departure unavailable for the selected filters.'}
+                </p>
+                <div className="empty-state-actions">
+                  {!loading && hasSim && (
+                    <button
+                      type="button"
+                      className="btn btn-danger-outline btn-sm"
+                      onClick={() => clearSim()}
+                    >
+                      Reset simulation
+                    </button>
+                  )}
+                  {!loading && Object.keys(hubWalks).length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-tonal btn-sm"
+                      onClick={() => clearAllHubWalks()}
+                    >
+                      Reset custom walks
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={handleClose}>
+                    Back to connections
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="u-drawer u-drawer-modal" data-drawer={it.id}>
+                {/* ZONE 1: Hero Summary Card */}
+                <section className="detail-hero" aria-label="Connection summary">
+                  {it.is_canceled && (
+                    <div className="status-banner status-banner-bad" style={{ marginBottom: '0.5rem' }}>
+                      <IconWarning size={16} />
+                      <span>
+                        <strong>Canceled</strong> · {it.canceled_reason || 'This connection does not run as scheduled.'}
+                      </span>
+                    </div>
+                  )}
+                  {verdict && (
+                    <div className="hero-eyebrow">
+                      <span className={`badge ${verdict.cls}`}>
+                        {verdict.kind === 'best' ? (
+                          <IconSparkle size={12} />
+                        ) : verdict.kind === 'warn' ? (
+                          <IconWarning size={13} />
+                        ) : (
+                          <IconCheck size={12} />
+                        )}
+                        <span>{verdict.text}</span>
+                      </span>
+                      {!it.is_canceled && it.has_delayed_earlier_catch && (
+                        <span className="badge badge-mid" title="Catches an earlier-scheduled train currently running late">
+                          Late catch
+                        </span>
+                      )}
+                      <span id="detail-modal-ok" className={`hero-ok-pill ${okTone}`}>
+                        {it.is_canceled
+                          ? 'Canceled'
+                          : it.transfers === 0
+                          ? 'Direct train'
+                          : `${pct(it.metrics.prob_no_missed_transfer)} on plan`}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="hero-time-row">
+                    <div>
+                      <strong className={`hero-times ${it.is_canceled ? 'u-times-canceled' : ''}`}>
+                        {it.is_canceled
+                          ? `${fmtTime(it.dep_min)} → ${fmtTime(it.scheduled_arr_min)}`
+                          : `${fmtTime(itinEstDepMin(it))} → ${
+                              it.has_delayed_earlier_catch ? `~${fmtTime(itinEstArrMin(it))}` : fmtTime(itinEstArrMin(it))
+                            }`}
+                      </strong>
+                      <div className="hero-plan-dur">
+                        {!it.is_canceled &&
+                        (itinEstDepMin(it) !== it.dep_min || itinEstArrMin(it) !== it.scheduled_arr_min)
+                          ? `sched ${fmtTime(it.dep_min)}–${fmtTime(it.scheduled_arr_min)} · ${fmtDur(
+                              Math.max(1, itinEstArrMin(it) - itinEstDepMin(it))
+                            )} est`
+                          : `${fmtDur(itinEffDur(it))} plan`}
+                      </div>
+                    </div>
+                    {!verdict && (
+                      <div className="hero-eyebrow">
+                        {!it.is_canceled && it.has_delayed_earlier_catch && (
+                          <span className="badge badge-mid">Late catch</span>
+                        )}
+                        <span id="detail-modal-ok" className={`hero-ok-pill ${okTone}`}>
+                          {it.is_canceled
+                            ? 'Canceled'
+                            : it.transfers === 0
+                            ? 'Direct train'
+                            : `${pct(it.metrics.prob_no_missed_transfer)} on plan`}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {!it.is_canceled && (
+                    <div className="hero-kpis">
+                      <div className="hero-kpi">
+                        <span className="hero-kpi-lbl">Expected</span>
+                        <strong className="hero-kpi-val">{fmtDur(it.metrics.expected_duration_min)}</strong>
+                        <span className="hero-kpi-sub">arr ~{fmtTime(it.metrics.expected_arr_min)}</span>
+                      </div>
+                      <div className="hero-kpi">
+                        <span className="hero-kpi-lbl">Worst 10%</span>
+                        <strong className="hero-kpi-val">{fmtDur(it.metrics.cvar90_duration_min)}</strong>
+                        <span className="hero-kpi-sub">arr ~{fmtTime(it.metrics.cvar90_arr_min)}</span>
+                      </div>
+                      <div className="hero-kpi">
+                        <span className="hero-kpi-lbl">{dlMode ? `By ${dlStr}` : 'On time (≤15m)'}</span>
+                        <strong className="hero-kpi-val">
+                          {dlMode ? pct1(targetProb(it, routeData)) : pct(it.metrics.prob_on_time_15m)}
+                        </strong>
+                        <span className="hero-kpi-sub">
+                          {it.metrics.prob_fahrgastrechte_60m >= 0.01
+                            ? `≥60m ${pct(it.metrics.prob_fahrgastrechte_60m)}`
+                            : fmtDelta(it.metrics.delta_vs_fastest_min)}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {it.bottleneck_warnings?.length > 0 && (
+                    <div className="hero-warn-line">
+                      <span className="badge badge-mid">
+                        <IconWarning size={13} />
+                        <span>{it.bottleneck_warnings.join(' · ')}</span>
+                      </span>
+                    </div>
+                  )}
+                </section>
+
+                {/* ZONE 2: Unified Vertical Itinerary Spine (Panel 2 · 2-Column DB | Est Ledger) */}
+                <section className="itinerary-card" aria-label="Legs and transfers">
+                  <div className="section-head">
+                    <h4>Itinerary &amp; transfers</h4>
+                    <span className="muted itin-fresh-key">
+                      {freshnessLabel ? `${freshnessLabel} · ` : ''}DB left · Est if ≠
+                    </span>
+                  </div>
+
+                  <div className="itin-ledger-head" aria-label="Itinerary columns">
+                    <span className="ledger-col-hdr">DB</span>
+                    <span className="ledger-col-hdr">Est</span>
+                    <span aria-hidden="true" />
+                    <span>Leg / Gl.</span>
+                  </div>
+
+                  <div className="itin-timeline">
+                    {it.legs.map((lg, li) => {
+                      const tn = it.transfer_nodes?.[li] || null;
+                      const nextLg = it.legs[li + 1];
+                      const prod = productColors(classifyTransitProduct(lg.route_short, lg.train_cat));
+                      const depEstD = legEstDepDelay(lg);
+                      const arrEstD = legEstArrDelay(lg);
+                      const schedDur = Math.max(1, lg.arr_min - lg.dep_min);
+                      const dbDepD = legDbDepDelay(lg);
+                      const dbArrD = legDbArrDelay(lg);
+                      const interCount = lg.intermediate_stops_count;
+                      const hasInlineStops = interCount == null || interCount > 0;
+                      const isInlineOpen = Boolean(expandedInlineLegs[li]);
+                      const inlineEntry = legStopsCache[legCacheKey(lg)];
+                      const risk = tn ? transferRiskAssessment(it, tn, li) : null;
+                      const effBuf = tn ? tn.effective_buffer_min ?? tn.scheduled_buffer_min : 0;
+                      const puf = tn ? effBuf - tn.min_transfer_min : 0;
+                      const trClr =
+                        risk?.level === 'bad' ? 'var(--bad)' : risk?.level === 'mid' ? 'var(--mid)' : 'var(--good)';
+                      const trTone =
+                        risk?.level === 'bad' ? 'badge-bad' : risk?.level === 'mid' ? 'tone-mid' : 'tone-good';
+
+                      const riddenStops = inlineEntry?.data
+                        ? inlineEntry.data.stops.filter((s) => s.segment === 'ridden')
+                        : [];
+                      const midStops = riddenStops.length > 2 ? riddenStops.slice(1, -1) : [];
+                      const upstreamCount = inlineEntry?.data
+                        ? inlineEntry.data.stops.filter((s) => s.segment === 'upstream').length
+                        : 0;
+                      const onwardCount = inlineEntry?.data
+                        ? inlineEntry.data.stops.filter((s) => s.segment === 'onward').length
+                        : 0;
+
+                      return (
+                        <div key={lg.trip_id + li} className="itin-block">
+                          <div
+                            className="itin-leg-card"
+                            style={{ '--leg-c': prod.stroke } as React.CSSProperties}
+                          >
+                            {/* Departure endpoint row */}
+                            <div className="itin-ledger-ev">
+                              <LedgerTimeCells
+                                schedMin={lg.dep_min}
+                                estDelayRaw={depEstD}
+                                dbDelayRaw={dbDepD}
+                                canceled={lg.live_canceled}
+                              />
+                              <div className="itin-spine-col" aria-hidden="true">
+                                <span className="itin-dot" style={{ borderColor: prod.stroke }} />
+                              </div>
+                              <div className="itin-ep-body">
+                                <div className="itin-ep-head">
+                                  <span className="itin-ep-name">{shortHubName(lg.from_name)}</span>
+                                  {lg.dep_track && <span className="gl-pill">Gl. {lg.dep_track}</span>}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Middle train + action row */}
+                            <div className="itin-ledger-mid">
+                              <div className="ledger-span2-muted">{fmtDur(schedDur)} sched</div>
+                              <div className="itin-spine-col" aria-hidden="true">
+                                <span className="itin-track" style={{ background: prod.stroke }} />
+                              </div>
+                              <div className="itin-mid-body">
+                                <div className="itin-mid-main">
+                                  <span
+                                    className="itin-route-pill"
+                                    style={{ background: prod.bg, color: prod.fg }}
+                                  >
+                                    {lg.route_short}
+                                  </span>
+                                  {lg.terminus_name && (
+                                    <span className="itin-headsign muted">
+                                      → {shortHubName(lg.terminus_name)}
+                                    </span>
+                                  )}
+                                  {lg.live_canceled ? (
+                                    <span className="badge badge-bad">Canceled</span>
+                                  ) : lg.is_telemetry_missing ? (
+                                    <span className="muted itin-avg-hint">
+                                      No live · {arrEstD === 0 ? 'on time avg' : `+${arrEstD}m avg`}
+                                    </span>
+                                  ) : dbArrD == null && arrEstD >= 1 ? (
+                                    <span className="muted itin-avg-hint">+{arrEstD}m avg</span>
+                                  ) : null}
+                                  {lg.is_delayed_earlier_catch && (
+                                    <span className="badge badge-mid">Earlier delayed train</span>
+                                  )}
+                                </div>
+                                <div className="itin-mid-actions">
+                                  {hasInlineStops ? (
+                                    <button
+                                      type="button"
+                                      className="itin-link-btn"
+                                      data-inline-stops-leg={li}
+                                      aria-expanded={isInlineOpen}
+                                      onClick={() => toggleInlineStops(li, lg)}
+                                    >
+                                      <span>
+                                        {interCount != null
+                                          ? `${interCount} ${interCount === 1 ? 'stop' : 'stops'}`
+                                          : 'Stops'}
+                                      </span>
+                                      {isInlineOpen ? (
+                                        <IconExpandLess size={15} />
+                                      ) : (
+                                        <IconExpandMore size={15} />
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <Link
+                                      to="/connection/$depId/trip/$tripId"
+                                      params={{ depId: it.id, tripId: lg.trip_id }}
+                                      search={() => search}
+                                      className="itin-stops-cue"
+                                      data-open-trip-leg={li}
+                                    >
+                                      <span>Full trip</span>
+                                      <IconChevronRight size={15} />
+                                    </Link>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Inline Expanded Intermediate Stops (SEPARATE arr & dep rows) */}
+                            {isInlineOpen && (
+                              <div className="itin-inline-stops">
+                                {inlineEntry?.loading && (
+                                  <div className="itin-inline-status muted">
+                                    Loading intermediate stops…
+                                  </div>
+                                )}
+                                {inlineEntry?.error && (
+                                  <div className="itin-inline-status">
+                                    <span className="muted">{inlineEntry.error}</span>
+                                    <button
+                                      type="button"
+                                      className="itin-link-btn"
+                                      onClick={() => fetchInlineStops(lg)}
+                                    >
+                                      Retry
+                                    </button>
+                                  </div>
+                                )}
+                                {!inlineEntry?.loading && !inlineEntry?.error && inlineEntry?.data && (
+                                  <>
+                                    {midStops.length > 0 ? (
+                                      <>
+                                        <div className="itin-inline-hdr">
+                                          <span className="ledger-col-hdr">DB</span>
+                                          <span className="ledger-col-hdr">Est</span>
+                                          <span aria-hidden="true" />
+                                          <span>Intermediate (arr / dep)</span>
+                                        </div>
+                                        {midStops.map((st) => {
+                                          const arrDb =
+                                            st.live_arr_delay_min !== undefined
+                                              ? st.live_arr_delay_min
+                                              : st.live_delay_min;
+                                          const depDb =
+                                            st.live_dep_delay_min !== undefined
+                                              ? st.live_dep_delay_min
+                                              : st.live_delay_min;
+                                          const dwell = Math.max(0, st.dep_min - st.arr_min);
+                                          return (
+                                            <div key={st.seq} className="itin-istop-block">
+                                              <div className="itin-istop-row">
+                                                <LedgerTimeCells
+                                                  kind="arr"
+                                                  schedMin={st.arr_min}
+                                                  estDelayRaw={st.expected_arr_delay_min ?? st.expected_delay_min ?? 0}
+                                                  dbDelayRaw={arrDb}
+                                                  canceled={st.live_canceled}
+                                                />
+                                                <div className="itin-spine-col" aria-hidden="true">
+                                                  <span
+                                                    className={`itin-dot is-sm ${st.live_canceled ? 'is-skip' : ''}`}
+                                                    style={st.live_canceled ? undefined : { borderColor: prod.stroke }}
+                                                  />
+                                                </div>
+                                                <div className="itin-istop-head">
+                                                  <span className={`itin-istop-name ${st.live_canceled ? 'is-skip' : ''}`}>
+                                                    {st.station_name}
+                                                  </span>
+                                                  {st.track && <span className="gl-pill">Gl. {st.track}</span>}
+                                                  {st.live_canceled && (
+                                                    <span className="badge badge-bad">Skipped</span>
+                                                  )}
+                                                </div>
+                                              </div>
+                                              <div className="itin-istop-row">
+                                                <LedgerTimeCells
+                                                  kind="dep"
+                                                  schedMin={st.dep_min}
+                                                  estDelayRaw={st.expected_dep_delay_min ?? st.expected_delay_min ?? 0}
+                                                  dbDelayRaw={depDb}
+                                                  canceled={st.live_canceled}
+                                                />
+                                                <div className="itin-spine-col" aria-hidden="true">
+                                                  <span className="itin-track is-thin" style={{ background: prod.stroke }} />
+                                                </div>
+                                                <span className="itin-istop-dwell muted">
+                                                  {st.live_canceled
+                                                    ? 'bypassed'
+                                                    : dwell > 0
+                                                    ? `${dwell}m dwell`
+                                                    : 'brief stop'}
+                                                </span>
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </>
+                                    ) : (
+                                      <div className="itin-inline-status muted">
+                                        Nonstop between {shortHubName(lg.from_name)} and{' '}
+                                        {shortHubName(lg.to_name)}.
+                                      </div>
+                                    )}
+                                    <Link
+                                      to="/connection/$depId/trip/$tripId"
+                                      params={{ depId: it.id, tripId: lg.trip_id }}
+                                      search={() => search}
+                                      className="itin-inline-cta"
+                                      data-open-trip-leg={li}
+                                    >
+                                      <span>
+                                        {(() => {
+                                          const parts: string[] = [];
+                                          if (upstreamCount > 0) parts.push(`+${upstreamCount} earlier`);
+                                          if (onwardCount > 0) {
+                                            parts.push(
+                                              `+${onwardCount} onward to ${shortHubName(inlineEntry.data.terminus_name)}`
+                                            );
+                                          }
+                                          const extra = parts.length ? ` (${parts.join(' · ')})` : '';
+                                          return `Full trip: ${inlineEntry.data.total_stops} stops${extra}`;
+                                        })()}
+                                      </span>
+                                      <IconChevronRight size={15} />
+                                    </Link>
+                                  </>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Arrival endpoint row */}
+                            <div className="itin-ledger-ev">
+                              <LedgerTimeCells
+                                schedMin={lg.arr_min}
+                                estDelayRaw={arrEstD}
+                                dbDelayRaw={dbArrD}
+                                canceled={lg.live_canceled}
+                              />
+                              <div className="itin-spine-col" aria-hidden="true">
+                                <span
+                                  className="itin-dot is-filled"
+                                  style={{ borderColor: prod.stroke, background: prod.stroke }}
+                                />
+                              </div>
+                              <div className="itin-ep-body">
+                                <div className="itin-ep-head">
+                                  <span className="itin-ep-name">{shortHubName(lg.to_name)}</span>
+                                  {lg.arr_track && <span className="gl-pill">Gl. {lg.arr_track}</span>}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {tn && (() => {
+                            const hubShort = shortHubName(tn.hub_name || tn.station_name);
+                            const fmtZone = (z?: string | null) => (!z || z === 'main' ? hubShort : z);
+                            const fromZoneTxt = fmtZone(tn.from_zone);
+                            const toZoneTxt = fmtZone(tn.to_zone);
+                            const zonePairTxt =
+                              tn.is_cross_zone && (tn.from_zone || tn.to_zone) && fromZoneTxt !== toZoneTxt
+                                ? `${fromZoneTxt} → ${toZoneTxt}`
+                                : null;
+                            const ovKey = tn.override_key || tn.station_id;
+                            const ovLabel = zonePairTxt
+                              ? `${hubShort} (${tn.from_zone || 'main'}↔${tn.to_zone || 'main'})`
+                              : hubShort;
+                            const defWalk = tn.default_walk_min ?? tn.min_transfer_min;
+                            const floorWalk = tn.floor_walk_min ?? 2;
+                            const activeWalkMin = hubWalks[ovKey]?.walkMin ?? tn.min_transfer_min;
+                            const isCustomWalk = Boolean(tn.is_user_override || ovKey in hubWalks);
+                            const isEditingWalk = editingWalkIdx === li;
+                            const isSamePlat =
+                              tn.platform_match_kind === 'same_platform' ||
+                              tn.platform_match_kind === 'same_island';
+                            const walkKindLabel = tn.platform_walk_label
+                              ? tn.platform_walk_label.replace(/\s*\(~?\d+m\)\s*$/i, '').trim()
+                              : '';
+                            const walkChipLabel = isCustomWalk
+                              ? `${activeWalkMin}m custom`
+                              : zonePairTxt
+                              ? `${activeWalkMin}m ${zonePairTxt}`
+                              : walkKindLabel
+                              ? `${activeWalkMin}m ${walkKindLabel}`
+                              : `${activeWalkMin}m walk`;
+                            const marginLabel = `${puf >= 0 ? `+${puf}m` : `${puf}m`} ${
+                              tn.is_delayed_earlier_catch ? 'live margin' : 'buffer'
+                            }`;
+                            const walkPct =
+                              effBuf <= 0
+                                ? 100
+                                : Math.max(
+                                    12,
+                                    Math.min(100, Math.round((activeWalkMin / Math.max(effBuf, activeWalkMin)) * 100))
+                                  );
+                            const marginPct = 100 - walkPct;
+                            const selectTransfer = () => {
+                              setSelectedTransferIdx(li);
+                              setSelectedHistOutcome(0);
+                              setHistTab('transfer');
+                            };
+                            const barNote =
+                              tn.is_delayed_earlier_catch
+                                ? risk?.level === 'bad' && risk.reason
+                                  ? { text: risk.reason, color: trClr, bold: true }
+                                  : (tn.recovery_miss_prob ?? 0) > 0.02
+                                  ? {
+                                      text: `${pct(tn.recovery_miss_prob || 0)} miss risk if train recovers`,
+                                      color: trClr,
+                                      bold: false,
+                                    }
+                                  : null
+                                : risk?.reason
+                                ? { text: risk.reason, color: trClr, bold: risk.level === 'bad' }
+                                : null;
+
+                            return (
+                              <div className={`itin-transfer-wrap ${li === selectedTransferIdx ? 'is-selected' : ''}`}>
+                                <div className="itin-transfer-row itin-transfer-ledger">
+                                  <div className="ledger-span2-muted">
+                                    {tn.is_delayed_earlier_catch ? `~${effBuf}m` : `${effBuf}m`}
+                                  </div>
+                                  <div className="itin-spine-col" aria-hidden="true">
+                                    <span className="itin-track-dashed" />
+                                  </div>
+                                  <div className="itin-body">
+                                    <div className="itin-tr-head-row">
+                                      <div className="itin-tr-walk-group">
+                                        <button
+                                          type="button"
+                                          className={`walk-edit-chip${isCustomWalk ? ' is-custom' : isSamePlat ? ' is-same' : ''}`}
+                                          data-walk-edit-idx={li}
+                                          aria-expanded={isEditingWalk}
+                                          aria-label={`Edit walk time at ${hubShort}: ${walkChipLabel}`}
+                                          onClick={() => setEditingWalkIdx(isEditingWalk ? null : li)}
+                                        >
+                                          <IconWalk size={14} />
+                                          <span>{walkChipLabel}</span>
+                                          <IconEdit size={12} />
+                                        </button>
+                                        {isCustomWalk && !isEditingWalk && (
+                                          <button
+                                            type="button"
+                                            className="walk-inline-reset"
+                                            onClick={() => resetHubWalk(ovKey)}
+                                          >
+                                            Reset ({defWalk}m)
+                                          </button>
+                                        )}
+                                        {tn.likely_hold_max_min && tn.likely_hold_max_min > 0 ? (
+                                          <span
+                                            className="itin-hold-badge"
+                                            title={tn.hold_policy_label || 'Data-driven Anschlussaufnahme hold'}
+                                          >
+                                            Likely held up to ~{tn.likely_hold_max_min}m
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className={`itin-catch-pill ${trTone} itin-catch-btn`}
+                                        onClick={selectTransfer}
+                                        aria-label={`Select ${hubShort} transfer risk (${pct(tn.catch_prob)} catch)`}
+                                      >
+                                        {pct(tn.catch_prob)} catch
+                                      </button>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="itin-tr-bar-btn"
+                                      data-tr-idx={li}
+                                      aria-pressed={li === selectedTransferIdx}
+                                      aria-label={`Inspect ${hubShort} transfer risk: ${effBuf}m transfer, ${marginLabel}`}
+                                      onClick={selectTransfer}
+                                    >
+                                      <div className="itin-tr-split-bar" aria-hidden="true">
+                                        <span className="itin-tr-bar-walk" style={{ width: `${walkPct}%` }} />
+                                        {marginPct > 0 && (
+                                          <span
+                                            className={`itin-tr-bar-margin is-${
+                                              risk?.level === 'bad'
+                                                ? 'bad'
+                                                : risk?.level === 'mid'
+                                                ? 'mid'
+                                                : 'good'
+                                            }`}
+                                            style={{ width: `${marginPct}%` }}
+                                          />
+                                        )}
+                                      </div>
+                                      <div className="itin-tr-sub muted">
+                                        <span style={puf < 0 ? { color: trClr, fontWeight: 600 } : undefined}>
+                                          {marginLabel}
+                                        </span>
+                                        {barNote ? (
+                                          <span style={{ color: barNote.color, fontWeight: barNote.bold ? 600 : 500 }}>
+                                            {' · '}
+                                            {barNote.text}
+                                          </span>
+                                        ) : tn.walk_note ? (
+                                          <span> · {tn.walk_note}</span>
+                                        ) : null}
+                                      </div>
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {isEditingWalk && (
+                                  <div className="itin-walk-bar itin-walk-ledger">
+                                    <div className="ledger-span2-muted" aria-hidden="true" />
+                                    <div className="itin-spine-col" aria-hidden="true">
+                                      <span className="itin-track-dashed itin-track-dashed-sm" />
+                                    </div>
+                                    <div className="itin-walk-controls">
+                                      <div className="walk-stepper-row" data-walk-stepper-idx={li}>
+                                        <span className="muted walk-stepper-lbl">Your walk:</span>
+                                        <div className="walk-stepper">
+                                          <button
+                                            type="button"
+                                            className="walk-step-btn"
+                                            aria-label={`Decrease walk time at ${hubShort}`}
+                                            disabled={activeWalkMin <= 2}
+                                            onClick={() => setHubWalk(ovKey, Math.max(2, activeWalkMin - 1), ovLabel)}
+                                          >
+                                            −
+                                          </button>
+                                          <span className="walk-step-val">{activeWalkMin}m</span>
+                                          <button
+                                            type="button"
+                                            className="walk-step-btn"
+                                            aria-label={`Increase walk time at ${hubShort}`}
+                                            disabled={activeWalkMin >= 45}
+                                            onClick={() => setHubWalk(ovKey, Math.min(45, activeWalkMin + 1), ovLabel)}
+                                          >
+                                            +
+                                          </button>
+                                        </div>
+                                        <span className="muted walk-floor-hint">
+                                          default {defWalk}m · min ~{floorWalk}m
+                                        </span>
+                                        {isCustomWalk && (
+                                          <button
+                                            type="button"
+                                            className="btn btn-outlined btn-sm walk-reset-btn"
+                                            onClick={() => {
+                                              resetHubWalk(ovKey);
+                                              setEditingWalkIdx(null);
+                                            }}
+                                          >
+                                            Reset to default
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className="btn btn-tonal btn-sm walk-done-btn"
+                                          onClick={() => setEditingWalkIdx(null)}
+                                        >
+                                          Done
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {/* ZONE 3: Fallback Cascade Scenarios */}
+                {!it.is_canceled && (
+                  <CascadeSection
+                    it={it}
+                    scenarios={scenarios}
+                    selectedCaseId={selectedCaseId}
+                    onSelectCase={handleSelectCase}
+                    showRare={showRare}
+                    onToggleRare={() => setShowRare((v) => !v)}
+                    showDelayShadows={search.shadows ?? false}
+                    compact={compact}
+                  />
+                )}
+
+                {/* ZONE 4: Unified Bottom Probability Histograms */}
+                {!it.is_canceled && (
+                  <UnifiedHistograms
+                    it={it}
+                    data={routeData}
+                    transferIdx={selectedTransferIdx}
+                    outcomeIdx={selectedHistOutcome}
+                    compact={compact}
+                    activeTab={histTab}
+                    onTabChange={setHistTab}
+                    onSelectTransfer={(hi) => {
+                      setSelectedTransferIdx(hi);
+                      setSelectedHistOutcome(0);
+                    }}
+                    onSelectOutcome={(oid, syncCaseId) => {
+                      setSelectedHistOutcome(oid);
+                      setSelectedCaseId(syncCaseId);
+                    }}
+                    onSelectPeak={handleSelectPeak}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+          </>
+        )}
+      </div>
+    </dialog>
+  );
+}

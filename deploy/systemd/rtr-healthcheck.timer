@@ -1,0 +1,10 @@
+[Unit]
+Description=Run health and staleness check every 5 minutes
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

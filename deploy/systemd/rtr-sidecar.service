@@ -1,0 +1,33 @@
+[Unit]
+Description=Resilient Transit Router Live ML Inference Sidecar (RTRP v2)
+After=network-online.target rtr-engine.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rtr
+Group=rtr
+WorkingDirectory=/opt/resilient-transit-router
+# Default for Linux; EnvironmentFile overrides this per systemd.exec(5)
+Environment=DISABLE_TL2CGEN=1
+EnvironmentFile=/opt/resilient-transit-router/.env
+ExecStart=/opt/resilient-transit-router/pipeline/.venv/bin/python -u pipeline/rt_inference_daemon.py \
+    --models-dir data/processed/models_v5 \
+    --interval-sec 180 \
+    --threads 2 \
+    --enable-online-calib \
+    --no-shadow-ab \
+    --no-openboards-archive \
+    --rtrp-version 2 \
+    --ring-db data/live/ring_buffer.sqlite \
+    --gtfs-rt /opt/resilient-transit-router/data/live/realtime-free.pb \
+    --reload-url http://127.0.0.1:8081/api/rt/reload_snapshot
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/resilient-transit-router/data/live /tmp
+
+[Install]
+WantedBy=multi-user.target

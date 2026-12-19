@@ -1,0 +1,70 @@
+# Raw downloads & derived artifacts
+data/raw/
+data/live/
+data/processed/*.json
+data/processed/*.parquet
+data/processed/snapshots/
+data/processed/snapshots_v2/
+data/processed/benchmarks/
+data/processed/features/
+data/processed/features_v2/
+data/processed/features_v3/
+data/processed/features_v4/
+data/processed/models/
+data/processed/models_v3/
+data/processed/models_v4/
+data/processed/models_v5/
+data/processed/gnn_cache/
+data/processed/gnn_cache_v2/
+data/processed/gnn_cache_v3/
+data/processed/gnn_cache_v4/
+data/processed/tl2cgen_cache/
+catboost_info/
+.playwright-cli/
+.tmp/
+
+# Python
+pipeline/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Rust
+engine/target/
+
+# OS / Editor
+.DS_Store
+*.log
+logs/
+
+# Frontend build
+web-app/node_modules/
+web-app/dist/
+
+# Local secrets
+.env
+.env.*
+!.env.example
+!**/.env.example
+
+# Local databases, caches, models, native libs, and keys
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.rtrp
+*.pb
+*.dylib
+*.so
+*.pt
+*.pem
+*.key
+*.pid
+.ruff_cache/
+
+# Worktree runtime symlinks & isolated replay build
+data/raw
+data/live
+data/processed
+pipeline/.venv
+engine/target-replay/

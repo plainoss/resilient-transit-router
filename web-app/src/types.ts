@@ -1,0 +1,309 @@
+export type TicketMode = 'flex' | 'sparpreis' | 'regional';
+export type TimeMode = 'dep' | 'arr';
+export type SortMode = 'time' | 'best';
+export type StylePreset = 'fast' | 'balanced' | 'safe';
+export type WalkPace = 'fast' | 'normal' | 'relaxed3' | 'relaxed5';
+
+export interface HubWalkOverride {
+  walkMin: number;
+  label: string;
+}
+
+export type HubWalkMap = Record<string, HubWalkOverride>;
+
+export interface PlannerSearch {
+  from?: string;
+  to?: string;
+  date?: string;
+  time?: string; // HH:MM or undefined (= Now)
+  timeMode?: TimeMode;
+  mode?: TicketMode;
+  transfers?: number;
+  walk?: number; // legacy numeric offset
+  pace?: WalkPace;
+  style?: StylePreset;
+  theta?: number;
+  miss?: number;
+  sort?: SortMode;
+  pareto?: boolean;
+  fastest?: boolean;
+  chart?: boolean;
+  shadows?: boolean;
+  winStart?: number;
+  winSpan?: number;
+  sim?: string;
+}
+
+export interface LiveOverlay {
+  date_str?: string;
+  feed_timestamp: number;
+  total_entities: number;
+  matched_trips: number;
+  delayed_trips: number;
+  canceled_trips: number;
+  last_refresh_source: string;
+  simulated_trip_ids: string[];
+}
+
+export interface HealthResponse {
+  status: string;
+  default_date: string;
+  stations: number;
+  trips: number;
+  connections: number;
+  model_events: number;
+  live: LiveOverlay;
+}
+
+export interface StationSearchItem {
+  id?: string;
+  gtfs_id: string;
+  name: string;
+  daily_departures: number;
+  sub_hub_count?: number;
+}
+
+export interface ArrivalDensity {
+  start_min: number;
+  step_min: number;
+  bins: number[];
+  tail_prob: number;
+}
+
+export interface ArrivalPeak {
+  arr_min: number;
+  min_arr_min?: number;
+  max_arr_min?: number;
+  dur_min: number;
+  prob: number;
+  is_plan_a: boolean;
+  is_tail: boolean;
+}
+
+export interface McMetrics {
+  expected_arr_min: number;
+  expected_duration_min: number;
+  p10_duration_min: number;
+  p50_duration_min: number;
+  p80_duration_min: number;
+  p90_duration_min: number;
+  p95_duration_min: number;
+  p90_arr_min: number;
+  cvar90_duration_min: number;
+  cvar90_arr_min: number;
+  entropic_score_min: number;
+  delta_vs_fastest_min: number;
+  prob_within_fastest_20m: number;
+  prob_on_time_10m: number;
+  prob_on_time_15m: number;
+  prob_arrive_by_deadline: number | null;
+  prob_no_missed_transfer: number;
+  prob_zugbindung_lifted_20m: number;
+  prob_fahrgastrechte_60m: number;
+  is_pareto_optimal: boolean;
+  is_fsd_dominated: boolean;
+  fsd_dominated_by: string | null;
+  arrival_peaks: ArrivalPeak[];
+  arrival_density?: ArrivalDensity;
+}
+
+export interface LegInfo {
+  trip_id: string;
+  raw_trip_id: string;
+  route_short: string;
+  train_cat: string;
+  is_long_distance: boolean;
+  from_id: string;
+  from_name: string;
+  to_id: string;
+  to_name: string;
+  terminus_name?: string;
+  intermediate_stops_count?: number;
+  total_stops?: number;
+  dep_track?: string | null;
+  arr_track?: string | null;
+  dep_min: number;
+  arr_min: number;
+  live_delay_min: number | null;
+  live_dep_delay_min: number | null;
+  live_dep_sigma_min?: number | null;
+  live_upstream_delay_min?: number | null;
+  live_upstream_station?: string | null;
+  is_ml_forecast?: boolean;
+  is_telemetry_missing?: boolean;
+  live_canceled: boolean;
+  is_delayed_earlier_catch?: boolean;
+  expected_dep_delay_min?: number;
+  expected_arr_delay_min: number;
+  p_delay_gt5: number;
+  p_delay_gt15: number;
+  p_cancel: number;
+  arr_delay_pmf: number[];
+  to_bottleneck_added_delay: number;
+  to_station_rho: number;
+  is_bottleneck_hub: boolean;
+}
+
+export interface FallbackLeg {
+  trip_id: string;
+  from_id: string;
+  to_id: string;
+  route_short: string;
+  from_name: string;
+  to_name: string;
+  dep_min: number;
+  arr_min: number;
+  live_dep_delay_min?: number | null;
+  live_arr_delay_min?: number | null;
+}
+
+export interface FallbackOption {
+  trigger_label: string;
+  next_trip_id: string;
+  next_route_short: string;
+  next_dep_min: number;
+  next_live_dep_delay_min?: number | null;
+  next_eff_dep_min?: number;
+  wait_added_min: number;
+  scheduled_final_arr_min?: number;
+  expected_final_arr_min: number;
+  expected_added_delay_min: number;
+  trigger_prob: number;
+  joint_prob: number;
+  min_trigger_delay_min: number;
+  max_trigger_delay_min: number;
+  catch_prob: number;
+  expected_trigger_arr_min: number;
+  missed_route_short: string;
+  missed_dep_min: number;
+  walk_min?: number;
+  is_delayed_earlier_catch?: boolean;
+  is_recovery_fallback?: boolean;
+  is_crowded_fallback?: boolean;
+  fallback_legs: FallbackLeg[];
+}
+
+export interface TransferNode {
+  station_id: string;
+  station_name: string;
+  from_station_id?: string;
+  from_station_name?: string;
+  to_station_id?: string;
+  to_station_name?: string;
+  from_zone?: string | null;
+  to_zone?: string | null;
+  hub_name?: string;
+  override_key?: string;
+  scheduled_buffer_min: number;
+  effective_buffer_min?: number;
+  min_transfer_min: number;
+  default_walk_min?: number;
+  floor_walk_min?: number;
+  walk_min_bound?: number;
+  walk_max_bound?: number;
+  is_user_override?: boolean;
+  is_cross_zone?: boolean;
+  is_delayed_earlier_catch?: boolean;
+  recovery_miss_prob?: number;
+  walk_note?: string | null;
+  max_catch_delay_min: number;
+  catch_prob: number;
+  platform_match_kind?: string | null;
+  platform_walk_label?: string | null;
+  hold_policy_label?: string | null;
+  likely_hold_max_min?: number | null;
+  is_tier1_systemanschluss?: boolean;
+  fallbacks: FallbackOption[];
+}
+
+export interface ResilientItinerary {
+  id: string;
+  dep_min: number;
+  scheduled_arr_min: number;
+  scheduled_duration_min: number;
+  scheduled_wait_min: number;
+  has_delayed_earlier_catch?: boolean;
+  effective_dep_min?: number;
+  effective_arr_min?: number;
+  effective_duration_min?: number;
+  effective_wait_min?: number;
+  transfers: number;
+  legs: LegInfo[];
+  transfer_nodes: TransferNode[];
+  origin_cancel_fallbacks: FallbackOption[];
+  bottleneck_warnings: string[];
+  is_canceled?: boolean;
+  canceled_reason?: string | null;
+  metrics: McMetrics;
+  score: number;
+}
+
+export interface RouteApiResponse {
+  origin_name: string;
+  dest_name: string;
+  date: string;
+  mode: TicketMode;
+  risk_profile: string;
+  theta: number;
+  miss_penalty_min: number;
+  walk_offset_min: number;
+  walk_pace?: WalkPace;
+  active_hub_walks?: Record<string, number>;
+  deadline_min: number | null;
+  fastest_expected_duration_min: number;
+  target_duration_bound_min: number;
+  subgraph_trips: number;
+  subgraph_connections: number;
+  query_ms: number;
+  delay_bin_upper: number[];
+  delay_bin_labels: string[];
+  itineraries: ResilientItinerary[];
+  best_tradeoff_id: string | null;
+  best_reliable_id: string | null;
+  best_mean_id: string | null;
+  best_cvar90_id: string | null;
+  best_p90_id: string | null;
+  live: LiveOverlay;
+}
+
+export interface TripStopInfo {
+  seq: number;
+  station_id: string;
+  station_name: string;
+  track?: string | null;
+  arr_min: number;
+  dep_min: number;
+  expected_delay_min: number;
+  expected_arr_delay_min: number;
+  expected_dep_delay_min: number;
+  live_delay_min: number | null;
+  live_arr_delay_min: number | null;
+  live_dep_delay_min: number | null;
+  live_canceled: boolean;
+  is_bottleneck_hub: boolean;
+  avg_added_delay: number;
+  segment: 'upstream' | 'ridden' | 'onward';
+}
+
+export interface TripTrajectoryResponse {
+  trip_id: string;
+  route_short: string;
+  train_cat: string;
+  origin_name: string;
+  terminus_name: string;
+  total_stops: number;
+  live_canceled: boolean;
+  stops: TripStopInfo[];
+}
+
+export interface BottleneckRow {
+  station_key: string;
+  name: string;
+  n_events: number;
+  avg_delay: number;
+  avg_added_delay: number;
+  p_gt5: number;
+  p_gt15: number;
+  cancel_rate: number;
+  rho: number;
+}
