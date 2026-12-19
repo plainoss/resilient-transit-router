@@ -919,8 +919,42 @@
 
       <h3>7C. Phase 2 Passive Accumulation Status (Not Yet at Gate 2)</h3>
       <p>
-        Current vault on disk holds <code>394</code> frames spanning <strong>44.41h (1.85 days)</strong> (<code>2026-12-17 14:20 .. 2026-12-19 10:45 CET</code>), with <strong>0 weekday AM rush (05:00&ndash;09:00) frames</strong> and rolling FIFO eviction active at the default <code>2 GB</code> cap (<code>DEFAULT_ROLLING_CAP_BYTES</code>).
+        Current vault on disk holds <code>391</code> frames (<code>283</code> with <code>frame_id &ge; 626</code>) spanning <strong>44.79h (1.87 days)</strong> (<code>2026-12-17 14:20 .. 2026-12-19 11:07 CET</code>),
+        with <code>98.9%</code> OB40 hydration, <strong>0 weekday AM/PM rush frames</strong>, and <code>11.8 GiB</code> free disk.
+        Automated readiness checking is wired in <code>pipeline/check_phase2_gate2.py</code>.
         Phase 2 requires <code>&ge; 7</code> full days / <code>&ge; 24</code> stratified frames before Gate 2 re-evaluation; <strong>no cloud GPU VM is warranted or booted.</strong>
+      </p>
+
+      <h3>7D. Parity Fixes (<code>zero_const_offline</code> + <code>OB tt=="REAL"</code> Upstream), Live Fix &amp; Lean <code>v7</code> Prep</h3>
+      <p>
+        Probing the live DB OpenBoards API revealed a hard server-side cap of <code>maxEntriesPerTransportType = 50</code> (values <code>80&ndash;150</code> return <code>HTTP 400 INVALID_REQUEST_PARAMETER</code>),
+        while <code>15 EVAs/POST</code> + <code>-10..+240m</code> window succeeds (<code>HTTP 200</code>, <code>241&ndash;414</code> records/call); fixed in <code>openboards_poller.py</code> and <code>live_audit_gt.py</code>.
+        Restarting the <code>models_v5</code> sidecar dropped cycle time <strong>32.6&times;</strong> (<code>2,192.34s &rarr; 54.35s&ndash;67.22s</code>) and <code>rtrp_snapshot_ts</code> lag from <code>56.8m &rarr; 1.5m</code>.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Variant (4 frames, <code>154,066</code> events, <code>120k</code> transfers)</th>
+              <th>FV CRPS</th>
+              <th>Direct-Hub CRPS / MAE / Bias</th>
+              <th>TrBrier / Macro4Br</th>
+              <th><code>FV&rarr;FV</code> / <code>FV&rarr;RV</code> Br</th>
+              <th><code>rho</code></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>v6_base</code></td><td>3.4561</td><td>2.5700 / 3.9990 / +0.8395</td><td>0.07369 / 0.09730</td><td>0.10005 / 0.12035</td><td>0.4130</td></tr>
+            <tr><td><code>v6_zero_const</code> (mask 59 <code>std&lt;1e-3</code> cols)</td><td>3.4337</td><td>2.5647 / 3.8802 / +0.5665</td><td>0.07366 / 0.09689</td><td>0.09932 / 0.11993</td><td>0.4026</td></tr>
+            <tr><td><strong><code>v6_zc_obreal</code> (+ upstream <code>OB REAL</code>)</strong></td><td><strong>3.4279</strong></td><td><strong>2.5637 / 3.8754 / +0.5609</strong></td><td><strong>0.07366 / 0.09683</strong></td><td><strong>0.09917 / 0.11984</strong></td><td><strong>0.4025</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Both fixes are opt-in (<code>RTRP_ZERO_CONST_OFFLINE_COLS=1</code>, <code>promote_ob_real_upstream=True</code>); adding upstream <code>OB REAL</code> on top of <code>zero_const</code> improves
+        <code>FV CRPS -0.0057</code> (<code>-0.0282</code> vs base), direct-hub <code>Bias +0.84 &rarr; +0.56</code> (<code>-33%</code>), and <code>TrBrier</code> (<code>p=0.0080</code> vs <code>zero_const</code>).
+        Phase 3 lean <code>v7</code> orchestrator (<code>pipeline/cloud/nebius_run_v7_lean.sh</code>) is implemented, <code>$0</code> local <code>--smoke-test</code> verified, hard-capped at <code>$12.00</code>,
+        and strictly approval-gated (refuses cloud modes unless <code>USER_APPROVED_V7_CLOUD_SPEND=1</code>).
       </p>
     </section>
 

@@ -696,7 +696,7 @@ class OpenBoardsPoller:
                         "boardConfigurations": ["NONE"],
                     },
                     "timeWindow": time_window,
-                    "maxEntriesPerTransportType": 150,
+                    "maxEntriesPerTransportType": 50,
                     "sortBy": "TIME",
                 }
             ).encode("utf-8")

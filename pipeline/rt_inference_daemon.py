@@ -5526,6 +5526,8 @@ def build_live_gnn_graph_np(
     candidates: Sequence[tuple[int, float, GtfsTripSchedule, int]] | None,
     umlauf_edges: Sequence[tuple[int, int, float, float, float, float]] | None,
     n_rows: int,
+    *,
+    zero_const_offline_cols: bool | None = None,
 ) -> dict[str, Any]:
     """Pure-NumPy builder for standardized node arrays & 4 heterogeneous edge types (zero torch import)."""
     num_cols = [str(c) for c in scaler["num_cols"]]
@@ -5571,6 +5573,15 @@ def build_live_gnn_graph_np(
         _, col_i = np.where(bad)
         raw_num[bad] = impute_vals[col_i]
     x_num = (raw_num - means[None, :]) / np.maximum(stds[None, :], 1e-4)
+    zero_const = (
+        bool(zero_const_offline_cols)
+        if zero_const_offline_cols is not None
+        else (os.environ.get("RTRP_ZERO_CONST_OFFLINE_COLS", "").strip() == "1")
+    )
+    if zero_const:
+        const_mask = stds < 1e-3
+        if np.any(const_mask):
+            x_num[:, const_mask] = 0.0
 
     # Exact OOD [5m, 210m] horizon clamping matching training horizon window
     if "h_over_210" in col_pos:
@@ -9665,6 +9676,7 @@ def run_inference_cycle(
     enable_shadow_ab: bool = True,
     rtrp_version: int = RTRP_VERSION,
     openboards_archive_dir: Path | None = None,
+    promote_ob_real_upstream: bool = False,
 ) -> dict[str, Any]:
     """Run one complete live causal v2 inference + RTRP v1 snapshot + optional HTTP hot-reload cycle."""
     t_cycle = time.time()
@@ -10384,6 +10396,9 @@ def run_inference_cycle(
         "msg_dispatch_congestion": msg_dispatch_congestion,
         "msg_weather_external": msg_weather_external,
         "msg_cancellation_notice": msg_cancellation_notice,
+        "d_obs_upstream": d_obs_upstream,
+        "has_obs_upstream": has_obs_upstream,
+        "obs_age_min": obs_age_min,
     }
 
     for i, (_prio, _prox, trip, pos) in enumerate(candidates):
@@ -10941,7 +10956,29 @@ def run_inference_cycle(
                     ob_hub_cache[eva_c_ob] = state.openboards_poller.summarize_hub(eva_c_ob, snapshot_ts)
                 ob_hub = ob_hub_cache[eva_c_ob]
             has_ob_hub = bool(ob_hub is not None and (ob_hub[0] > 0.0 or ob_hub[1] > 0.0 or ob_hub[3] > 0.0))
-            if ob_upd is not None or ob_rid is not None or has_ob_hub or (is_v5 and (ob_plat_up_q or bool(ob_codes_q))):
+            ob_real_up_hit: tuple[float, int] | None = None
+            if promote_ob_real_upstream and has_obs_upstream[i] < 0.5:
+                for q_up in range(pos - 1, -1, -1):
+                    q_sk_u = trip.station_keys[q_up]
+                    q_eva_u = ref_stores.station_eva_map.get(q_sk_u, "") if q_sk_u else ""
+                    if not q_eva_u:
+                        continue
+                    u_up = state.openboards_poller.lookup_for_stop(
+                        q_eva_u, trip.train_cat, trip.arr_mins[q_up], trip.dep_mins[q_up], tnum_hint=tnum_cand_s
+                    )
+                    if (
+                        u_up is not None
+                        and u_up.time_type == "REAL"
+                        and (not u_up.is_canceled)
+                        and u_up.delay_min is not None
+                        and u_up.updated_ts <= snapshot_ts
+                    ):
+                        ob_real_up_hit = (float(u_up.delay_min), int(u_up.updated_ts))
+                        break
+            has_target_ob = bool(
+                ob_upd is not None or ob_rid is not None or has_ob_hub or (is_v5 and (ob_plat_up_q or bool(ob_codes_q)))
+            )
+            if has_target_ob or ob_real_up_hit is not None:
                 track_shadow = bool(
                     enable_shadow_ab
                     and state.ring_buffer is not None
@@ -11087,6 +11124,16 @@ def run_inference_cycle(
                 if did_cause:
                     ob_cause_cnt += 1
 
+                # Optional strictly upstream OpenBoards tt=="REAL" promotion into d_obs_upstream
+                if ob_real_up_hit is not None:
+                    d_u_ob = _clamp_live_delay(ob_real_up_hit[0])
+                    age_u_ob = min(720.0, max(0.0, (snapshot_ts - ob_real_up_hit[1]) / 60.0))
+                    d_obs_upstream[i] = d_u_ob
+                    has_obs_upstream[i] = 1.0
+                    obs_age_min[i] = age_u_ob
+                    unobserved_inprog_mask[i] = False
+                    did_bf = True
+
                 if track_shadow and (did_bf or did_plat or did_cause):
                     changed = bool(unobserved_inprog_mask[i]) != pre_unobs
                     if not changed:
@@ -11100,7 +11147,7 @@ def run_inference_cycle(
                         sl_tag = (
                             "missing_gtfsrt_backfill"
                             if (pre_has_ris < 0.5 and has_ris_snapshot[i] >= 0.5)
-                            else "cause_or_plat"
+                            else ("ob_real_upstream" if (ob_real_up_hit is not None and not has_target_ob) else "cause_or_plat")
                         )
                         ob_shadow_pre[i] = (sl_tag, pre_vals, pre_unobs)
 

@@ -1399,7 +1399,7 @@ def test_ghost_eva_ranking_batching_and_detector_false_positive_guards(tmp_path:
     assert len(captured_batches) == 2
     assert len(captured_batches[0]["stopPlaceOrStation"]["evaNumbers"]) == 15
     assert len(captured_batches[1]["stopPlaceOrStation"]["evaNumbers"]) == 1
-    assert captured_batches[0]["maxEntriesPerTransportType"] == 150
+    assert captured_batches[0]["maxEntriesPerTransportType"] == 50
     assert captured_batches[0]["sortBy"] == "TIME"
 
     # Detector false-positive guards

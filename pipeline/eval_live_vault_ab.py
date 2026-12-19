@@ -667,6 +667,8 @@ def _run_generation_replay(
     max_age_sec: int = 900,
     enable_online_calib: bool = False,
     ob_exposure_out: dict[tuple[int, str], int] | None = None,
+    zero_const_offline_cols: bool = False,
+    promote_ob_real_upstream: bool = False,
 ) -> tuple[dict[tuple[int, str], tuple[np.ndarray, float, np.ndarray]], dict[str, Any]]:
     from pipeline.openboards_poller import OpenBoardsPoller
     from pipeline.rt_inference_daemon import (
@@ -759,27 +761,39 @@ def _run_generation_replay(
                 else:
                     state.openboards_poller = None
 
+                prev_zero_env = os.environ.get("RTRP_ZERO_CONST_OFFLINE_COLS")
+                if zero_const_offline_cols:
+                    os.environ["RTRP_ZERO_CONST_OFFLINE_COLS"] = "1"
+                elif "RTRP_ZERO_CONST_OFFLINE_COLS" in os.environ:
+                    del os.environ["RTRP_ZERO_CONST_OFFLINE_COLS"]
                 t_c = time.time()
-                summary = run_inference_cycle(
-                    out_path=out_rtrp,
-                    gtfs_cache=gtfs_cache,
-                    ref_stores=ref_stores,
-                    model_engine=engine,
-                    state=state,
-                    gtfs_rt_path=pb_path,
-                    reload_url=None,
-                    horizon_min=240,
-                    lookback_min=15,
-                    max_events=150_000,
-                    now_utc=datetime.fromtimestamp(cts, tz=timezone.utc),
-                    refresh_gtfs_rt=False,
-                    fetch_weather=False,
-                    enable_db_fchg=False,
-                    enable_strecken_info=False,
-                    enable_openboards=bool(use_openboards and state.openboards_poller is not None),
-                    enable_online_calib=bool(enable_online_calib),
-                    openboards_archive_dir=None,
-                )
+                try:
+                    summary = run_inference_cycle(
+                        out_path=out_rtrp,
+                        gtfs_cache=gtfs_cache,
+                        ref_stores=ref_stores,
+                        model_engine=engine,
+                        state=state,
+                        gtfs_rt_path=pb_path,
+                        reload_url=None,
+                        horizon_min=240,
+                        lookback_min=15,
+                        max_events=150_000,
+                        now_utc=datetime.fromtimestamp(cts, tz=timezone.utc),
+                        refresh_gtfs_rt=False,
+                        fetch_weather=False,
+                        enable_db_fchg=False,
+                        enable_strecken_info=False,
+                        enable_openboards=bool(use_openboards and state.openboards_poller is not None),
+                        enable_online_calib=bool(enable_online_calib),
+                        openboards_archive_dir=None,
+                        promote_ob_real_upstream=bool(promote_ob_real_upstream),
+                    )
+                finally:
+                    if prev_zero_env is None:
+                        os.environ.pop("RTRP_ZERO_CONST_OFFLINE_COLS", None)
+                    else:
+                        os.environ["RTRP_ZERO_CONST_OFFLINE_COLS"] = prev_zero_env
                 dt_c = time.time() - t_c
                 cycle_secs.append(dt_c)
                 snap = read_rtrp_snapshot(out_rtrp)
@@ -1500,6 +1514,9 @@ def _score_payload_subprocess(payload_dir: Path, out_path: Path, n_boot: int, se
     ]
     for g_ab in ("v5", "v6", "v4", "v3"):
         comparisons_all.append((f"{g_ab}_ob_on_vs_off", f"{g_ab}_ob_on", f"{g_ab}_ob_off"))
+        comparisons_all.append((f"{g_ab}_zero_const_vs_base", f"{g_ab}_zero_const", f"{g_ab}_base"))
+        comparisons_all.append((f"{g_ab}_zc_obreal_vs_base", f"{g_ab}_zc_obreal", f"{g_ab}_base"))
+        comparisons_all.append((f"{g_ab}_zc_obreal_vs_zc", f"{g_ab}_zc_obreal", f"{g_ab}_zero_const"))
     comparisons = [(n, b, a) for (n, b, a) in comparisons_all if b in systems and a in systems]
     bootstrap_results: dict[str, dict[str, Any]] = {}
     fv_nc_mask = nc_global & is_fv
@@ -1636,6 +1653,9 @@ def main() -> None:
     parser.add_argument("--max-age-sec", type=int, default=900, help="Max age (seconds) for causal ob40 snapshot matching (default: 900)")
     parser.add_argument("--save-payload", type=Path, default=None, help="Persist score_payload.npz + payload_meta.json to this directory for fast offline calibration sweeps")
     parser.add_argument("--enable-online-calib", action="store_true", help="Enable causal online calibration during replay")
+    parser.add_argument("--zero-const-offline", action="store_true", help="Zero out constant-offline (std < 1e-3) GNN features to prevent +10sigma saturation")
+    parser.add_argument("--promote-ob-real-upstream", action="store_true", help="Promote strictly upstream OpenBoards tt==REAL delays into d_obs_upstream")
+    parser.add_argument("--parity-ab", action="store_true", help="Run v6 (or --gens) comparing baseline vs zero_const vs zero_const+ob_real_up")
     parser.add_argument("--include-v6", action="store_true", help="Also evaluate models_v6 alongside v3, v4, v5")
     parser.add_argument("--gens", type=str, default=None, help="Comma-separated subset of generations to evaluate (e.g. v5,v6)")
     parser.add_argument("--score-only-dir", type=Path, default=None, help="Internal subprocess Torch scoring mode")
@@ -1687,12 +1707,22 @@ def main() -> None:
         gen_meta: dict[str, dict[str, Any]] = {}
         ob_exposure_map: dict[tuple[int, str], int] = {}
         for gen_name, model_dir in gens:
-            run_variants = (
-                [(f"{gen_name}_ob_on", True), (f"{gen_name}_ob_off", False)]
-                if args.openboards_ab
-                else [(gen_name, not args.no_openboards)]
-            )
-            for run_label, use_ob in run_variants:
+            if args.parity_ab:
+                run_variants_p = [
+                    (f"{gen_name}_base", True, False, False),
+                    (f"{gen_name}_zero_const", True, True, False),
+                    (f"{gen_name}_zc_obreal", True, True, True),
+                ]
+            elif args.openboards_ab:
+                run_variants_p = [
+                    (f"{gen_name}_ob_on", True, bool(args.zero_const_offline), bool(args.promote_ob_real_upstream)),
+                    (f"{gen_name}_ob_off", False, bool(args.zero_const_offline), bool(args.promote_ob_real_upstream)),
+                ]
+            else:
+                run_variants_p = [
+                    (gen_name, not args.no_openboards, bool(args.zero_const_offline), bool(args.promote_ob_real_upstream)),
+                ]
+            for run_label, use_ob, zc_flag, obreal_flag in run_variants_p:
                 gen_names.append(run_label)
                 p_map, m_dict = _run_generation_replay(
                     gen_name=run_label,
@@ -1708,6 +1738,8 @@ def main() -> None:
                     max_age_sec=args.max_age_sec,
                     enable_online_calib=args.enable_online_calib,
                     ob_exposure_out=(ob_exposure_map if use_ob else None),
+                    zero_const_offline_cols=zc_flag,
+                    promote_ob_real_upstream=obreal_flag,
                 )
                 gen_preds[run_label] = p_map
                 gen_meta[run_label] = m_dict

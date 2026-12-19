@@ -1898,7 +1898,7 @@ class OpenBoardsAuditClient:
                         "boardConfigurations": ["NONE"],
                     },
                     "timeWindow": {"timeStart": t_start, "timeEnd": t_end},
-                    "maxEntriesPerTransportType": 150,
+                    "maxEntriesPerTransportType": 50,
                     "sortBy": "TIME",
                 }
             ).encode("utf-8")
@@ -1935,11 +1935,13 @@ class OpenBoardsAuditClient:
                         err_body,
                     )
                 except Exception as exc:
+                    reason = getattr(exc, "reason", exc)
                     log.warning(
-                        "OpenBoards POST /%s error for %d EVAs: %s",
+                        "OpenBoards POST /%s error for %d EVAs: %s (%s)",
                         board_norm,
                         len(batch),
                         type(exc).__name__,
+                        str(reason)[:160],
                     )
         return {"requests": req_count, "ingested": ingested}
 

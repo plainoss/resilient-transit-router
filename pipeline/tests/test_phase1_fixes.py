@@ -202,6 +202,68 @@ def test_fchg_keep_m_types_and_top_hubs_expanded() -> None:
     assert len(ref.top_hub_evas) >= 50
 
 
+def test_zero_const_offline_cols_prevents_10sigma_saturation() -> None:
+    from pipeline.rt_inference_daemon import build_live_gnn_graph_np
+
+    scaler = {
+        "num_cols": ["h_arr_min", "iris_hub_active_causes_60m"],
+        "nullable_cols": [],
+        "cat_cols": ["cat_idx", "owner_idx", "tod_bucket"],
+        "mean": np.array([60.0, 0.0], dtype=np.float32),
+        "std": np.array([30.0, 1e-4], dtype=np.float32),
+        "impute_vals": np.array([60.0, 0.0], dtype=np.float32),
+        "n_cat_vocab": np.array([6], dtype=np.int32),
+        "n_owner_vocab": np.array([4], dtype=np.int32),
+    }
+    feat = {
+        "h_arr_min": np.array([60.0, 90.0], dtype=np.float32),
+        "iris_hub_active_causes_60m": np.array([0.0, 3.0], dtype=np.float32),
+    }
+    g_raw = build_live_gnn_graph_np(feat, scaler, None, None, 2, zero_const_offline_cols=False)
+    g_zc = build_live_gnn_graph_np(feat, scaler, None, None, 2, zero_const_offline_cols=True)
+    assert g_raw["x_num"][1, 1] > 1000.0
+    assert g_zc["x_num"][1, 1] == 0.0
+    assert g_zc["x_num"][1, 0] == pytest.approx(1.0, abs=1e-5)
+
+
+def test_phase2_gate2_readiness_runs_safely() -> None:
+    from pipeline.check_phase2_gate2 import evaluate_readiness
+
+    res = evaluate_readiness(min_days=7.0, min_frames=24)
+    assert "ready" in res and "checks" in res
+    assert isinstance(res["checks"], dict)
+
+
+def test_phase2_gate2_span_scopes_to_min_frame_id_and_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    from pipeline import check_phase2_gate2 as g2
+
+    db = tmp_path / "audit.sqlite"
+    ob_dir = tmp_path / "ob40"
+    ob_dir.mkdir()
+    pb1 = tmp_path / "f1.pb"
+    pb2 = tmp_path / "f2.pb"
+    pb1.write_bytes(b"x")
+    pb2.write_bytes(b"x")
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE frames (frame_id INT, captured_ts INT, pb_vault_path TEXT)")
+    # Frame 100 is 10 days old (below min_frame_id=626); frame 630 is recent (span over >=626 is 0.0d)
+    con.execute("INSERT INTO frames VALUES (100, ?, ?)", (1_700_000_000, str(pb1)))
+    con.execute("INSERT INTO frames VALUES (630, ?, ?)", (1_700_864_000, str(pb2)))
+    con.commit()
+    con.close()
+
+    res = g2.evaluate_readiness(audit_db=db, ob40_dir=ob_dir, min_frame_id=626, min_days=7.0, min_frames=24)
+    assert res["ready"] is False
+    assert res["span_days"] == 0.0
+    assert res["span_days_all_on_disk"] == pytest.approx(10.0, abs=1e-2)
+    assert isinstance(res["gate2_argv"], list) and len(res["gate2_argv"]) >= 4
+
+    monkeypatch.setattr(g2, "evaluate_readiness", lambda **kwargs: res)
+    monkeypatch.setattr(sys, "argv", ["check_phase2_gate2.py", "--json"])
+    assert g2.main() == 1
+
+
 def test_summarize_ride_healthy_stop_not_flagged_canceled() -> None:
     poller = OpenBoardsPoller(replay_only=True)
     upd_canceled = OpenBoardsUpdate(
