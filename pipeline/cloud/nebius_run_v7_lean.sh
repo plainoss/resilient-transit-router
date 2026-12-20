@@ -1,32 +1,44 @@
 #!/usr/bin/env bash
-# Turn-Key Lean v7 Cloud GPU Runner (Hard Cap: $12.00 TOTAL — $3.00 CPU prep + $9.00 GPU burst)
+# Turn-Key Lean v7 Cloud GPU Runner (Hard Cap: $12.00 TOTAL — $6.00 CPU prep + $6.00 GPU burst)
 #
-# Ready to start directly once Phase 2 Gate 2 passes AND you approve spend:
-#   Stage 1 (CPU VM: cpu-d3 32vcpu-128gb @ $1.056/hr, hard cap $3.00):
-#     USER_APPROVED_V7_CLOUD_SPEND=1 VM_CREATED_EPOCH=<epoch> R2_UPLOAD_URI=r2:<bucket>/v7 \
-#       RAW_2YR_DIR=/path/to/raw_2024_2025 bash pipeline/cloud/nebius_run_v7_lean.sh cpu-prep
-#   Stage 2 (GPU VM: gpu-rtx6000-a @ $1.80/hr On-Demand, hard cap $9.00):
-#     USER_APPROVED_V7_CLOUD_SPEND=1 VM_CREATED_EPOCH=<epoch> R2_UPLOAD_URI=r2:<bucket>/v7 \
-#       bash pipeline/cloud/nebius_run_v7_lean.sh gpu
+# Ready to start directly once Phase 2 Gate 2 passes (or user approves) AND raw 2024-2025 tars are staged:
+#   Stage 1 (CPU VM: cpu-d3 32vcpu-128gb + 350 GiB SSD @ ~$1.10/hr, hard cap $6.00):
+#     USER_APPROVED_V7_CLOUD_SPEND=1 VM_CREATED_EPOCH=<epoch> R2_UPLOAD_URI=s3://<bucket>/v7 \
+#       R2_ENDPOINT_URL=https://storage.eu-south1.nebius.cloud bash pipeline/cloud/nebius_run_v7_lean.sh cpu-prep
+#   Stage 2 (GPU VM: gpu-rtx6000-a + ~400 GiB SSD @ ~$1.84/hr On-Demand, hard cap $6.00):
+#     USER_APPROVED_V7_CLOUD_SPEND=1 VM_CREATED_EPOCH=<epoch> R2_UPLOAD_URI=s3://<bucket>/v7 \
+#       R2_ENDPOINT_URL=https://storage.eu-south1.nebius.cloud bash pipeline/cloud/nebius_run_v7_lean.sh gpu
+#   Local pull BEFORE deleting bucket (disk-safe — excludes ~7 GiB */preds/*; ALWAYS keep scaler/manifests/EB!):
+#     aws s3 sync --endpoint-url "$R2_ENDPOINT_URL" --exclude "*/preds/*" --exclude "_parts/*" \
+#       "s3://<bucket>/v7/models_v7" data/processed/models_v7
+#     mkdir -p data/processed/gnn_cache_v7 data/processed/features_v7 data/processed/snapshots_v7
+#     aws s3 cp --endpoint-url "$R2_ENDPOINT_URL" "s3://<bucket>/v7/gnn_cache_v7/scaler_stats.pt" data/processed/gnn_cache_v7/scaler_stats.pt
+#     aws s3 cp --endpoint-url "$R2_ENDPOINT_URL" "s3://<bucket>/v7/gnn_cache_v7/cache_manifest.json" data/processed/gnn_cache_v7/cache_manifest.json
+#     aws s3 cp --endpoint-url "$R2_ENDPOINT_URL" "s3://<bucket>/v7/features_v7/feature_manifest_v5.json" data/processed/features_v7/feature_manifest_v5.json
+#     aws s3 cp --endpoint-url "$R2_ENDPOINT_URL" "s3://<bucket>/v7/snapshots_v7/poc_eb_causal_v7.json" data/processed/snapshots_v7/poc_eb_causal_v7.json
 #
 # Free $0 local modes (never boot any VM):
 #   bash pipeline/cloud/nebius_run_v7_lean.sh --dry-run      # prints every exact command & guardrail
 #   bash pipeline/cloud/nebius_run_v7_lean.sh --smoke-test   # runs tiny local synthetic E2E check
 #
 # Lean v7 Changes vs v6 (all grounded in Phase 1 findings):
-#   - Deletes dead compute: drops fv_cb, fv_xgb, and iter6 XGB/CB (0% weight in both v5 & v6).
+#   - Deletes dead/low-weight GPU GBDT compute: drops iter5 fv_cb/fv_xgb/rv_xgb (0% weight in v5 & v6)
+#     and iter6 XGB/CB (0% FV in v5 & v6; RV XGB was 0.2-0.7 in v5, 0.2 at k=12 only in v6).
 #     Merges LightGBM-only priors cleanly via pipeline/models/merge_lgb_only_priors.py.
 #   - Target round counts instead of tight wall-clock caps (fixes v6 iter6 RV 22-33 tree starvation).
-#   - Restores balanced FV/RV sampling (no -32% FV starvation).
+#   - Uses build_snapshots_v5 default min_rv_frac=0.55 (45% FV / 55% RV, matching v6 stage1b).
 #   - Trains all 3 GNNs (iter7, seq_gnn, iter9) to 10 epochs (not 4 mid-descent).
 #   - Post-calibration overrides: copula_factor_source=seq_gnn, alpha_RV->RV=0.15, pit_calibration.RV=false.
 #   - External VM_CREATED_EPOCH billing clock, 10-min <20% GPU idle watchdog, AUTO_POWEROFF=1 trap,
-#     wait_pid_checked on every parallel job, .env*/secret exclusions on all syncs.
+#     marker-verified artifact sync on budget stop, wait_pid_checked on every parallel job,
+#     .env*/secret exclusions on all syncs.
+#   - Note: AUTO_POWEROFF stops the VM OS only; Nebius keeps billing disks/buckets until CLI deletion.
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
+export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 MODE="${1:-plan}"   # "plan" | "dry-run" | "smoke-test" | "cpu-prep" | "gpu"
 DRY_RUN="${DRY_RUN:-0}"
@@ -35,19 +47,19 @@ if [ "$MODE" = "--smoke-test" ]; then MODE="smoke-test"; fi
 if [ "${2:-}" = "--dry-run" ]; then DRY_RUN=1; fi
 
 if [ "$MODE" = "cpu-prep" ]; then
-  STAGE_MAX_SECONDS="${STAGE_MAX_SECONDS:-10200}"
-  HOURLY_RATE_USD="${CPU_HOURLY_USD:-1.056}"
-  NO_NEW_JOBS_USD="${NO_NEW_JOBS_USD:-2.40}"
-  SOFT_CAP_USD="${SOFT_CAP_USD:-2.75}"
-  HARD_CAP_USD="${HARD_CAP_USD:-3.00}"
+  STAGE_MAX_SECONDS="${STAGE_MAX_SECONDS:-19200}"
+  HOURLY_RATE_USD="${CPU_HOURLY_USD:-1.10}"
+  NO_NEW_JOBS_USD="${NO_NEW_JOBS_USD:-5.20}"
+  SOFT_CAP_USD="${SOFT_CAP_USD:-5.65}"
+  HARD_CAP_USD="${HARD_CAP_USD:-6.00}"
   CPU_JOBS="${CPU_JOBS:-32}"
   DUCKDB_MEM="${DUCKDB_MEM:-96GB}"
 else
-  STAGE_MAX_SECONDS="${STAGE_MAX_SECONDS:-18000}"
-  HOURLY_RATE_USD="${GPU_HOURLY_USD:-1.80}"
-  NO_NEW_JOBS_USD="${NO_NEW_JOBS_USD:-7.60}"
-  SOFT_CAP_USD="${SOFT_CAP_USD:-8.40}"
-  HARD_CAP_USD="${HARD_CAP_USD:-9.00}"
+  STAGE_MAX_SECONDS="${STAGE_MAX_SECONDS:-11400}"
+  HOURLY_RATE_USD="${GPU_HOURLY_USD:-1.84}"
+  NO_NEW_JOBS_USD="${NO_NEW_JOBS_USD:-5.00}"
+  SOFT_CAP_USD="${SOFT_CAP_USD:-5.55}"
+  HARD_CAP_USD="${HARD_CAP_USD:-6.00}"
   CPU_JOBS="${CPU_JOBS:-24}"
   DUCKDB_MEM="${DUCKDB_MEM:-64GB}"
 fi
@@ -178,6 +190,32 @@ EOF
   mv -f "$ROOT_DIR/.cloud_v7_status.tmp.$$" "$ROOT_DIR/cloud_status.json"
   mv -f "$tmp_file" "/tmp/cloud_v7_status.json"
 }
+sync_completed_artifacts_best_effort() {
+  [ "$DRY_RUN" = "1" ] && return 0
+  [ -z "$R2_UPLOAD_URI" ] && return 0
+  echo "[v7-watchdog] Best-effort sync of completed marker-verified artifacts -> $R2_UPLOAD_URI..."
+  if [ "$MODE" = "cpu-prep" ]; then
+    [ -f "$SNAP_V7_DIR/poc_eb_causal_v7.json" ] && [ -f "$SNAP_V7_DIR/snapshots_test.parquet" ] && sync_dir_to_r2 "$SNAP_V7_DIR" "snapshots_v7" || true
+    [ -f "$FEAT_V7_DIR/feature_manifest_v5.json" ] && [ -f "$FEAT_V7_DIR/features_train_v5.parquet" ] && sync_dir_to_r2 "$FEAT_V7_DIR" "features_v7" || true
+    if [ -f "$MODELS_V7_DIR/iter5/model_meta.json" ]; then
+      sync_dir_to_r2 "$MODELS_V7_DIR/iter5" "models_v7/iter5" --exclude-parts || true
+    elif [ -f "$MODELS_V7_DIR/iter5/_parts/lgb/lgb_meta.json" ]; then
+      sync_dir_to_r2 "$MODELS_V7_DIR/iter5" "models_v7/iter5" || true
+    fi
+    if [ -f "$MODELS_V7_DIR/iter6/model_meta.json" ]; then
+      sync_dir_to_r2 "$MODELS_V7_DIR/iter6" "models_v7/iter6" --exclude-parts || true
+    elif [ -f "$MODELS_V7_DIR/iter6/_parts/lgb/lgb_meta.json" ]; then
+      sync_dir_to_r2 "$MODELS_V7_DIR/iter6" "models_v7/iter6" || true
+    fi
+  elif [ "$MODE" = "gpu" ]; then
+    [ -f "$CACHE_V7_DIR/cache_manifest.json" ] && [ -f "$CACHE_V7_DIR/scaler_stats.pt" ] && sync_dir_to_r2 "$CACHE_V7_DIR" "gnn_cache_v7" || true
+    for comp in hurdle_moln iter7 seq_gnn iter9 iter9_ens; do
+      [ -d "$MODELS_V7_DIR/$comp/preds" ] && sync_dir_to_r2 "$MODELS_V7_DIR/$comp" "models_v7/$comp" || true
+    done
+  fi
+  [ -d "$BENCH_V7_DIR" ] && sync_dir_to_r2 "$BENCH_V7_DIR" "benchmarks_v7" || true
+  [ -d "$LOG_DIR" ] && sync_dir_to_r2 "$LOG_DIR" "logs/cloud_v7" || true
+}
 cleanup_and_shutdown() {
   local rc=$? reason="${1:-exit}"
   trap - EXIT INT TERM
@@ -197,8 +235,12 @@ cleanup_and_shutdown() {
     [ "$reason" = "term" ] && [ "$rc" -eq 0 ] && rc=143
     write_status_json "$st" "$cur_stage" "${reason}_rc_${rc}"
   fi
-  if [ "$DRY_RUN" != "1" ] && [ -n "$R2_UPLOAD_URI" ] && [ -d "$LOG_DIR" ]; then
-    sync_dir_to_r2 "$LOG_DIR" "logs/cloud_v7" || true
+  if [ "$DRY_RUN" != "1" ] && [ -n "$R2_UPLOAD_URI" ]; then
+    if [ "$COMPLETED_CLEANLY" = "1" ]; then
+      [ -d "$LOG_DIR" ] && sync_dir_to_r2 "$LOG_DIR" "logs/cloud_v7" || true
+    else
+      sync_completed_artifacts_best_effort || true
+    fi
   fi
   rm -f "$STAGE_FILE" "$BUDGET_STOP_FILE"
   if [ "$DRY_RUN" != "1" ] && [ "$AUTO_POWEROFF" = "1" ]; then
@@ -264,49 +306,88 @@ run_cmd() {
   "$@"
 }
 sync_dir_to_r2() {
-  local src_dir="$1" rel_dst="$2"
+  local src_dir="$1" rel_dst="$2" opt="${3:-}"
   [ -z "$R2_UPLOAD_URI" ] && return 0
   [ "$DRY_RUN" != "1" ] && [ ! -d "$src_dir" ] && return 0
   local target="${R2_UPLOAD_URI%/}/${rel_dst}"
   if [[ "$R2_UPLOAD_URI" == s3://* ]]; then
     local ep_args=(); [ -n "$R2_ENDPOINT_URL" ] && ep_args=(--endpoint-url "$R2_ENDPOINT_URL")
+    local ex_args=()
+    [ "$opt" = "--exclude-parts" ] && ex_args=(--exclude "_parts/*")
     run_cmd aws s3 sync "${ep_args[@]}" \
       --exclude ".env*" --exclude "*secret*" --exclude "*credentials*" --exclude "*.key" --exclude "*.pem" \
-      "$src_dir" "$target"
+      "${ex_args[@]}" "$src_dir" "$target"
   else
+    local ex_args=()
+    [ "$opt" = "--exclude-parts" ] && ex_args=(--exclude "_parts/**")
     run_cmd rclone copy \
       --exclude ".env*" --exclude "*secret*" --exclude "*credentials*" --exclude "*.key" --exclude "*.pem" \
-      --transfers 8 --checkers 16 "$src_dir" "$target"
+      "${ex_args[@]}" --transfers 8 --checkers 16 "$src_dir" "$target"
   fi
 }
 sync_dir_from_r2() {
-  local rel_src="$1" dst_dir="$2"
+  local rel_src="$1" dst_dir="$2" opt="${3:-}"
   [ -z "$R2_UPLOAD_URI" ] && return 0
   local src="${R2_UPLOAD_URI%/}/${rel_src}"
   if [ "$DRY_RUN" != "1" ]; then mkdir -p "$dst_dir"; fi
   if [[ "$R2_UPLOAD_URI" == s3://* ]]; then
     local ep_args=(); [ -n "$R2_ENDPOINT_URL" ] && ep_args=(--endpoint-url "$R2_ENDPOINT_URL")
+    local ex_args=()
+    [ "$opt" = "--exclude-parts" ] && ex_args=(--exclude "_parts/*")
     run_cmd aws s3 sync "${ep_args[@]}" \
       --exclude ".env*" --exclude "*secret*" --exclude "*credentials*" --exclude "*.key" --exclude "*.pem" \
-      "$src" "$dst_dir"
+      "${ex_args[@]}" "$src" "$dst_dir"
   else
+    local ex_args=()
+    [ "$opt" = "--exclude-parts" ] && ex_args=(--exclude "_parts/**")
     run_cmd rclone copy \
       --exclude ".env*" --exclude "*secret*" --exclude "*credentials*" --exclude "*.key" --exclude "*.pem" \
-      --transfers 8 --checkers 16 "$src" "$dst_dir"
+      "${ex_args[@]}" --transfers 8 --checkers 16 "$src" "$dst_dir"
   fi
 }
+count_year_parquets() {
+  local yr="$1"
+  if [ ! -d "$RAW_2YR_DIR" ]; then
+    echo "0"
+    return 0
+  fi
+  find "$RAW_2YR_DIR" -type f -name "${yr}-*.parquet" ! -name '._*' 2>/dev/null | wc -l | tr -d ' '
+}
 unpack_raw_tars_if_needed() {
-  [ "$DRY_RUN" = "1" ] && return 0
-  local n_pq
-  n_pq="$(find "$RAW_2YR_DIR" -type f -name '*.parquet' ! -name '._*' 2>/dev/null | wc -l | tr -d ' ')"
-  [ "${n_pq:-0}" -ge 24 ] && return 0
-  for tf in "${RAW_TAR_2024:-$RAW_2YR_DIR/2024.tar}" "${RAW_TAR_2025:-$RAW_2YR_DIR/2025.tar}"; do
-    if [ -n "$tf" ] && [ -f "$tf" ]; then
-      echo "[v7][cpu-prep] Unpacking $tf -> $RAW_2YR_DIR..."
-      mkdir -p "$RAW_2YR_DIR"
-      tar -xf "$tf" -C "$RAW_2YR_DIR"
-    fi
-  done
+  if [ "$DRY_RUN" = "1" ]; then
+    [ -n "$R2_UPLOAD_URI" ] && sync_dir_from_r2 "raw_2024_2025" "$RAW_2YR_DIR"
+    return 0
+  fi
+  local n24 n25
+  n24="$(count_year_parquets 2024)"
+  n25="$(count_year_parquets 2025)"
+  if [ "${n24:-0}" -ge 300 ] && [ "${n25:-0}" -ge 300 ]; then
+    echo "[v7][cpu-prep] Raw corpus ready: 2024=${n24} parquets, 2025=${n25} parquets"
+    return 0
+  fi
+  local tf24="${RAW_TAR_2024:-$RAW_2YR_DIR/2024.tar}"
+  local tf25="${RAW_TAR_2025:-$RAW_2YR_DIR/2025.tar}"
+  if [ -n "$R2_UPLOAD_URI" ] && { { [ "${n24:-0}" -lt 300 ] && [ ! -f "$tf24" ]; } || { [ "${n25:-0}" -lt 300 ] && [ ! -f "$tf25" ]; }; }; then
+    echo "[v7][cpu-prep] Pulling raw 2024-2025 tarballs from $R2_UPLOAD_URI/raw_2024_2025..."
+    sync_dir_from_r2 "raw_2024_2025" "$RAW_2YR_DIR"
+  fi
+  if [ "${n24:-0}" -lt 300 ] && [ -f "$tf24" ]; then
+    echo "[v7][cpu-prep] Unpacking $tf24 -> $RAW_2YR_DIR..."
+    mkdir -p "$RAW_2YR_DIR"
+    tar -xf "$tf24" -C "$RAW_2YR_DIR"
+  fi
+  if [ "${n25:-0}" -lt 300 ] && [ -f "$tf25" ]; then
+    echo "[v7][cpu-prep] Unpacking $tf25 -> $RAW_2YR_DIR..."
+    mkdir -p "$RAW_2YR_DIR"
+    tar -xf "$tf25" -C "$RAW_2YR_DIR"
+  fi
+  n24="$(count_year_parquets 2024)"
+  n25="$(count_year_parquets 2025)"
+  if [ "${n24:-0}" -lt 300 ] || [ "${n25:-0}" -lt 300 ]; then
+    echo "[ERROR] Incomplete raw corpus in $RAW_2YR_DIR (2024=${n24}, 2025=${n25}; expected >=300 daily Parquets each)." >&2
+    return 1
+  fi
+  echo "[v7][cpu-prep] Verified full raw corpus: 2024=${n24} parquets, 2025=${n25} parquets"
 }
 apply_v7_post_overrides() {
   run_cmd "$PY" - "$MODELS_V7_DIR/iter9_ens/ensemble_config.json" "$MODELS_V7_DIR/iter9_ens/student_t_copula_params.json" "$BENCH_V7_DIR/v7_post_overrides.json" "$COPULA_ALPHA_RVRV" <<'PY'
@@ -315,7 +396,7 @@ from pathlib import Path
 cfg_p, st_p, rep_p, alpha_rvrv = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4])
 cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
 if not st_p.exists():
-    raise FileNotFoundError(f"Missing {st_p}; train_iter9_final_ensemble must emit student_t_copula_params.json")
+    raise FileNotFoundError(f"Missing {st_p}; calibrate_v5_val --apply must emit student_t_copula_params.json")
 st_cfg = json.loads(st_p.read_text(encoding="utf-8"))
 before = {
     "copula_factor_source": cfg.get("copula_factor_source"),
@@ -350,7 +431,10 @@ PY
 }
 
 run_cpu_prep() {
-  echo "[v7][cpu-prep] Lean Stage 1: balanced snapshots_v7 -> features_v7 -> LGB-only iter5/iter6 (md=$MODALITY_DROPOUT_P, cap=\$$HARD_CAP_USD)"
+  echo "[v7][cpu-prep] Lean Stage 1: snapshots_v7 (min_rv_frac=0.55) -> features_v7 -> LGB-only iter5/iter6 (md=$MODALITY_DROPOUT_P, cap=\$$HARD_CAP_USD)"
+  if [ "$DRY_RUN" != "1" ] && [ "$AUTO_POWEROFF" = "1" ] && [ -z "$R2_UPLOAD_URI" ]; then
+    echo "[v7][WARN] AUTO_POWEROFF=1 with R2_UPLOAD_URI unset — set R2_UPLOAD_URI or AUTO_POWEROFF=0 so outputs are synced before shutdown!" >&2
+  fi
   unpack_raw_tars_if_needed
 
   set_current_stage "snapshots_v7"
@@ -428,8 +512,8 @@ run_cpu_prep() {
     set_current_stage "r2_sync_stage1"
     sync_dir_to_r2 "$SNAP_V7_DIR" "snapshots_v7"
     sync_dir_to_r2 "$FEAT_V7_DIR" "features_v7"
-    sync_dir_to_r2 "$MODELS_V7_DIR/iter5" "models_v7/iter5"
-    sync_dir_to_r2 "$MODELS_V7_DIR/iter6" "models_v7/iter6"
+    sync_dir_to_r2 "$MODELS_V7_DIR/iter5" "models_v7/iter5" --exclude-parts
+    sync_dir_to_r2 "$MODELS_V7_DIR/iter6" "models_v7/iter6" --exclude-parts
     sync_dir_to_r2 "$BENCH_V7_DIR" "benchmarks_v7"
   fi
 
@@ -440,12 +524,16 @@ run_cpu_prep() {
 
 run_gpu_train() {
   echo "[v7][gpu] Lean Stage 2: ZERO dead XGB/CB -> Wave1(gnn_cache || hurdle_moln) -> Wave2(3x GNN ${GNN_FULL_EPOCHS}ep) -> Wave3(ens + copula + overrides)"
+  if [ "$DRY_RUN" != "1" ] && [ "$AUTO_POWEROFF" = "1" ] && [ -z "$R2_UPLOAD_URI" ]; then
+    echo "[v7][WARN] AUTO_POWEROFF=1 with R2_UPLOAD_URI unset — set R2_UPLOAD_URI or AUTO_POWEROFF=0 so trained v7 models are synced before shutdown!" >&2
+  fi
   if [ -n "$R2_UPLOAD_URI" ]; then
     set_current_stage "r2_pull_stage1"
     [ "$DRY_RUN" = "1" ] || { [ -f "$FEAT_V7_DIR/features_train_v5.parquet" ] && [ -f "$FEAT_V7_DIR/feature_manifest_v5.json" ] && [ -f "$FEAT_V7_DIR/features_test.parquet" ] || sync_dir_from_r2 "features_v7" "$FEAT_V7_DIR"; }
     [ "$DRY_RUN" = "1" ] || { [ -f "$SNAP_V7_DIR/snapshots_train_v5.parquet" ] && [ -f "$SNAP_V7_DIR/snapshots_val.parquet" ] && [ -f "$SNAP_V7_DIR/snapshots_test.parquet" ] || sync_dir_from_r2 "snapshots_v7" "$SNAP_V7_DIR"; }
-    [ "$DRY_RUN" = "1" ] || { [ -f "$MODELS_V7_DIR/iter5/preds/test_delay_logits.npy" ] && [ -f "$MODELS_V7_DIR/iter5/model_meta.json" ] && [ -f "$MODELS_V7_DIR/iter5/cancel_stacker_cal.pkl" ] || sync_dir_from_r2 "models_v7/iter5" "$MODELS_V7_DIR/iter5"; }
-    [ "$DRY_RUN" = "1" ] || { [ -f "$MODELS_V7_DIR/iter6/preds/test_delay_logits.npy" ] && [ -f "$MODELS_V7_DIR/iter6/model_meta.json" ] && [ -f "$MODELS_V7_DIR/iter6/calibration_config.json" ] || sync_dir_from_r2 "models_v7/iter6" "$MODELS_V7_DIR/iter6"; }
+    [ "$DRY_RUN" = "1" ] || { [ -f "$MODELS_V7_DIR/iter5/preds/test_delay_logits.npy" ] && [ -f "$MODELS_V7_DIR/iter5/model_meta.json" ] && [ -f "$MODELS_V7_DIR/iter5/cancel_stacker_cal.pkl" ] || sync_dir_from_r2 "models_v7/iter5" "$MODELS_V7_DIR/iter5" --exclude-parts; }
+    [ "$DRY_RUN" = "1" ] || { [ -f "$MODELS_V7_DIR/iter6/preds/test_delay_logits.npy" ] && [ -f "$MODELS_V7_DIR/iter6/model_meta.json" ] && [ -f "$MODELS_V7_DIR/iter6/calibration_config.json" ] || sync_dir_from_r2 "models_v7/iter6" "$MODELS_V7_DIR/iter6" --exclude-parts; }
+    [ "$DRY_RUN" = "1" ] || { [ -f "$BENCH_V7_DIR/iter5_results.json" ] && [ -f "$BENCH_V7_DIR/iter6_results.json" ] || sync_dir_from_r2 "benchmarks_v7" "$BENCH_V7_DIR"; }
   fi
 
   set_current_stage "wave1_cache_and_moln"
@@ -575,11 +663,13 @@ run_gpu_train() {
 
 if [ "$MODE" = "plan" ] || [ "$MODE" = "dry-run" ]; then
   DRY_RUN=1
-  echo "=== Lean v7 Turn-Key Cloud Plan (Hard Cap \$${TOTAL_BUDGET_HARD_CAP_USD}: CPU \$3.00 + GPU \$9.00 — NOT EXECUTED) ==="
-  MODE="cpu-prep"; HOURLY_RATE_USD="${CPU_HOURLY_USD:-1.056}"; HARD_CAP_USD="3.00"; CPU_JOBS=32; DUCKDB_MEM="96GB"; LGB_JOBS=28
+  CPU_CAP="${CPU_HARD_CAP_USD:-6.00}"
+  GPU_CAP="${GPU_HARD_CAP_USD:-6.00}"
+  echo "=== Lean v7 Turn-Key Cloud Plan (Hard Cap \$${TOTAL_BUDGET_HARD_CAP_USD}: CPU \$${CPU_CAP} + GPU \$${GPU_CAP} — NOT EXECUTED) ==="
+  MODE="cpu-prep"; HOURLY_RATE_USD="${CPU_HOURLY_USD:-1.10}"; HARD_CAP_USD="$CPU_CAP"; STAGE_MAX_SECONDS="${CPU_STAGE_MAX_SECONDS:-19200}"; CPU_JOBS=32; DUCKDB_MEM="96GB"; LGB_JOBS=28
   run_cpu_prep
   echo ""
-  MODE="gpu"; HOURLY_RATE_USD="${GPU_HOURLY_USD:-1.80}"; HARD_CAP_USD="9.00"; CPU_JOBS=24; DUCKDB_MEM="64GB"; LGB_JOBS=20
+  MODE="gpu"; HOURLY_RATE_USD="${GPU_HOURLY_USD:-1.84}"; HARD_CAP_USD="$GPU_CAP"; STAGE_MAX_SECONDS="${GPU_STAGE_MAX_SECONDS:-11400}"; CPU_JOBS=24; DUCKDB_MEM="64GB"; LGB_JOBS=20
   run_gpu_train
   exit 0
 fi
@@ -688,7 +778,7 @@ if ! [[ "$VM_CREATED_EPOCH" =~ ^[0-9]+$ ]] || [ "$VM_CREATED_EPOCH" -le 0 ]; the
 fi
 
 if [ "$DRY_RUN" != "1" ]; then
-  mkdir -p "$LOG_DIR" "$SNAP_V7_DIR" "$FEAT_V7_DIR" "$MODELS_V7_DIR" "$CACHE_V7_DIR" "$BENCH_V7_DIR"
+  mkdir -p "$LOG_DIR" "$SNAP_V7_DIR" "$FEAT_V7_DIR" "$MODELS_V7_DIR" "$CACHE_V7_DIR" "$BENCH_V7_DIR" "$RAW_2YR_DIR"
   printf '%s' "$CURRENT_STAGE" > "$STAGE_FILE"
   trap 'cleanup_and_shutdown exit' EXIT
   trap 'cleanup_and_shutdown int' INT

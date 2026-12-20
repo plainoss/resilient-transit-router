@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pickle
 import subprocess
 import sys
@@ -95,9 +96,13 @@ def _compute_copula_isolated(
             buf=np.asarray(buf, dtype=np.float32),
             mtr=np.asarray(mtr, dtype=np.float32),
         )
+        env = os.environ.copy()
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{prev_pp}" if prev_pp else str(ROOT)
         cmd = [
             sys.executable,
-            str(Path(__file__).resolve()),
+            "-m",
+            "pipeline.models.train_transfer_residual_head",
             "--copula-worker",
             str(in_p),
             str(out_p),
@@ -110,7 +115,7 @@ def _compute_copula_isolated(
             "--seed",
             str(int(seed)),
         ]
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, cwd=str(ROOT), env=env)
         return np.load(out_p).astype(np.float64)
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -448,9 +453,14 @@ def main() -> None:
     ).to_pandas()
     with tempfile.TemporaryDirectory(prefix="tr_pairs_") as td_p:
         p_out = Path(td_p) / "pairs.npz"
+        env = os.environ.copy()
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{prev_pp}" if prev_pp else str(ROOT)
         subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "--pairs-worker", str(val_p), str(p_out)],
+            [sys.executable, "-m", "pipeline.models.train_transfer_residual_head", "--pairs-worker", str(val_p), str(p_out)],
             check=True,
+            cwd=str(ROOT),
+            env=env,
         )
         with np.load(p_out, allow_pickle=False) as zp:
             val_pairs = {k: zp[k].copy() for k in zp.files}

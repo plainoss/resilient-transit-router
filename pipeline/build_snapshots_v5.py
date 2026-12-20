@@ -1756,6 +1756,7 @@ def _balance_and_normalize_train(
                 SELECT * EXCLUDE (train_sample_weight),
                        CAST(train_sample_weight / {mean_w} AS FLOAT) AS train_sample_weight
                 FROM '{src_for_norm}'
+                ORDER BY service_date, t_now_utc
             ) TO '{out_path}' (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 3)
             """
         )
