@@ -4955,7 +4955,16 @@ def _load_lgb_predictor(
                 import tl2cgen
 
                 dylib_p = Path(entry["dylib_path"])
-                pred = tl2cgen.Predictor(str(dylib_p), nthread=max(1, int(n_threads)))
+                eff_nt = max(1, int(n_threads))
+                raw_omp = os.environ.get("OMP_NUM_THREADS", "").strip()
+                if raw_omp:
+                    try:
+                        omp_lim = int(raw_omp)
+                        if omp_lim > 0:
+                            eff_nt = min(eff_nt, omp_lim)
+                    except ValueError:
+                        pass
+                pred = tl2cgen.Predictor(str(dylib_p), nthread=eff_nt)
                 out_cols = int(entry.get("n_classes", 1))
                 n_trees = entry.get("n_trees")
                 full_iter = (int(n_trees) // max(1, out_cols)) if n_trees is not None else None
