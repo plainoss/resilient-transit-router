@@ -34,10 +34,28 @@ MODELS_DIR = PROC_DIR / "models"
 MODELS_V3_DIR = PROC_DIR / "models_v3"
 MODELS_V4_DIR = PROC_DIR / "models_v4"
 MODELS_V5_DIR = PROC_DIR / "models_v5"
+MODELS_V6_DIR = PROC_DIR / "models_v6"
+MODELS_V7_DIR = PROC_DIR / "models_v7"
 DEFAULT_OUT_DIR = PROC_DIR / "tl2cgen_cache"
 DEFAULT_V4_OUT_DIR = PROC_DIR / "tl2cgen_cache_v4"
 DEFAULT_V5_OUT_DIR = PROC_DIR / "tl2cgen_cache_v5"
+DEFAULT_V6_OUT_DIR = PROC_DIR / "tl2cgen_cache_v6"
+DEFAULT_V7_OUT_DIR = PROC_DIR / "tl2cgen_cache_v7"
 DEFAULT_PARITY_TOL = 1e-5
+
+
+def _effective_tl2cgen_nthread(n_threads: int) -> int:
+    """Clamp requested tl2cgen threads to OMP_NUM_THREADS when set (avoids OpenMP check abort)."""
+    nt = max(1, int(n_threads))
+    raw_omp = os.environ.get("OMP_NUM_THREADS", "").strip()
+    if raw_omp:
+        try:
+            omp_lim = int(raw_omp)
+            if omp_lim > 0:
+                nt = min(nt, omp_lim)
+        except ValueError:
+            pass
+    return nt
 
 
 def _file_sha256_prefix(path: Path, n_chars: int = 16) -> str:
@@ -57,6 +75,8 @@ def discover_model_targets(
     models_v3_dir: Path = MODELS_V3_DIR,
     models_v4_dir: Path = MODELS_V4_DIR,
     models_v5_dir: Path = MODELS_V5_DIR,
+    models_v6_dir: Path = MODELS_V6_DIR,
+    models_v7_dir: Path = MODELS_V7_DIR,
 ) -> list[tuple[str, Path, Path]]:
     """Return `(group_name, model_dir, txt_path)` tuples for target LightGBM boosters."""
     group_dirs: dict[str, Path] = {
@@ -69,6 +89,10 @@ def discover_model_targets(
         "models_v4_iter6": models_v4_dir / "iter6",
         "models_v5_iter5": models_v5_dir / "iter5",
         "models_v5_iter6": models_v5_dir / "iter6",
+        "models_v6_iter5": models_v6_dir / "iter5",
+        "models_v6_iter6": models_v6_dir / "iter6",
+        "models_v7_iter5": models_v7_dir / "iter5",
+        "models_v7_iter6": models_v7_dir / "iter6",
     }
     wanted = set(groups) if groups else set(group_dirs.keys())
     targets: list[tuple[str, Path, Path]] = []
@@ -166,7 +190,7 @@ def compile_and_verify_booster(
     n_classes = int(bst.num_model_per_iteration())
     if best_iter is not None and best_iter * n_classes < n_trees:
         return {
-            "source_path": str(txt_path),
+            "source_path": str(txt_path.resolve()),
             "sha256_16": sha16,
             "size_mb": round(size_mb, 3),
             "status": "skipped",
@@ -176,17 +200,39 @@ def compile_and_verify_booster(
 
     X = build_parity_batch(model_dir, n_feat=n_feat, n_rows=n_parity_rows)
 
-    # LightGBM baseline timing + reference output
-    _ = bst.predict(X[:64], raw_score=True, num_threads=n_threads, predict_disable_shape_check=True)
+    src_resolved = str(txt_path.resolve())
+    dylib_resolved = str(dylib_out.resolve())
+    # LightGBM baseline timing + reference output (use same effective thread count as tl2cgen for fair ratio)
+    eff_tl_threads = _effective_tl2cgen_nthread(n_threads)
+    if eff_tl_threads < max(1, int(n_threads)):
+        log.warning(
+            "OMP_NUM_THREADS=%s clamps tl2cgen threads from %d to %d; benchmarking LightGBM and tl2cgen at %d threads.",
+            os.environ.get("OMP_NUM_THREADS", ""),
+            max(1, int(n_threads)),
+            eff_tl_threads,
+            eff_tl_threads,
+        )
+    _ = bst.predict(X[:64], raw_score=True, num_threads=eff_tl_threads, predict_disable_shape_check=True)
     t_lgb0 = time.perf_counter()
     ref = np.asarray(
-        bst.predict(X, raw_score=True, num_threads=n_threads, predict_disable_shape_check=True),
+        bst.predict(X, raw_score=True, num_threads=eff_tl_threads, predict_disable_shape_check=True),
         dtype=np.float64,
     )
     t_lgb_ms = (time.perf_counter() - t_lgb0) * 1000.0
 
     # Generate C code via treelite -> tl2cgen and compile with clang
-    tl_model = treelite.frontend.load_lightgbm_model(str(txt_path))
+    try:
+        tl_model = treelite.frontend.load_lightgbm_model(str(txt_path))
+    except Exception as exc:
+        return {
+            "source_path": src_resolved,
+            "sha256_16": sha16,
+            "size_mb": round(size_mb, 3),
+            "status": "skipped",
+            "reason": f"treelite load failed (tl2cgen={getattr(tl2cgen, '__version__', '?')}, treelite={getattr(treelite, '__version__', '?')}): {exc}",
+            "verified": False,
+            "compile_sec": round(time.perf_counter() - t0, 3),
+        }
     p_comp = parallel_comp if parallel_comp is not None else (8 if size_mb < 8.0 else (32 if size_mb < 30.0 else 64))
     eff_opt = opt_level if size_mb < 10.0 else "-O1"
 
@@ -233,7 +279,7 @@ def compile_and_verify_booster(
         if dylib_out.exists():
             dylib_out.unlink(missing_ok=True)
         return {
-            "source_path": str(txt_path),
+            "source_path": src_resolved,
             "sha256_16": sha16,
             "size_mb": round(size_mb, 3),
             "status": "skipped",
@@ -244,7 +290,7 @@ def compile_and_verify_booster(
 
     # Parity & latency check on compiled .dylib
     try:
-        pred = tl2cgen.Predictor(str(dylib_out), nthread=n_threads)
+        pred = tl2cgen.Predictor(str(dylib_out), nthread=eff_tl_threads)
         dm = tl2cgen.DMatrix(X, dtype="float32")
         _ = pred.predict(tl2cgen.DMatrix(X[:64], dtype="float32"), pred_margin=True)
         t_tl0 = time.perf_counter()
@@ -260,8 +306,8 @@ def compile_and_verify_booster(
         else:
             status = "compiled"
         return {
-            "source_path": str(txt_path),
-            "dylib_path": str(dylib_out) if verified else None,
+            "source_path": src_resolved,
+            "dylib_path": dylib_resolved if verified else None,
             "sha256_16": sha16,
             "size_mb": round(size_mb, 3),
             "n_features": n_feat,
@@ -272,6 +318,7 @@ def compile_and_verify_booster(
             "lgb_ms": round(t_lgb_ms, 3),
             "tl2cgen_ms": round(t_tl_ms, 3),
             "speedup": round(speedup, 3),
+            "n_threads_bench": eff_tl_threads,
             "max_abs_diff": max_abs_diff,
             "mean_abs_diff": mean_abs_diff,
             "verified": verified,
@@ -281,7 +328,7 @@ def compile_and_verify_booster(
     except Exception as exc:
         dylib_out.unlink(missing_ok=True)
         return {
-            "source_path": str(txt_path),
+            "source_path": src_resolved,
             "sha256_16": sha16,
             "size_mb": round(size_mb, 3),
             "status": "skipped",
@@ -299,6 +346,8 @@ def compile_targets(
     models_v3_dir: Path = MODELS_V3_DIR,
     models_v4_dir: Path = MODELS_V4_DIR,
     models_v5_dir: Path = MODELS_V5_DIR,
+    models_v6_dir: Path = MODELS_V6_DIR,
+    models_v7_dir: Path = MODELS_V7_DIR,
     max_size_mb: float = 12.0,
     n_threads: int = 8,
     opt_level: str = "-O2",
@@ -314,6 +363,8 @@ def compile_targets(
         models_v3_dir=models_v3_dir,
         models_v4_dir=models_v4_dir,
         models_v5_dir=models_v5_dir,
+        models_v6_dir=models_v6_dir,
+        models_v7_dir=models_v7_dir,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "tl2cgen_manifest.json"
@@ -349,7 +400,7 @@ def compile_targets(
         if max_size_mb > 0.0 and size_mb > max_size_mb:
             log.info("Skipping %s (%.1f MiB > --max-size-mb %.1f MiB; fallback LightGBM C++)", rel_key, size_mb, max_size_mb)
             results[rel_key] = {
-                "source_path": str(txt_p),
+                "source_path": str(txt_p.resolve()),
                 "sha256_16": sha16,
                 "size_mb": round(size_mb, 3),
                 "status": "skipped_oversize",
@@ -401,7 +452,11 @@ def compile_targets(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--v5", action="store_true", help="Compile models_v5/iter5+iter6 into tl2cgen_cache_v5")
+    parser.add_argument("--v6", action="store_true", help="Compile models_v6/iter5+iter6 into tl2cgen_cache_v6")
+    parser.add_argument("--v7", action="store_true", help="Compile models_v7/iter5+iter6 into tl2cgen_cache_v7")
     parser.add_argument("--models-v5-dir", type=Path, default=MODELS_V5_DIR)
+    parser.add_argument("--models-v6-dir", type=Path, default=MODELS_V6_DIR)
+    parser.add_argument("--models-v7-dir", type=Path, default=MODELS_V7_DIR)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--groups", nargs="*", default=None, help="Subset of groups to compile")
     parser.add_argument("--max-size-mb", type=float, default=None, help="Skip boosters larger than N MiB (0=no limit)")
@@ -413,10 +468,29 @@ def main() -> None:
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
-    out_dir: Path = args.out_dir if args.out_dir is not None else (DEFAULT_V5_OUT_DIR if args.v5 else DEFAULT_OUT_DIR)
-    groups = args.groups if args.groups is not None else (["models_v5_iter5", "models_v5_iter6"] if args.v5 else None)
-    max_size_mb = float(args.max_size_mb) if args.max_size_mb is not None else (0.0 if args.v5 else 12.0)
-    timeout_sec = float(args.timeout_sec) if args.timeout_sec is not None else (300.0 if args.v5 else 120.0)
+    any_ver = bool(args.v5 or args.v6 or args.v7)
+    if args.out_dir is not None:
+        out_dir = args.out_dir
+    elif args.v7:
+        out_dir = DEFAULT_V7_OUT_DIR
+    elif args.v6:
+        out_dir = DEFAULT_V6_OUT_DIR
+    elif args.v5:
+        out_dir = DEFAULT_V5_OUT_DIR
+    else:
+        out_dir = DEFAULT_OUT_DIR
+    if args.groups is not None:
+        groups = args.groups
+    elif args.v7:
+        groups = ["models_v7_iter5", "models_v7_iter6"]
+    elif args.v6:
+        groups = ["models_v6_iter5", "models_v6_iter6"]
+    elif args.v5:
+        groups = ["models_v5_iter5", "models_v5_iter6"]
+    else:
+        groups = None
+    max_size_mb = float(args.max_size_mb) if args.max_size_mb is not None else (0.0 if any_ver else 12.0)
+    timeout_sec = float(args.timeout_sec) if args.timeout_sec is not None else (300.0 if any_ver else 120.0)
 
     logging.basicConfig(
         level=logging.INFO,
@@ -427,6 +501,8 @@ def main() -> None:
         out_dir=out_dir,
         groups=groups,
         models_v5_dir=args.models_v5_dir,
+        models_v6_dir=args.models_v6_dir,
+        models_v7_dir=args.models_v7_dir,
         max_size_mb=max_size_mb,
         n_threads=max(1, args.threads),
         opt_level=args.opt if args.opt.startswith("-") else f"-{args.opt}",
