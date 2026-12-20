@@ -9,6 +9,7 @@ with optional train-number disambiguation.
 from __future__ import annotations
 
 import concurrent.futures
+import email.utils
 import json
 import logging
 import math
@@ -16,6 +17,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 import zlib
 from dataclasses import dataclass
@@ -29,6 +31,51 @@ log = logging.getLogger("openboards_poller")
 BERLIN_TZ = ZoneInfo("Europe/Berlin")
 DEFAULT_OPENBOARDS_BASE_URL = "https://apis.deutschebahn.com/db-api-marketplace/apis/open-boards/v1"
 MAX_EVAS_PER_POST = 15
+OPENBOARDS_LIVE_MAX_AGE_SECS = 120
+OPENBOARDS_MAX_BURST = 10
+OPENBOARDS_MAX_REQ_PER_MIN = 55
+
+
+def _norm_eva(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    stripped = s.lstrip("0")
+    return stripped if stripped else ("0" if "0" in s else "")
+
+
+def _norm_train_num(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        stripped = s.lstrip("0")
+        return stripped if stripped else "0"
+    return s
+
+
+def _parse_retry_after_secs(header_val: str | None, *, default_sec: float = 5.0) -> float:
+    if not header_val:
+        return default_sec
+    raw = str(header_val).strip()
+    if not raw:
+        return default_sec
+    try:
+        secs = float(raw)
+        if math.isfinite(secs):
+            return max(1.0, min(300.0, secs))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            delta = (dt - datetime.now(tz=timezone.utc)).total_seconds()
+            return max(1.0, min(300.0, delta))
+    except (TypeError, ValueError):
+        pass
+    return default_sec
 
 # Causal RIS numeric code groups (aligned with DbTimetablesFchgPoller / build_features_v2.py)
 _IRIS_INFRA_CODES = frozenset(
@@ -284,6 +331,7 @@ class OpenBoardsUpdate:
     updated_ts: int
     ris_codes: tuple[int, ...] = ()
     time_type: str = ""
+    board: str = ""
 
 
 class OpenBoardsPoller:
@@ -294,6 +342,7 @@ class OpenBoardsPoller:
         base_url: str | None = None,
         max_hubs: int = 80,
         max_req_per_min: int = 55,
+        max_burst: int = OPENBOARDS_MAX_BURST,
         timeout_sec: float = 3.0,
         replay_only: bool = False,
     ) -> None:
@@ -301,7 +350,9 @@ class OpenBoardsPoller:
             base_url or os.environ.get("DB_OPENBOARDS_BASE_URL") or DEFAULT_OPENBOARDS_BASE_URL
         ).rstrip("/")
         self.max_hubs = max(1, int(max_hubs))
-        self.min_interval_sec = 60.0 / max(1, min(55, int(max_req_per_min)))
+        self.max_req_per_min = max(1, min(OPENBOARDS_MAX_REQ_PER_MIN, int(max_req_per_min)))
+        self.max_burst = max(1, min(OPENBOARDS_MAX_BURST, int(max_burst)))
+        self.min_interval_sec = 60.0 / float(self.max_req_per_min)
         self.timeout_sec = max(0.2, float(timeout_sec))
         self.replay_only = bool(replay_only)
 
@@ -315,8 +366,48 @@ class OpenBoardsPoller:
         self.updates_by_cat_num: dict[tuple[str, str], dict[tuple[str, int], OpenBoardsUpdate]] = {}
         self._last_poll_mono: dict[str, float] = {}
         self._next_req_mono: float = 0.0
+        self._tokens: float = float(self.max_burst)
+        self._last_refill_mono: float = time.monotonic()
+        self._backoff_until_mono: float = 0.0
+        self.total_requests: int = 0
+        self.total_429s: int = 0
+        self.last_429_ts: int | None = None
         self._cursor: int = 0
         self._lock = threading.Lock()
+
+    def _acquire_rate_slot(self) -> float:
+        """Reserve a token respecting `max_burst` (<=10), `max_req_per_min` (<=55), and 429 backoff.
+
+        Allows `_tokens` to go negative while reserving future slots so concurrent threads
+        are strictly serialized instead of waking simultaneously.
+        Returns sleep duration in seconds required before sending the request.
+        """
+        refill_rate = float(self.max_req_per_min) / 60.0
+        with self._lock:
+            now_m = time.monotonic()
+            if now_m > self._last_refill_mono:
+                self._tokens = min(
+                    float(self.max_burst),
+                    self._tokens + (now_m - self._last_refill_mono) * refill_rate,
+                )
+                self._last_refill_mono = now_m
+            self._tokens -= 1.0
+            wait_token = max(0.0, -self._tokens) / max(1e-6, refill_rate)
+            wait_backoff = max(0.0, self._backoff_until_mono - now_m)
+            wait_s = max(wait_backoff, wait_token)
+            self._next_req_mono = max(self._next_req_mono, now_m + wait_s)
+            self.total_requests += 1
+            return wait_s
+
+    def _record_429(self, retry_after_header: str | None) -> float:
+        delay_s = _parse_retry_after_secs(retry_after_header, default_sec=5.0)
+        with self._lock:
+            self._backoff_until_mono = max(self._backoff_until_mono, time.monotonic() + delay_s)
+            self._tokens = 0.0
+            self.total_429s += 1
+            self.last_429_ts = int(time.time())
+        log.warning("OpenBoards HTTP 429 rate-limited; backing off %.1fs (Retry-After=%r)", delay_s, retry_after_header)
+        return delay_s
 
     @staticmethod
     def get_credentials() -> tuple[str, str] | None:
@@ -483,10 +574,17 @@ class OpenBoardsPoller:
                         lst.append(code_val)
         return out
 
-    def ingest_payload(self, eva_raw: str, payload: Any, now_ts: int | None = None) -> int:
+    def ingest_payload(
+        self,
+        eva_raw: str,
+        payload: Any,
+        now_ts: int | None = None,
+        *,
+        board: str = "",
+    ) -> int:
         """Normalize an OpenBoards JSON payload and index by `(eva, cat, sched_min)`."""
         ts_now = int(now_ts if now_ts is not None else time.time())
-        fallback_eva = str(eva_raw or "").strip().lstrip("0")
+        fallback_eva = _norm_eva(eva_raw)
         entries = self._extract_entries(payload)
         if not entries:
             return 0
@@ -494,14 +592,16 @@ class OpenBoardsPoller:
         msg_code_index = self._build_message_code_index(payload)
 
         parsed: list[OpenBoardsUpdate] = []
+        board_norm = str(board or "").strip().lower()
         for item in entries:
             sp_obj = item.get("stopPlace") if isinstance(item.get("stopPlace"), dict) else {}
-            item_eva = str(
+            item_eva = _norm_eva(
                 item.get("evaNumber") or item.get("eva") or sp_obj.get("evaNumber") or fallback_eva
-            ).strip().lstrip("0")
+            )
             if not item_eva:
                 continue
-            cat, tnum = self._split_cat_num(item)
+            cat, tnum_raw = self._split_cat_num(item)
+            tnum = _norm_train_num(tnum_raw)
             if not cat:
                 continue
             dt_sched = _parse_dt_berlin(
@@ -608,6 +708,7 @@ class OpenBoardsPoller:
                     updated_ts=ts_now,
                     ris_codes=tuple(raw_ris_codes),
                     time_type=time_type,
+                    board=board_norm,
                 )
             )
 
@@ -622,7 +723,18 @@ class OpenBoardsPoller:
                 if upd.train_num:
                     self.updates_by_ride[(upd.eva_clean, upd.cat, upd.train_num, upd.sched_min)] = upd
                     self.updates_by_cat_num.setdefault((upd.cat, upd.train_num), {})[(upd.eva_clean, upd.sched_min)] = upd
-                self.updates_by_eva.setdefault(upd.eva_clean, {})[(upd.cat, upd.train_num, upd.sched_min)] = upd
+                eva_k = (upd.cat, upd.train_num, upd.sched_min)
+                emap = self.updates_by_eva.setdefault(upd.eva_clean, {})
+                prev_eva = emap.get(eva_k)
+                # Don't let an estimated/schedule entry overwrite a fresher REAL or canceled entry at the exact same slot.
+                if (
+                    prev_eva is not None
+                    and abs(upd.updated_ts - prev_eva.updated_ts) <= 60
+                    and (prev_eva.is_canceled or prev_eva.time_type == "REAL")
+                    and not (upd.is_canceled or upd.time_type == "REAL")
+                ):
+                    continue
+                emap[eva_k] = upd
             for rk in [k for k, v in self.updates_by_ride.items() if v.updated_ts < cutoff]:
                 del self.updates_by_ride[rk]
             for sk in list(self.updates_by_slot.keys()):
@@ -680,7 +792,9 @@ class OpenBoardsPoller:
         }
 
         def _fetch_batch(batch_raw: list[str]) -> None:
-            eva8_list = [ev.strip().lstrip("0").zfill(8) for ev in batch_raw]
+            eva8_list = [_norm_eva(ev).zfill(8) for ev in batch_raw if _norm_eva(ev)]
+            if not eva8_list:
+                return
             headers = {
                 "DB-Api-Key": api_key,
                 "Accept": "application/json",
@@ -703,11 +817,7 @@ class OpenBoardsPoller:
             any_ok = False
             try:
                 for board in ("arrivals", "departures"):
-                    with self._lock:
-                        now_r = time.monotonic()
-                        wait_s = self._next_req_mono - now_r
-                        scheduled = max(now_r, self._next_req_mono)
-                        self._next_req_mono = scheduled + self.min_interval_sec
+                    wait_s = self._acquire_rate_slot()
                     if wait_s > 0.0:
                         time.sleep(wait_s)
                     url = f"{self.base_url}/{board}"
@@ -716,8 +826,13 @@ class OpenBoardsPoller:
                         with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                             if 200 <= resp.status < 300:
                                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-                                self.ingest_payload(eva8_list[0], payload, now_ts=now_ts)
+                                self.ingest_payload(eva8_list[0], payload, now_ts=now_ts, board=board)
                                 any_ok = True
+                    except urllib.error.HTTPError as exc:
+                        if exc.code == 429:
+                            self._record_429(exc.headers.get("Retry-After") if exc.headers else None)
+                            break
+                        log.debug("OpenBoards POST %s HTTP %s for %d EVAs", board, exc.code, len(eva8_list))
                     except Exception as exc:
                         log.debug("OpenBoards POST %s skipped for %d EVAs: %s", board, len(eva8_list), exc)
             finally:
@@ -732,6 +847,104 @@ class OpenBoardsPoller:
             list(ex.map(_fetch_batch, batches))
         return True
 
+    def fetch_hubs_on_demand(
+        self,
+        hub_evas: Sequence[str],
+        *,
+        now_ts: int | None = None,
+        window_before_min: int = 10,
+        window_after_min: int = 180,
+        boards: Sequence[str] = ("arrivals", "departures"),
+        max_entries_per_type: int = 50,
+    ) -> int:
+        """On-demand OpenBoards POST for 2–6 active route/trip hubs (~0.23s per call).
+
+        Respects token-bucket rate limits (`burst <= 10`, `<= 55 req/min`) and `429 Retry-After`.
+        Returns count of ingested board entries.
+        """
+        if self.replay_only:
+            return 0
+        creds = self.get_credentials()
+        if creds is None or not hub_evas:
+            return 0
+        cid, api_key = creds
+        ts_now = int(now_ts if now_ts is not None else time.time())
+        clean_evas = list(dict.fromkeys(_norm_eva(ev).zfill(8) for ev in hub_evas if _norm_eva(ev)))
+        if not clean_evas:
+            return 0
+        dt_start = datetime.fromtimestamp(max(0, ts_now - int(window_before_min) * 60), tz=timezone.utc)
+        dt_end = datetime.fromtimestamp(ts_now + int(window_after_min) * 60, tz=timezone.utc)
+        time_window = {
+            "timeStart": dt_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timeEnd": dt_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        headers = {
+            "DB-Api-Key": api_key,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "resilient-transit-router/4.0-ondemand",
+        }
+        if cid:
+            headers["DB-Client-Id"] = cid
+
+        total_ingested = 0
+        for i in range(0, len(clean_evas), MAX_EVAS_PER_POST):
+            batch = clean_evas[i : i + MAX_EVAS_PER_POST]
+            body = json.dumps(
+                {
+                    "stopPlaceOrStation": {
+                        "evaNumbers": batch,
+                        "boardConfigurations": ["NONE"],
+                    },
+                    "timeWindow": time_window,
+                    "maxEntriesPerTransportType": max(1, min(100, int(max_entries_per_type))),
+                    "sortBy": "TIME",
+                }
+            ).encode("utf-8")
+            for board in boards:
+                wait_s = self._acquire_rate_slot()
+                if wait_s > 0.0:
+                    time.sleep(wait_s)
+                req = urllib.request.Request(f"{self.base_url}/{board}", data=body, headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                        if 200 <= resp.status < 300:
+                            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                            total_ingested += self.ingest_payload(batch[0], payload, now_ts=ts_now, board=board)
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 429:
+                        self._record_429(exc.headers.get("Retry-After") if exc.headers else None)
+                        return total_ingested
+                    log.debug("OpenBoards on-demand POST %s HTTP %s", board, exc.code)
+                except Exception as exc:
+                    log.debug("OpenBoards on-demand POST %s failed: %s", board, exc)
+        return total_ingested
+
+    def _is_fresh(self, upd: OpenBoardsUpdate, now_ts: int | None, max_age_sec: int | None) -> bool:
+        if now_ts is None or max_age_sec is None:
+            return True
+        if upd.updated_ts <= 0:
+            return False
+        age = int(now_ts) - int(upd.updated_ts)
+        return -30 <= age <= int(max_age_sec)
+
+    @staticmethod
+    def _pick_slot_candidate(
+        slot: dict[str, OpenBoardsUpdate],
+        tnum_n: str,
+    ) -> OpenBoardsUpdate | None:
+        if not slot:
+            return None
+        if tnum_n and tnum_n in slot:
+            return slot[tnum_n]
+        if len(slot) == 1:
+            only = next(iter(slot.values()))
+            # Never silently cross-match two different non-empty train numbers at the same slot.
+            if tnum_n and only.train_num and _norm_train_num(only.train_num) != tnum_n:
+                return None
+            return only
+        return None
+
     def lookup_for_stop(
         self,
         eva_clean: str,
@@ -739,43 +952,101 @@ class OpenBoardsPoller:
         sched_arr_min: int,
         sched_dep_min: int,
         tnum_hint: str = "",
+        *,
+        now_ts: int | None = None,
+        max_age_sec: int | None = None,
     ) -> OpenBoardsUpdate | None:
-        """Join normalized OpenBoards updates by `(eva, cat, sched_min)` with optional train number."""
-        if not eva_clean:
+        """Join normalized OpenBoards updates by `(eva, cat, train_num, sched_min)` with optional freshness cap."""
+        eva_n = _norm_eva(eva_clean)
+        if not eva_n:
             return None
         cat_u = _norm_cat(cat)
+        tnum_n = _norm_train_num(tnum_hint)
         cands = (
-            (sched_arr_min % 1440,)
-            if (sched_arr_min % 1440 == sched_dep_min % 1440)
-            else (sched_arr_min % 1440, sched_dep_min % 1440)
+            (int(sched_arr_min) % 1440,)
+            if (int(sched_arr_min) % 1440 == int(sched_dep_min) % 1440)
+            else (int(sched_arr_min) % 1440, int(sched_dep_min) % 1440)
+        )
+        cats_to_try: tuple[str, ...] = (
+            (cat_u, "RB" if cat_u == "RE" else "RE")
+            if cat_u in ("RE", "RB")
+            else (cat_u,)
         )
         with self._lock:
-            for sm in cands:
-                if tnum_hint:
-                    hit = self.updates_by_ride.get((eva_clean, cat_u, tnum_hint, sm))
-                    if hit is not None:
-                        return hit
-                slot = self.updates_by_slot.get((eva_clean, cat_u, sm))
-                if slot:
-                    if tnum_hint and tnum_hint in slot:
-                        return slot[tnum_hint]
-                    if len(slot) == 1:
-                        return next(iter(slot.values()))
-            # Safe RE <-> RB family fallback for private regional operators running mixed RE/RB lines
-            if cat_u in ("RE", "RB"):
-                alt_cat = "RB" if cat_u == "RE" else "RE"
+            for c_try in cats_to_try:
                 for sm in cands:
-                    if tnum_hint:
-                        hit = self.updates_by_ride.get((eva_clean, alt_cat, tnum_hint, sm))
+                    if tnum_n:
+                        hit = self.updates_by_ride.get((eva_n, c_try, tnum_n, sm))
                         if hit is not None:
-                            return hit
-                    slot = self.updates_by_slot.get((eva_clean, alt_cat, sm))
+                            return hit if self._is_fresh(hit, now_ts, max_age_sec) else None
+                    slot = self.updates_by_slot.get((eva_n, c_try, sm))
                     if slot:
-                        if tnum_hint and tnum_hint in slot:
-                            return slot[tnum_hint]
-                        if len(slot) == 1:
-                            return next(iter(slot.values()))
+                        pick = self._pick_slot_candidate(slot, tnum_n)
+                        if pick is not None and self._is_fresh(pick, now_ts, max_age_sec):
+                            return pick
         return None
+
+    def export_live_overlay(
+        self,
+        *,
+        now_ts: int | None = None,
+        max_age_sec: int = OPENBOARDS_LIVE_MAX_AGE_SECS,
+        eva_to_station_key: dict[str, str] | None = None,
+        source: str = "openboards:fast",
+        include_estimated: bool = True,
+    ) -> dict[str, Any]:
+        """Build compact live overlay JSON payload strictly capped to `<= 120s` freshness.
+
+        Never leaks the 6h backfill map into the live engine overlay.
+        """
+        ts_now = int(now_ts if now_ts is not None else time.time())
+        eff_max_age = max(1, min(OPENBOARDS_LIVE_MAX_AGE_SECS, int(max_age_sec)))
+        cutoff = ts_now - eff_max_age
+        deduped: dict[tuple[str, str, str, int, str], OpenBoardsUpdate] = {}
+        with self._lock:
+            for emap in self.updates_by_eva.values():
+                for u in emap.values():
+                    if u.updated_ts <= 0 or u.updated_ts > ts_now + 30 or u.updated_ts < cutoff:
+                        continue
+                    if not include_estimated and not u.is_canceled and u.time_type != "REAL":
+                        has_plat_chg = bool(u.platform_actual and u.platform_planned and u.platform_actual != u.platform_planned)
+                        if not has_plat_chg:
+                            continue
+                    dk = (u.eva_clean, u.cat, u.train_num, int(u.sched_min), u.board)
+                    prev = deduped.get(dk)
+                    if prev is None or u.updated_ts >= prev.updated_ts:
+                        deduped[dk] = u
+
+        records: list[dict[str, Any]] = []
+        for dk in sorted(deduped):
+            u = deduped[dk]
+            rec: dict[str, Any] = {
+                "eva": u.eva_clean,
+                "cat": u.cat,
+                "train_num": u.train_num,
+                "sched_min": int(u.sched_min),
+                "is_canceled": bool(u.is_canceled),
+                "platform_planned": u.platform_planned,
+                "platform_actual": u.platform_actual,
+                "time_type": u.time_type,
+                "updated_ts": int(u.updated_ts),
+            }
+            if u.delay_min is not None and math.isfinite(float(u.delay_min)):
+                rec["delay_min"] = round(float(u.delay_min), 2)
+            if u.board:
+                rec["board"] = u.board
+            if eva_to_station_key:
+                sk = eva_to_station_key.get(u.eva_clean)
+                if sk:
+                    rec["station_key"] = sk
+            records.append(rec)
+
+        return {
+            "captured_ts": ts_now,
+            "max_age_secs": eff_max_age,
+            "source": source,
+            "records": records,
+        }
 
     @staticmethod
     def _effective_causes(upd: OpenBoardsUpdate) -> tuple[str, ...]:
@@ -927,12 +1198,12 @@ class OpenBoardsPoller:
         When `now_ts` is supplied, rejects stale cached entries older than `max_age_sec`
         so yesterday's rides in the same `(eva, cat, sched_min)` slot cannot mis-settle today's events.
         """
-        eva_c = str(eva_clean or "").strip().lstrip("0")
+        eva_c = _norm_eva(eva_clean)
         if not eva_c:
             return None
         cat_u = _norm_cat(cat)
         sm = int(sched_min) % 1440
-        tnum_s = str(tnum_hint or "").strip()
+        tnum_s = _norm_train_num(tnum_hint)
         hit: OpenBoardsUpdate | None = None
         with self._lock:
             if tnum_s:
@@ -940,10 +1211,7 @@ class OpenBoardsPoller:
             if hit is None:
                 slot = self.updates_by_slot.get((eva_c, cat_u, sm))
                 if slot:
-                    if tnum_s and tnum_s in slot:
-                        hit = slot[tnum_s]
-                    elif len(slot) == 1:
-                        hit = next(iter(slot.values()))
+                    hit = self._pick_slot_candidate(slot, tnum_s)
         if hit is None:
             return None
         if now_ts is not None and hit.updated_ts > 0 and abs(int(now_ts) - int(hit.updated_ts)) > int(max_age_sec):
@@ -1087,7 +1355,7 @@ class OpenBoardsPoller:
             for rec in records:
                 if not isinstance(rec, dict):
                     continue
-                eva_clean = str(rec.get("eva") or "").strip().lstrip("0")
+                eva_clean = _norm_eva(rec.get("eva"))
                 cat_u = _norm_cat(str(rec.get("cat") or ""))
                 if not eva_clean or not cat_u:
                     continue
@@ -1099,13 +1367,13 @@ class OpenBoardsPoller:
                 if max_ts is not None and upd_ts > int(max_ts):
                     continue
 
-                tnum = str(rec.get("tn") or "").strip()
+                tnum = _norm_train_num(rec.get("tn"))
                 if not tnum:
                     ln = str(rec.get("ln") or "").strip()
                     if ln:
                         m_tn = re.search(r"\b(\d{1,6})\b", ln)
                         if m_tn:
-                            tnum = m_tn.group(1)
+                            tnum = _norm_train_num(m_tn.group(1))
 
                 dm_raw = rec.get("dm")
                 delay_val: float | None = None
@@ -1144,6 +1412,7 @@ class OpenBoardsPoller:
                     updated_ts=upd_ts,
                     ris_codes=ris_codes,
                     time_type=tt,
+                    board=str(rec.get("board") or "").strip().lower(),
                 )
 
                 eva_k = (upd.cat, upd.train_num, upd.sched_min)

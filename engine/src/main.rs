@@ -16,7 +16,8 @@ use resilient_transit_router::meat::{
 };
 use resilient_transit_router::montecarlo::enter_rtrp_context;
 use resilient_transit_router::realtime::{
-    berlin_today, parse_sim_overrides, rtrp_applies_to_date, LiveOverlay, RTRP_MAX_AGE_SECS,
+    berlin_today, parse_sim_overrides, rtrp_applies_to_date, LiveOverlay, OpenBoardsMergeStats,
+    OpenBoardsOverlayRecord, OpenBoardsOverlayRequest, OPENBOARDS_MAX_AGE_SECS, RTRP_MAX_AGE_SECS,
 };
 use resilient_transit_router::rtrp::{RtrpError, RtrpSnapshot};
 use resilient_transit_router::station_search::{resolve_query_nodes, search_hubs};
@@ -34,10 +35,203 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{debug, info, warn};
 
 const GTFS_RT_URL: &str = "https://realtime.gtfs.de/realtime-free.pb";
+const MOBILITHEK_DELFI_OFFER_ID: &str = "858688352316981248";
+const DEFAULT_GTFS_RT_POLL_SECS: u64 = 25;
+const MIN_GTFS_RT_POLL_SECS: u64 = 10;
 const MAX_CACHED_TIMETABLES: usize = 3;
 const RT_REFRESH_COOLDOWN_SECS: u64 = 15;
 const DEFAULT_MAX_CONCURRENT_ROUTES: usize = 4;
 static RT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const MAX_OPENBOARDS_CACHE_RECORDS: usize = 10_000;
+
+type ObCacheKey = (String, String, String, String, i32, String);
+
+struct RtHttpFetchOk {
+    bytes: axum::body::Bytes,
+    source_url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+#[derive(Default)]
+struct RtHttpValidators {
+    source_url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+#[derive(Default)]
+struct RtSyncState {
+    fallback_url: Option<String>,
+    primary_source_label: Option<String>,
+    api_key: Option<String>,
+    header_name: Option<String>,
+    mtls_client: Option<reqwest::Client>,
+    validators: Mutex<RtHttpValidators>,
+    openboards_cache: RwLock<HashMap<ObCacheKey, (OpenBoardsOverlayRecord, String)>>,
+}
+
+impl RtSyncState {
+    fn ob_cache_key(rec: &OpenBoardsOverlayRecord) -> ObCacheKey {
+        (
+            rec.eva.trim().trim_start_matches('0').to_string(),
+            rec.station_key
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase(),
+            rec.cat.trim().to_ascii_uppercase(),
+            rec.train_num.trim().trim_start_matches('0').to_string(),
+            rec.sched_min.rem_euclid(1440),
+            rec.board.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        )
+    }
+
+    async fn upsert_openboards_records(&self, req: &OpenBoardsOverlayRequest, now_ts: i64) {
+        let cutoff = now_ts - OPENBOARDS_MAX_AGE_SECS;
+        let src = req
+            .source
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("openboards:fast")
+            .to_string();
+        let mut cache = self.openboards_cache.write().await;
+        cache.retain(|_, (r, _)| r.updated_ts >= cutoff && r.updated_ts <= now_ts + 30);
+        for rec in &req.records {
+            if rec.updated_ts < cutoff || rec.updated_ts > now_ts + 30 {
+                continue;
+            }
+            let k = Self::ob_cache_key(rec);
+            let should_insert = cache
+                .get(&k)
+                .is_none_or(|(prev, _)| rec.updated_ts >= prev.updated_ts);
+            if should_insert {
+                cache.insert(k, (rec.clone(), src.clone()));
+            }
+        }
+        if cache.len() > MAX_OPENBOARDS_CACHE_RECORDS {
+            let mut by_ts: Vec<(i64, ObCacheKey)> = cache
+                .iter()
+                .map(|(k, (r, _))| (r.updated_ts, k.clone()))
+                .collect();
+            by_ts.sort_by_key(|(ts, _)| *ts);
+            let drop_n = cache.len() - MAX_OPENBOARDS_CACHE_RECORDS;
+            for (_, k) in by_ts.into_iter().take(drop_n) {
+                cache.remove(&k);
+            }
+        }
+    }
+
+    async fn fresh_openboards_requests(&self, now_ts: i64) -> Vec<OpenBoardsOverlayRequest> {
+        let cutoff = now_ts - OPENBOARDS_MAX_AGE_SECS;
+        let mut grouped: BTreeMap<String, Vec<OpenBoardsOverlayRecord>> = BTreeMap::new();
+        {
+            let mut cache = self.openboards_cache.write().await;
+            cache.retain(|_, (r, _)| r.updated_ts >= cutoff && r.updated_ts <= now_ts + 30);
+            for (rec, src) in cache.values() {
+                grouped.entry(src.clone()).or_default().push(rec.clone());
+            }
+        }
+        grouped
+            .into_iter()
+            .map(|(src, records)| OpenBoardsOverlayRequest {
+                captured_ts: now_ts,
+                max_age_secs: OPENBOARDS_MAX_AGE_SECS,
+                source: Some(src),
+                records,
+            })
+            .collect()
+    }
+    fn from_env(primary_url: &mut String) -> Self {
+        let fallback_url_env = std::env::var("GTFS_RT_FALLBACK_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| GTFS_RT_URL.to_string());
+        let delfi_url = std::env::var("MOBILITHEK_DELFI_RT_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let api_key = std::env::var("MOBILITHEK_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let header_name = std::env::var("MOBILITHEK_HEADER_NAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cert_path = std::env::var("MOBILITHEK_CERT_PATH")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let key_path = std::env::var("MOBILITHEK_KEY_PATH")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut mtls_client: Option<reqwest::Client> = None;
+        if let Some(cp) = cert_path {
+            let mut pem_bytes = std::fs::read(&cp).ok();
+            if let (Some(ref mut buf), Some(ref kp)) = (&mut pem_bytes, &key_path) {
+                if let Ok(key_bytes) = std::fs::read(kp) {
+                    buf.push(b'\n');
+                    buf.extend_from_slice(&key_bytes);
+                } else {
+                    warn!("Mobilithek mTLS key unreadable at {kp}; proceeding without mTLS");
+                    pem_bytes = None;
+                }
+            }
+            if let Some(buf) = pem_bytes {
+                match reqwest::Identity::from_pem(&buf) {
+                    Ok(id) => {
+                        let mut b = reqwest::Client::builder()
+                            .timeout(Duration::from_secs(15))
+                            .identity(id);
+                        if let Ok(ca_path) = std::env::var("SSL_CERT_FILE") {
+                            if let Ok(pem) = std::fs::read(&ca_path) {
+                                if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                                    b = b.add_root_certificate(cert);
+                                }
+                            }
+                        }
+                        match b.build() {
+                            Ok(c) => mtls_client = Some(c),
+                            Err(e) => warn!("Failed to build Mobilithek mTLS HTTP client: {e}"),
+                        }
+                    }
+                    Err(e) => warn!("Invalid Mobilithek mTLS PEM at {cp}: {e}"),
+                }
+            } else {
+                warn!("Mobilithek mTLS cert unreadable at {cp}; proceeding without mTLS");
+            }
+        }
+
+        if let Some(du) = delfi_url {
+            info!(
+                "DELFI-Realtime primary configured (offer {MOBILITHEK_DELFI_OFFER_ID}); fallback={fallback_url_env}, mtls={}, api_key={}",
+                mtls_client.is_some(),
+                api_key.is_some()
+            );
+            *primary_url = du;
+            Self {
+                fallback_url: Some(fallback_url_env),
+                primary_source_label: Some(format!("live:mobilithek:delfi:{MOBILITHEK_DELFI_OFFER_ID}")),
+                api_key,
+                header_name,
+                mtls_client,
+                ..Default::default()
+            }
+        } else {
+            *primary_url = fallback_url_env;
+            Self {
+                fallback_url: None,
+                primary_source_label: Some("live:realtime.gtfs.de".to_string()),
+                ..Default::default()
+            }
+        }
+    }
+}
 
 struct TimetableCache {
     entries: HashMap<NaiveDate, Arc<DayTimetable>>,
@@ -159,6 +353,7 @@ struct AppState {
     http_client: reqwest::Client,
     offline_replay_mode: bool,
     replay_clock: RwLock<Option<(NaiveDate, i64)>>,
+    rt_sync: RtSyncState,
 }
 
 fn parse_env_bool(name: &str) -> bool {
@@ -383,6 +578,69 @@ impl AppState {
         Ok(resp)
     }
 
+    async fn fetch_gtfs_rt_conditional(
+        &self,
+        url: &str,
+        is_primary: bool,
+        send_validators: bool,
+    ) -> Result<Option<RtHttpFetchOk>, String> {
+        let client = if is_primary {
+            self.rt_sync.mtls_client.as_ref().unwrap_or(&self.http_client)
+        } else {
+            &self.http_client
+        };
+        let mut req = client.get(url);
+        if is_primary {
+            if let Some(ref key) = self.rt_sync.api_key {
+                if let Some(ref hname) = self.rt_sync.header_name {
+                    req = req.header(hname.as_str(), key.as_str());
+                } else {
+                    req = req.bearer_auth(key);
+                }
+            }
+        }
+        if send_validators {
+            let vals = self.rt_sync.validators.lock().await;
+            if vals.source_url == url {
+                if let Some(ref etag) = vals.etag {
+                    req = req.header(header::IF_NONE_MATCH, etag.as_str());
+                }
+                if let Some(ref lm) = vals.last_modified {
+                    req = req.header(header::IF_MODIFIED_SINCE, lm.as_str());
+                }
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("HTTP fetch failed for {url}: {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            debug!("GTFS-RT 304 Not Modified from {url}");
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!("GTFS-RT HTTP {} from {url}", resp.status()));
+        }
+        let new_etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let new_lm = resp
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let bytes = resp.bytes().await.map_err(|e| format!("Read bytes failed: {e}"))?;
+        // Return validators without committing yet — caller commits only after protobuf decode succeeds.
+        Ok(Some(RtHttpFetchOk {
+            bytes,
+            source_url: url.to_string(),
+            etag: new_etag,
+            last_modified: new_lm,
+        }))
+    }
+
     async fn refresh_gtfs_rt(&self) -> Result<LiveOverlay, String> {
         if self.offline_replay_mode {
             return Err("GTFS-RT refresh disabled in OFFLINE_REPLAY_MODE".to_string());
@@ -402,16 +660,45 @@ impl AppState {
         let (tt, expected_gen) = self.get_or_build_timetable_with_gen(today).await.map_err(|e| match e {
             TimetableError::BadDate(m) | TimetableError::Internal(m) => m,
         })?;
-        let resp = self
-            .http_client
-            .get(&self.gtfs_rt_url)
-            .send()
+        let live_gen_matches = self.live.read().await.feeds_generation == expected_gen;
+        let primary_label = self
+            .rt_sync
+            .primary_source_label
+            .as_deref()
+            .unwrap_or("live:realtime.gtfs.de");
+        let (maybe_fetch, used_label) = match self
+            .fetch_gtfs_rt_conditional(&self.gtfs_rt_url, true, live_gen_matches)
             .await
-            .map_err(|e| format!("HTTP fetch failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("GTFS-RT HTTP {}", resp.status()));
+        {
+            Ok(opt) => (opt, primary_label.to_string()),
+            Err(primary_err) => {
+                if let Some(ref fb_url) = self.rt_sync.fallback_url {
+                    warn!("Primary GTFS-RT failed ({primary_err}); falling back to {fb_url}");
+                    let opt = self
+                        .fetch_gtfs_rt_conditional(fb_url, false, live_gen_matches)
+                        .await?;
+                    (opt, "live:realtime.gtfs.de".to_string())
+                } else {
+                    return Err(primary_err);
+                }
+            }
+        };
+        let Some(fetched) = maybe_fetch else {
+            *last_refresh = Some(Instant::now());
+            return Ok(self.live.read().await.clone());
+        };
+
+        // Decode & validate BEFORE committing HTTP validators or overwriting realtime-free.pb on disk.
+        let mut new_overlay = LiveOverlay::decode_gtfs_rt_bytes(&fetched.bytes, &tt, &used_label)
+            .map_err(|e| format!("Protobuf decode failed: {e}"))?;
+        new_overlay.feeds_generation = expected_gen;
+
+        {
+            let mut vals = self.rt_sync.validators.lock().await;
+            vals.source_url = fetched.source_url;
+            vals.etag = fetched.etag;
+            vals.last_modified = fetched.last_modified;
         }
-        let bytes = resp.bytes().await.map_err(|e| format!("Read bytes failed: {e}"))?;
 
         let cache_path = self.rt_cache_dir.join("realtime-free.pb");
         let seq = RT_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
@@ -419,7 +706,7 @@ impl AppState {
             .rt_cache_dir
             .join(format!("realtime-free.pb.tmp.{}.{}", std::process::id(), seq));
         if let Err(e) = std::fs::create_dir_all(&self.rt_cache_dir)
-            .and_then(|_| std::fs::write(&tmp_path, &bytes))
+            .and_then(|_| std::fs::write(&tmp_path, &fetched.bytes))
             .and_then(|_| std::fs::rename(&tmp_path, &cache_path))
         {
             let _ = std::fs::remove_file(&tmp_path);
@@ -430,10 +717,8 @@ impl AppState {
             );
         }
 
-        let mut new_overlay =
-            LiveOverlay::decode_gtfs_rt_bytes(&bytes, &tt, "live:realtime.gtfs.de")
-                .map_err(|e| format!("Protobuf decode failed: {e}"))?;
-        new_overlay.feeds_generation = expected_gen;
+        let now_ts = self.effective_now_ts().await;
+        let cached_ob_reqs = self.rt_sync.fresh_openboards_requests(now_ts).await;
 
         // Fixed lock ordering: timetables -> live (matches reload_feeds)
         let (saved, applied) = {
@@ -448,6 +733,9 @@ impl AppState {
             } else {
                 if live_guard.feeds_generation == expected_gen {
                     new_overlay.retain_passed_stops_from(&live_guard, &tt);
+                }
+                for ob_req in &cached_ob_reqs {
+                    new_overlay.merge_openboards_overlay(&tt, ob_req, now_ts);
                 }
                 *live_guard = new_overlay.clone();
                 (new_overlay, true)
@@ -1055,7 +1343,7 @@ async fn api_route(
     };
 
     let cache_control = if is_cacheable {
-        "public, max-age=30, stale-while-revalidate=60"
+        "public, max-age=5, stale-while-revalidate=10"
     } else {
         "no-store"
     };
@@ -1233,11 +1521,15 @@ async fn api_trip(
         } else {
             "onward"
         };
-        let track = trip
-            .stop_child_ids
-            .get(pos)
-            .and_then(|cid| tt.hub_platforms_cfg.child_platforms.get(cid))
-            .map(|p| p.track.clone());
+        let track = live
+            .live_track_at(&tt, trip.idx, pos)
+            .map(|s| s.to_string())
+            .or_else(|| {
+                trip.stop_child_ids
+                    .get(pos)
+                    .and_then(|cid| tt.hub_platforms_cfg.child_platforms.get(cid))
+                    .map(|p| p.track.clone())
+            });
         stops.push(TripStopInfo {
             seq: pos + 1,
             station_id: st.gtfs_id.clone(),
@@ -1273,7 +1565,7 @@ async fn api_trip(
     };
 
     let cache_control = if sim_overrides.is_empty() && !replay_active {
-        "public, max-age=15, stale-while-revalidate=30"
+        "public, max-age=5, stale-while-revalidate=10"
     } else {
         "no-store"
     };
@@ -1794,9 +2086,85 @@ async fn api_rt_reload_snapshot(State(state): State<Arc<AppState>>) -> impl Into
     }
 }
 
+#[derive(Serialize)]
+struct OpenBoardsOverlayResponse {
+    status: &'static str,
+    stats: OpenBoardsMergeStats,
+    matched_trips: usize,
+    delayed_trips: usize,
+    canceled_trips: usize,
+    openboards_overlay_ts: Option<i64>,
+    openboards_source: Option<String>,
+}
+
+async fn api_rt_openboards_overlay(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OpenBoardsOverlayRequest>,
+) -> impl IntoResponse {
+    let today = state.effective_today().await;
+    let (tt, expected_gen) = match state.get_or_build_timetable_with_gen(today).await {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    let now_ts = state.effective_now_ts().await;
+    let (stats, matched_trips, delayed_trips, canceled_trips, ob_ts, ob_src) = {
+        let tt_guard = state.timetables.read().await;
+        let mut live_guard = state.live.write().await;
+        if tt_guard.generation != expected_gen {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Static GTFS feeds reloaded concurrently; retry openboards_overlay"
+                })),
+            )
+                .into_response();
+        }
+        if live_guard.date_str.is_empty() {
+            live_guard.date_str = tt.date_str.clone();
+            live_guard.feeds_generation = expected_gen;
+        }
+        let st = live_guard.merge_openboards_overlay(&tt, &req, now_ts);
+        (
+            st,
+            live_guard.matched_trips,
+            live_guard.delayed_trips,
+            live_guard.canceled_trips,
+            live_guard.openboards_overlay_ts,
+            live_guard.openboards_source.clone(),
+        )
+    };
+    if stats.matched_stops > 0 {
+        state.rt_sync.upsert_openboards_records(&req, now_ts).await;
+    }
+    info!(
+        "Merged OpenBoards overlay: fresh={}, stale={}, matched_stops={}, delays={}, plats={}, cancels={}, missing_filled={}",
+        stats.accepted_fresh,
+        stats.rejected_stale,
+        stats.matched_stops,
+        stats.updated_delays,
+        stats.updated_platforms,
+        stats.added_cancels,
+        stats.filled_missing_trips
+    );
+    (
+        StatusCode::OK,
+        Json(OpenBoardsOverlayResponse {
+            status: "ok",
+            stats,
+            matched_trips,
+            delayed_trips,
+            canceled_trips,
+            openboards_overlay_ts: ob_ts,
+            openboards_source: ob_src,
+        }),
+    )
+        .into_response()
+}
+
 fn build_admin_router(state: Arc<AppState>) -> Router {
     let mut admin = Router::new()
         .route("/api/rt/reload_snapshot", post(api_rt_reload_snapshot))
+        .route("/api/rt/openboards_overlay", post(api_rt_openboards_overlay))
         .route("/api/admin/reload_feeds", post(api_admin_reload_feeds));
     if state.offline_replay_mode {
         admin = admin.route("/api/rt/load_frame", post(api_rt_load_frame));
@@ -1963,12 +2331,20 @@ async fn main() {
         .unwrap_or(DEFAULT_MAX_CONCURRENT_ROUTES)
         .max(1);
 
+    let mut gtfs_rt_url = GTFS_RT_URL.to_string();
+    let rt_sync = RtSyncState::from_env(&mut gtfs_rt_url);
+    let gtfs_rt_poll_secs: u64 = std::env::var("GTFS_RT_POLL_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_GTFS_RT_POLL_SECS)
+        .max(MIN_GTFS_RT_POLL_SECS);
+
     let state = Arc::new(AppState {
         model,
         feeds,
         raw_dir,
         rt_cache_dir,
-        gtfs_rt_url: GTFS_RT_URL.to_string(),
+        gtfs_rt_url,
         rt_cooldown: Duration::from_secs(RT_REFRESH_COOLDOWN_SECS),
         timetables: RwLock::new(tt_cache),
         timetable_build_locks: Mutex::new(HashMap::new()),
@@ -1982,26 +2358,27 @@ async fn main() {
         http_client,
         offline_replay_mode,
         replay_clock,
+        rt_sync,
     });
 
     if !offline_replay_mode {
-        // Background GTFS-RT refresh loop every 120s
+        // Background GTFS-RT refresh loop (default 25s, configurable via GTFS_RT_POLL_SECS)
         let bg_state = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(120));
+            let mut interval = tokio::time::interval(Duration::from_secs(gtfs_rt_poll_secs));
             loop {
                 interval.tick().await;
                 match bg_state.refresh_gtfs_rt().await {
                     Ok(ov) => info!(
-                        "GTFS-RT refreshed: {} entities, {} matched, {} delayed",
-                        ov.total_entities, ov.matched_trips, ov.delayed_trips
+                        "GTFS-RT refreshed: {} entities, {} matched, {} delayed (src={})",
+                        ov.total_entities, ov.matched_trips, ov.delayed_trips, ov.last_refresh_source
                     ),
                     Err(e) => warn!("GTFS-RT background refresh skipped: {}", e),
                 }
             }
         });
     } else {
-        info!("OFFLINE_REPLAY_MODE=1 active: 120s GTFS-RT refresh loop disabled");
+        info!("OFFLINE_REPLAY_MODE=1 active: GTFS-RT refresh loop disabled");
     }
 
     let allowed_origins = std::env::var("ALLOWED_ORIGINS").ok();
@@ -2117,6 +2494,7 @@ mod tests {
             http_client,
             offline_replay_mode: false,
             replay_clock: RwLock::new(None),
+            rt_sync: RtSyncState::default(),
         })
     }
 
@@ -2611,6 +2989,7 @@ mod tests {
             http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             offline_replay_mode: false,
             replay_clock: RwLock::new(None),
+            rt_sync: RtSyncState::default(),
         });
 
         let app = build_app(Arc::clone(&state), web_dir, CorsLayer::permissive());
@@ -2697,6 +3076,7 @@ mod tests {
             http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             offline_replay_mode: false,
             replay_clock: RwLock::new(None),
+            rt_sync: RtSyncState::default(),
         });
 
         // 1st call fetches & writes realtime-free.pb to custom_cache_dir
@@ -3158,6 +3538,7 @@ mod tests {
             http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             offline_replay_mode: false,
             replay_clock: RwLock::new(None),
+            rt_sync: RtSyncState::default(),
         });
 
         let app = build_app(Arc::clone(&state), web_dir, CorsLayer::permissive());
@@ -3349,6 +3730,7 @@ mod tests {
             http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             offline_replay_mode: false,
             replay_clock: RwLock::new(None),
+            rt_sync: RtSyncState::default(),
         });
 
         let app = build_app(Arc::clone(&state), web_dir, CorsLayer::permissive());
@@ -3525,13 +3907,14 @@ mod tests {
             http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             offline_replay_mode: true,
             replay_clock: RwLock::new(Some((today, feed_ts as i64))),
+            rt_sync: RtSyncState::default(),
         });
 
         let app = build_app(Arc::clone(&state), web_dir, CorsLayer::permissive());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = reqwest::Client::builder().no_proxy().no_gzip().build().unwrap();
 
         let resp = client
             .get(format!("http://{}/api/rt/overlay_snapshot", addr))
@@ -3654,6 +4037,7 @@ mod tests {
             http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             offline_replay_mode: true,
             replay_clock: RwLock::new(Some((hist_date, hist_now_ts))),
+            rt_sync: RtSyncState::default(),
         });
 
         let app = build_app(Arc::clone(&state), web_dir, CorsLayer::permissive());
@@ -3878,6 +4262,7 @@ mod tests {
             http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             offline_replay_mode: false,
             replay_clock: RwLock::new(None),
+            rt_sync: RtSyncState::default(),
         });
 
         let app = build_app(Arc::clone(&state), web_dir, CorsLayer::permissive());
@@ -3991,7 +4376,7 @@ mod tests {
         assert_eq!(rt_ok.status(), reqwest::StatusCode::OK);
         assert_eq!(
             rt_ok.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-            Some("public, max-age=30, stale-while-revalidate=60")
+            Some("public, max-age=5, stale-while-revalidate=10")
         );
         let rt_json = resp_json(rt_ok).await;
         let sample_trip = rt_json["itineraries"][0]["legs"][0]["trip_id"]
@@ -4022,7 +4407,7 @@ mod tests {
         assert_eq!(tr_ok.status(), reqwest::StatusCode::OK);
         assert_eq!(
             tr_ok.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-            Some("public, max-age=15, stale-while-revalidate=30")
+            Some("public, max-age=5, stale-while-revalidate=10")
         );
         let tr_sim = client
             .get(format!("http://{}/api/trip?trip_id={}&sim={}:5", addr, enc, enc))
@@ -4075,5 +4460,346 @@ mod tests {
         assert!(Arc::ptr_eq(&tt1, &tt2), "singleflight must return shared Arc<DayTimetable>");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_gtfs_rt_conditional_304_and_delfi_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "rtr_rt_cond_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pb = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(1_766_220_000),
+            },
+            entity: Vec::new(),
+        }
+        .encode_to_vec();
+
+        // Mock server: 1st request returns 200 + ETag/Last-Modified; 2nd asserts If-None-Match & returns 304.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_inm = Arc::new(tokio::sync::Mutex::new(false));
+        let saw_ims = Arc::new(tokio::sync::Mutex::new(false));
+        let calls_c = Arc::clone(&calls);
+        let saw_inm_c = Arc::clone(&saw_inm);
+        let saw_ims_c = Arc::clone(&saw_ims);
+        let pb_c = pb.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_txt = String::from_utf8_lossy(&buf[..n]);
+                let req_low = req_txt.to_ascii_lowercase();
+                if req_low.contains("if-none-match: \"v1-etag\"") {
+                    *saw_inm_c.lock().await = true;
+                }
+                if req_low.contains("if-modified-since: sun, 20 dec 2026 09:00:00 gmt") {
+                    *saw_ims_c.lock().await = true;
+                }
+                let idx = calls_c.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nETag: \"v1-etag\"\r\nLast-Modified: Sun, 20 Dec 2026 09:00:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pb_c.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&pb_c).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let mut base_state = build_test_state(
+            dir.clone(),
+            format!("http://{mock_addr}/delfi.pb"),
+        );
+        if let Some(s) = Arc::get_mut(&mut base_state) {
+            s.rt_cooldown = Duration::ZERO;
+            s.rt_sync.fallback_url = Some(format!("http://{mock_addr}/fallback.pb"));
+            s.rt_sync.primary_source_label = Some("live:mobilithek:delfi:858688352316981248".into());
+        }
+
+        let ov1 = base_state.refresh_gtfs_rt().await.expect("first refresh 200");
+        assert_eq!(ov1.feed_timestamp, Some(1_766_220_000));
+        assert_eq!(ov1.last_refresh_source, "live:mobilithek:delfi:858688352316981248");
+
+        let ov2 = base_state.refresh_gtfs_rt().await.expect("second refresh 304");
+        assert_eq!(ov2.feed_timestamp, Some(1_766_220_000));
+        assert!(*saw_inm.lock().await, "Expected If-None-Match header on second poll");
+        assert!(*saw_ims.lock().await, "Expected If-Modified-Since header on second poll");
+
+        // Now test primary failure -> automatic fallback
+        let fb_calls = Arc::new(AtomicUsize::new(0));
+        let fb_calls_c = Arc::clone(&fb_calls);
+        let fb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fb_listener.local_addr().unwrap();
+        let pb_fb = pb.clone();
+        let fb_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = fb_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                fb_calls_c.fetch_add(1, Ordering::SeqCst);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    pb_fb.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&pb_fb).await;
+            }
+        });
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let mut fb_state = build_test_state(
+            dir.clone(),
+            format!("http://{dead_addr}/delfi.pb"),
+        );
+        if let Some(s) = Arc::get_mut(&mut fb_state) {
+            s.rt_cooldown = Duration::ZERO;
+            s.rt_sync.fallback_url = Some(format!("http://{fb_addr}/realtime-free.pb"));
+            s.rt_sync.primary_source_label = Some("live:mobilithek:delfi:858688352316981248".into());
+        }
+        let ov_fb = fb_state.refresh_gtfs_rt().await.expect("fallback refresh succeeds");
+        assert_eq!(ov_fb.last_refresh_source, "live:realtime.gtfs.de");
+        assert_eq!(fb_calls.load(Ordering::SeqCst), 1);
+
+        mock_srv.abort();
+        fb_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_openboards_overlay_admin_gated_and_rejects_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "rtr_ob_ep_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = build_test_state(
+            dir.clone(),
+            "http://127.0.0.1:9/none.pb".into(),
+        );
+        if let Some(s) = Arc::get_mut(&mut state) {
+            s.admin_token = Some("secret-ob-token".into());
+        }
+        let app = build_app(Arc::clone(&state), dir.clone(), CorsLayer::permissive());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let now_ts = chrono::Utc::now().timestamp();
+        let payload = serde_json::json!({
+            "captured_ts": now_ts,
+            "max_age_secs": 21600,
+            "source": "openboards:fast",
+            "records": [{
+                "eva": "8000105",
+                "station_key": "frankfurt main hbf",
+                "cat": "ICE",
+                "train_num": "500",
+                "sched_min": 600,
+                "delay_min": 5.4,
+                "time_type": "REAL",
+                "updated_ts": now_ts - 250
+            }]
+        });
+
+        // Unauthorized without token
+        let unauth = client
+            .post(format!("http://{addr}/api/rt/openboards_overlay"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(payload.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Authorized: clamps max_age_secs to 120 and rejects 250s-old record
+        let ok = client
+            .post(format!("http://{addr}/api/rt/openboards_overlay"))
+            .bearer_auth("secret-ob-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(payload.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        let body = resp_json(ok).await;
+        assert_eq!(body["stats"]["effective_max_age_secs"].as_i64(), Some(OPENBOARDS_MAX_AGE_SECS));
+        assert_eq!(body["stats"]["accepted_fresh"].as_u64(), Some(0));
+        assert_eq!(body["stats"]["rejected_stale"].as_u64(), Some(1));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_corrupt_pb_preserves_cache_and_validators_and_multihub_ob_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "rtr_corrupt_pb_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good_pb = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(1_766_220_000),
+            },
+            entity: Vec::new(),
+        }
+        .encode_to_vec();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let good_pb_c = good_pb.clone();
+        let saw_bad_etag = Arc::new(tokio::sync::Mutex::new(false));
+        let saw_bad_etag_c = Arc::clone(&saw_bad_etag);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_low = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req_low.contains("bad-etag") {
+                    *saw_bad_etag_c.lock().await = true;
+                }
+                let idx = calls_c.fetch_add(1, Ordering::SeqCst);
+                let (etag, body): (&str, Vec<u8>) = match idx {
+                    0 => ("\"good-etag\"", good_pb_c.clone()),
+                    1 => ("\"bad-etag\"", b"\xff\xff\xff\xffnot-protobuf".to_vec()),
+                    _ => ("\"good-etag\"", good_pb_c.clone()),
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let mut state = build_test_state(dir.clone(), format!("http://{addr}/rt.pb"));
+        if let Some(s) = Arc::get_mut(&mut state) {
+            s.rt_cooldown = Duration::ZERO;
+        }
+        assert!(state.refresh_gtfs_rt().await.is_ok());
+        let cached_path = dir.join("realtime-free.pb");
+        assert_eq!(std::fs::read(&cached_path).unwrap(), good_pb);
+
+        // Second fetch returns corrupt protobuf with "bad-etag" -> must error, keep good file & good ETag!
+        assert!(state.refresh_gtfs_rt().await.is_err());
+        assert_eq!(std::fs::read(&cached_path).unwrap(), good_pb);
+        assert_eq!(
+            state.rt_sync.validators.lock().await.etag.as_deref(),
+            Some("\"good-etag\"")
+        );
+
+        // Third fetch must NOT send "bad-etag".
+        assert!(state.refresh_gtfs_rt().await.is_ok());
+        assert!(!*saw_bad_etag.lock().await);
+
+        // Multi-hub OpenBoards cache preserves both Frankfurt and Munich and drops stale records.
+        let now_ts = 1_766_220_000i64;
+        let ob1 = OpenBoardsOverlayRequest {
+            captured_ts: now_ts,
+            max_age_secs: 120,
+            source: Some("openboards:fast".into()),
+            records: vec![
+                OpenBoardsOverlayRecord {
+                    eva: "8000105".into(),
+                    station_key: Some("frankfurt main hbf".into()),
+                    cat: "ICE".into(),
+                    train_num: "500".into(),
+                    sched_min: 600,
+                    delay_min: Some(3.5),
+                    is_canceled: false,
+                    platform_planned: "7".into(),
+                    platform_actual: "9".into(),
+                    time_type: "REAL".into(),
+                    board: Some("arrivals".into()),
+                    updated_ts: now_ts - 20,
+                },
+                OpenBoardsOverlayRecord {
+                    eva: "8000105".into(),
+                    station_key: Some("frankfurt main hbf".into()),
+                    cat: "ICE".into(),
+                    train_num: "502".into(),
+                    sched_min: 610,
+                    delay_min: Some(12.0),
+                    is_canceled: false,
+                    platform_planned: "7".into(),
+                    platform_actual: "7".into(),
+                    time_type: "REAL".into(),
+                    board: Some("arrivals".into()),
+                    updated_ts: now_ts - 200, // stale -> pruned
+                },
+            ],
+        };
+        let ob2 = OpenBoardsOverlayRequest {
+            captured_ts: now_ts,
+            max_age_secs: 120,
+            source: Some("openboards:on_demand".into()),
+            records: vec![OpenBoardsOverlayRecord {
+                eva: "8000261".into(),
+                station_key: Some("muenchen hbf".into()),
+                cat: "ICE".into(),
+                train_num: "620".into(),
+                sched_min: 650,
+                delay_min: Some(1.2),
+                is_canceled: false,
+                platform_planned: "18".into(),
+                platform_actual: "18".into(),
+                time_type: "REAL".into(),
+                board: Some("departures".into()),
+                updated_ts: now_ts - 10,
+            }],
+        };
+        state.rt_sync.upsert_openboards_records(&ob1, now_ts).await;
+        state.rt_sync.upsert_openboards_records(&ob2, now_ts).await;
+        let fresh_reqs = state.rt_sync.fresh_openboards_requests(now_ts).await;
+        let total_recs: usize = fresh_reqs.iter().map(|r| r.records.len()).sum();
+        assert_eq!(total_recs, 2);
+        let evas: std::collections::HashSet<&str> = fresh_reqs
+            .iter()
+            .flat_map(|r| r.records.iter().map(|x| x.eva.as_str()))
+            .collect();
+        assert!(evas.contains("8000105"));
+        assert!(evas.contains("8000261"));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

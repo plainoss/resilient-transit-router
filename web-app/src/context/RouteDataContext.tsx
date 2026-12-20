@@ -127,6 +127,7 @@ interface RouteDataContextValue {
   syncSearchAndFetch: (search: PlannerSearch) => void;
   ensureEarlierDep: (targetMin: number) => Promise<void>;
   refreshRt: () => Promise<void>;
+  rtRefreshSeq: number;
   injectDisruption: (tripId: string, delayMin: number, canceled: boolean) => Promise<void>;
   clearSim: () => Promise<void>;
 }
@@ -141,6 +142,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadedMinDepMin, setLoadedMinDepMin] = useState<number | null>(null);
+  const [rtRefreshSeq, setRtRefreshSeq] = useState(0);
   const [hubWalks, setHubWalksState] = useState<HubWalkMap>(() => loadStoredHubWalks());
   const [simOverrides, setSimOverrides] = useState<SimMap>(() =>
     parseSimParam(
@@ -168,7 +170,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   }, [simOverrides]);
 
   useEffect(() => {
-    fetch('/api/health')
+    fetch('/api/health', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((h: HealthResponse | null) => {
         if (h) {
@@ -184,7 +186,8 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       search: PlannerSearch,
       minDepOverride?: number | null,
       customWalksOverride?: HubWalkMap,
-      customSimOverride?: SimMap
+      customSimOverride?: SimMap,
+      silent = false
     ) => {
       const reqId = ++reqSeqRef.current;
       const from = (search.from || DEFAULT_FROM).trim();
@@ -242,12 +245,15 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         params.set('deadline', search.time);
       }
 
-      setLoading(true);
-      setError(null);
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
       try {
-        const res = await fetch(`/api/route?${params.toString()}`);
+        const res = await fetch(`/api/route?${params.toString()}`, { cache: 'no-store' });
         if (reqId !== reqSeqRef.current) return;
         if (!res.ok) {
+          if (silent) return;
           const txt = await res.text();
           if (reqId !== reqSeqRef.current) return;
           loadedMinDepMinRef.current = prevLoadedMinDep;
@@ -269,11 +275,11 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         loadedMinDepMinRef.current = minDepMin;
         setLoadedMinDepMin(minDepMin);
       } catch {
-        if (reqId !== reqSeqRef.current) return;
+        if (reqId !== reqSeqRef.current || silent) return;
         loadedMinDepMinRef.current = prevLoadedMinDep;
         setError("Couldn't reach the routing service. Check your connection and try again.");
       } finally {
-        if (reqId === reqSeqRef.current) setLoading(false);
+        if (!silent && reqId === reqSeqRef.current) setLoading(false);
       }
     },
     []
@@ -377,12 +383,50 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshRt = useCallback(async () => {
-    const res = await fetch('/api/rt/refresh', { method: 'POST' });
+    const res = await fetch('/api/rt/refresh', { method: 'POST', cache: 'no-store' });
     if (res.ok) {
       const ov: LiveOverlay = await res.json();
       setLive({ ...ov, simulated_trip_ids: Object.keys(simOverridesRef.current) });
+      setRtRefreshSeq((n) => n + 1);
       await executeFetch(activeSearchRef.current, minDepOverrideRef.current);
     }
+  }, [executeFetch]);
+
+  // Auto-poll live feed every 35s while viewing today's schedule in a visible tab,
+  // and refetch immediately on visibilitychange when returning to the tab.
+  useEffect(() => {
+    const pollIfDue = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      const curSearch = activeSearchRef.current;
+      const isToday = (curSearch.date || todayLocalISO()) === todayLocalISO();
+      if (!isToday) return;
+      if (lastFetchedKeyRef.current) {
+        void executeFetch(curSearch, minDepOverrideRef.current, undefined, undefined, true).then(
+          () => setRtRefreshSeq((n) => n + 1)
+        );
+      } else {
+        fetch('/api/health', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((h: HealthResponse | null) => {
+            if (h) {
+              setHealth(h);
+              setLive(h.live);
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    const id = window.setInterval(pollIfDue, 35_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        pollIfDue();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [executeFetch]);
 
   const syncSimToUrl = useCallback(
@@ -459,6 +503,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         syncSearchAndFetch,
         ensureEarlierDep,
         refreshRt,
+        rtRefreshSeq,
         injectDisruption,
         clearSim,
       }}

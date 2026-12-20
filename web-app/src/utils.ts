@@ -289,14 +289,31 @@ export function fmtDbStatus(delayMin: number): string {
   return m <= 0 ? 'on time' : `+${m}m`;
 }
 
-export function fmtFeedFreshness(feedTimestamp?: number | null): string | null {
+export function isFeedStale(
+  feedTimestamp?: number | null,
+  nowMs: number = Date.now(),
+  maxAgeSec = 120
+): boolean {
+  if (!feedTimestamp || !Number.isFinite(feedTimestamp) || feedTimestamp < 1_000_000_000) {
+    return false;
+  }
+  const ageSec = Math.max(0, Math.round(nowMs / 1000 - feedTimestamp));
+  return ageSec > maxAgeSec;
+}
+
+export function fmtFeedFreshness(
+  feedTimestamp?: number | null,
+  nowMs: number = Date.now()
+): string | null {
   if (!feedTimestamp || !Number.isFinite(feedTimestamp) || feedTimestamp < 1_000_000_000) {
     return null;
   }
-  const ageMin = Math.max(0, Math.round((Date.now() / 1000 - feedTimestamp) / 60));
-  if (ageMin <= 0) return 'Live · just now';
-  if (ageMin < 60) return `Live · ${ageMin}m ago`;
-  return `Live · ${Math.floor(ageMin / 60)}h ago`;
+  const ageSec = Math.max(0, Math.round(nowMs / 1000 - feedTimestamp));
+  const prefix = ageSec > 120 ? 'Stale' : 'Live';
+  if (ageSec < 45) return `${prefix} · just now`;
+  const ageMin = Math.max(1, Math.round(ageSec / 60));
+  if (ageMin < 60) return `${prefix} · ${ageMin}m ago`;
+  return `${prefix} · ${Math.floor(ageMin / 60)}h ago`;
 }
 
 export function itinEstDepMin(it: ResilientItinerary): number {
