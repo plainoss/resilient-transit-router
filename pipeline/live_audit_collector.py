@@ -43,7 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BERLIN_TZ = ZoneInfo("Europe/Berlin")
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080"
-DEFAULT_ROLLING_CAP_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
+DEFAULT_ROLLING_CAP_BYTES = 12 * 1024 * 1024 * 1024  # 12 GB (supports 7-day Gate 2 vault)
 DEFAULT_PINNED_CAP_BYTES = 1 * 1024 * 1024 * 1024   # 1 GB
 DEFAULT_EDGE_TIMEOUT_SEC = 180.0
 DEFAULT_SETTLE_GRACE_SEC = 30 * 60
