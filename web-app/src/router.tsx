@@ -14,12 +14,13 @@ import { HotspotsPage } from './routes/HotspotsPage';
 import { PlannerPage } from './routes/PlannerPage';
 import { TripTrajectoryRoute } from './routes/TripTrajectoryRoute';
 import type { PlannerSearch, SortMode, StylePreset, TicketMode, TimeMode, WalkPace } from './types';
-import { DEFAULT_FROM, DEFAULT_TO } from './utils';
+import { DEFAULT_FROM, DEFAULT_TO, isFeedStale } from './utils';
 
-function formatFeedAge(feedTs?: number): string {
+function formatFeedAge(feedTs?: number, nowMs: number = Date.now()): string {
   if (!feedTs) return '';
-  const ageSec = Math.max(0, Math.round(Date.now() / 1000 - feedTs));
-  if (ageSec < 90) return 'just now';
+  const ageSec = Math.max(0, Math.round(nowMs / 1000 - feedTs));
+  if (ageSec < 45) return 'just now';
+  if (ageSec < 90) return '1m ago';
   if (ageSec < 3600) return `${Math.round(ageSec / 60)}m ago`;
   return `${Math.round(ageSec / 3600)}h ago`;
 }
@@ -27,6 +28,7 @@ function formatFeedAge(feedTs?: number): string {
 function formatFeedSource(src?: string): string {
   if (!src) return '';
   if (src === 'live:realtime.gtfs.de') return 'GTFS-RT feed';
+  if (src.startsWith('live:mobilithek:delfi:')) return 'DELFI-RT';
   if (src.startsWith('live:')) return src.slice(5);
   return src;
 }
@@ -35,14 +37,21 @@ function RootLayout() {
   const { live, refreshRt, clearSim, simOverrides } = useRouteData();
   const [rtOpen, setRtOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const liveWrapRef = useRef<HTMLDivElement>(null);
   const matchRoute = useMatchRoute();
   const isHotspots = Boolean(matchRoute({ to: '/hotspots' }));
 
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const sims = Math.max(live?.simulated_trip_ids?.length || 0, Object.keys(simOverrides).length);
   const matched = live?.matched_trips || 0;
   const delayed = live?.delayed_trips || 0;
-  const ageTxt = formatFeedAge(live?.feed_timestamp);
+  const ageTxt = formatFeedAge(live?.feed_timestamp, nowMs);
+  const stale = matched > 0 && sims === 0 && isFeedStale(live?.feed_timestamp, nowMs, 120);
 
   useEffect(() => {
     if (!rtOpen) return;
@@ -95,22 +104,29 @@ function RootLayout() {
             <button
               type="button"
               id="live-badge"
-              className={`live-pill md-assist-chip ${sims > 0 ? 'live-sim' : matched > 0 ? 'live-ok' : ''}`}
+              className={`live-pill md-assist-chip ${sims > 0 ? 'live-sim' : stale ? 'live-stale' : matched > 0 ? 'live-ok' : ''}`}
               aria-expanded={rtOpen}
               onClick={() => setRtOpen((v) => !v)}
             >
               <span className="live-dot" aria-hidden="true" />
               <span className="live-label-full">
-                {sims > 0 ? `Sim (${sims})` : matched > 0 ? `${delayed.toLocaleString()} delayed` : 'Offline'}
+                {sims > 0
+                  ? `Sim (${sims})`
+                  : stale
+                  ? `Stale · ${ageTxt || 'check feed'}`
+                  : matched > 0
+                  ? `${delayed.toLocaleString()} delayed`
+                  : 'Offline'}
               </span>
               <span className="live-label-short">
-                {sims > 0 ? `Sim ${sims}` : matched > 0 ? 'Live' : 'Offline'}
+                {sims > 0 ? `Sim ${sims}` : stale ? 'Stale' : matched > 0 ? 'Live' : 'Offline'}
               </span>
             </button>
 
             {rtOpen && (
               <div className="live-popover" role="dialog" aria-label="Real-time feed status">
-                <div className="muted">
+                <div className={stale ? 'live-stale-note' : 'muted'}>
+                  {stale ? 'Stale feed · ' : ''}
                   {matched.toLocaleString()} trips · {delayed.toLocaleString()} delayed
                   {ageTxt ? ` · ${ageTxt}` : ''}
                   {live?.last_refresh_source ? ` · ${formatFeedSource(live.last_refresh_source)}` : ''}

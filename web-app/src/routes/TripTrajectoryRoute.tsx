@@ -28,8 +28,13 @@ export function TripTrajectoryRoute() {
   const router = useRouter();
   const canGoBack = useCanGoBack();
   const navigate = useNavigate();
-  const { routeData, live, simParam } = useRouteData();
-  const freshnessLabel = fmtFeedFreshness(live?.feed_timestamp);
+  const { routeData, live, simParam, rtRefreshSeq } = useRouteData();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
+    return () => window.clearInterval(id);
+  }, []);
+  const freshnessLabel = fmtFeedFreshness(live?.feed_timestamp, nowMs);
 
   const [trajectory, setTrajectory] = useState<TripTrajectoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -48,35 +53,44 @@ export function TripTrajectoryRoute() {
     backBtnRef.current?.focus();
   }, [tripId]);
 
+  const prevTripKeyRef = useRef<string>('');
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    setErrMsg(null);
-    setShowUpstream(false);
-    setShowOnward(false);
-    setExpandedStopSeq(null);
+    const tripKey = `${tripId}|${date}|${leg?.from_id || ''}|${leg?.to_id || ''}|${simParam}`;
+    const isFreshTrip = prevTripKeyRef.current !== tripKey;
+    prevTripKeyRef.current = tripKey;
+    if (isFreshTrip) {
+      setLoading(true);
+      setErrMsg(null);
+      setShowUpstream(false);
+      setShowOnward(false);
+      setExpandedStopSeq(null);
+    }
     const qs = new URLSearchParams({ trip_id: tripId, date });
     if (leg?.from_id) qs.set('from_id', leg.from_id);
     if (leg?.to_id) qs.set('to_id', leg.to_id);
     if (simParam) qs.set('sim', simParam);
-    fetch(`/api/trip?${qs.toString()}`)
+    fetch(`/api/trip?${qs.toString()}`, { cache: 'no-store' })
       .then(async (res) => {
         if (!res.ok) throw new Error('load_failed');
         return res.json();
       })
       .then((d: TripTrajectoryResponse) => {
-        if (active) setTrajectory(d);
+        if (active) {
+          setTrajectory(d);
+          setErrMsg(null);
+        }
       })
       .catch(() => {
-        if (active) setErrMsg("Couldn't load stop sequence.");
+        if (active && isFreshTrip) setErrMsg("Couldn't load stop sequence.");
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active && isFreshTrip) setLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [tripId, date, leg?.from_id, leg?.to_id, simParam, retrySeq]);
+  }, [tripId, date, leg?.from_id, leg?.to_id, simParam, retrySeq, live?.feed_timestamp, rtRefreshSeq]);
 
   const handleBackToItinerary = useCallback(() => {
     if (canGoBack) {

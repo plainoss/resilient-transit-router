@@ -422,6 +422,17 @@ a {
   border-color: transparent;
 }
 
+.live-pill.live-stale {
+  background: var(--md-sys-color-warn-container);
+  color: var(--md-sys-color-on-warn-container);
+  border-color: transparent;
+}
+
+.live-stale-note {
+  color: var(--md-sys-color-on-warn-container);
+  font-weight: 500;
+}
+
 .live-label-short {
   display: none;
 }
@@ -438,7 +449,8 @@ a {
   background: var(--md-sys-color-good);
 }
 
-.live-sim .live-dot {
+.live-sim .live-dot,
+.live-stale .live-dot {
   background: var(--md-sys-color-warn);
 }
 

@@ -13,6 +13,151 @@ use std::sync::Arc;
 pub const DOOR_HAIRCUT_MIN: f64 = 1.0;
 pub const RTRP_MAX_AGE_SECS: i64 = 900;
 pub const RTRP_LIVE_CONTRADICTION_MIN: i32 = 4;
+pub const OPENBOARDS_MAX_AGE_SECS: i64 = 120;
+
+fn default_ob_max_age_secs() -> i64 {
+    OPENBOARDS_MAX_AGE_SECS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenBoardsOverlayRecord {
+    pub eva: String,
+    #[serde(default)]
+    pub station_key: Option<String>,
+    pub cat: String,
+    #[serde(default)]
+    pub train_num: String,
+    pub sched_min: i32,
+    #[serde(default)]
+    pub delay_min: Option<f64>,
+    #[serde(default)]
+    pub is_canceled: bool,
+    #[serde(default)]
+    pub platform_planned: String,
+    #[serde(default)]
+    pub platform_actual: String,
+    #[serde(default)]
+    pub time_type: String,
+    #[serde(default)]
+    pub board: Option<String>,
+    pub updated_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenBoardsOverlayRequest {
+    pub captured_ts: i64,
+    #[serde(default = "default_ob_max_age_secs")]
+    pub max_age_secs: i64,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub records: Vec<OpenBoardsOverlayRecord>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenBoardsMergeStats {
+    pub effective_max_age_secs: i64,
+    pub accepted_fresh: usize,
+    pub rejected_stale: usize,
+    pub rejected_invalid: usize,
+    pub matched_stops: usize,
+    pub updated_delays: usize,
+    pub updated_platforms: usize,
+    pub added_cancels: usize,
+    pub filled_missing_trips: usize,
+}
+
+fn norm_ob_eva(raw: &str) -> String {
+    let t = raw.trim().trim_start_matches('0');
+    if t.is_empty() && raw.trim().contains('0') {
+        "0".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn norm_ob_train_num(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let stripped = s.trim_start_matches('0');
+        if stripped.is_empty() {
+            "0".to_string()
+        } else {
+            stripped.to_string()
+        }
+    } else {
+        s.to_string()
+    }
+}
+
+fn norm_ob_cat(raw: &str) -> String {
+    let c = raw.trim().to_ascii_uppercase();
+    match c.as_str() {
+        "ICE" | "ECE" | "TGV" | "EST" | "ES" | "RJ" | "RJX" => "ICE".to_string(),
+        "IC" | "EC" | "EN" | "NJ" | "FLX" | "D" | "ICN" | "BTE" | "EUR" | "THA" => "IC".to_string(),
+        "RE" | "IRE" | "MEX" | "FEX" | "RRX" | "NX" | "OE" | "ODE" | "VIA" | "ARV" | "WFB"
+        | "VLX" | "ENO" | "ALX" | "HEX" => "RE".to_string(),
+        "S" | "BSB" | "STB" | "SBH" | "MDS" | "AVG" | "RS" => "S".to_string(),
+        "RB" | "NWB" | "HLB" | "ERB" | "TR" | "ABR" | "SWE" | "RT" | "ME" | "CAN" | "BRB"
+        | "AG" | "ERX" | "RRB" | "EB" | "MRB" | "NEB" | "NBE" | "STN" | "AKN" | "EVB" | "BOB"
+        | "OPB" | "VBG" | "TLX" | "WBA" | "PRE" | "KTB" | "SAB" | "HZF" | "HZL" => "RB".to_string(),
+        _ if c.starts_with('S') && c.len() > 1 && c.as_bytes()[1].is_ascii_digit() => "S".to_string(),
+        _ if c.starts_with("RE") && (c.len() == 2 || c.as_bytes()[2].is_ascii_digit()) => "RE".to_string(),
+        _ if c.starts_with("RB") && (c.len() == 2 || c.as_bytes()[2].is_ascii_digit()) => "RB".to_string(),
+        _ => c,
+    }
+}
+
+fn trailing_digits_norm(s: &str) -> Option<String> {
+    let end = s.len();
+    let trimmed = s.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let start = trimmed
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if start >= end.min(trimmed.len()) {
+        return None;
+    }
+    let digits = &trimmed[start..];
+    if digits.is_empty() {
+        return None;
+    }
+    Some(norm_ob_train_num(digits))
+}
+
+fn extract_eva_from_gtfs_id(gtfs_id: &str) -> Option<String> {
+    let base = gtfs_id.split("::").next().unwrap_or(gtfs_id).trim();
+    if base.len() >= 6 && base.bytes().all(|b| b.is_ascii_digit()) {
+        Some(norm_ob_eva(base))
+    } else {
+        None
+    }
+}
+
+fn trip_train_num_norm(trip: &crate::gtfs::Trip) -> Option<String> {
+    trailing_digits_norm(&trip.raw_trip_id).or_else(|| {
+        if trip.is_long_distance {
+            trailing_digits_norm(&trip.line_clean)
+                .or_else(|| trailing_digits_norm(&trip.route_short))
+        } else {
+            None
+        }
+    })
+}
+
+fn ob_cats_compatible(trip_cat: &str, rec_cat: &str) -> bool {
+    let tc = norm_ob_cat(trip_cat);
+    let rc = norm_ob_cat(rec_cat);
+    if tc == rc {
+        return true;
+    }
+    matches!((tc.as_str(), rc.as_str()), ("RE", "RB") | ("RB", "RE"))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct LiveDepForecast {
@@ -226,6 +371,18 @@ pub struct LiveOverlay {
     pub reference_now_ts: Option<i64>,
     #[serde(skip)]
     pub feeds_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openboards_overlay_ts: Option<i64>,
+    #[serde(default)]
+    pub openboards_matched_stops: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openboards_source: Option<String>,
+    #[serde(skip)]
+    pub ob_stop_platforms: HashMap<(u32, u32), String>,
+    #[serde(skip)]
+    pub ob_stop_sources: HashMap<(u32, u32), String>,
+    #[serde(skip)]
+    pub ob_stop_delay_submin: HashMap<(u32, u32), f64>,
 }
 
 #[inline]
@@ -465,6 +622,12 @@ impl LiveOverlay {
             rtrp: None,
             reference_now_ts: None,
             feeds_generation: 0,
+            openboards_overlay_ts: None,
+            openboards_matched_stops: 0,
+            openboards_source: None,
+            ob_stop_platforms: HashMap::new(),
+            ob_stop_sources: HashMap::new(),
+            ob_stop_delay_submin: HashMap::new(),
         };
 
         for ent in feed.entity {
@@ -1237,6 +1400,362 @@ impl LiveOverlay {
                 }
             }
         }
+    }
+
+    pub fn live_track_at(
+        &self,
+        timetable: &DayTimetable,
+        trip_idx: u32,
+        stop_pos: usize,
+    ) -> Option<&str> {
+        let trip = timetable.trips.get(trip_idx as usize)?;
+        let &st_idx = trip.stop_indices.get(stop_pos)?;
+        self.ob_stop_platforms
+            .get(&(trip_idx, st_idx))
+            .map(String::as_str)
+    }
+
+    pub fn stop_source_at(
+        &self,
+        timetable: &DayTimetable,
+        trip_idx: u32,
+        stop_pos: usize,
+    ) -> Option<&str> {
+        let trip = timetable.trips.get(trip_idx as usize)?;
+        let &st_idx = trip.stop_indices.get(stop_pos)?;
+        self.ob_stop_sources
+            .get(&(trip_idx, st_idx))
+            .map(String::as_str)
+    }
+
+    pub fn stop_delay_submin_at(
+        &self,
+        timetable: &DayTimetable,
+        trip_idx: u32,
+        stop_pos: usize,
+    ) -> Option<f64> {
+        let trip = timetable.trips.get(trip_idx as usize)?;
+        let &st_idx = trip.stop_indices.get(stop_pos)?;
+        self.ob_stop_delay_submin.get(&(trip_idx, st_idx)).copied()
+    }
+
+    /// Merge a fresh DB OpenBoards overlay into this `LiveOverlay`.
+    ///
+    /// Hard-caps `max_age_secs` to `OPENBOARDS_MAX_AGE_SECS` (120s) so 6h backfill maps can never
+    /// leak into live routing. Tags enriched stops with source strings for clean A/B evaluation.
+    pub fn merge_openboards_overlay(
+        &mut self,
+        timetable: &DayTimetable,
+        req: &OpenBoardsOverlayRequest,
+        now_ts: i64,
+    ) -> OpenBoardsMergeStats {
+        let effective_max_age = req.max_age_secs.clamp(1, OPENBOARDS_MAX_AGE_SECS);
+        let mut stats = OpenBoardsMergeStats {
+            effective_max_age_secs: effective_max_age,
+            ..Default::default()
+        };
+        if req.records.is_empty() {
+            return stats;
+        }
+
+        // Index stations by normalized station_key/norm_name AND numeric EVA extracted from gtfs_id.
+        let mut by_skey: HashMap<&str, Vec<u32>> = HashMap::new();
+        let mut by_eva: HashMap<String, Vec<u32>> = HashMap::new();
+        for st in &timetable.stations {
+            if let Some(sk) = st.station_key.as_deref() {
+                if !sk.is_empty() {
+                    by_skey.entry(sk).or_default().push(st.idx);
+                }
+            }
+            if !st.norm_name.is_empty() {
+                by_skey.entry(st.norm_name.as_str()).or_default().push(st.idx);
+            }
+            if let Some(ev) = extract_eva_from_gtfs_id(&st.gtfs_id) {
+                by_eva.entry(ev).or_default().push(st.idx);
+            }
+        }
+
+        // Index candidate trip stops by (st_idx, sched_min mod 1440) -> Vec<(trip_idx, stop_pos, is_arr, is_dep)>.
+        let mut stop_slot_index: HashMap<(u32, i32), Vec<(u32, usize, bool, bool)>> = HashMap::new();
+        let mut needed_st_indices: HashSet<u32> = HashSet::new();
+        let mut fresh_recs: Vec<(OpenBoardsOverlayRecord, String, String, Vec<u32>)> = Vec::new();
+        for rec in &req.records {
+            if rec.updated_ts <= 0 || rec.updated_ts > now_ts + 30 {
+                stats.rejected_stale += 1;
+                continue;
+            }
+            if now_ts - rec.updated_ts > effective_max_age {
+                stats.rejected_stale += 1;
+                continue;
+            }
+            let eva_n = norm_ob_eva(&rec.eva);
+            let cat_n = norm_ob_cat(&rec.cat);
+            if cat_n.is_empty() || (eva_n.is_empty() && rec.station_key.as_deref().unwrap_or("").is_empty()) {
+                stats.rejected_invalid += 1;
+                continue;
+            }
+            let mut st_matches: Vec<u32> = Vec::new();
+            if let Some(sk_raw) = rec.station_key.as_deref() {
+                let sk_norm = crate::delay_model::norm_station(sk_raw);
+                if let Some(v) = by_skey.get(sk_norm.as_str()) {
+                    for &si in v {
+                        if !st_matches.contains(&si) {
+                            st_matches.push(si);
+                        }
+                    }
+                }
+            }
+            if let Some(v) = by_eva.get(&eva_n) {
+                for &si in v {
+                    if !st_matches.contains(&si) {
+                        st_matches.push(si);
+                    }
+                }
+            }
+            if st_matches.is_empty() {
+                stats.accepted_fresh += 1;
+                continue;
+            }
+            for &si in &st_matches {
+                needed_st_indices.insert(si);
+            }
+            stats.accepted_fresh += 1;
+            fresh_recs.push((rec.clone(), cat_n, norm_ob_train_num(&rec.train_num), st_matches));
+        }
+
+        if fresh_recs.is_empty() || needed_st_indices.is_empty() {
+            return stats;
+        }
+
+        for trip in &timetable.trips {
+            if trip.service_day_offset != 0 {
+                continue;
+            }
+            for (pos, &st_idx) in trip.stop_indices.iter().enumerate() {
+                if !needed_st_indices.contains(&st_idx) {
+                    continue;
+                }
+                let am = trip.arr_mins[pos].rem_euclid(1440);
+                let dm = trip.dep_mins[pos].rem_euclid(1440);
+                if am == dm {
+                    stop_slot_index
+                        .entry((st_idx, am))
+                        .or_default()
+                        .push((trip.idx, pos, true, true));
+                } else {
+                    stop_slot_index
+                        .entry((st_idx, am))
+                        .or_default()
+                        .push((trip.idx, pos, true, false));
+                    stop_slot_index
+                        .entry((st_idx, dm))
+                        .or_default()
+                        .push((trip.idx, pos, false, true));
+                }
+            }
+        }
+
+        let source_label = req
+            .source
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("openboards:fast");
+
+        for (rec, cat_n, tnum_n, st_matches) in fresh_recs {
+            let sm = rec.sched_min.rem_euclid(1440);
+            let board_hint = rec.board.as_deref().map(|b| b.trim().to_ascii_lowercase());
+            let mut matched_targets: Vec<(u32, usize, u32, bool, bool)> = Vec::new();
+            let mut exact_tnum_targets: Vec<(u32, usize, u32, bool, bool)> = Vec::new();
+            let mut exact_cat_targets: Vec<(u32, usize, u32, bool, bool)> = Vec::new();
+
+            for &st_idx in &st_matches {
+                let Some(cands) = stop_slot_index.get(&(st_idx, sm)) else {
+                    continue;
+                };
+                for &(trip_idx, pos, is_arr, is_dep) in cands {
+                    let trip = &timetable.trips[trip_idx as usize];
+                    if !ob_cats_compatible(&trip.train_cat, &cat_n) {
+                        continue;
+                    }
+                    let trip_tnum = trip_train_num_norm(trip);
+                    let tnum_ok = if !tnum_n.is_empty() {
+                        if let Some(ref tt_num) = trip_tnum {
+                            tt_num == &tnum_n
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if !tnum_ok {
+                        continue;
+                    }
+                    let apply_arr = match board_hint.as_deref() {
+                        Some("departures") => is_arr && is_dep,
+                        _ => is_arr,
+                    };
+                    let apply_dep = match board_hint.as_deref() {
+                        Some("arrivals") => is_arr && is_dep,
+                        _ => is_dep,
+                    };
+                    let tup = (trip_idx, pos, st_idx, apply_arr, apply_dep);
+                    if !tnum_n.is_empty() {
+                        exact_tnum_targets.push(tup);
+                    }
+                    if norm_ob_cat(&trip.train_cat) == cat_n {
+                        exact_cat_targets.push(tup);
+                    }
+                    matched_targets.push(tup);
+                }
+            }
+
+            // Precedence: exact train_num -> exact cat (unique) -> RE/RB family (unique).
+            let chosen: Vec<(u32, usize, u32, bool, bool)> = if !exact_tnum_targets.is_empty() {
+                exact_tnum_targets
+            } else if exact_cat_targets.len() == 1 {
+                exact_cat_targets
+            } else if matched_targets.len() == 1 {
+                matched_targets
+            } else {
+                continue;
+            };
+
+            let is_real = rec.time_type.trim().eq_ignore_ascii_case("REAL");
+            let delay_f = rec
+                .delay_min
+                .filter(|d| d.is_finite())
+                .map(|d| d.clamp(-15.0, 240.0));
+            let delay_i = delay_f.map(|d| d.round() as i32);
+            let plat_act = rec.platform_actual.trim();
+            let plat_plan = rec.platform_planned.trim();
+            let has_plat_change = !plat_act.is_empty() && plat_act != plat_plan;
+            let has_plat = !plat_act.is_empty();
+
+            for (trip_idx, _pos, st_idx, apply_arr, apply_dep) in chosen {
+                if self.by_trip_idx.get(&trip_idx).is_some_and(|s| s.is_simulated) {
+                    continue;
+                }
+                let trip = &timetable.trips[trip_idx as usize];
+                let was_missing = !self.by_trip_idx.contains_key(&trip_idx);
+                let prev_had_pos_delay = self.by_trip_idx.get(&trip_idx).is_some_and(|s| {
+                    s.delay_min.unwrap_or(0) > 0
+                        || s.stop_arr_delays.values().any(|&d| d > 0)
+                        || s.stop_dep_delays.values().any(|&d| d > 0)
+                });
+                let prev_canceled = self.by_trip_idx.get(&trip_idx).is_some_and(|s| s.canceled);
+
+                let status = self.by_trip_idx.entry(trip_idx).or_insert_with(|| TripLiveStatus {
+                    delay_min: None,
+                    canceled: false,
+                    is_simulated: false,
+                    source: source_label.to_string(),
+                    stop_arr_delays: HashMap::new(),
+                    stop_dep_delays: HashMap::new(),
+                    skipped_stops: HashSet::new(),
+                });
+                if was_missing {
+                    self.matched_trips += 1;
+                    stats.filled_missing_trips += 1;
+                } else if !status.source.contains("openboards") {
+                    status.source = format!("{}+openboards", status.source);
+                }
+
+                let mut touched = false;
+
+                // Stop-scoped cancellation (promote to trip-level only if every stop is skipped).
+                if rec.is_canceled && status.skipped_stops.insert(st_idx) {
+                    stats.added_cancels += 1;
+                    touched = true;
+                    let all_skipped = trip
+                        .stop_indices
+                        .iter()
+                        .all(|si| status.skipped_stops.contains(si));
+                    if all_skipped {
+                        status.canceled = true;
+                    }
+                    self.ob_stop_sources
+                        .insert((trip_idx, st_idx), "openboards:cancel".to_string());
+                }
+
+                // Delay: sub-minute REAL overrides stale GTFS-RT; non-REAL only backfills missing.
+                if let (Some(df), Some(di)) = (delay_f, delay_i) {
+                    let mut wrote_delay = false;
+                    if apply_arr && (is_real || !status.stop_arr_delays.contains_key(&st_idx)) {
+                        status.stop_arr_delays.insert(st_idx, di);
+                        wrote_delay = true;
+                    }
+                    if apply_dep && (is_real || !status.stop_dep_delays.contains_key(&st_idx)) {
+                        status.stop_dep_delays.insert(st_idx, di);
+                        wrote_delay = true;
+                    }
+                    if wrote_delay {
+                        stats.updated_delays += 1;
+                        touched = true;
+                        if is_real {
+                            self.ob_stop_delay_submin.insert((trip_idx, st_idx), df);
+                            self.ob_stop_sources
+                                .entry((trip_idx, st_idx))
+                                .and_modify(|src| {
+                                    if src != "openboards:cancel" {
+                                        *src = "openboards:real".to_string();
+                                    }
+                                })
+                                .or_insert_with(|| "openboards:real".to_string());
+                        } else {
+                            self.ob_stop_sources
+                                .entry((trip_idx, st_idx))
+                                .or_insert_with(|| "openboards:est".to_string());
+                        }
+                        if status.delay_min.is_none() || is_real {
+                            status.delay_min = Some(di);
+                        }
+                    }
+                }
+
+                // Live platform change (pp -> pa) or live track info.
+                if has_plat_change || (has_plat && !self.ob_stop_platforms.contains_key(&(trip_idx, st_idx))) {
+                    self.ob_stop_platforms
+                        .insert((trip_idx, st_idx), plat_act.to_string());
+                    stats.updated_platforms += 1;
+                    touched = true;
+                    self.ob_stop_sources
+                        .entry((trip_idx, st_idx))
+                        .or_insert_with(|| "openboards:plat".to_string());
+                }
+
+                if touched {
+                    stats.matched_stops += 1;
+                }
+
+                let now_canceled = status.canceled;
+                let now_has_pos_delay = status.delay_min.unwrap_or(0) > 0
+                    || status.stop_arr_delays.values().any(|&d| d > 0)
+                    || status.stop_dep_delays.values().any(|&d| d > 0);
+                if was_missing {
+                    if now_canceled {
+                        self.canceled_trips += 1;
+                    } else if now_has_pos_delay {
+                        self.delayed_trips += 1;
+                    }
+                } else {
+                    if !prev_canceled && now_canceled {
+                        self.canceled_trips += 1;
+                        if prev_had_pos_delay {
+                            self.delayed_trips = self.delayed_trips.saturating_sub(1);
+                        }
+                    } else if !prev_canceled && !prev_had_pos_delay && now_has_pos_delay {
+                        self.delayed_trips += 1;
+                    }
+                }
+            }
+        }
+
+        if stats.matched_stops > 0 {
+            self.openboards_overlay_ts = Some(req.captured_ts.min(now_ts));
+            self.openboards_matched_stops += stats.matched_stops;
+            self.openboards_source = Some(source_label.to_string());
+        }
+        stats
     }
 }
 
@@ -2535,5 +3054,191 @@ mod tests {
         assert!(!ov.is_stop_skipped(&tt, 0, 0), "Today's service_day_offset=0 trip must stay untouched");
         assert!(ov.is_stop_skipped(&tt, 1, 0), "+1 next-day trip (service_day_offset=1440) must apply 20261218 SKIPPED stops");
         assert!(ov.is_stop_skipped(&tt, 1, 1));
+    }
+
+    #[test]
+    fn test_merge_openboards_overlay_freshness_submin_plat_and_cancel() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let model = DelayModel::load(&root.join("data/processed/delay_model.json")).expect("load model");
+        let make_station = |idx: u32, id: &str, name: &str, sk: &str| Station {
+            idx,
+            gtfs_id: id.to_string(),
+            name: name.to_string(),
+            raw_name: name.to_string(),
+            norm_name: norm_station(name),
+            station_key: Some(sk.to_string()),
+            hub_id: idx,
+            hub_name: name.to_string(),
+            zone_label: None,
+            lat: 50.1,
+            lon: 8.6,
+            daily_departures: 100,
+            min_transfer_min: 5,
+            floor_transfer_min: 3,
+            rho: 0.2,
+            avg_added_delay: 0.5,
+            avg_delay: 2.0,
+            p_gt5: 0.1,
+            cancel_rate: 0.01,
+        };
+        let stations = vec![
+            make_station(0, "10d9", "Frankfurt (Main) Hbf", "frankfurt main hbf"),
+            make_station(1, "11gs", "Mannheim Hbf", "mannheim hbf"),
+        ];
+        let gtfs_id_to_station = HashMap::from([("10d9".into(), 0), ("11gs".into(), 1)]);
+        let mut base_pmf = [0.0f32; NUM_BINS];
+        base_pmf[0] = 1.0;
+        let base_dist = DelayDist { pmf: base_pmf, p_cancel: 0.0 };
+        let trips = vec![
+            Trip {
+                idx: 0,
+                internal_id: "fv:ICE500".into(),
+                raw_trip_id: "ICE_500".into(),
+                feed: "fv",
+                route_short: "ICE 500".into(),
+                train_cat: "ICE".into(),
+                line_clean: "ICE500".into(),
+                is_long_distance: true,
+                service_day_offset: 0,
+                stop_indices: vec![0, 1],
+                stop_coords: vec![(50.1, 8.6), (49.48, 8.47)],
+                stop_child_ids: vec!["10d9".into(), "11gs".into()],
+                arr_mins: vec![600, 640],
+                dep_mins: vec![602, 642],
+                next_corridor_dep_gap_mins: vec![30, 30],
+                dists: vec![base_dist.clone(), base_dist.clone()],
+            },
+            Trip {
+                idx: 1,
+                internal_id: "rv:RE42".into(),
+                raw_trip_id: "RE_4201".into(),
+                feed: "rv",
+                route_short: "RE 42".into(),
+                train_cat: "RE".into(),
+                line_clean: "RE42".into(),
+                is_long_distance: false,
+                service_day_offset: 0,
+                stop_indices: vec![0, 1],
+                stop_coords: vec![(50.1, 8.6), (49.48, 8.47)],
+                stop_child_ids: vec!["10d9".into(), "11gs".into()],
+                arr_mins: vec![610, 655],
+                dep_mins: vec![612, 657],
+                next_corridor_dep_gap_mins: vec![60, 60],
+                dists: vec![base_dist.clone(), base_dist],
+            },
+        ];
+        let tt = DayTimetable {
+            date_str: "2026-12-20".into(),
+            is_weekend: false,
+            stations,
+            hubs: Vec::new(),
+            footpaths: vec![Vec::new(); 2],
+            gtfs_id_to_station,
+            trips,
+            raw_trip_to_indices: HashMap::new(),
+            connections: Vec::new(),
+            static_fwd_all: Vec::new(),
+            static_bwd_all: Vec::new(),
+            static_fwd_reg: Vec::new(),
+            static_bwd_reg: Vec::new(),
+            systemanschluss_cfg: Default::default(),
+            hub_platforms_cfg: Default::default(),
+            kopfbahnhof_keys: HashSet::new(),
+        };
+        let _ = model;
+
+        let now_ts = 1_766_220_000i64;
+        let mut live = LiveOverlay {
+            date_str: "2026-12-20".into(),
+            last_refresh_source: "live:realtime.gtfs.de".into(),
+            matched_trips: 1,
+            delayed_trips: 1,
+            by_trip_idx: HashMap::from([(
+                0u32,
+                TripLiveStatus {
+                    delay_min: Some(2),
+                    canceled: false,
+                    is_simulated: false,
+                    source: "live:realtime.gtfs.de".into(),
+                    stop_arr_delays: HashMap::from([(0, 2)]),
+                    stop_dep_delays: HashMap::from([(0, 2)]),
+                    skipped_stops: HashSet::new(),
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let req = OpenBoardsOverlayRequest {
+            captured_ts: now_ts,
+            max_age_secs: 21_600, // Caller tries 6h backfill -> server must clamp to 120s!
+            source: Some("openboards:fast".into()),
+            records: vec![
+                // Fresh sub-minute REAL delay + platform change on ICE 500 at Frankfurt (matched by station_key!)
+                OpenBoardsOverlayRecord {
+                    eva: "8000105".into(),
+                    station_key: Some("frankfurt main hbf".into()),
+                    cat: "ICE".into(),
+                    train_num: "00500".into(),
+                    sched_min: 600,
+                    delay_min: Some(6.4),
+                    is_canceled: false,
+                    platform_planned: "7".into(),
+                    platform_actual: "9".into(),
+                    time_type: "REAL".into(),
+                    board: Some("arrivals".into()),
+                    updated_ts: now_ts - 30,
+                },
+                // Stale record (180s old > 120s cap) -> MUST be rejected
+                OpenBoardsOverlayRecord {
+                    eva: "8000105".into(),
+                    station_key: Some("frankfurt main hbf".into()),
+                    cat: "ICE".into(),
+                    train_num: "500".into(),
+                    sched_min: 602,
+                    delay_min: Some(99.0),
+                    is_canceled: true,
+                    platform_planned: "7".into(),
+                    platform_actual: "12".into(),
+                    time_type: "REAL".into(),
+                    board: Some("departures".into()),
+                    updated_ts: now_ts - 180,
+                },
+                // Missing trip RV RE 4201 with stop-scoped cancel at Frankfurt
+                OpenBoardsOverlayRecord {
+                    eva: "8000105".into(),
+                    station_key: Some("frankfurt main hbf".into()),
+                    cat: "RB".into(), // test RE<->RB family match with exact train_num
+                    train_num: "4201".into(),
+                    sched_min: 610,
+                    delay_min: Some(0.0),
+                    is_canceled: true,
+                    platform_planned: "4".into(),
+                    platform_actual: "4".into(),
+                    time_type: "REAL".into(),
+                    board: Some("arrivals".into()),
+                    updated_ts: now_ts - 20,
+                },
+            ],
+        };
+
+        let stats = live.merge_openboards_overlay(&tt, &req, now_ts);
+        assert_eq!(stats.effective_max_age_secs, OPENBOARDS_MAX_AGE_SECS);
+        assert_eq!(stats.accepted_fresh, 2);
+        assert_eq!(stats.rejected_stale, 1);
+        assert_eq!(stats.filled_missing_trips, 1);
+        assert_eq!(stats.added_cancels, 1);
+        assert_eq!(live.by_trip_idx[&0].stop_arr_delays[&0], 6);
+        assert_eq!(live.by_trip_idx[&0].stop_dep_delays[&0], 2); // stale 180s dep rejected!
+        assert!(!live.by_trip_idx[&0].canceled);
+        assert_eq!(live.stop_delay_submin_at(&tt, 0, 0), Some(6.4));
+        assert_eq!(live.live_track_at(&tt, 0, 0), Some("9"));
+        assert_eq!(live.stop_source_at(&tt, 0, 0), Some("openboards:real"));
+        assert!(live.by_trip_idx[&0].source.contains("openboards"));
+        // Missing RE 4201 inserted with stop-scoped skip (not full-trip cancel since stop 1 isn't canceled)
+        assert!(live.by_trip_idx[&1].skipped_stops.contains(&0));
+        assert!(!live.by_trip_idx[&1].canceled);
+        assert_eq!(live.stop_source_at(&tt, 1, 0), Some("openboards:cancel"));
+        assert_eq!(live.matched_trips, 2);
+        assert_eq!(live.openboards_source.as_deref(), Some("openboards:fast"));
     }
 }

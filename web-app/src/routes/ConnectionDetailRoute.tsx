@@ -53,7 +53,7 @@ export function ConnectionDetailRoute() {
   const navigate = useNavigate();
   const matchRoute = useMatchRoute();
   const isTripView = Boolean(matchRoute({ to: '/connection/$depId/trip/$tripId', fuzzy: true }));
-  const { routeData, loading, live, simParam, hubWalks, simOverrides, injectDisruption, clearSim, setHubWalk, resetHubWalk, clearAllHubWalks } = useRouteData();
+  const { routeData, loading, live, simParam, rtRefreshSeq, hubWalks, simOverrides, injectDisruption, clearSim, setHubWalk, resetHubWalk, clearAllHubWalks } = useRouteData();
   const compact = useCompactView(720);
   const tripDate = search.date || todayLocalISO();
   const freshnessLabel = fmtFeedFreshness(live?.feed_timestamp);
@@ -85,8 +85,8 @@ export function ConnectionDetailRoute() {
 
   const legCacheKey = useCallback(
     (lg: LegInfo) =>
-      `${lg.trip_id}|${lg.from_id}|${lg.to_id}|${tripDate}|${simParam || ''}|${live?.feed_timestamp || 0}`,
-    [tripDate, simParam, live?.feed_timestamp]
+      `${lg.trip_id}|${lg.from_id}|${lg.to_id}|${tripDate}|${simParam || ''}|${live?.feed_timestamp || 0}|${rtRefreshSeq}`,
+    [tripDate, simParam, live?.feed_timestamp, rtRefreshSeq]
   );
 
   const fetchInlineStops = useCallback(
@@ -106,7 +106,7 @@ export function ConnectionDetailRoute() {
       if (lg.to_id) qs.set('to_id', lg.to_id);
       if (simParam) qs.set('sim', simParam);
 
-      fetch(`/api/trip?${qs.toString()}`, { signal: ac.signal })
+      fetch(`/api/trip?${qs.toString()}`, { signal: ac.signal, cache: 'no-store' })
         .then(async (res) => {
           if (!res.ok) throw new Error('load_failed');
           return (await res.json()) as TripTrajectoryResponse;
@@ -176,7 +176,7 @@ export function ConnectionDetailRoute() {
         fetchInlineStops(lg);
       }
     });
-  }, [live?.feed_timestamp, it, expandedInlineLegs, legStopsCache, legCacheKey, fetchInlineStops]);
+  }, [live?.feed_timestamp, rtRefreshSeq, it, expandedInlineLegs, legStopsCache, legCacheKey, fetchInlineStops]);
 
   // Reset selections and pick riskiest transfer whenever depId changes
   useEffect(() => {

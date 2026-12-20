@@ -43,6 +43,9 @@ export interface LiveOverlay {
   canceled_trips: number;
   last_refresh_source: string;
   simulated_trip_ids: string[];
+  openboards_overlay_ts?: number;
+  openboards_matched_stops?: number;
+  openboards_source?: string;
 }
 
 export interface HealthResponse {

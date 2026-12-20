@@ -3646,6 +3646,9 @@ class DbTimetablesFchgPoller:
         self._last_poll_mono: dict[str, float] = {}
         self._cursor: int = 0
         self._lock = threading.Lock()
+        self._auth_disabled: bool = False
+        self.disabled_reason: str | None = None
+        self._warned_auth_disabled: bool = False
 
     @staticmethod
     def get_credentials() -> tuple[str, str] | None:
@@ -3833,6 +3836,8 @@ class DbTimetablesFchgPoller:
 
     def poll_due_hubs(self, hub_evas: Sequence[str], now_ts: int, max_requests: int = 8) -> bool:
         """Poll a bounded slice of top hubs asynchronously if DB API credentials are present."""
+        if self._auth_disabled:
+            return False
         creds = self.get_credentials()
         if creds is None or not hub_evas:
             return False
@@ -3852,7 +3857,25 @@ class DbTimetablesFchgPoller:
         if not to_fetch:
             return True
 
+        def _trip_auth_breaker(status_code: int, body_snippet: str) -> None:
+            with self._lock:
+                self._auth_disabled = True
+                reason = f"HTTP {status_code}"
+                if "cannot find valid subscription" in body_snippet.lower():
+                    reason = f"HTTP {status_code} (Cannot find valid subscription)"
+                self.disabled_reason = reason
+                should_warn = not self._warned_auth_disabled
+                self._warned_auth_disabled = True
+            if should_warn:
+                log.warning(
+                    "Disabling DB Timetables fchg polling for this process after %s — "
+                    "subscribe to Timetables v1 in DB API Marketplace or pass --no-db-fchg.",
+                    self.disabled_reason,
+                )
+
         def _fetch_one(eva_raw: str) -> None:
+            if self._auth_disabled:
+                return
             eva8 = eva_raw.strip().lstrip("0").zfill(8)
             url = self.FCHG_URL_TMPL.format(eva=eva8)
             req = urllib.request.Request(
@@ -3870,12 +3893,21 @@ class DbTimetablesFchgPoller:
                         xml_str = resp.read().decode("utf-8", errors="replace")
                         self.ingest_fchg_xml(eva8, xml_str, now_ts)
                         self._last_poll_mono[eva_raw] = time.monotonic()
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403):
+                    try:
+                        body = exc.read(512).decode("utf-8", errors="replace")
+                    except Exception:
+                        body = ""
+                    _trip_auth_breaker(int(exc.code), body)
+                    return
+                log.debug("DB Timetables fchg poll HTTP %s for %s", exc.code, eva8)
             except Exception as exc:
                 log.debug("DB Timetables fchg poll skipped for %s: %s", eva8, exc)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as ex:
             list(ex.map(_fetch_one, to_fetch))
-        return True
+        return not self._auth_disabled
 
     def summarize_hub(self, eva_clean: str, now_ts: int) -> tuple[int, int, int, int, int, int, int, int, int, int, int]:
         """Return (c60, c120, infra, const_24h, police, tech, turn, wait, wx, stoerung, info) matching v3."""
@@ -8692,11 +8724,140 @@ def _derive_rt_refresh_url(reload_url: str | None) -> str | None:
     return None
 
 
-def _is_gtfs_rt_stale(rt_file: Path | None, max_age_secs: int = GTFS_RT_MAX_AGE_SECS) -> bool:
+def _read_gtfs_rt_header_timestamp(raw_bytes: bytes) -> int | None:
+    """Fast protobuf wire parser returning `FeedHeader.timestamp` without decoding entities."""
+    if not raw_bytes:
+        return None
+    n = len(raw_bytes)
+    pos = 0
+    while pos < n:
+        tag = 0
+        shift = 0
+        while True:
+            if pos >= n or shift > 63:
+                return None
+            b = raw_bytes[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 1 and wire_type == 2:
+            # FeedHeader length-delimited submessage
+            hdr_len = 0
+            shift = 0
+            while True:
+                if pos >= n or shift > 35:
+                    return None
+                b = raw_bytes[pos]
+                pos += 1
+                hdr_len |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            end = pos + hdr_len
+            if end > n:
+                return None
+            while pos < end:
+                htag = 0
+                shift = 0
+                while True:
+                    if pos >= end or shift > 63:
+                        return None
+                    b = raw_bytes[pos]
+                    pos += 1
+                    htag |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                hfield = htag >> 3
+                hwire = htag & 0x07
+                if hfield == 3 and hwire == 0:
+                    ts = 0
+                    shift = 0
+                    while True:
+                        if pos >= end or shift > 63:
+                            return None
+                        b = raw_bytes[pos]
+                        pos += 1
+                        ts |= (b & 0x7F) << shift
+                        if not (b & 0x80):
+                            break
+                        shift += 7
+                    return int(ts) if ts > 0 else None
+                if hwire == 0:
+                    while pos < end and (raw_bytes[pos] & 0x80):
+                        pos += 1
+                    pos += 1
+                elif hwire == 1:
+                    pos += 8
+                elif hwire == 2:
+                    slen = 0
+                    shift = 0
+                    while True:
+                        if pos >= end or shift > 35:
+                            return None
+                        b = raw_bytes[pos]
+                        pos += 1
+                        slen |= (b & 0x7F) << shift
+                        if not (b & 0x80):
+                            break
+                        shift += 7
+                    pos += slen
+                elif hwire == 5:
+                    pos += 4
+                else:
+                    return None
+            return None
+        if wire_type == 0:
+            while pos < n and (raw_bytes[pos] & 0x80):
+                pos += 1
+            pos += 1
+        elif wire_type == 1:
+            pos += 8
+        elif wire_type == 2:
+            slen = 0
+            shift = 0
+            while True:
+                if pos >= n or shift > 35:
+                    return None
+                b = raw_bytes[pos]
+                pos += 1
+                slen |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            pos += slen
+        elif wire_type == 5:
+            pos += 4
+        else:
+            return None
+    return None
+
+
+def _is_gtfs_rt_stale(
+    rt_file: Path | None,
+    max_age_secs: int = GTFS_RT_MAX_AGE_SECS,
+    *,
+    now_ts: float | None = None,
+) -> bool:
+    """Check GTFS-RT freshness using PB `header.timestamp` (falling back to mtime only if header omits it)."""
     if rt_file is None or not rt_file.exists():
         return True
+    ref_now = time.time() if now_ts is None else float(now_ts)
     try:
-        age = time.time() - rt_file.stat().st_mtime
+        raw = rt_file.read_bytes()
+    except OSError:
+        return True
+    if not raw:
+        return True
+    pb_ts = _read_gtfs_rt_header_timestamp(raw)
+    if pb_ts is not None and pb_ts >= 1_000_000_000:
+        return (ref_now - float(pb_ts)) > float(max_age_secs)
+    try:
+        age = ref_now - rt_file.stat().st_mtime
         return age > float(max_age_secs)
     except OSError:
         return True
@@ -8707,40 +8868,73 @@ def fetch_gtfs_rt_to_path(
     gtfs_rt_url: str = DEFAULT_GTFS_RT_URL,
     timeout_sec: float = 10.0,
 ) -> bool:
-    """Download GTFS-RT protobuf, validate decoding, and atomically replace `target_path`."""
+    """Download GTFS-RT protobuf (DELFI-Realtime primary when configured, gzip + conditional GET),
+    validate decoding, and atomically replace `target_path`."""
+    import gzip as _gzip
     from urllib.parse import urlparse
 
-    req = urllib.request.Request(
-        gtfs_rt_url,
-        method="GET",
-        headers={"User-Agent": "rtrp-inference-daemon/1.0"},
-    )
-    host = (urlparse(gtfs_rt_url).hostname or "").lower()
-    is_loopback = host in ("127.0.0.1", "localhost", "::1")
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        if is_loopback
-        else urllib.request.build_opener()
-    )
-    try:
-        with opener.open(req, timeout=timeout_sec) as resp:
-            status = int(resp.getcode() or 200)
-            if not (200 <= status < 300):
-                log.warning("GTFS-RT fetch %s returned HTTP %s", gtfs_rt_url, status)
-                return False
-            raw_bytes = resp.read()
-    except Exception as exc:
-        log.warning("GTFS-RT fetch %s failed (falling back to cached feed): %s", gtfs_rt_url, exc)
-        return False
+    raw_bytes: bytes | None = None
+    used_source = gtfs_rt_url
+
+    # Prefer pluggable Mobilithek DELFI-Realtime connector when MOBILITHEK_DELFI_RT_URL is set.
+    if (os.environ.get("MOBILITHEK_DELFI_RT_URL") or "").strip():
+        try:
+            try:
+                from pipeline.delfi_rt_connector import fetch_gtfs_rt_conditional
+            except ImportError:
+                from delfi_rt_connector import fetch_gtfs_rt_conditional
+
+            fr = fetch_gtfs_rt_conditional(timeout_sec=timeout_sec, allow_fallback=True)
+            if fr.status == 304:
+                log.debug("GTFS-RT %s returned 304 Not Modified", fr.source)
+                return True
+            raw_bytes = fr.data
+            used_source = fr.source
+        except Exception as exc:
+            log.warning("DELFI connector fetch failed (%s); falling back to %s", exc, gtfs_rt_url)
+
+    if raw_bytes is None:
+        req = urllib.request.Request(
+            gtfs_rt_url,
+            method="GET",
+            headers={
+                "User-Agent": "rtrp-inference-daemon/1.0",
+                "Accept-Encoding": "gzip",
+            },
+        )
+        host = (urlparse(gtfs_rt_url).hostname or "").lower()
+        is_loopback = host in ("127.0.0.1", "localhost", "::1")
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if is_loopback
+            else urllib.request.build_opener()
+        )
+        try:
+            with opener.open(req, timeout=timeout_sec) as resp:
+                status = int(resp.getcode() or 200)
+                if not (200 <= status < 300):
+                    log.warning("GTFS-RT fetch %s returned HTTP %s", gtfs_rt_url, status)
+                    return False
+                body = resp.read()
+                enc = (resp.headers.get("Content-Encoding") or "").lower()
+                if "gzip" in enc or body[:2] == b"\x1f\x8b":
+                    try:
+                        body = _gzip.decompress(body)
+                    except OSError:
+                        pass
+                raw_bytes = body
+        except Exception as exc:
+            log.warning("GTFS-RT fetch %s failed (falling back to cached feed): %s", gtfs_rt_url, exc)
+            return False
 
     if not raw_bytes:
-        log.warning("GTFS-RT fetch %s returned empty body (falling back to cached feed)", gtfs_rt_url)
+        log.warning("GTFS-RT fetch %s returned empty body (falling back to cached feed)", used_source)
         return False
 
     try:
         decode_gtfs_rt_pb(raw_bytes, valid_raw_trip_ids=set())
     except Exception as exc:
-        log.warning("Downloaded GTFS-RT from %s failed protobuf validation: %s", gtfs_rt_url, exc)
+        log.warning("Downloaded GTFS-RT from %s failed protobuf validation: %s", used_source, exc)
         return False
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -8751,7 +8945,7 @@ def fetch_gtfs_rt_to_path(
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, target_path)
-        log.info("Refreshed GTFS-RT %s (%.1f KiB from %s)", target_path, len(raw_bytes) / 1024.0, gtfs_rt_url)
+        log.info("Refreshed GTFS-RT %s (%.1f KiB from %s)", target_path, len(raw_bytes) / 1024.0, used_source)
         return True
     except Exception as exc:
         log.warning("Atomic write of GTFS-RT %s failed: %s", target_path, exc)
@@ -9748,7 +9942,6 @@ def run_inference_cycle(
     now_min = dt_berlin.hour * 60 + dt_berlin.minute + dt_berlin.second / 60.0
     is_weekend = 1 if service_date.weekday() >= 5 else 0
     snapshot_ts = int(dt_utc.timestamp())
-    horizon_end_ts = snapshot_ts + int(horizon_min) * 60
 
     win_lo = now_min - float(lookback_min)
     win_hi = now_min + float(horizon_min)
@@ -9756,6 +9949,7 @@ def run_inference_cycle(
     need_prev_day = (now_min < 240.0) or (win_lo < 240.0)
 
     # 1. Load GTFS active day schedule (cached across polls; include D-1 when near/past midnight for calibration settlement)
+    t_stage_gtfs = time.time()
     import inspect as _inspect
 
     _el_params = _inspect.signature(gtfs_cache.ensure_loaded).parameters
@@ -9770,6 +9964,7 @@ def run_inference_cycle(
         )
     else:
         trips = gtfs_cache.ensure_loaded(service_date, need_next_day=need_next_day)
+    gtfs_load_s = time.time() - t_stage_gtfs
     active_raw_tids = {t.raw_trip_id for t in trips if t.service_day_offset <= 0}
     extra_dates: set[str] = set()
     if need_prev_day:
@@ -9778,6 +9973,7 @@ def run_inference_cycle(
         extra_dates.add(next_yyyymmdd)
 
     # 2. Refresh (if stale & managed) and decode live GTFS-RT feed (graceful fallback if missing/corrupt)
+    t_stage_rt = time.time()
     if refresh_gtfs_rt:
         rt_file = _ensure_fresh_gtfs_rt(
             gtfs_rt_path=gtfs_rt_path,
@@ -9810,6 +10006,23 @@ def run_inference_cycle(
             rt_feed = None
     else:
         log.info("No realtime-free.pb found; running schedule + prior/ML inference without GTFS-RT overlay")
+    rt_fetch_decode_s = time.time() - t_stage_rt
+
+    # Stamp RTRP honestly with the decoded PB header.timestamp (when sane); keep cycle_start_ts for causal ages.
+    pb_feed_ts: int | None = (
+        int(rt_feed.timestamp)
+        if (rt_feed is not None and rt_feed.timestamp is not None and int(rt_feed.timestamp) >= 1_000_000_000)
+        else None
+    )
+    cycle_start_ts = snapshot_ts
+    rtrp_snapshot_ts = (
+        pb_feed_ts
+        if (pb_feed_ts is not None and pb_feed_ts <= cycle_start_ts + 300)
+        else cycle_start_ts
+    )
+    rtrp_horizon_end_ts = rtrp_snapshot_ts + int(horizon_min) * 60
+
+    t_stage_cand = time.time()
 
     rt_updates = rt_feed.updates_by_raw_trip if rt_feed is not None else {}
     rt_updates_by_dt = rt_feed.updates_by_date_trip if rt_feed is not None else {}
@@ -10060,9 +10273,11 @@ def run_inference_cycle(
                 now_ts=snapshot_ts,
                 openboards_poller=(state.openboards_poller if enable_openboards else None),
             )
-        write_info = write_rtrp_snapshot(out_path, snapshot_ts, horizon_end_ts, [])
+        write_info = write_rtrp_snapshot(out_path, rtrp_snapshot_ts, rtrp_horizon_end_ts, [])
         return {
             **write_info,
+            "pb_feed_ts": pb_feed_ts,
+            "cycle_start_ts": cycle_start_ts,
             "active_tier": model_engine.active_tier,
             "matched_rt_trips": matched_rt_trips,
             "ob_backfill_cnt": 0,
@@ -10119,6 +10334,8 @@ def run_inference_cycle(
         eva_tn_win = {}
         online_calib_params = None
 
+    candidates_s = time.time() - t_stage_cand
+    t_stage_ext = time.time()
     if enable_db_fchg and state.fchg_poller is not None:
         state.fchg_poller.poll_due_hubs(ref_stores.top_hub_evas, snapshot_ts)
     if enable_strecken_info and state.strecken_poller is not None:
@@ -10151,6 +10368,8 @@ def run_inference_cycle(
     hour_epoch_utc = int(dt_utc.timestamp() // 3600) * 3600
 
     # 4. Vectorized Causal v2 Feature Extraction
+    external_poll_s = time.time() - t_stage_ext
+    t_stage_feat = time.time()
     d_ris = np.zeros(n_ev, dtype=np.float32)
     d_obs_upstream = np.full(n_ev, np.nan, dtype=np.float32)
     d_obs_arr_last = np.full(n_ev, np.nan, dtype=np.float32)
@@ -11657,6 +11876,7 @@ def run_inference_cycle(
     }
 
     # 5. Predict 20-bin PMF + p_cancel via highest available model tier
+    features_s = time.time() - t_stage_feat
     t_inf = time.time()
     pmf_20, p_cancel = model_engine.predict(
         feature_dict,
@@ -11925,6 +12145,7 @@ def run_inference_cycle(
             lst.append(rec)
 
     # 8. Atomic write (supports both RTRP v1 discrete 20-bin and RTRP v2 continuous Hurdle-MoLN)
+    t_stage_write = time.time()
     if int(rtrp_version) == RTRP_VERSION_V2:
         native_m10 = (
             model_engine._last_gnn_out.get("seq_moln_10")
@@ -11980,8 +12201,8 @@ def run_inference_cycle(
             trips_v2_map.setdefault(trip.internal_id, []).append(v2_rec)
         write_info = write_rtrp_v2_snapshot(
             out_path,
-            snapshot_ts,
-            horizon_end_ts,
+            rtrp_snapshot_ts,
+            rtrp_horizon_end_ts,
             trips_v2_map,
             header_flags=(int(model_engine.copula_nu) & 0xFF),
             moln_shift_m1=True,
@@ -11989,20 +12210,37 @@ def run_inference_cycle(
     else:
         write_info = write_rtrp_snapshot(
             out_path,
-            snapshot_ts,
-            horizon_end_ts,
+            rtrp_snapshot_ts,
+            rtrp_horizon_end_ts,
             trips_map,
             header_flags=(int(model_engine.copula_nu) & 0xFF),
         )
+    write_rtrp_s = time.time() - t_stage_write
 
     # 9. Optional HTTP hot-reload
+    t_stage_reload = time.time()
     reload_info = None
     if reload_url:
         ok, status, body = trigger_reload_snapshot(reload_url, timeout_sec=reload_timeout)
         reload_info = {"url": reload_url, "ok": ok, "status": status, "body": body}
+    reload_s = time.time() - t_stage_reload
+    total_s = time.time() - t_cycle
 
+    stage_seconds = {
+        "gtfs_load_s": round(gtfs_load_s, 3),
+        "rt_fetch_decode_s": round(rt_fetch_decode_s, 3),
+        "candidates_s": round(candidates_s, 3),
+        "external_poll_s": round(external_poll_s, 3),
+        "features_s": round(features_s, 3),
+        "inference_s": round(inf_sec, 3),
+        "write_rtrp_s": round(write_rtrp_s, 3),
+        "reload_s": round(reload_s, 3),
+        "total_s": round(total_s, 3),
+    }
     summary = {
         **write_info,
+        "pb_feed_ts": pb_feed_ts,
+        "cycle_start_ts": cycle_start_ts,
         "service_date_berlin": service_date.isoformat(),
         "schema_version": model_engine.schema_version,
         "copula_nu": model_engine.copula_nu,
@@ -12014,18 +12252,29 @@ def run_inference_cycle(
         "mean_pred_delay_min": round(float(np.mean(pmf_20 @ RTRP_BIN_CENTERS_NP)), 3),
         "mean_p_cancel": round(float(np.mean(p_cancel)), 5),
         "inference_seconds": round(inf_sec, 3),
-        "elapsed_seconds": round(time.time() - t_cycle, 3),
+        "elapsed_seconds": round(total_s, 3),
+        "stage_seconds": stage_seconds,
         "reload": reload_info,
     }
     log.info(
-        "Wrote RTRP snapshot %s (%d trips, %d events, %.1f KiB, tier=%s, inf=%.2fs, total=%.2fs, ob_bf=%d, ob_cause=%d, ob_plat=%d)",
+        "Wrote RTRP snapshot %s (%d trips, %d events, %.1f KiB, tier=%s, pb_ts=%s, "
+        "stages[gtfs=%.2fs rt=%.2fs cand=%.2fs ext=%.2fs feat=%.2fs inf=%.2fs write=%.2fs reload=%.2fs total=%.2fs], "
+        "ob_bf=%d, ob_cause=%d, ob_plat=%d)",
         out_path,
         summary["n_trips"],
         summary["n_events"],
         summary["bytes"] / 1024.0,
         summary["active_tier"],
-        summary["inference_seconds"],
-        summary["elapsed_seconds"],
+        pb_feed_ts,
+        gtfs_load_s,
+        rt_fetch_decode_s,
+        candidates_s,
+        external_poll_s,
+        features_s,
+        inf_sec,
+        write_rtrp_s,
+        reload_s,
+        total_s,
         ob_backfill_cnt,
         ob_cause_cnt,
         ob_plat_cnt,
@@ -12663,6 +12912,12 @@ def main() -> None:
         help="Disable continuous writing of ob40_*.json.zlib archive snapshots to data/live/audit_vault",
     )
     parser.add_argument(
+        "--promote-ob-real-upstream",
+        action="store_true",
+        default=False,
+        help="Promote fresh OpenBoards REAL upstream stop observations when GTFS-RT lacks upstream obs",
+    )
+    parser.add_argument(
         "--reload-url",
         type=str,
         default=None,
@@ -12801,6 +13056,7 @@ def main() -> None:
                 enable_shadow_ab=args.enable_shadow_ab,
                 rtrp_version=int(args.rtrp_version),
                 openboards_archive_dir=ob_archive_dir,
+                promote_ob_real_upstream=bool(args.promote_ob_real_upstream),
             )
             print(json.dumps(res, indent=2), flush=True)
         finally:
@@ -12849,6 +13105,7 @@ def main() -> None:
                     enable_shadow_ab=args.enable_shadow_ab,
                     rtrp_version=int(args.rtrp_version),
                     openboards_archive_dir=ob_archive_dir,
+                    promote_ob_real_upstream=bool(args.promote_ob_real_upstream),
                 )
             except Exception:
                 log.exception("Inference cycle failed; will retry on next interval")
