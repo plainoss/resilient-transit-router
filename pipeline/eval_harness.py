@@ -32,7 +32,10 @@ import duckdb
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
-import xgboost as xgb
+try:
+    import xgboost as xgb
+except ImportError:
+    xgb = None  # type: ignore[assignment]
 from scipy.special import ndtr, ndtri
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1427,6 +1430,8 @@ def train_or_load_bv_xgb(
     force_retrain: bool = False,
 ) -> tuple[xgb.XGBClassifier, dict[str, list[str]], dict[str, Any]]:
     """Train or load faithful Bahn-Vorhersage 34-class XGBClassifier on snapshots_train + snapshots_val."""
+    if xgb is None:
+        raise ImportError("xgboost is required for train_or_load_bv_xgb")
     if not force_retrain and CACHE_BV_MODEL.exists() and CACHE_BV_META.exists():
         clf = xgb.XGBClassifier()
         clf.load_model(str(CACHE_BV_MODEL))

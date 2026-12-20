@@ -46,8 +46,14 @@ import lightgbm as lgb
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-import xgboost as xgb
-from catboost import CatBoostClassifier
+try:
+    import xgboost as xgb
+except ImportError:
+    xgb = None  # type: ignore[assignment]
+try:
+    from catboost import CatBoostClassifier
+except ImportError:
+    CatBoostClassifier = None  # type: ignore[assignment,misc]
 from scipy.optimize import minimize
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 
@@ -225,6 +231,8 @@ def _fit_catboost_safe(
     early_stopping_rounds: int | None = None,
     verbose: Any = False,
 ) -> CatBoostClassifier:
+    if CatBoostClassifier is None:
+        raise ImportError("catboost is required when training or evaluating CatBoost families")
     fit_kw: dict[str, Any] = {"verbose": verbose}
     if eval_set is not None:
         fit_kw["eval_set"] = eval_set
@@ -516,8 +524,10 @@ def _lgb_time_cap_cb(max_seconds: float | None, eval_name: str = "val") -> Any:
     return _cb
 
 
-class _XgbTimeCapCallback(xgb.callback.TrainingCallback):
+class _XgbTimeCapCallback(xgb.callback.TrainingCallback if xgb is not None else object):
     def __init__(self, max_seconds: float | None) -> None:
+        if xgb is None:
+            raise ImportError("xgboost is required when training or evaluating XGBoost families")
         super().__init__()
         self.max_seconds = max_seconds
         self.t0 = time.time()

@@ -121,12 +121,13 @@ def evaluate_readiness(
     }
     ready = all(c["ok"] for c in checks.values())
 
+    gens_arg = "v5,v6,v7" if (ROOT / "data" / "processed" / "models_v7" / "iter9_ens" / "ensemble_config.json").exists() else "v5,v6"
     cmd = [
         sys.executable,
         "-u",
         str(ROOT / "pipeline" / "eval_live_vault_ab.py"),
         "--gens",
-        "v5,v6",
+        gens_arg,
         "--n-frames",
         "24",
         "--min-frame-id",

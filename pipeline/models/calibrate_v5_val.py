@@ -183,6 +183,13 @@ def tune_rv_temperature_val(
     }
 
 
+def _should_replace_cancel_stacker(existing_val_brier: float | None, new_val_brier: float) -> bool:
+    """Only replace an existing cancel stacker when the candidate strictly improves Val OOF Brier."""
+    if existing_val_brier is None or not np.isfinite(existing_val_brier):
+        return True
+    return float(new_val_brier) < float(existing_val_brier)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--models-dir", type=Path, default=ROOT / "data" / "processed" / "models_v5")
@@ -211,10 +218,20 @@ def main() -> None:
 
     print(f"[calib_v5_val] Loaded Val n={len(val_df):,} on device={device}", flush=True)
 
-    # 1. Non-negative cancel stacker strictly on Val GroupKFold
+    # 1. Non-negative cancel stacker strictly on Val GroupKFold (guarded against Val Brier regression)
     can_fit = fit_nonneg_cancel_stacker_val(args.models_dir, y_can, dates, seed=args.seed)
     val_pcan_new = can_fit.pop("oof_p")
-    print(f"[calib_v5_val] NN cancel stacker: {json.dumps({k: v for k, v in can_fit.items() if k != 'calibrator'})}", flush=True)
+    existing_val_cl_p = ens_dir / "preds" / "val_cancel_logits.npy"
+    existing_val_brier: float | None = None
+    existing_val_pcan: np.ndarray | None = None
+    if existing_val_cl_p.exists():
+        existing_val_pcan = expit(np.load(existing_val_cl_p).astype(np.float64))
+        existing_val_brier = round(float(brier_score_loss(y_can, existing_val_pcan)), 6)
+    replace_cancel = _should_replace_cancel_stacker(existing_val_brier, float(can_fit["val_oof_brier"]))
+    val_pcan_used = val_pcan_new if replace_cancel or existing_val_pcan is None else existing_val_pcan
+    can_fit["existing_val_oof_brier"] = existing_val_brier
+    can_fit["replaced_cancel_stacker"] = replace_cancel
+    print(f"[calib_v5_val] NN cancel stacker (replace={replace_cancel}, existing_val_brier={existing_val_brier}): {json.dumps({k: v for k, v in can_fit.items() if k != 'calibrator'})}", flush=True)
 
     # 2. RV temperature strictly on Val GroupKFold
     val_dl_ens = np.load(ens_dir / "preds" / "val_delay_logits.npy", mmap_mode="r")
@@ -241,7 +258,7 @@ def main() -> None:
     pmf_uniq = _logits_to_pmf(dl_uniq, 1.0)
     if abs(t_rv - 1.0) > 1e-6:
         pmf_uniq[is_rv_uniq] = _logits_to_pmf(dl_uniq[is_rv_uniq], t_rv)
-    pcan_uniq = val_pcan_new[uniq_idx]
+    pcan_uniq = val_pcan_used[uniq_idx]
     reg_uniq = is_rv_uniq.astype(np.int8)
     pair_dates = dates[u]
 
@@ -297,12 +314,16 @@ def main() -> None:
         pmf_a[reg_a == 1] = _logits_to_pmf(dl_a[reg_a == 1], t_rv)
         pmf_b[reg_b == 1] = _logits_to_pmf(dl_b[reg_b == 1], t_rv)
 
-    w_can = np.asarray(can_fit["weights"], dtype=np.float64)
-    b_can = float(can_fit["intercept"])
-    Xa_can = np.column_stack([np.clip(np.load(args.models_dir / c / "preds" / "transfers_test_A_cancel_logits.npy").astype(np.float64), -15, 15) for c in CANCEL_COMPS])
-    Xb_can = np.column_stack([np.clip(np.load(args.models_dir / c / "preds" / "transfers_test_B_cancel_logits.npy").astype(np.float64), -15, 15) for c in CANCEL_COMPS])
-    pcan_a = expit(Xa_can @ w_can + b_can)
-    pcan_b = expit(Xb_can @ w_can + b_can)
+    if replace_cancel:
+        w_can = np.asarray(can_fit["weights"], dtype=np.float64)
+        b_can = float(can_fit["intercept"])
+        Xa_can = np.column_stack([np.clip(np.load(args.models_dir / c / "preds" / "transfers_test_A_cancel_logits.npy").astype(np.float64), -15, 15) for c in CANCEL_COMPS])
+        Xb_can = np.column_stack([np.clip(np.load(args.models_dir / c / "preds" / "transfers_test_B_cancel_logits.npy").astype(np.float64), -15, 15) for c in CANCEL_COMPS])
+        pcan_a = expit(Xa_can @ w_can + b_can)
+        pcan_b = expit(Xb_can @ w_can + b_can)
+    else:
+        pcan_a = expit(np.load(ens_dir / "preds" / "transfers_test_A_cancel_logits.npy").astype(np.float64))
+        pcan_b = expit(np.load(ens_dir / "preds" / "transfers_test_B_cancel_logits.npy").astype(np.float64))
 
     La_te = np.load(args.models_dir / best_src / "preds" / "transfers_test_A_factor_L.npy").astype(np.float32)
     Lb_te = np.load(args.models_dir / best_src / "preds" / "transfers_test_B_factor_L.npy").astype(np.float32)
@@ -330,6 +351,8 @@ def main() -> None:
     # Also read-only check on snapshots_test cancel Brier/LogLoss
     te_df = pq.read_table(args.snap_dir / "snapshots_test.parquet", columns=["y_canceled", "has_obs_upstream", "is_canceled_ris"]).to_pandas()
     yt_can = te_df["y_canceled"].to_numpy(dtype=np.float64)
+    w_can = np.asarray(can_fit["weights"], dtype=np.float64)
+    b_can = float(can_fit["intercept"])
     Xte_can = np.column_stack([np.clip(np.load(args.models_dir / c / "preds" / "test_cancel_logits.npy").astype(np.float64), -15, 15) for c in CANCEL_COMPS])
     pte_new = expit(Xte_can @ w_can + b_can)
     pte_old = expit(np.load(ens_dir / "preds" / "test_cancel_logits.npy").astype(np.float64))
@@ -368,31 +391,39 @@ def main() -> None:
             "w_iter9": 1.0 if best_src == "iter9" else 0.0,
             "w_seq_gnn": 1.0 if best_src == "seq_gnn" else 0.0,
         }
-        cfg["cancel_stacker"] = {
-            "cv_mode": can_fit["cv_mode"],
-            "method": "nn_logit_pool",
-            "selected_feature_set": "nn_logits_all",
-            "include_regime": False,
-            "active_components": list(CANCEL_COMPS),
-            "calibrator_method": "raw",
-            "intercept": can_fit["intercept"],
-            "coefficients": {nm: w for nm, w in zip(CANCEL_COMPS, can_fit["weights"])},
-        }
+        if replace_cancel:
+            cfg["cancel_stacker"] = {
+                "cv_mode": can_fit["cv_mode"],
+                "method": "nn_logit_pool",
+                "selected_feature_set": "nn_logits_all",
+                "include_regime": False,
+                "active_components": list(CANCEL_COMPS),
+                "calibrator_method": "raw",
+                "intercept": can_fit["intercept"],
+                "coefficients": {nm: w for nm, w in zip(CANCEL_COMPS, can_fit["weights"])},
+            }
         cfg_p.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
-        with (ens_dir / "cancel_stacker.pkl").open("wb") as f:
-            pickle.dump(
-                {
-                    "method": "nn_logit_pool",
-                    "active_components": list(CANCEL_COMPS),
-                    "weights": can_fit["weights"],
-                    "intercept": can_fit["intercept"],
-                    "include_obs_shift": False,
-                    "obs_upstream_logit_shift": 0.0,
-                    "calibrator_method": "raw",
-                    "calibrator": None,
-                },
-                f,
+        if replace_cancel:
+            with (ens_dir / "cancel_stacker.pkl").open("wb") as f:
+                pickle.dump(
+                    {
+                        "method": "nn_logit_pool",
+                        "active_components": list(CANCEL_COMPS),
+                        "weights": can_fit["weights"],
+                        "intercept": can_fit["intercept"],
+                        "include_obs_shift": False,
+                        "obs_upstream_logit_shift": 0.0,
+                        "calibrator_method": "raw",
+                        "calibrator": None,
+                    },
+                    f,
+                )
+        else:
+            print(
+                f"[calib_v5_val] Keeping existing cancel_stacker.pkl "
+                f"(existing_val_brier={existing_val_brier} <= new_val_brier={can_fit['val_oof_brier']})",
+                flush=True,
             )
 
         st_p = ens_dir / "student_t_copula_params.json"

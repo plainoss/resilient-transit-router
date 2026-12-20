@@ -48,8 +48,14 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-import xgboost as xgb
-from catboost import CatBoostClassifier
+try:
+    import xgboost as xgb
+except ImportError:
+    xgb = None  # type: ignore[assignment]
+try:
+    from catboost import CatBoostClassifier
+except ImportError:
+    CatBoostClassifier = None  # type: ignore[assignment,misc]
 from scipy.optimize import minimize
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
@@ -217,6 +223,8 @@ def _fit_catboost_safe(
     verbose: Any = None,
 ) -> CatBoostClassifier:
     """Fit CatBoostClassifier on GPU when enabled, cleanly falling back to CPU on unsupported configs."""
+    if CatBoostClassifier is None:
+        raise ImportError("catboost is required when training or evaluating CatBoost families")
     fit_kw: dict[str, Any] = {}
     if sample_weight is not None:
         fit_kw["sample_weight"] = sample_weight
@@ -426,8 +434,10 @@ def _lgb_time_cap_cb(max_seconds: float | None, eval_name: str = "val") -> Any:
     return _cb
 
 
-class _XgbTimeCapCallback(xgb.callback.TrainingCallback):
+class _XgbTimeCapCallback(xgb.callback.TrainingCallback if xgb is not None else object):
     def __init__(self, max_seconds: float | None) -> None:
+        if xgb is None:
+            raise ImportError("xgboost is required when training or evaluating XGBoost families")
         super().__init__()
         self.max_seconds = max_seconds
         self.t0 = time.time()
