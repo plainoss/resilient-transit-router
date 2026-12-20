@@ -1750,13 +1750,16 @@ def _balance_and_normalize_train(
         pf = pq.ParquetFile(tmp_raw_path)
         pq.write_table(pf.read().slice(0, 0), out_path, compression="zstd", compression_level=3)
     else:
+        col_names = set(pq.ParquetFile(src_for_norm).schema_arrow.names)
+        order_cols = [c for c in ("service_date", "t_now_utc") if c in col_names]
+        order_clause = f"ORDER BY {', '.join(order_cols)}" if order_cols else ""
         con.execute(
             f"""
             COPY (
                 SELECT * EXCLUDE (train_sample_weight),
                        CAST(train_sample_weight / {mean_w} AS FLOAT) AS train_sample_weight
                 FROM '{src_for_norm}'
-                ORDER BY service_date, t_now_utc
+                {order_clause}
             ) TO '{out_path}' (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 3)
             """
         )

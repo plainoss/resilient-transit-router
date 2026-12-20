@@ -43,6 +43,7 @@ MODELS_V3_DIR = ROOT / "data" / "processed" / "models_v3"
 MODELS_V4_DIR = ROOT / "data" / "processed" / "models_v4"
 MODELS_V5_DIR = ROOT / "data" / "processed" / "models_v5"
 MODELS_V6_DIR = ROOT / "data" / "processed" / "models_v6"
+MODELS_V7_DIR = ROOT / "data" / "processed" / "models_v7"
 
 AUDIT_DB_PATH = ROOT / "data" / "live" / "eval_audit.sqlite"
 RING_DB_PATH = ROOT / "data" / "live" / "ring_buffer.sqlite"
@@ -701,9 +702,15 @@ def _run_generation_replay(
 
     try:
         tier = engine.load()
-        is_v6 = bool(getattr(engine, "is_v6", False))
+        is_v7 = bool(getattr(engine, "is_v7", False))
+        is_v6 = is_v7 or bool(getattr(engine, "is_v6", False))
         is_v5 = is_v6 or (engine.schema_version == "5.0") or bool(engine.is_v5)
-        ref_stores.load(prefer_v2=(tier in ("iter9_ens", "iter8", "iter5")), prefer_v5=is_v5, prefer_v6=is_v6)
+        ref_stores.load(
+            prefer_v2=(tier in ("iter9_ens", "iter8", "iter5")),
+            prefer_v5=is_v5,
+            prefer_v6=is_v6,
+            prefer_v7=is_v7,
+        )
         meta = {
             "gen_name": gen_name,
             "models_dir": str(model_dir),
@@ -717,6 +724,7 @@ def _run_generation_replay(
             "is_v4": bool(engine.is_v4),
             "is_v5": bool(engine.is_v5),
             "is_v6": bool(getattr(engine, "is_v6", False)),
+            "is_v7": bool(getattr(engine, "is_v7", False)),
             "has_iter7": bool(engine.has_iter7),
             "has_iter9": bool(engine.has_iter9),
             "has_hurdle_moln": bool(engine.has_hurdle_moln),
@@ -1448,7 +1456,7 @@ def _score_payload_subprocess(payload_dir: Path, out_path: Path, n_boot: int, se
                     n_draws=2000,
                     seed=seed,
                 )
-                if sys_name in ("v5", "v6"):
+                if sys_name in ("v5", "v6", "v7"):
                     np.save(payload_dir / f"{sys_name}_tr_p_copula.npy", p_tr.astype(np.float64))
                     np.save(payload_dir / f"{sys_name}_tr_La.npy", La_tr.astype(np.float32))
                     np.save(payload_dir / f"{sys_name}_tr_Lb.npy", Lb_tr.astype(np.float32))
@@ -1503,6 +1511,11 @@ def _score_payload_subprocess(payload_dir: Path, out_path: Path, n_boot: int, se
 
     # Paired Cluster Bootstrap CIs (1,000 resamples by (service_date, trip_id))
     comparisons_all = [
+        ("v7_vs_v6", "v7", "v6"),
+        ("v7_vs_v5", "v7", "v5"),
+        ("v7_vs_v4", "v7", "v4"),
+        ("v7_vs_v3", "v7", "v3"),
+        ("v7_vs_db_ris_live", "v7", "db_ris_live"),
         ("v6_vs_v5", "v6", "v5"),
         ("v6_vs_v4", "v6", "v4"),
         ("v6_vs_v3", "v6", "v3"),
@@ -1512,7 +1525,7 @@ def _score_payload_subprocess(payload_dir: Path, out_path: Path, n_boot: int, se
         ("v4_vs_v3", "v4", "v3"),
         ("v5_vs_db_ris_live", "v5", "db_ris_live"),
     ]
-    for g_ab in ("v5", "v6", "v4", "v3"):
+    for g_ab in ("v5", "v6", "v7", "v4", "v3"):
         comparisons_all.append((f"{g_ab}_ob_on_vs_off", f"{g_ab}_ob_on", f"{g_ab}_ob_off"))
         comparisons_all.append((f"{g_ab}_zero_const_vs_base", f"{g_ab}_zero_const", f"{g_ab}_base"))
         comparisons_all.append((f"{g_ab}_zc_obreal_vs_base", f"{g_ab}_zc_obreal", f"{g_ab}_base"))
@@ -1603,8 +1616,8 @@ def _print_summary(report_path: Path) -> None:
     )
     print("-" * 136, flush=True)
     sys_order = [
-        s for s in ("v0_timetable", "db_ris_live", "v3", "v4", "v5", "v6") if s in d["marginals"]
-    ] + [s for s in d["marginals"] if s not in ("v0_timetable", "db_ris_live", "v3", "v4", "v5", "v6")]
+        s for s in ("v0_timetable", "db_ris_live", "v3", "v4", "v5", "v6", "v7") if s in d["marginals"]
+    ] + [s for s in d["marginals"] if s not in ("v0_timetable", "db_ris_live", "v3", "v4", "v5", "v6", "v7")]
     for sys_name in sys_order:
         m = d["marginals"][sys_name]["overall"]
         mfv = d["marginals"][sys_name]["FV"]
@@ -1657,7 +1670,8 @@ def main() -> None:
     parser.add_argument("--promote-ob-real-upstream", action="store_true", help="Promote strictly upstream OpenBoards tt==REAL delays into d_obs_upstream")
     parser.add_argument("--parity-ab", action="store_true", help="Run v6 (or --gens) comparing baseline vs zero_const vs zero_const+ob_real_up")
     parser.add_argument("--include-v6", action="store_true", help="Also evaluate models_v6 alongside v3, v4, v5")
-    parser.add_argument("--gens", type=str, default=None, help="Comma-separated subset of generations to evaluate (e.g. v5,v6)")
+    parser.add_argument("--include-v7", action="store_true", help="Also evaluate models_v7 alongside v3, v4, v5")
+    parser.add_argument("--gens", type=str, default=None, help="Comma-separated subset of generations to evaluate (e.g. v5,v6,v7)")
     parser.add_argument("--score-only-dir", type=Path, default=None, help="Internal subprocess Torch scoring mode")
     args = parser.parse_args()
 
@@ -1691,7 +1705,13 @@ def main() -> None:
             )
         )
 
-        gen_dir_map = {"v3": MODELS_V3_DIR, "v4": MODELS_V4_DIR, "v5": MODELS_V5_DIR, "v6": MODELS_V6_DIR}
+        gen_dir_map = {
+            "v3": MODELS_V3_DIR,
+            "v4": MODELS_V4_DIR,
+            "v5": MODELS_V5_DIR,
+            "v6": MODELS_V6_DIR,
+            "v7": MODELS_V7_DIR,
+        }
         if args.gens:
             req_gens = [g.strip() for g in args.gens.split(",") if g.strip()]
             for g in req_gens:
@@ -1702,6 +1722,8 @@ def main() -> None:
             gens = [("v3", MODELS_V3_DIR), ("v4", MODELS_V4_DIR), ("v5", MODELS_V5_DIR)]
             if args.include_v6:
                 gens.append(("v6", MODELS_V6_DIR))
+            if args.include_v7:
+                gens.append(("v7", MODELS_V7_DIR))
         gen_names: list[str] = []
         gen_preds: dict[str, dict[tuple[int, str], tuple[np.ndarray, float, np.ndarray]]] = {}
         gen_meta: dict[str, dict[str, Any]] = {}
@@ -1867,7 +1889,7 @@ def main() -> None:
             "models": gen_meta,
             "dataset_coverage": {
                 "n_frames_evaluated": len(eval_indices),
-                **({f"n_{g}_raw": len(key_sets[g]) for g in ("v3", "v4", "v5", "v6") if g in key_sets}),
+                **({f"n_{g}_raw": len(key_sets[g]) for g in ("v3", "v4", "v5", "v6", "v7") if g in key_sets}),
                 "n_common_events": n_common,
                 "intersection_coverage_vs_max": round(cov_pct, 5),
                 "n_common_noncanceled": int(np.sum(y_can == 0)),
@@ -1903,7 +1925,7 @@ def main() -> None:
         sub_env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
         subprocess.run(cmd, env=sub_env, check=True)
         # Optional Tier-2 direct pairwise transfer-catch residual head evaluation (parent process, LightGBM-safe)
-        for gen_h, m_dir_h in (("v5", MODELS_V5_DIR), ("v6", MODELS_V6_DIR)):
+        for gen_h, m_dir_h in (("v5", MODELS_V5_DIR), ("v6", MODELS_V6_DIR), ("v7", MODELS_V7_DIR)):
             if gen_h not in gen_names:
                 continue
             tr_head_p = m_dir_h / "iter9_ens" / "transfer_residual_head.pkl"

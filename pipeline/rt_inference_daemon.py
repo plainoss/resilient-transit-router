@@ -71,23 +71,28 @@ MODELS_V3_DIR = PROC_DIR / "models_v3"
 MODELS_V4_DIR = PROC_DIR / "models_v4"
 MODELS_V5_DIR = PROC_DIR / "models_v5"
 MODELS_V6_DIR = PROC_DIR / "models_v6"
+MODELS_V7_DIR = PROC_DIR / "models_v7"
 BENCH_DIR = PROC_DIR / "benchmarks"
 SNAP_V6_DIR = PROC_DIR / "snapshots_v6"
+SNAP_V7_DIR = PROC_DIR / "snapshots_v7"
 FEAT_DIR = PROC_DIR / "features"
 FEAT_V2_DIR = PROC_DIR / "features_v2"
 FEAT_V3_DIR = PROC_DIR / "features_v3"
 FEAT_V4_DIR = PROC_DIR / "features_v4"
 FEAT_V5_DIR = PROC_DIR / "features_v5"
 FEAT_V6_DIR = PROC_DIR / "features_v6"
+FEAT_V7_DIR = PROC_DIR / "features_v7"
 GNN_CACHE_V2_DIR = PROC_DIR / "gnn_cache_v2"
 GNN_CACHE_V3_DIR = PROC_DIR / "gnn_cache_v3"
 GNN_CACHE_V4_DIR = PROC_DIR / "gnn_cache_v4"
 GNN_CACHE_V5_DIR = PROC_DIR / "gnn_cache_v5"
 GNN_CACHE_V6_DIR = PROC_DIR / "gnn_cache_v6"
+GNN_CACHE_V7_DIR = PROC_DIR / "gnn_cache_v7"
 DEFAULT_TL2CGEN_DIR = PROC_DIR / "tl2cgen_cache"
 DEFAULT_TL2CGEN_V4_DIR = PROC_DIR / "tl2cgen_cache_v4"
 DEFAULT_TL2CGEN_V5_DIR = PROC_DIR / "tl2cgen_cache_v5"
 DEFAULT_TL2CGEN_V6_DIR = PROC_DIR / "tl2cgen_cache_v6"
+DEFAULT_TL2CGEN_V7_DIR = PROC_DIR / "tl2cgen_cache_v7"
 
 DEFAULT_OUT_PATH = LIVE_DIR / "live_snapshot.rtrp"
 DEFAULT_RING_DB_PATH = LIVE_DIR / "rolling_anomaly_v3.sqlite"
@@ -4183,8 +4188,15 @@ class ReferenceStores:
         self._loaded_prefer_v2: bool | None = None
         self._loaded_prefer_v5: bool | None = None
         self._loaded_prefer_v6: bool | None = None
+        self._loaded_prefer_v7: bool | None = None
 
-    def load(self, prefer_v2: bool = True, prefer_v5: bool = False, prefer_v6: bool = False) -> None:
+    def load(
+        self,
+        prefer_v2: bool = True,
+        prefer_v5: bool = False,
+        prefer_v6: bool = False,
+        prefer_v7: bool = False,
+    ) -> None:
         if (
             self._loaded
             and (
@@ -4192,6 +4204,7 @@ class ReferenceStores:
                     self._loaded_prefer_v2 == prefer_v2
                     and self._loaded_prefer_v5 == prefer_v5
                     and self._loaded_prefer_v6 == prefer_v6
+                    and self._loaded_prefer_v7 == prefer_v7
                 )
                 or self._eb_explicit
             )
@@ -4202,15 +4215,19 @@ class ReferenceStores:
         self._loaded_prefer_v2 = prefer_v2
         self._loaded_prefer_v5 = prefer_v5
         self._loaded_prefer_v6 = prefer_v6
+        self._loaded_prefer_v7 = prefer_v7
 
         if not self._eb_explicit:
+            eb_v7 = SNAP_V7_DIR / "poc_eb_causal_v7.json"
             eb_v6 = SNAP_V6_DIR / "poc_eb_causal_v6.json"
             eb_v5 = BENCH_DIR / "poc_eb_causal_v5.json"
             eb_v2 = BENCH_DIR / "poc_eb_causal_v2.json"
             eb_v1 = BENCH_DIR / "poc_eb_causal.json"
-            if prefer_v6 and eb_v6.exists():
+            if prefer_v7 and eb_v7.exists():
+                target_eb = eb_v7
+            elif (prefer_v6 or prefer_v7) and eb_v6.exists():
                 target_eb = eb_v6
-            elif (prefer_v5 or prefer_v6) and eb_v5.exists():
+            elif (prefer_v5 or prefer_v6 or prefer_v7) and eb_v5.exists():
                 target_eb = eb_v5
             elif prefer_v2 and eb_v2.exists():
                 target_eb = eb_v2
@@ -4221,15 +4238,18 @@ class ReferenceStores:
                 self._eb_cache.clear()
             self.eb_path = target_eb
         if not self._manifest_explicit:
+            mf_v7 = FEAT_V7_DIR / "feature_manifest_v5.json"
             mf_v6 = FEAT_V6_DIR / "feature_manifest_v5.json"
             mf_v5 = FEAT_V5_DIR / "feature_manifest_v5.json"
             mf_v4 = FEAT_V4_DIR / "feature_manifest_v4.json"
             mf_v3 = FEAT_V3_DIR / "feature_manifest_v3.json"
             mf_v2 = FEAT_V2_DIR / "feature_manifest_v2.json"
             mf_v1 = FEAT_DIR / "feature_manifest.json"
-            if prefer_v6 and mf_v6.exists():
+            if prefer_v7 and mf_v7.exists():
+                self.manifest_path = mf_v7
+            elif (prefer_v6 or prefer_v7) and mf_v6.exists():
                 self.manifest_path = mf_v6
-            elif (prefer_v5 or prefer_v6) and mf_v5.exists():
+            elif (prefer_v5 or prefer_v6 or prefer_v7) and mf_v5.exists():
                 self.manifest_path = mf_v5
             elif prefer_v2 and mf_v4.exists():
                 self.manifest_path = mf_v4
@@ -6824,7 +6844,14 @@ class _SeqGnnTier:
 
             # Load val-calibrated alpha_cancel from version-matching benchmarks*/seq_gnn_results.json if available
             p_name = self.model_dir.parent.name
-            if p_name == "models_v6":
+            if p_name == "models_v7":
+                res_cands = (
+                    self.model_dir.parent.parent / "benchmarks_v7" / "seq_gnn_results.json",
+                    self.model_dir.parent.parent / "benchmarks_v6" / "seq_gnn_results.json",
+                    self.model_dir.parent.parent / "benchmarks_v5" / "seq_gnn_results.json",
+                    self.model_dir.parent.parent / "benchmarks" / "seq_gnn_results.json",
+                )
+            elif p_name == "models_v6":
                 res_cands = (
                     self.model_dir.parent.parent / "benchmarks_v6" / "seq_gnn_results.json",
                     self.model_dir.parent.parent / "benchmarks_v5" / "seq_gnn_results.json",
@@ -7452,6 +7479,8 @@ class LiveModelEngine:
         self.n_threads = n_threads
         if scaler_path is not None:
             self.scaler_path = scaler_path
+        elif models_dir == MODELS_V7_DIR or models_dir.name == "models_v7":
+            self.scaler_path = GNN_CACHE_V7_DIR / "scaler_stats.pt"
         elif models_dir == MODELS_V6_DIR or models_dir.name == "models_v6":
             self.scaler_path = GNN_CACHE_V6_DIR / "scaler_stats.pt"
         elif models_dir == MODELS_V5_DIR or models_dir.name == "models_v5":
@@ -7463,8 +7492,14 @@ class LiveModelEngine:
         else:
             self.scaler_path = GNN_CACHE_V2_DIR / "scaler_stats.pt"
         self.active_tier: str = "eb_fallback"
+        self.is_v7: bool = bool(
+            models_dir == MODELS_V7_DIR
+            or models_dir.name == "models_v7"
+            or self.scaler_path.parent.name == "gnn_cache_v7"
+        )
         self.is_v6: bool = bool(
-            models_dir == MODELS_V6_DIR
+            self.is_v7
+            or models_dir == MODELS_V6_DIR
             or models_dir.name == "models_v6"
             or self.scaler_path.parent.name == "gnn_cache_v6"
         )
@@ -7536,8 +7571,16 @@ class LiveModelEngine:
         gbdt_threads = max(1, int(self.n_threads))
 
         # Check whether Exp 1 v2 + v3 blend is configured and needs v2 artifacts
+        is_v7_dir = (
+            self.is_v7
+            or self.models_dir == MODELS_V7_DIR
+            or self.models_dir.name == "models_v7"
+            or self.scaler_path.parent.name == "gnn_cache_v7"
+        )
+        self.is_v7 = bool(is_v7_dir)
         is_v6_dir = (
             self.is_v6
+            or is_v7_dir
             or self.models_dir == MODELS_V6_DIR
             or self.models_dir.name == "models_v6"
             or self.scaler_path.parent.name == "gnn_cache_v6"
@@ -7628,15 +7671,17 @@ class LiveModelEngine:
 
         # Load base v1/v2 tabular tiers in parent process (zero torch imports here)
         tl_cache_pref: Path | None = None
-        if is_v6_dir and (DEFAULT_TL2CGEN_V6_DIR / "tl2cgen_manifest.json").exists():
+        if is_v7_dir and (DEFAULT_TL2CGEN_V7_DIR / "tl2cgen_manifest.json").exists():
+            tl_cache_pref = DEFAULT_TL2CGEN_V7_DIR
+        elif is_v6_dir and (DEFAULT_TL2CGEN_V6_DIR / "tl2cgen_manifest.json").exists():
             tl_cache_pref = DEFAULT_TL2CGEN_V6_DIR
         elif is_v5_dir and (DEFAULT_TL2CGEN_V5_DIR / "tl2cgen_manifest.json").exists():
             tl_cache_pref = DEFAULT_TL2CGEN_V5_DIR
         elif is_v4_dir and (DEFAULT_TL2CGEN_V4_DIR / "tl2cgen_manifest.json").exists():
             tl_cache_pref = DEFAULT_TL2CGEN_V4_DIR
         tl_manifest = _load_tl2cgen_manifest(cache_dir=tl_cache_pref)
-        if is_v5_dir and tl_cache_pref in (DEFAULT_TL2CGEN_V6_DIR, DEFAULT_TL2CGEN_V5_DIR):
-            for extra_cache in (DEFAULT_TL2CGEN_V5_DIR, DEFAULT_TL2CGEN_V4_DIR, DEFAULT_TL2CGEN_DIR):
+        if is_v5_dir and tl_cache_pref in (DEFAULT_TL2CGEN_V7_DIR, DEFAULT_TL2CGEN_V6_DIR, DEFAULT_TL2CGEN_V5_DIR):
+            for extra_cache in (DEFAULT_TL2CGEN_V6_DIR, DEFAULT_TL2CGEN_V5_DIR, DEFAULT_TL2CGEN_V4_DIR, DEFAULT_TL2CGEN_DIR):
                 if extra_cache != tl_cache_pref and (extra_cache / "tl2cgen_manifest.json").exists():
                     for sp_k, sp_v in _load_tl2cgen_manifest(cache_dir=extra_cache).items():
                         tl_manifest.setdefault(sp_k, sp_v)
@@ -9681,13 +9726,15 @@ def run_inference_cycle(
     """Run one complete live causal v2 inference + RTRP v1 snapshot + optional HTTP hot-reload cycle."""
     t_cycle = time.time()
     tier = model_engine.load()
-    is_v6 = bool(getattr(model_engine, "is_v6", False))
+    is_v7 = bool(getattr(model_engine, "is_v7", False))
+    is_v6 = is_v7 or bool(getattr(model_engine, "is_v6", False))
     is_v5 = is_v6 or (model_engine.schema_version == "5.0") or bool(getattr(model_engine, "is_v5", False))
     is_v4 = is_v5 or (model_engine.schema_version == "4.0") or model_engine.is_v4
     ref_stores.load(
         prefer_v2=(tier in ("iter9_ens", "iter8", "iter5")),
         prefer_v5=is_v5,
         prefer_v6=is_v6,
+        prefer_v7=is_v7,
     )
 
     dt_utc = now_utc or datetime.now(tz=timezone.utc)
@@ -12647,7 +12694,9 @@ def main() -> None:
 
     resolved_scaler_path = args.scaler_path
     if resolved_scaler_path is None:
-        if resolved_models_dir == MODELS_V6_DIR or resolved_models_dir.name == "models_v6":
+        if resolved_models_dir == MODELS_V7_DIR or resolved_models_dir.name == "models_v7":
+            resolved_scaler_path = GNN_CACHE_V7_DIR / "scaler_stats.pt"
+        elif resolved_models_dir == MODELS_V6_DIR or resolved_models_dir.name == "models_v6":
             resolved_scaler_path = GNN_CACHE_V6_DIR / "scaler_stats.pt"
         elif resolved_models_dir == MODELS_V5_DIR or resolved_models_dir.name == "models_v5":
             resolved_scaler_path = GNN_CACHE_V5_DIR / "scaler_stats.pt"
