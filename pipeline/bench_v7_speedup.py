@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import gc
+import hashlib
 import json
 import math
 import os
@@ -1107,6 +1108,10 @@ def main() -> None:
             bvn = mb["base_variant"]
             if bvn not in req:
                 assert len(zb[f"{bvn}_pmf"]) == n_common, f"Baseline length mismatch: {len(zb[f'{bvn}_pmf'])} != {n_common}"
+                cur_digest = hashlib.sha256("\n".join(f"{f}|{r}" for f, r in common_keys).encode("utf-8")).hexdigest()[:16]
+                saved_digest = mb.get("meta", {}).get("common_keys_sha256_16")
+                if saved_digest is not None:
+                    assert cur_digest == saved_digest, f"Baseline key digest mismatch: {cur_digest} != {saved_digest}"
                 npz_kwargs[f"{bvn}_pmf"] = zb[f"{bvn}_pmf"]
                 npz_kwargs[f"{bvn}_pcan"] = zb[f"{bvn}_pcan"]
                 npz_kwargs[f"{bvn}_L"] = zb[f"{bvn}_L"]
@@ -1120,6 +1125,7 @@ def main() -> None:
         del var_preds
         gc.collect()
 
+        common_keys_sha = hashlib.sha256("\n".join(f"{f}|{r}" for f, r in common_keys).encode("utf-8")).hexdigest()[:16]
         score_dir = tmp_root / "score_payload_cur"
         score_dir.mkdir(parents=True, exist_ok=True)
         np.savez(score_dir / "score_payload.npz", **npz_kwargs)
@@ -1129,6 +1135,7 @@ def main() -> None:
                 "vault_total_frames": len(rows_sql),
                 "eval_frame_ids": [int(rows_sql[i][0]) for i in eval_indices],
                 "n_common_events": n_common,
+                "common_keys_sha256_16": common_keys_sha,
                 "n_transfers_evaluated": int(len(tr_data["caught"])),
                 "threads": args.threads,
             },
@@ -1162,7 +1169,7 @@ def main() -> None:
         for td in temp_model_dirs:
             shutil.rmtree(td, ignore_errors=True)
         if not args.keep_tmp:
-            shutil.rmtree(tmp_root / "score_payload", ignore_errors=True)
+            shutil.rmtree(tmp_root / "score_payload_cur", ignore_errors=True)
 
 
 if __name__ == "__main__":

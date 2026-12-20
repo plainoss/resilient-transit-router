@@ -4934,8 +4934,14 @@ def _load_tl2cgen_manifest(cache_dir: Path | None = None) -> dict[str, dict[str,
                 continue
             dp = entry.get("dylib_path")
             sp = entry.get("source_path")
-            if dp and sp and Path(dp).exists():
-                by_src[str(Path(sp).resolve())] = entry
+            if dp and sp:
+                dp_p = Path(dp) if Path(dp).is_absolute() else (ROOT / dp)
+                sp_p = Path(sp) if Path(sp).is_absolute() else (ROOT / sp)
+                if dp_p.exists():
+                    norm_entry = dict(entry)
+                    norm_entry["dylib_path"] = str(dp_p.resolve())
+                    norm_entry["source_path"] = str(sp_p.resolve())
+                    by_src[str(sp_p.resolve())] = norm_entry
         return by_src
     except Exception as exc:
         log.debug("Failed loading tl2cgen_manifest.json: %s", exc)
@@ -4955,7 +4961,8 @@ def _load_lgb_predictor(
                 import tl2cgen
 
                 dylib_p = Path(entry["dylib_path"])
-                eff_nt = max(1, int(n_threads))
+                req_nt = max(1, int(n_threads))
+                eff_nt = req_nt
                 raw_omp = os.environ.get("OMP_NUM_THREADS", "").strip()
                 if raw_omp:
                     try:
@@ -4964,6 +4971,18 @@ def _load_lgb_predictor(
                             eff_nt = min(eff_nt, omp_lim)
                     except ValueError:
                         pass
+                est_speedup = float(entry.get("speedup", 1.0)) * (eff_nt / float(req_nt))
+                if eff_nt < req_nt and est_speedup < 1.0:
+                    log.debug(
+                        "Skipping tl2cgen for %s under OMP_NUM_THREADS=%s (clamped %d->%d threads, est_speedup=%.2fx < 1.0x vs LightGBM C++ nt=%d)",
+                        txt_path.name,
+                        raw_omp,
+                        req_nt,
+                        eff_nt,
+                        est_speedup,
+                        req_nt,
+                    )
+                    raise RuntimeError("OMP_NUM_THREADS clamp makes tl2cgen slower than multi-threaded LightGBM C++")
                 pred = tl2cgen.Predictor(str(dylib_p), nthread=eff_nt)
                 out_cols = int(entry.get("n_classes", 1))
                 n_trees = entry.get("n_trees")

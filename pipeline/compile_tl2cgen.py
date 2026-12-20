@@ -190,7 +190,7 @@ def compile_and_verify_booster(
     n_classes = int(bst.num_model_per_iteration())
     if best_iter is not None and best_iter * n_classes < n_trees:
         return {
-            "source_path": str(txt_path),
+            "source_path": str(txt_path.resolve()),
             "sha256_16": sha16,
             "size_mb": round(size_mb, 3),
             "status": "skipped",
@@ -200,11 +200,22 @@ def compile_and_verify_booster(
 
     X = build_parity_batch(model_dir, n_feat=n_feat, n_rows=n_parity_rows)
 
-    # LightGBM baseline timing + reference output
-    _ = bst.predict(X[:64], raw_score=True, num_threads=n_threads, predict_disable_shape_check=True)
+    src_resolved = str(txt_path.resolve())
+    dylib_resolved = str(dylib_out.resolve())
+    # LightGBM baseline timing + reference output (use same effective thread count as tl2cgen for fair ratio)
+    eff_tl_threads = _effective_tl2cgen_nthread(n_threads)
+    if eff_tl_threads < max(1, int(n_threads)):
+        log.warning(
+            "OMP_NUM_THREADS=%s clamps tl2cgen threads from %d to %d; benchmarking LightGBM and tl2cgen at %d threads.",
+            os.environ.get("OMP_NUM_THREADS", ""),
+            max(1, int(n_threads)),
+            eff_tl_threads,
+            eff_tl_threads,
+        )
+    _ = bst.predict(X[:64], raw_score=True, num_threads=eff_tl_threads, predict_disable_shape_check=True)
     t_lgb0 = time.perf_counter()
     ref = np.asarray(
-        bst.predict(X, raw_score=True, num_threads=n_threads, predict_disable_shape_check=True),
+        bst.predict(X, raw_score=True, num_threads=eff_tl_threads, predict_disable_shape_check=True),
         dtype=np.float64,
     )
     t_lgb_ms = (time.perf_counter() - t_lgb0) * 1000.0
@@ -214,7 +225,7 @@ def compile_and_verify_booster(
         tl_model = treelite.frontend.load_lightgbm_model(str(txt_path))
     except Exception as exc:
         return {
-            "source_path": str(txt_path),
+            "source_path": src_resolved,
             "sha256_16": sha16,
             "size_mb": round(size_mb, 3),
             "status": "skipped",
@@ -268,7 +279,7 @@ def compile_and_verify_booster(
         if dylib_out.exists():
             dylib_out.unlink(missing_ok=True)
         return {
-            "source_path": str(txt_path),
+            "source_path": src_resolved,
             "sha256_16": sha16,
             "size_mb": round(size_mb, 3),
             "status": "skipped",
@@ -279,7 +290,6 @@ def compile_and_verify_booster(
 
     # Parity & latency check on compiled .dylib
     try:
-        eff_tl_threads = _effective_tl2cgen_nthread(n_threads)
         pred = tl2cgen.Predictor(str(dylib_out), nthread=eff_tl_threads)
         dm = tl2cgen.DMatrix(X, dtype="float32")
         _ = pred.predict(tl2cgen.DMatrix(X[:64], dtype="float32"), pred_margin=True)
@@ -296,8 +306,8 @@ def compile_and_verify_booster(
         else:
             status = "compiled"
         return {
-            "source_path": str(txt_path),
-            "dylib_path": str(dylib_out) if verified else None,
+            "source_path": src_resolved,
+            "dylib_path": dylib_resolved if verified else None,
             "sha256_16": sha16,
             "size_mb": round(size_mb, 3),
             "n_features": n_feat,
@@ -308,6 +318,7 @@ def compile_and_verify_booster(
             "lgb_ms": round(t_lgb_ms, 3),
             "tl2cgen_ms": round(t_tl_ms, 3),
             "speedup": round(speedup, 3),
+            "n_threads_bench": eff_tl_threads,
             "max_abs_diff": max_abs_diff,
             "mean_abs_diff": mean_abs_diff,
             "verified": verified,
@@ -317,7 +328,7 @@ def compile_and_verify_booster(
     except Exception as exc:
         dylib_out.unlink(missing_ok=True)
         return {
-            "source_path": str(txt_path),
+            "source_path": src_resolved,
             "sha256_16": sha16,
             "size_mb": round(size_mb, 3),
             "status": "skipped",
@@ -389,7 +400,7 @@ def compile_targets(
         if max_size_mb > 0.0 and size_mb > max_size_mb:
             log.info("Skipping %s (%.1f MiB > --max-size-mb %.1f MiB; fallback LightGBM C++)", rel_key, size_mb, max_size_mb)
             results[rel_key] = {
-                "source_path": str(txt_p),
+                "source_path": str(txt_p.resolve()),
                 "sha256_16": sha16,
                 "size_mb": round(size_mb, 3),
                 "status": "skipped_oversize",
