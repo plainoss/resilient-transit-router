@@ -606,17 +606,16 @@ export function ConnectionDetailRoute() {
                       <strong className={`hero-times ${it.is_canceled ? 'u-times-canceled' : ''}`}>
                         {it.is_canceled
                           ? `${fmtTime(it.dep_min)} → ${fmtTime(it.scheduled_arr_min)}`
-                          : `${fmtTime(itinEstDepMin(it))} → ${
-                              it.has_delayed_earlier_catch ? `~${fmtTime(itinEstArrMin(it))}` : fmtTime(itinEstArrMin(it))
-                            }`}
+                          : `${fmtTime(itinEstDepMin(it))} → ~${fmtTime(it.metrics.expected_arr_min)}`}
                       </strong>
                       <div className="hero-plan-dur">
                         {!it.is_canceled &&
-                        (itinEstDepMin(it) !== it.dep_min || itinEstArrMin(it) !== it.scheduled_arr_min)
+                        (itinEstDepMin(it) !== it.dep_min ||
+                          Math.round(it.metrics.expected_arr_min) !== it.scheduled_arr_min)
                           ? `sched ${fmtTime(it.dep_min)}–${fmtTime(it.scheduled_arr_min)} · ${fmtDur(
-                              Math.max(1, itinEstArrMin(it) - itinEstDepMin(it))
-                            )} est`
-                          : `${fmtDur(itinEffDur(it))} plan`}
+                              it.scheduled_duration_min ?? itinEffDur(it)
+                            )} plan`
+                          : `${fmtDur(it.scheduled_duration_min ?? itinEffDur(it))} plan`}
                       </div>
                     </div>
                     {!verdict && (
@@ -676,6 +675,11 @@ export function ConnectionDetailRoute() {
                   <div className="section-head">
                     <h4>Itinerary &amp; transfers</h4>
                     <span className="muted itin-fresh-key">
+                      {!it.is_canceled && it.transfers > 0
+                        ? `If on plan: arr ${fmtTime(itinEstArrMin(it))} (${fmtDur(
+                            Math.max(1, itinEstArrMin(it) - itinEstDepMin(it))
+                          )}) · `
+                        : ''}
                       {freshnessLabel ? `${freshnessLabel} · ` : ''}DB left · Est if ≠
                     </span>
                   </div>
