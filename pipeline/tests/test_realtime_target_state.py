@@ -338,3 +338,133 @@ def test_delfi_connector_gzip_conditional_304_and_fallback(monkeypatch: pytest.M
     assert fr_fb.source == "fallback:realtime.gtfs.de"
     assert fr_fb.data == pb_raw
     _ = SimpleNamespace()
+
+
+def test_review_regressions_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import concurrent.futures
+    import os
+    from pipeline import rt_inference_daemon as rtd
+
+    # 1. Future-skewed PB timestamp (> now + 300) falls back to mtime in _is_gtfs_rt_stale
+    now_ts = 1_766_220_000
+    p_future = tmp_path / "future.pb"
+    p_future.write_bytes(_make_minimal_pb(now_ts + 9999))
+    os.utime(p_future, (now_ts - 600, now_ts - 600))
+    assert _is_gtfs_rt_stale(p_future, max_age_secs=120, now_ts=now_ts) is True
+
+    # 2. Concurrent _acquire_rate_slot serialization when tokens are exhausted
+    poller = OpenBoardsPoller(max_req_per_min=55, max_burst=1, replay_only=False)
+    assert poller._acquire_rate_slot() == 0.0  # consume the 1 burst token
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        waits = sorted(ex.map(lambda _: poller._acquire_rate_slot(), range(4)))
+    # Each waiter must receive a strictly distinct, spaced slot (~1.09s apart)
+    for a, b in zip(waits, waits[1:]):
+        assert b - a > 0.8
+
+    # 3. load_replay_snapshot normalizes leading-zero eva & train_num and preserves board
+    fix = {
+        "v": 2,
+        "records": [
+            {
+                "eva": "08000105",
+                "cat": "ICE",
+                "tn": "00500",
+                "sm": 600,
+                "ts": now_ts - 10,
+                "dm": 2.5,
+                "tt": "REAL",
+                "board": "arrivals",
+            }
+        ],
+    }
+    p2 = OpenBoardsPoller(replay_only=True)
+    assert p2.load_replay_snapshot(json.dumps(fix).encode("utf-8")) == 1
+    hit = p2.lookup_for_stop("8000105", "ICE", 600, 602, tnum_hint="500", now_ts=now_ts, max_age_sec=120)
+    assert hit is not None and hit.board == "arrivals" and hit.train_num == "500"
+
+    # 4. Stale exact train_num match must NOT fall back to anonymous slot entry
+    u_stale = OpenBoardsUpdate("8000105", "ICE", "500", 600, 10.0, False, "7", "7", (), now_ts - 600, time_type="REAL")
+    u_anon_fresh = OpenBoardsUpdate("8000105", "ICE", "", 600, 1.0, False, "7", "7", (), now_ts - 5, time_type="REAL")
+    p3 = OpenBoardsPoller(replay_only=True)
+    with p3._lock:
+        p3.updates_by_ride[("8000105", "ICE", "500", 600)] = u_stale
+        p3.updates_by_slot[("8000105", "ICE", 600)] = {"": u_anon_fresh}
+    assert p3.lookup_for_stop("8000105", "ICE", 600, 602, tnum_hint="500", now_ts=now_ts, max_age_sec=120) is None
+
+    # 5. updates_by_eva must NOT overwrite REAL/canceled entry with ESTIMATE/SCHEDULE at same slot
+    p4 = OpenBoardsPoller(replay_only=True)
+    p4.ingest_payload(
+        "8000105",
+        {"arrivals": [{"category": "ICE", "trainNumber": "500", "timeSchedule": "2026-12-20T10:00:00+01:00", "timeType": "REAL", "delayMinutes": 5.0}]},
+        now_ts=now_ts,
+        board="arrivals",
+    )
+    p4.ingest_payload(
+        "8000105",
+        {"departures": [{"category": "ICE", "trainNumber": "500", "timeSchedule": "2026-12-20T10:00:00+01:00", "timeType": "ESTIMATE", "delayMinutes": 1.0}]},
+        now_ts=now_ts + 1,
+        board="departures",
+    )
+    ov = p4.export_live_overlay(now_ts=now_ts + 2, max_age_sec=120)
+    assert len(ov["records"]) == 1 and ov["records"][0]["time_type"] == "REAL"
+
+    # 6. DELFI connector: never forward unattributed validator to fallback; clear ETag on 200 without ETag; fail on bad gzip
+    monkeypatch.setenv("MOBILITHEK_DELFI_RT_URL", "https://delfi.invalid/rt.pb")
+    monkeypatch.setenv("GTFS_RT_FALLBACK_URL", "https://fallback.invalid/rt.pb")
+    pb_raw = _make_minimal_pb(now_ts) + b"y" * 32
+    fb_headers: dict[str, str] = {}
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes, headers: dict[str, str]) -> None:
+            self._status, self._body, self.headers = status, body, headers
+        def getcode(self) -> int:
+            return self._status
+        def read(self) -> bytes:
+            return self._body
+        def __enter__(self) -> _FakeResp:
+            return self
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    def _fail_primary_capture_fb(req: urllib.request.Request, timeout: float = 10.0, context: object = None) -> _FakeResp:
+        if "delfi.invalid" in req.full_url:
+            raise urllib.error.URLError("down")
+        fb_headers.update({k.lower(): v for k, v in req.header_items()})
+        return _FakeResp(200, pb_raw, {})
+
+    with patch("urllib.request.urlopen", side_effect=_fail_primary_capture_fb):
+        fr_no_etag = delfi.fetch_gtfs_rt_conditional(etag='"primary-only"', validator_source=None, allow_fallback=True)
+    assert "if-none-match" not in fb_headers
+    assert fr_no_etag.etag is None
+
+    with pytest.raises(OSError):
+        delfi._maybe_gunzip(b"not-valid-gzip", "gzip")
+
+    # 7. fetch_gtfs_rt_to_path persists validators only after valid decode & handles 304
+    rt_out = tmp_path / "realtime-free.pb"
+    monkeypatch.delenv("MOBILITHEK_DELFI_RT_URL", raising=False)
+    rtd._GTFS_RT_HTTP_VALIDATORS.pop(str(rt_out.resolve()), None)
+    seq = {"i": 0}
+    seen_inm: list[str | None] = []
+
+    class _FakeOpener:
+        def open(self, req: urllib.request.Request, timeout: float = 10.0) -> _FakeResp:
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            seen_inm.append(hdrs.get("if-none-match"))
+            seq["i"] += 1
+            if seq["i"] == 1:
+                return _FakeResp(200, pb_raw, {"ETag": '"v1"'})
+            if seq["i"] == 2:
+                return _FakeResp(200, b"\xff\xffbad", {"ETag": '"bad"'})
+            raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", {}, io.BytesIO(b""))  # type: ignore[arg-type]
+
+    with patch("urllib.request.build_opener", return_value=_FakeOpener()), patch.object(
+        rtd, "decode_gtfs_rt_pb", side_effect=[SimpleNamespace(total_entities=0), RuntimeError("bad pb")]
+    ):
+        assert rtd.fetch_gtfs_rt_to_path(rt_out, gtfs_rt_url="http://127.0.0.1:9/rt.pb") is True
+        assert rtd.fetch_gtfs_rt_to_path(rt_out, gtfs_rt_url="http://127.0.0.1:9/rt.pb") is False
+        assert rtd.fetch_gtfs_rt_to_path(rt_out, gtfs_rt_url="http://127.0.0.1:9/rt.pb") is True
+
+    assert seen_inm == [None, '"v1"', '"v1"']
+    assert rt_out.read_bytes() == pb_raw
+    rtd._GTFS_RT_HTTP_VALIDATORS.pop(str(rt_out.resolve()), None)

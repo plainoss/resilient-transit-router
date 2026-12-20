@@ -401,8 +401,9 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       const isToday = (curSearch.date || todayLocalISO()) === todayLocalISO();
       if (!isToday) return;
       if (lastFetchedKeyRef.current) {
-        void executeFetch(curSearch, minDepOverrideRef.current, undefined, undefined, true);
-        setRtRefreshSeq((n) => n + 1);
+        void executeFetch(curSearch, minDepOverrideRef.current, undefined, undefined, true).then(
+          () => setRtRefreshSeq((n) => n + 1)
+        );
       } else {
         fetch('/api/health', { cache: 'no-store' })
           .then((r) => (r.ok ? r.json() : null))

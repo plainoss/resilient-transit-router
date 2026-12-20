@@ -378,6 +378,8 @@ class OpenBoardsPoller:
     def _acquire_rate_slot(self) -> float:
         """Reserve a token respecting `max_burst` (<=10), `max_req_per_min` (<=55), and 429 backoff.
 
+        Allows `_tokens` to go negative while reserving future slots so concurrent threads
+        are strictly serialized instead of waking simultaneously.
         Returns sleep duration in seconds required before sending the request.
         """
         refill_rate = float(self.max_req_per_min) / 60.0
@@ -389,13 +391,9 @@ class OpenBoardsPoller:
                     self._tokens + (now_m - self._last_refill_mono) * refill_rate,
                 )
                 self._last_refill_mono = now_m
+            self._tokens -= 1.0
+            wait_token = max(0.0, -self._tokens) / max(1e-6, refill_rate)
             wait_backoff = max(0.0, self._backoff_until_mono - now_m)
-            wait_token = 0.0
-            if self._tokens >= 1.0:
-                self._tokens -= 1.0
-            else:
-                wait_token = (1.0 - self._tokens) / max(1e-6, refill_rate)
-                self._tokens = 0.0
             wait_s = max(wait_backoff, wait_token)
             self._next_req_mono = max(self._next_req_mono, now_m + wait_s)
             self.total_requests += 1
@@ -725,7 +723,18 @@ class OpenBoardsPoller:
                 if upd.train_num:
                     self.updates_by_ride[(upd.eva_clean, upd.cat, upd.train_num, upd.sched_min)] = upd
                     self.updates_by_cat_num.setdefault((upd.cat, upd.train_num), {})[(upd.eva_clean, upd.sched_min)] = upd
-                self.updates_by_eva.setdefault(upd.eva_clean, {})[(upd.cat, upd.train_num, upd.sched_min)] = upd
+                eva_k = (upd.cat, upd.train_num, upd.sched_min)
+                emap = self.updates_by_eva.setdefault(upd.eva_clean, {})
+                prev_eva = emap.get(eva_k)
+                # Don't let an estimated/schedule entry overwrite a fresher REAL or canceled entry at the exact same slot.
+                if (
+                    prev_eva is not None
+                    and abs(upd.updated_ts - prev_eva.updated_ts) <= 60
+                    and (prev_eva.is_canceled or prev_eva.time_type == "REAL")
+                    and not (upd.is_canceled or upd.time_type == "REAL")
+                ):
+                    continue
+                emap[eva_k] = upd
             for rk in [k for k, v in self.updates_by_ride.items() if v.updated_ts < cutoff]:
                 del self.updates_by_ride[rk]
             for sk in list(self.updates_by_slot.keys()):
@@ -968,8 +977,8 @@ class OpenBoardsPoller:
                 for sm in cands:
                     if tnum_n:
                         hit = self.updates_by_ride.get((eva_n, c_try, tnum_n, sm))
-                        if hit is not None and self._is_fresh(hit, now_ts, max_age_sec):
-                            return hit
+                        if hit is not None:
+                            return hit if self._is_fresh(hit, now_ts, max_age_sec) else None
                     slot = self.updates_by_slot.get((eva_n, c_try, sm))
                     if slot:
                         pick = self._pick_slot_candidate(slot, tnum_n)
@@ -1346,7 +1355,7 @@ class OpenBoardsPoller:
             for rec in records:
                 if not isinstance(rec, dict):
                     continue
-                eva_clean = str(rec.get("eva") or "").strip().lstrip("0")
+                eva_clean = _norm_eva(rec.get("eva"))
                 cat_u = _norm_cat(str(rec.get("cat") or ""))
                 if not eva_clean or not cat_u:
                     continue
@@ -1358,13 +1367,13 @@ class OpenBoardsPoller:
                 if max_ts is not None and upd_ts > int(max_ts):
                     continue
 
-                tnum = str(rec.get("tn") or "").strip()
+                tnum = _norm_train_num(rec.get("tn"))
                 if not tnum:
                     ln = str(rec.get("ln") or "").strip()
                     if ln:
                         m_tn = re.search(r"\b(\d{1,6})\b", ln)
                         if m_tn:
-                            tnum = m_tn.group(1)
+                            tnum = _norm_train_num(m_tn.group(1))
 
                 dm_raw = rec.get("dm")
                 delay_val: float | None = None
@@ -1403,6 +1412,7 @@ class OpenBoardsPoller:
                     updated_ts=upd_ts,
                     ris_codes=ris_codes,
                     time_type=tt,
+                    board=str(rec.get("board") or "").strip().lower(),
                 )
 
                 eva_k = (upd.cat, upd.train_num, upd.sched_min)

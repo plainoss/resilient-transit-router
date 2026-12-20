@@ -90,7 +90,7 @@ export function TripTrajectoryRoute() {
     return () => {
       active = false;
     };
-  }, [tripId, date, leg?.from_id, leg?.to_id, simParam, retrySeq, live?.feed_timestamp, rtRefreshSeq]);
+  }, [tripId, date, leg?.from_id, leg?.to_id, simParam, retrySeq, live?.feed_timestamp, live?.openboards_overlay_ts, rtRefreshSeq]);
 
   const handleBackToItinerary = useCallback(() => {
     if (canGoBack) {

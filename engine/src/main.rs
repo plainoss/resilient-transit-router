@@ -17,7 +17,7 @@ use resilient_transit_router::meat::{
 use resilient_transit_router::montecarlo::enter_rtrp_context;
 use resilient_transit_router::realtime::{
     berlin_today, parse_sim_overrides, rtrp_applies_to_date, LiveOverlay, OpenBoardsMergeStats,
-    OpenBoardsOverlayRequest, OPENBOARDS_MAX_AGE_SECS, RTRP_MAX_AGE_SECS,
+    OpenBoardsOverlayRecord, OpenBoardsOverlayRequest, OPENBOARDS_MAX_AGE_SECS, RTRP_MAX_AGE_SECS,
 };
 use resilient_transit_router::rtrp::{RtrpError, RtrpSnapshot};
 use resilient_transit_router::station_search::{resolve_query_nodes, search_hubs};
@@ -43,6 +43,17 @@ const RT_REFRESH_COOLDOWN_SECS: u64 = 15;
 const DEFAULT_MAX_CONCURRENT_ROUTES: usize = 4;
 static RT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const MAX_OPENBOARDS_CACHE_RECORDS: usize = 10_000;
+
+type ObCacheKey = (String, String, String, String, i32, String);
+
+struct RtHttpFetchOk {
+    bytes: axum::body::Bytes,
+    source_url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
 #[derive(Default)]
 struct RtHttpValidators {
     source_url: String,
@@ -58,10 +69,80 @@ struct RtSyncState {
     header_name: Option<String>,
     mtls_client: Option<reqwest::Client>,
     validators: Mutex<RtHttpValidators>,
-    openboards_overlay: RwLock<Option<(OpenBoardsOverlayRequest, i64)>>,
+    openboards_cache: RwLock<HashMap<ObCacheKey, (OpenBoardsOverlayRecord, String)>>,
 }
 
 impl RtSyncState {
+    fn ob_cache_key(rec: &OpenBoardsOverlayRecord) -> ObCacheKey {
+        (
+            rec.eva.trim().trim_start_matches('0').to_string(),
+            rec.station_key
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase(),
+            rec.cat.trim().to_ascii_uppercase(),
+            rec.train_num.trim().trim_start_matches('0').to_string(),
+            rec.sched_min.rem_euclid(1440),
+            rec.board.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        )
+    }
+
+    async fn upsert_openboards_records(&self, req: &OpenBoardsOverlayRequest, now_ts: i64) {
+        let cutoff = now_ts - OPENBOARDS_MAX_AGE_SECS;
+        let src = req
+            .source
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("openboards:fast")
+            .to_string();
+        let mut cache = self.openboards_cache.write().await;
+        cache.retain(|_, (r, _)| r.updated_ts >= cutoff && r.updated_ts <= now_ts + 30);
+        for rec in &req.records {
+            if rec.updated_ts < cutoff || rec.updated_ts > now_ts + 30 {
+                continue;
+            }
+            let k = Self::ob_cache_key(rec);
+            let should_insert = cache
+                .get(&k)
+                .is_none_or(|(prev, _)| rec.updated_ts >= prev.updated_ts);
+            if should_insert {
+                cache.insert(k, (rec.clone(), src.clone()));
+            }
+        }
+        if cache.len() > MAX_OPENBOARDS_CACHE_RECORDS {
+            let mut by_ts: Vec<(i64, ObCacheKey)> = cache
+                .iter()
+                .map(|(k, (r, _))| (r.updated_ts, k.clone()))
+                .collect();
+            by_ts.sort_by_key(|(ts, _)| *ts);
+            let drop_n = cache.len() - MAX_OPENBOARDS_CACHE_RECORDS;
+            for (_, k) in by_ts.into_iter().take(drop_n) {
+                cache.remove(&k);
+            }
+        }
+    }
+
+    async fn fresh_openboards_requests(&self, now_ts: i64) -> Vec<OpenBoardsOverlayRequest> {
+        let cutoff = now_ts - OPENBOARDS_MAX_AGE_SECS;
+        let mut grouped: BTreeMap<String, Vec<OpenBoardsOverlayRecord>> = BTreeMap::new();
+        {
+            let mut cache = self.openboards_cache.write().await;
+            cache.retain(|_, (r, _)| r.updated_ts >= cutoff && r.updated_ts <= now_ts + 30);
+            for (rec, src) in cache.values() {
+                grouped.entry(src.clone()).or_default().push(rec.clone());
+            }
+        }
+        grouped
+            .into_iter()
+            .map(|(src, records)| OpenBoardsOverlayRequest {
+                captured_ts: now_ts,
+                max_age_secs: OPENBOARDS_MAX_AGE_SECS,
+                source: Some(src),
+                records,
+            })
+            .collect()
+    }
     fn from_env(primary_url: &mut String) -> Self {
         let fallback_url_env = std::env::var("GTFS_RT_FALLBACK_URL")
             .ok()
@@ -501,7 +582,8 @@ impl AppState {
         &self,
         url: &str,
         is_primary: bool,
-    ) -> Result<Option<axum::body::Bytes>, String> {
+        send_validators: bool,
+    ) -> Result<Option<RtHttpFetchOk>, String> {
         let client = if is_primary {
             self.rt_sync.mtls_client.as_ref().unwrap_or(&self.http_client)
         } else {
@@ -517,7 +599,7 @@ impl AppState {
                 }
             }
         }
-        {
+        if send_validators {
             let vals = self.rt_sync.validators.lock().await;
             if vals.source_url == url {
                 if let Some(ref etag) = vals.etag {
@@ -550,11 +632,13 @@ impl AppState {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         let bytes = resp.bytes().await.map_err(|e| format!("Read bytes failed: {e}"))?;
-        let mut vals = self.rt_sync.validators.lock().await;
-        vals.source_url = url.to_string();
-        vals.etag = new_etag;
-        vals.last_modified = new_lm;
-        Ok(Some(bytes))
+        // Return validators without committing yet — caller commits only after protobuf decode succeeds.
+        Ok(Some(RtHttpFetchOk {
+            bytes,
+            source_url: url.to_string(),
+            etag: new_etag,
+            last_modified: new_lm,
+        }))
     }
 
     async fn refresh_gtfs_rt(&self) -> Result<LiveOverlay, String> {
@@ -576,27 +660,45 @@ impl AppState {
         let (tt, expected_gen) = self.get_or_build_timetable_with_gen(today).await.map_err(|e| match e {
             TimetableError::BadDate(m) | TimetableError::Internal(m) => m,
         })?;
+        let live_gen_matches = self.live.read().await.feeds_generation == expected_gen;
         let primary_label = self
             .rt_sync
             .primary_source_label
             .as_deref()
             .unwrap_or("live:realtime.gtfs.de");
-        let (maybe_bytes, used_label) = match self.fetch_gtfs_rt_conditional(&self.gtfs_rt_url, true).await {
+        let (maybe_fetch, used_label) = match self
+            .fetch_gtfs_rt_conditional(&self.gtfs_rt_url, true, live_gen_matches)
+            .await
+        {
             Ok(opt) => (opt, primary_label.to_string()),
             Err(primary_err) => {
                 if let Some(ref fb_url) = self.rt_sync.fallback_url {
                     warn!("Primary GTFS-RT failed ({primary_err}); falling back to {fb_url}");
-                    let opt = self.fetch_gtfs_rt_conditional(fb_url, false).await?;
+                    let opt = self
+                        .fetch_gtfs_rt_conditional(fb_url, false, live_gen_matches)
+                        .await?;
                     (opt, "live:realtime.gtfs.de".to_string())
                 } else {
                     return Err(primary_err);
                 }
             }
         };
-        let Some(bytes) = maybe_bytes else {
+        let Some(fetched) = maybe_fetch else {
             *last_refresh = Some(Instant::now());
             return Ok(self.live.read().await.clone());
         };
+
+        // Decode & validate BEFORE committing HTTP validators or overwriting realtime-free.pb on disk.
+        let mut new_overlay = LiveOverlay::decode_gtfs_rt_bytes(&fetched.bytes, &tt, &used_label)
+            .map_err(|e| format!("Protobuf decode failed: {e}"))?;
+        new_overlay.feeds_generation = expected_gen;
+
+        {
+            let mut vals = self.rt_sync.validators.lock().await;
+            vals.source_url = fetched.source_url;
+            vals.etag = fetched.etag;
+            vals.last_modified = fetched.last_modified;
+        }
 
         let cache_path = self.rt_cache_dir.join("realtime-free.pb");
         let seq = RT_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
@@ -604,7 +706,7 @@ impl AppState {
             .rt_cache_dir
             .join(format!("realtime-free.pb.tmp.{}.{}", std::process::id(), seq));
         if let Err(e) = std::fs::create_dir_all(&self.rt_cache_dir)
-            .and_then(|_| std::fs::write(&tmp_path, &bytes))
+            .and_then(|_| std::fs::write(&tmp_path, &fetched.bytes))
             .and_then(|_| std::fs::rename(&tmp_path, &cache_path))
         {
             let _ = std::fs::remove_file(&tmp_path);
@@ -615,12 +717,8 @@ impl AppState {
             );
         }
 
-        let mut new_overlay = LiveOverlay::decode_gtfs_rt_bytes(&bytes, &tt, &used_label)
-            .map_err(|e| format!("Protobuf decode failed: {e}"))?;
-        new_overlay.feeds_generation = expected_gen;
-
         let now_ts = self.effective_now_ts().await;
-        let cached_ob = self.rt_sync.openboards_overlay.read().await.clone();
+        let cached_ob_reqs = self.rt_sync.fresh_openboards_requests(now_ts).await;
 
         // Fixed lock ordering: timetables -> live (matches reload_feeds)
         let (saved, applied) = {
@@ -636,10 +734,8 @@ impl AppState {
                 if live_guard.feeds_generation == expected_gen {
                     new_overlay.retain_passed_stops_from(&live_guard, &tt);
                 }
-                if let Some((ref ob_req, stored_ts)) = cached_ob {
-                    if now_ts - stored_ts <= OPENBOARDS_MAX_AGE_SECS {
-                        new_overlay.merge_openboards_overlay(&tt, ob_req, now_ts);
-                    }
+                for ob_req in &cached_ob_reqs {
+                    new_overlay.merge_openboards_overlay(&tt, ob_req, now_ts);
                 }
                 *live_guard = new_overlay.clone();
                 (new_overlay, true)
@@ -2038,7 +2134,7 @@ async fn api_rt_openboards_overlay(
         )
     };
     if stats.matched_stops > 0 {
-        *state.rt_sync.openboards_overlay.write().await = Some((req, now_ts));
+        state.rt_sync.upsert_openboards_records(&req, now_ts).await;
     }
     info!(
         "Merged OpenBoards overlay: fresh={}, stale={}, matched_stops={}, delays={}, plats={}, cancels={}, missing_filled={}",
@@ -4558,6 +4654,150 @@ mod tests {
         assert_eq!(body["stats"]["effective_max_age_secs"].as_i64(), Some(OPENBOARDS_MAX_AGE_SECS));
         assert_eq!(body["stats"]["accepted_fresh"].as_u64(), Some(0));
         assert_eq!(body["stats"]["rejected_stale"].as_u64(), Some(1));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_corrupt_pb_preserves_cache_and_validators_and_multihub_ob_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "rtr_corrupt_pb_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good_pb = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(1_766_220_000),
+            },
+            entity: Vec::new(),
+        }
+        .encode_to_vec();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let good_pb_c = good_pb.clone();
+        let saw_bad_etag = Arc::new(tokio::sync::Mutex::new(false));
+        let saw_bad_etag_c = Arc::clone(&saw_bad_etag);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_low = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req_low.contains("bad-etag") {
+                    *saw_bad_etag_c.lock().await = true;
+                }
+                let idx = calls_c.fetch_add(1, Ordering::SeqCst);
+                let (etag, body): (&str, Vec<u8>) = match idx {
+                    0 => ("\"good-etag\"", good_pb_c.clone()),
+                    1 => ("\"bad-etag\"", b"\xff\xff\xff\xffnot-protobuf".to_vec()),
+                    _ => ("\"good-etag\"", good_pb_c.clone()),
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let mut state = build_test_state(dir.clone(), format!("http://{addr}/rt.pb"));
+        if let Some(s) = Arc::get_mut(&mut state) {
+            s.rt_cooldown = Duration::ZERO;
+        }
+        assert!(state.refresh_gtfs_rt().await.is_ok());
+        let cached_path = dir.join("realtime-free.pb");
+        assert_eq!(std::fs::read(&cached_path).unwrap(), good_pb);
+
+        // Second fetch returns corrupt protobuf with "bad-etag" -> must error, keep good file & good ETag!
+        assert!(state.refresh_gtfs_rt().await.is_err());
+        assert_eq!(std::fs::read(&cached_path).unwrap(), good_pb);
+        assert_eq!(
+            state.rt_sync.validators.lock().await.etag.as_deref(),
+            Some("\"good-etag\"")
+        );
+
+        // Third fetch must NOT send "bad-etag".
+        assert!(state.refresh_gtfs_rt().await.is_ok());
+        assert!(!*saw_bad_etag.lock().await);
+
+        // Multi-hub OpenBoards cache preserves both Frankfurt and Munich and drops stale records.
+        let now_ts = 1_766_220_000i64;
+        let ob1 = OpenBoardsOverlayRequest {
+            captured_ts: now_ts,
+            max_age_secs: 120,
+            source: Some("openboards:fast".into()),
+            records: vec![
+                OpenBoardsOverlayRecord {
+                    eva: "8000105".into(),
+                    station_key: Some("frankfurt main hbf".into()),
+                    cat: "ICE".into(),
+                    train_num: "500".into(),
+                    sched_min: 600,
+                    delay_min: Some(3.5),
+                    is_canceled: false,
+                    platform_planned: "7".into(),
+                    platform_actual: "9".into(),
+                    time_type: "REAL".into(),
+                    board: Some("arrivals".into()),
+                    updated_ts: now_ts - 20,
+                },
+                OpenBoardsOverlayRecord {
+                    eva: "8000105".into(),
+                    station_key: Some("frankfurt main hbf".into()),
+                    cat: "ICE".into(),
+                    train_num: "502".into(),
+                    sched_min: 610,
+                    delay_min: Some(12.0),
+                    is_canceled: false,
+                    platform_planned: "7".into(),
+                    platform_actual: "7".into(),
+                    time_type: "REAL".into(),
+                    board: Some("arrivals".into()),
+                    updated_ts: now_ts - 200, // stale -> pruned
+                },
+            ],
+        };
+        let ob2 = OpenBoardsOverlayRequest {
+            captured_ts: now_ts,
+            max_age_secs: 120,
+            source: Some("openboards:on_demand".into()),
+            records: vec![OpenBoardsOverlayRecord {
+                eva: "8000261".into(),
+                station_key: Some("muenchen hbf".into()),
+                cat: "ICE".into(),
+                train_num: "620".into(),
+                sched_min: 650,
+                delay_min: Some(1.2),
+                is_canceled: false,
+                platform_planned: "18".into(),
+                platform_actual: "18".into(),
+                time_type: "REAL".into(),
+                board: Some("departures".into()),
+                updated_ts: now_ts - 10,
+            }],
+        };
+        state.rt_sync.upsert_openboards_records(&ob1, now_ts).await;
+        state.rt_sync.upsert_openboards_records(&ob2, now_ts).await;
+        let fresh_reqs = state.rt_sync.fresh_openboards_requests(now_ts).await;
+        let total_recs: usize = fresh_reqs.iter().map(|r| r.records.len()).sum();
+        assert_eq!(total_recs, 2);
+        let evas: std::collections::HashSet<&str> = fresh_reqs
+            .iter()
+            .flat_map(|r| r.records.iter().map(|x| x.eva.as_str()))
+            .collect();
+        assert!(evas.contains("8000105"));
+        assert!(evas.contains("8000261"));
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

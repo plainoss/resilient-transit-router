@@ -97,7 +97,9 @@ def _build_ssl_context(cfg: DelfiFeedConfig) -> ssl.SSLContext | None:
 
 def _maybe_gunzip(raw: bytes, content_encoding: str | None) -> tuple[bytes, bool]:
     enc = (content_encoding or "").lower()
-    if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+    if "gzip" in enc:
+        return gzip.decompress(raw), True
+    if raw[:2] == b"\x1f\x8b":
         try:
             return gzip.decompress(raw), True
         except OSError:
@@ -141,8 +143,8 @@ def _do_conditional_get(
                 data=decoded,
                 source=source_tag,
                 status=status,
-                etag=resp.headers.get("ETag") or etag,
-                last_modified=resp.headers.get("Last-Modified") or last_modified,
+                etag=resp.headers.get("ETag"),
+                last_modified=resp.headers.get("Last-Modified"),
                 was_gzip=was_gz,
             )
     except urllib.error.HTTPError as exc:
@@ -207,8 +209,9 @@ def fetch_gtfs_rt_conditional(
         )
 
     fb_tag = "fallback:realtime.gtfs.de"
-    use_fb_etag = etag if validator_source in (None, fb_tag, c.fallback_url) else None
-    use_fb_lm = last_modified if validator_source in (None, fb_tag, c.fallback_url) else None
+    # Never forward unattributed or primary-origin validators to fallback.
+    use_fb_etag = etag if (validator_source in (fb_tag, c.fallback_url) or (not c.primary_url and validator_source is None)) else None
+    use_fb_lm = last_modified if (validator_source in (fb_tag, c.fallback_url) or (not c.primary_url and validator_source is None)) else None
     return _do_conditional_get(
         c.fallback_url,
         headers={"User-Agent": "resilient-transit-router/v6-delfi-connector"},

@@ -8854,13 +8854,16 @@ def _is_gtfs_rt_stale(
     if not raw:
         return True
     pb_ts = _read_gtfs_rt_header_timestamp(raw)
-    if pb_ts is not None and pb_ts >= 1_000_000_000:
+    if pb_ts is not None and 1_000_000_000 <= pb_ts <= ref_now + 300.0:
         return (ref_now - float(pb_ts)) > float(max_age_secs)
     try:
         age = ref_now - rt_file.stat().st_mtime
         return age > float(max_age_secs)
     except OSError:
         return True
+
+
+_GTFS_RT_HTTP_VALIDATORS: dict[str, tuple[str, str | None, str | None]] = {}
 
 
 def fetch_gtfs_rt_to_path(
@@ -8875,6 +8878,12 @@ def fetch_gtfs_rt_to_path(
 
     raw_bytes: bytes | None = None
     used_source = gtfs_rt_url
+    cache_key = str(target_path.resolve())
+    have_local = target_path.exists() and target_path.stat().st_size > 0
+    prev_val = _GTFS_RT_HTTP_VALIDATORS.get(cache_key) if have_local else None
+    prev_src, prev_etag, prev_lm = prev_val if prev_val else (None, None, None)
+    new_etag: str | None = None
+    new_lm: str | None = None
 
     # Prefer pluggable Mobilithek DELFI-Realtime connector when MOBILITHEK_DELFI_RT_URL is set.
     if (os.environ.get("MOBILITHEK_DELFI_RT_URL") or "").strip():
@@ -8884,24 +8893,34 @@ def fetch_gtfs_rt_to_path(
             except ImportError:
                 from delfi_rt_connector import fetch_gtfs_rt_conditional
 
-            fr = fetch_gtfs_rt_conditional(timeout_sec=timeout_sec, allow_fallback=True)
-            if fr.status == 304:
+            fr = fetch_gtfs_rt_conditional(
+                timeout_sec=timeout_sec,
+                allow_fallback=True,
+                etag=prev_etag,
+                last_modified=prev_lm,
+                validator_source=prev_src,
+            )
+            if fr.status == 304 and have_local:
                 log.debug("GTFS-RT %s returned 304 Not Modified", fr.source)
                 return True
             raw_bytes = fr.data
             used_source = fr.source
+            new_etag = fr.etag
+            new_lm = fr.last_modified
         except Exception as exc:
             log.warning("DELFI connector fetch failed (%s); falling back to %s", exc, gtfs_rt_url)
 
     if raw_bytes is None:
-        req = urllib.request.Request(
-            gtfs_rt_url,
-            method="GET",
-            headers={
-                "User-Agent": "rtrp-inference-daemon/1.0",
-                "Accept-Encoding": "gzip",
-            },
-        )
+        headers = {
+            "User-Agent": "rtrp-inference-daemon/1.0",
+            "Accept-Encoding": "gzip",
+        }
+        if prev_src == gtfs_rt_url:
+            if prev_etag:
+                headers["If-None-Match"] = prev_etag
+            if prev_lm:
+                headers["If-Modified-Since"] = prev_lm
+        req = urllib.request.Request(gtfs_rt_url, method="GET", headers=headers)
         host = (urlparse(gtfs_rt_url).hostname or "").lower()
         is_loopback = host in ("127.0.0.1", "localhost", "::1")
         opener = (
@@ -8912,17 +8931,30 @@ def fetch_gtfs_rt_to_path(
         try:
             with opener.open(req, timeout=timeout_sec) as resp:
                 status = int(resp.getcode() or 200)
+                if status == 304 and have_local:
+                    log.debug("GTFS-RT %s returned 304 Not Modified", gtfs_rt_url)
+                    return True
                 if not (200 <= status < 300):
                     log.warning("GTFS-RT fetch %s returned HTTP %s", gtfs_rt_url, status)
                     return False
                 body = resp.read()
                 enc = (resp.headers.get("Content-Encoding") or "").lower()
-                if "gzip" in enc or body[:2] == b"\x1f\x8b":
+                if "gzip" in enc:
+                    body = _gzip.decompress(body)
+                elif body[:2] == b"\x1f\x8b":
                     try:
                         body = _gzip.decompress(body)
                     except OSError:
                         pass
                 raw_bytes = body
+                new_etag = resp.headers.get("ETag")
+                new_lm = resp.headers.get("Last-Modified")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304 and have_local:
+                log.debug("GTFS-RT %s returned 304 Not Modified", gtfs_rt_url)
+                return True
+            log.warning("GTFS-RT fetch %s failed (falling back to cached feed): %s", gtfs_rt_url, exc)
+            return False
         except Exception as exc:
             log.warning("GTFS-RT fetch %s failed (falling back to cached feed): %s", gtfs_rt_url, exc)
             return False
@@ -8945,6 +8977,7 @@ def fetch_gtfs_rt_to_path(
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, target_path)
+        _GTFS_RT_HTTP_VALIDATORS[cache_key] = (used_source, new_etag, new_lm)
         log.info("Refreshed GTFS-RT %s (%.1f KiB from %s)", target_path, len(raw_bytes) / 1024.0, used_source)
         return True
     except Exception as exc:

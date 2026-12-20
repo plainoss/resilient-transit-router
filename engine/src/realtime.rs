@@ -111,16 +111,16 @@ fn norm_ob_cat(raw: &str) -> String {
 }
 
 fn trailing_digits_norm(s: &str) -> Option<String> {
-    let end = s.len();
     let trimmed = s.trim_end();
     if trimmed.is_empty() {
         return None;
     }
     let start = trimmed
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map(|i| i + 1)
+        .char_indices()
+        .rfind(|(_, c)| !c.is_ascii_digit())
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
-    if start >= end.min(trimmed.len()) {
+    if start >= trimmed.len() {
         return None;
     }
     let digits = &trimmed[start..];
@@ -1627,8 +1627,6 @@ impl LiveOverlay {
                 .map(|d| d.clamp(-15.0, 240.0));
             let delay_i = delay_f.map(|d| d.round() as i32);
             let plat_act = rec.platform_actual.trim();
-            let plat_plan = rec.platform_planned.trim();
-            let has_plat_change = !plat_act.is_empty() && plat_act != plat_plan;
             let has_plat = !plat_act.is_empty();
 
             for (trip_idx, _pos, st_idx, apply_arr, apply_dep) in chosen {
@@ -1706,14 +1704,20 @@ impl LiveOverlay {
                                 .entry((trip_idx, st_idx))
                                 .or_insert_with(|| "openboards:est".to_string());
                         }
-                        if status.delay_min.is_none() || is_real {
+                        if status.delay_min.is_none() {
                             status.delay_min = Some(di);
                         }
                     }
                 }
 
-                // Live platform change (pp -> pa) or live track info.
-                if has_plat_change || (has_plat && !self.ob_stop_platforms.contains_key(&(trip_idx, st_idx))) {
+                // Live platform change (pp -> pa), live track info, or revert back to planned platform.
+                if has_plat
+                    && self
+                        .ob_stop_platforms
+                        .get(&(trip_idx, st_idx))
+                        .map(String::as_str)
+                        != Some(plat_act)
+                {
                     self.ob_stop_platforms
                         .insert((trip_idx, st_idx), plat_act.to_string());
                     stats.updated_platforms += 1;
@@ -1745,6 +1749,8 @@ impl LiveOverlay {
                         }
                     } else if !prev_canceled && !prev_had_pos_delay && now_has_pos_delay {
                         self.delayed_trips += 1;
+                    } else if !prev_canceled && prev_had_pos_delay && !now_has_pos_delay {
+                        self.delayed_trips = self.delayed_trips.saturating_sub(1);
                     }
                 }
             }
@@ -1752,7 +1758,7 @@ impl LiveOverlay {
 
         if stats.matched_stops > 0 {
             self.openboards_overlay_ts = Some(req.captured_ts.min(now_ts));
-            self.openboards_matched_stops += stats.matched_stops;
+            self.openboards_matched_stops = self.ob_stop_sources.len();
             self.openboards_source = Some(source_label.to_string());
         }
         stats
@@ -3240,5 +3246,143 @@ mod tests {
         assert_eq!(live.stop_source_at(&tt, 1, 0), Some("openboards:cancel"));
         assert_eq!(live.matched_trips, 2);
         assert_eq!(live.openboards_source.as_deref(), Some("openboards:fast"));
+        assert_eq!(live.openboards_matched_stops, 2);
+        // Existing GTFS-RT trip-level delay_min=2 must NOT be clobbered by single-stop REAL delay=6.4.
+        assert_eq!(live.by_trip_idx[&0].delay_min, Some(2));
+
+        // UTF-8 multi-byte prefix before trailing digits must never panic.
+        assert_eq!(trailing_digits_norm("Süd123"), Some("123".to_string()));
+        assert_eq!(trailing_digits_norm("München–0045"), Some("45".to_string()));
+        assert_eq!(trailing_digits_norm("ICE"), None);
+
+        // Re-sending same stop with reverted platform (7 -> 7) must clear old overridden platform (9 -> 7),
+        // and must NOT double-count openboards_matched_stops.
+        let req_revert = OpenBoardsOverlayRequest {
+            captured_ts: now_ts + 5,
+            max_age_secs: 60,
+            source: Some("openboards:fast".into()),
+            records: vec![OpenBoardsOverlayRecord {
+                eva: "8000105".into(),
+                station_key: Some("frankfurt main hbf".into()),
+                cat: "ICE".into(),
+                train_num: "500".into(),
+                sched_min: 600,
+                delay_min: Some(6.4),
+                is_canceled: false,
+                platform_planned: "7".into(),
+                platform_actual: "7".into(),
+                time_type: "REAL".into(),
+                board: Some("arrivals".into()),
+                updated_ts: now_ts + 2,
+            }],
+        };
+        live.merge_openboards_overlay(&tt, &req_revert, now_ts + 5);
+        assert_eq!(live.live_track_at(&tt, 0, 0), Some("7"));
+        assert_eq!(live.openboards_matched_stops, 2);
+    }
+
+    #[test]
+    fn test_merge_openboards_overlay_recovery_decrements_delayed_trips() {
+        let mut base_pmf = [0.0f32; NUM_BINS];
+        base_pmf[0] = 1.0;
+        let base_dist = DelayDist { pmf: base_pmf, p_cancel: 0.0 };
+        let tt = DayTimetable {
+            date_str: "2026-12-20".into(),
+            is_weekend: false,
+            stations: vec![Station {
+                idx: 0,
+                gtfs_id: "8000105::a".into(),
+                name: "Frankfurt (Main) Hbf".into(),
+                raw_name: "Frankfurt (Main) Hbf".into(),
+                norm_name: norm_station("Frankfurt (Main) Hbf"),
+                station_key: Some("frankfurt main hbf".into()),
+                hub_id: 0,
+                hub_name: "Frankfurt (Main) Hbf".into(),
+                zone_label: None,
+                lat: 50.1,
+                lon: 8.6,
+                daily_departures: 100,
+                min_transfer_min: 5,
+                floor_transfer_min: 3,
+                rho: 0.2,
+                avg_added_delay: 0.5,
+                avg_delay: 2.0,
+                p_gt5: 0.1,
+                cancel_rate: 0.01,
+            }],
+            hubs: Vec::new(),
+            footpaths: vec![Vec::new(); 1],
+            gtfs_id_to_station: HashMap::from([("8000105::a".into(), 0)]),
+            trips: vec![Trip {
+                idx: 0,
+                internal_id: "fv:ice777".into(),
+                raw_trip_id: "ICE_Süd00777".into(),
+                feed: "fv".into(),
+                route_short: "ICE 777".into(),
+                train_cat: "ICE".into(),
+                line_clean: "ICE 777".into(),
+                is_long_distance: true,
+                service_day_offset: 0,
+                stop_indices: vec![0],
+                stop_coords: vec![(50.1, 8.6)],
+                stop_child_ids: vec!["8000105::a".into()],
+                arr_mins: vec![600],
+                dep_mins: vec![600],
+                next_corridor_dep_gap_mins: vec![30],
+                dists: vec![base_dist],
+            }],
+            raw_trip_to_indices: HashMap::new(),
+            connections: Vec::new(),
+            static_fwd_all: Vec::new(),
+            static_bwd_all: Vec::new(),
+            static_fwd_reg: Vec::new(),
+            static_bwd_reg: Vec::new(),
+            systemanschluss_cfg: Default::default(),
+            hub_platforms_cfg: Default::default(),
+            kopfbahnhof_keys: HashSet::new(),
+        };
+        let now_ts = 1_766_220_000i64;
+        let mut live = LiveOverlay {
+            date_str: "2026-12-20".into(),
+            matched_trips: 1,
+            delayed_trips: 1,
+            by_trip_idx: HashMap::from([(
+                0u32,
+                TripLiveStatus {
+                    delay_min: Some(0),
+                    canceled: false,
+                    is_simulated: false,
+                    source: "live:realtime.gtfs.de".into(),
+                    stop_arr_delays: HashMap::from([(0, 5)]),
+                    stop_dep_delays: HashMap::from([(0, 5)]),
+                    skipped_stops: HashSet::new(),
+                },
+            )]),
+            ..Default::default()
+        };
+        let req = OpenBoardsOverlayRequest {
+            captured_ts: now_ts,
+            max_age_secs: 60,
+            source: Some("openboards:fast".into()),
+            records: vec![OpenBoardsOverlayRecord {
+                eva: "8000105".into(),
+                station_key: Some("frankfurt main hbf".into()),
+                cat: "ICE".into(),
+                train_num: "777".into(),
+                sched_min: 600,
+                delay_min: Some(0.0),
+                is_canceled: false,
+                platform_planned: "7".into(),
+                platform_actual: "7".into(),
+                time_type: "REAL".into(),
+                board: None,
+                updated_ts: now_ts - 5,
+            }],
+        };
+        let stats = live.merge_openboards_overlay(&tt, &req, now_ts);
+        assert_eq!(stats.matched_stops, 1);
+        assert_eq!(live.by_trip_idx[&0].stop_arr_delays[&0], 0);
+        assert_eq!(live.by_trip_idx[&0].stop_dep_delays[&0], 0);
+        assert_eq!(live.delayed_trips, 0);
     }
 }
