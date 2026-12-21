@@ -881,8 +881,11 @@ def compute_total_loss(
     dep_idx = torch.from_numpy(feed["dep_idx"]).to(device)
     margin = torch.from_numpy(feed["margin_min"]).to(device)
     y_catch = torch.from_numpy(feed["y_catch"]).to(device)
-    catch_logit = model.catch_head(h_out, factors, arr_idx, dep_idx, margin)
-    bce_catch = F.binary_cross_entropy_with_logits(catch_logit, y_catch)
+    if arr_idx.numel() > 0:
+        catch_logit = model.catch_head(h_out, factors, arr_idx, dep_idx, margin)
+        bce_catch = F.binary_cross_entropy_with_logits(catch_logit, y_catch)
+    else:
+        bce_catch = torch.zeros((), device=device)
 
     total = crps + bce_can + CANCEL_INTR_AUX_WEIGHT * bce_intr + 0.25 * bce_catch
 
@@ -911,11 +914,31 @@ def compute_total_loss(
 # ---------------------------------------------------------------------------
 
 def _safe_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    from sklearn.metrics import roc_auc_score
-    yt = y_true.astype(np.int32)
-    if len(np.unique(yt)) < 2:
+    yt = (y_true > 0.5).astype(np.int32)
+    n_pos = int(np.sum(yt))
+    n_neg = int(len(yt) - n_pos)
+    if n_pos == 0 or n_neg == 0:
         return float("nan")
-    return float(roc_auc_score(yt, y_score))
+    try:
+        from sklearn.metrics import roc_auc_score
+        return float(roc_auc_score(yt, y_score))
+    except ImportError:
+        # Exact rank-based Mann-Whitney AUC fallback (zero sklearn dependency)
+        order = np.argsort(y_score, kind="mergesort")
+        ranks = np.empty(len(y_score), dtype=np.float64)
+        ranks[order] = np.arange(1, len(y_score) + 1, dtype=np.float64)
+        # Handle ties with average rank
+        ys = y_score[order]
+        i = 0
+        while i < len(ys):
+            j = i + 1
+            while j < len(ys) and ys[j] == ys[i]:
+                j += 1
+            if j - i > 1:
+                ranks[order[i:j]] = 0.5 * (i + 1 + j)
+            i = j
+        sum_pos = float(np.sum(ranks[yt == 1]))
+        return float((sum_pos - n_pos * (n_pos + 1) * 0.5) / (n_pos * n_neg))
 
 
 def evaluate_metrics(
@@ -1211,33 +1234,484 @@ def run_smoke_test(args: argparse.Namespace) -> dict[str, Any]:
     return payload
 
 
+# ---------------------------------------------------------------------------
+# Real `gnn_cache_v2` chunk loader, batcher & training loop
+# ---------------------------------------------------------------------------
+
+EDGE_TYPES_V2: tuple[str, ...] = ("trip_next", "umlauf", "overtaking_conflict", "hub_window")
+EDGE_ATTR_MAX_DIM: int = 6  # max(trip_next=4, umlauf=5, overtaking_conflict=6, hub_window=4)
+
+
+def _parquet_pair_for_split(cache_dir: Path, split: str) -> tuple[Path, Path]:
+    proc_root = cache_dir.parent
+    feat_dir = proc_root / "features_v2"
+    snap_dir = proc_root / "snapshots_v2"
+    if not snap_dir.exists():
+        snap_dir = proc_root / "snapshots"
+    if split == "train":
+        f_p = feat_dir / "features_train_v2.parquet"
+        s_p = snap_dir / "snapshots_train_v2.parquet"
+    else:
+        f_p = feat_dir / f"features_{split}.parquet"
+        s_p = snap_dir / f"snapshots_{split}.parquet"
+    return f_p, s_p
+
+
+def _load_split_arrays(
+    cache_dir: Path,
+    split: str,
+    scaler: dict[str, Any],
+    *,
+    row_subset: np.ndarray | None = None,
+    with_labels: bool = True,
+) -> dict[str, np.ndarray]:
+    """Load & standardize features/labels for a split (optionally taking only `row_subset`)."""
+    import pyarrow.parquet as pq
+
+    f_path, s_path = _parquet_pair_for_split(cache_dir, split)
+    num_cols: list[str] = list(scaler["num_cols"])
+    nullable_cols: list[str] = list(scaler["nullable_cols"])
+    cat_cols: list[str] = list(scaler["cat_cols"])
+    impute = scaler["impute_vals"].numpy().astype(np.float32)
+    mean = scaler["mean"].numpy().astype(np.float32)
+    std = np.maximum(scaler["std"].numpy().astype(np.float32), 1e-6)
+
+    extra_feat_cols = [c for c in ("has_obs_upstream", "is_canceled_ris") if c not in num_cols]
+    read_f_cols = num_cols + cat_cols + extra_feat_cols
+    tbl_f = pq.read_table(f_path, columns=read_f_cols)
+    if row_subset is not None:
+        tbl_f = tbl_f.take(row_subset)
+
+    n = tbl_f.num_rows
+    x_num = np.empty((n, len(num_cols)), dtype=np.float32)
+    null_set = set(nullable_cols)
+    null_col_pos = {c: i for i, c in enumerate(nullable_cols)}
+    x_mask = np.ones((n, len(nullable_cols)), dtype=np.float32)
+    for j, c in enumerate(num_cols):
+        arr = tbl_f[c].to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
+        bad = ~np.isfinite(arr)
+        if c in null_set:
+            x_mask[:, null_col_pos[c]] = (~bad).astype(np.float32)
+        if np.any(bad):
+            arr = arr.copy()
+            arr[bad] = impute[j]
+        x_num[:, j] = (arr - mean[j]) / std[j]
+    np.clip(x_num, -10.0, 10.0, out=x_num)
+
+    cat_arrays = []
+    for c in cat_cols:
+        arr = tbl_f[c].to_numpy(zero_copy_only=False)
+        arr = np.nan_to_num(arr, nan=0.0).astype(np.int64)
+        cat_arrays.append(np.maximum(arr, 0))
+    x_cat = np.stack(cat_arrays, axis=1)
+
+    obs_up = tbl_f["has_obs_upstream"].to_numpy(zero_copy_only=False).astype(np.float32) if "has_obs_upstream" in tbl_f.column_names else np.zeros(n, dtype=np.float32)
+    is_can_ris = tbl_f["is_canceled_ris"].to_numpy(zero_copy_only=False).astype(np.float32) if "is_canceled_ris" in tbl_f.column_names else np.zeros(n, dtype=np.float32)
+    del tbl_f
+
+    out: dict[str, np.ndarray] = {
+        "x_num": x_num,
+        "x_mask": x_mask,
+        "x_cat": x_cat,
+        "y_obs_up": (obs_up > 0.5).astype(np.float32),
+        "y_pb0": (is_can_ris < 0.5).astype(np.float32),
+    }
+
+    if with_labels and s_path.exists():
+        tbl_s = pq.read_table(s_path, columns=["y_delay_min", "y_canceled", "train_cat"])
+        if row_subset is not None:
+            tbl_s = tbl_s.take(row_subset)
+        yd = tbl_s["y_delay_min"].to_numpy(zero_copy_only=False).astype(np.float32)
+        yd = np.nan_to_num(yd, nan=0.0)
+        yc = tbl_s["y_canceled"].to_numpy(zero_copy_only=False).astype(np.float32)
+        yc = (np.nan_to_num(yc, nan=0.0) > 0.5).astype(np.float32)
+        tcat = tbl_s["train_cat"].to_pylist()
+        is_fv = np.array([1.0 if c in ("ICE", "IC") else 0.0 for c in tcat], dtype=np.float32)
+        del tbl_s
+        out["y_delay"] = np.clip(yd, HURDLE_DELTA, HURDLE_T_MAX)
+        out["y_can"] = yc
+        out["is_fv"] = is_fv
+
+    # Optional teacher prior logits (for KD in v7_distilled_l4 & reference AUC)
+    p_name = "train_oof_prior_cancel_logit.npy" if split == "train" else f"{split}_prior_cancel_logit.npy"
+    prior_path = cache_dir / "priors" / p_name
+    if prior_path.exists():
+        pc_log = np.load(prior_path, mmap_mode="r")
+        if row_subset is not None:
+            pc_log = np.asarray(pc_log[row_subset], dtype=np.float32)
+        else:
+            pc_log = np.asarray(pc_log, dtype=np.float32)
+        out["teacher_cancel_logit"] = pc_log
+
+    return out
+
+
+def _coo_to_padded_nbrs(
+    n_nodes: int,
+    edge_src: np.ndarray,
+    edge_dst: np.ndarray,
+    edge_type: np.ndarray,
+    edge_attr: np.ndarray,
+    deg_max: int = 8,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Convert COO edges to bounded-degree padded [N, D] neighbor tensors (zero scatter ops)."""
+    nbr_src = np.arange(n_nodes, dtype=np.int64)[:, None].repeat(deg_max, axis=1)
+    nbr_type = np.zeros((n_nodes, deg_max), dtype=np.int64)
+    nbr_attr = np.zeros((n_nodes, deg_max, edge_attr.shape[1]), dtype=np.float32)
+    nbr_mask = np.zeros((n_nodes, deg_max), dtype=np.float32)
+    if len(edge_dst) == 0:
+        nbr_mask[:, 0] = 1.0
+        return nbr_src, nbr_type, nbr_attr, nbr_mask
+
+    counts = np.zeros(n_nodes, dtype=np.int32)
+    for k in range(len(edge_dst)):
+        d = int(edge_dst[k])
+        c = int(counts[d])
+        if c < deg_max:
+            nbr_src[d, c] = int(edge_src[k])
+            nbr_type[d, c] = int(edge_type[k])
+            nbr_attr[d, c] = edge_attr[k]
+            nbr_mask[d, c] = 1.0
+            counts[d] = c + 1
+    empty = counts == 0
+    if np.any(empty):
+        nbr_mask[empty, 0] = 1.0
+    return nbr_src, nbr_type, nbr_attr, nbr_mask
+
+
+def _slice_chunk_batch(
+    chunk: dict[str, Any],
+    store: dict[str, np.ndarray],
+    row_remap: dict[int, int] | None,
+    snap_start: int,
+    snap_end: int,
+    agg_mode: AggMode,
+    trip_len: int = 16,
+    deg_max: int = 8,
+) -> dict[str, np.ndarray]:
+    """Slice a contiguous range of snapshots `[snap_start, snap_end)` from a cache chunk."""
+    node_ptr = chunk["node_ptr"].numpy()
+    n0, n1 = int(node_ptr[snap_start]), int(node_ptr[snap_end])
+    n_nodes = n1 - n0
+    ridx = chunk["row_idx"][n0:n1].numpy().astype(np.int64)
+    if row_remap is not None:
+        ridx = np.fromiter((row_remap[int(r)] for r in ridx), dtype=np.int64, count=n_nodes)
+
+    srcs, dsts, types, attrs = [], [], [], []
+    for et_i, et in enumerate(EDGE_TYPES_V2):
+        ep = chunk["edge_ptr"][et].numpy()
+        e0, e1 = int(ep[snap_start]), int(ep[snap_end])
+        if e1 <= e0:
+            continue
+        ei = chunk["edge_index"][et][:, e0:e1].numpy().astype(np.int64) - n0
+        valid = (ei[0] >= 0) & (ei[0] < n_nodes) & (ei[1] >= 0) & (ei[1] < n_nodes)
+        if not np.any(valid):
+            continue
+        ei = ei[:, valid]
+        ea = chunk["edge_attr"][et][e0:e1].numpy().astype(np.float32)[valid]
+        ea = np.nan_to_num(ea, nan=0.0, posinf=0.0, neginf=0.0)
+        if ea.shape[1] < EDGE_ATTR_MAX_DIM:
+            pad = np.zeros((ea.shape[0], EDGE_ATTR_MAX_DIM - ea.shape[1]), dtype=np.float32)
+            ea = np.concatenate([ea, pad], axis=1)
+        srcs.append(ei[0])
+        dsts.append(ei[1])
+        types.append(np.full(ei.shape[1], et_i, dtype=np.int64))
+        attrs.append(ea[:, :EDGE_ATTR_MAX_DIM])
+
+    if srcs:
+        e_src = np.concatenate(srcs)
+        e_dst = np.concatenate(dsts)
+        e_type = np.concatenate(types)
+        e_attr = np.concatenate(attrs, axis=0)
+    else:
+        e_src = np.zeros(0, dtype=np.int64)
+        e_dst = np.zeros(0, dtype=np.int64)
+        e_type = np.zeros(0, dtype=np.int64)
+        e_attr = np.zeros((0, EDGE_ATTR_MAX_DIM), dtype=np.float32)
+
+    n_trips = max(1, math.ceil(n_nodes / trip_len))
+    idx_flat = np.arange(n_trips * trip_len, dtype=np.int64)
+    trip_valid = (idx_flat < n_nodes).astype(np.float32).reshape(n_trips, trip_len)
+    trip_node_idx = np.minimum(idx_flat, max(0, n_nodes - 1)).reshape(n_trips, trip_len)
+
+    feed: dict[str, np.ndarray] = {
+        "x_num": store["x_num"][ridx],
+        "x_mask": store["x_mask"][ridx],
+        "x_cat": store["x_cat"][ridx],
+        "trip_node_idx": trip_node_idx,
+        "trip_valid": trip_valid,
+        "feed_id": np.zeros(n_nodes, dtype=np.int64),
+        "floor_bias_indicator": (store["y_obs_up"][ridx] < 0.5).astype(np.float32),
+        "y_obs_up": store["y_obs_up"][ridx],
+        "y_pb0": store["y_pb0"][ridx],
+    }
+    if "y_delay" in store:
+        feed["y_delay"] = store["y_delay"][ridx]
+        feed["y_can"] = store["y_can"][ridx]
+        feed["is_fv"] = store["is_fv"][ridx]
+    if "teacher_cancel_logit" in store:
+        tl = store["teacher_cancel_logit"][ridx]
+        feed["teacher_p_can"] = (1.0 / (1.0 + np.exp(-np.clip(tl, -20.0, 20.0)))).astype(np.float32)
+
+    # Pairs (transfer catch / copula supervision; absent on splits with n_pairs=0 such as test)
+    if "pair_ptr" in chunk and chunk["pair_ptr"] is not None:
+        pp = chunk["pair_ptr"].numpy()
+        p0, p1 = int(pp[snap_start]), int(pp[snap_end])
+    else:
+        p0, p1 = 0, 0
+    if p1 > p0:
+        pi = chunk["pair_index"][:, p0:p1].numpy().astype(np.int64) - n0
+        pm = np.nan_to_num(chunk["pair_margin"][p0:p1].numpy().astype(np.float32), nan=5.0)
+        pvalid = (pi[0] >= 0) & (pi[0] < n_nodes) & (pi[1] >= 0) & (pi[1] < n_nodes)
+        feed["arr_idx"] = pi[0, pvalid]
+        feed["dep_idx"] = pi[1, pvalid]
+        feed["margin_min"] = pm[pvalid]
+        if "y_delay" in feed and "y_can" in feed:
+            a, d = feed["arr_idx"], feed["dep_idx"]
+            caught = (feed["y_can"][a] < 0.5) & (feed["y_can"][d] < 0.5) & (
+                (feed["margin_min"] + feed["y_delay"][d] - feed["y_delay"][a]) >= 0.0
+            )
+            feed["y_catch"] = caught.astype(np.float32)
+        else:
+            feed["y_catch"] = np.ones(len(feed["arr_idx"]), dtype=np.float32)
+    else:
+        feed["arr_idx"] = np.zeros(0, dtype=np.int64)
+        feed["dep_idx"] = np.zeros(0, dtype=np.int64)
+        feed["margin_min"] = np.zeros(0, dtype=np.float32)
+        feed["y_catch"] = np.zeros(0, dtype=np.float32)
+
+    if agg_mode == "padded_reducemax":
+        ns, nt, na, nm = _coo_to_padded_nbrs(n_nodes, e_src, e_dst, e_type, e_attr, deg_max=deg_max)
+        feed["nbr_src"], feed["nbr_type"], feed["nbr_attr"], feed["nbr_mask"] = ns, nt, na, nm
+    else:
+        feed["edge_src"], feed["edge_dst"], feed["edge_type"], feed["edge_attr"] = e_src, e_dst, e_type, e_attr
+    return feed
+
+
+def _eval_split_chunks(
+    model: RTRMModel,
+    cache_dir: Path,
+    chunk_entries: list[dict[str, Any]],
+    store: dict[str, np.ndarray],
+    agg_mode: AggMode,
+    device: torch.device,
+    *,
+    snaps_per_batch: int = 8,
+    max_chunks: int | None = None,
+) -> dict[str, float]:
+    """Stream over cached chunks and compute exact aggregated metrics."""
+    model.eval()
+    crps_sum = 0.0
+    crps_n = 0
+    fv_crps_sum = 0.0
+    fv_crps_n = 0
+    br15_sum = 0.0
+    q90_hits = 0
+    can_y_l, can_p_l, obs_l, pb0_l = [], [], [], []
+    tr_y_l, tr_p_l = [], []
+
+    entries = chunk_entries[:max_chunks] if max_chunks is not None else chunk_entries
+    with torch.no_grad():
+        for entry in entries:
+            ch = torch.load(cache_dir / entry["file"], map_location="cpu", weights_only=True)
+            n_snaps = int(ch["n_snaps"])
+            for s0 in range(0, n_snaps, snaps_per_batch):
+                s1 = min(n_snaps, s0 + snaps_per_batch)
+                feed = _slice_chunk_batch(ch, store, None, s0, s1, agg_mode)
+                args = _model_args_from_feed(feed, agg_mode, device)
+                h_out = model.encode(*args, use_film=True)
+                w0, w_mix, mu, sigma, _zi, _zf, _zg, _zc, p_cancel, factors, _nu = model.run_heads(h_out)
+
+                y_can = feed["y_can"].astype(np.float64)
+                y_delay = feed["y_delay"].astype(np.float64)
+                is_fv = feed["is_fv"] > 0.5
+                nc = y_can < 0.5
+                if np.any(nc):
+                    crps_b = censored_hurdle_moln_crps(
+                        w0[nc], w_mix[nc], mu[nc], sigma[nc], torch.from_numpy(y_delay[nc]).to(device),
+                    ).cpu().numpy()
+                    crps_sum += float(np.sum(crps_b))
+                    crps_n += int(len(crps_b))
+                    fv_nc = is_fv[nc]
+                    if np.any(fv_nc):
+                        fv_crps_sum += float(np.sum(crps_b[fv_nc]))
+                        fv_crps_n += int(np.sum(fv_nc))
+                    w0_n = w0[nc].cpu().numpy()
+                    wm_n = w_mix[nc].cpu().numpy()
+                    mu_n = mu[nc].cpu().numpy()
+                    sg_n = sigma[nc].cpu().numpy()
+                    yd_n = y_delay[nc]
+                    p_gt15 = 1.0 - moln_cdf_scalar_np(w0_n, wm_n, mu_n, sg_n, 15.5)
+                    q90 = moln_quantile_np(w0_n, wm_n, mu_n, sg_n, q=0.90)
+                    br15_sum += float(np.sum((p_gt15 - (yd_n > 15.5).astype(np.float64)) ** 2))
+                    q90_hits += int(np.sum(yd_n <= q90))
+
+                can_y_l.append(y_can)
+                can_p_l.append(p_cancel.squeeze(-1).cpu().numpy().astype(np.float64))
+                obs_l.append(feed["y_obs_up"] > 0.5)
+                pb0_l.append(feed["y_pb0"] > 0.5)
+
+                if len(feed["arr_idx"]) > 0:
+                    arr_t = torch.from_numpy(feed["arr_idx"]).to(device)
+                    dep_t = torch.from_numpy(feed["dep_idx"]).to(device)
+                    mar_t = torch.from_numpy(feed["margin_min"]).to(device)
+                    pc = torch.sigmoid(model.catch_head(h_out, factors, arr_t, dep_t, mar_t)).cpu().numpy()
+                    tr_y_l.append(feed["y_catch"].astype(np.float64))
+                    tr_p_l.append(pc.astype(np.float64))
+            del ch
+
+    cy = np.concatenate(can_y_l)
+    cp = np.concatenate(can_p_l)
+    obs = np.concatenate(obs_l)
+    pb0 = np.concatenate(pb0_l)
+
+    tr_brier = float("nan")
+    tr_auc = float("nan")
+    if tr_y_l:
+        ty = np.concatenate(tr_y_l)
+        tp = np.concatenate(tr_p_l)
+        tr_brier = round(float(np.mean((tp - ty) ** 2)), 6)
+        tr_auc = round(_safe_auc(ty, tp), 6)
+
+    return {
+        "crps": round(crps_sum / max(1, crps_n), 5),
+        "fv_crps": round(fv_crps_sum / max(1, fv_crps_n), 5),
+        "brier_gt15": round(br15_sum / max(1, crps_n), 6),
+        "cov_le_q90": round(q90_hits / max(1, crps_n), 5),
+        "cancel_brier": round(float(np.mean((cp - cy) ** 2)), 6),
+        "cancel_auc": round(_safe_auc(cy, cp), 6),
+        "cancel_obs_up_auc": round(_safe_auc(cy[obs], cp[obs]), 6) if np.any(obs) else float("nan"),
+        "cancel_pb0_auc": round(_safe_auc(cy[pb0], cp[pb0]), 6) if np.any(pb0) else float("nan"),
+        "transfer_brier": tr_brier,
+        "transfer_auc": tr_auc,
+    }
+
+
+def _spec_from_scaler(base_spec: ModelSpec, scaler: dict[str, Any]) -> ModelSpec:
+    return ModelSpec(
+        name=base_spec.name,
+        n_layers=base_spec.n_layers,
+        d_model=base_spec.d_model,
+        n_heads=base_spec.n_heads,
+        d_ff=base_spec.d_ff,
+        n_num_features=len(scaler["num_cols"]),
+        n_mask_features=len(scaler["nullable_cols"]),
+        n_edge_features=EDGE_ATTR_MAX_DIM,
+        n_rel_types=len(EDGE_TYPES_V2),
+        n_plr_freqs=base_spec.n_plr_freqs,
+        n_moln_components=base_spec.n_moln_components,
+        factor_dim=base_spec.factor_dim,
+        max_factor_norm=base_spec.max_factor_norm,
+        n_cat_vocab=max(8, len(scaler["cat_vocab"]) + 2),
+        n_owner_vocab=max(256, len(scaler["owner_vocab"]) + 2),
+        n_tod_vocab=base_spec.n_tod_vocab,
+        n_feeds=base_spec.n_feeds,
+        softcap=base_spec.softcap,
+        sigma_min=base_spec.sigma_min,
+    )
+
+
 def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
-    """Full GPU/CPU training harness entrypoint for Phase 2A bake-off arms."""
+    """Full GPU/CPU training & evaluation loop over `gnn_cache_v2/` chunks."""
     t0 = time.time()
     _set_seed(args.seed)
     device = _resolve_device(args.device)
-    spec = ARM_SPECS[args.arm]
-    model = RTRMModel(spec, agg_mode=args.agg_mode).to(device)
-    n_params = sum(p.numel() for p in model.parameters())
-    film_params = sum(p.numel() for p in model.film.parameters())
-
-    print(
-        f"[train] arm={args.arm} spec={spec.name} agg_mode={args.agg_mode} "
-        f"device={device} params={n_params:,} film_params={film_params} "
-        f"cache_dir={args.cache_dir} epochs={args.epochs}",
-        flush=True,
-    )
     if not args.cache_dir.exists():
         raise FileNotFoundError(
             f"Expected staged cache directory at {args.cache_dir}. "
             "Pass --smoke-test for local $0 verification without staged data."
         )
 
+    manifest = json.loads((args.cache_dir / "manifest.json").read_text())
+    scaler = torch.load(args.cache_dir / manifest["scaler_file"], map_location="cpu", weights_only=True)
+    spec = _spec_from_scaler(ARM_SPECS[args.arm], scaler)
+    model = RTRMModel(spec, agg_mode=args.agg_mode).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    film_params = sum(p.numel() for p in model.film.parameters())
+
+    train_entries = manifest["splits"]["train"]["chunks"]
+    if args.max_train_chunks is not None:
+        train_entries = train_entries[: args.max_train_chunks]
+    val_entries = manifest["splits"]["val"]["chunks"]
+    test_entries = manifest["splits"]["test"]["chunks"]
+
+    print(
+        f"[train] arm={args.arm} spec={spec.name} agg_mode={args.agg_mode} device={device} "
+        f"params={n_params:,} film_params={film_params} train_chunks={len(train_entries)} epochs={args.epochs}",
+        flush=True,
+    )
+
+    # When capped (e.g., 1-chunk local smoke), load ONLY the referenced rows to bound RAM.
+    train_row_subset: np.ndarray | None = None
+    row_remap: dict[int, int] | None = None
+    if args.max_train_chunks is not None:
+        uniq = []
+        for entry in train_entries:
+            ch = torch.load(args.cache_dir / entry["file"], map_location="cpu", weights_only=True)
+            uniq.append(ch["row_idx"].numpy().astype(np.int64))
+            del ch
+        train_row_subset = np.unique(np.concatenate(uniq))
+        row_remap = {int(orig): i for i, orig in enumerate(train_row_subset)}
+
+    store_tr = _load_split_arrays(args.cache_dir, "train", scaler, row_subset=train_row_subset, with_labels=True)
+    store_va = _load_split_arrays(args.cache_dir, "val", scaler, with_labels=True)
+    store_te = _load_split_arrays(args.cache_dir, "test", scaler, with_labels=True)
+    print(
+        f"[data] train_rows={len(store_tr['x_num']):,} val_rows={len(store_va['x_num']):,} "
+        f"test_rows={len(store_te['x_num']):,} rss={_peak_rss_gib():.2f}GiB",
+        flush=True,
+    )
+
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     kd_w = 0.25 if args.arm == "v7_distilled_l4" else 0.0
-    _ = opt, kd_w  # Connected in real snapshot dataloader loop on GPU VM
+    history: list[dict[str, Any]] = []
+    best_val_crps = float("inf")
+    best_state: dict[str, torch.Tensor] | None = None
 
-    # Export hook ready for end-of-arm evaluation
+    for ep in range(1, args.epochs + 1):
+        ep_t0 = time.time()
+        model.train()
+        ep_loss = 0.0
+        ep_steps = 0
+        for entry in train_entries:
+            ch = torch.load(args.cache_dir / entry["file"], map_location="cpu", weights_only=True)
+            n_snaps = int(ch["n_snaps"])
+            for s0 in range(0, n_snaps, args.snaps_per_batch):
+                s1 = min(n_snaps, s0 + args.snaps_per_batch)
+                feed = _slice_chunk_batch(ch, store_tr, row_remap, s0, s1, args.agg_mode)
+                opt.zero_grad(set_to_none=True)
+                loss, parts = compute_total_loss(model, feed, args.agg_mode, device, apply_augs=True, teacher_kd_w=kd_w)
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite loss at ep={ep} step={ep_steps}: {parts}")
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                opt.step()
+                ep_loss += parts["total"]
+                ep_steps += 1
+            del ch
+
+        val_m = _eval_split_chunks(
+            model, args.cache_dir, val_entries, store_va, args.agg_mode, device,
+            snaps_per_batch=args.eval_snaps_per_batch,
+            max_chunks=args.max_eval_chunks,
+        )
+        ep_sec = time.time() - ep_t0
+        if val_m["crps"] < best_val_crps:
+            best_val_crps = val_m["crps"]
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        history.append({"epoch": ep, "train_loss": round(ep_loss / max(1, ep_steps), 5), "steps": ep_steps, "val_crps": val_m["crps"], "sec": round(ep_sec, 1)})
+        print(f"  [ep {ep:02d}/{args.epochs}] ({ep_sec:.1f}s) steps={ep_steps} tr_loss={ep_loss/max(1,ep_steps):.4f} val_crps={val_m['crps']:.5f} val_can_auc={val_m['cancel_auc']}", flush=True)
+
+    if best_state is not None:
+        model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+
+    test_m = _eval_split_chunks(
+        model, args.cache_dir, test_entries, store_te, args.agg_mode, device,
+        snaps_per_batch=args.eval_snaps_per_batch,
+        max_chunks=args.max_eval_chunks,
+    )
+    gate_g3 = check_cancel_fallback_gate(test_m, ref_obs_up_auc=args.ref_obs_up_auc)
+
     onnx_info: dict[str, Any] = {"ort_parity_max_diff": None, "t8_det_diff": None}
     if args.export_onnx:
         out_onnx = args.out_json.parent / f"{args.arm}_{args.agg_mode}.onnx"
@@ -1251,23 +1725,20 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
         "device": str(device),
         "total_params": n_params,
         "film_params": film_params,
+        "train_chunks": len(train_entries),
+        "epochs": args.epochs,
         "cancel_lgbm_fallback": args.cancel_lgbm_fallback,
-        "crps": None,
-        "fv_crps": None,
-        "brier_gt15": None,
-        "cov_le_q90": None,
-        "cancel_brier": None,
-        "cancel_auc": None,
-        "cancel_obs_up_auc": None,
-        "cancel_pb0_auc": None,
-        "transfer_brier": None,
-        "transfer_auc": None,
+        "gate_g3_check": gate_g3,
+        "history": history,
+        **test_m,
         "ort_parity_max_diff": onnx_info["ort_parity_max_diff"],
         "t8_det_diff": onnx_info["t8_det_diff"],
+        "peak_rss_gib": round(_peak_rss_gib(), 3),
         "elapsed_sec": round(time.time() - t0, 2),
     }
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(payload, indent=2) + "\n")
+    print(f"[done] saved {args.out_json} (rss={payload['peak_rss_gib']}GiB, elapsed={payload['elapsed_sec']}s)", flush=True)
     return payload
 
 
@@ -1287,6 +1758,10 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--cache-dir", type=Path, default=Path("data/processed/gnn_cache_v2"))
+    p.add_argument("--max-train-chunks", type=int, default=None, help="Cap number of train chunks (default None = all 43).")
+    p.add_argument("--max-eval-chunks", type=int, default=None, help="Optional cap on val/test chunks for fast smoke tests.")
+    p.add_argument("--snaps-per-batch", type=int, default=4)
+    p.add_argument("--eval-snaps-per-batch", type=int, default=8)
     p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=2e-4)
