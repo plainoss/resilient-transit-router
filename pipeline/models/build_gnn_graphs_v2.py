@@ -1000,6 +1000,8 @@ def build_train_scaler_stats_v2(
 
 
 DEFAULT_MIN_TRANSFER_MIN: float = 6.0
+PAIR_MARGIN_NAN_FILL: float = 0.0
+PAIR_ACTUAL_MARGIN_NAN_FILL: float = -1.0
 
 
 def _pack_chunk_edges_and_pairs(
@@ -1307,12 +1309,12 @@ def _pack_chunk_edges_and_pairs(
                 copy=True,
             )
             pm = np.array(
-                np.nan_to_num(pairs_df["pair_margin"].to_numpy(dtype=np.float32), nan=0.0),
+                np.nan_to_num(pairs_df["pair_margin"].to_numpy(dtype=np.float32), nan=PAIR_MARGIN_NAN_FILL),
                 dtype=np.float16,
                 copy=True,
             )
             pam = np.array(
-                np.nan_to_num(pairs_df["pair_actual_margin"].to_numpy(dtype=np.float32), nan=0.0),
+                np.nan_to_num(pairs_df["pair_actual_margin"].to_numpy(dtype=np.float32), nan=PAIR_ACTUAL_MARGIN_NAN_FILL),
                 dtype=np.float16,
                 copy=True,
             )
@@ -1731,8 +1733,8 @@ def build_transfers_cache_v2(
                 na.local_idx AS src,
                 nb.local_idx AS dst,
                 CAST(s.file_row_number AS INTEGER) AS tr_row_idx,
-                CAST(COALESCE(s.sched_buffer_min, 0.0) - COALESCE(s.min_transfer_min, {float(DEFAULT_MIN_TRANSFER_MIN)}) AS FLOAT) AS sched_margin,
-                CAST(COALESCE(s.actual_transfer_margin_min, 0.0) AS FLOAT) AS actual_margin,
+                CAST(COALESCE(s.sched_buffer_min, {float(PAIR_MARGIN_NAN_FILL)}) - COALESCE(s.min_transfer_min, {float(DEFAULT_MIN_TRANSFER_MIN)}) AS FLOAT) AS sched_margin,
+                CAST(COALESCE(s.actual_transfer_margin_min, {float(PAIR_ACTUAL_MARGIN_NAN_FILL)}) AS FLOAT) AS actual_margin,
                 CAST(s.caught AS TINYINT) AS caught
             FROM read_parquet('{tr_snap}', file_row_number=true) s
             JOIN _chunk_snaps cs ON s.t_now_utc = cs.t_now_utc
@@ -1755,8 +1757,20 @@ def build_transfers_cache_v2(
         )
         pair_row_idx = torch.from_numpy(np.array(tr_pairs_df["tr_row_idx"].to_numpy(dtype=np.int32), dtype=np.int32, copy=True))
         # pair_margin is strictly scheduled (sched_buffer_min - min_transfer_min); realized margin lives in pair_actual_margin (label/audit only).
-        pair_margin = torch.from_numpy(np.array(tr_pairs_df["sched_margin"].to_numpy(dtype=np.float16), dtype=np.float16, copy=True))
-        pair_actual_margin = torch.from_numpy(np.array(tr_pairs_df["actual_margin"].to_numpy(dtype=np.float16), dtype=np.float16, copy=True))
+        pair_margin = torch.from_numpy(
+            np.array(
+                np.nan_to_num(tr_pairs_df["sched_margin"].to_numpy(dtype=np.float32), nan=PAIR_MARGIN_NAN_FILL),
+                dtype=np.float16,
+                copy=True,
+            )
+        )
+        pair_actual_margin = torch.from_numpy(
+            np.array(
+                np.nan_to_num(tr_pairs_df["actual_margin"].to_numpy(dtype=np.float32), nan=PAIR_ACTUAL_MARGIN_NAN_FILL),
+                dtype=np.float16,
+                copy=True,
+            )
+        )
         pair_caught = torch.from_numpy(np.array(tr_pairs_df["caught"].to_numpy(dtype=np.int8), dtype=np.int8, copy=True))
 
         chunk_file = split_dir / f"chunk_{c_idx:03d}.pt"
@@ -2236,6 +2250,7 @@ def verify_cache_zero_leakage_v2(
     print(f"[verify] EvalDatasets 1:1 row & key parity PASSED (test={n_ev_te:,} | ko={n_ev_ko:,} | tr={n_ev_tr:,} | sr={n_ev_sr:,})", flush=True)
 
     # 6. Verify every graph chunk: 0 cross-t_now leaks, 0 OOB indices, 0 NaN/Inf edges, 1:1 row coverage
+    expect_sched_only = manifest_meta.get("pair_margin_semantics") == "scheduled_only"
     split_tnow_ranges: dict[str, tuple[int, int]] = {}
     audit_report: dict[str, Any] = {}
 
@@ -2269,11 +2284,28 @@ def verify_cache_zero_leakage_v2(
         oob_edges = 0
         total_tr_pairs_covered = np.zeros(n_feat_rows, dtype=np.int32) if split_name == "transfers_test" else None
 
-        tr_ids_a = tr_ids_b = None
+        tr_ids_a = tr_ids_b = tr_sched_margin = tr_actual_margin = None
         if split_name == "transfers_test":
-            tr_tbl = pq.read_table(snap_path, columns=["id_A", "id_B"])
+            tr_cols = ["id_A", "id_B"]
+            if expect_sched_only:
+                tr_cols.extend(["sched_buffer_min", "min_transfer_min", "actual_transfer_margin_min"])
+            tr_tbl = pq.read_table(snap_path, columns=tr_cols)
             tr_ids_a = tr_tbl["id_A"].to_numpy(zero_copy_only=False)
             tr_ids_b = tr_tbl["id_B"].to_numpy(zero_copy_only=False)
+            if expect_sched_only:
+                _sb = np.nan_to_num(
+                    tr_tbl["sched_buffer_min"].to_numpy(zero_copy_only=False).astype(np.float32),
+                    nan=PAIR_MARGIN_NAN_FILL,
+                )
+                _mt = np.nan_to_num(
+                    tr_tbl["min_transfer_min"].to_numpy(zero_copy_only=False).astype(np.float32),
+                    nan=DEFAULT_MIN_TRANSFER_MIN,
+                )
+                tr_sched_margin = _sb - _mt
+                tr_actual_margin = np.nan_to_num(
+                    tr_tbl["actual_transfer_margin_min"].to_numpy(zero_copy_only=False).astype(np.float32),
+                    nan=PAIR_ACTUAL_MARGIN_NAN_FILL,
+                )
             del tr_tbl
 
         sr_arr_ids = sr_dep_ids = None
@@ -2311,6 +2343,10 @@ def verify_cache_zero_leakage_v2(
                 assert len(p_ptr_all) == n_snaps + 1 and p_ptr_all[0] == 0
                 assert np.all(np.diff(p_ptr_all) >= 0) and p_ptr_all[-1] == pi_all.shape[1]
                 assert pi_all.shape[0] == 2 and pm_all.shape == (pi_all.shape[1],)
+                if expect_sched_only:
+                    assert "pair_actual_margin" in ch, (
+                        f"{split_name}: missing pair_actual_margin under pair_margin_semantics='scheduled_only'"
+                    )
                 if "pair_actual_margin" in ch:
                     pam_all = ch["pair_actual_margin"].numpy()
                     assert pam_all.shape == (pi_all.shape[1],)
@@ -2372,6 +2408,20 @@ def verify_cache_zero_leakage_v2(
                 assert np.all(f_side[sg] == 0) and np.all(f_side[dg] == 1), "transfers_test feat_side mismatch"
                 assert np.array_equal(tr_ids_a[row_idx[sg]], tr_ids_a[pr]), "transfers_test id_A endpoint mismatch"
                 assert np.array_equal(tr_ids_b[row_idx[dg]], tr_ids_b[pr]), "transfers_test id_B endpoint mismatch"
+                if expect_sched_only:
+                    assert tr_sched_margin is not None and tr_actual_margin is not None
+                    assert np.allclose(
+                        ch["pair_margin"].numpy().astype(np.float32),
+                        tr_sched_margin[pr],
+                        atol=0.1,
+                        rtol=1e-2,
+                    ), "transfers_test pair_margin does not match scheduled margin (sched_buffer_min - min_transfer_min)"
+                    assert np.allclose(
+                        ch["pair_actual_margin"].numpy().astype(np.float32),
+                        tr_actual_margin[pr],
+                        atol=0.1,
+                        rtol=1e-2,
+                    ), "transfers_test pair_actual_margin does not match actual_transfer_margin_min"
 
             if split_name == "sample_routes_test":
                 assert sr_arr_ids is not None and sr_dep_ids is not None
