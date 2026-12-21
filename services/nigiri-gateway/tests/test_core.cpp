@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -10,6 +11,7 @@
 #include "json.hpp"
 #include "journey_uid.hpp"
 #include "sweep.hpp"
+#include "tz_berlin.hpp"
 
 #define REQUIRE(cond)                                                          \
   do {                                                                         \
@@ -252,6 +254,26 @@ static void test_json_roundtrip_and_escaping() {
   auto const f = json::extract_f64(R"({"openboards_real_delay_sec":42.5})",
                                    "openboards_real_delay_sec");
   REQUIRE(f.has_value() && std::fabs(*f - 42.5) < 1e-6);
+  REQUIRE(json::opt_f64(std::numeric_limits<double>::quiet_NaN()) == "null");
+  REQUIRE(json::opt_f64(std::numeric_limits<double>::infinity()) == "null");
+}
+
+static void test_berlin_tz_and_dst() {
+  // Winter (CET = UTC+1): 2026-12-21 00:00 local == 2026-12-20 23:00 UTC.
+  auto const cet_mid = berlin_date_midnight_utc_sec(2026, 12, 21);
+  auto const cet_utc_mid = days_from_civil(2026, 12, 21) * 86400LL;
+  REQUIRE(cet_mid == cet_utc_mid - 3600LL);
+  REQUIRE(format_service_date_berlin(cet_mid) == "2026-12-21");
+  REQUIRE(format_service_date_berlin(cet_mid - 1) == "2026-12-20");
+
+  // Summer (CEST = UTC+2): 2026-06-21 00:00 local == 2026-06-20 22:00 UTC.
+  auto const cest_mid = berlin_date_midnight_utc_sec(2026, 6, 21);
+  auto const cest_utc_mid = days_from_civil(2026, 6, 21) * 86400LL;
+  REQUIRE(cest_mid == cest_utc_mid - 7200LL);
+  REQUIRE(format_service_date_berlin(cest_mid) == "2026-06-21");
+  REQUIRE(berlin_day_midnight_epoch_sec(cest_mid + 3600) == cest_mid);
+  // Explicit tz_offset_min override matches Rust engine when provided.
+  REQUIRE(berlin_date_midnight_utc_sec(2026, 6, 21, 120) == cest_mid);
 }
 
 static void test_http_query_params() {
@@ -272,6 +294,7 @@ int main() {
   test_journey_uid_v2();
   test_dedup_static_and_direct_alts();
   test_json_roundtrip_and_escaping();
+  test_berlin_tz_and_dst();
   test_http_query_params();
   std::cout << "All nigiri-gateway core tests PASSED\n";
   return 0;

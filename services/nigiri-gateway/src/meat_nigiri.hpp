@@ -198,9 +198,19 @@ class SubMinuteDelayOverlay {
                         std::uint16_t stop_idx,
                         DelayEventType event_type) const;
 
+  bool is_trip_fully_canceled(std::string const& trip_uid) const {
+    auto it = canceled_trips_.find(trip_uid);
+    return it != canceled_trips_.end() && !it->second;
+  }
+
   bool is_trip_partial_cancel(std::string const& trip_uid) const;
 
-  std::size_t size() const noexcept { return entries_.size(); }
+  std::size_t size() const noexcept {
+    return entries_.size() + canceled_trips_.size();
+  }
+  bool empty() const noexcept {
+    return entries_.empty() && canceled_trips_.empty();
+  }
   void clear() noexcept {
     entries_.clear();
     canceled_trips_.clear();

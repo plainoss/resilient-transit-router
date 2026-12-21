@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <iomanip>
 #include <optional>
@@ -66,7 +67,7 @@ inline std::string opt_i32(std::optional<std::int32_t> const& v) {
 }
 
 inline std::string opt_f64(std::optional<double> const& v) {
-  if (!v.has_value()) {
+  if (!v.has_value() || !std::isfinite(*v)) {
     return "null";
   }
   std::ostringstream oss;

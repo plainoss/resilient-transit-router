@@ -11,26 +11,55 @@ use crate::montecarlo::McMetrics;
 use crate::rtrp::{RtrpEventRecord, RtrpSnapshot, RTRP_NUM_BINS};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const ENV_GATEWAY_URL: &str = "RTR_NIGIRI_GATEWAY_URL";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const JOURNEY_UID_TIME_TOLERANCE_SEC: i64 = 120;
+pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Normalizes an optional gateway URL string (trims whitespace and trailing `/`).
+static CACHED_GATEWAY_URL: OnceLock<Option<String>> = OnceLock::new();
+
+/// Validates and normalizes an optional gateway URL string:
+/// - scheme must be strictly `http` or `https`
+/// - host must be non-empty
+/// - rejects userinfo (`@`), query (`?`), fragment (`#`), and whitespace/control chars
+/// - strips trailing `/`
 pub fn parse_gateway_url(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+        return None;
     }
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return None;
+    };
+    if trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
-/// Reads `RTR_NIGIRI_GATEWAY_URL`. Returns `None` when unset or empty.
+/// Reads and caches `RTR_NIGIRI_GATEWAY_URL` once at first access.
+/// Returns `None` when unset, empty, or invalid.
 pub fn gateway_url_from_env() -> Option<String> {
-    let val = std::env::var(ENV_GATEWAY_URL).ok();
-    parse_gateway_url(val.as_deref())
+    CACHED_GATEWAY_URL
+        .get_or_init(|| {
+            let val = std::env::var(ENV_GATEWAY_URL).ok();
+            parse_gateway_url(val.as_deref())
+        })
+        .clone()
 }
 
 /// Overflow-safe numeric `±tolerance_sec` check for `journey_uid` v2 matching.
@@ -73,6 +102,12 @@ pub struct GatewayRouteRequest {
     pub include_leg_alternatives: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub use_meat_dp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tz_offset_min: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk_pace: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -105,8 +140,10 @@ pub struct GatewayCandidateLeg {
     pub to_id: String,
     #[serde(default)]
     pub to_name: String,
+    /// Inclusive boarding stop index on the run.
     #[serde(default)]
     pub stop_enter: u16,
+    /// Inclusive alighting stop index on the run (normalized from nigiri's exclusive `stop_range_.to_`).
     #[serde(default)]
     pub stop_exit: u16,
     #[serde(default)]
@@ -250,7 +287,7 @@ pub async fn fetch_gateway_routes(
     let url = format!("{}/route", base_url.trim_end_matches('/'));
     let payload = serde_json::to_vec(req).map_err(|e| GatewayError::Serialize(e.to_string()))?;
 
-    let resp = client
+    let mut resp = client
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .timeout(timeout)
@@ -260,10 +297,26 @@ pub async fn fetch_gateway_routes(
         .map_err(|e| GatewayError::Transport(e.to_string()))?;
 
     let status = resp.status();
-    let bytes = resp
-        .bytes()
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_RESPONSE_BYTES as u64 {
+            return Err(GatewayError::Transport(format!(
+                "gateway response exceeds {MAX_RESPONSE_BYTES} byte limit (content-length={cl})"
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| GatewayError::Transport(e.to_string()))?;
+        .map_err(|e| GatewayError::Transport(e.to_string()))?
+    {
+        if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(GatewayError::Transport(format!(
+                "gateway response exceeds {MAX_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
     if !status.is_success() {
         let preview = String::from_utf8_lossy(&bytes);
@@ -298,20 +351,28 @@ pub struct MappedLeg<'a> {
 
 /// Maps a single gateway `journey_uid` v2 leg onto `RtrpSnapshot`.
 /// Strictly keyed by `(operator_uid, journey_uid)` — NEVER falls back to raw
-/// GTFS `trip_id`.
+/// GTFS `trip_id`. When a loaded `RtrpSnapshot` uses only legacy non-`v2:` keys
+/// (e.g. `trip.internal_id`), explicitly reports `"key_schema_pending_jv2"` so
+/// zero silent false aliases can occur.
 pub fn map_leg_to_rtrp<'a>(
     leg: &'a GatewayCandidateLeg,
     rtrp: Option<&'a RtrpSnapshot>,
 ) -> MappedLeg<'a> {
     let mut dep_event = None;
     let mut arr_event = None;
-    let mut matched = false;
+    let mut status: &'static str = "unmatched";
 
     if !leg.is_footpath && journey_uid_matches_operator(&leg.operator_uid, &leg.journey_uid) {
         if let Some(snap) = rtrp {
-            dep_event = snap.get_departure_event(&leg.journey_uid, leg.stop_enter);
-            arr_event = snap.get_arrival_event(&leg.journey_uid, leg.stop_exit);
-            matched = dep_event.is_some() || arr_event.is_some();
+            if !snap.is_empty() && !snap.has_v2_journey_uid_keys() {
+                status = "key_schema_pending_jv2";
+            } else {
+                dep_event = snap.get_departure_event(&leg.journey_uid, leg.stop_enter);
+                arr_event = snap.get_arrival_event(&leg.journey_uid, leg.stop_exit);
+                if dep_event.is_some() || arr_event.is_some() {
+                    status = "matched";
+                }
+            }
         }
     }
 
@@ -361,7 +422,7 @@ pub fn map_leg_to_rtrp<'a>(
 
     MappedLeg {
         leg,
-        rtrp_match_status: if matched { "matched" } else { "unmatched" },
+        rtrp_match_status: status,
         dep_event,
         arr_event,
         eff_live_dep_delay_min,
@@ -427,7 +488,9 @@ pub fn mapped_leg_to_leg_info(m: &MappedLeg<'_>) -> LegInfo {
 }
 
 /// Maps a `GatewayRouteResponse` onto `QueryResult`, binding every non-footpath
-/// leg to `RtrpSnapshot` via `journey_uid` v2. Returns `(QueryResult, matched_legs)`.
+/// leg to `RtrpSnapshot` via `journey_uid` v2.
+/// Returns `(QueryResult, matched_legs, match_mode)` where `match_mode` is
+/// `"jv2"`, `"key_schema_pending_jv2"`, or `"none"`.
 #[allow(clippy::too_many_arguments)]
 pub fn map_gateway_response_to_query_result(
     resp: &GatewayRouteResponse,
@@ -438,8 +501,9 @@ pub fn map_gateway_response_to_query_result(
     dest_name: &str,
     date: &str,
     params: &QueryParams,
-) -> (QueryResult, usize) {
+) -> (QueryResult, usize, &'static str) {
     let mut matched_legs = 0usize;
+    let mut saw_pending_schema = false;
     let mut itineraries = Vec::with_capacity(resp.candidates.len());
 
     for (idx, cand) in resp.candidates.iter().enumerate() {
@@ -452,6 +516,8 @@ pub fn map_gateway_response_to_query_result(
             let mapped = map_leg_to_rtrp(leg, rtrp);
             if mapped.rtrp_match_status == "matched" {
                 matched_legs += 1;
+            } else if mapped.rtrp_match_status == "key_schema_pending_jv2" {
+                saw_pending_schema = true;
             }
             if mapped.is_canceled {
                 any_canceled = true;
@@ -600,7 +666,15 @@ pub fn map_gateway_response_to_query_result(
         best_p90_id: best_mean_id,
     };
 
-    (result, matched_legs)
+    let match_mode = if saw_pending_schema && matched_legs == 0 {
+        "key_schema_pending_jv2"
+    } else if rtrp.is_some_and(|s| !s.is_empty() && s.has_v2_journey_uid_keys()) {
+        "jv2"
+    } else {
+        "none"
+    };
+
+    (result, matched_legs, match_mode)
 }
 
 #[cfg(test)]
@@ -655,6 +729,17 @@ mod tests {
             parse_gateway_url(Some(" http://127.0.0.1:8090/// ")),
             Some("http://127.0.0.1:8090".to_string())
         );
+        assert_eq!(
+            parse_gateway_url(Some("https://gateway.internal:8443/")),
+            Some("https://gateway.internal:8443".to_string())
+        );
+        // Reject non-http(s), userinfo, query, fragment, missing host, embedded whitespace.
+        assert_eq!(parse_gateway_url(Some("ftp://127.0.0.1:8090")), None);
+        assert_eq!(parse_gateway_url(Some("http://user:pass@127.0.0.1:8090")), None);
+        assert_eq!(parse_gateway_url(Some("http://127.0.0.1:8090?foo=bar")), None);
+        assert_eq!(parse_gateway_url(Some("http://127.0.0.1:8090#frag")), None);
+        assert_eq!(parse_gateway_url(Some("http:///route")), None);
+        assert_eq!(parse_gateway_url(Some("http://bad host:8090")), None);
     }
 
     #[test]
@@ -773,7 +858,7 @@ mod tests {
             1_766_311_000,
             1_766_325_000,
             &[
-                ("v2:DE:DB:deadbeefcafebabe", &[dep_ev, arr_ev]),
+                ("v2:DE:DB:deadbeefcafebabe", &[dep_ev.clone(), arr_ev]),
                 ("v2:DE:DB:000000000000cace", &[cancel_ev]),
             ],
         )
@@ -803,6 +888,11 @@ mod tests {
         assert!(mapped.p_delay_gt5 > 0.5);
         assert!(mapped.expected_arr_delay_min > 5.0);
 
+        // Inclusive stop_exit check: stop_enter=0..=5 -> 6 total stops, 4 intermediate.
+        let leg_info = mapped_leg_to_leg_info(&mapped);
+        assert_eq!(leg_info.total_stops, 6);
+        assert_eq!(leg_info.intermediate_stops_count, 4);
+
         // Wrong operator_uid must NOT match even with same hash string.
         let wrong_op = GatewayCandidateLeg {
             operator_uid: "DE:FLX".to_string(),
@@ -822,6 +912,19 @@ mod tests {
         assert_eq!(mapped_c.rtrp_match_status, "matched");
         assert!(mapped_c.is_canceled);
         assert!((mapped_c.p_cancel - 1.0).abs() < 1e-6);
+
+        // Legacy non-v2 RtrpSnapshot (keyed by internal_id like "fv:ICE512") must
+        // report key_schema_pending_jv2 instead of silently aliasing raw trip_ids.
+        let legacy_bytes = RtrpSnapshot::encode(
+            1_766_311_000,
+            1_766_325_000,
+            &[("fv:ICE512", &[dep_ev])],
+        )
+        .expect("encode legacy rtrp");
+        let legacy_snap = RtrpSnapshot::from_bytes(&legacy_bytes).expect("decode legacy rtrp");
+        assert!(!legacy_snap.has_v2_journey_uid_keys());
+        let leg_legacy = map_leg_to_rtrp(&canceled_leg, Some(&legacy_snap));
+        assert_eq!(leg_legacy.rtrp_match_status, "key_schema_pending_jv2");
     }
 
     #[test]
@@ -875,7 +978,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (qr, matched) = map_gateway_response_to_query_result(
+        let (qr, matched, match_mode) = map_gateway_response_to_query_result(
             &resp,
             None,
             bin_upper,
@@ -886,6 +989,7 @@ mod tests {
             &params,
         );
         assert_eq!(matched, 0);
+        assert_eq!(match_mode, "none");
         assert_eq!(qr.itineraries.len(), 2);
         assert_eq!(qr.best_mean_id.as_deref(), Some("j_fast"));
         assert!((qr.itineraries[0].metrics.expected_arr_min - 703.0).abs() < 1e-6);
@@ -905,6 +1009,9 @@ mod tests {
             include_static_pass: true,
             include_leg_alternatives: true,
             use_meat_dp: None,
+            tz_offset_min: Some(60),
+            mode: None,
+            walk_pace: None,
         };
 
         // 1. Mock 200 OK server
@@ -961,7 +1068,30 @@ mod tests {
         srv_err.await.expect("server join");
         assert!(matches!(err_res, Err(GatewayError::HttpStatus(503, _))));
 
-        // 3. Unreachable port -> clean Transport Err within timeout
+        // 3. Oversized Content-Length (> 8 MiB) rejected cleanly
+        let listener_big = TcpListener::bind("127.0.0.1:0").await.expect("bind big");
+        let addr_big = listener_big.local_addr().expect("big addr");
+        let srv_big = tokio::spawn(async move {
+            let (mut sock, _) = listener_big.accept().await.expect("accept");
+            let mut buf = vec![0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_RESPONSE_BYTES + 1
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let big_res = fetch_gateway_routes(
+            &client,
+            &format!("http://{addr_big}"),
+            &req,
+            DEFAULT_TIMEOUT,
+        )
+        .await;
+        srv_big.await.expect("server join");
+        assert!(matches!(big_res, Err(GatewayError::Transport(_))));
+
+        // 4. Unreachable port -> clean Transport Err within timeout
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind closed");
         let closed_addr = closed_listener.local_addr().expect("closed addr");
         drop(closed_listener);

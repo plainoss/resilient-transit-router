@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
@@ -63,7 +64,10 @@ class StubBackend final : public RoutingBackend {
 
   std::string backend_name() const override { return "stub-no-nigiri"; }
   bool ready() const override { return true; }
-  std::uint64_t generation() const override { return generation_; }
+  std::uint64_t generation() const override {
+    std::lock_guard lock(mu_);
+    return generation_;
+  }
   std::int64_t rt_feed_timestamp() const override { return 0; }
   bool meat_dp_enabled() const override { return use_meat_dp_; }
 
@@ -128,6 +132,7 @@ class StubBackend final : public RoutingBackend {
   }
 
   ReloadResult reload(std::string const&, std::string const&) override {
+    std::lock_guard lock(mu_);
     ++generation_;
     return ReloadResult{
         .ok = true,
@@ -222,26 +227,59 @@ int main() {
                       .value_or(false);
               backend->set_trip_canceled_overlay(*trip_uid, partial);
             } else {
+              if (stop_opt.has_value() &&
+                  (*stop_opt < 0 || *stop_opt > 65535)) {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"json({"ok":false,"error":"stop_idx out of bounds (0..65535)"})json"};
+              }
               auto const ev_str =
                   json::extract_string(req.body, "event_type").value_or("dep");
-              auto const ev_type = (ev_str == "arr")
-                                       ? meat::DelayEventType::kArr
-                                       : meat::DelayEventType::kDep;
+              meat::DelayEventType ev_type;
+              if (ev_str == "arr") {
+                ev_type = meat::DelayEventType::kArr;
+              } else if (ev_str == "dep") {
+                ev_type = meat::DelayEventType::kDep;
+              } else {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"json({"ok":false,"error":"invalid event_type (expected arr|dep)"})json"};
+              }
               auto const src_str =
                   json::extract_string(req.body, "source").value_or("gtfsrt");
-              meat::DelaySource src = meat::DelaySource::kGtfsRt;
-              if (src_str == "openboards_real") {
+              meat::DelaySource src;
+              if (src_str == "gtfsrt") {
+                src = meat::DelaySource::kGtfsRt;
+              } else if (src_str == "openboards_real") {
                 src = meat::DelaySource::kOpenBoardsReal;
               } else if (src_str == "predicted") {
                 src = meat::DelaySource::kPredicted;
               } else if (src_str == "static") {
                 src = meat::DelaySource::kStatic;
+              } else {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"json({"ok":false,"error":"invalid source (expected static|gtfsrt|openboards_real|predicted)"})json"};
+              }
+              auto const delay_sec =
+                  json::extract_i64(req.body, "delay_sec").value_or(0);
+              if (delay_sec < -7200 || delay_sec > 86400) {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"json({"ok":false,"error":"delay_sec out of bounds (-7200..86400)"})json"};
+              }
+              auto const ob_real =
+                  json::extract_f64(req.body, "openboards_real_delay_sec");
+              if (ob_real.has_value() &&
+                  (!std::isfinite(*ob_real) || *ob_real < -7200.0 ||
+                   *ob_real > 86400.0)) {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"json({"ok":false,"error":"openboards_real_delay_sec out of bounds (-7200..86400)"})json"};
               }
               meat::DelayOverlayEntry entry{
-                  .delay_sec = static_cast<std::int32_t>(
-                      json::extract_i64(req.body, "delay_sec").value_or(0)),
-                  .openboards_real_delay_sec =
-                      json::extract_f64(req.body, "openboards_real_delay_sec"),
+                  .delay_sec = static_cast<std::int32_t>(delay_sec),
+                  .openboards_real_delay_sec = ob_real,
                   .updated_epoch_sec =
                       json::extract_i64(req.body, "updated_epoch_sec")
                           .value_or(0),
@@ -251,8 +289,8 @@ int main() {
                           .value_or(false),
                   .source = src,
               };
-              auto const stop_idx = static_cast<std::uint16_t>(
-                  std::clamp<std::int64_t>(stop_opt.value_or(0), 0, 65535));
+              auto const stop_idx =
+                  static_cast<std::uint16_t>(stop_opt.value_or(0));
               backend->set_delay_overlay_entry(
                   meat::DelayOverlayKey{*trip_uid, stop_idx, ev_type}, entry);
             }
@@ -261,14 +299,33 @@ int main() {
                      station_id.has_value() && !station_id->empty()) {
             auto const kind_str =
                 json::extract_string(req.body, "kind").value_or("hub_platform");
-            meat::TransferOverrideKind kind =
-                meat::TransferOverrideKind::kHubPlatform;
-            if (kind_str == "systemanschluss") {
+            meat::TransferOverrideKind kind;
+            if (kind_str == "hub_platform") {
+              kind = meat::TransferOverrideKind::kHubPlatform;
+            } else if (kind_str == "systemanschluss") {
               kind = meat::TransferOverrideKind::kSystemanschluss;
             } else if (kind_str == "kopfbahnhof") {
               kind = meat::TransferOverrideKind::kKopfbahnhof;
             } else if (kind_str == "manual") {
               kind = meat::TransferOverrideKind::kManual;
+            } else {
+              return HttpResponse{
+                  .status = 400,
+                  .body = R"json({"ok":false,"error":"invalid kind (expected systemanschluss|kopfbahnhof|hub_platform|manual)"})json"};
+            }
+            auto const min_tr =
+                json::extract_i64(req.body, "min_transfer_sec").value_or(240);
+            if (min_tr < 0 || min_tr > 7200) {
+              return HttpResponse{
+                  .status = 400,
+                  .body = R"json({"ok":false,"error":"min_transfer_sec out of bounds (0..7200)"})json"};
+            }
+            auto const extra_buf =
+                json::extract_i64(req.body, "extra_buffer_sec").value_or(0);
+            if (extra_buf < 0 || extra_buf > 7200) {
+              return HttpResponse{
+                  .status = 400,
+                  .body = R"json({"ok":false,"error":"extra_buffer_sec out of bounds (0..7200)"})json"};
             }
             meat::TransferOverrideKey key{
                 .station_id = *station_id,
@@ -283,12 +340,8 @@ int main() {
             };
             meat::TransferOverride val{
                 .kind = kind,
-                .min_transfer_sec = static_cast<std::int32_t>(
-                    json::extract_i64(req.body, "min_transfer_sec")
-                        .value_or(240)),
-                .extra_buffer_sec = static_cast<std::int32_t>(
-                    json::extract_i64(req.body, "extra_buffer_sec")
-                        .value_or(0)),
+                .min_transfer_sec = static_cast<std::int32_t>(min_tr),
+                .extra_buffer_sec = static_cast<std::int32_t>(extra_buf),
                 .guaranteed =
                     json::extract_bool(req.body, "guaranteed").value_or(false),
                 .label = json::extract_string(req.body, "label").value_or(""),
@@ -318,12 +371,22 @@ int main() {
             r.date = json::extract_string(req.body, "date").value_or("");
             r.dep_epoch_sec =
                 json::extract_i64(req.body, "dep_epoch_sec").value_or(0);
-            r.window_min = static_cast<std::int32_t>(
-                json::extract_i64(req.body, "window_min").value_or(120));
+            auto const win =
+                json::extract_i64(req.body, "window_min").value_or(120);
+            if (win < 1 || win > 1440) {
+              return HttpResponse{
+                  .status = 400,
+                  .body = R"json({"ok":false,"error":"window_min out of bounds (1..1440)"})json"};
+            }
+            r.window_min = static_cast<std::int32_t>(win);
             auto const raw_transfers =
                 json::extract_i64(req.body, "max_transfers").value_or(4);
-            r.max_transfers = static_cast<std::uint8_t>(
-                std::clamp<std::int64_t>(raw_transfers, 0, 10));
+            if (raw_transfers < 0 || raw_transfers > 10) {
+              return HttpResponse{
+                  .status = 400,
+                  .body = R"json({"ok":false,"error":"max_transfers out of bounds (0..10)"})json"};
+            }
+            r.max_transfers = static_cast<std::uint8_t>(raw_transfers);
             r.include_static_pass =
                 json::extract_bool(req.body, "include_static_pass")
                     .value_or(true);
@@ -334,22 +397,46 @@ int main() {
             if (auto const sm =
                     json::extract_i64(req.body, "sub_min_delay_sec");
                 sm.has_value()) {
+              if (*sm < -7200 || *sm > 86400) {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"json({"ok":false,"error":"sub_min_delay_sec out of bounds (-7200..86400)"})json"};
+              }
               r.sub_min_delay_sec = static_cast<std::int32_t>(*sm);
             }
+            if (auto const tz = json::extract_i64(req.body, "tz_offset_min");
+                tz.has_value()) {
+              if (*tz < -840 || *tz > 840) {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"json({"ok":false,"error":"tz_offset_min out of bounds (-840..840)"})json"};
+              }
+              r.tz_offset_min = static_cast<std::int32_t>(*tz);
+            }
+            r.mode = json::extract_string(req.body, "mode");
+            r.walk_pace = json::extract_string(req.body, "walk_pace");
           } else if (req.method == "GET") {
             auto const qp = parse_query_params(req.query);
             auto get_str = [&](char const* k) -> std::string {
               auto it = qp.find(k);
               return it == qp.end() ? "" : it->second;
             };
+            bool bad_num = false;
             auto get_i64 = [&](char const* k) -> std::optional<std::int64_t> {
               auto it = qp.find(k);
               if (it == qp.end() || it->second.empty()) {
                 return std::nullopt;
               }
               try {
-                return std::stoll(it->second);
+                std::size_t idx = 0;
+                auto const v = std::stoll(it->second, &idx);
+                if (idx != it->second.size()) {
+                  bad_num = true;
+                  return std::nullopt;
+                }
+                return v;
               } catch (...) {
+                bad_num = true;
                 return std::nullopt;
               }
             };
@@ -357,11 +444,27 @@ int main() {
             r.to = get_str("to");
             r.date = get_str("date");
             r.dep_epoch_sec = get_i64("dep_epoch_sec").value_or(0);
-            r.window_min = static_cast<std::int32_t>(
-                get_i64("window_min").value_or(120));
+            auto const win = get_i64("window_min").value_or(120);
             auto const raw_transfers = get_i64("max_transfers").value_or(4);
-            r.max_transfers = static_cast<std::uint8_t>(
-                std::clamp<std::int64_t>(raw_transfers, 0, 10));
+            auto const sm = get_i64("sub_min_delay_sec");
+            auto const tz = get_i64("tz_offset_min");
+            if (bad_num) {
+              return HttpResponse{
+                  .status = 400,
+                  .body = R"({"ok":false,"error":"invalid numeric query parameter"})"};
+            }
+            if (win < 1 || win > 1440) {
+              return HttpResponse{
+                  .status = 400,
+                  .body = R"json({"ok":false,"error":"window_min out of bounds (1..1440)"})json"};
+            }
+            if (raw_transfers < 0 || raw_transfers > 10) {
+              return HttpResponse{
+                  .status = 400,
+                  .body = R"json({"ok":false,"error":"max_transfers out of bounds (0..10)"})json"};
+            }
+            r.window_min = static_cast<std::int32_t>(win);
+            r.max_transfers = static_cast<std::uint8_t>(raw_transfers);
             if (auto it = qp.find("include_static_pass"); it != qp.end()) {
               r.include_static_pass =
                   parse_bool_param(it->second).value_or(true);
@@ -373,8 +476,27 @@ int main() {
             if (auto it = qp.find("use_meat_dp"); it != qp.end()) {
               r.use_meat_dp = parse_bool_param(it->second);
             }
-            if (auto const sm = get_i64("sub_min_delay_sec"); sm.has_value()) {
+            if (sm.has_value()) {
+              if (*sm < -7200 || *sm > 86400) {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"json({"ok":false,"error":"sub_min_delay_sec out of bounds (-7200..86400)"})json"};
+              }
               r.sub_min_delay_sec = static_cast<std::int32_t>(*sm);
+            }
+            if (tz.has_value()) {
+              if (*tz < -840 || *tz > 840) {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"json({"ok":false,"error":"tz_offset_min out of bounds (-840..840)"})json"};
+              }
+              r.tz_offset_min = static_cast<std::int32_t>(*tz);
+            }
+            if (auto it = qp.find("mode"); it != qp.end() && !it->second.empty()) {
+              r.mode = it->second;
+            }
+            if (auto it = qp.find("walk_pace"); it != qp.end() && !it->second.empty()) {
+              r.walk_pace = it->second;
             }
           } else {
             return HttpResponse{

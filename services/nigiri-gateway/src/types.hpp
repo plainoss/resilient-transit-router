@@ -132,6 +132,9 @@ struct RouteRequest {
   bool include_leg_alternatives{true};
   std::optional<bool> use_meat_dp;
   std::optional<std::int32_t> sub_min_delay_sec;
+  std::optional<std::int32_t> tz_offset_min;
+  std::optional<std::string> mode;
+  std::optional<std::string> walk_pace;
 };
 
 struct RouteResponse {

@@ -1,8 +1,10 @@
 #include "nigiri_backend.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -15,6 +17,7 @@
 #include "meat_nigiri.hpp"
 #include "meat_rerank.hpp"
 #include "sweep.hpp"
+#include "tz_berlin.hpp"
 
 // Real motis-project/nigiri headers (pinned commit 6606beada78f4ab8d69c6987002aaa59da9566aa).
 // ZERO LOC modified in nigiri.
@@ -47,11 +50,10 @@ nigiri::routing::transfer_time_settings to_nigiri_settings(
   return s;
 }
 
-std::string format_service_date(std::int64_t epoch_sec) {
-  auto const tp = sys_seconds{seconds{epoch_sec}};
-  auto const dp = floor<days>(tp);
-  date::year_month_day ymd{dp};
-  return date::format("%F", ymd);
+std::string format_service_date(
+    std::int64_t epoch_sec,
+    std::optional<std::int32_t> tz_offset_min = std::nullopt) {
+  return format_service_date_berlin(epoch_sec, tz_offset_min);
 }
 
 std::int32_t to_service_minute(std::int64_t epoch_sec,
@@ -103,7 +105,8 @@ CandidateJourney convert_journey(nigiri::timetable const& tt,
                                  std::string const& profile_name,
                                  std::string const& feed_ns,
                                  bool from_static_pass,
-                                 std::int64_t day_midnight_sec) {
+                                 std::int64_t day_midnight_sec,
+                                 std::optional<std::int32_t> tz_offset_min) {
   CandidateJourney out;
   out.source_profile = profile_name;
   out.from_static_pass = from_static_pass;
@@ -136,8 +139,12 @@ CandidateJourney convert_journey(nigiri::timetable const& tt,
     if (auto const run_opt = nl.get_run(); run_opt.has_value()) {
       auto const& ree = *run_opt;
       cl.is_footpath = false;
+      // Normalize stop_exit to INCLUSIVE last stop index (nigiri stop_range_.to_ is exclusive).
       cl.stop_enter = static_cast<std::uint16_t>(ree.stop_range_.from_);
-      cl.stop_exit = static_cast<std::uint16_t>(ree.stop_range_.to_);
+      cl.stop_exit = static_cast<std::uint16_t>(
+          ree.stop_range_.to_ > ree.stop_range_.from_
+              ? ree.stop_range_.to_ - 1
+              : ree.stop_range_.from_);
       cl.run_key = RunEnterExitKey{
           .transport_idx = static_cast<std::uint32_t>(ree.r_.t_.t_idx_.v_),
           .day_idx = static_cast<std::int32_t>(ree.r_.t_.day_.v_),
@@ -153,12 +160,10 @@ CandidateJourney convert_journey(nigiri::timetable const& tt,
 
       nigiri::rt::frun fr{tt, from_static_pass ? nullptr : rtt, ree.r_};
       if (fr.size() > 0) {
-        auto const enter_idx =
-            static_cast<nigiri::stop_idx_t>(std::min<std::size_t>(
-                ree.stop_range_.from_, fr.size() - 1));
+        auto const enter_idx = static_cast<nigiri::stop_idx_t>(
+            std::min<std::size_t>(cl.stop_enter, fr.size() - 1));
         auto const exit_idx = static_cast<nigiri::stop_idx_t>(
-            std::min<std::size_t>(ree.stop_range_.to_ > 0 ? ree.stop_range_.to_ - 1 : 0,
-                                  fr.size() - 1));
+            std::min<std::size_t>(cl.stop_exit, fr.size() - 1));
         auto const enter_stop = fr[enter_idx];
         auto const exit_stop = fr[exit_idx];
 
@@ -211,10 +216,22 @@ CandidateJourney convert_journey(nigiri::timetable const& tt,
 
         auto const& provider = enter_stop.get_provider(nigiri::event_type::kDep);
         auto const agency_id = std::string(tt.strings_.get(provider.id_));
-        auto const svc_date = format_service_date(cl.sched_dep_epoch_sec);
+        // Build journey_uid v2 from the full run's origin/terminus stop names
+        // (NOT passenger boarding/alighting stops).
+        auto const first_stop = enter_stop.get_first_trip_stop(nigiri::event_type::kDep);
+        auto const last_stop = enter_stop.get_last_trip_stop(nigiri::event_type::kDep);
+        auto const run_origin_name = std::string(tt.get_default_translation(
+            tt.locations_.names_[first_stop.get_location_idx()]));
+        auto const run_terminus_name = std::string(tt.get_default_translation(
+            tt.locations_.names_[last_stop.get_location_idx()]));
+        auto const run_dep_epoch_sec =
+            duration_cast<seconds>(
+                first_stop.scheduled_time(nigiri::event_type::kDep).time_since_epoch())
+                .count();
+        auto const svc_date = format_service_date(run_dep_epoch_sec, tz_offset_min);
         auto const uid = build_journey_uid_v2(
-            feed_ns, agency_id, cl.route_short, cl.train_cat, cl.from_name,
-            cl.to_name, svc_date, cl.sched_dep_epoch_sec);
+            feed_ns, agency_id, cl.route_short, cl.train_cat, run_origin_name,
+            run_terminus_name, svc_date, cl.sched_dep_epoch_sec);
         cl.operator_uid = uid.operator_uid;
         cl.journey_uid = uid.hash_id;
 
@@ -382,8 +399,10 @@ class NigiriBackend final : public RoutingBackend {
         resp.error = "invalid date format (expected YYYY-MM-DD)";
         return resp;
       }
-      effective_dep_sec =
-          duration_cast<seconds>(parsed_day.time_since_epoch()).count();
+      date::year_month_day const ymd{parsed_day};
+      effective_dep_sec = berlin_date_midnight_utc_sec(
+          static_cast<int>(ymd.year()), static_cast<unsigned>(ymd.month()),
+          static_cast<unsigned>(ymd.day()), req.tz_offset_min);
     }
     if (effective_dep_sec <= 0) {
       effective_dep_sec =
@@ -394,9 +413,7 @@ class NigiriBackend final : public RoutingBackend {
         duration_cast<minutes>(seconds{effective_dep_sec})};
     auto const end_tp = dep_tp + minutes{std::max<std::int32_t>(15, req.window_min)};
     auto const day_midnight_sec =
-        duration_cast<seconds>(floor<days>(sys_seconds{seconds{effective_dep_sec}})
-                                   .time_since_epoch())
-            .count();
+        berlin_day_midnight_epoch_sec(effective_dep_sec, req.tz_offset_min);
 
     thread_local nigiri::routing::search_state s_state;
     thread_local nigiri::routing::raptor_state r_state;
@@ -427,7 +444,7 @@ class NigiriBackend final : public RoutingBackend {
       for (auto const& j : *result.journeys_) {
         out.push_back(convert_journey(tt, active_rtt, j, profile.name,
                                       cfg_.feed_ns, is_static_pass,
-                                      day_midnight_sec));
+                                      day_midnight_sec, req.tz_offset_min));
       }
       return out;
     };
@@ -488,6 +505,14 @@ class NigiriBackend final : public RoutingBackend {
                 leg.stop_exit > leg.stop_enter
                     ? leg.stop_exit
                     : static_cast<std::uint16_t>(leg.stop_enter + 1);
+            // Do NOT overwrite richer OpenBoards REAL or cancellation entries.
+            auto const existing = overlay_snap.get_entry(
+                uid, exit_idx, meat::DelayEventType::kArr);
+            if (existing.has_value() &&
+                (existing->openboards_real_delay_sec.has_value() ||
+                 existing->is_canceled)) {
+              continue;
+            }
             overlay_snap.set_entry(
                 meat::DelayOverlayKey{uid, exit_idx, meat::DelayEventType::kArr},
                 meat::DelayOverlayEntry{
