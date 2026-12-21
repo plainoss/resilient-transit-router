@@ -999,12 +999,16 @@ def build_train_scaler_stats_v2(
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_MIN_TRANSFER_MIN: float = 6.0
+
+
 def _pack_chunk_edges_and_pairs(
     con: duckdb.DuckDBPyConnection,
     nodes_table: str,
     umlauf_path: Path,
     include_pairs: bool,
     n_snaps: int,
+    min_transfer_min: float = DEFAULT_MIN_TRANSFER_MIN,
 ) -> dict[str, Any]:
     """Extract per-snapshot local nodes, 4 typed causal edge sets, and optional copula pairs."""
     # 1. trip_next (trip_chain): consecutive stops on same ride_instance_id within snapshot
@@ -1205,6 +1209,7 @@ def _pack_chunk_edges_and_pairs(
     }
 
     if include_pairs:
+        min_tr_f = float(min_transfer_min)
         pairs_df = con.execute(
             f"""
             WITH p_tr_raw AS (
@@ -1213,12 +1218,19 @@ def _pack_chunk_edges_and_pairs(
                     a.local_idx AS src,
                     b.local_idx AS dst,
                     CAST(0 AS TINYINT) AS pair_type,
+                    -- Strictly scheduled margin (sched_buffer_min - min_transfer_min); NEVER includes realized delays or cancellations.
+                    CAST(
+                        (EXTRACT(EPOCH FROM (COALESCE(b.t_sched_dep_utc, b.t_sched_arr_utc) - a.t_sched_arr_utc)) / 60.0)
+                        - {min_tr_f}
+                    AS FLOAT) AS pair_margin,
+                    -- Realized margin stored separately for label/audit only (never fed to model inputs).
                     CAST(
                         CASE WHEN a.y_canceled = 0 AND b.y_canceled = 0
                              THEN (EXTRACT(EPOCH FROM (COALESCE(b.t_sched_dep_utc, b.t_sched_arr_utc) - a.t_sched_arr_utc)) / 60.0)
+                                  - {min_tr_f}
                                   + COALESCE(b.y_delay_min, 0.0) - COALESCE(a.y_delay_min, 0.0)
-                             ELSE 0.0 END
-                    AS FLOAT) AS pair_margin,
+                             ELSE -1.0 END
+                    AS FLOAT) AS pair_actual_margin,
                     ROW_NUMBER() OVER (
                         PARTITION BY a.snap_idx
                         ORDER BY abs(hash(a.id || '#' || b.id))
@@ -1237,6 +1249,7 @@ def _pack_chunk_edges_and_pairs(
                     snap_idx, src, dst,
                     CAST(1 AS TINYINT) AS pair_type,
                     dt_min AS pair_margin,
+                    dt_min AS pair_actual_margin,
                     ROW_NUMBER() OVER (PARTITION BY snap_idx ORDER BY hash(CAST(src AS BIGINT) * 100003 + CAST(dst AS BIGINT))) AS rn
                 FROM _e_trip
                 WHERE dir_flag > 0.0
@@ -1246,6 +1259,7 @@ def _pack_chunk_edges_and_pairs(
                     snap_idx, src, dst,
                     CAST(2 AS TINYINT) AS pair_type,
                     dwell_min AS pair_margin,
+                    dwell_min AS pair_actual_margin,
                     ROW_NUMBER() OVER (PARTITION BY snap_idx ORDER BY hash(CAST(src AS BIGINT) * 100003 + CAST(dst AS BIGINT))) AS rn
                 FROM _e_umlauf
                 WHERE dir_flag > 0.0
@@ -1255,18 +1269,19 @@ def _pack_chunk_edges_and_pairs(
                     snap_idx, src, dst,
                     CAST(3 AS TINYINT) AS pair_type,
                     t_gap_min AS pair_margin,
+                    t_gap_min AS pair_actual_margin,
                     ROW_NUMBER() OVER (PARTITION BY snap_idx ORDER BY hash(CAST(src AS BIGINT) * 100003 + CAST(dst AS BIGINT))) AS rn
                 FROM _e_overtake
                 WHERE is_fv_to_reg > 0.5
             ),
             all_p AS (
-                SELECT snap_idx, src, dst, pair_type, pair_margin FROM p_tr_raw WHERE rn <= 512
+                SELECT snap_idx, src, dst, pair_type, pair_margin, pair_actual_margin FROM p_tr_raw WHERE rn <= 512
                 UNION ALL
-                SELECT snap_idx, src, dst, pair_type, pair_margin FROM p_trip_raw WHERE rn <= 512
+                SELECT snap_idx, src, dst, pair_type, pair_margin, pair_actual_margin FROM p_trip_raw WHERE rn <= 512
                 UNION ALL
-                SELECT snap_idx, src, dst, pair_type, pair_margin FROM p_um_raw WHERE rn <= 256
+                SELECT snap_idx, src, dst, pair_type, pair_margin, pair_actual_margin FROM p_um_raw WHERE rn <= 256
                 UNION ALL
-                SELECT snap_idx, src, dst, pair_type, pair_margin FROM p_ov_raw WHERE rn <= 256
+                SELECT snap_idx, src, dst, pair_type, pair_margin, pair_actual_margin FROM p_ov_raw WHERE rn <= 256
             )
             SELECT * FROM all_p ORDER BY snap_idx, pair_type, src, dst
             """
@@ -1276,6 +1291,7 @@ def _pack_chunk_edges_and_pairs(
             out["pair_index"] = torch.zeros((2, 0), dtype=torch.int32)
             out["pair_type"] = torch.zeros((0,), dtype=torch.int8)
             out["pair_margin"] = torch.zeros((0,), dtype=torch.float16)
+            out["pair_actual_margin"] = torch.zeros((0,), dtype=torch.float16)
             out["pair_ptr"] = torch.zeros(n_snaps + 1, dtype=torch.int64)
         else:
             p_snaps = pairs_df["snap_idx"].to_numpy(dtype=np.int64)
@@ -1295,10 +1311,16 @@ def _pack_chunk_edges_and_pairs(
                 dtype=np.float16,
                 copy=True,
             )
+            pam = np.array(
+                np.nan_to_num(pairs_df["pair_actual_margin"].to_numpy(dtype=np.float32), nan=0.0),
+                dtype=np.float16,
+                copy=True,
+            )
             pt = np.array(pairs_df["pair_type"].to_numpy(dtype=np.int8), dtype=np.int8, copy=True)
             out["pair_index"] = torch.from_numpy(pi)
             out["pair_type"] = torch.from_numpy(pt)
             out["pair_margin"] = torch.from_numpy(pm)
+            out["pair_actual_margin"] = torch.from_numpy(pam)
             out["pair_ptr"] = torch.from_numpy(p_ptr)
 
     for tbl_name in ("_e_trip", "_e_umlauf", "_e_overtake", "_e_hub"):
@@ -1481,6 +1503,7 @@ def build_single_leg_split_cache_v2(
             chunk_payload["pair_index"] = packed["pair_index"]
             chunk_payload["pair_type"] = packed["pair_type"]
             chunk_payload["pair_margin"] = packed["pair_margin"]
+            chunk_payload["pair_actual_margin"] = packed["pair_actual_margin"]
             chunk_payload["pair_ptr"] = packed["pair_ptr"]
 
         chunk_file = split_dir / f"chunk_{c_idx:03d}.pt"
@@ -1708,6 +1731,7 @@ def build_transfers_cache_v2(
                 na.local_idx AS src,
                 nb.local_idx AS dst,
                 CAST(s.file_row_number AS INTEGER) AS tr_row_idx,
+                CAST(COALESCE(s.sched_buffer_min, 0.0) - COALESCE(s.min_transfer_min, {float(DEFAULT_MIN_TRANSFER_MIN)}) AS FLOAT) AS sched_margin,
                 CAST(COALESCE(s.actual_transfer_margin_min, 0.0) AS FLOAT) AS actual_margin,
                 CAST(s.caught AS TINYINT) AS caught
             FROM read_parquet('{tr_snap}', file_row_number=true) s
@@ -1730,7 +1754,9 @@ def build_transfers_cache_v2(
             )
         )
         pair_row_idx = torch.from_numpy(np.array(tr_pairs_df["tr_row_idx"].to_numpy(dtype=np.int32), dtype=np.int32, copy=True))
-        pair_margin = torch.from_numpy(np.array(tr_pairs_df["actual_margin"].to_numpy(dtype=np.float16), dtype=np.float16, copy=True))
+        # pair_margin is strictly scheduled (sched_buffer_min - min_transfer_min); realized margin lives in pair_actual_margin (label/audit only).
+        pair_margin = torch.from_numpy(np.array(tr_pairs_df["sched_margin"].to_numpy(dtype=np.float16), dtype=np.float16, copy=True))
+        pair_actual_margin = torch.from_numpy(np.array(tr_pairs_df["actual_margin"].to_numpy(dtype=np.float16), dtype=np.float16, copy=True))
         pair_caught = torch.from_numpy(np.array(tr_pairs_df["caught"].to_numpy(dtype=np.int8), dtype=np.int8, copy=True))
 
         chunk_file = split_dir / f"chunk_{c_idx:03d}.pt"
@@ -1749,6 +1775,7 @@ def build_transfers_cache_v2(
             "pair_index": pair_index,
             "pair_row_idx": pair_row_idx,
             "pair_margin": pair_margin,
+            "pair_actual_margin": pair_actual_margin,
             "pair_caught": pair_caught,
             "pair_ptr": torch.from_numpy(p_ptr),
         }
@@ -2284,6 +2311,9 @@ def verify_cache_zero_leakage_v2(
                 assert len(p_ptr_all) == n_snaps + 1 and p_ptr_all[0] == 0
                 assert np.all(np.diff(p_ptr_all) >= 0) and p_ptr_all[-1] == pi_all.shape[1]
                 assert pi_all.shape[0] == 2 and pm_all.shape == (pi_all.shape[1],)
+                if "pair_actual_margin" in ch:
+                    pam_all = ch["pair_actual_margin"].numpy()
+                    assert pam_all.shape == (pi_all.shape[1],)
 
             min_t = min(min_t, int(snap_t.min()))
             max_t = max(max_t, int(snap_t.max()))
@@ -2320,6 +2350,8 @@ def verify_cache_zero_leakage_v2(
                         if np.any(sub_pi < 0) or np.any(sub_pi >= n_s):
                             oob_edges += 1
                         if not np.all(np.isfinite(ch["pair_margin"].numpy()[p0:p1])):
+                            nan_inf_edges += 1
+                        if "pair_actual_margin" in ch and not np.all(np.isfinite(ch["pair_actual_margin"].numpy()[p0:p1])):
                             nan_inf_edges += 1
 
             if split_name == "transfers_test":
@@ -2487,6 +2519,8 @@ def run_smoke_test(args: argparse.Namespace) -> None:
             "edge_types": list(EDGE_TYPES),
             "edge_attr_dims": EDGE_ATTR_DIMS,
             "pair_types": list(PAIR_TYPES),
+            "pair_margin_semantics": "scheduled_only",
+            "pair_actual_margin_role": "label_audit_only",
             "scaler_file": "scaler_stats.pt",
             "scaler_info": scaler_info,
             "priors": {"files": prior_stats["files"]},
@@ -2692,6 +2726,8 @@ def main() -> None:
         },
         "edge_attr_dims": EDGE_ATTR_DIMS,
         "pair_types": list(PAIR_TYPES),
+        "pair_margin_semantics": "scheduled_only",
+        "pair_actual_margin_role": "label_audit_only",
         "scaler_file": "scaler_stats.pt",
         "scaler_info": scaler_info,
         "priors": {

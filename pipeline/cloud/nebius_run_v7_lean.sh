@@ -29,6 +29,10 @@
 #   - Uses build_snapshots_v5 default min_rv_frac=0.55 (45% FV / 55% RV, matching v6 stage1b).
 #   - Trains all 3 GNNs (iter7, seq_gnn, iter9) to 10 epochs (not 4 mid-descent).
 #   - Post-calibration overrides: copula_factor_source=seq_gnn, alpha_RV->RV=0.15, pit_calibration.RV=false.
+#   - Note (S1-A audit): build_gnn_graphs_v2.py production path is 100% pure CPU/DuckDB (--device is
+#     only used inside --smoke-test) and only depends on snapshots_v7, features_v7, and merged
+#     iter5/iter6 priors. It can be moved onto cpu-d3 right after merge_lgb_only_priors so Stage 2
+#     GPU never idles waiting on DuckDB cache construction.
 #   - External VM_CREATED_EPOCH billing clock, 10-min <20% GPU idle watchdog, AUTO_POWEROFF=1 trap,
 #     marker-verified artifact sync on budget stop, wait_pid_checked on every parallel job,
 #     .env*/secret exclusions on all syncs.
