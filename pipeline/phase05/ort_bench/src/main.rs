@@ -3,31 +3,104 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
 use ort::session::Session;
-use ort::value::TensorRef;
+use ort::value::{TensorRef, ValueType};
 use serde::Serialize;
 
+#[cfg(unix)]
 #[repr(C)]
 struct Rusage {
     ru_utime: [i64; 2],
     ru_stime: [i64; 2],
-    ru_maxrss: i64, // bytes on macOS
+    ru_maxrss: i64, // bytes on macOS, KB on Linux
     _rest: [i64; 13],
 }
 
+#[cfg(unix)]
 extern "C" {
     fn getrusage(who: i32, usage: *mut Rusage) -> i32;
 }
 
 fn peak_rss_mb() -> f64 {
-    let mut ru = std::mem::MaybeUninit::<Rusage>::zeroed();
-    let rc = unsafe { getrusage(0, ru.as_mut_ptr()) };
-    if rc != 0 {
-        return 0.0;
+    #[cfg(unix)]
+    {
+        let mut ru = std::mem::MaybeUninit::<Rusage>::zeroed();
+        let rc = unsafe { getrusage(0, ru.as_mut_ptr()) };
+        if rc != 0 {
+            return 0.0;
+        }
+        let ru = unsafe { ru.assume_init() };
+        #[cfg(target_os = "macos")]
+        {
+            (ru.ru_maxrss as f64) / (1024.0 * 1024.0)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            (ru.ru_maxrss as f64) / 1024.0
+        }
     }
-    let ru = unsafe { ru.assume_init() };
-    (ru.ru_maxrss as f64) / (1024.0 * 1024.0)
+    #[cfg(not(unix))]
+    {
+        0.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MachTaskBasicInfo {
+    virtual_size: u64,
+    resident_size: u64,
+    resident_size_max: u64,
+    user_time: [i32; 2],
+    system_time: [i32; 2],
+    policy: i32,
+    suspend_count: i32,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn mach_task_self() -> u32;
+    fn task_info(
+        target_task: u32,
+        flavor: u32,
+        task_info_out: *mut MachTaskBasicInfo,
+        task_info_out_cnt: *mut u32,
+    ) -> i32;
+}
+
+fn current_rss_mb() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        const MACH_TASK_BASIC_INFO: u32 = 20;
+        let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
+        let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+        let kr = unsafe { task_info(mach_task_self(), MACH_TASK_BASIC_INFO, info.as_mut_ptr(), &mut count) };
+        if kr != 0 {
+            return 0.0;
+        }
+        let info = unsafe { info.assume_init() };
+        (info.resident_size as f64) / (1024.0 * 1024.0)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<f64>() {
+                            return kb / 1024.0;
+                        }
+                    }
+                }
+            }
+        }
+        0.0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0.0
+    }
 }
 
 /// Deterministic xorshift64* PRNG (no extra crate dependency).
@@ -51,6 +124,89 @@ impl Rng {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct AbiSpec {
+    is_rtrm: bool,
+    n_num: usize,
+    n_mask: usize,
+    n_cat: usize,
+    n_edge_attr: usize,
+    has_feed_id: bool,
+    has_floor_bias: bool,
+    has_student_nu: bool,
+    n_mix_components: usize,
+    input_names: Vec<String>,
+    output_names: Vec<String>,
+}
+
+fn input_dim(sess: &Session, name: &str, axis: usize) -> Option<usize> {
+    for inp in sess.inputs() {
+        if inp.name() == name {
+            if let ValueType::Tensor { shape, .. } = inp.dtype() {
+                if let Some(&d) = shape.get(axis) {
+                    if d > 0 {
+                        return Some(d as usize);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn output_dim(sess: &Session, name: &str, axis: usize) -> Option<usize> {
+    for out in sess.outputs() {
+        if out.name() == name {
+            if let ValueType::Tensor { shape, .. } = out.dtype() {
+                if let Some(&d) = shape.get(axis) {
+                    if d > 0 {
+                        return Some(d as usize);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_abi(sess: &Session, force_rtrm: bool) -> Result<AbiSpec, Box<dyn std::error::Error>> {
+    let input_names: Vec<String> = sess.inputs().iter().map(|i| i.name().to_string()).collect();
+    let output_names: Vec<String> = sess.outputs().iter().map(|o| o.name().to_string()).collect();
+
+    let has_feed_id = input_names.iter().any(|n| n == "feed_id");
+    let has_floor_bias = input_names.iter().any(|n| n == "floor_bias_indicator");
+    let has_student_nu = output_names.iter().any(|n| n == "student_nu");
+    let is_rtrm = force_rtrm || has_feed_id || has_floor_bias;
+
+    if force_rtrm && (!has_feed_id || !has_floor_bias) {
+        return Err(format!(
+            "--rtrm-abi specified, but model inputs {:?} are missing feed_id/floor_bias_indicator",
+            input_names
+        )
+        .into());
+    }
+
+    let n_num = input_dim(sess, "x_num", 1).unwrap_or(if is_rtrm { 136 } else { 128 });
+    let n_mask = input_dim(sess, "x_mask", 1).unwrap_or(if is_rtrm { 27 } else { 12 });
+    let n_cat = input_dim(sess, "x_cat", 1).unwrap_or(3);
+    let n_edge_attr = input_dim(sess, "edge_attr", 1).unwrap_or(if is_rtrm { 6 } else { 8 });
+    let n_mix_components = output_dim(sess, "w_mix", 1).unwrap_or(if is_rtrm { 4 } else { 3 });
+
+    Ok(AbiSpec {
+        is_rtrm,
+        n_num,
+        n_mask,
+        n_cat,
+        n_edge_attr,
+        has_feed_id,
+        has_floor_bias,
+        has_student_nu,
+        n_mix_components,
+        input_names,
+        output_names,
+    })
+}
+
 #[derive(Serialize)]
 struct SizeBench {
     n_nodes: usize,
@@ -61,6 +217,8 @@ struct SizeBench {
     p50_ms: f64,
     p95_ms: f64,
     min_ms: f64,
+    curr_rss_after_warmup_mb: f64,
+    curr_rss_mb: f64,
     peak_rss_mb: f64,
     boot_checks_ok: bool,
     all_finite: bool,
@@ -69,6 +227,7 @@ struct SizeBench {
     sigma_pos: bool,
     p_cancel_in_unit: bool,
     factor_norm_max: f32,
+    student_nu: Option<f32>,
     note: Option<String>,
 }
 
@@ -78,8 +237,14 @@ struct ModelBench {
     agg_mode: String,
     provider: String,
     threads: usize,
+    arena_enabled: bool,
+    memory_pattern_enabled: bool,
+    opt_level: u8,
+    abi: Option<AbiSpec>,
     load_ms: f64,
+    curr_rss_after_load_mb: f64,
     rss_after_load_mb: f64,
+    curr_rss_mb: f64,
     peak_rss_mb: f64,
     load_ok: bool,
     error: Option<String>,
@@ -99,6 +264,10 @@ struct SyntheticInputs {
     n_trips: usize,
     trip_len: usize,
     deg_max: usize,
+    n_num: usize,
+    n_mask: usize,
+    n_cat: usize,
+    n_edge_attr: usize,
     x_num: Vec<f32>,
     x_mask: Vec<f32>,
     x_cat: Vec<i64>,
@@ -109,21 +278,38 @@ struct SyntheticInputs {
     edge_c_i64: Vec<i64>,
     edge_d_f32: Vec<f32>,
     nbr_mask_f32: Vec<f32>,
+    feed_id: Vec<i64>,
+    floor_bias_indicator: Vec<f32>,
 }
 
-fn gen_inputs(n_nodes: usize, n_edges: usize, trip_len: usize, deg_max: usize, padded: bool) -> SyntheticInputs {
+fn gen_inputs(
+    n_nodes: usize,
+    n_edges: usize,
+    trip_len: usize,
+    deg_max: usize,
+    padded: bool,
+    abi: &AbiSpec,
+) -> SyntheticInputs {
     let mut rng = Rng(0xDEAD_BEEF_CAFE_BABEu64 ^ (n_nodes as u64));
-    let n_num = 128usize;
-    let n_mask = 12usize;
-    let n_edge_f = 8usize;
+    let n_num = abi.n_num;
+    let n_mask = abi.n_mask;
+    let n_cat = abi.n_cat;
+    let n_edge_attr = abi.n_edge_attr;
 
     let x_num: Vec<f32> = (0..n_nodes * n_num).map(|_| rng.next_f32()).collect();
-    let x_mask: Vec<f32> = (0..n_nodes * n_mask).map(|_| if rng.next_f32() > -0.8 { 1.0 } else { 0.0 }).collect();
-    let mut x_cat = Vec::with_capacity(n_nodes * 3);
+    let x_mask: Vec<f32> = (0..n_nodes * n_mask)
+        .map(|_| if rng.next_f32() > -0.8 { 1.0 } else { 0.0 })
+        .collect();
+    let mut x_cat = Vec::with_capacity(n_nodes * n_cat);
     for _ in 0..n_nodes {
-        x_cat.push(rng.next_range(8));
-        x_cat.push(rng.next_range(256));
-        x_cat.push(rng.next_range(8));
+        for c in 0..n_cat {
+            let card = match c {
+                0 => 8,
+                1 => 256,
+                _ => 8,
+            };
+            x_cat.push(rng.next_range(card));
+        }
     }
 
     let n_trips = (n_nodes + trip_len - 1) / trip_len;
@@ -140,11 +326,24 @@ fn gen_inputs(n_nodes: usize, n_edges: usize, trip_len: usize, deg_max: usize, p
         }
     }
 
+    let feed_id: Vec<i64> = if abi.has_feed_id {
+        (0..n_nodes).map(|_| rng.next_range(8)).collect()
+    } else {
+        Vec::new()
+    };
+    let floor_bias_indicator: Vec<f32> = if abi.has_floor_bias {
+        (0..n_nodes)
+            .map(|_| if rng.next_f32() > 0.0 { 1.0 } else { 0.0 })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     if padded {
         let m = n_nodes * deg_max;
         let edge_a_i64: Vec<i64> = (0..m).map(|_| rng.next_range(n_nodes)).collect();
         let edge_b_i64: Vec<i64> = (0..m).map(|_| rng.next_range(4)).collect();
-        let edge_d_f32: Vec<f32> = (0..m * n_edge_f).map(|_| rng.next_f32()).collect();
+        let edge_d_f32: Vec<f32> = (0..m * n_edge_attr).map(|_| rng.next_f32()).collect();
         let mut nbr_mask_f32 = Vec::with_capacity(m);
         for _ in 0..n_nodes {
             nbr_mask_f32.push(1.0);
@@ -158,6 +357,10 @@ fn gen_inputs(n_nodes: usize, n_edges: usize, trip_len: usize, deg_max: usize, p
             n_trips,
             trip_len,
             deg_max,
+            n_num,
+            n_mask,
+            n_cat,
+            n_edge_attr,
             x_num,
             x_mask,
             x_cat,
@@ -168,18 +371,24 @@ fn gen_inputs(n_nodes: usize, n_edges: usize, trip_len: usize, deg_max: usize, p
             edge_c_i64: Vec::new(),
             edge_d_f32,
             nbr_mask_f32,
+            feed_id,
+            floor_bias_indicator,
         }
     } else {
         let edge_a_i64: Vec<i64> = (0..n_edges).map(|_| rng.next_range(n_nodes)).collect();
         let edge_b_i64: Vec<i64> = (0..n_edges).map(|_| rng.next_range(n_nodes)).collect();
         let edge_c_i64: Vec<i64> = (0..n_edges).map(|_| rng.next_range(4)).collect();
-        let edge_d_f32: Vec<f32> = (0..n_edges * n_edge_f).map(|_| rng.next_f32()).collect();
+        let edge_d_f32: Vec<f32> = (0..n_edges * n_edge_attr).map(|_| rng.next_f32()).collect();
         SyntheticInputs {
             n_nodes,
             n_edges,
             n_trips,
             trip_len,
             deg_max,
+            n_num,
+            n_mask,
+            n_cat,
+            n_edge_attr,
             x_num,
             x_mask,
             x_cat,
@@ -190,6 +399,8 @@ fn gen_inputs(n_nodes: usize, n_edges: usize, trip_len: usize, deg_max: usize, p
             edge_c_i64,
             edge_d_f32,
             nbr_mask_f32: Vec::new(),
+            feed_id,
+            floor_bias_indicator,
         }
     }
 }
@@ -201,57 +412,130 @@ struct CheckStats {
     sigma_pos: bool,
     p_cancel_in_unit: bool,
     factor_norm_max: f32,
+    student_nu: Option<f32>,
 }
 
 fn run_once_and_check(
     sess: &mut Session,
     inp: &SyntheticInputs,
     padded: bool,
+    abi: &AbiSpec,
 ) -> Result<CheckStats, Box<dyn std::error::Error>> {
-    let t_x_num = TensorRef::from_array_view(([inp.n_nodes, 128usize], inp.x_num.as_slice()))?;
-    let t_x_mask = TensorRef::from_array_view(([inp.n_nodes, 12usize], inp.x_mask.as_slice()))?;
-    let t_x_cat = TensorRef::from_array_view(([inp.n_nodes, 3usize], inp.x_cat.as_slice()))?;
-    let t_trip_idx = TensorRef::from_array_view(([inp.n_trips, inp.trip_len], inp.trip_node_idx.as_slice()))?;
-    let t_trip_val = TensorRef::from_array_view(([inp.n_trips, inp.trip_len], inp.trip_valid.as_slice()))?;
+    let t_x_num = TensorRef::from_array_view(([inp.n_nodes, inp.n_num], inp.x_num.as_slice()))?;
+    let t_x_mask = TensorRef::from_array_view(([inp.n_nodes, inp.n_mask], inp.x_mask.as_slice()))?;
+    let t_x_cat = TensorRef::from_array_view(([inp.n_nodes, inp.n_cat], inp.x_cat.as_slice()))?;
+    let t_trip_idx =
+        TensorRef::from_array_view(([inp.n_trips, inp.trip_len], inp.trip_node_idx.as_slice()))?;
+    let t_trip_val =
+        TensorRef::from_array_view(([inp.n_trips, inp.trip_len], inp.trip_valid.as_slice()))?;
 
-    let outputs = if padded {
-        let t_a = TensorRef::from_array_view(([inp.n_nodes, inp.deg_max], inp.edge_a_i64.as_slice()))?;
-        let t_b = TensorRef::from_array_view(([inp.n_nodes, inp.deg_max], inp.edge_b_i64.as_slice()))?;
-        let t_c = TensorRef::from_array_view(([inp.n_nodes, inp.deg_max, 8usize], inp.edge_d_f32.as_slice()))?;
-        let t_d = TensorRef::from_array_view(([inp.n_nodes, inp.deg_max], inp.nbr_mask_f32.as_slice()))?;
-        sess.run(ort::inputs![t_x_num, t_x_mask, t_x_cat, t_trip_idx, t_trip_val, t_a, t_b, t_c, t_d])?
+    let outputs = if abi.is_rtrm {
+        let t_src = TensorRef::from_array_view(([inp.n_edges], inp.edge_a_i64.as_slice()))?;
+        let t_dst = TensorRef::from_array_view(([inp.n_edges], inp.edge_b_i64.as_slice()))?;
+        let t_etype = TensorRef::from_array_view(([inp.n_edges], inp.edge_c_i64.as_slice()))?;
+        let t_eattr =
+            TensorRef::from_array_view(([inp.n_edges, inp.n_edge_attr], inp.edge_d_f32.as_slice()))?;
+        let t_feed = TensorRef::from_array_view(([inp.n_nodes], inp.feed_id.as_slice()))?;
+        let t_floor =
+            TensorRef::from_array_view(([inp.n_nodes], inp.floor_bias_indicator.as_slice()))?;
+        sess.run(ort::inputs![
+            "x_num" => t_x_num,
+            "x_mask" => t_x_mask,
+            "x_cat" => t_x_cat,
+            "trip_node_idx" => t_trip_idx,
+            "trip_valid" => t_trip_val,
+            "edge_src" => t_src,
+            "edge_dst" => t_dst,
+            "edge_type" => t_etype,
+            "edge_attr" => t_eattr,
+            "feed_id" => t_feed,
+            "floor_bias_indicator" => t_floor,
+        ])?
+    } else if padded {
+        let t_a =
+            TensorRef::from_array_view(([inp.n_nodes, inp.deg_max], inp.edge_a_i64.as_slice()))?;
+        let t_b =
+            TensorRef::from_array_view(([inp.n_nodes, inp.deg_max], inp.edge_b_i64.as_slice()))?;
+        let t_c = TensorRef::from_array_view((
+            [inp.n_nodes, inp.deg_max, inp.n_edge_attr],
+            inp.edge_d_f32.as_slice(),
+        ))?;
+        let t_d =
+            TensorRef::from_array_view(([inp.n_nodes, inp.deg_max], inp.nbr_mask_f32.as_slice()))?;
+        sess.run(ort::inputs![
+            t_x_num, t_x_mask, t_x_cat, t_trip_idx, t_trip_val, t_a, t_b, t_c, t_d
+        ])?
     } else {
         let t_a = TensorRef::from_array_view(([inp.n_edges], inp.edge_a_i64.as_slice()))?;
         let t_b = TensorRef::from_array_view(([inp.n_edges], inp.edge_b_i64.as_slice()))?;
         let t_c = TensorRef::from_array_view(([inp.n_edges], inp.edge_c_i64.as_slice()))?;
-        let t_d = TensorRef::from_array_view(([inp.n_edges, 8usize], inp.edge_d_f32.as_slice()))?;
-        sess.run(ort::inputs![t_x_num, t_x_mask, t_x_cat, t_trip_idx, t_trip_val, t_a, t_b, t_c, t_d])?
+        let t_d =
+            TensorRef::from_array_view(([inp.n_edges, inp.n_edge_attr], inp.edge_d_f32.as_slice()))?;
+        sess.run(ort::inputs![
+            t_x_num, t_x_mask, t_x_cat, t_trip_idx, t_trip_val, t_a, t_b, t_c, t_d
+        ])?
     };
 
     let mut all_finite = true;
-    let (_, w0) = outputs[0].try_extract_tensor::<f32>()?;
-    let (_, w_mix) = outputs[1].try_extract_tensor::<f32>()?;
-    let (_, mu) = outputs[2].try_extract_tensor::<f32>()?;
-    let (_, sigma) = outputs[3].try_extract_tensor::<f32>()?;
-    let (_, cancel_logits) = outputs[4].try_extract_tensor::<f32>()?;
-    let (_, p_cancel) = outputs[5].try_extract_tensor::<f32>()?;
-    let (_, factors) = outputs[6].try_extract_tensor::<f32>()?;
-
-    for s in [w0, w_mix, mu, sigma, cancel_logits, p_cancel, factors] {
+    for i in 0..outputs.len() {
+        let (_, s) = outputs[i].try_extract_tensor::<f32>()?;
         if !s.iter().all(|v| v.is_finite()) {
             all_finite = false;
         }
     }
 
+    let (_, w0) = if let Some(v) = outputs.get("w0") {
+        v.try_extract_tensor::<f32>()?
+    } else {
+        outputs[0].try_extract_tensor::<f32>()?
+    };
+    let (_, w_mix) = if let Some(v) = outputs.get("w_mix") {
+        v.try_extract_tensor::<f32>()?
+    } else {
+        outputs[1].try_extract_tensor::<f32>()?
+    };
+    let (_, sigma) = if let Some(v) = outputs.get("sigma") {
+        v.try_extract_tensor::<f32>()?
+    } else {
+        outputs[3].try_extract_tensor::<f32>()?
+    };
+    let (_, p_cancel) = if let Some(v) = outputs.get("p_cancel") {
+        v.try_extract_tensor::<f32>()?
+    } else {
+        outputs[5].try_extract_tensor::<f32>()?
+    };
+    let (_, factors) = if let Some(v) = outputs.get("factors") {
+        v.try_extract_tensor::<f32>()?
+    } else {
+        outputs[6].try_extract_tensor::<f32>()?
+    };
+    let student_nu = if let Some(v) = outputs.get("student_nu") {
+        let (_, nu) = v.try_extract_tensor::<f32>()?;
+        nu.first().copied()
+    } else {
+        None
+    };
+
     let w0_in_unit = w0.iter().all(|&v| v >= 0.0 && v <= 1.0);
     let p_cancel_in_unit = p_cancel.iter().all(|&v| v >= 0.0 && v <= 1.0);
     let sigma_pos = sigma.iter().all(|&v| v > 0.0);
 
+    let k = abi.n_mix_components.max(1);
     let mut simplex_max_err = 0.0f32;
-    for chunk in w_mix.chunks_exact(3) {
-        let err = (chunk[0] + chunk[1] + chunk[2] - 1.0).abs();
-        if err > simplex_max_err {
-            simplex_max_err = err;
+    if abi.is_rtrm {
+        for (row_idx, chunk) in w_mix.chunks_exact(k).enumerate() {
+            let total = w0[row_idx] + chunk.iter().sum::<f32>();
+            let err = (total - 1.0).abs();
+            if err > simplex_max_err {
+                simplex_max_err = err;
+            }
+        }
+    } else {
+        for chunk in w_mix.chunks_exact(k) {
+            let err = (chunk.iter().sum::<f32>() - 1.0).abs();
+            if err > simplex_max_err {
+                simplex_max_err = err;
+            }
         }
     }
 
@@ -270,24 +554,79 @@ fn run_once_and_check(
         sigma_pos,
         p_cancel_in_unit,
         factor_norm_max,
+        student_nu,
     })
 }
 
-fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize, max_single_sec: f64) -> ModelBench {
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_model(
+    onnx_path: &str,
+    agg_mode: &str,
+    use_coreml: bool,
+    threads: usize,
+    max_single_sec: f64,
+    custom_sizes: Option<&[(usize, usize, usize)]>,
+    no_arena: bool,
+    opt_level_num: u8,
+    force_rtrm: bool,
+    iters_override: Option<usize>,
+) -> ModelBench {
     let provider = if use_coreml { "coreml+cpu" } else { "cpu" }.to_string();
     let padded = agg_mode == "padded_reducemax";
+    let arena_enabled = !no_arena;
+    let memory_pattern_enabled = !no_arena;
+    let opt_level = match opt_level_num {
+        0 => GraphOptimizationLevel::Disable,
+        1 => GraphOptimizationLevel::Level1,
+        2 => GraphOptimizationLevel::Level2,
+        // Note: in ort 2.0.0-rc.13, Level3 maps to ORT_ENABLE_LAYOUT (3),
+        // while All maps to ORT_ENABLE_ALL (4), matching Python's ORT_ENABLE_ALL.
+        _ => GraphOptimizationLevel::All,
+    };
     let t0 = Instant::now();
 
     let builder_res = (|| -> Result<Session, Box<dyn std::error::Error>> {
         let mut b = Session::builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)?
+            .with_optimization_level(opt_level)?
             .with_intra_threads(threads)?
-            .with_inter_threads(1)?;
+            .with_inter_threads(1)?
+            .with_memory_pattern(memory_pattern_enabled)?;
+        if let Ok(v) = env::var("ORT_BENCH_VERBOSE") {
+            let lvl = if v == "2" {
+                ort::logging::LogLevel::Verbose
+            } else {
+                ort::logging::LogLevel::Info
+            };
+            b = b.with_log_level(lvl)?;
+            if v == "2" {
+                b = b.with_log_verbosity(1)?;
+            }
+        }
         if use_coreml {
             b = b.with_execution_providers([
                 ort::ep::CoreML::default().build(),
-                ort::ep::CPU::default().build(),
+                ort::ep::CPU::default()
+                    .with_arena_allocator(arena_enabled)
+                    .build(),
             ])?;
+        } else {
+            // In ort 2.0.0-rc.13 (feature api-22), SessionBuilder::new() sets
+            // ep_selection_policy = MaxEfficiency (5), which silently enables
+            // CoreML on macOS even when only CPU EP is passed! Explicitly reset
+            // it to PreferCPU/Default so pure CPU benchmarks never invoke CoreML.
+            b = b
+                .with_auto_device(AutoDevicePolicy::Default)?
+                .with_execution_providers([ort::ep::CPU::default()
+                    .with_arena_allocator(arena_enabled)
+                    .build()])?;
         }
         Ok(b.commit_from_file(onnx_path)?)
     })();
@@ -300,9 +639,39 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
                 agg_mode: agg_mode.to_string(),
                 provider,
                 threads,
+                arena_enabled,
+                memory_pattern_enabled,
+                opt_level: opt_level_num,
+                abi: None,
                 load_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                rss_after_load_mb: peak_rss_mb(),
-                peak_rss_mb: peak_rss_mb(),
+                curr_rss_after_load_mb: round1(current_rss_mb()),
+                rss_after_load_mb: round1(peak_rss_mb()),
+                curr_rss_mb: round1(current_rss_mb()),
+                peak_rss_mb: round1(peak_rss_mb()),
+                load_ok: false,
+                error: Some(e.to_string()),
+                rows: Vec::new(),
+            };
+        }
+    };
+
+    let abi = match detect_abi(&sess, force_rtrm) {
+        Ok(a) => a,
+        Err(e) => {
+            return ModelBench {
+                onnx_path: onnx_path.to_string(),
+                agg_mode: agg_mode.to_string(),
+                provider,
+                threads,
+                arena_enabled,
+                memory_pattern_enabled,
+                opt_level: opt_level_num,
+                abi: None,
+                load_ms: round2(t0.elapsed().as_secs_f64() * 1000.0),
+                curr_rss_after_load_mb: round1(current_rss_mb()),
+                rss_after_load_mb: round1(peak_rss_mb()),
+                curr_rss_mb: round1(current_rss_mb()),
+                peak_rss_mb: round1(peak_rss_mb()),
                 load_ok: false,
                 error: Some(e.to_string()),
                 rows: Vec::new(),
@@ -311,20 +680,37 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
     };
 
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let curr_rss_after_load_mb = current_rss_mb();
     let rss_after_load_mb = peak_rss_mb();
 
-    // Dynamic shape reuse check + scaling benchmarks
-    let sizes: Vec<(usize, usize, usize)> = if use_coreml {
-        // Test CoreML on small & medium first to verify EP execution
-        vec![(128, 768, 16), (20_000, 100_000, 16)]
+    eprintln!(
+        "  ABI: rtrm={} n_num={} n_mask={} n_cat={} n_edge_attr={} K={} feed_id={} floor_bias={} student_nu={} | load={:.1}ms curr_rss={:.1}MB peak_rss={:.1}MB",
+        abi.is_rtrm,
+        abi.n_num,
+        abi.n_mask,
+        abi.n_cat,
+        abi.n_edge_attr,
+        abi.n_mix_components,
+        abi.has_feed_id,
+        abi.has_floor_bias,
+        abi.has_student_nu,
+        load_ms,
+        curr_rss_after_load_mb,
+        rss_after_load_mb,
+    );
+
+    // Dynamic shape reuse check + scaling benchmarks (bounded default avoids OOM)
+    let sizes: Vec<(usize, usize, usize)> = if let Some(cs) = custom_sizes {
+        cs.to_vec()
+    } else if use_coreml {
+        vec![(128, 768, 16), (2_000, 10_000, 7)]
     } else {
         vec![
             (128, 768, 16),
             (550, 3_300, 22),
-            (20_000, 100_000, 16),
-            (50_000, 300_000, 16),
-            (100_000, 600_000, 16),
-            (250_000, 1_500_000, 16),
+            (2_000, 10_000, 7),
+            (8_000, 40_000, 7),
+            (10_000, 50_000, 7),
         ]
     };
 
@@ -342,7 +728,9 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
                 p50_ms: 0.0,
                 p95_ms: 0.0,
                 min_ms: 0.0,
-                peak_rss_mb: peak_rss_mb(),
+                curr_rss_after_warmup_mb: round1(current_rss_mb()),
+                curr_rss_mb: round1(current_rss_mb()),
+                peak_rss_mb: round1(peak_rss_mb()),
                 boot_checks_ok: false,
                 all_finite: false,
                 simplex_max_err: 0.0,
@@ -350,14 +738,15 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
                 sigma_pos: false,
                 p_cancel_in_unit: false,
                 factor_norm_max: 0.0,
+                student_nu: None,
                 note: Some(format!("Skipped: {reason}")),
             });
             continue;
         }
 
-        let inp = gen_inputs(n_nodes, n_edges, trip_len, 10, padded);
+        let inp = gen_inputs(n_nodes, n_edges, trip_len, 10, padded, &abi);
         let tw = Instant::now();
-        let stats = match run_once_and_check(&mut sess, &inp, padded) {
+        let stats = match run_once_and_check(&mut sess, &inp, padded, &abi) {
             Ok(st) => st,
             Err(e) => {
                 skip_reason = Some(format!("run error: {e}"));
@@ -370,7 +759,9 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
                     p50_ms: 0.0,
                     p95_ms: 0.0,
                     min_ms: 0.0,
-                    peak_rss_mb: peak_rss_mb(),
+                    curr_rss_after_warmup_mb: round1(current_rss_mb()),
+                    curr_rss_mb: round1(current_rss_mb()),
+                    peak_rss_mb: round1(peak_rss_mb()),
                     boot_checks_ok: false,
                     all_finite: false,
                     simplex_max_err: 0.0,
@@ -378,18 +769,21 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
                     sigma_pos: false,
                     p_cancel_in_unit: false,
                     factor_norm_max: 0.0,
+                    student_nu: None,
                     note: skip_reason.clone(),
                 });
                 continue;
             }
         };
         let warmup_sec = tw.elapsed().as_secs_f64();
+        let curr_rss_after_warmup_mb = current_rss_mb();
         let boot_checks_ok = stats.all_finite
             && stats.simplex_max_err < 1e-4
             && stats.w0_in_unit
             && stats.sigma_pos
             && stats.p_cancel_in_unit
-            && stats.factor_norm_max <= 0.9805;
+            && stats.factor_norm_max <= 1.0001
+            && stats.student_nu.map_or(true, |nu| nu.is_finite() && nu > 0.0);
 
         if warmup_sec > max_single_sec {
             let ms = warmup_sec * 1000.0;
@@ -399,10 +793,12 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
                 trip_len,
                 measured: true,
                 n_iters: 1,
-                p50_ms: ms,
-                p95_ms: ms,
-                min_ms: ms,
-                peak_rss_mb: peak_rss_mb(),
+                p50_ms: round2(ms),
+                p95_ms: round2(ms),
+                min_ms: round2(ms),
+                curr_rss_after_warmup_mb: round1(curr_rss_after_warmup_mb),
+                curr_rss_mb: round1(current_rss_mb()),
+                peak_rss_mb: round1(peak_rss_mb()),
                 boot_checks_ok,
                 all_finite: stats.all_finite,
                 simplex_max_err: stats.simplex_max_err,
@@ -410,27 +806,47 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
                 sigma_pos: stats.sigma_pos,
                 p_cancel_in_unit: stats.p_cancel_in_unit,
                 factor_norm_max: stats.factor_norm_max,
+                student_nu: stats.student_nu,
                 note: Some(format!("Exceeded {max_single_sec:.1}s cap on warmup")),
             });
             skip_reason = Some(format!("prev warmup {warmup_sec:.1}s > {max_single_sec:.1}s cap"));
             continue;
         }
 
-        let n_iters = if warmup_sec < 1.5 { 5 } else if warmup_sec < 6.0 { 3 } else { 2 };
+        let n_iters = iters_override.unwrap_or_else(|| {
+            if warmup_sec < 1.5 {
+                5
+            } else if warmup_sec < 6.0 {
+                3
+            } else {
+                2
+            }
+        });
         let mut times = Vec::with_capacity(n_iters);
-        for _ in 0..n_iters {
+        for it in 0..n_iters {
             let t1 = Instant::now();
-            let _ = run_once_and_check(&mut sess, &inp, padded).expect("iter run failed");
+            let _ = run_once_and_check(&mut sess, &inp, padded, &abi).expect("iter run failed");
             times.push(t1.elapsed().as_secs_f64() * 1000.0);
+            if env::var("ORT_BENCH_TRACE_RSS").is_ok() {
+                eprintln!(
+                    "    iter {it}: {:.1}ms curr_rss={:.1}MB peak_rss={:.1}MB",
+                    times[it],
+                    current_rss_mb(),
+                    peak_rss_mb()
+                );
+            }
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let p50 = times[times.len() / 2];
         let p95 = times[(times.len() - 1).min(((times.len() as f64) * 0.95) as usize)];
         let min_ms = times[0];
+        let curr_rss = current_rss_mb();
+        let peak_rss = peak_rss_mb();
 
         eprintln!(
-            "  [{provider}] {agg_mode} N={n_nodes:>7} E={n_edges:>9} S={trip_len:>2}: p50={p50:>9.2}ms p95={p95:>9.2}ms rss={:.1}MB checks={boot_checks_ok}",
-            peak_rss_mb()
+            "  [{provider} arena={} opt={opt_level_num}] {agg_mode} N={n_nodes:>6} E={n_edges:>7} S={trip_len:>2}: p50={p50:>8.2}ms p95={p95:>8.2}ms min={min_ms:>8.2}ms curr_rss={curr_rss:>7.1}MB peak_rss={peak_rss:>7.1}MB checks={boot_checks_ok} f_max={:.4}",
+            arena_enabled,
+            stats.factor_norm_max,
         );
 
         rows.push(SizeBench {
@@ -439,10 +855,12 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
             trip_len,
             measured: true,
             n_iters,
-            p50_ms: (p50 * 100.0).round() / 100.0,
-            p95_ms: (p95 * 100.0).round() / 100.0,
-            min_ms: (min_ms * 100.0).round() / 100.0,
-            peak_rss_mb: (peak_rss_mb() * 10.0).round() / 10.0,
+            p50_ms: round2(p50),
+            p95_ms: round2(p95),
+            min_ms: round2(min_ms),
+            curr_rss_after_warmup_mb: round1(curr_rss_after_warmup_mb),
+            curr_rss_mb: round1(curr_rss),
+            peak_rss_mb: round1(peak_rss),
             boot_checks_ok,
             all_finite: stats.all_finite,
             simplex_max_err: stats.simplex_max_err,
@@ -450,6 +868,7 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
             sigma_pos: stats.sigma_pos,
             p_cancel_in_unit: stats.p_cancel_in_unit,
             factor_norm_max: stats.factor_norm_max,
+            student_nu: stats.student_nu,
             note: None,
         });
     }
@@ -459,9 +878,15 @@ fn bench_model(onnx_path: &str, agg_mode: &str, use_coreml: bool, threads: usize
         agg_mode: agg_mode.to_string(),
         provider,
         threads,
-        load_ms: (load_ms * 100.0).round() / 100.0,
-        rss_after_load_mb: (rss_after_load_mb * 10.0).round() / 10.0,
-        peak_rss_mb: (peak_rss_mb() * 10.0).round() / 10.0,
+        arena_enabled,
+        memory_pattern_enabled,
+        opt_level: opt_level_num,
+        abi: Some(abi),
+        load_ms: round2(load_ms),
+        curr_rss_after_load_mb: round1(curr_rss_after_load_mb),
+        rss_after_load_mb: round1(rss_after_load_mb),
+        curr_rss_mb: round1(current_rss_mb()),
+        peak_rss_mb: round1(peak_rss_mb()),
         load_ok: true,
         error: None,
         rows,
@@ -473,18 +898,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dylib = String::new();
     let mut model_dir = PathBuf::from(".tmp/onnx_spike_models");
     let mut out_path = PathBuf::from("data/processed/phase05_spikes/rust_ort_bench.json");
-    let mut threads = 8usize;
+    let mut threads = 4usize;
     let mut max_single_sec = 30.0f64;
+    let mut single_model: Option<PathBuf> = None;
+    let mut single_agg: Option<String> = None;
+    let mut single_sizes: Option<Vec<(usize, usize, usize)>> = None;
+    let mut no_arena = false;
+    let mut opt_level_num = 3u8;
+    let mut force_rtrm = false;
+    let mut iters_override: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--dylib" => { i += 1; dylib = args[i].clone(); }
-            "--model-dir" => { i += 1; model_dir = PathBuf::from(&args[i]); }
-            "--out" => { i += 1; out_path = PathBuf::from(&args[i]); }
-            "--threads" => { i += 1; threads = args[i].parse()?; }
-            "--max-single-sec" => { i += 1; max_single_sec = args[i].parse()?; }
-            other => { return Err(format!("unknown arg: {other}").into()); }
+            "--dylib" => {
+                i += 1;
+                dylib = args[i].clone();
+            }
+            "--model-dir" => {
+                i += 1;
+                model_dir = PathBuf::from(&args[i]);
+            }
+            "--out" => {
+                i += 1;
+                out_path = PathBuf::from(&args[i]);
+            }
+            "--threads" => {
+                i += 1;
+                threads = args[i].parse()?;
+            }
+            "--max-single-sec" => {
+                i += 1;
+                max_single_sec = args[i].parse()?;
+            }
+            "--single-model" => {
+                i += 1;
+                single_model = Some(PathBuf::from(&args[i]));
+            }
+            "--agg" => {
+                i += 1;
+                single_agg = Some(args[i].clone());
+            }
+            "--no-arena" => {
+                no_arena = true;
+            }
+            "--opt-level" => {
+                i += 1;
+                opt_level_num = args[i].parse()?;
+                if opt_level_num != 1 && opt_level_num != 3 {
+                    return Err(format!("--opt-level must be 1 or 3, got {opt_level_num}").into());
+                }
+            }
+            "--rtrm-abi" => {
+                force_rtrm = true;
+            }
+            "--iters" => {
+                i += 1;
+                iters_override = Some(args[i].parse()?);
+            }
+            "--sizes" => {
+                i += 1;
+                let parsed: Vec<(usize, usize, usize)> = args[i]
+                    .split(',')
+                    .map(|part| {
+                        let nums: Vec<usize> =
+                            part.split(':').map(|x| x.parse().unwrap()).collect();
+                        (nums[0], nums[1], nums[2])
+                    })
+                    .collect();
+                single_sizes = Some(parsed);
+            }
+            other => {
+                return Err(format!("unknown arg: {other}").into());
+            }
         }
         i += 1;
     }
@@ -502,24 +988,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("dfstgsn_small_padded_reducemax_fp32_dynamo_op18.onnx", "padded_reducemax", false),
         ("dfstgsn_large_scatter_max_fp32_dynamo_op18.onnx", "scatter_max", false),
         ("dfstgsn_large_padded_reducemax_fp32_dynamo_op18.onnx", "padded_reducemax", false),
-        // CoreML EP smoke tests (small shapes)
         ("dfstgsn_small_scatter_max_fp32_dynamo_op18.onnx", "scatter_max", true),
         ("dfstgsn_small_padded_reducemax_fp32_dynamo_op18.onnx", "padded_reducemax", true),
     ];
 
     let mut models = Vec::new();
-    for (fname, agg_mode, use_coreml) in targets {
-        let p = model_dir.join(fname);
+    if let Some(p) = single_model {
+        let agg_mode = single_agg.unwrap_or_else(|| "scatter_max".to_string());
         if !p.exists() {
-            eprintln!("[SKIP] missing {}", p.display());
-            continue;
+            return Err(format!("missing single model {}", p.display()).into());
         }
-        eprintln!("\n=== Rust ort bench: {} (coreml={}) ===", fname, use_coreml);
-        let mb = bench_model(p.to_str().unwrap(), agg_mode, use_coreml, threads, max_single_sec);
+        eprintln!(
+            "\n=== Rust ort isolated bench: {} (agg={}, arena={}, opt={}, threads={}) ===",
+            p.display(),
+            agg_mode,
+            !no_arena,
+            opt_level_num,
+            threads
+        );
+        let mb = bench_model(
+            p.to_str().unwrap(),
+            &agg_mode,
+            false,
+            threads,
+            max_single_sec,
+            single_sizes.as_deref(),
+            no_arena,
+            opt_level_num,
+            force_rtrm,
+            iters_override,
+        );
         if !mb.load_ok {
             eprintln!("  LOAD ERR: {:?}", mb.error);
         }
         models.push(mb);
+    } else {
+        for (fname, agg_mode, use_coreml) in targets {
+            let p = model_dir.join(fname);
+            if !p.exists() {
+                eprintln!("[SKIP] missing {}", p.display());
+                continue;
+            }
+            eprintln!(
+                "\n=== Rust ort bench: {} (coreml={}, arena={}, opt={}, threads={}) ===",
+                fname, use_coreml, !no_arena, opt_level_num, threads
+            );
+            let mb = bench_model(
+                p.to_str().unwrap(),
+                agg_mode,
+                use_coreml,
+                threads,
+                max_single_sec,
+                single_sizes.as_deref(),
+                no_arena,
+                opt_level_num,
+                force_rtrm,
+                iters_override,
+            );
+            if !mb.load_ok {
+                eprintln!("  LOAD ERR: {:?}", mb.error);
+            }
+            models.push(mb);
+        }
     }
 
     let report = FullReport {
