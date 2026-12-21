@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import math
+
 import pytest
 
 from pipeline.archiver.schema import (
@@ -24,6 +27,7 @@ from pipeline.eu_feeds.cross_border import (
 from pipeline.eu_feeds.registry import (
     DEFERRED_FEEDS,
     EU_FEEDS,
+    Gate3Targets,
     evaluate_gate3_batch,
     evaluate_gate3_metrics,
     feeds_requiring_api_keys,
@@ -439,3 +443,221 @@ def test_gate3_dry_run_evaluator() -> None:
         service_date="2026-12-21",
         planned_origin_dep_sec=36000,
     )
+
+
+def test_review_regressions_cross_border_matching_and_bounds() -> None:
+    base_ts = 1_797_850_000
+
+    # 1. Domestic DE -> DE rejected even across distinct operator_uids
+    domestic = [
+        CrossBorderLeg(
+            journey_uid=_jv2("de_delfi", "DB", "RE 7", "a", "b"),
+            operator_uid="de_delfi:DB",
+            country="DE",
+            direction="inbound",
+            stop_id="b1",
+            stop_name="Basel Bad Bf",
+            lat=47.5674,
+            lon=7.6075,
+            level_tag="surface",
+            event_ts_sec=base_ts,
+            license_tag="cc_by_sa_4",
+        ),
+        CrossBorderLeg(
+            journey_uid=_jv2("de_other", "SWEG", "RE 7", "b", "c"),
+            operator_uid="de_other:SWEG",
+            country="DE",
+            direction="outbound",
+            stop_id="b2",
+            stop_name="Basel Bad Bf",
+            lat=47.5675,
+            lon=7.6076,
+            level_tag="surface",
+            event_ts_sec=base_ts + 300,
+            license_tag="cc_by_4",
+        ),
+    ]
+    assert stitch_cross_border_legs(domestic) == []
+
+    # 2. Out-of-basin country (UK inside Basel DE-CH-FR basin) rejected
+    out_of_basin = [
+        domestic[0],
+        CrossBorderLeg(
+            journey_uid=_jv2("uk_darwin", "GWR", "RE 7", "b", "c"),
+            operator_uid="uk_darwin:GWR",
+            country="UK",
+            direction="outbound",
+            stop_id="b2",
+            stop_name="Basel Bad Bf",
+            lat=47.5675,
+            lon=7.6076,
+            level_tag="surface",
+            event_ts_sec=base_ts + 300,
+            license_tag="cc_by_4",
+        ),
+    ]
+    assert stitch_cross_border_legs(out_of_basin) == []
+
+    # 3. Ranking: continuing EC 7 (+5m) beats unrelated RE 99 (+2m)
+    in_ec7 = CrossBorderLeg(
+        journey_uid=_jv2("de_delfi", "DB", "EC 7", "de_orig", "basel"),
+        operator_uid="de_delfi:DB",
+        country="DE",
+        direction="inbound",
+        stop_id="bs1",
+        stop_name="Basel SBB",
+        lat=47.5474,
+        lon=7.5896,
+        level_tag="surface",
+        event_ts_sec=base_ts,
+        license_tag="cc_by_sa_4",
+        line_token="EC 7",
+    )
+    out_re99 = CrossBorderLeg(
+        journey_uid=_jv2("ch_sbb", "SBB", "RE 99", "basel", "ch_dest1"),
+        operator_uid="ch_sbb:SBB",
+        country="CH",
+        direction="outbound",
+        stop_id="bs2",
+        stop_name="Basel SBB",
+        lat=47.5475,
+        lon=7.5897,
+        level_tag="surface",
+        event_ts_sec=base_ts + 120,  # +2 min
+        license_tag="cc_by_4",
+        line_token="RE 99",
+    )
+    out_ec7 = CrossBorderLeg(
+        journey_uid=_jv2("ch_sbb", "SBB", "EC 7", "basel", "ch_dest2"),
+        operator_uid="ch_sbb:SBB",
+        country="CH",
+        direction="outbound",
+        stop_id="bs3",
+        stop_name="Basel SBB",
+        lat=47.5476,
+        lon=7.5898,
+        level_tag="surface",
+        event_ts_sec=base_ts + 300,  # +5 min
+        license_tag="odbl_1",
+        line_token="EC 7",
+    )
+    res = stitch_cross_border_legs([in_ec7, out_re99, out_ec7])
+    assert len(res) == 1
+    assert res[0].outbound_journey_uid == out_ec7.journey_uid
+    assert res[0].dwell_min == pytest.approx(5.0)
+    # Both Share-Alike obligations preserved (cc_by_sa_4 + odbl_1)
+    assert res[0].license_tag == "cc_by_sa_4"
+    assert res[0].license_tags == ("cc_by_sa_4", "odbl_1")
+
+    # 4. Non-finite / non-positive radius & dwell bounds rejected
+    for bad_r in (0.0, -5.0, float("nan"), float("inf"), 150.1):
+        with pytest.raises(ValueError, match="cluster_radius_m"):
+            stitch_cross_border_legs([in_ec7, out_ec7], cluster_radius_m=bad_r)
+    for lo, hi in ((float("nan"), 20.0), (0.0, float("inf")), (-1.0, 20.0), (10.0, 5.0)):
+        with pytest.raises(ValueError, match="Invalid dwell bounds"):
+            stitch_cross_border_legs([in_ec7, out_ec7], min_dwell_min=lo, max_dwell_min=hi)
+
+    # 5. Bare "jv2_" without hash suffix rejected
+    for bad_uid in ("jv2_", "jv2_   "):
+        bare = CrossBorderLeg(
+            journey_uid=bad_uid,
+            operator_uid="de_delfi:DB",
+            country="DE",
+            direction="inbound",
+            stop_id="bs1",
+            stop_name="Basel SBB",
+            lat=47.5474,
+            lon=7.5896,
+            level_tag="surface",
+            event_ts_sec=base_ts,
+            license_tag="cc_by_sa_4",
+        )
+        with pytest.raises(ValueError, match="non-empty journey_uid v2"):
+            stitch_cross_border_legs([bare])
+
+
+def test_review_regressions_holdout_grouping_and_registry_validation() -> None:
+    # Connected component grouping: CH leg + stitched crossing referencing it stay together
+    records: list[dict[str, object]] = [
+        {"journey_uid": "jv2_de_solo", "country": "DE", "operator_uid": "de_delfi:DB"},
+        # Defense-in-depth: operator_uid prefix ch_sbb: triggers CH holdout even if country="DE"
+        {"journey_uid": "jv2_ch_spoofed", "country": "DE", "operator_uid": "ch_sbb:SBB"},
+        {"journey_uid": "jv2_ch_linked", "country": "CH", "operator_uid": "ch_sbb:SBB"},
+        {
+            "stitched_uid": "cbv1_linked_crossing",
+            "countries": ("DE", "CH"),
+            "inbound_journey_uid": "jv2_de_linked",
+            "outbound_journey_uid": "jv2_ch_linked",
+        },
+        {"journey_uid": "jv2_de_linked", "country": "DE", "operator_uid": "de_delfi:DB"},
+    ]
+    split = split_zero_shot_holdout(records, adapter_tune_fraction=0.5)
+    assert [r.get("journey_uid") for r in split.stage0_de_pretrain] == ["jv2_de_solo"]
+
+    # Linked trio must all land in the exact same holdout bucket
+    in_tune = {r.get("journey_uid") or r.get("stitched_uid") for r in split.stage1_adapter_tune}
+    in_eval = {r.get("journey_uid") or r.get("stitched_uid") for r in split.eval_holdout}
+    trio = {"jv2_ch_linked", "cbv1_linked_crossing", "jv2_de_linked"}
+    assert (trio <= in_tune) or (trio <= in_eval)
+
+    # Empty country metadata caught by assert_no_holdout_leakage
+    no_country = ZeroShotSplit(
+        stage0_de_pretrain=({"journey_uid": "jv2_mystery"},),
+        stage1_adapter_tune=(),
+        stage2_joint_train=(),
+        eval_holdout=(),
+        adapter_param_budget=8_192,
+        holdout_countries=frozenset({"CH", "AT"}),
+    )
+    with pytest.raises(ValueError, match="Missing country metadata"):
+        assert_no_holdout_leakage(no_country)
+
+    # Cross-split linked UID overlap caught by assert_no_holdout_leakage
+    uid_overlap = ZeroShotSplit(
+        stage0_de_pretrain=(),
+        stage1_adapter_tune=({"journey_uid": "jv2_ch_1", "country": "CH"},),
+        stage2_joint_train=({"journey_uid": "jv2_ch_1", "country": "CH"},),
+        eval_holdout=(
+            {
+                "stitched_uid": "cbv1_1",
+                "countries": ("DE", "CH"),
+                "outbound_journey_uid": "jv2_ch_1",
+            },
+        ),
+        adapter_param_budget=8_192,
+        holdout_countries=frozenset({"CH", "AT"}),
+    )
+    with pytest.raises(ValueError, match="overlaps stage1_adapter_tune"):
+        assert_no_holdout_leakage(uid_overlap)
+
+    # Non-finite / boundary adapter_tune_fraction rejected
+    for bad_frac in (0.0, 1.0, -0.2, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="adapter_tune_fraction"):
+            split_zero_shot_holdout(records, adapter_tune_fraction=bad_frac)
+
+    # Registry validation rejects commercial_gated in active tier, bad gate3 bounds, and hygiene hits
+    base = EU_FEEDS[0]
+    with pytest.raises(ValueError, match="commercial_gated"):
+        validate_registry([replace(base, license_tag=COMMERCIAL_GATED_TAG)], DEFERRED_FEEDS)
+    for bad_pct in (0.0, 100.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="unresolved_trip_pct_max"):
+            validate_registry(
+                [replace(base, gate3_targets=Gate3Targets(unresolved_trip_pct_max=bad_pct))],
+                DEFERRED_FEEDS,
+            )
+    for bad_age in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="obs_age_sec_p95_max"):
+            validate_registry(
+                [replace(base, gate3_targets=Gate3Targets(obs_age_sec_p95_max=bad_age))],
+                DEFERRED_FEEDS,
+            )
+    with pytest.raises(ValueError, match="Forbidden token"):
+        validate_registry([replace(base, provider_name="bad /home/leak")], DEFERRED_FEEDS)
+    with pytest.raises(ValueError, match="Forbidden token"):
+        validate_registry([replace(base, api_key_env_vars=("AKIA_BAD",))], DEFERRED_FEEDS)
+    with pytest.raises(ValueError, match="Forbidden token"):
+        validate_registry(
+            EU_FEEDS,
+            [replace(DEFERRED_FEEDS[0], reason="leaked SECRET_KEY=xyz")],
+        )
+    assert math.isfinite(base.floor_bias_indicator)

@@ -1,13 +1,13 @@
-# RFC 05: Opt-In CPU-Only `TransferPolicy` Template Parameter on `raptor.h`
+# RFC 05: Opt-In CPU-Only `TransferPolicy` Template Parameter on `raptor.h` *(Design RFC)*
 
 ## Context (`nigiri @ 6606beada78f`)
 
 `nigiri::routing::raptor` (`include/nigiri/routing/raptor/raptor.h:35-39`)
 currently hard-codes calls to `adjusted_transfer_time(transfer_time_settings_, ...)`
-at lines 176, 600, 653, 674, 692, and 710. For research and risk-aware routing
-extensions (e.g., per-station transfer buffers or hub-level dynamic penalties),
-consumers need an opt-in hook without inflating label size or affecting CUDA
-kernels.
+at active routing lines **176, 600, and 653**, plus trace-logging lines
+**674, 692, and 710**. For research and risk-aware routing extensions (e.g.,
+per-station transfer buffers or hub-level dynamic penalties), consumers need an
+opt-in hook without inflating label size or affecting CUDA kernels.
 
 ## ABI & CUDA Safety Guarantees
 
@@ -23,9 +23,9 @@ kernels.
 ## Proposed Change
 
 See [`05-raptor-transfer-policy.patch`](05-raptor-transfer-policy.patch).
-(In a complete upstream PR, also route lines 600, 674, 692, and 710 in
-`include/nigiri/routing/raptor/raptor.h` through `TransferPolicy::adjust(...)`
-consistently.)
+All **three active routing sites** (`raptor.h:176`, `600`, `653`) are routed
+through `TransferPolicy::adjust(...)`. Trace-only log lines `674`, `692`, and
+`710` can be routed identically once upstream confirms the policy API shape.
 
 ## Open Design Question for Upstream
 

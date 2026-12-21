@@ -14,10 +14,11 @@ Design goals:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal, Sequence
 
-from pipeline.archiver.schema import validate_license_tag
+from pipeline.archiver.schema import COMMERCIAL_GATED_TAG, validate_license_tag
 
 FeedTier = Literal["tier1_open", "tier2_verify"]
 StaticFormat = Literal["GTFS", "NeTEx"]
@@ -440,9 +441,14 @@ def validate_registry(
         if entry.auth_required == "free_api_key" and not entry.api_key_env_vars:
             raise ValueError(f"Feed {entry.feed_id} requires free_api_key but lists no env vars")
 
-        validate_license_tag(entry.license_tag)
+        validated_license = validate_license_tag(entry.license_tag)
+        if validated_license == COMMERCIAL_GATED_TAG:
+            raise ValueError(
+                f"Active {entry.tier} feed {entry.feed_id!r} must not carry "
+                f"license_tag={COMMERCIAL_GATED_TAG!r}; defer commercial sources instead"
+            )
 
-        if not (0.0 <= entry.floor_bias_indicator <= 1.0):
+        if not (math.isfinite(entry.floor_bias_indicator) and 0.0 <= entry.floor_bias_indicator <= 1.0):
             raise ValueError(
                 f"floor_bias_indicator out of [0, 1] for {entry.feed_id}: "
                 f"{entry.floor_bias_indicator}"
@@ -455,17 +461,27 @@ def validate_registry(
                 f"got {entry.zero_shot_holdout}, expected {expected_holdout}"
             )
 
-        if entry.gate3_targets.unresolved_trip_pct_max <= 0.0:
-            raise ValueError(f"Invalid unresolved_trip_pct_max for {entry.feed_id}")
-        if entry.gate3_targets.obs_age_sec_p95_max <= 0.0:
-            raise ValueError(f"Invalid obs_age_sec_p95_max for {entry.feed_id}")
+        unresolved_max = entry.gate3_targets.unresolved_trip_pct_max
+        if not (math.isfinite(unresolved_max) and 0.0 < unresolved_max <= 100.0):
+            raise ValueError(
+                f"Invalid unresolved_trip_pct_max for {entry.feed_id}: {unresolved_max!r} "
+                "(must be finite in (0, 100])"
+            )
+        obs_age_max = entry.gate3_targets.obs_age_sec_p95_max
+        if not (math.isfinite(obs_age_max) and obs_age_max > 0.0):
+            raise ValueError(
+                f"Invalid obs_age_sec_p95_max for {entry.feed_id}: {obs_age_max!r} "
+                "(must be finite and > 0)"
+            )
 
         for text in (
+            entry.provider_name,
             entry.static_url,
             entry.rt_url,
             entry.auth_notes,
             entry.coverage_notes,
             entry.upstream_license_name,
+            *entry.api_key_env_vars,
         ):
             for bad in forbidden_substrings:
                 if bad in text:
@@ -479,6 +495,10 @@ def validate_registry(
             raise ValueError(f"Duplicate deferred feed_id: {df.feed_id!r}")
         if df.scraper_allowed:
             raise ValueError(f"Deferred feed {df.feed_id!r} must have scraper_allowed=False")
+        for text in (df.feed_id, df.country_or_scope, df.operator_name, df.reason):
+            for bad in forbidden_substrings:
+                if bad in text:
+                    raise ValueError(f"Forbidden token {bad!r} found in deferred feed {df.feed_id}")
         deferred_ids.add(df.feed_id)
 
 

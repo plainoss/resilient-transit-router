@@ -1,4 +1,8 @@
-# RFC 03: Add CMake `install()`/`export()` and `nigiriConfig.cmake`
+# RFC 03: Add CMake `install()`/`export()` and `nigiriConfig.cmake` *(Design RFC)*
+
+## Status
+
+**Design RFC — Configure-Time Blocker Requiring Upstream Coordination.**
 
 ## Context (`nigiri @ 6606beada78f`)
 
@@ -6,6 +10,20 @@
 89–119) but currently has no `install()` or `export()` rules and no
 `nigiriConfig.cmake.in`. Downstream C++ services must either vendor `nigiri` via
 `add_subdirectory()` or manually wire include paths and transitive links.
+
+## Configure-Time Blocker (Transitive `PUBLIC` `.pkg` Export Set)
+
+> **Blocker:** `cmake/pkg.cmake` fetches and links numerous transitive `PUBLIC`
+> dependencies (`cista`, `ctx`, `geo`, `utl`, `fmt`, `date`, `miniz`, `date-tz`,
+> `wyhash`, `unordered_dense`, `oh`, `opentelemetry_api`, `pugixml`,
+> `boost-json`, `sol2`, `libluajit`). CMake will reject
+> `install(EXPORT nigiriTargets ...)` at **configure time** with
+> `target "nigiri" links to target "..." which is not in any export set` until
+> upstream chooses one of:
+>
+> 1. Add the vendored `.pkg` targets to the `nigiriTargets` export set, **or**
+> 2. Mark internal headers `PRIVATE` / replace vendored `PUBLIC` links with
+>    `find_dependency(...)` calls in `cmake/nigiriConfig.cmake.in`.
 
 ## Proposed Change
 
@@ -16,12 +34,3 @@ See [`03-cmake-install-export.patch`](03-cmake-install-export.patch).
    `gtfsrt/*.h` headers.
 3. Exports `nigiri::` targets via `nigiriTargets.cmake` and configures
    `nigiriConfig.cmake` from `cmake/nigiriConfig.cmake.in`.
-
-## Follow-Up Note for Upstream
-
-Upstream `cmake/pkg.cmake` fetches several transitive `PUBLIC` dependencies
-(`cista`, `ctx`, `geo`, `utl`, `fmt`, `date`, `miniz`, `date-tz`, `wyhash`,
-`unordered_dense`, `oh`, `opentelemetry_api`, `pugixml`, `boost-json`, `sol2`,
-`libluajit`). Before merging upstream, decide whether those targets should also
-be exported in `nigiriTargets` or declared via `find_dependency(...)` inside
-`nigiriConfig.cmake.in` when building against system packages.

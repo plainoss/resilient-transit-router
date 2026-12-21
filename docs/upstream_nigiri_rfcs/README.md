@@ -4,15 +4,22 @@ All patches in this directory are **standalone, copy-paste-ready drafts** target
 against `motis-project/nigiri` commit `6606beada78f4ab8d69c6987002aaa59da9566aa`.
 No local modifications have been made to the `nigiri` checkout.
 
-## Submission Order & Summary
+## Submission Order & Status
 
-| # | Patch | Target File(s) | Scope | Risk |
+### Ready-to-Apply Patches (`01`, `02`, `04`)
+
+| # | Patch | Target File(s) | Scope | Status |
 |---|---|---|---|---|
-| 01 | [`01-gtfsrt-update-delay-return.patch`](01-gtfsrt-update-delay-return.patch) | `src/rt/gtfsrt_update.cc:135` | Bugfix: return effective `{t, t - static_time}` from `update_delay` matching `update_event` | Minimal |
-| 02 | [`02-gtfsrt-dispatch-stop-change-stale.patch`](02-gtfsrt-dispatch-stop-change-stale.patch) | `src/rt/gtfsrt_update.cc:479-481` | Bugfix: pass updated `stop` value with `target` location to `dispatch_stop_change` instead of stale `stop{stp}` | Low |
-| 03 | [`03-cmake-install-export.patch`](03-cmake-install-export.patch) | `CMakeLists.txt`, `cmake/nigiriConfig.cmake.in` | Packaging: add `install()`/`export()` targets and `nigiriConfig.cmake` | Low |
-| 04 | [`04-gtfs-stop-ifopt-hook.patch`](04-gtfs-stop-ifopt-hook.patch) | `include/nigiri/loader/gtfs/stop.h`, `src/loader/gtfs/stop.cc` | Extension: optional zero-cost IFOPT normalization hook during GTFS stop ingestion | Low |
-| 05 | [`05-raptor-transfer-policy.patch`](05-raptor-transfer-policy.patch) | `include/nigiri/routing/raptor/raptor.h` | Extension: opt-in CPU-only `TransferPolicy` template param preserving 16-bit `mc_fields` ABI | Medium (API discussion) |
+| 01 | [`01-gtfsrt-update-delay-return.patch`](01-gtfsrt-update-delay-return.patch) | `src/rt/gtfsrt_update.cc:135` | Bugfix: return effective `{t, t - static_time}` from `update_delay` matching `update_event` | **Ready to apply** |
+| 02 | [`02-gtfsrt-dispatch-stop-change-stale.patch`](02-gtfsrt-dispatch-stop-change-stale.patch) | `src/rt/gtfsrt_update.cc:479-481` | Bugfix: pass updated `stop` value with `target` location to `dispatch_stop_change` instead of stale `stop{stp}` | **Ready to apply** |
+| 04 | [`04-gtfs-stop-ifopt-hook.patch`](04-gtfs-stop-ifopt-hook.patch) | `include/nigiri/loader/gtfs/stop.h`, `src/loader/gtfs/stop.cc` | Extension: optional zero-cost IFOPT normalization hook with `std::deque<std::string>` ID interning | **Ready to apply** |
+
+### Design RFCs Needing Upstream Coordination (`03`, `05`)
+
+| # | Patch | Target File(s) | Scope | Upstream Decision Needed |
+|---|---|---|---|---|
+| 03 | [`03-cmake-install-export.patch`](03-cmake-install-export.patch) | `CMakeLists.txt`, `cmake/nigiriConfig.cmake.in` | Packaging: `install()`/`export()` targets and `nigiriConfig.cmake` | **Configure-time blocker:** decide how to handle transitive `PUBLIC` `cmake/pkg.cmake` targets (export set vs `find_dependency`) |
+| 05 | [`05-raptor-transfer-policy.patch`](05-raptor-transfer-policy.patch) | `include/nigiri/routing/raptor/raptor.h` | Extension: opt-in CPU-only `TransferPolicy` template param preserving 16-bit `mc_fields` ABI | Confirm `static` vs member-stored policy API preference before wiring trace lines `674/692/710` |
 
 ## Verification Checklist Before Filing Upstream PRs
 

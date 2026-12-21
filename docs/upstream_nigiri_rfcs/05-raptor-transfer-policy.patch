@@ -34,6 +34,17 @@
                via_stays(l));
        for (auto k = std::size_t{0U}; k != n_rows; ++k) {
          for (auto& b : dst[k][x]) {
+@@ -597,8 +608,8 @@ struct raptor {
+             }
+           } else if (auto const t = get_transfer_time(l);
+                      t != kNoTransferAllowed) {
+-            relax(dir(adjusted_transfer_time(transfer_time_settings_,
+-                                             static_cast<int>(t.count()))));
++            relax(dir(TransferPolicy::adjust(transfer_time_settings_, l, l,
++                                             static_cast<int>(t.count()))));
+           }
+         }
+       }
 @@ -650,8 +661,9 @@ struct raptor {
                      via_stay(v, start_v) + via_stay(start_v, target_v);
                  auto const fp_target_time =
