@@ -1368,9 +1368,13 @@ def _build_trip_groups_from_edges(
     trip_next_dst: np.ndarray,
     trip_len: int = 16,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build real trip chains by following `trip_next` edges, padded to `trip_len`."""
-    if n_nodes == 0:
-        return np.zeros((1, trip_len), dtype=np.int64), np.zeros((1, trip_len), dtype=np.float32)
+    """Build non-singleton trip chains from `trip_next` edges with dynamic padding width.
+
+    Singletons (len == 1) only self-attend and are skipped from axial attention
+    for major FLOP/VRAM savings. Empty batches emit a (1, 1) zero-valid dummy group.
+    """
+    if n_nodes == 0 or len(trip_next_src) == 0:
+        return np.zeros((1, 1), dtype=np.int64), np.zeros((1, 1), dtype=np.float32)
 
     nxt = np.full(n_nodes, -1, dtype=np.int32)
     has_prev = np.zeros(n_nodes, dtype=bool)
@@ -1381,8 +1385,7 @@ def _build_trip_groups_from_edges(
             has_prev[vi] = True
 
     visited = np.zeros(n_nodes, dtype=bool)
-    rows_idx: list[list[int]] = []
-    rows_val: list[list[float]] = []
+    chains: list[list[int]] = []
 
     def _emit_chain(start: int) -> None:
         cur = start
@@ -1391,26 +1394,33 @@ def _build_trip_groups_from_edges(
             visited[cur] = True
             buf.append(cur)
             if len(buf) == trip_len:
-                rows_idx.append(buf)
-                rows_val.append([1.0] * trip_len)
+                chains.append(buf)
                 buf = []
             cur = int(nxt[cur])
-        if buf:
-            pad_n = trip_len - len(buf)
-            last = buf[-1]
-            rows_idx.append(buf + [last] * pad_n)
-            rows_val.append([1.0] * len(buf) + [0.0] * pad_n)
+        # Skip singletons (len <= 1): self-attention on a single token is a no-op
+        if len(buf) >= 2:
+            chains.append(buf)
 
-    # Start from chain heads first
     for i in range(n_nodes):
         if not has_prev[i] and not visited[i]:
             _emit_chain(i)
-    # Catch any cycles
     for i in range(n_nodes):
         if not visited[i]:
             _emit_chain(i)
 
-    return np.asarray(rows_idx, dtype=np.int64), np.asarray(rows_val, dtype=np.float32)
+    if not chains:
+        return np.zeros((1, 1), dtype=np.int64), np.zeros((1, 1), dtype=np.float32)
+
+    s_eff = min(trip_len, max(len(c) for c in chains))
+    rows_idx = np.empty((len(chains), s_eff), dtype=np.int64)
+    rows_val = np.zeros((len(chains), s_eff), dtype=np.float32)
+    for r, buf in enumerate(chains):
+        ln = len(buf)
+        rows_idx[r, :ln] = buf
+        rows_val[r, :ln] = 1.0
+        if ln < s_eff:
+            rows_idx[r, ln:] = buf[-1]
+    return rows_idx, rows_val
 
 
 def _compute_teacher_delay_exp_chunked(dl_raw: np.ndarray, row_subset: np.ndarray | None = None, chunk_size: int = 200_000) -> np.ndarray:
@@ -1709,6 +1719,8 @@ def _slice_chunk_batch(
 def _load_transfers_test_side_arrays(
     cache_dir: Path,
     scaler: dict[str, Any],
+    *,
+    load_prior_vec: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Load leg-A (`_A`) and leg-B (`_B`) standardized arrays from `features_transfers_test.parquet`."""
     import pyarrow.parquet as pq
@@ -1769,14 +1781,25 @@ def _load_transfers_test_side_arrays(
             if f"has_obs_upstream{suf}" in col_names
             else np.zeros(n, dtype=np.float32)
         )
-        sides.append(
-            {
-                "x_num": x_num,
-                "x_mask": x_mask,
-                "x_cat": np.stack(cat_arrs, axis=1),
-                "floor_bias_indicator": (obs_up < 0.5).astype(np.float32),
-            }
-        )
+        side_dict: dict[str, np.ndarray] = {
+            "x_num": x_num,
+            "x_mask": x_mask,
+            "x_cat": np.stack(cat_arrs, axis=1),
+            "floor_bias_indicator": (obs_up < 0.5).astype(np.float32),
+        }
+        if load_prior_vec:
+            side_tag = suf.lstrip("_")  # "A" or "B"
+            p_dir = cache_dir / "priors"
+            dl_p = p_dir / f"transfers_test_{side_tag}_prior_delay_logits.npy"
+            cl_p = p_dir / f"transfers_test_{side_tag}_prior_cancel_logit.npy"
+            ex_p = p_dir / f"transfers_test_{side_tag}_prior_extra.npy"
+            if not (dl_p.exists() and cl_p.exists() and ex_p.exists()):
+                raise FileNotFoundError(f"Missing transfers_test_{side_tag} prior arrays under {p_dir}")
+            dl_arr = np.asarray(np.load(dl_p, mmap_mode="r"), dtype=np.float32)
+            cl_arr = np.asarray(np.load(cl_p, mmap_mode="r"), dtype=np.float32).reshape(-1, 1)
+            ex_arr = np.asarray(np.load(ex_p, mmap_mode="r"), dtype=np.float32)
+            side_dict["prior_vec"] = np.concatenate([dl_arr, cl_arr, ex_arr], axis=1).astype(np.float32)
+        sides.append(side_dict)
     del tbl
     return sides[0], sides[1]
 
@@ -1799,7 +1822,7 @@ def _eval_transfers_test_chunks(
     if not feat_path.exists():
         return float("nan"), float("nan")
 
-    side_a, side_b = _load_transfers_test_side_arrays(cache_dir, scaler)
+    side_a, side_b = _load_transfers_test_side_arrays(cache_dir, scaler, load_prior_vec=model.use_prior)
     entries = manifest["splits"]["transfers_test"]["chunks"]
     if max_chunks is not None:
         entries = entries[:max_chunks]
@@ -1829,16 +1852,21 @@ def _eval_transfers_test_chunks(
                 x_mask = np.empty((n_nodes, side_a["x_mask"].shape[1]), dtype=np.float32)
                 x_cat = np.empty((n_nodes, side_a["x_cat"].shape[1]), dtype=np.int64)
                 fb = np.empty(n_nodes, dtype=np.float32)
+                pvec = np.empty((n_nodes, PRIOR_IN_DIM), dtype=np.float32) if model.use_prior else None
                 if np.any(m_a):
                     x_num[m_a] = side_a["x_num"][ridx[m_a]]
                     x_mask[m_a] = side_a["x_mask"][ridx[m_a]]
                     x_cat[m_a] = side_a["x_cat"][ridx[m_a]]
                     fb[m_a] = side_a["floor_bias_indicator"][ridx[m_a]]
+                    if pvec is not None:
+                        pvec[m_a] = side_a["prior_vec"][ridx[m_a]]
                 if np.any(m_b):
                     x_num[m_b] = side_b["x_num"][ridx[m_b]]
                     x_mask[m_b] = side_b["x_mask"][ridx[m_b]]
                     x_cat[m_b] = side_b["x_cat"][ridx[m_b]]
                     fb[m_b] = side_b["floor_bias_indicator"][ridx[m_b]]
+                    if pvec is not None:
+                        pvec[m_b] = side_b["prior_vec"][ridx[m_b]]
 
                 srcs, dsts, types, attrs = [], [], [], []
                 tn_srcs, tn_dsts = [], []
@@ -1895,7 +1923,8 @@ def _eval_transfers_test_chunks(
                     feed["edge_src"], feed["edge_dst"], feed["edge_type"], feed["edge_attr"] = e_src, e_dst, e_type, e_attr
 
                 args = _model_args_from_feed(feed, agg_mode, device)
-                h_out = model.encode(*args, use_film=True)
+                prior_vec_t = torch.from_numpy(pvec).to(device) if pvec is not None else None
+                h_out = model.encode(*args, use_film=True, prior_vec=prior_vec_t)
                 *_, factors, _nu = model.run_heads(h_out)
 
                 pa_l, pd_l, pm_l, py_l = [], [], [], []

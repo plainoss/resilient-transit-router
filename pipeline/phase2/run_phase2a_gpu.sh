@@ -159,15 +159,19 @@ run_arm() {
   check_budget "after_${tag}"
 }
 
-# Arm 1: A0b tie-breaker (BOTH lgb_prior and zero_prior_plr)
-run_arm "a0b_tiebreaker" 10 "lgb_prior" 0
+# Arm 1: A0b tie-breaker (fair 16ep head-to-head: lgb_prior vs zero_prior_plr; zero_prior_plr IS scratch_l4, no duplicate run!)
+run_arm "a0b_tiebreaker" 16 "lgb_prior" 0
 REF_OBS_UP_AUC="$("$PY_BIN" -c "import json; d=json.load(open('${OUT_DIR}/a0b_tiebreaker_lgb_prior_${AGG_MODE}.json')); print(d['cancel_obs_up_auc'])")"
 echo "[gate-g3] Captured ref_obs_up_auc=${REF_OBS_UP_AUC} from a0b_tiebreaker lgb_prior"
-run_arm "a0b_tiebreaker" 20 "none" 1
+run_arm "a0b_tiebreaker" 16 "none" 1
 
-run_arm "v7_distilled_l4" 15 "none" 1
-run_arm "scratch_l4" 20 "none" 1
+# Arm 2: v7-distilled L4_d192
+run_arm "v7_distilled_l4" 16 "none" 1
+
+# Arm 3: CPU-fast L3_d128
 run_arm "cond_l3" 15 "none" 1
+
+# Arm 4 (conditional): L6_d256 only if remaining budget allows
 run_arm "cond_l6" 15 "none" 1
 
 echo "[done][$(date -u +%H:%M:%SZ)] PHASE 2A BAKE-OFF COMPLETE! Final est spend=\$$(budget_elapsed_usd)"
