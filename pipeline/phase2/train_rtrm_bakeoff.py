@@ -1823,6 +1823,22 @@ def _eval_transfers_test_chunks(
         return float("nan"), float("nan")
 
     side_a, side_b = _load_transfers_test_side_arrays(cache_dir, scaler, load_prior_vec=model.use_prior)
+    # Use TRUE scheduled margin (sched_buffer_min - min_transfer_min) from snapshots_v2/transfers_test.parquet.
+    # gnn_cache_v2/transfers_test/chunk_*.pt stores realized actual_transfer_margin_min in ch["pair_margin"] (leakage!).
+    tr_snap_path = cache_dir.parent / "snapshots_v2" / "transfers_test.parquet"
+    if not tr_snap_path.exists():
+        tr_snap_path = cache_dir.parent / "snapshots" / "transfers_test.parquet"
+    sched_margin_all: np.ndarray | None = None
+    if tr_snap_path.exists():
+        import pyarrow.parquet as pq
+
+        _tr_tbl = pq.read_table(tr_snap_path, columns=["sched_buffer_min", "min_transfer_min"])
+        _sb = _tr_tbl["sched_buffer_min"].to_numpy(zero_copy_only=False).astype(np.float32)
+        _mt = _tr_tbl["min_transfer_min"].to_numpy(zero_copy_only=False).astype(np.float32)
+        sched_margin_all = np.nan_to_num(_sb - _mt, nan=5.0).astype(np.float32)
+        del _tr_tbl, _sb, _mt
+    else:
+        raise FileNotFoundError(f"Missing transfers_test.parquet for leak-free scheduled margin: {tr_snap_path}")
     entries = manifest["splits"]["transfers_test"]["chunks"]
     if max_chunks is not None:
         entries = entries[:max_chunks]
@@ -1929,7 +1945,8 @@ def _eval_transfers_test_chunks(
 
                 pa_l, pd_l, pm_l, py_l = [], [], [], []
                 p_idx_all = ch["pair_index"]
-                p_mar_all = ch["pair_margin"]
+                p_ridx_all = ch["pair_row_idx"].numpy().astype(np.int64)
+                p_mar_all = sched_margin_all[p_ridx_all]
                 p_caught_all = ch["pair_caught"]
                 for s in range(s0, s1):
                     sp0, sp1 = int(pair_ptr[s]), int(pair_ptr[s + 1])
@@ -1938,7 +1955,7 @@ def _eval_transfers_test_chunks(
                     s_off = int(node_ptr[s]) - n0
                     s_end = int(node_ptr[s + 1]) - n0
                     pi = p_idx_all[:, sp0:sp1].numpy().astype(np.int64) + s_off
-                    pm = np.nan_to_num(p_mar_all[sp0:sp1].numpy().astype(np.float32), nan=5.0)
+                    pm = np.nan_to_num(p_mar_all[sp0:sp1].astype(np.float32), nan=5.0)
                     yc = p_caught_all[sp0:sp1].numpy().astype(np.float64)
                     pv = (pi[0] >= s_off) & (pi[0] < s_end) & (pi[1] >= s_off) & (pi[1] < s_end)
                     if np.any(pv):
