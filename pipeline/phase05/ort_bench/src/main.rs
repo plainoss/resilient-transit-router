@@ -8,7 +8,7 @@ use ort::session::Session;
 use ort::value::{TensorRef, ValueType};
 use serde::Serialize;
 
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 #[repr(C)]
 struct Rusage {
     ru_utime: [i64; 2],
@@ -17,13 +17,13 @@ struct Rusage {
     _rest: [i64; 13],
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 extern "C" {
     fn getrusage(who: i32, usage: *mut Rusage) -> i32;
 }
 
 fn peak_rss_mb() -> f64 {
-    #[cfg(unix)]
+    #[cfg(all(unix, target_pointer_width = "64"))]
     {
         let mut ru = std::mem::MaybeUninit::<Rusage>::zeroed();
         let rc = unsafe { getrusage(0, ru.as_mut_ptr()) };
@@ -40,7 +40,7 @@ fn peak_rss_mb() -> f64 {
             (ru.ru_maxrss as f64) / 1024.0
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, target_pointer_width = "64")))]
     {
         0.0
     }
@@ -76,7 +76,7 @@ fn current_rss_mb() -> f64 {
         let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
         let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
         let kr = unsafe { task_info(mach_task_self(), MACH_TASK_BASIC_INFO, info.as_mut_ptr(), &mut count) };
-        if kr != 0 {
+        if kr != 0 || count < 4 {
             return 0.0;
         }
         let info = unsafe { info.assume_init() };
@@ -135,6 +135,7 @@ struct AbiSpec {
     has_floor_bias: bool,
     has_student_nu: bool,
     n_mix_components: usize,
+    n_factors: usize,
     input_names: Vec<String>,
     output_names: Vec<String>,
 }
@@ -176,9 +177,17 @@ fn detect_abi(sess: &Session, force_rtrm: bool) -> Result<AbiSpec, Box<dyn std::
     let has_feed_id = input_names.iter().any(|n| n == "feed_id");
     let has_floor_bias = input_names.iter().any(|n| n == "floor_bias_indicator");
     let has_student_nu = output_names.iter().any(|n| n == "student_nu");
-    let is_rtrm = force_rtrm || has_feed_id || has_floor_bias;
 
-    if force_rtrm && (!has_feed_id || !has_floor_bias) {
+    if has_feed_id != has_floor_bias {
+        return Err(format!(
+            "incomplete RTRM ABI in model inputs {:?}: found feed_id={has_feed_id}, floor_bias_indicator={has_floor_bias}",
+            input_names
+        )
+        .into());
+    }
+    let is_rtrm = force_rtrm || (has_feed_id && has_floor_bias);
+
+    if force_rtrm && !(has_feed_id && has_floor_bias) {
         return Err(format!(
             "--rtrm-abi specified, but model inputs {:?} are missing feed_id/floor_bias_indicator",
             input_names
@@ -189,8 +198,11 @@ fn detect_abi(sess: &Session, force_rtrm: bool) -> Result<AbiSpec, Box<dyn std::
     let n_num = input_dim(sess, "x_num", 1).unwrap_or(if is_rtrm { 136 } else { 128 });
     let n_mask = input_dim(sess, "x_mask", 1).unwrap_or(if is_rtrm { 27 } else { 12 });
     let n_cat = input_dim(sess, "x_cat", 1).unwrap_or(3);
-    let n_edge_attr = input_dim(sess, "edge_attr", 1).unwrap_or(if is_rtrm { 6 } else { 8 });
+    let n_edge_attr = input_dim(sess, "edge_attr", 1)
+        .or_else(|| input_dim(sess, "nbr_attr", 2))
+        .unwrap_or(if is_rtrm { 6 } else { 8 });
     let n_mix_components = output_dim(sess, "w_mix", 1).unwrap_or(if is_rtrm { 4 } else { 3 });
+    let n_factors = output_dim(sess, "factors", 1).unwrap_or(16);
 
     Ok(AbiSpec {
         is_rtrm,
@@ -202,6 +214,7 @@ fn detect_abi(sess: &Session, force_rtrm: bool) -> Result<AbiSpec, Box<dyn std::
         has_floor_bias,
         has_student_nu,
         n_mix_components,
+        n_factors,
         input_names,
         output_names,
     })
@@ -408,6 +421,8 @@ fn gen_inputs(
 struct CheckStats {
     all_finite: bool,
     simplex_max_err: f32,
+    simplex_shape_ok: bool,
+    w_mix_nonneg: bool,
     w0_in_unit: bool,
     sigma_pos: bool,
     p_cancel_in_unit: bool,
@@ -429,7 +444,34 @@ fn run_once_and_check(
     let t_trip_val =
         TensorRef::from_array_view(([inp.n_trips, inp.trip_len], inp.trip_valid.as_slice()))?;
 
-    let outputs = if abi.is_rtrm {
+    let outputs = if abi.is_rtrm && padded {
+        let t_nbr_src =
+            TensorRef::from_array_view(([inp.n_nodes, inp.deg_max], inp.edge_a_i64.as_slice()))?;
+        let t_nbr_type =
+            TensorRef::from_array_view(([inp.n_nodes, inp.deg_max], inp.edge_b_i64.as_slice()))?;
+        let t_nbr_attr = TensorRef::from_array_view((
+            [inp.n_nodes, inp.deg_max, inp.n_edge_attr],
+            inp.edge_d_f32.as_slice(),
+        ))?;
+        let t_nbr_mask =
+            TensorRef::from_array_view(([inp.n_nodes, inp.deg_max], inp.nbr_mask_f32.as_slice()))?;
+        let t_feed = TensorRef::from_array_view(([inp.n_nodes], inp.feed_id.as_slice()))?;
+        let t_floor =
+            TensorRef::from_array_view(([inp.n_nodes], inp.floor_bias_indicator.as_slice()))?;
+        sess.run(ort::inputs![
+            "x_num" => t_x_num,
+            "x_mask" => t_x_mask,
+            "x_cat" => t_x_cat,
+            "trip_node_idx" => t_trip_idx,
+            "trip_valid" => t_trip_val,
+            "nbr_src" => t_nbr_src,
+            "nbr_type" => t_nbr_type,
+            "nbr_attr" => t_nbr_attr,
+            "nbr_mask" => t_nbr_mask,
+            "feed_id" => t_feed,
+            "floor_bias_indicator" => t_floor,
+        ])?
+    } else if abi.is_rtrm {
         let t_src = TensorRef::from_array_view(([inp.n_edges], inp.edge_a_i64.as_slice()))?;
         let t_dst = TensorRef::from_array_view(([inp.n_edges], inp.edge_b_i64.as_slice()))?;
         let t_etype = TensorRef::from_array_view(([inp.n_edges], inp.edge_c_i64.as_slice()))?;
@@ -521,26 +563,33 @@ fn run_once_and_check(
     let sigma_pos = sigma.iter().all(|&v| v > 0.0);
 
     let k = abi.n_mix_components.max(1);
-    let mut simplex_max_err = 0.0f32;
-    if abi.is_rtrm {
-        for (row_idx, chunk) in w_mix.chunks_exact(k).enumerate() {
-            let total = w0[row_idx] + chunk.iter().sum::<f32>();
-            let err = (total - 1.0).abs();
-            if err > simplex_max_err {
-                simplex_max_err = err;
+    let w_mix_nonneg = w_mix.iter().all(|&v| v >= -1e-6);
+    let simplex_shape_ok = !w_mix.is_empty()
+        && w_mix.len() % k == 0
+        && (!abi.is_rtrm || w0.len() == w_mix.len() / k);
+    let mut simplex_max_err = if simplex_shape_ok { 0.0f32 } else { f32::INFINITY };
+    if simplex_shape_ok {
+        if abi.is_rtrm {
+            for (row_idx, chunk) in w_mix.chunks_exact(k).enumerate() {
+                let total = w0[row_idx] + chunk.iter().sum::<f32>();
+                let err = (total - 1.0).abs();
+                if err > simplex_max_err {
+                    simplex_max_err = err;
+                }
             }
-        }
-    } else {
-        for chunk in w_mix.chunks_exact(k) {
-            let err = (chunk.iter().sum::<f32>() - 1.0).abs();
-            if err > simplex_max_err {
-                simplex_max_err = err;
+        } else {
+            for chunk in w_mix.chunks_exact(k) {
+                let err = (chunk.iter().sum::<f32>() - 1.0).abs();
+                if err > simplex_max_err {
+                    simplex_max_err = err;
+                }
             }
         }
     }
 
+    let f_dim = abi.n_factors.max(1);
     let mut factor_norm_max = 0.0f32;
-    for chunk in factors.chunks_exact(16) {
+    for chunk in factors.chunks_exact(f_dim) {
         let norm = chunk.iter().map(|v| v * v).sum::<f32>().sqrt();
         if norm > factor_norm_max {
             factor_norm_max = norm;
@@ -550,6 +599,8 @@ fn run_once_and_check(
     Ok(CheckStats {
         all_finite,
         simplex_max_err,
+        simplex_shape_ok,
+        w_mix_nonneg,
         w0_in_unit,
         sigma_pos,
         p_cancel_in_unit,
@@ -778,6 +829,8 @@ fn bench_model(
         let warmup_sec = tw.elapsed().as_secs_f64();
         let curr_rss_after_warmup_mb = current_rss_mb();
         let boot_checks_ok = stats.all_finite
+            && stats.simplex_shape_ok
+            && stats.w_mix_nonneg
             && stats.simplex_max_err < 1e-4
             && stats.w0_in_unit
             && stats.sigma_pos
@@ -823,9 +876,13 @@ fn bench_model(
             }
         });
         let mut times = Vec::with_capacity(n_iters);
+        let mut iter_err: Option<String> = None;
         for it in 0..n_iters {
             let t1 = Instant::now();
-            let _ = run_once_and_check(&mut sess, &inp, padded, &abi).expect("iter run failed");
+            if let Err(e) = run_once_and_check(&mut sess, &inp, padded, &abi) {
+                iter_err = Some(format!("iter {it} run error: {e}"));
+                break;
+            }
             times.push(t1.elapsed().as_secs_f64() * 1000.0);
             if env::var("ORT_BENCH_TRACE_RSS").is_ok() {
                 eprintln!(
@@ -836,7 +893,33 @@ fn bench_model(
                 );
             }
         }
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if let Some(reason) = iter_err {
+            skip_reason = Some(reason);
+            rows.push(SizeBench {
+                n_nodes,
+                n_edges,
+                trip_len,
+                measured: false,
+                n_iters: times.len(),
+                p50_ms: 0.0,
+                p95_ms: 0.0,
+                min_ms: 0.0,
+                curr_rss_after_warmup_mb: round1(curr_rss_after_warmup_mb),
+                curr_rss_mb: round1(current_rss_mb()),
+                peak_rss_mb: round1(peak_rss_mb()),
+                boot_checks_ok,
+                all_finite: stats.all_finite,
+                simplex_max_err: stats.simplex_max_err,
+                w0_in_unit: stats.w0_in_unit,
+                sigma_pos: stats.sigma_pos,
+                p_cancel_in_unit: stats.p_cancel_in_unit,
+                factor_norm_max: stats.factor_norm_max,
+                student_nu: stats.student_nu,
+                note: skip_reason.clone(),
+            });
+            continue;
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
         let p50 = times[times.len() / 2];
         let p95 = times[(times.len() - 1).min(((times.len() as f64) * 0.95) as usize)];
         let min_ms = times[0];
@@ -908,43 +991,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut force_rtrm = false;
     let mut iters_override: Option<usize> = None;
 
+    fn next_arg<'a>(
+        args: &'a [String],
+        i: &mut usize,
+        flag: &str,
+    ) -> Result<&'a str, Box<dyn std::error::Error>> {
+        *i += 1;
+        args.get(*i)
+            .map(String::as_str)
+            .ok_or_else(|| format!("missing value for flag {flag}").into())
+    }
+
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--dylib" => {
-                i += 1;
-                dylib = args[i].clone();
+                dylib = next_arg(&args, &mut i, "--dylib")?.to_string();
             }
             "--model-dir" => {
-                i += 1;
-                model_dir = PathBuf::from(&args[i]);
+                model_dir = PathBuf::from(next_arg(&args, &mut i, "--model-dir")?);
             }
             "--out" => {
-                i += 1;
-                out_path = PathBuf::from(&args[i]);
+                out_path = PathBuf::from(next_arg(&args, &mut i, "--out")?);
             }
             "--threads" => {
-                i += 1;
-                threads = args[i].parse()?;
+                threads = next_arg(&args, &mut i, "--threads")?.parse()?;
             }
             "--max-single-sec" => {
-                i += 1;
-                max_single_sec = args[i].parse()?;
+                max_single_sec = next_arg(&args, &mut i, "--max-single-sec")?.parse()?;
             }
             "--single-model" => {
-                i += 1;
-                single_model = Some(PathBuf::from(&args[i]));
+                single_model = Some(PathBuf::from(next_arg(&args, &mut i, "--single-model")?));
             }
             "--agg" => {
-                i += 1;
-                single_agg = Some(args[i].clone());
+                single_agg = Some(next_arg(&args, &mut i, "--agg")?.to_string());
             }
             "--no-arena" => {
                 no_arena = true;
             }
             "--opt-level" => {
-                i += 1;
-                opt_level_num = args[i].parse()?;
+                opt_level_num = next_arg(&args, &mut i, "--opt-level")?.parse()?;
                 if opt_level_num != 1 && opt_level_num != 3 {
                     return Err(format!("--opt-level must be 1 or 3, got {opt_level_num}").into());
                 }
@@ -953,19 +1039,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 force_rtrm = true;
             }
             "--iters" => {
-                i += 1;
-                iters_override = Some(args[i].parse()?);
+                iters_override = Some(next_arg(&args, &mut i, "--iters")?.parse()?);
             }
             "--sizes" => {
-                i += 1;
-                let parsed: Vec<(usize, usize, usize)> = args[i]
-                    .split(',')
-                    .map(|part| {
-                        let nums: Vec<usize> =
-                            part.split(':').map(|x| x.parse().unwrap()).collect();
-                        (nums[0], nums[1], nums[2])
-                    })
-                    .collect();
+                let raw = next_arg(&args, &mut i, "--sizes")?;
+                let mut parsed = Vec::new();
+                for part in raw.split(',') {
+                    let nums: Vec<usize> = part
+                        .split(':')
+                        .map(|x| {
+                            x.parse::<usize>()
+                                .map_err(|e| format!("invalid --sizes entry '{part}': {e}"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if nums.len() != 3 {
+                        return Err(
+                            format!("invalid --sizes entry '{part}': expected N:E:S").into()
+                        );
+                    }
+                    parsed.push((nums[0], nums[1], nums[2]));
+                }
                 single_sizes = Some(parsed);
             }
             other => {
