@@ -176,10 +176,15 @@ inline RtrpMatchResult match_journey_uid_v2(
     if (ref.operator_uid != query.operator_uid) {
       continue;
     }
-    auto const diff = std::llabs(ref.sched_dep_epoch_sec - query.sched_dep_epoch_sec);
-    if (diff > tolerance_sec) {
+    // Avoid signed overflow on extreme epoch differences.
+    auto const hi = std::max(ref.sched_dep_epoch_sec, query.sched_dep_epoch_sec);
+    auto const lo = std::min(ref.sched_dep_epoch_sec, query.sched_dep_epoch_sec);
+    auto const udiff =
+        static_cast<std::uint64_t>(hi) - static_cast<std::uint64_t>(lo);
+    if (tolerance_sec < 0 || udiff > static_cast<std::uint64_t>(tolerance_sec)) {
       continue;
     }
+    auto const diff = static_cast<std::int64_t>(udiff);
     ++res.candidates_in_range;
     if (diff < best_diff) {
       best_diff = diff;

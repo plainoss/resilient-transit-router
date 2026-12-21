@@ -16,6 +16,8 @@
 #include <string>
 #include <thread>
 
+#include "json.hpp"
+
 namespace rtr::gateway {
 
 struct HttpRequest {
@@ -79,6 +81,11 @@ inline std::string format_http_response(HttpResponse const& res) {
 }
 
 inline std::string read_full_http_request(int fd) {
+  timeval tv{};
+  tv.tv_sec = 10;
+  tv.tv_usec = 0;
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
   std::string buf;
   buf.reserve(4096);
   char chunk[4096];
@@ -94,22 +101,36 @@ inline std::string read_full_http_request(int fd) {
     if (header_end == std::string::npos) {
       header_end = buf.find("\r\n\r\n");
       if (header_end != std::string::npos) {
-        auto lower = buf.substr(0, header_end);
-        for (auto& ch : lower) {
-          if (ch >= 'A' && ch <= 'Z') {
-            ch = static_cast<char>(ch - 'A' + 'a');
+        std::istringstream hss(buf.substr(0, header_end));
+        std::string line;
+        while (std::getline(hss, line)) {
+          if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
           }
-        }
-        auto cl_pos = lower.find("content-length:");
-        if (cl_pos != std::string::npos) {
-          auto line_end = lower.find("\r\n", cl_pos);
-          auto val = lower.substr(cl_pos + 15, line_end == std::string::npos
-                                                   ? std::string::npos
-                                                   : line_end - (cl_pos + 15));
-          try {
-            content_length = static_cast<std::size_t>(std::stoul(val));
-          } catch (...) {
-            content_length = 0;
+          std::string lower = line;
+          for (auto& ch : lower) {
+            if (ch >= 'A' && ch <= 'Z') {
+              ch = static_cast<char>(ch - 'A' + 'a');
+            }
+          }
+          constexpr std::string_view kClPrefix = "content-length:";
+          if (lower.rfind(kClPrefix, 0) == 0) {
+            auto val = lower.substr(kClPrefix.size());
+            auto const first = val.find_first_not_of(" \t");
+            if (first != std::string::npos) {
+              val = val.substr(first);
+              if (!val.empty() && val[0] != '-') {
+                try {
+                  auto const parsed = std::stoll(val);
+                  if (parsed >= 0) {
+                    content_length = static_cast<std::size_t>(parsed);
+                  }
+                } catch (...) {
+                  content_length = 0;
+                }
+              }
+            }
+            break;
           }
         }
       }
@@ -174,7 +195,12 @@ class HttpServer {
       ::unlink(uds_path_.c_str());
       sockaddr_un addr{};
       addr.sun_family = AF_UNIX;
-      std::strncpy(addr.sun_path, uds_path_.c_str(), sizeof(addr.sun_path) - 1);
+      if (uds_path_.size() >= sizeof(addr.sun_path)) {
+        std::cerr << "UDS path too long (max " << (sizeof(addr.sun_path) - 1)
+                  << " bytes): " << uds_path_ << "\n";
+        return 1;
+      }
+      std::memcpy(addr.sun_path, uds_path_.c_str(), uds_path_.size() + 1);
       if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
           0) {
         std::cerr << "bind(UDS) failed: " << std::strerror(errno) << "\n";
@@ -235,7 +261,8 @@ class HttpServer {
           res = handler_(req);
         } catch (std::exception const& e) {
           res.status = 500;
-          res.body = std::string("{\"ok\":false,\"error\":\"") + e.what() + "\"}";
+          res.body =
+              std::string("{\"ok\":false,\"error\":") + json::quote(e.what()) + "}";
         }
         send_all(client_fd, format_http_response(res));
         ::close(client_fd);

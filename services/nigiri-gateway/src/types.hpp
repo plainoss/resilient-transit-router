@@ -22,9 +22,11 @@ struct SweepProfile {
 // Using (transport_idx, day_idx, stop_enter, stop_exit) instead of formatted
 // route names ensures identical runs across the K=4 sweep collapse reliably.
 struct RunEnterExitKey {
-  std::uint32_t transport_idx{0};
+  static constexpr std::uint32_t kInvalidIdx = 0xFFFF'FFFFU;
+
+  std::uint32_t transport_idx{kInvalidIdx};
   std::int32_t day_idx{0};
-  std::uint32_t rt_transport_idx{0xFFFF'FFFFU};
+  std::uint32_t rt_transport_idx{kInvalidIdx};
   std::uint16_t stop_enter{0};
   std::uint16_t stop_exit{0};
   bool is_footpath{false};
@@ -33,13 +35,29 @@ struct RunEnterExitKey {
   std::int64_t dep_epoch_sec{0};
   std::int64_t arr_epoch_sec{0};
 
-  auto tie() const {
-    return std::tie(is_footpath, transport_idx, day_idx, rt_transport_idx,
-                    stop_enter, stop_exit, from_id, to_id, dep_epoch_sec,
-                    arr_epoch_sec);
+  // For scheduled trips (valid transport_idx), exclude rt_transport_idx so
+  // RT-aware sweep journeys and static-pass journeys (rt_transport_idx ==
+  // invalid) collapse cleanly. Keep rt_transport_idx only for ADDED/unscheduled
+  // trips where transport_idx == kInvalidIdx.
+  std::uint32_t dedup_rt_idx() const {
+    return transport_idx == kInvalidIdx ? rt_transport_idx : kInvalidIdx;
   }
-  bool operator==(RunEnterExitKey const& o) const { return tie() == o.tie(); }
-  bool operator<(RunEnterExitKey const& o) const { return tie() < o.tie(); }
+
+  auto tie() const {
+    return std::tie(is_footpath, transport_idx, day_idx, stop_enter, stop_exit,
+                    from_id, to_id, dep_epoch_sec, arr_epoch_sec);
+  }
+  bool operator==(RunEnterExitKey const& o) const {
+    return tie() == o.tie() && dedup_rt_idx() == o.dedup_rt_idx();
+  }
+  bool operator<(RunEnterExitKey const& o) const {
+    auto const lt = tie();
+    auto const rt = o.tie();
+    if (lt != rt) {
+      return lt < rt;
+    }
+    return dedup_rt_idx() < o.dedup_rt_idx();
+  }
 };
 
 struct CandidateLeg {

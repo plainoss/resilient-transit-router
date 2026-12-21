@@ -79,7 +79,6 @@ std::string clasz_token(nigiri::clasz c) {
     case nigiri::clasz::kLongDistance:
       return "IC";
     case nigiri::clasz::kRegional:
-    case nigiri::clasz::kRegionalFast:
       return "RE";
     case nigiri::clasz::kSuburban:
       return "S";
@@ -119,8 +118,10 @@ CandidateJourney convert_journey(nigiri::timetable const& tt,
     cl.from_static_pass = from_static_pass;
     cl.from_id = std::string(tt.locations_.ids_[nl.from_].view());
     cl.to_id = std::string(tt.locations_.ids_[nl.to_].view());
-    cl.from_name = std::string(tt.locations_.names_[nl.from_].view());
-    cl.to_name = std::string(tt.locations_.names_[nl.to_].view());
+    cl.from_name = std::string(
+        tt.get_default_translation(tt.locations_.names_[nl.from_]));
+    cl.to_name = std::string(
+        tt.get_default_translation(tt.locations_.names_[nl.to_]));
     cl.rt_dep_epoch_sec =
         duration_cast<seconds>(nl.dep_time_.time_since_epoch()).count();
     cl.rt_arr_epoch_sec =
@@ -192,22 +193,22 @@ CandidateJourney convert_journey(nigiri::timetable const& tt,
         cl.is_long_distance = is_long_distance_clasz(clasz);
         cl.train_cat = clasz_token(clasz);
         cl.route_short = std::string(
-            enter_stop.route_short_name(nigiri::event_type::kDep, nigiri::kDefaultLang));
+            enter_stop.route_short_name(nigiri::event_type::kDep, nigiri::lang_t{}));
         if (cl.route_short.empty()) {
           cl.route_short = std::string(
-              enter_stop.display_name(nigiri::event_type::kDep, nigiri::kDefaultLang));
+              enter_stop.display_name(nigiri::event_type::kDep, nigiri::lang_t{}));
         }
-        auto const dep_trk = enter_stop.track(nigiri::kDefaultLang);
+        auto const dep_trk = enter_stop.track(nigiri::lang_t{});
         if (!dep_trk.empty()) {
           cl.dep_track = std::string(dep_trk);
         }
-        auto const arr_trk = exit_stop.track(nigiri::kDefaultLang);
+        auto const arr_trk = exit_stop.track(nigiri::lang_t{});
         if (!arr_trk.empty()) {
           cl.arr_track = std::string(arr_trk);
         }
 
         auto const& provider = enter_stop.get_provider(nigiri::event_type::kDep);
-        auto const agency_id = std::string(provider.id_.view());
+        auto const agency_id = std::string(tt.strings_.get(provider.id_));
         auto const svc_date = format_service_date(cl.sched_dep_epoch_sec);
         auto const uid = build_journey_uid_v2(
             feed_ns, agency_id, cl.route_short, cl.train_cat, cl.from_name,
@@ -319,19 +320,39 @@ class NigiriBackend final : public RoutingBackend {
     }
 
     auto const& tt = **tt_snap;
-    auto const from_loc = tt.locations_.find(nigiri::location_id{req.from, nigiri::source_idx_t{0}});
-    auto const to_loc = tt.locations_.find(nigiri::location_id{req.to, nigiri::source_idx_t{0}});
+    auto const from_loc =
+        tt.find(nigiri::location_id{req.from, nigiri::source_idx_t{0}});
+    auto const to_loc =
+        tt.find(nigiri::location_id{req.to, nigiri::source_idx_t{0}});
     if (!from_loc.has_value() || !to_loc.has_value()) {
       resp.ok = false;
       resp.error = "unknown origin or destination location_id";
       return resp;
     }
 
+    std::int64_t effective_dep_sec = req.dep_epoch_sec;
+    if (effective_dep_sec == 0 && !req.date.empty()) {
+      std::istringstream dss(req.date);
+      date::sys_days parsed_day;
+      dss >> date::parse("%F", parsed_day);
+      if (dss.fail()) {
+        resp.ok = false;
+        resp.error = "invalid date format (expected YYYY-MM-DD)";
+        return resp;
+      }
+      effective_dep_sec =
+          duration_cast<seconds>(parsed_day.time_since_epoch()).count();
+    }
+    if (effective_dep_sec <= 0) {
+      effective_dep_sec =
+          duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+    }
+
     auto const dep_tp = nigiri::unixtime_t{
-        duration_cast<minutes>(seconds{req.dep_epoch_sec})};
+        duration_cast<minutes>(seconds{effective_dep_sec})};
     auto const end_tp = dep_tp + minutes{std::max<std::int32_t>(15, req.window_min)};
     auto const day_midnight_sec =
-        duration_cast<seconds>(floor<days>(sys_seconds{seconds{req.dep_epoch_sec}})
+        duration_cast<seconds>(floor<days>(sys_seconds{seconds{effective_dep_sec}})
                                    .time_since_epoch())
             .count();
 

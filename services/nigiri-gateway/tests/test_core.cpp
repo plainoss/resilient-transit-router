@@ -1,3 +1,4 @@
+#include <climits>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -109,6 +110,16 @@ static void test_journey_uid_v2() {
   auto const m_amb = match_journey_uid_v2(u1, tie_idx);
   REQUIRE(m_amb.status == RtrpMatchResult::Status::kAmbiguous);
   REQUIRE(m_amb.candidates_in_range == 2);
+
+  // Extreme epoch difference must not signed-overflow
+  std::vector<RtrpEventRef> extreme_idx = {
+      {.journey_uid_hash = u1.hash_id,
+       .operator_uid = u1.operator_uid,
+       .sched_dep_epoch_sec = INT64_MIN + 1,
+       .event_idx = 7},
+  };
+  auto const m_ext = match_journey_uid_v2(u1, extreme_idx);
+  REQUIRE(m_ext.status == RtrpMatchResult::Status::kUnmatched);
 }
 
 static CandidateJourney make_sample_journey(std::string profile,
@@ -186,6 +197,29 @@ static void test_dedup_static_and_direct_alts() {
 
   auto const alts = extract_direct_leg_alternatives(deduped);
   REQUIRE(alts.size() == 3);
+
+  // Scheduled trip with RT overlay (rt_transport_idx=7) MUST collapse with
+  // static-pass copy (rt_transport_idx=kInvalidIdx), preferring the RT copy.
+  auto rt_copy = make_sample_journey("default", 200, 0, 4, 3000, 6000, false, false);
+  rt_copy.legs[0].run_key.rt_transport_idx = 7U;
+  auto static_copy = make_sample_journey("static_pass", 200, 0, 4, 3000, 6000, true, false);
+  static_copy.legs[0].run_key.rt_transport_idx = RunEnterExitKey::kInvalidIdx;
+  REQUIRE(rt_copy.legs[0].run_key == static_copy.legs[0].run_key);
+
+  std::vector<CandidateJourney> rt_vs_static = {static_copy, rt_copy};
+  auto const merged = dedup_by_run_enter_exit(rt_vs_static);
+  REQUIRE(merged.size() == 1);
+  REQUIRE(!merged[0].from_static_pass);
+  REQUIRE(merged[0].matched_profiles.size() == 2);
+
+  // Two distinct ADDED/unscheduled trips (transport_idx=kInvalidIdx) MUST stay distinct.
+  auto added1 = make_sample_journey("default", RunEnterExitKey::kInvalidIdx, 0, 3, 4000, 7000);
+  added1.legs[0].run_key.rt_transport_idx = 11U;
+  auto added2 = make_sample_journey("default", RunEnterExitKey::kInvalidIdx, 0, 3, 4000, 7000);
+  added2.legs[0].run_key.rt_transport_idx = 12U;
+  REQUIRE(!(added1.legs[0].run_key == added2.legs[0].run_key));
+  auto const added_dedup = dedup_by_run_enter_exit({added1, added2});
+  REQUIRE(added_dedup.size() == 2);
 }
 
 static void test_json_roundtrip_and_escaping() {

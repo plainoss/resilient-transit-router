@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -13,6 +15,14 @@
 namespace {
 
 using namespace rtr::gateway;
+
+HttpServer* g_server = nullptr;
+
+void handle_shutdown_signal(int) {
+  if (g_server != nullptr) {
+    g_server->stop();
+  }
+}
 
 std::string env_or(char const* key, std::string const& fallback) {
   if (char const* v = std::getenv(key); v != nullptr && v[0] != '\0') {
@@ -68,8 +78,13 @@ class StubBackend final : public RoutingBackend {
 int main() {
   GatewayConfig cfg;
   cfg.bind_addr = env_or("NIGIRI_GATEWAY_BIND", "127.0.0.1");
-  cfg.port = static_cast<std::uint16_t>(
-      std::stoul(env_or("NIGIRI_GATEWAY_PORT", "8090")));
+  auto const raw_port = std::stol(env_or("NIGIRI_GATEWAY_PORT", "8090"));
+  if (raw_port < 1 || raw_port > 65535) {
+    std::cerr << "Invalid NIGIRI_GATEWAY_PORT=" << raw_port
+              << " (must be 1..65535)\n";
+    return 1;
+  }
+  cfg.port = static_cast<std::uint16_t>(raw_port);
   cfg.uds_path = env_or("NIGIRI_GATEWAY_SOCKET", "");
   cfg.timetable_path = env_or("NIGIRI_TIMETABLE_PATH", "");
   cfg.gtfsrt_path = env_or("NIGIRI_GTFSRT_PATH", "");
@@ -112,8 +127,10 @@ int main() {
               json::extract_i64(req.body, "dep_epoch_sec").value_or(0);
           r.window_min = static_cast<std::int32_t>(
               json::extract_i64(req.body, "window_min").value_or(120));
+          auto const raw_transfers =
+              json::extract_i64(req.body, "max_transfers").value_or(4);
           r.max_transfers = static_cast<std::uint8_t>(
-              json::extract_i64(req.body, "max_transfers").value_or(4));
+              std::clamp<std::int64_t>(raw_transfers, 0, 10));
           r.include_static_pass =
               json::extract_bool(req.body, "include_static_pass").value_or(true);
           r.include_leg_alternatives =
@@ -149,5 +166,10 @@ int main() {
                             .body = R"({"ok":false,"error":"not found"})"};
       });
 
-  return server.serve();
+  g_server = &server;
+  std::signal(SIGINT, handle_shutdown_signal);
+  std::signal(SIGTERM, handle_shutdown_signal);
+  auto const rc = server.serve();
+  g_server = nullptr;
+  return rc;
 }
