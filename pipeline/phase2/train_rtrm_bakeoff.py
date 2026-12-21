@@ -38,7 +38,7 @@ import resource
 import sys
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -74,9 +74,27 @@ RECALIB_TAU_EFF: float = 2000.0
 FILM_MAX_PARAMS: int = 10_000
 
 # Exact BIN_EDGES / BIN_CENTERS matching pipeline/models/common.py
-from pipeline.models.common import BIN_CENTERS as _COMMON_BIN_CENTERS
-from pipeline.models.common import BIN_EDGES as _COMMON_BIN_EDGES
-from pipeline.models.common import NUM_BINS as _COMMON_NUM_BINS
+# (with zero-duckdb fallback so slim ORT/GPU venvs can import this module directly).
+try:
+    from pipeline.models.common import BIN_CENTERS as _COMMON_BIN_CENTERS
+    from pipeline.models.common import BIN_EDGES as _COMMON_BIN_EDGES
+    from pipeline.models.common import NUM_BINS as _COMMON_NUM_BINS
+except ModuleNotFoundError:
+    _COMMON_BIN_EDGES = np.array(
+        [
+            -np.inf, 0.5, 1.5, 2.5, 3.5, 4.5, 6.5, 8.5, 11.5, 15.5, 20.5,
+            26.5, 35.5, 45.5, 60.5, 75.5, 95.5, 120.5, 150.5, 180.5, np.inf,
+        ],
+        dtype=np.float64,
+    )
+    _COMMON_BIN_CENTERS = np.array(
+        [
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.5, 7.5, 10.0, 13.5, 18.0,
+            23.5, 31.0, 40.5, 53.0, 68.0, 85.5, 108.0, 135.5, 165.5, 210.0,
+        ],
+        dtype=np.float64,
+    )
+    _COMMON_NUM_BINS = len(_COMMON_BIN_CENTERS)
 
 BIN_EDGES_V2: np.ndarray = np.asarray(_COMMON_BIN_EDGES, dtype=np.float64)
 BIN_CENTERS_V2: np.ndarray = np.asarray(_COMMON_BIN_CENTERS, dtype=np.float32)
@@ -128,6 +146,7 @@ class ModelSpec:
     n_feeds: int = 16
     softcap: float = 15.0
     sigma_min: float = HURDLE_SIGMA_MIN
+    prior_in_dim: int = PRIOR_IN_DIM
 
 
 ARM_SPECS: dict[str, ModelSpec] = {
@@ -1063,11 +1082,11 @@ class RTRMModel(nn.Module):
         self.use_prior = use_prior
 
         self.stem = PLRStem(spec)
-        # Optional GBDT prior injection projection (only for `a0b_tiebreaker --prior-mode lgb_prior`).
-        # Excluded from zero-prior / `.rtrm` ONNX ABI.
+        # Optional GBDT prior injection projection (for `--prior-mode lgb_prior`).
+        # Exported with an explicit 12th `prior_vec` ONNX input when `use_prior=True`.
         self.prior_proj: nn.Module | None = (
             nn.Sequential(
-                nn.Linear(PRIOR_IN_DIM, spec.d_model),
+                nn.Linear(spec.prior_in_dim, spec.d_model),
                 nn.LayerNorm(spec.d_model),
                 nn.SiLU(),
             )
@@ -1173,18 +1192,54 @@ class RTRMModel(nn.Module):
         return self.run_heads(h_out)
 
 
+class RTRMOnnxWithPrior(nn.Module):
+    """ONNX export wrapper exposing `prior_vec` explicitly for `lgb_prior` models."""
+
+    def __init__(self, model: RTRMModel) -> None:
+        super().__init__()
+        if not model.use_prior or model.prior_proj is None:
+            raise ValueError("RTRMOnnxWithPrior requires a model with use_prior=True")
+        self.model = model
+
+    def forward(
+        self,
+        x_num: torch.Tensor,
+        x_mask: torch.Tensor,
+        x_cat: torch.Tensor,
+        trip_node_idx: torch.Tensor,
+        trip_valid: torch.Tensor,
+        edge_a: torch.Tensor,
+        edge_b: torch.Tensor,
+        edge_c: torch.Tensor,
+        edge_d: torch.Tensor,
+        feed_id: torch.Tensor,
+        floor_bias_indicator: torch.Tensor,
+        prior_vec: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        h_out = self.model.encode(
+            x_num, x_mask, x_cat, trip_node_idx, trip_valid,
+            edge_a, edge_b, edge_c, edge_d, feed_id, floor_bias_indicator,
+            use_film=True,
+            prior_vec=prior_vec,
+        )
+        return self.model.run_heads(h_out)
+
+
 # ---------------------------------------------------------------------------
 # Data synthesis (for smoke tests) & input helpers
 # ---------------------------------------------------------------------------
 
-def input_names_for(agg_mode: AggMode) -> list[str]:
+def input_names_for(agg_mode: AggMode, *, use_prior: bool = False) -> list[str]:
     base = ["x_num", "x_mask", "x_cat", "trip_node_idx", "trip_valid"]
     edges = (
         ["nbr_src", "nbr_type", "nbr_attr", "nbr_mask"]
         if agg_mode == "padded_reducemax"
         else ["edge_src", "edge_dst", "edge_type", "edge_attr"]
     )
-    return base + edges + ["feed_id", "floor_bias_indicator"]
+    names = base + edges + ["feed_id", "floor_bias_indicator"]
+    if use_prior:
+        names.append("prior_vec")
+    return names
 
 
 def make_synthetic_batch(
@@ -1196,6 +1251,8 @@ def make_synthetic_batch(
     deg_max: int = 6,
     n_pairs: int = 32,
     seed: int = 42,
+    *,
+    use_prior: bool = False,
 ) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
     x_num = rng.standard_normal((n_nodes, spec.n_num_features), dtype=np.float32)
@@ -1264,11 +1321,19 @@ def make_synthetic_batch(
             "y_catch": y_catch,
         }
     )
+    if use_prior:
+        feed["prior_vec"] = rng.standard_normal((n_nodes, spec.prior_in_dim), dtype=np.float32)
     return feed
 
 
-def _model_args_from_feed(feed: dict[str, np.ndarray], agg_mode: AggMode, device: torch.device) -> tuple[torch.Tensor, ...]:
-    names = input_names_for(agg_mode)
+def _model_args_from_feed(
+    feed: dict[str, np.ndarray],
+    agg_mode: AggMode,
+    device: torch.device,
+    *,
+    use_prior: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    names = input_names_for(agg_mode, use_prior=use_prior)
     return tuple(torch.from_numpy(feed[n]).to(device) for n in names)
 
 
@@ -1454,7 +1519,12 @@ def evaluate_metrics(
     model.eval()
     with torch.no_grad():
         args = _model_args_from_feed(feed, agg_mode, device)
-        h_out = model.encode(*args, use_film=True)
+        prior_vec = (
+            torch.from_numpy(feed["prior_vec"]).to(device)
+            if model.use_prior and "prior_vec" in feed
+            else None
+        )
+        h_out = model.encode(*args, use_film=True, prior_vec=prior_vec)
         w0, w_mix, mu, sigma, z_intr, z_feed, z_gate, z_can, p_cancel, factors, nu = model.run_heads(h_out)
         arr_idx_np = feed["arr_idx"]
         dep_idx_np = feed["dep_idx"]
@@ -1568,11 +1638,13 @@ def export_and_verify_onnx(
     import onnxruntime as ort
 
     model_cpu = model.eval().cpu()
+    use_prior = bool(model_cpu.use_prior)
+    export_module: nn.Module = RTRMOnnxWithPrior(model_cpu).eval() if use_prior else model_cpu
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    in_names = input_names_for(agg_mode)
+    in_names = input_names_for(agg_mode, use_prior=use_prior)
 
-    f_ex = make_synthetic_batch(spec, agg_mode, n_nodes=64, n_edges=256, trip_len=8, deg_max=6, seed=7)
-    ex_args = _model_args_from_feed(f_ex, agg_mode, torch.device("cpu"))
+    f_ex = make_synthetic_batch(spec, agg_mode, n_nodes=64, n_edges=256, trip_len=8, deg_max=6, seed=7, use_prior=use_prior)
+    ex_args = _model_args_from_feed(f_ex, agg_mode, torch.device("cpu"), use_prior=use_prior)
 
     dim_n = torch.export.Dim("N", min=16, max=500_000)
     dim_t = torch.export.Dim("T", min=2, max=100_000)
@@ -1580,16 +1652,19 @@ def export_and_verify_onnx(
     dim_e = torch.export.Dim("E", min=1, max=2_000_000)
     dim_d = torch.export.Dim("D", min=1, max=64)
     edge_dyn = {0: dim_n, 1: dim_d} if agg_mode == "padded_reducemax" else {0: dim_e}
-    dyn_shapes = (
+    dyn_list: list[dict[int, Any]] = [
         {0: dim_n}, {0: dim_n}, {0: dim_n},
         {0: dim_t, 1: dim_s}, {0: dim_t, 1: dim_s},
         edge_dyn, edge_dyn, edge_dyn, edge_dyn,
         {0: dim_n}, {0: dim_n},
-    )
+    ]
+    if use_prior:
+        dyn_list.append({0: dim_n})
+    dyn_shapes = tuple(dyn_list)
 
     t0 = time.time()
     onnx_prog = torch.onnx.export(
-        model_cpu,
+        export_module,
         ex_args,
         input_names=in_names,
         output_names=OUTPUT_NAMES,
@@ -1610,10 +1685,10 @@ def export_and_verify_onnx(
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     sess = ort.InferenceSession(str(out_path), opts, providers=["CPUExecutionProvider"])
 
-    f_test = make_synthetic_batch(spec, agg_mode, n_nodes=96, n_edges=384, trip_len=12, deg_max=6, seed=99)
+    f_test = make_synthetic_batch(spec, agg_mode, n_nodes=96, n_edges=384, trip_len=12, deg_max=6, seed=99, use_prior=use_prior)
     ort_feed = {n: f_test[n] for n in in_names}
     with torch.no_grad():
-        pt_outs = [t.numpy() for t in model_cpu(*_model_args_from_feed(f_test, agg_mode, torch.device("cpu")))]
+        pt_outs = [t.numpy() for t in export_module(*_model_args_from_feed(f_test, agg_mode, torch.device("cpu"), use_prior=use_prior))]
     o1 = sess.run(None, ort_feed)
     o2 = sess.run(None, ort_feed)
 
@@ -1625,11 +1700,114 @@ def export_and_verify_onnx(
     return {
         "onnx_path": str(out_path.name),
         "onnx_size_mb": round(out_path.stat().st_size / (1024 * 1024), 3),
+        "onnx_inputs": in_names,
         "export_sec": round(export_sec, 2),
         "ort_parity_max_diff": max_diff,
         "t8_det_diff": det_diff,
         "op_safety": safety,
     }
+
+
+def _student_nu_to_even_int(raw_nu: float) -> int:
+    """Round continuous student_nu to nearest even integer in [2, 30] (matches rtrm_eval_adapter.py)."""
+    if not math.isfinite(raw_nu) or raw_nu < 2.0:
+        return 0
+    clamped = min(30.0, max(2.0, float(raw_nu)))
+    even = int(round(clamped / 2.0) * 2)
+    return max(2, min(30, even))
+
+
+def _emit_rtrm_manifest(
+    manifest_path: Path,
+    *,
+    run_tag: str,
+    arm: str,
+    prior_mode: str,
+    spec: ModelSpec,
+    agg_mode: AggMode,
+    onnx_path: Path | None,
+    ckpt_path: Path | None,
+    scaler: dict[str, Any] | None,
+    scaler_path_str: str | None,
+    cancel_lgbm_path: str | None,
+    cancel_lgbm_meta_path: str | None,
+    nu_val: float,
+    gate_g3: dict[str, Any],
+    onnx_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Emit a drop-in JSON manifest compatible with `pipeline/rtrm_eval_adapter.py`."""
+    in_names = onnx_info.get("onnx_inputs") or input_names_for(agg_mode, use_prior=(prior_mode == "lgb_prior"))
+    manifest_payload: dict[str, Any] = {
+        "label": f"rtrm_{run_tag}",
+        "arm": arm,
+        "run_tag": run_tag,
+        "spec": spec.name,
+        "prior_mode": prior_mode,
+        "prior_in_dim": int(spec.prior_in_dim) if prior_mode == "lgb_prior" else 0,
+        "onnx_path": onnx_path.name if onnx_path is not None else None,
+        "checkpoint_path": ckpt_path.name if ckpt_path is not None else None,
+        "scaler_path": scaler_path_str,
+        "cancel_lgbm_path": cancel_lgbm_path,
+        "cancel_lgbm_meta_path": cancel_lgbm_meta_path,
+        "agg_mode": agg_mode,
+        "chunk_size": 4096,
+        "copula_nu": _student_nu_to_even_int(float(nu_val)),
+        "copula_nu_float": round(float(nu_val), 5),
+        "floor_bias_indicator": 0.0,
+        "feed_id": 0,
+        "trip_len": 16,
+        "deg_max": 8,
+        "expected_num_cols": list(scaler["num_cols"]) if scaler is not None else None,
+        "expected_mask_cols": list(scaler["nullable_cols"]) if scaler is not None else None,
+        "cat_cols": list(scaler["cat_cols"]) if scaler is not None else None,
+        "prior_extra_cols": list(scaler.get("prior_extra_cols", [])) if scaler is not None else [],
+        "allow_feature_pad_slice": False,
+        "x_mask_missing_is_one": False,
+        "onnx_inputs": list(in_names),
+        "onnx_outputs": list(OUTPUT_NAMES),
+        "ort_parity_max_diff": onnx_info.get("ort_parity_max_diff"),
+        "t8_det_diff": onnx_info.get("t8_det_diff"),
+        "op_safety": onnx_info.get("op_safety"),
+        "gate_g3_check": gate_g3,
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n")
+    return manifest_payload
+
+
+def _save_model_checkpoint(
+    ckpt_path: Path,
+    model: RTRMModel,
+    spec: ModelSpec,
+    *,
+    arm: str,
+    run_tag: str,
+    agg_mode: AggMode,
+    prior_mode: str,
+    best_val_crps: float | None,
+    scaler: dict[str, Any] | None,
+) -> float:
+    nu_val = float((NU_MIN + (NU_MAX - NU_MIN) * torch.sigmoid(model.raw_nu)).detach().cpu().item())
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "spec": asdict(spec),
+            "arm": arm,
+            "run_tag": run_tag,
+            "agg_mode": agg_mode,
+            "prior_mode": prior_mode,
+            "use_prior": bool(model.use_prior),
+            "best_val_crps": best_val_crps,
+            "nu": nu_val,
+            "num_cols": list(scaler["num_cols"]) if scaler is not None else None,
+            "nullable_cols": list(scaler["nullable_cols"]) if scaler is not None else None,
+            "cat_cols": list(scaler["cat_cols"]) if scaler is not None else None,
+            "prior_extra_cols": list(scaler.get("prior_extra_cols", [])) if scaler is not None else [],
+        },
+        ckpt_path,
+    )
+    return nu_val
 
 
 # ---------------------------------------------------------------------------
@@ -1657,17 +1835,19 @@ def run_smoke_test(args: argparse.Namespace) -> dict[str, Any]:
     print(f"[smoke] agg_modes verified: {agg_checks}", flush=True)
 
     # 2. Primary model + Zero-init FiLM exact 0.0 identity assertion
-    model = RTRMModel(spec, agg_mode=agg_mode).to(device)
+    use_prior = args.prior_mode == "lgb_prior"
+    model = RTRMModel(spec, agg_mode=agg_mode, use_prior=use_prior).to(device)
     film_params = sum(p.numel() for p in model.film.parameters())
     total_params = sum(p.numel() for p in model.parameters())
     assert film_params < FILM_MAX_PARAMS, f"FiLM params {film_params} >= {FILM_MAX_PARAMS}"
 
-    f_tr = make_synthetic_batch(spec, agg_mode, n_nodes=64, n_edges=256, trip_len=8, deg_max=6, n_pairs=32, seed=42)
-    f_ev = make_synthetic_batch(spec, agg_mode, n_nodes=64, n_edges=256, trip_len=8, deg_max=6, n_pairs=32, seed=101)
+    f_tr = make_synthetic_batch(spec, agg_mode, n_nodes=64, n_edges=256, trip_len=8, deg_max=6, n_pairs=32, seed=42, use_prior=use_prior)
+    f_ev = make_synthetic_batch(spec, agg_mode, n_nodes=64, n_edges=256, trip_len=8, deg_max=6, n_pairs=32, seed=101, use_prior=use_prior)
     with torch.no_grad():
         args_tr = _model_args_from_feed(f_tr, agg_mode, device)
-        h_no_film = model.encode(*args_tr, use_film=False)
-        h_with_film = model.encode(*args_tr, use_film=True)
+        pv_tr = torch.from_numpy(f_tr["prior_vec"]).to(device) if use_prior else None
+        h_no_film = model.encode(*args_tr, use_film=False, prior_vec=pv_tr)
+        h_with_film = model.encode(*args_tr, use_film=True, prior_vec=pv_tr)
         film_init_diff = float(torch.max(torch.abs(h_no_film - h_with_film)).item())
         assert film_init_diff == 0.0, f"FiLM init diff != 0.0: {film_init_diff}"
 
@@ -1713,16 +1893,54 @@ def run_smoke_test(args: argparse.Namespace) -> dict[str, Any]:
     gate_g3 = check_cancel_fallback_gate(metrics, ref_obs_up_auc=args.ref_obs_up_auc, live_brier=args.live_brier)
 
     # 6. Optional ONNX opset-18 dynamo export + parity + t=8 det check
+    run_tag = args.run_tag or f"{args.arm}_{args.prior_mode}_{agg_mode}"
+    out_dir = args.out_dir if args.out_dir is not None else args.out_json.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.write_manifest and not args.export_onnx:
+        raise ValueError("--write-manifest requires --export-onnx so rtrm_manifest.json references a valid ONNX artifact")
     onnx_info: dict[str, Any] = {"ort_parity_max_diff": None, "t8_det_diff": None}
+    ckpt_path: Path | None = None
+    manifest_out_path: Path | None = None
+    nu_val = float((NU_MIN + (NU_MAX - NU_MIN) * torch.sigmoid(model.raw_nu)).detach().cpu().item())
+    if args.save_checkpoint:
+        ckpt_path = out_dir / f"smoke_{run_tag}.pt"
+        nu_val = _save_model_checkpoint(
+            ckpt_path, model, spec,
+            arm=args.arm, run_tag=run_tag, agg_mode=agg_mode, prior_mode=args.prior_mode,
+            best_val_crps=None, scaler=None,
+        )
+        ckpt_path.unlink(missing_ok=True)
+    if args.write_manifest and not args.export_onnx:
+        raise ValueError("--write-manifest requires --export-onnx so rtrm_manifest.json references a valid ONNX artifact")
     if args.export_onnx:
-        out_onnx = args.out_json.parent / f"smoke_{args.arm}_{agg_mode}.onnx"
+        out_onnx = out_dir / f"smoke_{run_tag}.onnx"
         onnx_info = export_and_verify_onnx(model, spec, agg_mode, out_onnx)
+        if args.write_manifest:
+            manifest_out_path = args.manifest_out or (out_dir / f"smoke_{run_tag}_manifest.json")
+            _emit_rtrm_manifest(
+                manifest_out_path,
+                run_tag=run_tag,
+                arm=args.arm,
+                prior_mode=args.prior_mode,
+                spec=spec,
+                agg_mode=agg_mode,
+                onnx_path=out_onnx,
+                ckpt_path=ckpt_path,
+                scaler=None,
+                scaler_path_str=args.manifest_scaler_path,
+                cancel_lgbm_path=args.cancel_lgbm_fallback,
+                cancel_lgbm_meta_path=args.cancel_lgbm_meta,
+                nu_val=nu_val,
+                gate_g3=gate_g3,
+                onnx_info=onnx_info,
+            )
+            manifest_out_path.unlink(missing_ok=True)
         if out_onnx.exists():
             out_onnx.unlink()
         ext_data = Path(str(out_onnx) + ".data")
         if ext_data.exists():
             ext_data.unlink()
-        print(f"[smoke] ONNX opset-18 verified: parity={onnx_info['ort_parity_max_diff']:.3e} t8_det={onnx_info['t8_det_diff']}", flush=True)
+        print(f"[smoke] ONNX opset-18 verified (inputs={onnx_info['onnx_inputs']}): parity={onnx_info['ort_parity_max_diff']:.3e} t8_det={onnx_info['t8_det_diff']}", flush=True)
 
     payload: dict[str, Any] = {
         "arm": args.arm,
@@ -1756,6 +1974,7 @@ def run_smoke_test(args: argparse.Namespace) -> dict[str, Any]:
         **metrics,
         "ort_parity_max_diff": onnx_info["ort_parity_max_diff"],
         "t8_det_diff": onnx_info["t8_det_diff"],
+        "onnx_inputs": onnx_info.get("onnx_inputs"),
         "peak_rss_gib": round(_peak_rss_gib(), 3),
         "elapsed_sec": round(time.time() - t0, 2),
     }
@@ -1773,18 +1992,71 @@ EDGE_TYPES_V2: tuple[str, ...] = ("trip_next", "umlauf", "overtaking_conflict", 
 EDGE_ATTR_MAX_DIM: int = 6  # max(trip_next=4, umlauf=5, overtaking_conflict=6, hub_window=4)
 
 
-def _parquet_pair_for_split(cache_dir: Path, split: str) -> tuple[Path, Path]:
+def _resolve_data_dirs(
+    cache_dir: Path,
+    manifest: dict[str, Any] | None = None,
+    features_dir: Path | None = None,
+    snapshots_dir: Path | None = None,
+) -> tuple[Path, Path]:
+    """Resolve features and snapshots directories cleanly across v2/v5/v6/v7 layouts."""
     proc_root = cache_dir.parent
-    feat_dir = proc_root / "features_v2"
-    snap_dir = proc_root / "snapshots_v2"
-    if not snap_dir.exists():
-        raise FileNotFoundError(f"Expected snapshots_v2 directory at {snap_dir}")
-    if split == "train":
-        f_p = feat_dir / "features_train_v2.parquet"
-        s_p = snap_dir / "snapshots_train_v2.parquet"
+    if features_dir is not None:
+        feat_dir = Path(features_dir)
+    elif manifest and manifest.get("feature_store") and (proc_root / str(manifest["feature_store"])).exists():
+        feat_dir = proc_root / str(manifest["feature_store"])
     else:
-        f_p = feat_dir / f"features_{split}.parquet"
-        s_p = snap_dir / f"snapshots_{split}.parquet"
+        feat_dir = proc_root / "features_v2"
+
+    if snapshots_dir is not None:
+        snap_dir = Path(snapshots_dir)
+    elif manifest and manifest.get("snapshot_store") and (proc_root / str(manifest["snapshot_store"])).exists():
+        snap_dir = proc_root / str(manifest["snapshot_store"])
+    else:
+        snap_dir = proc_root / "snapshots_v2"
+    return feat_dir, snap_dir
+
+
+def _pick_first_existing(base_dir: Path, candidates: tuple[str, ...]) -> Path:
+    for name in candidates:
+        cand = base_dir / name
+        if cand.exists():
+            return cand
+    return base_dir / candidates[0]
+
+
+def _parquet_pair_for_split(
+    cache_dir: Path,
+    split: str,
+    *,
+    feat_dir: Path | None = None,
+    snap_dir: Path | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> tuple[Path, Path]:
+    resolved_feat, resolved_snap = _resolve_data_dirs(cache_dir, manifest, feat_dir, snap_dir)
+    if not resolved_snap.exists():
+        raise FileNotFoundError(f"Expected snapshots directory at {resolved_snap}")
+    if split == "train":
+        f_p = _pick_first_existing(
+            resolved_feat,
+            (
+                "features_train_v5.parquet",
+                "features_train_v4.parquet",
+                "features_train_v3.parquet",
+                "features_train_v2.parquet",
+                "features_train.parquet",
+            ),
+        )
+        s_p = _pick_first_existing(
+            resolved_snap,
+            (
+                "snapshots_train_v5.parquet",
+                "snapshots_train_v2.parquet",
+                "snapshots_train.parquet",
+            ),
+        )
+    else:
+        f_p = resolved_feat / f"features_{split}.parquet"
+        s_p = resolved_snap / f"snapshots_{split}.parquet"
     return f_p, s_p
 
 
@@ -1868,6 +2140,9 @@ def _load_split_arrays(
     split: str,
     scaler: dict[str, Any],
     *,
+    feat_dir: Path | None = None,
+    snap_dir: Path | None = None,
+    manifest: dict[str, Any] | None = None,
     row_subset: np.ndarray | None = None,
     with_labels: bool = True,
     require_priors: bool = False,
@@ -1876,7 +2151,9 @@ def _load_split_arrays(
     """Load & standardize features/labels/priors for a split (optionally taking only `row_subset`)."""
     import pyarrow.parquet as pq
 
-    f_path, s_path = _parquet_pair_for_split(cache_dir, split)
+    f_path, s_path = _parquet_pair_for_split(
+        cache_dir, split, feat_dir=feat_dir, snap_dir=snap_dir, manifest=manifest,
+    )
     if with_labels and not s_path.exists():
         raise FileNotFoundError(f"Required snapshot label parquet missing for split={split}: {s_path}")
     num_cols: list[str] = list(scaler["num_cols"])
@@ -2157,12 +2434,15 @@ def _load_transfers_test_side_arrays(
     cache_dir: Path,
     scaler: dict[str, Any],
     *,
+    feat_dir: Path | None = None,
+    manifest: dict[str, Any] | None = None,
     load_prior_vec: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Load leg-A (`_A`) and leg-B (`_B`) standardized arrays from `features_transfers_test.parquet`."""
     import pyarrow.parquet as pq
 
-    feat_path = cache_dir.parent / "features_v2" / "features_transfers_test.parquet"
+    resolved_feat, _ = _resolve_data_dirs(cache_dir, manifest, feat_dir, None)
+    feat_path = resolved_feat / "features_transfers_test.parquet"
     num_cols: list[str] = list(scaler["num_cols"])
     nullable_cols: list[str] = list(scaler["nullable_cols"])
     cat_cols: list[str] = list(scaler["cat_cols"])
@@ -2249,6 +2529,8 @@ def _eval_transfers_test_chunks(
     agg_mode: AggMode,
     device: torch.device,
     *,
+    feat_dir: Path | None = None,
+    snap_dir: Path | None = None,
     snaps_per_batch: int = 256,
     max_chunks: int | None = None,
     mc_draws: int = 4000,
@@ -2257,13 +2539,16 @@ def _eval_transfers_test_chunks(
     """Evaluate real `transfers_test/chunk_*.pt` pairs via Student-t copula MC -> `(transfer_brier, transfer_auc)`."""
     if "transfers_test" not in manifest["splits"]:
         return float("nan"), float("nan")
-    feat_path = cache_dir.parent / "features_v2" / "features_transfers_test.parquet"
+    resolved_feat, resolved_snap = _resolve_data_dirs(cache_dir, manifest, feat_dir, snap_dir)
+    feat_path = resolved_feat / "features_transfers_test.parquet"
     if not feat_path.exists():
         return float("nan"), float("nan")
 
-    side_a, side_b = _load_transfers_test_side_arrays(cache_dir, scaler, load_prior_vec=model.use_prior)
+    side_a, side_b = _load_transfers_test_side_arrays(
+        cache_dir, scaler, feat_dir=resolved_feat, manifest=manifest, load_prior_vec=model.use_prior,
+    )
     manifest_is_sched = manifest.get("pair_margin_semantics") == "scheduled_only"
-    tr_snap_path = cache_dir.parent / "snapshots_v2" / "transfers_test.parquet"
+    tr_snap_path = resolved_snap / "transfers_test.parquet"
     if not tr_snap_path.exists():
         tr_snap_path = cache_dir.parent / "snapshots" / "transfers_test.parquet"
     sched_margin_all: np.ndarray | None = None
@@ -2307,7 +2592,7 @@ def _eval_transfers_test_chunks(
                 x_mask = np.empty((n_nodes, side_a["x_mask"].shape[1]), dtype=np.float32)
                 x_cat = np.empty((n_nodes, side_a["x_cat"].shape[1]), dtype=np.int64)
                 fb = np.empty(n_nodes, dtype=np.float32)
-                pvec = np.empty((n_nodes, PRIOR_IN_DIM), dtype=np.float32) if model.use_prior else None
+                pvec = np.empty((n_nodes, model.spec.prior_in_dim), dtype=np.float32) if model.use_prior else None
                 if np.any(m_a):
                     x_num[m_a] = side_a["x_num"][ridx[m_a]]
                     x_mask[m_a] = side_a["x_mask"][ridx[m_a]]
@@ -2546,7 +2831,22 @@ def _eval_split_chunks(
     }
 
 
-def _spec_from_scaler(base_spec: ModelSpec, scaler: dict[str, Any]) -> ModelSpec:
+def _spec_from_scaler(
+    base_spec: ModelSpec,
+    scaler: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
+) -> ModelSpec:
+    cat_cols = list(scaler["cat_cols"])
+    if len(cat_cols) != 3:
+        raise ValueError(f"Expected 3 categorical columns in scaler_stats, got {len(cat_cols)}: {cat_cols}")
+    edge_attr_dims = (manifest or {}).get("edge_attr_dims") or {}
+    n_edge_features = max((int(v) for v in edge_attr_dims.values()), default=EDGE_ATTR_MAX_DIM)
+    edge_types = (manifest or {}).get("edge_types") or EDGE_TYPES_V2
+    prior_extra_cols = scaler.get("prior_extra_cols")
+    if prior_extra_cols is None and manifest is not None:
+        prior_extra_cols = (manifest.get("priors") or {}).get("prior_extra_cols")
+    n_prior_extra = len(prior_extra_cols) if prior_extra_cols is not None else PRIOR_EXTRA_DIM
+    prior_in_dim = NUM_BINS_V2 + 1 + n_prior_extra
     return ModelSpec(
         name=base_spec.name,
         n_layers=base_spec.n_layers,
@@ -2555,8 +2855,8 @@ def _spec_from_scaler(base_spec: ModelSpec, scaler: dict[str, Any]) -> ModelSpec
         d_ff=base_spec.d_ff,
         n_num_features=len(scaler["num_cols"]),
         n_mask_features=len(scaler["nullable_cols"]),
-        n_edge_features=EDGE_ATTR_MAX_DIM,
-        n_rel_types=len(EDGE_TYPES_V2),
+        n_edge_features=n_edge_features,
+        n_rel_types=len(edge_types),
         n_plr_freqs=base_spec.n_plr_freqs,
         n_moln_components=base_spec.n_moln_components,
         factor_dim=base_spec.factor_dim,
@@ -2567,11 +2867,12 @@ def _spec_from_scaler(base_spec: ModelSpec, scaler: dict[str, Any]) -> ModelSpec
         n_feeds=base_spec.n_feeds,
         softcap=base_spec.softcap,
         sigma_min=base_spec.sigma_min,
+        prior_in_dim=prior_in_dim,
     )
 
 
 def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
-    """Full GPU/CPU training & evaluation loop over `gnn_cache_v2/` chunks."""
+    """Full GPU/CPU training & evaluation loop over `gnn_cache_v2/` or `gnn_cache_v7/` chunks."""
     t0 = time.time()
     _set_seed(args.seed)
     device = _resolve_device(args.device)
@@ -2585,12 +2886,17 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
     if not manifest_path.exists():
         manifest_path = args.cache_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
+    feat_dir, snap_dir = _resolve_data_dirs(
+        args.cache_dir, manifest, args.features_dir, args.snapshots_dir,
+    )
     pair_margin_is_scheduled = manifest.get("pair_margin_semantics") == "scheduled_only"
-    scaler = torch.load(args.cache_dir / manifest["scaler_file"], map_location="cpu", weights_only=True)
-    spec = _spec_from_scaler(ARM_SPECS[args.arm], scaler)
+    scaler_file_path = args.cache_dir / manifest["scaler_file"]
+    scaler = torch.load(scaler_file_path, map_location="cpu", weights_only=True)
+    spec = _spec_from_scaler(ARM_SPECS[args.arm], scaler, manifest=manifest)
     use_prior = args.prior_mode == "lgb_prior"
-    if use_prior and args.export_onnx:
-        raise ValueError("--export-onnx is disabled for --prior-mode lgb_prior (GBDT prior excluded from .rtrm ABI)")
+    run_tag = args.run_tag or f"{args.arm}_{args.prior_mode}_{args.agg_mode}"
+    out_dir = args.out_dir if args.out_dir is not None else args.out_json.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
     model = RTRMModel(spec, agg_mode=args.agg_mode, use_prior=use_prior).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     film_params = sum(p.numel() for p in model.film.parameters())
@@ -2604,7 +2910,9 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
     test_entries = manifest["splits"]["test"]["chunks"]
 
     print(
-        f"[train] arm={args.arm} prior_mode={args.prior_mode} spec={spec.name} agg_mode={args.agg_mode} device={device} "
+        f"[train] tag={run_tag} arm={args.arm} prior_mode={args.prior_mode} spec={spec.name} agg_mode={args.agg_mode} "
+        f"device={device} feat_dir={feat_dir} snap_dir={snap_dir} "
+        f"dims=(num={spec.n_num_features}, mask={spec.n_mask_features}, cat=3, prior={spec.prior_in_dim if use_prior else 0}) "
         f"params={n_params:,} film_params={film_params} feed_mask_cols={len(feed_num_idx)}/{len(feed_mask_idx)} "
         f"train_chunks={len(train_entries)} epochs={args.epochs}",
         flush=True,
@@ -2624,15 +2932,18 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
 
     store_tr = _load_split_arrays(
         args.cache_dir, "train", scaler,
+        feat_dir=feat_dir, snap_dir=snap_dir, manifest=manifest,
         row_subset=train_row_subset, with_labels=True,
         require_priors=require_priors, load_prior_vec=use_prior,
     )
     store_va = _load_split_arrays(
         args.cache_dir, "val", scaler,
+        feat_dir=feat_dir, snap_dir=snap_dir, manifest=manifest,
         with_labels=True, require_priors=require_priors, load_prior_vec=use_prior,
     )
     store_te = _load_split_arrays(
         args.cache_dir, "test", scaler,
+        feat_dir=feat_dir, snap_dir=snap_dir, manifest=manifest,
         with_labels=True, require_priors=require_priors, load_prior_vec=use_prior,
     )
     print(
@@ -2703,6 +3014,7 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
     if math.isnan(test_m["transfer_brier"]) or math.isnan(test_m["transfer_auc"]):
         tr_brier, tr_auc = _eval_transfers_test_chunks(
             model, args.cache_dir, manifest, scaler, args.agg_mode, device,
+            feat_dir=feat_dir, snap_dir=snap_dir,
             snaps_per_batch=256,
             max_chunks=args.max_eval_chunks,
         )
@@ -2710,24 +3022,76 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
         test_m["transfer_auc"] = tr_auc
     gate_g3 = check_cancel_fallback_gate(test_m, ref_obs_up_auc=args.ref_obs_up_auc, live_brier=args.live_brier)
 
+    nu_val = float((NU_MIN + (NU_MAX - NU_MIN) * torch.sigmoid(model.raw_nu)).detach().cpu().item())
+    ckpt_path: Path | None = None
+    if args.save_checkpoint:
+        ckpt_path = out_dir / f"{run_tag}.pt"
+        nu_val = _save_model_checkpoint(
+            ckpt_path, model, spec,
+            arm=args.arm, run_tag=run_tag, agg_mode=args.agg_mode, prior_mode=args.prior_mode,
+            best_val_crps=(best_val_crps if math.isfinite(best_val_crps) else None),
+            scaler=scaler,
+        )
+        print(f"[ckpt] saved {ckpt_path} ({ckpt_path.stat().st_size / (1024 * 1024):.2f} MiB)", flush=True)
+
+    if args.write_manifest and not args.export_onnx:
+        raise ValueError("--write-manifest requires --export-onnx so rtrm_manifest.json references a valid ONNX artifact")
     onnx_info: dict[str, Any] = {"ort_parity_max_diff": None, "t8_det_diff": None}
+    out_onnx: Path | None = None
     if args.export_onnx:
-        out_onnx = args.out_json.parent / f"{args.arm}_{args.agg_mode}.onnx"
+        out_onnx = out_dir / f"{run_tag}.onnx"
         onnx_info = export_and_verify_onnx(model, spec, args.agg_mode, out_onnx)
+        print(f"[onnx] exported {out_onnx} parity={onnx_info['ort_parity_max_diff']:.3e} t8_det={onnx_info['t8_det_diff']}", flush=True)
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
+    manifest_out_path: Path | None = None
+    if args.write_manifest or args.export_onnx:
+        manifest_out_path = args.manifest_out or (out_dir / "rtrm_manifest.json")
+        scaler_path_str = args.manifest_scaler_path or str(scaler_file_path)
+        _emit_rtrm_manifest(
+            manifest_out_path,
+            run_tag=run_tag,
+            arm=args.arm,
+            prior_mode=args.prior_mode,
+            spec=spec,
+            agg_mode=args.agg_mode,
+            onnx_path=out_onnx,
+            ckpt_path=ckpt_path,
+            scaler=scaler,
+            scaler_path_str=scaler_path_str,
+            cancel_lgbm_path=args.cancel_lgbm_fallback,
+            cancel_lgbm_meta_path=args.cancel_lgbm_meta,
+            nu_val=nu_val,
+            gate_g3=gate_g3,
+            onnx_info=onnx_info,
+        )
+        print(f"[manifest] saved {manifest_out_path}", flush=True)
+
     payload: dict[str, Any] = {
+        "run_tag": run_tag,
         "arm": args.arm,
         "prior_mode": args.prior_mode,
         "spec": spec.name,
         "agg_mode": args.agg_mode,
         "smoke_test": False,
         "device": str(device),
+        "features_dir": str(feat_dir.name),
+        "snapshots_dir": str(snap_dir.name),
+        "n_num_features": spec.n_num_features,
+        "n_mask_features": spec.n_mask_features,
+        "n_cat_cols": 3,
+        "prior_in_dim": spec.prior_in_dim if use_prior else 0,
         "total_params": n_params,
         "film_params": film_params,
         "train_chunks": len(train_entries),
         "epochs": args.epochs,
+        "best_val_crps": round(best_val_crps, 5) if math.isfinite(best_val_crps) else None,
+        "student_nu": round(nu_val, 5),
+        "checkpoint_path": ckpt_path.name if ckpt_path is not None else None,
+        "onnx_path": out_onnx.name if out_onnx is not None else None,
+        "onnx_inputs": onnx_info.get("onnx_inputs"),
+        "manifest_path": manifest_out_path.name if manifest_out_path is not None else None,
         "cancel_lgbm_fallback": args.cancel_lgbm_fallback,
         "gate_g3_check": gate_g3,
         "history": history,
@@ -2761,11 +3125,20 @@ def parse_args() -> argparse.Namespace:
         "--prior-mode",
         default="none",
         choices=["none", "lgb_prior"],
-        help="Input prior mode: 'none' (zero_prior_plr) or 'lgb_prior' (for a0b_tiebreaker).",
+        help="Input prior mode: 'none' (zero_prior_plr) or 'lgb_prior' (adds explicit prior_vec input).",
     )
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--cache-dir", type=Path, default=Path("data/processed/gnn_cache_v2"))
-    p.add_argument("--max-train-chunks", type=int, default=None, help="Cap number of train chunks (default None = all 43).")
+    p.add_argument("--features-dir", "--feat-dir", dest="features_dir", type=Path, default=None, help="Optional features dir (auto-resolved from cache_manifest feature_store if unset).")
+    p.add_argument("--snapshots-dir", "--snap-dir", dest="snapshots_dir", type=Path, default=None, help="Optional snapshots dir (auto-resolved from cache_manifest snapshot_store if unset).")
+    p.add_argument("--out-dir", type=Path, default=None, help="Optional artifact dir for .pt, .onnx, and rtrm_manifest.json (defaults to --out-json parent).")
+    p.add_argument("--run-tag", type=str, default=None, help="Explicit artifact stem/tag (e.g. s2_l4_lgb_prior).")
+    p.add_argument("--save-checkpoint", action="store_true", help="Save best-val-CRPS PyTorch state checkpoint (.pt).")
+    p.add_argument("--write-manifest", action="store_true", help="Emit rtrm_manifest.json alongside outputs (also implied by --export-onnx).")
+    p.add_argument("--manifest-out", type=Path, default=None, help="Optional explicit path for rtrm_manifest.json.")
+    p.add_argument("--manifest-scaler-path", type=str, default=None, help="Portable scaler_stats.pt path written into rtrm_manifest.json.")
+    p.add_argument("--cancel-lgbm-meta", type=str, default=None, help="Optional cancel_lgbm model_meta.json path recorded in rtrm_manifest.json.")
+    p.add_argument("--max-train-chunks", type=int, default=None, help="Cap number of train chunks (default None = all chunks).")
     p.add_argument("--max-eval-chunks", type=int, default=None, help="Optional cap on val/test chunks for fast smoke tests.")
     p.add_argument("--snaps-per-batch", type=int, default=4)
     p.add_argument("--eval-snaps-per-batch", type=int, default=2)

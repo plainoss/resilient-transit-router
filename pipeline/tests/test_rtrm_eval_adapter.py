@@ -671,3 +671,70 @@ def test_cross_chunk_edge_drop_accounting(tmp_path: Path, caplog: pytest.LogCapt
             timeout_sec=0.2,
             chunk_size=1024,
         )
+
+
+def test_rtrm_adapter_optional_prior_vec_chunking_and_validation() -> None:
+    """Adapter must slice optional `prior_vec` across chunks and fail loudly if ONNX expects it but missing."""
+    from pipeline.rtrm_eval_adapter import run_chunked_ort_inference_inproc
+
+    class _DummyIO:
+        def __init__(self, name: str, shape: list[object]) -> None:
+            self.name = name
+            self.shape = shape
+
+    class _DummyPriorSession:
+        def __init__(self) -> None:
+            self.seen_shapes: list[tuple[int, int]] = []
+
+        def get_inputs(self) -> list[_DummyIO]:
+            return [
+                _DummyIO("x_num", ["N", 4]),
+                _DummyIO("x_mask", ["N", 2]),
+                _DummyIO("x_cat", ["N", 3]),
+                _DummyIO("trip_node_idx", ["T", "S"]),
+                _DummyIO("trip_valid", ["T", "S"]),
+                _DummyIO("edge_src", ["E"]),
+                _DummyIO("edge_dst", ["E"]),
+                _DummyIO("edge_type", ["E"]),
+                _DummyIO("edge_attr", ["E", 6]),
+                _DummyIO("feed_id", ["N"]),
+                _DummyIO("floor_bias_indicator", ["N"]),
+                _DummyIO("prior_vec", ["N", 30]),
+            ]
+
+        def get_outputs(self) -> list[_DummyIO]:
+            return [_DummyIO("w0", ["N", 1]), _DummyIO("student_nu", [1])]
+
+        def run(self, _out_names: list[str], ort_in: dict[str, np.ndarray]) -> list[np.ndarray]:
+            pv = ort_in["prior_vec"]
+            self.seen_shapes.append(tuple(pv.shape))
+            return [pv[:, :1].copy(), np.array([6.0], dtype=np.float32)]
+
+    n = 10
+    feed = {
+        "x_num": np.zeros((n, 4), dtype=np.float32),
+        "x_mask": np.ones((n, 2), dtype=np.float32),
+        "x_cat": np.zeros((n, 3), dtype=np.int64),
+        "trip_node_idx": np.zeros((1, 2), dtype=np.int64),
+        "trip_valid": np.zeros((1, 2), dtype=np.float32),
+        "edge_src": np.zeros(0, dtype=np.int64),
+        "edge_dst": np.zeros(0, dtype=np.int64),
+        "edge_type": np.zeros(0, dtype=np.int64),
+        "edge_attr": np.zeros((0, 6), dtype=np.float32),
+        "feed_id": np.zeros(n, dtype=np.int64),
+        "floor_bias_indicator": np.zeros(n, dtype=np.float32),
+    }
+    sess = _DummyPriorSession()
+    with pytest.raises(ValueError, match="prior_vec"):
+        run_chunked_ort_inference_inproc(sess, feed, chunk_size=4, agg_mode="scatter_max", onnx_label="prior.onnx")
+
+    feed_bad = dict(feed, prior_vec=np.zeros((n, 12), dtype=np.float32))
+    with pytest.raises(ValueError, match="width 30"):
+        run_chunked_ort_inference_inproc(sess, feed_bad, chunk_size=4, agg_mode="scatter_max", onnx_label="prior.onnx")
+
+    pv_full = np.arange(n * 30, dtype=np.float32).reshape(n, 30)
+    feed_ok = dict(feed, prior_vec=pv_full)
+    outs = run_chunked_ort_inference_inproc(sess, feed_ok, chunk_size=4, agg_mode="scatter_max", onnx_label="prior.onnx")
+    assert sess.seen_shapes == [(4, 30), (4, 30), (2, 30)]
+    assert np.array_equal(outs["w0"], pv_full[:, :1])
+    assert np.array_equal(outs["student_nu"], np.array([6.0], dtype=np.float32))
