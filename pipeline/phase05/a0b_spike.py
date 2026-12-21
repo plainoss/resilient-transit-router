@@ -312,6 +312,8 @@ def build_arm_model(
         model: nn.Module = ZeroPriorWrapper(HetSTGATv2(**kw)).to(device)
     elif arm == "zero_prior_plr":
         model = PLRZeroPriorHetSTGATv2(**kw, k_freq=8, plr_sigma=0.5).to(device)
+    elif arm == "zero_prior_plr_k16":
+        model = PLRZeroPriorHetSTGATv2(**kw, k_freq=16, plr_sigma=0.5).to(device)
     else:
         raise ValueError(f"Unknown arm: {arm}")
     if delay_bias is not None and cancel_bias is not None:
@@ -533,6 +535,9 @@ def train_arm(
     grad_clip: float,
     seed: int,
     log_every: int = 100,
+    amp_bf16: bool = False,
+    eval_spb_override: int | None = None,
+    max_steps_per_ep: int | None = None,
 ) -> dict[str, Any]:
     _set_seed(seed)
     rng = np.random.default_rng(seed)
@@ -571,11 +576,13 @@ def train_arm(
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
-    eval_spb = 1 if arm == "zero_prior_plr" else 2
+    eval_spb = eval_spb_override if eval_spb_override is not None else (1 if arm.startswith("zero_prior_plr") else 2)
+    use_bf16 = bool(amp_bf16 and device.type == "cuda")
 
     print(
         f"\n[a0b][{arm}] Starting: params={n_params:,} | chunks={len(chunk_indices)} | "
-        f"epochs={epochs} | steps/ep={steps_per_ep} | delta_reg={delta_reg} | lr={lr} | zero_inv={zero_inv_diff}",
+        f"epochs={epochs} | steps/ep={steps_per_ep} | delta_reg={delta_reg} | lr={lr} | "
+        f"bf16={use_bf16} | eval_spb={eval_spb} | zero_inv={zero_inv_diff}",
         flush=True,
     )
 
@@ -609,19 +616,21 @@ def train_arm(
                 batch = collate_snapshot_batch(ch, sb, store_train, device=device)
 
                 optimizer.zero_grad(set_to_none=True)
-                out = model(
-                    batch["x_num"],
-                    batch["x_mask"],
-                    batch["x_cat"],
-                    batch["h_arr_min"],
-                    batch["edge_index"],
-                    batch["edge_attr"],
-                    batch["prior_logits"] if arm == "lgb_prior" else None,
-                    batch["prior_logit_cancel"] if arm == "lgb_prior" else None,
-                    prior_extra=batch["prior_extra"] if arm == "lgb_prior" else None,
-                )
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    out = model(
+                        batch["x_num"],
+                        batch["x_mask"],
+                        batch["x_cat"],
+                        batch["h_arr_min"],
+                        batch["edge_index"],
+                        batch["edge_attr"],
+                        batch["prior_logits"] if arm == "lgb_prior" else None,
+                        batch["prior_logit_cancel"] if arm == "lgb_prior" else None,
+                        prior_extra=batch["prior_extra"] if arm == "lgb_prior" else None,
+                    )
+                out_fp32 = {k: v.float() if torch.is_tensor(v) else v for k, v in out.items()}
                 res = criterion(
-                    out,
+                    out_fp32,
                     batch["y_delay"],
                     batch["y_bin"],
                     batch["y_canceled"],
@@ -637,6 +646,8 @@ def train_arm(
                 optimizer.step()
                 scheduler.step()
                 ema.update(model)
+                if max_steps_per_ep is not None and (n_steps + 1) >= max_steps_per_ep:
+                    break
 
                 l_tot += float(loss.item())
                 l_del += float(res["loss_delay"].item())
@@ -1053,10 +1064,15 @@ def main() -> None:
     parser.add_argument("--reuse-lgb-log", type=Path, default=None)
     parser.add_argument("--out-json", type=Path, default=OUT_JSON)
     parser.add_argument("--log-every", type=int, default=150)
+    parser.add_argument("--amp-bf16", action="store_true", help="Enable CUDA bfloat16 autocast (loss in FP32)")
+    parser.add_argument("--eval-spb", type=int, default=None, help="Override val snaps_per_batch")
+    parser.add_argument("--max-steps-per-ep", type=int, default=None, help="Cap steps/epoch for smoke testing")
     args = parser.parse_args()
 
     t_all = time.time()
     device = resolve_device(args.device)
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
     cache_dir = CACHE_V2_DIR
     chunk_indices = [int(x.strip()) for x in args.chunks.split(",") if x.strip()]
     arms = [x.strip() for x in args.arms.split(",") if x.strip()]
@@ -1145,6 +1161,9 @@ def main() -> None:
             grad_clip=args.grad_clip,
             seed=args.seed,
             log_every=args.log_every,
+            amp_bf16=args.amp_bf16,
+            eval_spb_override=args.eval_spb,
+            max_steps_per_ep=args.max_steps_per_ep,
         )
 
     # Free train & val stores before loading test/KO/transfers
