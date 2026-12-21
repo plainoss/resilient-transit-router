@@ -135,10 +135,14 @@ cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   for pid in "${ACTIVE_PIDS[@]:-}"; do
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
+    if [ -n "$pid" ]; then
+      pkill -TERM -P "$pid" 2>/dev/null || true
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
   done
   if [ -n "${GPU_MON_PID}" ]; then
-    kill "$GPU_MON_PID" 2>/dev/null || true
+    pkill -TERM -P "$GPU_MON_PID" 2>/dev/null || true
+    kill -TERM "$GPU_MON_PID" 2>/dev/null || true
   fi
   if [ "$DRY_RUN" != "1" ]; then
     rm -f "${HOME}/.config/rclone/rclone.conf" "${WORK}/.rclone.conf" "${WORK}/.env"* "${BUDGET_STOP_FILE}" || true
@@ -199,12 +203,12 @@ if [ "$DRY_RUN" != "1" ] && ! command -v rclone >/dev/null 2>&1; then
 fi
 
 echo "[pull] Pulling code_pipeline.tar.gz + staged v7 artifacts from ${R2_STAGE_PREFIX}..."
-run_cmd rclone copy "${R2_STAGE_PREFIX%/}/code_pipeline.tar.gz" "${WORK}/" --transfers 4
-run_cmd tar -xzf "${WORK}/code_pipeline.tar.gz" -C "${WORK}/"
-run_cmd rclone copy "${R2_STAGE_PREFIX%/}/gnn_cache_v7/" "${CACHE_V7_DIR}/" --transfers 16 --checkers 16
-run_cmd rclone copy "${R2_STAGE_PREFIX%/}/features_v7/" "${FEAT_V7_DIR}/" --transfers 16 --checkers 16
-run_cmd rclone copy "${R2_STAGE_PREFIX%/}/snapshots_v7/" "${SNAP_V7_DIR}/" --transfers 8 --checkers 16
-run_cmd rclone copy "${R2_STAGE_PREFIX%/}/models_v7/iter5/" "${MODELS_V7_DIR}/iter5/" \
+run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/code_pipeline.tar.gz" "${WORK}/" --transfers 4
+run_cmd timeout --signal=TERM "$(remaining_sec)" tar -xzf "${WORK}/code_pipeline.tar.gz" -C "${WORK}/"
+run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/gnn_cache_v7/" "${CACHE_V7_DIR}/" --transfers 16 --checkers 16
+run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/features_v7/" "${FEAT_V7_DIR}/" --transfers 16 --checkers 16
+run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/snapshots_v7/" "${SNAP_V7_DIR}/" --transfers 8 --checkers 16
+run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/models_v7/iter5/" "${MODELS_V7_DIR}/iter5/" \
   --exclude "preds/**" --exclude "_parts/**" --transfers 8 --checkers 16
 
 # Immediately delete R2 credentials after pull completes
@@ -246,26 +250,32 @@ check_budget "after_pull"
 if [ "$DRY_RUN" = "1" ]; then
   PY_BIN="${WORK}/.venv/bin/python"
   run_cmd uv venv "${WORK}/.venv" --python 3.12
-  run_cmd uv pip install --python "$PY_BIN" torch --index-url https://download.pytorch.org/whl/cu128
-  run_cmd uv pip install --python "$PY_BIN" numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
+  run_cmd timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" torch --index-url https://download.pytorch.org/whl/cu128
+  run_cmd timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
 else
   cd "$WORK"
+  if ! command -v uv >/dev/null 2>&1; then
+    timeout --signal=TERM "$(remaining_sec)" bash -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
+    export PATH="${HOME}/.local/bin:${PATH}"
+  fi
   if python3 -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
-    PY_BIN="$(command -v python3)"
-  else
-    if ! command -v uv >/dev/null 2>&1; then
-      curl -LsSf https://astral.sh/uv/install.sh | sh
-      export PATH="${HOME}/.local/bin:${PATH}"
+    # Inherit preinstalled system CUDA torch cleanly inside a venv to avoid PEP 668 conflicts
+    if [ ! -x "${WORK}/.venv/bin/python" ]; then
+      uv venv --system-site-packages "${WORK}/.venv"
     fi
-    uv venv "${WORK}/.venv" --python 3.12
     PY_BIN="${WORK}/.venv/bin/python"
-    uv pip install --python "$PY_BIN" torch --index-url https://download.pytorch.org/whl/cu128
+  else
+    if [ ! -x "${WORK}/.venv/bin/python" ]; then
+      uv venv "${WORK}/.venv" --python 3.12
+    fi
+    PY_BIN="${WORK}/.venv/bin/python"
+    timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" torch --index-url https://download.pytorch.org/whl/cu128
   fi
   echo "[env] Using PY_BIN=${PY_BIN}"
   if command -v uv >/dev/null 2>&1; then
-    uv pip install --python "$PY_BIN" numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
+    timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" --break-system-packages numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
   else
-    "$PY_BIN" -m pip install --break-system-packages numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
+    timeout --signal=TERM "$(remaining_sec)" "$PY_BIN" -m pip install --break-system-packages numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
   fi
 fi
 export KMP_DUPLICATE_LIB_OK=TRUE
@@ -368,7 +378,11 @@ if [ "${PARALLEL_ARMS}" = "2" ]; then
 fi
 
 if [ "$USE_PARALLEL" = "1" ] && [ "$DRY_RUN" != "1" ]; then
+  # Note: s2_l3_lgb_prior runs concurrently with s2_l4_lgb_prior before ref_obs_up_auc is captured,
+  # so its inline gate_g3_check omits ref_obs_up_auc; re-evaluate it from saved JSONs against
+  # s2_l4_lgb_prior/s2_l4_lgb_prior.json["cancel_obs_up_auc"] after completion.
   echo "[parallel] Launching s2_l4_lgb_prior || s2_l3_lgb_prior (stagger=${STAGGER_SEC}s, free_ram=$(free_ram_gib)GiB)..."
+  echo "[parallel][note] s2_l3_lgb_prior inline gate_g3_check runs without ref_obs_up_auc; re-score against s2_l4_lgb_prior JSON post-run."
   run_arm "s2_l4_lgb_prior" "a0b_tiebreaker" "lgb_prior" "${EPOCHS}" &
   pid_a1=$!; ACTIVE_PIDS+=("$pid_a1")
   sleep "${STAGGER_SEC}"

@@ -126,7 +126,7 @@ remaining_sec() {
 rclone_copy_safe() {
   local src="$1" dst="$2"
   shift 2
-  run_cmd rclone copy \
+  run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy \
     --exclude ".env*" --exclude "*secret*" --exclude "*credentials*" --exclude "*.key" --exclude "*.pem" \
     --exclude ".duckdb_tmp/**" \
     "$@" "$src" "$dst"
@@ -185,7 +185,7 @@ fi
 
 echo "[pull] Pulling code_pipeline.tar.gz from ${R2_STAGE_PREFIX}..."
 rclone_copy_safe "${R2_STAGE_PREFIX%/}/code_pipeline.tar.gz" "${WORK}/" --transfers 4
-run_cmd tar -xzf "${WORK}/code_pipeline.tar.gz" -C "${WORK}/"
+run_cmd timeout --signal=TERM "$(remaining_sec)" tar -xzf "${WORK}/code_pipeline.tar.gz" -C "${WORK}/"
 
 echo "[pull] Pulling raw 2024/2025 tarballs from ${R2_RAW_PREFIX}..."
 rclone_copy_safe "${R2_RAW_PREFIX%/}/2024.tar" "${RAW_2YR_DIR}/" --transfers 8 --checkers 16
@@ -198,18 +198,18 @@ count_year_parquets() {
 }
 
 if [ "$DRY_RUN" = "1" ]; then
-  run_cmd tar -xf "${RAW_2YR_DIR}/2024.tar" -C "${RAW_2YR_DIR}"
-  run_cmd tar -xf "${RAW_2YR_DIR}/2025.tar" -C "${RAW_2YR_DIR}"
+  run_cmd timeout --signal=TERM "$(remaining_sec)" tar -xf "${RAW_2YR_DIR}/2024.tar" -C "${RAW_2YR_DIR}"
+  run_cmd timeout --signal=TERM "$(remaining_sec)" tar -xf "${RAW_2YR_DIR}/2025.tar" -C "${RAW_2YR_DIR}"
 else
   n24="$(count_year_parquets 2024)"
   n25="$(count_year_parquets 2025)"
   if [ "${n24:-0}" -lt 300 ]; then
     echo "[unpack] Unpacking 2024.tar..."
-    tar -xf "${RAW_2YR_DIR}/2024.tar" -C "${RAW_2YR_DIR}"
+    timeout --signal=TERM "$(remaining_sec)" tar -xf "${RAW_2YR_DIR}/2024.tar" -C "${RAW_2YR_DIR}"
   fi
   if [ "${n25:-0}" -lt 300 ]; then
     echo "[unpack] Unpacking 2025.tar..."
-    tar -xf "${RAW_2YR_DIR}/2025.tar" -C "${RAW_2YR_DIR}"
+    timeout --signal=TERM "$(remaining_sec)" tar -xf "${RAW_2YR_DIR}/2025.tar" -C "${RAW_2YR_DIR}"
   fi
   n24="$(count_year_parquets 2024)"
   n25="$(count_year_parquets 2025)"
@@ -225,8 +225,8 @@ check_budget "after_pull"
 if [ "$DRY_RUN" = "1" ]; then
   PY_BIN="${WORK}/.venv/bin/python"
   run_cmd uv venv "${WORK}/.venv" --python 3.12
-  run_cmd uv pip install --python "$PY_BIN" duckdb pyarrow lightgbm numpy scipy scikit-learn psutil
-  run_cmd uv pip install --python "$PY_BIN" torch --index-url https://download.pytorch.org/whl/cpu
+  run_cmd timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" duckdb pyarrow pandas lightgbm numpy scipy scikit-learn psutil
+  run_cmd timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" torch --index-url https://download.pytorch.org/whl/cpu
 else
   cd "$WORK"
   if ! command -v uv >/dev/null 2>&1; then
@@ -237,8 +237,8 @@ else
     uv venv "${WORK}/.venv" --python 3.12
   fi
   PY_BIN="${WORK}/.venv/bin/python"
-  uv pip install --python "$PY_BIN" duckdb pyarrow lightgbm numpy scipy scikit-learn psutil
-  uv pip install --python "$PY_BIN" torch --index-url https://download.pytorch.org/whl/cpu
+  timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" duckdb pyarrow pandas lightgbm numpy scipy scikit-learn psutil
+  timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" torch --index-url https://download.pytorch.org/whl/cpu
 fi
 export PYTHONPATH="${WORK}${PYTHONPATH:+:${PYTHONPATH}}"
 export KMP_DUPLICATE_LIB_OK=TRUE
@@ -347,10 +347,18 @@ rclone_copy_safe "${MODELS_V7_DIR}/iter6" "${R2_STAGE_PREFIX%/}/models_v7/iter6"
 rclone_copy_safe "$BENCH_V7_DIR" "${R2_STAGE_PREFIX%/}/benchmarks_v7" --transfers 8 --checkers 16
 rclone_copy_safe "$LOG_DIR" "${R2_STAGE_PREFIX%/}/logs/stage2_cpu" --transfers 4 --checkers 8
 
-# 11. Emit & upload STAGE2_CPU_DONE marker
+# 11. Verify pair_margin_semantics & emit/upload STAGE2_CPU_DONE marker
 if [ "$DRY_RUN" = "1" ]; then
+  echo "[dry-run] assert cache_manifest.json['pair_margin_semantics'] == 'scheduled_only'"
   echo "[dry-run] write ${WORK}/STAGE2_CPU_DONE and upload -> ${R2_STAGE_PREFIX%/}/STAGE2_CPU_DONE"
 else
+  "$PY_BIN" -c "
+import json
+m = json.load(open('${CACHE_V7_DIR}/cache_manifest.json'))
+sem = m.get('pair_margin_semantics')
+assert sem == 'scheduled_only', f'Refusing to emit STAGE2_CPU_DONE: pair_margin_semantics={sem!r}'
+print('[verify] Confirmed cache_manifest.json pair_margin_semantics=scheduled_only')
+"
   cat > "${WORK}/STAGE2_CPU_DONE" <<EOF
 {
   "stage": "stage2_cpu_prep",
@@ -367,7 +375,7 @@ else
   ]
 }
 EOF
-  rclone copyto "${WORK}/STAGE2_CPU_DONE" "${R2_STAGE_PREFIX%/}/STAGE2_CPU_DONE"
+  timeout --signal=TERM "$(remaining_sec)" rclone copyto "${WORK}/STAGE2_CPU_DONE" "${R2_STAGE_PREFIX%/}/STAGE2_CPU_DONE"
 fi
 
 COMPLETED_CLEANLY=1

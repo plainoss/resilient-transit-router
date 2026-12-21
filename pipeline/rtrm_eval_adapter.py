@@ -728,6 +728,8 @@ def make_chunk_feed(
             feed["floor_bias_indicator"][start:end], dtype=np.float32
         ),
     }
+    if "prior_vec" in feed:
+        chunk["prior_vec"] = np.ascontiguousarray(feed["prior_vec"][start:end], dtype=np.float32)
 
     if agg_mode == "padded_reducemax":
         ns = np.asarray(feed["nbr_src"][start:end], dtype=np.int64)
@@ -866,6 +868,24 @@ def run_chunked_ort_inference_inproc(
 
     accum: dict[str, list[np.ndarray]] = {}
     student_nu_val: np.ndarray | None = None
+
+    if "prior_vec" in in_names and "prior_vec" not in aligned_feed:
+        raise ValueError(
+            f"ONNX model {onnx_label!r} expects input 'prior_vec' (lgb_prior mode), "
+            "but 'prior_vec' was not supplied in feed."
+        )
+    if "prior_vec" in in_names:
+        pv = np.asarray(aligned_feed["prior_vec"], dtype=np.float32)
+        if pv.ndim != 2 or pv.shape[0] != n_total:
+            raise ValueError(
+                f"Expected 'prior_vec' shape ({n_total}, D) for {onnx_label!r}, got {pv.shape}"
+            )
+        exp_prior_dim = in_meta["prior_vec"].shape[1]
+        if isinstance(exp_prior_dim, int) and pv.shape[1] != exp_prior_dim:
+            raise ValueError(
+                f"Expected 'prior_vec' width {exp_prior_dim} for {onnx_label!r}, got {pv.shape[1]}"
+            )
+        aligned_feed["prior_vec"] = np.ascontiguousarray(pv, dtype=np.float32)
 
     for s in range(0, n_total, cs):
         e = min(n_total, s + cs)

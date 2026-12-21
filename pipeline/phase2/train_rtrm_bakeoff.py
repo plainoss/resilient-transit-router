@@ -1708,6 +1708,15 @@ def export_and_verify_onnx(
     }
 
 
+def _student_nu_to_even_int(raw_nu: float) -> int:
+    """Round continuous student_nu to nearest even integer in [2, 30] (matches rtrm_eval_adapter.py)."""
+    if not math.isfinite(raw_nu) or raw_nu < 2.0:
+        return 0
+    clamped = min(30.0, max(2.0, float(raw_nu)))
+    even = int(round(clamped / 2.0) * 2)
+    return max(2, min(30, even))
+
+
 def _emit_rtrm_manifest(
     manifest_path: Path,
     *,
@@ -1742,7 +1751,7 @@ def _emit_rtrm_manifest(
         "cancel_lgbm_meta_path": cancel_lgbm_meta_path,
         "agg_mode": agg_mode,
         "chunk_size": 4096,
-        "copula_nu": int(round(max(NU_MIN, min(NU_MAX, nu_val)))),
+        "copula_nu": _student_nu_to_even_int(float(nu_val)),
         "copula_nu_float": round(float(nu_val), 5),
         "floor_bias_indicator": 0.0,
         "feed_id": 0,
@@ -1887,6 +1896,8 @@ def run_smoke_test(args: argparse.Namespace) -> dict[str, Any]:
     run_tag = args.run_tag or f"{args.arm}_{args.prior_mode}_{agg_mode}"
     out_dir = args.out_dir if args.out_dir is not None else args.out_json.parent
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.write_manifest and not args.export_onnx:
+        raise ValueError("--write-manifest requires --export-onnx so rtrm_manifest.json references a valid ONNX artifact")
     onnx_info: dict[str, Any] = {"ort_parity_max_diff": None, "t8_det_diff": None}
     ckpt_path: Path | None = None
     manifest_out_path: Path | None = None
@@ -1899,6 +1910,8 @@ def run_smoke_test(args: argparse.Namespace) -> dict[str, Any]:
             best_val_crps=None, scaler=None,
         )
         ckpt_path.unlink(missing_ok=True)
+    if args.write_manifest and not args.export_onnx:
+        raise ValueError("--write-manifest requires --export-onnx so rtrm_manifest.json references a valid ONNX artifact")
     if args.export_onnx:
         out_onnx = out_dir / f"smoke_{run_tag}.onnx"
         onnx_info = export_and_verify_onnx(model, spec, agg_mode, out_onnx)
@@ -3021,6 +3034,8 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
         )
         print(f"[ckpt] saved {ckpt_path} ({ckpt_path.stat().st_size / (1024 * 1024):.2f} MiB)", flush=True)
 
+    if args.write_manifest and not args.export_onnx:
+        raise ValueError("--write-manifest requires --export-onnx so rtrm_manifest.json references a valid ONNX artifact")
     onnx_info: dict[str, Any] = {"ort_parity_max_diff": None, "t8_det_diff": None}
     out_onnx: Path | None = None
     if args.export_onnx:
