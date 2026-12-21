@@ -243,18 +243,23 @@ def test_phase2_gate2_span_scopes_to_min_frame_id_and_exit_code(tmp_path: Path, 
     ob_dir.mkdir()
     pb1 = tmp_path / "f1.pb"
     pb2 = tmp_path / "f2.pb"
+    pb3 = tmp_path / "f3.pb"
     pb1.write_bytes(b"x")
     pb2.write_bytes(b"x")
+    pb3.write_bytes(b"x")
     con = sqlite3.connect(db)
-    con.execute("CREATE TABLE frames (frame_id INT, captured_ts INT, pb_vault_path TEXT)")
-    # Frame 100 is 10 days old (below min_frame_id=626); frame 630 is recent (span over >=626 is 0.0d)
-    con.execute("INSERT INTO frames VALUES (100, ?, ?)", (1_700_000_000, str(pb1)))
-    con.execute("INSERT INTO frames VALUES (630, ?, ?)", (1_700_864_000, str(pb2)))
+    con.execute("CREATE TABLE frames (frame_id INT, captured_ts INT, pb_vault_path TEXT, frame_split INT)")
+    # Frame 100 is 10 days old (below min_frame_id=626); frame 630 is clean; frame 631 is torn (frame_split=1)
+    con.execute("INSERT INTO frames VALUES (100, ?, ?, 0)", (1_700_000_000, str(pb1)))
+    con.execute("INSERT INTO frames VALUES (630, ?, ?, 0)", (1_700_864_000, str(pb2)))
+    con.execute("INSERT INTO frames VALUES (631, ?, ?, 1)", (1_700_950_400, str(pb3)))
     con.commit()
     con.close()
 
     res = g2.evaluate_readiness(audit_db=db, ob40_dir=ob_dir, min_frame_id=626, min_days=7.0, min_frames=24)
     assert res["ready"] is False
+    assert res["n_frames_ge_min_fid"] == 1
+    assert res["n_torn_frames_excluded"] == 1
     assert res["span_days"] == 0.0
     assert res["span_days_all_on_disk"] == pytest.approx(10.0, abs=1e-2)
     assert isinstance(res["gate2_argv"], list) and len(res["gate2_argv"]) >= 4
@@ -262,6 +267,138 @@ def test_phase2_gate2_span_scopes_to_min_frame_id_and_exit_code(tmp_path: Path, 
     monkeypatch.setattr(g2, "evaluate_readiness", lambda **kwargs: res)
     monkeypatch.setattr(sys, "argv", ["check_phase2_gate2.py", "--json"])
     assert g2.main() == 1
+
+
+def test_settle_pending_outcomes_freezes_settled_ts_and_stops_rescanning(tmp_path: Path) -> None:
+    from pipeline import live_audit_collector as col
+    from pipeline import live_audit_schema as schema
+
+    db = tmp_path / "settle.sqlite"
+    conn = schema.open_audit_db(db)
+    try:
+        run_id = schema.start_collector_run(
+            conn,
+            base_url="http://127.0.0.1:8080",
+            engine_git_sha="abc1234",
+            engine_build_id="build-1",
+            started_ts=1_766_200_000,
+        )
+        schema.upsert_tracked_query(
+            conn,
+            query_id="q1",
+            origin_name="A",
+            dest_name="B",
+            sampling_stratum="fv_hub",
+            ht_weight=1.0,
+            service_date="2025-12-20",
+            min_dep="00:00",
+            max_dep="23:59",
+            created_ts=1_766_200_000,
+        )
+        fid, _ = schema.upsert_frame(
+            conn,
+            run_id=run_id,
+            captured_ts=1_766_200_000,
+            service_date="2025-12-20",
+            feed_timestamp=1_766_200_000,
+            pb_sha256="pb1",
+            rtrp_snapshot_ts=1_766_200_000,
+            rtrp_sha256="r1",
+            vault_bytes=128,
+        )
+        itin_snap_id = schema.insert_itinerary_snapshot(
+            conn,
+            frame_id=fid,
+            query_id="q1",
+            itinerary_key=None,
+            observed_ts=1_766_200_000,
+            http_status=200,
+        )
+        schema.insert_leg_snapshot(
+            conn,
+            {
+                "itin_snap_id": itin_snap_id,
+                "frame_id": fid,
+                "query_id": "q1",
+                "leg_idx": 0,
+                "trip_id": "rv:t1",
+                "raw_trip_id": "t1",
+                "service_date": "2025-12-20",
+                "board_gtfs_seq": 1,
+                "alight_gtfs_seq": 5,
+                "from_id": "a",
+                "to_id": "b",
+                "dep_min": 60,
+                "arr_min": 120,
+                "horizon_min": 30.0,
+                "observed_ts": 1_766_200_000,
+            },
+        )
+
+        t0 = 1_766_300_000
+        r1 = col.settle_pending_outcomes(conn, now_ts=t0, recheck_window_sec=7200)
+        assert r1["settled_legs"] == 1
+        row1 = conn.execute("SELECT tier, settled_ts FROM settled_leg_outcomes").fetchone()
+        assert row1["tier"] == "T4_RIGHT_CENSORED_MISSING"
+        assert row1["settled_ts"] == t0
+
+        # Unchanged re-scan inside window MUST freeze settled_ts and skip upsert
+        r2 = col.settle_pending_outcomes(conn, now_ts=t0 + 3600, recheck_window_sec=7200)
+        assert r2["settled_legs"] == 0
+        row2 = conn.execute("SELECT settled_ts FROM settled_leg_outcomes").fetchone()
+        assert row2["settled_ts"] == t0
+
+        # Once past recheck_window_sec, row is skipped even if a late T1 observation arrives
+        fid_late, _ = schema.upsert_frame(
+            conn,
+            run_id=run_id,
+            captured_ts=1_766_207_200,
+            service_date="2025-12-20",
+            feed_timestamp=1_766_207_200,
+            pb_sha256="pb_late",
+            rtrp_snapshot_ts=1_766_207_200,
+            rtrp_sha256="r_late",
+            vault_bytes=128,
+        )
+        itin_late = schema.insert_itinerary_snapshot(
+            conn,
+            frame_id=fid_late,
+            query_id="q1",
+            itinerary_key=None,
+            observed_ts=1_766_207_200,
+            http_status=200,
+        )
+        schema.insert_leg_snapshot(
+            conn,
+            {
+                "itin_snap_id": itin_late,
+                "frame_id": fid_late,
+                "query_id": "q1",
+                "leg_idx": 0,
+                "trip_id": "rv:t1",
+                "raw_trip_id": "t1",
+                "service_date": "2025-12-20",
+                "board_gtfs_seq": 1,
+                "alight_gtfs_seq": 5,
+                "from_id": "a",
+                "to_id": "b",
+                "dep_min": 60,
+                "arr_min": 120,
+                "horizon_min": 0.0,
+                "raw_pb_clamped_arr_delay_min": 2.0,
+                "observed_ts": 1_766_207_200,
+            },
+        )
+        # Only the newly inserted leg (itin_late) settles as T1; the aged-out leg remains frozen at T4
+        r3 = col.settle_pending_outcomes(conn, now_ts=t0 + 7201, recheck_window_sec=7200)
+        assert r3["settled_legs"] == 1
+        row_old = conn.execute(
+            "SELECT tier, settled_ts FROM settled_leg_outcomes WHERE leg_snap_id = 1"
+        ).fetchone()
+        assert row_old["tier"] == "T4_RIGHT_CENSORED_MISSING"
+        assert row_old["settled_ts"] == t0
+    finally:
+        conn.close()
 
 
 def test_summarize_ride_healthy_stop_not_flagged_canceled() -> None:

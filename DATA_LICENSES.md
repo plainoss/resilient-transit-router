@@ -40,6 +40,17 @@ and remain subject to their respective upstream licenses and terms of use.
 
 ---
 
+## Archive, Training & Redistribution Posture (Phase 0 Audit)
+
+Before archiving third-party live feeds long-term (e.g., Cloudflare R2) or redistributing trained model bundles (`.rtrm`), separate datasets by license obligation:
+
+- **Internal R&D / non-commercial prototyping:** Existing open feeds (`download.gtfs.de`, `realtime.gtfs.de`, `piebro/deutsche-bahn-data`, `Bahn-Vorhersage`, `OSM`, `DWD`) permit download and experimentation with proper attribution. Keep raw/silver archives in **private** object storage and attach a `license_tag` column when mixing sources in future greenfield pipelines.
+- **Share-Alike review required before publishing weights or adapted datasets:** `realtime.gtfs.de` (**CC BY-SA 4.0**) and `Bahn-Vorhersage` / `trainline-eu` / `OSM` (**ODbL v1.0**) carry Share-Alike obligations for redistributed adapted material/derivative databases. Confirm legal counsel posture before shipping public `.rtrm` weights trained on those archives.
+- **Commercial restriction — DB OpenBoards:** `open-boards/v1` explicitly states **commercial use requires written DB permission**. Keep OpenBoards isolated/opt-in via env vars and exclude it from commercial model training until permission is obtained.
+- **Europe expansion scope boundary:** Open live rail feeds are strong in **DE, CH, NL, AT, UK, and NO/SE/DK** (partial in **FR/BE/PL/CZ** — verify per operator). **IT (Trenitalia), ES (Renfe AVE/Avlo), and FlixBus** currently lack open free live GTFS-RT feeds and multi-year public delay archives; defer them until commercial licenses exist.
+
+---
+
 ## Non-Affiliation Notice
 
 Resilient Transit Router is an independent project and is not affiliated with,

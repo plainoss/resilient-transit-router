@@ -62,18 +62,34 @@ def evaluate_readiness(
 
     con = sqlite3.connect(f"file:{audit_db}?mode=ro", uri=True)
     try:
-        all_rows = con.execute(
-            "SELECT frame_id, captured_ts, pb_vault_path FROM frames "
-            "WHERE pb_vault_path IS NOT NULL ORDER BY captured_ts ASC"
-        ).fetchall()
+        cols = {str(c[1]) for c in con.execute("PRAGMA table_info(frames)").fetchall()}
+        has_split = "frame_split" in cols
+        if has_split:
+            all_rows = con.execute(
+                "SELECT frame_id, captured_ts, pb_vault_path, frame_split FROM frames "
+                "WHERE pb_vault_path IS NOT NULL ORDER BY captured_ts ASC"
+            ).fetchall()
+        else:
+            all_rows = [
+                (*r, 0)
+                for r in con.execute(
+                    "SELECT frame_id, captured_ts, pb_vault_path FROM frames "
+                    "WHERE pb_vault_path IS NOT NULL ORDER BY captured_ts ASC"
+                ).fetchall()
+            ]
     finally:
         con.close()
 
     rows_on_disk = []
     rows_min_fid = []
-    for fid, cts, pb_p in all_rows:
+    n_torn_excluded = 0
+    for fid, cts, pb_p, fsplit in all_rows:
         p = Path(pb_p) if Path(pb_p).is_absolute() else (ROOT / pb_p)
         if not p.exists():
+            continue
+        if int(fsplit or 0) != 0:
+            if int(fid) >= int(min_frame_id):
+                n_torn_excluded += 1
             continue
         rows_on_disk.append((int(fid), int(cts)))
         if int(fid) >= int(min_frame_id):
@@ -144,6 +160,7 @@ def evaluate_readiness(
         "audit_db": str(audit_db),
         "n_frames_on_disk": len(rows_on_disk),
         "n_frames_ge_min_fid": len(rows_min_fid),
+        "n_torn_frames_excluded": n_torn_excluded,
         "min_frame_id": min_frame_id,
         "span_hours": round(span_hours, 2),
         "span_days": round(span_days, 2),
@@ -186,8 +203,9 @@ def main() -> int:
             print(f"  Error: {res['error']}")
             return 1
         print(
-            f"  Vault: {res['n_frames_on_disk']} frames on disk "
-            f"({res['n_frames_ge_min_fid']} with frame_id>={res['min_frame_id']}), "
+            f"  Vault: {res['n_frames_on_disk']} clean frames on disk "
+            f"({res['n_frames_ge_min_fid']} with frame_id>={res['min_frame_id']}, "
+            f"{res.get('n_torn_frames_excluded', 0)} torn frame_split!=0 excluded), "
             f"span={res['span_days']}d ({res['span_hours']}h) [{res['first_ts_berlin']} .. {res['last_ts_berlin']}]"
         )
         print(f"  OB40 files: {res['ob40_files']} | Free disk: {res['free_disk_gib']} GiB")

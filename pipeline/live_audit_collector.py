@@ -47,6 +47,7 @@ DEFAULT_ROLLING_CAP_BYTES = 12 * 1024 * 1024 * 1024  # 12 GB (supports 7-day Gat
 DEFAULT_PINNED_CAP_BYTES = 1 * 1024 * 1024 * 1024   # 1 GB
 DEFAULT_EDGE_TIMEOUT_SEC = 180.0
 DEFAULT_SETTLE_GRACE_SEC = 30 * 60
+DEFAULT_SETTLE_RECHECK_WINDOW_SEC = 2 * 3600
 DEFAULT_T2_NEAR_ARR_WINDOW_MIN = 45.0
 DEFAULT_T1_POST_ARR_LAG_SEC = 120
 
@@ -1670,18 +1671,28 @@ def settle_pending_outcomes(
     t1_lag_sec: int = DEFAULT_T1_POST_ARR_LAG_SEC,
     t2_window_min: float = DEFAULT_T2_NEAR_ARR_WINDOW_MIN,
     settle_grace_sec: int = DEFAULT_SETTLE_GRACE_SEC,
+    recheck_window_sec: int = DEFAULT_SETTLE_RECHECK_WINDOW_SEC,
 ) -> dict[str, int]:
     """Settle eligible leg and itinerary snapshots into the 4-tier tables."""
-    # Group all observations by (service_date, raw_trip_id, alight_gtfs_seq) for lookup
+    recheck_cutoff_ts = int(now_ts) - int(recheck_window_sec)
+    # Re-scan unsettled rows plus only recently settled T2/T4 rows still inside recheck_window_sec
     pending_legs = conn.execute(
         """
-        SELECT l.*, q.sampling_stratum, q.ht_weight
+        SELECT l.*, q.sampling_stratum, q.ht_weight,
+               s.tier AS prev_tier,
+               s.truth_source AS prev_truth_source,
+               s.realized_arr_delay_min AS prev_arr_delay_min,
+               s.realized_dep_delay_min AS prev_dep_delay_min,
+               s.realized_canceled AS prev_canceled,
+               s.t2_staleness_min AS prev_t2_staleness_min
         FROM leg_snapshots l
         JOIN tracked_queries q ON q.query_id = l.query_id
         LEFT JOIN settled_leg_outcomes s ON s.leg_snap_id = l.leg_snap_id
-        WHERE s.leg_snap_id IS NULL OR s.tier IN ('T2_LAST_SEEN_NEAR_ARR', 'T4_RIGHT_CENSORED_MISSING')
+        WHERE s.leg_snap_id IS NULL
+           OR (s.tier IN ('T2_LAST_SEEN_NEAR_ARR', 'T4_RIGHT_CENSORED_MISSING') AND s.settled_ts >= ?)
         ORDER BY l.observed_ts ASC, l.leg_snap_id ASC
-        """
+        """,
+        (recheck_cutoff_ts,),
     ).fetchall()
 
     obs_cache: dict[tuple[str, str, int | None], list[sqlite3.Row]] = {}
@@ -1720,6 +1731,17 @@ def settle_pending_outcomes(
         if res is None:
             continue
 
+        # Freeze settled_ts on unchanged T2/T4 re-scans so rows age out cleanly after recheck_window_sec
+        if leg["prev_tier"] is not None and (
+            str(leg["prev_tier"]) == str(res["tier"])
+            and str(leg["prev_truth_source"]) == str(res["truth_source"])
+            and leg["prev_arr_delay_min"] == res["realized_arr_delay_min"]
+            and leg["prev_dep_delay_min"] == res["realized_dep_delay_min"]
+            and int(leg["prev_canceled"] or 0) == int(res["realized_canceled"])
+            and leg["prev_t2_staleness_min"] == res["t2_staleness_min"]
+        ):
+            continue
+
         schema.upsert_settled_leg_outcome(
             conn,
             {
@@ -1756,12 +1778,22 @@ def settle_pending_outcomes(
     # Settle tracked itineraries (Plan A + realized Plan B feasibility & arrival)
     itins = conn.execute(
         """
-        SELECT ti.*, q.sampling_stratum, q.ht_weight
+        SELECT ti.*, q.sampling_stratum, q.ht_weight,
+               sio.tier AS prev_tier,
+               sio.truth_source AS prev_truth_source,
+               sio.realized_arr_min AS prev_arr_min,
+               sio.realized_delay_min AS prev_delay_min,
+               sio.realized_canceled AS prev_canceled,
+               sio.missed_transfer_idx AS prev_missed_idx,
+               sio.plan_b_feasible AS prev_plan_b_feasible,
+               sio.t2_staleness_min AS prev_t2_staleness_min
         FROM tracked_itineraries ti
         JOIN tracked_queries q ON q.query_id = ti.query_id
         LEFT JOIN settled_itinerary_outcomes sio ON sio.itinerary_key = ti.itinerary_key
-        WHERE sio.itinerary_key IS NULL OR sio.tier IN ('T2_LAST_SEEN_NEAR_ARR', 'T4_RIGHT_CENSORED_MISSING')
-        """
+        WHERE sio.itinerary_key IS NULL
+           OR (sio.tier IN ('T2_LAST_SEEN_NEAR_ARR', 'T4_RIGHT_CENSORED_MISSING') AND sio.settled_ts >= ?)
+        """,
+        (recheck_cutoff_ts,),
     ).fetchall()
 
     settled_itins = 0
@@ -1794,7 +1826,13 @@ def settle_pending_outcomes(
             """,
             (int(snap["itin_snap_id"]),),
         ).fetchall()
-        if not leg_outcomes:
+        expected_legs = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM leg_snapshots WHERE itin_snap_id = ?",
+                (int(snap["itin_snap_id"]),),
+            ).fetchone()[0]
+        )
+        if not leg_outcomes or len(leg_outcomes) < expected_legs:
             continue
 
         tiers = [str(x["tier"]) for x in leg_outcomes]
@@ -1883,6 +1921,19 @@ def settle_pending_outcomes(
                 itin_tier = "T1_SETTLED_POST_ARR"
                 t2_stale = 0.0
             src = str(last_l["truth_source"])
+
+        plan_b_feasible_db = int(plan_b_feasible) if plan_b_feasible is not None else None
+        if ti["prev_tier"] is not None and (
+            str(ti["prev_tier"]) == str(itin_tier)
+            and str(ti["prev_truth_source"]) == str(src)
+            and ti["prev_arr_min"] == real_arr
+            and ti["prev_delay_min"] == real_delay
+            and int(ti["prev_canceled"] or 0) == (1 if any_cancel else 0)
+            and ti["prev_missed_idx"] == missed_idx
+            and ti["prev_plan_b_feasible"] == plan_b_feasible_db
+            and ti["prev_t2_staleness_min"] == t2_stale
+        ):
+            continue
 
         schema.upsert_settled_itinerary_outcome(
             conn,

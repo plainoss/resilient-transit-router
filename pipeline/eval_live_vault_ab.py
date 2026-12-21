@@ -216,6 +216,7 @@ def _prepare_vault_and_gt(
     try:
         cols = {str(c[1]) for c in con.execute("PRAGMA table_info(frames)").fetchall()}
         has_ob_col = "ob_vault_path" in cols
+        split_filter = "AND COALESCE(frame_split, 0) = 0" if "frame_split" in cols else ""
         sql_cols = (
             "frame_id, captured_ts, service_date, feed_timestamp, pb_vault_path, ob_vault_path"
             if has_ob_col
@@ -226,6 +227,7 @@ def _prepare_vault_and_gt(
             SELECT {sql_cols}
             FROM frames
             WHERE pb_vault_path IS NOT NULL
+              {split_filter}
             ORDER BY captured_ts ASC
             """
         ).fetchall()

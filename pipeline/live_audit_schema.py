@@ -270,6 +270,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_leg_snap_frame ON leg_snapshots(frame_id, trip_id);
         CREATE INDEX IF NOT EXISTS idx_leg_snap_trip ON leg_snapshots(service_date, raw_trip_id, observed_ts);
+        CREATE INDEX IF NOT EXISTS idx_leg_snap_trip_alight ON leg_snapshots(service_date, raw_trip_id, alight_gtfs_seq, observed_ts);
+        CREATE INDEX IF NOT EXISTS idx_leg_snap_trip_to_null ON leg_snapshots(service_date, raw_trip_id, to_id, observed_ts) WHERE alight_gtfs_seq IS NULL;
         CREATE INDEX IF NOT EXISTS idx_leg_snap_itin ON leg_snapshots(itin_snap_id);
 
         CREATE TABLE IF NOT EXISTS transfer_snapshots (
