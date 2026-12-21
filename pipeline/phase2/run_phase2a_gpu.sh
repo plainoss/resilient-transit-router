@@ -127,9 +127,16 @@ run_arm() {
     --device cuda \
     --cache-dir "${WORK}/data/processed/gnn_cache_v2" \
     --epochs "${epochs}" \
+    --eval-snaps-per-batch 8 \
     --export-onnx \
     --out-json "${OUT_DIR}/${arm}_${AGG_MODE}.json" \
     2>&1 | tee "${LOG_DIR}/${arm}_${AGG_MODE}.log"
+  local onnx_file="${OUT_DIR}/${arm}_${AGG_MODE}.onnx"
+  if [ -f "pipeline/ci/check_onnx_safety.py" ] && [ -f "${onnx_file}" ]; then
+    echo "[arm:${arm}] Running pipeline/ci/check_onnx_safety.py on ${onnx_file}..."
+    "$PY_BIN" pipeline/ci/check_onnx_safety.py "${onnx_file}" 2>&1 | tee -a "${LOG_DIR}/${arm}_${AGG_MODE}.log"
+  fi
+  "$PY_BIN" -c "import torch; torch.cuda.empty_cache() if torch.cuda.is_available() else None" || true
   check_budget "after_${arm}"
 }
 
