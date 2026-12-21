@@ -6,10 +6,13 @@
 
 #if NIGIRI_GATEWAY_WITH_NIGIRI
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <string>
 
+#include "nigiri/routing/mc_criteria.h"
 #include "nigiri/routing/one_to_all.h"
 #include "nigiri/routing/query.h"
 #include "nigiri/routing/raptor/bmrap.h"
@@ -42,7 +45,8 @@ struct NigiriSignatureCheck {
   static constexpr OneToAllBackwardFn kVerifyOneToAll =
       &nigiri::routing::one_to_all<nigiri::direction::kBackward>;
   static constexpr BmrapSearchFn kVerifyBmrap =
-      &nigiri::routing::bmrap_search<void, nigiri::routing::raptor_state>;
+      &nigiri::routing::bmrap_search<nigiri::routing::mc_criteria<>,
+                                      nigiri::routing::raptor_state>;
 };
 
 static_assert(NigiriSignatureCheck::kVerifyOneToAll != nullptr);
@@ -61,21 +65,23 @@ CorridorEnvelope build_corridor_envelope_from_nigiri(
   CorridorEnvelope env;
 
   nigiri::routing::query q;
-  q.start_time_ = nigiri::interval<nigiri::unixtime_t>{
-      deadline_tp - std::chrono::hours{12}, deadline_tp};
+  q.start_time_ = deadline_tp;
+  q.max_travel_time_ = std::chrono::hours{12};
   q.start_.emplace_back(dest_loc, nigiri::duration_t{0}, 0U);
   q.max_transfers_ = max_transfers;
 
   auto const state =
       nigiri::routing::one_to_all<nigiri::direction::kBackward>(tt, rtt, std::move(q));
 
-  for (auto loc_idx = nigiri::location_idx_t{0}; loc_idx < tt.n_locations(); ++loc_idx) {
+  for (auto loc_idx = nigiri::location_idx_t{0};
+       nigiri::to_idx(loc_idx) < tt.n_locations(); ++loc_idx) {
     auto const fastest = nigiri::routing::get_fastest_one_to_all_offsets(
         tt, state, nigiri::direction::kBackward, loc_idx, deadline_tp, max_transfers);
     if (fastest.k_ != std::numeric_limits<std::uint8_t>::max()) {
       auto const id = std::string(tt.locations_.ids_[loc_idx].view());
-      auto const remaining_sec =
-          static_cast<std::int32_t>(std::max<std::int64_t>(0, fastest.duration_ * 60LL));
+      // Backward one_to_all duration_ is <= 0 (end_time - start_time).
+      auto const remaining_sec = static_cast<std::int32_t>(
+          std::max<std::int64_t>(0, -static_cast<std::int64_t>(fastest.duration_) * 60LL));
       auto const min_transfers =
           fastest.k_ > 0 ? static_cast<std::uint8_t>(fastest.k_ - 1) : std::uint8_t{0};
       env.set_bound(id, remaining_sec, min_transfers);

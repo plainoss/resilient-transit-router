@@ -20,7 +20,8 @@ struct ResolvedStopTime {
   double dep_delay_sec_real{0.0};
   bool is_canceled{false};
   bool used_subminute{false};
-  bool clamped{false};
+  bool arr_clamped{false};
+  bool dep_clamped{false};
 };
 
 }  // namespace
@@ -413,7 +414,8 @@ MeatResult run_backward_meat_dp(std::vector<TimeExpandedTrip> const& trips,
           .dep_delay_sec_real = dep_delay_real,
           .is_canceled = canceled,
           .used_subminute = submin,
-          .clamped = arr_prop.was_clamped || dep_prop.was_clamped,
+          .arr_clamped = arr_prop.was_clamped,
+          .dep_clamped = dep_prop.was_clamped,
       };
 
       nodes.push_back(StateNode{ti, si, arr_prop.effective_epoch_sec});
@@ -561,13 +563,18 @@ MeatResult run_backward_meat_dp(std::vector<TimeExpandedTrip> const& trips,
                   st.arr_track, target_st.dep_track, cfg.default_min_transfer_sec);
             }
 
-            // Exact sub-minute slack in seconds (preserves REAL OpenBoards delay).
+            // Exact sub-minute slack in seconds (preserves REAL OpenBoards delay)
+            // while respecting monotonic clamping floor when clamped.
             double const effective_dep_real =
-                static_cast<double>(target_st.sched_dep_epoch_sec) +
-                target_rstop.dep_delay_sec_real;
+                target_rstop.dep_clamped
+                    ? static_cast<double>(target_rstop.dep_epoch_sec)
+                    : static_cast<double>(target_st.sched_dep_epoch_sec) +
+                          target_rstop.dep_delay_sec_real;
             double const effective_arr_real =
-                static_cast<double>(st.sched_arr_epoch_sec) +
-                rstop.arr_delay_sec_real;
+                rstop.arr_clamped
+                    ? static_cast<double>(rstop.arr_epoch_sec)
+                    : static_cast<double>(st.sched_arr_epoch_sec) +
+                          rstop.arr_delay_sec_real;
             double const slack_sec =
                 effective_dep_real - effective_arr_real -
                 static_cast<double>(eff_min_sec);
@@ -615,12 +622,17 @@ MeatResult run_backward_meat_dp(std::vector<TimeExpandedTrip> const& trips,
             });
           }
 
+          // Snapshot baseline stay-on-trip / unreachable fallback before the
+          // candidate loop so c2's miss branch never reads c1's mutated `best`.
+          double const baseline_miss_arr = best.expected_arr_epoch_sec;
+          std::string const baseline_fallback_trip = best.next_trip_uid;
+
           // Evaluate each transfer candidate using the best safe fallback
           // *other than itself* on miss:
           // E[T] = p_catch * E[T_target] + (1 - p_catch) * E[T_fallback_other]
           for (auto const& c : cands) {
-            double miss_arr = best.expected_arr_epoch_sec;
-            std::string fallback_for_c = best.next_trip_uid;
+            double miss_arr = baseline_miss_arr;
+            std::string fallback_for_c = baseline_fallback_trip;
 
             // Prefer high-confidence (p_catch >= 0.85) alternative trip.
             double safe_other_arr = unreachable_val;

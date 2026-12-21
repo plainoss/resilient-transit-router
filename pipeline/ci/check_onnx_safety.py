@@ -64,6 +64,7 @@ class ParsedAttr:
     name: str
     s: Optional[str] = None
     i: Optional[int] = None
+    graphs: Tuple["ParsedGraph", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,7 +98,7 @@ def _read_varint(buf: memoryview, pos: int, end: int) -> Tuple[int, int]:
         if (b & 0x80) == 0:
             return val, pos
         shift += 7
-        if shift > 70:
+        if shift > 63:
             raise ValueError("varint too long")
     raise ValueError("truncated varint")
 
@@ -142,6 +143,7 @@ def _parse_attr_pb(view: memoryview) -> ParsedAttr:
     name = ""
     s_val: Optional[str] = None
     i_val: Optional[int] = None
+    subgraphs: List[ParsedGraph] = []
     for fnum, wtype, val in _iter_fields(view):
         if fnum == 1 and wtype == 2:
             name = _decode_str(val)  # type: ignore[arg-type]
@@ -149,7 +151,11 @@ def _parse_attr_pb(view: memoryview) -> ParsedAttr:
             i_val = int(val)  # type: ignore[arg-type]
         elif fnum == 4 and wtype == 2:  # bytes s
             s_val = _decode_str(val)  # type: ignore[arg-type]
-    return ParsedAttr(name=name, s=s_val, i=i_val)
+        elif fnum == 5 and wtype == 2:  # GraphProto g
+            subgraphs.append(_parse_graph_pb(val))  # type: ignore[arg-type]
+        elif fnum == 10 and wtype == 2:  # repeated GraphProto graphs
+            subgraphs.append(_parse_graph_pb(val))  # type: ignore[arg-type]
+    return ParsedAttr(name=name, s=s_val, i=i_val, graphs=tuple(subgraphs))
 
 
 def _parse_node_pb(view: memoryview) -> ParsedNode:
@@ -208,17 +214,7 @@ def _parse_value_info_pb(view: memoryview) -> Tuple[str, int]:
     return name, elem_type
 
 
-def parse_onnx_pure_python(path: Path) -> ParsedGraph:
-    raw = path.read_bytes()
-    mv = memoryview(raw)
-    graph_view: Optional[memoryview] = None
-    for fnum, wtype, val in _iter_fields(mv):
-        if fnum == 7 and wtype == 2:
-            graph_view = val  # type: ignore[assignment]
-            break
-    if graph_view is None:
-        raise ValueError(f"{path}: missing ModelProto.graph (field 7)")
-
+def _parse_graph_pb(graph_view: memoryview) -> ParsedGraph:
     nodes: List[ParsedNode] = []
     tensor_types: List[Tuple[str, str, int]] = []
     for fnum, wtype, val in _iter_fields(graph_view):
@@ -240,21 +236,37 @@ def parse_onnx_pure_python(path: Path) -> ParsedGraph:
     return ParsedGraph(nodes=tuple(nodes), tensor_types=tuple(tensor_types))
 
 
-def parse_onnx_with_library(path: Path) -> ParsedGraph:
-    import onnx  # type: ignore
+def parse_onnx_pure_python(path: Path) -> ParsedGraph:
+    raw = path.read_bytes()
+    mv = memoryview(raw)
+    graph_view: Optional[memoryview] = None
+    for fnum, wtype, val in _iter_fields(mv):
+        if fnum == 7 and wtype == 2:
+            graph_view = val  # type: ignore[assignment]
+            break
+    if graph_view is None:
+        raise ValueError(f"{path}: missing ModelProto.graph (field 7)")
+    return _parse_graph_pb(graph_view)
 
-    model = onnx.load(str(path), load_external_data=False)
-    g = model.graph
+
+def _parse_onnx_graph_lib(g: object) -> ParsedGraph:
     nodes: List[ParsedNode] = []
-    for n in g.node:
-        attrs = tuple(
-            ParsedAttr(
-                name=a.name,
-                s=a.s.decode("utf-8", errors="replace") if a.HasField("s") else None,
-                i=int(a.i) if a.HasField("i") else None,
+    for n in g.node:  # type: ignore[attr-defined]
+        attrs = []
+        for a in n.attribute:
+            subgraphs = []
+            if a.HasField("g"):
+                subgraphs.append(_parse_onnx_graph_lib(a.g))
+            for sg in a.graphs:
+                subgraphs.append(_parse_onnx_graph_lib(sg))
+            attrs.append(
+                ParsedAttr(
+                    name=a.name,
+                    s=a.s.decode("utf-8", errors="replace") if a.HasField("s") else None,
+                    i=int(a.i) if a.HasField("i") else None,
+                    graphs=tuple(subgraphs),
+                )
             )
-            for a in n.attribute
-        )
         nodes.append(
             ParsedNode(
                 name=n.name,
@@ -262,22 +274,29 @@ def parse_onnx_with_library(path: Path) -> ParsedGraph:
                 domain=n.domain,
                 inputs=tuple(n.input),
                 outputs=tuple(n.output),
-                attrs=attrs,
+                attrs=tuple(attrs),
             )
         )
     tensor_types: List[Tuple[str, str, int]] = []
-    for t in g.initializer:
+    for t in g.initializer:  # type: ignore[attr-defined]
         tensor_types.append(("initializer", t.name, int(t.data_type)))
     for section, coll in (
-        ("input", g.input),
-        ("output", g.output),
-        ("value_info", g.value_info),
+        ("input", g.input),  # type: ignore[attr-defined]
+        ("output", g.output),  # type: ignore[attr-defined]
+        ("value_info", g.value_info),  # type: ignore[attr-defined]
     ):
         for vi in coll:
             tt = vi.type.tensor_type
             if tt and tt.elem_type:
                 tensor_types.append((section, vi.name, int(tt.elem_type)))
     return ParsedGraph(nodes=tuple(nodes), tensor_types=tuple(tensor_types))
+
+
+def parse_onnx_with_library(path: Path) -> ParsedGraph:
+    import onnx  # type: ignore
+
+    model = onnx.load(str(path), load_external_data=False)
+    return _parse_onnx_graph_lib(model.graph)
 
 
 def load_graph(path: Path) -> Tuple[ParsedGraph, str]:
@@ -362,6 +381,11 @@ def check_graph(model_label: str, graph: ParsedGraph) -> List[Violation]:
                         detail=f"{node.op_type} consumes BFLOAT16 tensor(s): {', '.join(hit_inputs[:4])}",
                     )
                 )
+
+        # Recurse into control-flow subgraphs (If / Loop / Scan).
+        for attr in node.attrs:
+            for sg in attr.graphs:
+                violations.extend(check_graph(f"{model_label}::{node_label}.{attr.name}", sg))
 
     return violations
 

@@ -32,10 +32,13 @@ FORBIDDEN_PATH_TOKENS = (
     "commercial_gated",
     ".env",
     "r2_private",
-    "silver/",
-    "bronze/",
+    "silver",
+    "bronze",
     "raw_archive",
 )
+
+TEXT_SANITIZE_SUFFIXES = frozenset({".json", ".csv", ".txt", ".md"})
+TEXT_SANITIZE_MAX_BYTES = 16 * 1024 * 1024  # 16 MiB cap for content scanning
 
 FORBIDDEN_CONTENT_PATTERNS = (
     re.compile(r"/Users/[^\s\"']+"),
@@ -167,14 +170,26 @@ DELFI e.V., Deutsche Bahn AG, Bahn-Vorhersage, Trainline, DWD, and
 def collect_bundle_files(input_dir: Path) -> List[Path]:
     if not input_dir.exists():
         raise FileNotFoundError(f"input directory does not exist: {input_dir}")
+    resolved_root = input_dir.resolve()
     selected: List[Path] = []
     allowed_suffixes = {".rtrm", ".json", ".onnx", ".parquet", ".csv", ".txt"}
     for p in sorted(input_dir.rglob("*")):
+        if p.is_symlink():
+            raise ValueError(f"refusing to bundle symlink: {p.relative_to(input_dir).as_posix()}")
         if not p.is_file():
             continue
         rel = p.relative_to(input_dir).as_posix()
         validate_candidate_path(rel)
+        resolved = p.resolve()
+        if not resolved.is_relative_to(resolved_root):
+            raise ValueError(f"refusing to bundle file escaping input_dir: {rel}")
+        validate_candidate_path(resolved.relative_to(resolved_root).as_posix())
         if p.suffix.lower() in allowed_suffixes:
+            if (
+                p.suffix.lower() in TEXT_SANITIZE_SUFFIXES
+                and p.stat().st_size <= TEXT_SANITIZE_MAX_BYTES
+            ):
+                sanitize_check_text(rel, p.read_text(encoding="utf-8", errors="replace"))
             selected.append(p)
     return selected
 

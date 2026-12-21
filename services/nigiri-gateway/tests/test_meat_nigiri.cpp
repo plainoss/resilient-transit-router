@@ -249,12 +249,113 @@ static void test_corridor_pruning_preserves_optimal_value() {
   REQUIRE(pruned.stats.states_evaluated < full.stats.states_evaluated);
 }
 
+static void test_clamped_stop_slack_respects_monotonic_floor() {
+  // T_CLAMP arrives at ORIGIN at 1000 -> dep 1000, then arrives at HUB sched=900
+  // with raw_delay_sec=-60 -> monotonic floor clamps arr_epoch_sec to 1000!
+  // T_NEXT departs HUB at sched=1300 -> eff_min=240 -> slack MUST be 60s
+  // (using clamped 1000), NOT 220s (using raw 900 - 60 = 840).
+  TimeExpandedTrip tClamp{
+      .trip_uid = "T_CLAMP",
+      .route_short = "ICE 50",
+      .stops = {
+          {0, "ORIGIN", "", "1", 1000, 1000, false},
+          {1, "HUB", "2", "2", 900, 900, false},
+      },
+  };
+  TimeExpandedTrip tNext{
+      .trip_uid = "T_NEXT",
+      .route_short = "RE 60",
+      .stops = {
+          {0, "HUB", "3", "3", 1300, 1300, false},
+          {1, "DEST", "1", "1", 2000, 2000, false},
+      },
+  };
+  SubMinuteDelayOverlay delays;
+  delays.set_entry(
+      DelayOverlayKey{"T_CLAMP", 1, DelayEventType::kArr},
+      DelayOverlayEntry{.delay_sec = -60, .source = DelaySource::kGtfsRt});
+  TransferOverrideTable ov;
+  CorridorEnvelope env;
+  MeatConfig cfg;
+  cfg.destination_station_id = "DEST";
+  cfg.deadline_epoch_sec = 3000;
+  cfg.default_min_transfer_sec = 240;
+
+  auto const res = run_backward_meat_dp({tClamp, tNext}, ov, delays, env, cfg);
+  auto const p = res.lookup("T_CLAMP", 1, 0);
+  REQUIRE(p.has_value());
+  REQUIRE(p->action == MeatActionKind::kTransfer);
+  REQUIRE(std::fabs(p->slack_sec - 60.0) < 1e-6);
+  REQUIRE(res.stats.clamped_propagations >= 1);
+}
+
+static void test_multi_candidate_fallback_independence() {
+  // At HUB (arr=1000, default min=240):
+  //   C1 departs 1250 -> slack 10s, arrives 1300 (risky, p_catch ~0.528)
+  //   C2 departs 1300 -> slack 60s, arrives 1350 (moderate, p_catch ~0.661)
+  //   C3 departs 1600 -> slack 360s, arrives 2000 (safe, p_catch ~0.982)
+  // C2's miss branch MUST use safe fallback C3 (2000), NOT C1's mutated `best`
+  // expected arrival (~1630). Verify C1's fallback is C3 and expected arrival
+  // matches analytical p_catch * arr_c1 + (1 - p_catch) * 2000.
+  TimeExpandedTrip tIn{
+      .trip_uid = "T_IN",
+      .route_short = "ICE 10",
+      .stops = {
+          {0, "ORIGIN", "", "1", 0, 0, false},
+          {1, "HUB", "1", "1", 1000, 1000, false},
+      },
+  };
+  TimeExpandedTrip c1{
+      .trip_uid = "C1",
+      .route_short = "RE 1",
+      .stops = {
+          {0, "HUB", "2", "2", 1250, 1250, false},
+          {1, "DEST", "1", "1", 1300, 1300, false},
+      },
+  };
+  TimeExpandedTrip c2{
+      .trip_uid = "C2",
+      .route_short = "RE 2",
+      .stops = {
+          {0, "HUB", "3", "3", 1300, 1300, false},
+          {1, "DEST", "1", "1", 1350, 1350, false},
+      },
+  };
+  TimeExpandedTrip c3{
+      .trip_uid = "C3",
+      .route_short = "RE 3",
+      .stops = {
+          {0, "HUB", "4", "4", 1600, 1600, false},
+          {1, "DEST", "1", "1", 2000, 2000, false},
+      },
+  };
+  TransferOverrideTable ov;
+  SubMinuteDelayOverlay delays;
+  CorridorEnvelope env;
+  MeatConfig cfg;
+  cfg.destination_station_id = "DEST";
+  cfg.deadline_epoch_sec = 2500;
+  cfg.default_min_transfer_sec = 240;
+
+  auto const res = run_backward_meat_dp({tIn, c1, c2, c3}, ov, delays, env, cfg);
+  auto const p = res.lookup("T_IN", 1, 0);
+  REQUIRE(p.has_value());
+  REQUIRE(p->action == MeatActionKind::kTransfer);
+  REQUIRE(p->fallback_trip_uid == "C3");
+  // Analytical check for winning candidate using fallback C3 = 2000
+  double const target_arr = (p->next_trip_uid == "C1") ? 1300.0 : (p->next_trip_uid == "C2") ? 1350.0 : 2000.0;
+  double const expected = p->p_catch_primary * target_arr + (1.0 - p->p_catch_primary) * 2000.0;
+  REQUIRE(std::fabs(p->expected_arr_epoch_sec - expected) < 1e-3);
+}
+
 int main() {
   test_transfer_override_precedence();
   test_clamped_monotonic_delay_propagation();
   test_subminute_delay_and_openboards_real_affect_p_catch();
   test_backward_meat_dp_systemanschluss_and_canceled_trip();
   test_corridor_pruning_preserves_optimal_value();
+  test_clamped_stop_slack_respects_monotonic_floor();
+  test_multi_candidate_fallback_independence();
   std::cout << "All meat_nigiri DP tests PASSED\n";
   return 0;
 }
