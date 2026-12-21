@@ -28,7 +28,16 @@ from typing import Any
 
 import pyarrow.parquet as pq
 
-from .archiver import BronzeWriter, SilverDeltaEncoder, decompress_zst, sha256_hex
+from .archiver import (
+    DEFAULT_SILVER_ZSTD_LEVEL,
+    DEFAULT_ZSTD_LEVEL,
+    BronzeWriter,
+    SilverDeltaEncoder,
+    _parse_zstd_level_arg,
+    decompress_zst,
+    sha256_hex,
+    validate_zstd_level,
+)
 from .pb_decoder import STOP_REL_NO_DATA, decode_feed_message
 from .schema import (
     COMMERCIAL_GATED_TAG,
@@ -309,8 +318,12 @@ def run_backfill_verify(
     keep_out: bool = False,
     dry_run: bool = False,
     spread_sample: bool = True,
+    zstd_level: int = DEFAULT_ZSTD_LEVEL,
+    silver_zstd_level: int = DEFAULT_SILVER_ZSTD_LEVEL,
 ) -> dict[str, Any]:
     """Run bounded backfill and parity verification strictly read-only against `eval_audit.sqlite`."""
+    bronze_zstd = validate_zstd_level(zstd_level)
+    silver_zstd = validate_zstd_level(silver_zstd_level)
     resolved_root = repo_root or (db_path.parents[2] if len(db_path.parents) >= 3 else REPO_ROOT)
     created_tmp = out_dir is None
     work_dir = Path(out_dir) if out_dir is not None else Path(tempfile.mkdtemp(prefix="rtr_p1a_verify_"))
@@ -338,8 +351,8 @@ def run_backfill_verify(
             rows = [all_rows[int(round(i * step))] for i in range(limit)]
         else:
             rows = all_rows[-limit:]
-        bronze = BronzeWriter(work_dir, zstd_level=3, dry_run=dry_run)
-        silver = SilverDeltaEncoder(work_dir, zstd_level=3, dry_run=dry_run)
+        bronze = BronzeWriter(work_dir, zstd_level=bronze_zstd, dry_run=dry_run)
+        silver = SilverDeltaEncoder(work_dir, zstd_level=silver_zstd, dry_run=dry_run)
 
         pb_checked = 0
         pb_matched = 0
@@ -445,6 +458,8 @@ def run_backfill_verify(
             ),
             "avg_pb_zst_mb": round(avg_pb_zst / (1024 * 1024), 3),
             "avg_ob_zst_mb": round(avg_ob_zst / (1024 * 1024), 4),
+            "bronze_zstd_level": bronze_zstd,
+            "silver_zstd_level": silver_zstd,
             "projected_r2_gb_per_day": round(projected_gb_day, 3),
             "projected_bronze_gb_per_day": round(projected_bronze_bytes_day / (1024 ** 3), 3),
             "projected_silver_gb_per_day": round(projected_silver_bytes_day / (1024 ** 3), 3),
@@ -470,6 +485,8 @@ def main() -> int:
     p.add_argument("--db", type=Path, default=DEFAULT_EVAL_DB)
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES)
+    p.add_argument("--zstd-level", type=_parse_zstd_level_arg, default=DEFAULT_ZSTD_LEVEL)
+    p.add_argument("--no-spread", action="store_true", help="Sample consecutive recent frames instead of spread-sampling")
     p.add_argument("--no-ob", action="store_true")
     p.add_argument("--keep-out", action="store_true")
     p.add_argument("--dry-run", action="store_true")
@@ -481,6 +498,8 @@ def main() -> int:
         include_ob=not args.no_ob,
         keep_out=args.keep_out,
         dry_run=args.dry_run,
+        spread_sample=not args.no_spread,
+        zstd_level=args.zstd_level,
     )
     print(json.dumps(report, indent=2))
     return 0 if report["all_checks_passed"] else 1
