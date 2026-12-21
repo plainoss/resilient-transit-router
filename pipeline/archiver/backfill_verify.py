@@ -33,6 +33,7 @@ from .archiver import (
     DEFAULT_ZSTD_LEVEL,
     BronzeWriter,
     SilverDeltaEncoder,
+    _parse_zstd_level_arg,
     decompress_zst,
     sha256_hex,
     validate_zstd_level,
@@ -484,7 +485,7 @@ def main() -> int:
     p.add_argument("--db", type=Path, default=DEFAULT_EVAL_DB)
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES)
-    p.add_argument("--zstd-level", type=int, default=DEFAULT_ZSTD_LEVEL)
+    p.add_argument("--zstd-level", type=_parse_zstd_level_arg, default=DEFAULT_ZSTD_LEVEL)
     p.add_argument("--no-spread", action="store_true", help="Sample consecutive recent frames instead of spread-sampling")
     p.add_argument("--no-ob", action="store_true")
     p.add_argument("--keep-out", action="store_true")

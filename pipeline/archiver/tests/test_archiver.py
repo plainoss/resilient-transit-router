@@ -497,7 +497,7 @@ def test_default_zstd_level_9_and_silver_stays_3(
     assert cfg_cli.silver_zstd_level == 3
 
 
-@pytest.mark.parametrize("bad_level", [0, -1, 20, 99, True, "abc"])
+@pytest.mark.parametrize("bad_level", [0, -1, 20, 99, True, False, 3.5, 9.0, "3.5", "", "abc"])
 def test_invalid_zstd_level_rejected(bad_level: object, tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         validate_zstd_level(bad_level)  # type: ignore[arg-type]
@@ -746,4 +746,224 @@ def test_shadow_once_openboards_url_uses_timeout_and_isolates_payload(
     assert summary_304["reason"] == "not_modified_304"
     assert summary_304["silver_rows_seen"] == 0
     assert summary_304["silver_files_written"] == []
+
+
+@pytest.mark.parametrize("bad_timeout", [0.0, -1.0, float("nan"), float("inf"), float("-inf"), True])
+def test_invalid_timeout_rejects_nan_inf_and_nonpositive(bad_timeout: float, tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        ArchiverConfig(out_dir=tmp_path, http_timeout_sec=bad_timeout)
+    with pytest.raises(ValueError):
+        compress_zst(b"abc", level=9, timeout_sec=bad_timeout)
+    with pytest.raises(ValueError):
+        decompress_zst(b"abc", timeout_sec=bad_timeout)
+
+
+def test_compress_zst_pyarrow_fallback_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pipeline.archiver.archiver as arch_mod
+
+    monkeypatch.setattr(arch_mod, "_zstd", None)
+    monkeypatch.setattr(arch_mod.shutil, "which", lambda _name: None)
+
+    payload = b"resilient-transit-router-zstd-fallback-" * 50
+    comp = compress_zst(payload, level=9)
+    assert len(comp) < len(payload)
+    assert decompress_zst(comp) == payload
+
+
+def test_fetch_does_not_mutate_validators_on_write_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import pipeline.archiver.archiver as arch_mod
+
+    url = "https://example.invalid/fail-write.pb"
+    bw = BronzeWriter(tmp_path, zstd_level=9)
+    monkeypatch.setattr(
+        arch_mod.urllib.request,
+        "urlopen",
+        lambda _req, timeout=None: _FakeHttpResponse(
+            b"payload-bytes",
+            headers={"ETag": '"new-etag"', "Last-Modified": "Mon, 21 Dec 2026 15:00:00 GMT"},
+        ),
+    )
+
+    def boom(**_kwargs: object) -> object:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bw, "write_frame", boom)
+    with pytest.raises(OSError, match="disk full"):
+        bw.fetch_and_write_conditional_with_payload(
+            url=url,
+            license_tag="cc_by_4",
+            fmt="pb",
+            captured_ts=1797854400,
+        )
+    st = bw._validators[url]
+    assert st.etag is None
+    assert st.last_modified is None
+    assert st.last_sha256 is None
+
+
+def test_shadow_once_isolates_malformed_pb_invalid_ob_and_fetch_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import urllib.error
+
+    import pipeline.archiver.archiver as arch_mod
+
+    ts = 1797854400
+    pb_url = "https://example.invalid/feed.pb"
+
+    # Case A: malformed PB bytes -> gtfs_rt_decode_error, OpenBoards still writes & flushes
+    dir_a = tmp_path / "case_a"
+    monkeypatch.setattr(
+        arch_mod.urllib.request,
+        "urlopen",
+        lambda _req, timeout=None: _FakeHttpResponse(b"\x0A\x32\x01\x02\x03"),
+    )
+    cfg_a = ArchiverConfig(out_dir=dir_a, gtfs_rt_url=pb_url, upload_r2=False)
+    sum_a = run_shadow_once(cfg_a, openboards_fetcher=lambda: _make_ob_bytes(ts, 2.0), ts_sec=ts)
+    assert any(e.startswith("gtfs_rt_decode_error:") for e in sum_a["errors"])
+    assert sum_a["openboards"]["written"] is True
+    assert sum_a["openboards"]["silver_rows_emitted"] == 1
+    assert len(sum_a["silver_files_written"]) == 1
+    assert "license=commercial_gated" in sum_a["silver_files_written"][0]
+
+    # Case B: invalid OB JSON -> openboards_decode_error, GTFS-RT still writes & flushes
+    dir_b = tmp_path / "case_b"
+    monkeypatch.setattr(
+        arch_mod.urllib.request,
+        "urlopen",
+        lambda _req, timeout=None: _FakeHttpResponse(_make_pb_bytes(ts, 120)),
+    )
+    cfg_b = ArchiverConfig(out_dir=dir_b, gtfs_rt_url=pb_url, upload_r2=False)
+    sum_b = run_shadow_once(cfg_b, openboards_fetcher=lambda: b"{not-valid-json", ts_sec=ts)
+    assert any(e.startswith("openboards_decode_error:") for e in sum_b["errors"])
+    assert sum_b["openboards"]["error"] is not None
+    assert sum_b["written"] is True
+    assert sum_b["silver_rows_emitted"] == 1
+    assert len(sum_b["silver_files_written"]) == 1
+    assert "license=cc_by_4" in sum_b["silver_files_written"][0]
+
+    # Case C: GTFS-RT fetch raises URLError -> OpenBoards still writes & flushes
+    dir_c = tmp_path / "case_c"
+
+    def raise_url_error(_req: object, timeout: float | None = None) -> object:
+        raise urllib.error.URLError("connection reset")
+
+    monkeypatch.setattr(arch_mod.urllib.request, "urlopen", raise_url_error)
+    cfg_c = ArchiverConfig(out_dir=dir_c, gtfs_rt_url=pb_url, upload_r2=False)
+    sum_c = run_shadow_once(cfg_c, openboards_fetcher=lambda: _make_ob_bytes(ts, 3.0), ts_sec=ts)
+    assert any(e.startswith("gtfs_rt_fetch_error:") for e in sum_c["errors"])
+    assert sum_c["reason"] == "error"
+    assert sum_c["openboards"]["written"] is True
+    assert sum_c["openboards"]["silver_rows_emitted"] == 1
+    assert len(sum_c["silver_files_written"]) == 1
+
+
+def test_shadow_loop_dedup_delta_suppression_and_transient_error_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import pipeline.archiver.archiver as arch_mod
+
+    base_ts = 1797854400
+    pb0 = _make_pb_bytes(base_ts, 60)
+    # Identical payload (duplicate_sha256)
+    pb1 = pb0
+    # Different header_timestamp (new sha256) but IDENTICAL delay/time -> Silver delta MUST be 0
+    pb2 = encode_feed_message(
+        DecodedFeed(
+            header_timestamp=base_ts + 600,
+            trip_updates=[
+                TripUpdateRec(
+                    entity_id="e1",
+                    trip_id="t1",
+                    route_id="ICE 512",
+                    start_date="20261221",
+                    stop_time_updates=[
+                        StopTimeUpdateRec(
+                            stop_sequence=1,
+                            stop_id="8000105",
+                            dep_delay_sec=60,
+                            dep_time_sec=base_ts + 60,
+                        ),
+                    ],
+                )
+            ],
+        )
+    )
+    ob0 = _make_ob_bytes(base_ts, 1.0)
+    ob1 = ob0  # exact dup
+    ob2 = _make_ob_bytes(base_ts + 600, 1.0)  # new json sha256, same delay dm=1.0 -> 0 delta rows
+
+    pb_seq = [pb0, pb1, pb2]
+    ob_seq = [ob0, ob1, ob2]
+    idx = {"pb": 0, "ob": 0}
+    monkeypatch.setattr(arch_mod.time, "time", lambda: float(base_ts))
+    monkeypatch.setattr(
+        arch_mod.urllib.request,
+        "urlopen",
+        lambda _req, timeout=None: _FakeHttpResponse(pb_seq[idx["pb"]]),
+    )
+
+    cfg = ArchiverConfig(
+        out_dir=tmp_path,
+        gtfs_rt_url="https://example.invalid/feed.pb",
+        upload_r2=False,
+    )
+    bronze = BronzeWriter(tmp_path, zstd_level=9)
+    silver = SilverDeltaEncoder(tmp_path, zstd_level=3)
+
+    def next_ob() -> bytes:
+        return ob_seq[idx["ob"]]
+
+    s0 = run_shadow_once(cfg, bronze=bronze, silver=silver, openboards_fetcher=next_ob, ts_sec=base_ts)
+    assert s0["written"] is True and s0["silver_rows_emitted"] == 2
+
+    idx["pb"], idx["ob"] = 1, 1
+    s1 = run_shadow_once(cfg, bronze=bronze, silver=silver, openboards_fetcher=next_ob, ts_sec=base_ts + 300)
+    assert s1["reason"] == "duplicate_sha256"
+    assert s1["openboards"]["reason"] == "duplicate_sha256"
+    assert s1["silver_rows_seen"] == 0
+    assert s1["silver_rows_emitted"] == 0
+
+    idx["pb"], idx["ob"] = 2, 2
+    s2 = run_shadow_once(cfg, bronze=bronze, silver=silver, openboards_fetcher=next_ob, ts_sec=base_ts + 600)
+    assert s2["written"] is True
+    assert s2["openboards"]["written"] is True
+    assert s2["silver_rows_seen"] == 2
+    assert s2["silver_rows_emitted"] == 0
+
+    # Transient unexpected exception inside run_shadow_loop must not kill the loop
+    calls = {"n": 0}
+    real_once = arch_mod.run_shadow_once
+
+    def flaky_once(*args: object, **kwargs: object) -> dict[str, object]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient boom")
+        return real_once(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(arch_mod, "run_shadow_once", flaky_once)
+    idx["pb"], idx["ob"] = 1, 1
+    loop_res = run_shadow_loop(
+        cfg,
+        interval_sec=1,
+        max_iterations=2,
+        openboards_fetcher=next_ob,
+        sleep_fn=lambda _s: None,
+    )
+    assert loop_res[0]["mode"] == "shadow_loop_error"
+    assert "transient boom" in loop_res[0]["error"]
+    assert loop_res[1]["mode"] == "shadow_once"
+
+
+def test_backfill_verify_cli_rejects_invalid_zstd_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from pipeline.archiver.backfill_verify import main as bv_main
+
+    monkeypatch.setattr(sys, "argv", ["backfill_verify", "--zstd-level", "25"])
+    with pytest.raises(SystemExit) as exc_info:
+        bv_main()
+    assert exc_info.value.code == 2
 

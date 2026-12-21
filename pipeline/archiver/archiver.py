@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -64,14 +65,28 @@ FORBIDDEN_SUFFIXES = (".rtrp.zlib", ".rtrp", ".rtrp.zst")
 
 def validate_zstd_level(level: int | str) -> int:
     """Validate zstd compression level is an integer in `[1, 19]`."""
-    if isinstance(level, bool):
-        raise ValueError(f"Invalid zstd_level {level!r}; expected integer in [{MIN_ZSTD_LEVEL}, {MAX_ZSTD_LEVEL}]")
-    try:
-        lvl = int(level)
-    except (TypeError, ValueError) as exc:
+    if isinstance(level, (bool, float)):
         raise ValueError(
             f"Invalid zstd_level {level!r}; expected integer in [{MIN_ZSTD_LEVEL}, {MAX_ZSTD_LEVEL}]"
-        ) from exc
+        )
+    if isinstance(level, str):
+        s = level.strip()
+        if not s:
+            raise ValueError(
+                f"Invalid zstd_level {level!r}; expected integer in [{MIN_ZSTD_LEVEL}, {MAX_ZSTD_LEVEL}]"
+            )
+        try:
+            lvl = int(s)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid zstd_level {level!r}; expected integer in [{MIN_ZSTD_LEVEL}, {MAX_ZSTD_LEVEL}]"
+            ) from exc
+    elif isinstance(level, int):
+        lvl = level
+    else:
+        raise ValueError(
+            f"Invalid zstd_level {level!r}; expected integer in [{MIN_ZSTD_LEVEL}, {MAX_ZSTD_LEVEL}]"
+        )
     if not (MIN_ZSTD_LEVEL <= lvl <= MAX_ZSTD_LEVEL):
         raise ValueError(
             f"zstd_level {lvl} out of range; expected {MIN_ZSTD_LEVEL} <= zstd_level <= {MAX_ZSTD_LEVEL}"
@@ -80,9 +95,11 @@ def validate_zstd_level(level: int | str) -> int:
 
 
 def _validate_timeout(timeout_sec: float, *, name: str = "timeout_sec") -> float:
+    if isinstance(timeout_sec, bool):
+        raise ValueError(f"{name} must be a finite number > 0, got {timeout_sec!r}")
     val = float(timeout_sec)
-    if val <= 0:
-        raise ValueError(f"{name} must be > 0, got {timeout_sec!r}")
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{name} must be a finite number > 0, got {timeout_sec!r}")
     return val
 
 
@@ -108,10 +125,7 @@ def compress_zst(
             timeout=timeout,
         )
         return proc.stdout
-    sink = pa.BufferOutputStream()
-    with pa.CompressedOutputStream(sink, "zstd", compression_level=lvl) as out:
-        out.write(data)
-    return sink.getvalue().to_pybytes()
+    return pa.Codec("zstd", compression_level=lvl).compress(data, asbytes=True)
 
 
 def decompress_zst(
@@ -425,6 +439,8 @@ class BronzeWriter:
             req_headers["If-Modified-Since"] = st.last_modified
 
         req = urllib.request.Request(url, headers=req_headers, method="GET")
+        resp_etag: str | None = None
+        resp_last_modified: str | None = None
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 status = int(resp.getcode() or 200)
@@ -452,8 +468,8 @@ class BronzeWriter:
                     except (gzip.BadGzipFile, OSError):
                         if "gzip" in enc:
                             raise
-                st.etag = resp.headers.get("ETag") or st.etag
-                st.last_modified = resp.headers.get("Last-Modified") or st.last_modified
+                resp_etag = resp.headers.get("ETag")
+                resp_last_modified = resp.headers.get("Last-Modified")
         except urllib.error.HTTPError as exc:
             if exc.code == 304:
                 return (
@@ -478,6 +494,11 @@ class BronzeWriter:
             captured_ts=ts,
             force_full=force_full,
         )
+        # Update HTTP validators only after write_frame() succeeds.
+        if resp_etag:
+            st.etag = resp_etag
+        if resp_last_modified:
+            st.last_modified = resp_last_modified
         if res.sha256:
             st.last_sha256 = res.sha256
         self._save_state()
@@ -713,24 +734,33 @@ def run_shadow_once(
         cfg.out_dir, zstd_level=cfg.silver_zstd_level, dry_run=cfg.dry_run
     )
     ts = int(ts_sec if ts_sec is not None else time.time())
-    res, raw_pb = writer.fetch_and_write_conditional_with_payload(
-        url=cfg.gtfs_rt_url,
-        license_tag=cfg.gtfs_rt_license,
-        fmt="pb",
-        captured_ts=ts,
-        timeout_sec=cfg.http_timeout_sec,
-    )
+    errors: list[str] = []
+    res: BronzeWriteResult | None = None
+    raw_pb: bytes | None = None
+    try:
+        res, raw_pb = writer.fetch_and_write_conditional_with_payload(
+            url=cfg.gtfs_rt_url,
+            license_tag=cfg.gtfs_rt_license,
+            fmt="pb",
+            captured_ts=ts,
+            timeout_sec=cfg.http_timeout_sec,
+        )
+    except Exception as exc:
+        errors.append(f"gtfs_rt_fetch_error:{type(exc).__name__}:{exc}")
 
     silver_rows_seen = 0
     silver_rows_emitted = 0
-    if raw_pb and res.reason in {"ok", "dry_run"}:
-        srows, _ = _extract_silver_rows_from_pb(
-            raw_pb,
-            license_tag=cfg.gtfs_rt_license,
-            frame_ts_sec=ts,
-        )
-        silver_rows_seen += len(srows)
-        silver_rows_emitted += encoder.ingest_rows(srows, bucket_ts_sec=ts)
+    if raw_pb and res is not None and res.reason in {"ok", "dry_run"}:
+        try:
+            srows, _ = _extract_silver_rows_from_pb(
+                raw_pb,
+                license_tag=cfg.gtfs_rt_license,
+                frame_ts_sec=ts,
+            )
+            silver_rows_seen += len(srows)
+            silver_rows_emitted += encoder.ingest_rows(srows, bucket_ts_sec=ts)
+        except Exception as exc:
+            errors.append(f"gtfs_rt_decode_error:{type(exc).__name__}:{exc}")
 
     # Optional OpenBoards hook — strictly isolated under `license=commercial_gated/`
     ob_summary: dict[str, Any] = {
@@ -742,31 +772,44 @@ def run_shadow_once(
         "compressed_bytes": 0,
         "bronze_path": None,
         "silver_rows_emitted": 0,
+        "error": None,
     }
     ob_res: BronzeWriteResult | None = None
     raw_ob: bytes | None = None
     if openboards_fetcher is not None:
         ob_summary["enabled"] = True
-        raw_ob = openboards_fetcher()
-        if raw_ob:
-            ob_res = writer.write_frame(
-                payload=raw_ob,
+        try:
+            raw_ob = openboards_fetcher()
+            if raw_ob:
+                ob_res = writer.write_frame(
+                    payload=raw_ob,
+                    license_tag=COMMERCIAL_GATED_TAG,
+                    fmt="json",
+                    captured_ts=ts,
+                    source_key="openboards.json",
+                )
+            else:
+                ob_summary["reason"] = "no_payload"
+        except Exception as exc:
+            err = f"openboards_fetch_error:{type(exc).__name__}:{exc}"
+            ob_summary["reason"] = "error"
+            ob_summary["error"] = err
+            errors.append(err)
+    elif cfg.openboards_url:
+        ob_summary["enabled"] = True
+        try:
+            ob_res, raw_ob = writer.fetch_and_write_conditional_with_payload(
+                url=cfg.openboards_url,
                 license_tag=COMMERCIAL_GATED_TAG,
                 fmt="json",
                 captured_ts=ts,
-                source_key="openboards.json",
+                timeout_sec=cfg.http_timeout_sec,
             )
-        else:
-            ob_summary["reason"] = "no_payload"
-    elif cfg.openboards_url:
-        ob_summary["enabled"] = True
-        ob_res, raw_ob = writer.fetch_and_write_conditional_with_payload(
-            url=cfg.openboards_url,
-            license_tag=COMMERCIAL_GATED_TAG,
-            fmt="json",
-            captured_ts=ts,
-            timeout_sec=cfg.http_timeout_sec,
-        )
+        except Exception as exc:
+            err = f"openboards_fetch_error:{type(exc).__name__}:{exc}"
+            ob_summary["reason"] = "error"
+            ob_summary["error"] = err
+            errors.append(err)
 
     if ob_res is not None:
         ob_summary.update(
@@ -780,16 +823,24 @@ def run_shadow_once(
             }
         )
         if raw_ob and ob_res.reason in {"ok", "dry_run"}:
-            ob_rows = _extract_silver_rows_from_ob(raw_ob, frame_ts_sec=ts)
-            for row in ob_rows:
-                if row.get("license_tag") != COMMERCIAL_GATED_TAG:
-                    raise ValueError(
-                        f"OpenBoards row violated {COMMERCIAL_GATED_TAG!r} isolation: {row.get('license_tag')!r}"
-                    )
-            silver_rows_seen += len(ob_rows)
-            ob_emitted = encoder.ingest_rows(ob_rows, bucket_ts_sec=ts)
-            silver_rows_emitted += ob_emitted
-            ob_summary["silver_rows_emitted"] = ob_emitted
+            ob_rows: list[dict[str, Any]] | None = None
+            try:
+                ob_rows = _extract_silver_rows_from_ob(raw_ob, frame_ts_sec=ts)
+            except Exception as exc:
+                err = f"openboards_decode_error:{type(exc).__name__}:{exc}"
+                ob_summary["error"] = err
+                errors.append(err)
+            if ob_rows is not None:
+                # Never swallow license isolation violations.
+                for row in ob_rows:
+                    if row.get("license_tag") != COMMERCIAL_GATED_TAG:
+                        raise ValueError(
+                            f"OpenBoards row violated {COMMERCIAL_GATED_TAG!r} isolation: {row.get('license_tag')!r}"
+                        )
+                silver_rows_seen += len(ob_rows)
+                ob_emitted = encoder.ingest_rows(ob_rows, bucket_ts_sec=ts)
+                silver_rows_emitted += ob_emitted
+                ob_summary["silver_rows_emitted"] = ob_emitted
 
     silver_files = encoder.flush_all()
     uploaded = maybe_upload_r2(cfg.out_dir, cfg)
@@ -798,18 +849,19 @@ def run_shadow_once(
         "ts": ts,
         "zstd_level": writer.zstd_level,
         "silver_zstd_level": encoder.zstd_level,
-        "written": res.written,
-        "reason": res.reason,
-        "license_tag": res.license_tag,
-        "cadence": res.cadence,
-        "raw_bytes": res.raw_bytes,
-        "compressed_bytes": res.compressed_bytes,
-        "bronze_path": str(res.path) if res.path is not None else None,
+        "written": res.written if res is not None else False,
+        "reason": res.reason if res is not None else "error",
+        "license_tag": res.license_tag if res is not None else cfg.gtfs_rt_license,
+        "cadence": res.cadence if res is not None else _select_cadence(ts),
+        "raw_bytes": res.raw_bytes if res is not None else 0,
+        "compressed_bytes": res.compressed_bytes if res is not None else 0,
+        "bronze_path": str(res.path) if res is not None and res.path is not None else None,
         "silver_rows_seen": silver_rows_seen,
         "silver_rows_emitted": silver_rows_emitted,
         "silver_files_written": [str(p) for p in silver_files],
         "silver_max_files_per_hour": encoder.max_files_per_hour(),
         "openboards": ob_summary,
+        "errors": errors,
         "uploaded_r2": uploaded,
     }
 
@@ -830,12 +882,20 @@ def run_shadow_loop(
     results: list[dict[str, Any]] = []
     iters = 0
     while True:
-        summary = run_shadow_once(
-            cfg,
-            bronze=bronze,
-            silver=silver,
-            openboards_fetcher=openboards_fetcher,
-        )
+        try:
+            summary = run_shadow_once(
+                cfg,
+                bronze=bronze,
+                silver=silver,
+                openboards_fetcher=openboards_fetcher,
+            )
+        except Exception as exc:
+            summary = {
+                "mode": "shadow_loop_error",
+                "ts": int(time.time()),
+                "error": f"{type(exc).__name__}:{exc}",
+                "uploaded_r2": False,
+            }
         print(json.dumps(summary), flush=True)
         results.append(summary)
         iters += 1
