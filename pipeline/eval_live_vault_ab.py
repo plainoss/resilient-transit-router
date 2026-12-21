@@ -725,7 +725,11 @@ def _run_generation_replay(
             "active_tier": engine.active_tier,
             "schema_version": engine.schema_version,
             "has_v2_blend": bool(engine.has_v2_blend),
-            "copula_nu": int(engine.copula_nu),
+            "copula_nu": (
+                int(engine.copula_nu)
+                if (rtrm_spec is None or rtrm_spec.copula_nu is not None)
+                else None
+            ),
             "copula_alpha_by_regime_pair": dict(getattr(engine, "copula_alpha_by_regime_pair", {
                 "FV->FV": 1.0, "FV->RV": 1.0, "RV->FV": 1.0, "RV->RV": 1.0
             })),
@@ -747,6 +751,7 @@ def _run_generation_replay(
             meta["rtrm_agg_mode"] = str(rtrm_spec.agg_mode)
             meta["rtrm_chunk_size"] = int(rtrm_spec.chunk_size)
             meta["rtrm_has_cancel_lgbm"] = bool(rtrm_spec.cancel_lgbm_path is not None)
+            meta["copula_nu_mode"] = "manifest" if rtrm_spec.copula_nu is not None else "auto_from_onnx"
         print(f"[{gen_name}] Loaded {meta}", flush=True)
 
         pb_cache_dir = tmp_root / "pb_cache"
@@ -891,6 +896,10 @@ def _run_generation_replay(
 
         if rtrm_spec is not None:
             meta["copula_nu"] = int(engine.copula_nu)
+            meta["rtrm_total_edges_seen"] = int(getattr(engine, "total_edges_seen", 0))
+            meta["rtrm_dropped_cross_chunk_edges"] = int(
+                getattr(engine, "total_dropped_cross_chunk_edges", 0)
+            )
         meta["total_seconds"] = round(time.time() - t0, 2)
         meta["mean_cycle_seconds"] = round(float(np.mean(cycle_secs)), 2) if cycle_secs else None
         meta["n_predictions_kept"] = len(preds)
@@ -1550,7 +1559,11 @@ def _score_payload_subprocess(payload_dir: Path, out_path: Path, n_boot: int, se
         comparisons_all.append((f"{g_ab}_zc_obreal_vs_base", f"{g_ab}_zc_obreal", f"{g_ab}_base"))
         comparisons_all.append((f"{g_ab}_zc_obreal_vs_zc", f"{g_ab}_zc_obreal", f"{g_ab}_zero_const"))
     # Opt-in `.rtrm` comparisons against present baseline systems (and each other)
-    rtrm_sys_names = [s for s in eval_gens if s == "rtrm" or s.startswith("rtrm_")]
+    explicit_rtrm = list((meta_json.get("meta") or {}).get("rtrm_labels") or [])
+    rtrm_sys_names: list[str] = []
+    for cand_s in explicit_rtrm + [s for s in eval_gens if s == "rtrm" or s.startswith("rtrm_")]:
+        if cand_s in systems and cand_s not in rtrm_sys_names:
+            rtrm_sys_names.append(cand_s)
     for g_r in rtrm_sys_names:
         for ref_s in ("v7", "v6", "v5", "v4", "v3", "db_ris_live"):
             comparisons_all.append((f"{g_r}_vs_{ref_s}", g_r, ref_s))
@@ -1694,6 +1707,7 @@ def _resolve_requested_gens(
         "v6": MODELS_V6_DIR,
         "v7": MODELS_V7_DIR,
     }
+    reserved_labels = set(gen_dir_map) | {"v0_timetable", "db_ris_live"}
     spec_map: dict[str, Any] = {}
     loaded_specs: list[Any] = []
     if rtrm_specs:
@@ -1701,12 +1715,15 @@ def _resolve_requested_gens(
 
         for sp_path in rtrm_specs:
             sp = load_rtrm_spec_manifest(sp_path)
+            if sp.label in reserved_labels:
+                raise ValueError(
+                    f"--rtrm-spec label {sp.label!r} collides with reserved generation name; "
+                    f"choose a distinct label (e.g. 'rtrm_{sp.label}')."
+                )
             if sp.label in spec_map:
                 raise ValueError(f"Duplicate --rtrm-spec label: {sp.label!r}")
             spec_map[sp.label] = sp
             loaded_specs.append(sp)
-        if len(loaded_specs) == 1 and "rtrm" not in spec_map:
-            spec_map["rtrm"] = loaded_specs[0]
 
     gens: list[tuple[str, Path, Any]] = []
     if gens_arg:
@@ -1725,6 +1742,10 @@ def _resolve_requested_gens(
                         f"(expected subset of {sorted(gen_dir_map)} or rtrm:<onnx_or_manifest>)"
                     )
                 label, sp_obj = parsed
+                if label in reserved_labels:
+                    raise ValueError(
+                        f".rtrm generation label {label!r} collides with reserved generation name."
+                    )
                 mdir = sp_obj.onnx_path.parent
             if label in seen_labels:
                 raise ValueError(f"Duplicate generation label in --gens: {label!r}")
@@ -1806,6 +1827,7 @@ def main() -> None:
             include_v7=args.include_v7,
         )
         gen_names: list[str] = []
+        rtrm_labels_run: list[str] = []
         gen_preds: dict[str, dict[tuple[int, str], tuple[np.ndarray, float, np.ndarray]]] = {}
         gen_meta: dict[str, dict[str, Any]] = {}
         ob_exposure_map: dict[tuple[int, str], int] = {}
@@ -1827,6 +1849,8 @@ def main() -> None:
                 ]
             for run_label, use_ob, zc_flag, obreal_flag in run_variants_p:
                 gen_names.append(run_label)
+                if rtrm_spec is not None:
+                    rtrm_labels_run.append(run_label)
                 p_map, m_dict = _run_generation_replay(
                     gen_name=run_label,
                     model_dir=model_dir,
@@ -1966,6 +1990,7 @@ def main() -> None:
                 "smoke_test": bool(args.smoke_test),
                 "wall_seconds_before_score": round(time.time() - t_start, 2),
                 "parent_peak_rss_gib": round(peak_rss_gib, 3),
+                **({"rtrm_labels": rtrm_labels_run} if rtrm_labels_run else {}),
             },
             "ground_truth_crosscheck": crosscheck,
             "models": gen_meta,

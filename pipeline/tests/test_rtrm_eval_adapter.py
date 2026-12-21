@@ -27,6 +27,7 @@ from pipeline.rtrm_eval_adapter import (
     RtrmModelEngine,
     RtrmSpec,
     align_features_to_onnx,
+    count_dropped_cross_chunk_edges,
     discretize_hurdle_moln_to_pmf20,
     load_rtrm_spec_manifest,
     make_chunk_feed,
@@ -37,6 +38,14 @@ from pipeline.rtrm_eval_adapter import (
 )
 
 # Resolve shared data artifacts across sibling worktrees without hardcoding host paths
+def _find_ort_python_for_test() -> str | None:
+    try:
+        return resolve_ort_python(None)
+    except RuntimeError:
+        cand = ROOT.parent / "resilient-transit-router" / ".tmp" / "onnx_venv" / "bin" / "python"
+        return str(cand) if cand.exists() else None
+
+
 def _find_cond_l3_onnx() -> Path | None:
     cands = [
         ROOT / "data" / "processed" / "phase2a_out" / "cond_l3_scatter_max.onnx",
@@ -235,7 +244,12 @@ def test_chunked_ort_inference_real_cond_l3_onnx() -> None:
     onnx_path = _find_cond_l3_onnx()
     if onnx_path is None:
         pytest.skip("cond_l3_scatter_max.onnx not available locally")
-    ort_py = resolve_ort_python(None)
+    ort_py = _find_ort_python_for_test()
+    if ort_py is None:
+        try:
+            import onnxruntime  # noqa: F401
+        except ImportError:
+            pytest.skip("onnxruntime venv not available locally")
 
     feed = _make_synthetic_rtrm_feed(n_nodes=96, trip_len=8, seed=123)
 
@@ -476,3 +490,184 @@ def test_manifest_parsing_and_eval_cli_help(tmp_path: Path) -> None:
     )
     assert "--rtrm-spec" in proc.stdout
     assert "rtrm:" in proc.stdout
+
+    # Reserved label collision rejected
+    bad_manifest = tmp_path / "bad_manifest.json"
+    bad_manifest.write_text(json.dumps({"label": "v5", "onnx_path": "model.onnx"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="collides with reserved"):
+        _resolve_requested_gens(gens_arg=None, rtrm_specs=[bad_manifest], include_v6=False, include_v7=False)
+
+    # Single --rtrm-spec must NOT implicitly alias as template for unrelated inline rtrm_alt:<onnx>
+    alt_onnx = tmp_path / "alt.onnx"
+    alt_onnx.write_bytes(b"alt")
+    parsed_alt = parse_rtrm_gen_entry(f"rtrm_alt:{alt_onnx}", spec_map={"rtrm_l3": loaded})
+    assert parsed_alt is not None
+    assert parsed_alt[0] == "rtrm_alt"
+    assert parsed_alt[1].chunk_size == 4096  # default, NOT inherited 2048 from rtrm_l3
+    assert parsed_alt[1].copula_nu is None  # default, NOT inherited 12 from rtrm_l3
+
+
+def test_predict_subset_openboards_shadow_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    onnx_dummy = tmp_path / "dummy.onnx"
+    onnx_dummy.write_bytes(b"placeholder")
+    scaler_dummy = tmp_path / "scaler_stats.pt"
+    scaler_dummy.write_bytes(b"placeholder")
+
+    def _fake_ort(_onnx: Path, feed: dict[str, np.ndarray], **kw: object) -> dict[str, np.ndarray]:
+        n = int(feed["x_num"].shape[0])
+        return {
+            "w0": np.full((n, 1), 0.25, dtype=np.float32),
+            "w_mix": np.tile(np.array([[0.30, 0.25, 0.15, 0.05]], dtype=np.float32), (n, 1)),
+            "mu": np.tile(np.array([[1.0, 2.0, 2.5, 3.0]], dtype=np.float32), (n, 1)),
+            "sigma": np.tile(np.array([[0.3, 0.4, 0.5, 0.6]], dtype=np.float32), (n, 1)),
+            "p_cancel": np.full((n, 1), 0.05, dtype=np.float32),
+            "factors": np.full((n, FACTOR_DIM), 0.05, dtype=np.float32),
+            "student_nu": np.array([12.0 if n == 10 else 20.0], dtype=np.float32),
+        }
+
+    monkeypatch.setattr("pipeline.rtrm_eval_adapter.run_chunked_ort_inference", _fake_ort)
+    eng = RtrmModelEngine(RtrmSpec(label="rtrm_sub", onnx_path=onnx_dummy, scaler_path=scaler_dummy))
+    eng._loaded = True
+    eng.scaler = {"num_cols": np.array(["f_a"]), "nullable_cols": np.array([])}
+    eng._build_feed = lambda fd, n, ctx: {  # type: ignore[method-assign]
+        "x_num": np.zeros((n, 1), np.float32),
+        "x_mask": np.zeros((n, 0), np.float32),
+        "x_cat": np.zeros((n, 3), np.int64),
+    }
+
+    fdict_full = {"is_canceled_ris": np.array([0, np.nan, 1, 0, 0, 0, 0, 0, 0, 0], dtype=np.float32)}
+    eb_pmf = np.full((10, NUM_BINS), 1.0 / NUM_BINS, dtype=np.float64)
+    eb_pc = np.full(10, 0.01, dtype=np.float64)
+
+    pmf_full, pc_full = eng.predict(fdict_full, eb_pmf, eb_pc)
+    assert pmf_full.shape == (10, NUM_BINS)
+    assert pc_full[1] == pytest.approx(0.05, abs=1e-5)  # NaN treated as 0 (not canceled)
+    assert pc_full[2] == pytest.approx(1.0)
+    saved_L = eng.last_factor_L.copy()  # type: ignore[union-attr]
+    saved_nu = eng.copula_nu
+    assert saved_nu == 12
+
+    # Empty subset
+    p0, c0 = eng.predict_subset(fdict_full, eb_pmf, eb_pc, [])
+    assert p0.shape == (0, NUM_BINS) and c0.shape == (0,)
+
+    # Full-dict subset call must not clobber Arm-B state
+    sub_idx = np.array([1, 2, 5], dtype=np.int64)
+    pmf_sub, pc_sub = eng.predict_subset(fdict_full, eb_pmf, eb_pc, sub_idx)
+    assert pmf_sub.shape == (3, NUM_BINS)
+    assert pc_sub[0] == pytest.approx(0.05, abs=1e-5)
+    assert pc_sub[1] == pytest.approx(1.0)
+    np.testing.assert_array_equal(eng.last_factor_L, saved_L)
+    assert eng.copula_nu == saved_nu
+
+    # Pre-sliced dict subset call (as used by rt_inference_daemon OpenBoards shadow)
+    fdict_presliced = {"is_canceled_ris": np.array([0, 1, 0], dtype=np.float32)}
+    pmf_pre, pc_pre = eng.predict_subset(fdict_presliced, eb_pmf[sub_idx], eb_pc[sub_idx], sub_idx)
+    assert pmf_pre.shape == (3, NUM_BINS)
+    assert pc_pre[1] == pytest.approx(1.0)
+    np.testing.assert_array_equal(eng.last_factor_L, saved_L)
+
+
+def test_make_chunk_feed_padded_reducemax_masks_nbr_type() -> None:
+    n, d = 10, 3
+    nbr_src = np.array(
+        [
+            [0, 1, 8],  # slot 2 crosses out of [0, 5)
+            [0, 6, 7],  # slots 1 & 2 cross out of [0, 5)
+            [5, 6, 7],  # all slots cross out of [0, 5) -> empty row keeps slot 0 self-mask
+            [2, 3, 4],  # all in chunk
+            [4, 9, 0],  # slot 1 crosses out
+            [0, 5, 6],
+            [5, 6, 7],
+            [6, 7, 8],
+            [7, 8, 9],
+            [8, 9, 0],
+        ],
+        dtype=np.int64,
+    )
+    nbr_type = np.full((n, d), 2, dtype=np.int64)
+    nbr_attr = np.ones((n, d, EDGE_ATTR_DIM), dtype=np.float32) * 3.0
+    nbr_mask = np.ones((n, d), dtype=np.float32)
+    feed = {
+        "x_num": np.zeros((n, 4), dtype=np.float32),
+        "x_mask": np.ones((n, 1), dtype=np.float32),
+        "x_cat": np.zeros((n, 3), dtype=np.int64),
+        "trip_node_idx": np.arange(n, dtype=np.int64)[:, None],
+        "trip_valid": np.ones((n, 1), dtype=np.float32),
+        "feed_id": np.zeros(n, dtype=np.int64),
+        "floor_bias_indicator": np.zeros(n, dtype=np.float32),
+        "nbr_src": nbr_src,
+        "nbr_type": nbr_type,
+        "nbr_attr": nbr_attr,
+        "nbr_mask": nbr_mask,
+    }
+    stats: dict[str, int] = {}
+    ch = make_chunk_feed(feed, 0, 5, agg_mode="padded_reducemax", stats_out=stats)
+    # Row 0 slot 2 dropped -> nbr_type=0, nbr_attr=0, nbr_mask=0
+    assert ch["nbr_type"][0, 2] == 0
+    assert np.all(ch["nbr_attr"][0, 2] == 0.0)
+    assert ch["nbr_mask"][0, 2] == 0.0
+    # Row 0 slots 0,1 kept -> nbr_type=2, nbr_mask=1
+    assert ch["nbr_type"][0, 0] == 2 and ch["nbr_mask"][0, 0] == 1.0
+    assert ch["nbr_type"][0, 1] == 2 and ch["nbr_mask"][0, 1] == 1.0
+    # Row 2 all crossed out -> all nbr_type zeroed, slot 0 mask=1.0 self fallback
+    assert np.all(ch["nbr_type"][2] == 0)
+    assert np.all(ch["nbr_attr"][2] == 0.0)
+    assert ch["nbr_mask"][2, 0] == 1.0 and ch["nbr_mask"][2, 1] == 0.0 and ch["nbr_mask"][2, 2] == 0.0
+    assert stats["kept_edges"] == 8
+    assert stats["dropped_edges"] == 7
+
+
+def test_cross_chunk_edge_drop_accounting(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    feed = _make_synthetic_rtrm_feed(n_nodes=40, trip_len=8, seed=9)
+    # Add 4 explicit cross-chunk edges crossing boundary 20
+    extra_s = np.array([18, 19, 21, 22], dtype=np.int64)
+    extra_d = np.array([22, 25, 10, 15], dtype=np.int64)
+    feed["edge_src"] = np.concatenate([feed["edge_src"], extra_s])
+    feed["edge_dst"] = np.concatenate([feed["edge_dst"], extra_d])
+    feed["edge_type"] = np.concatenate([feed["edge_type"], np.zeros(4, dtype=np.int64)])
+    feed["edge_attr"] = np.concatenate(
+        [feed["edge_attr"], np.zeros((4, EDGE_ATTR_DIM), dtype=np.float32)], axis=0
+    )
+
+    dropped, total = count_dropped_cross_chunk_edges(feed, chunk_size=20, agg_mode="scatter_max")
+    # 4 added cross-boundary edges + edges inside trip [16..24) crossing index 20
+    assert dropped >= 4
+    assert total == int(feed["edge_src"].size)
+
+    st0: dict[str, int] = {}
+    st1: dict[str, int] = {}
+    make_chunk_feed(feed, 0, 20, agg_mode="scatter_max", stats_out=st0)
+    make_chunk_feed(feed, 20, 40, agg_mode="scatter_max", stats_out=st1)
+    assert st0["kept_edges"] + st1["kept_edges"] + dropped == total
+
+    # Verify CancelLgbmOverride fails loudly when >10% of features are missing
+    import lightgbm as lgb
+
+    rng = np.random.default_rng(19)
+    X = rng.standard_normal((80, 3)).astype(np.float32)
+    y = (X[:, 0] > 0).astype(np.int32)
+    b = lgb.train({"objective": "binary", "num_leaves": 4, "verbosity": -1}, lgb.Dataset(X, label=y), num_boost_round=5)
+    mp = tmp_path / "cancel_lgbm.txt"
+    b.save_model(str(mp))
+    (tmp_path / "meta.json").write_text(json.dumps({"feature_cols": ["a", "b", "c"]}), encoding="utf-8")
+    ov = CancelLgbmOverride(mp, n_threads=1)
+    with caplog.at_level("WARNING"):
+        with pytest.raises(ValueError, match="exceeds max_missing_frac"):
+            ov.predict({"a": X[:4, 0], "b": X[:4, 1]}, 4)
+    assert any("missing 1/3 features" in r.message for r in caplog.records)
+
+    # Verify subprocess timeout raises TimeoutError cleanly
+    onnx_dummy = tmp_path / "slow.onnx"
+    onnx_dummy.write_bytes(b"onnx")
+    slow_py = tmp_path / "slow_py.py"
+    slow_py.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+    slow_py.chmod(0o755)
+    with pytest.raises(TimeoutError, match="timed out"):
+        run_chunked_ort_inference(
+            onnx_dummy,
+            feed,
+            ort_python=str(slow_py),
+            timeout_sec=0.2,
+            chunk_size=1024,
+        )

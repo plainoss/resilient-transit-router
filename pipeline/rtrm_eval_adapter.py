@@ -110,6 +110,8 @@ class RtrmSpec:
     allow_feature_pad_slice: bool = False
     x_mask_missing_is_one: bool = False
     ort_python: str | None = None
+    ort_timeout_sec: float = 300.0
+    cancel_max_missing_frac: float = 0.10
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -126,6 +128,10 @@ class RtrmSpec:
             if nu_i < 0:
                 raise ValueError(f"copula_nu must be >= 0, got {self.copula_nu}")
             self.copula_nu = nu_i
+        if float(self.ort_timeout_sec) <= 0.0:
+            raise ValueError(f"ort_timeout_sec must be > 0, got {self.ort_timeout_sec}")
+        self.ort_timeout_sec = float(self.ort_timeout_sec)
+        self.cancel_max_missing_frac = float(self.cancel_max_missing_frac)
 
 
 def load_rtrm_spec_manifest(manifest_path: Path, *, label_override: str | None = None) -> RtrmSpec:
@@ -172,6 +178,8 @@ def load_rtrm_spec_manifest(manifest_path: Path, *, label_override: str | None =
         allow_feature_pad_slice=bool(data.get("allow_feature_pad_slice", False)),
         x_mask_missing_is_one=bool(data.get("x_mask_missing_is_one", False)),
         ort_python=str(data["ort_python"]) if data.get("ort_python") else None,
+        ort_timeout_sec=float(data.get("ort_timeout_sec", 300.0)),
+        cancel_max_missing_frac=float(data.get("cancel_max_missing_frac", 0.10)),
     )
 
 
@@ -210,7 +218,7 @@ def parse_rtrm_gen_entry(
         return spec.label, spec
 
     label = prefix if prefix != "rtrm" else "rtrm"
-    base_spec = (spec_map or {}).get(label) or (spec_map or {}).get("rtrm")
+    base_spec = (spec_map or {}).get(label)
     if base_spec is not None:
         spec = RtrmSpec(
             label=label,
@@ -231,6 +239,8 @@ def parse_rtrm_gen_entry(
             allow_feature_pad_slice=base_spec.allow_feature_pad_slice,
             x_mask_missing_is_one=base_spec.x_mask_missing_is_one,
             ort_python=base_spec.ort_python,
+            ort_timeout_sec=base_spec.ort_timeout_sec,
+            cancel_max_missing_frac=base_spec.cancel_max_missing_frac,
         )
     else:
         spec = RtrmSpec(label=label, onnx_path=target)
@@ -263,10 +273,6 @@ def resolve_ort_python(explicit: str | None = None) -> str | None:
     ):
         if cand.exists():
             return str(cand)
-    # Also check main repo root when running inside a sibling git worktree
-    for parent_cand in sorted(ROOT.parent.glob("*/.tmp/onnx_venv/bin/python")):
-        if parent_cand.exists():
-            return str(parent_cand)
     raise RuntimeError(
         "onnxruntime is not installed in the current Python environment and no ORT venv was found. "
         "Set `ort_python` in the manifest, set `RTRM_ORT_PYTHON`, or create `.tmp/onnx_venv`."
@@ -669,13 +675,42 @@ def _slice_trip_groups_for_chunk(
     return np.ascontiguousarray(remapped), np.ascontiguousarray(new_valid)
 
 
+def count_dropped_cross_chunk_edges(
+    feed: dict[str, np.ndarray],
+    chunk_size: int,
+    *,
+    agg_mode: str = "scatter_max",
+) -> tuple[int, int]:
+    """Count `(dropped_cross_chunk_edges, total_edges)` for contiguous node chunking."""
+    n_total = int(feed["x_num"].shape[0])
+    cs = max(1, int(chunk_size))
+    if agg_mode == "padded_reducemax":
+        ns = np.asarray(feed["nbr_src"], dtype=np.int64)
+        nm = np.asarray(feed["nbr_mask"], dtype=np.float32) > 0.5
+        total = int(np.sum(nm))
+        if n_total <= cs or total == 0:
+            return 0, total
+        dst_chunk = (np.arange(n_total, dtype=np.int64) // cs)[:, None]
+        src_chunk = ns // cs
+        dropped = int(np.sum(nm & (src_chunk != dst_chunk)))
+        return dropped, total
+
+    es = np.asarray(feed["edge_src"], dtype=np.int64)
+    ed = np.asarray(feed["edge_dst"], dtype=np.int64)
+    total = int(es.size)
+    if n_total <= cs or total == 0:
+        return 0, total
+    dropped = int(np.sum((es // cs) != (ed // cs)))
+    return dropped, total
+
+
 def make_chunk_feed(
     feed: dict[str, np.ndarray],
     start: int,
     end: int,
     *,
     agg_mode: str = "scatter_max",
-    deg_max: int = 8,
+    stats_out: dict[str, int] | None = None,
 ) -> dict[str, np.ndarray]:
     """Slice a full-graph feed dict into a contiguous node chunk `[start, end)`."""
     n_c = end - start
@@ -699,14 +734,18 @@ def make_chunk_feed(
         nt = np.asarray(feed["nbr_type"][start:end], dtype=np.int64)
         na = np.asarray(feed["nbr_attr"][start:end], dtype=np.float32)
         nm = np.asarray(feed["nbr_mask"][start:end], dtype=np.float32)
-        in_c = (nm > 0.5) & (ns >= start) & (ns < end)
+        valid_orig = nm > 0.5
+        in_c = valid_orig & (ns >= start) & (ns < end)
+        if stats_out is not None:
+            stats_out["kept_edges"] = int(np.sum(in_c))
+            stats_out["dropped_edges"] = int(np.sum(valid_orig & (~in_c)))
         ns_local = np.where(in_c, ns - start, np.arange(n_c, dtype=np.int64)[:, None])
         nm_local = in_c.astype(np.float32)
         empty = np.sum(nm_local, axis=1) <= 0.5
         if np.any(empty):
             nm_local[empty, 0] = 1.0
         chunk["nbr_src"] = np.ascontiguousarray(ns_local)
-        chunk["nbr_type"] = np.ascontiguousarray(nt)
+        chunk["nbr_type"] = np.ascontiguousarray(np.where(in_c, nt, 0), dtype=np.int64)
         chunk["nbr_attr"] = np.ascontiguousarray(np.where(in_c[:, :, None], na, 0.0))
         chunk["nbr_mask"] = np.ascontiguousarray(nm_local)
     else:
@@ -716,11 +755,18 @@ def make_chunk_feed(
         ea = np.asarray(feed["edge_attr"], dtype=np.float32)
         if es.size > 0:
             keep = (es >= start) & (es < end) & (ed >= start) & (ed < end)
+            if stats_out is not None:
+                touch = ((es >= start) & (es < end)) | ((ed >= start) & (ed < end))
+                stats_out["kept_edges"] = int(np.sum(keep))
+                stats_out["dropped_edges"] = int(np.sum(touch & (~keep)))
             chunk["edge_src"] = np.ascontiguousarray(es[keep] - start, dtype=np.int64)
             chunk["edge_dst"] = np.ascontiguousarray(ed[keep] - start, dtype=np.int64)
             chunk["edge_type"] = np.ascontiguousarray(et[keep], dtype=np.int64)
             chunk["edge_attr"] = np.ascontiguousarray(ea[keep], dtype=np.float32)
         else:
+            if stats_out is not None:
+                stats_out["kept_edges"] = 0
+                stats_out["dropped_edges"] = 0
             attr_dim = int(ea.shape[1]) if ea.ndim == 2 else EDGE_ATTR_DIM
             chunk["edge_src"] = np.zeros(0, dtype=np.int64)
             chunk["edge_dst"] = np.zeros(0, dtype=np.int64)
@@ -749,13 +795,13 @@ def run_chunked_ort_inference_inproc(
     *,
     chunk_size: int = 4096,
     agg_mode: str = "scatter_max",
-    deg_max: int = 8,
     expected_num_cols: Sequence[str] | None = None,
     expected_mask_cols: Sequence[str] | None = None,
     src_num_cols: Sequence[str] | None = None,
     src_mask_cols: Sequence[str] | None = None,
     allow_pad_slice: bool = False,
     onnx_label: str = "model.onnx",
+    chunk_stats_out: dict[str, int] | None = None,
 ) -> dict[str, np.ndarray]:
     """Run chunked ORT CPU FP32 inference and concatenate outputs in exact node order."""
     in_meta = {i.name: i for i in session.get_inputs()}
@@ -782,6 +828,8 @@ def run_chunked_ort_inference_inproc(
     in_names = [i.name for i in session.get_inputs()]
     n_total = int(x_num_al.shape[0])
     if n_total == 0:
+        if chunk_stats_out is not None:
+            chunk_stats_out.update({"n_nodes": 0, "n_chunks": 0, "total_edges": 0, "dropped_cross_chunk_edges": 0})
         return {
             "w0": np.zeros((0, 1), dtype=np.float32),
             "w_mix": np.zeros((0, 4), dtype=np.float32),
@@ -793,6 +841,29 @@ def run_chunked_ort_inference_inproc(
         }
 
     cs = max(1, int(chunk_size))
+    dropped_edges, total_edges = count_dropped_cross_chunk_edges(aligned_feed, cs, agg_mode=agg_mode)
+    n_chunks = (n_total + cs - 1) // cs
+    if dropped_edges > 0:
+        log.warning(
+            "[rtrm] %s chunk_size=%d across %d nodes (%d chunks) dropped %d/%d cross-chunk edges (%.2f%%)",
+            onnx_label,
+            cs,
+            n_total,
+            n_chunks,
+            dropped_edges,
+            total_edges,
+            100.0 * dropped_edges / max(1, total_edges),
+        )
+    if chunk_stats_out is not None:
+        chunk_stats_out.update(
+            {
+                "n_nodes": n_total,
+                "n_chunks": n_chunks,
+                "total_edges": total_edges,
+                "dropped_cross_chunk_edges": dropped_edges,
+            }
+        )
+
     accum: dict[str, list[np.ndarray]] = {}
     student_nu_val: np.ndarray | None = None
 
@@ -801,7 +872,7 @@ def run_chunked_ort_inference_inproc(
         if s == 0 and e == n_total:
             c_feed = aligned_feed
         else:
-            c_feed = make_chunk_feed(aligned_feed, s, e, agg_mode=agg_mode, deg_max=deg_max)
+            c_feed = make_chunk_feed(aligned_feed, s, e, agg_mode=agg_mode)
         ort_in = {k: c_feed[k] for k in in_names}
         outs = session.run(out_names, ort_in)
         for nm, arr in zip(out_names, outs):
@@ -823,14 +894,15 @@ def run_chunked_ort_inference(
     n_threads: int = 4,
     chunk_size: int = 4096,
     agg_mode: str = "scatter_max",
-    deg_max: int = 8,
     expected_num_cols: Sequence[str] | None = None,
     expected_mask_cols: Sequence[str] | None = None,
     src_num_cols: Sequence[str] | None = None,
     src_mask_cols: Sequence[str] | None = None,
     allow_pad_slice: bool = False,
     ort_python: str | None = None,
+    timeout_sec: float = 300.0,
     session: Any | None = None,
+    chunk_stats_out: dict[str, int] | None = None,
 ) -> dict[str, np.ndarray]:
     """Run chunked ORT CPU FP32 inference in-process or via isolated `ort_python` subprocess."""
     if session is not None:
@@ -839,13 +911,13 @@ def run_chunked_ort_inference(
             feed,
             chunk_size=chunk_size,
             agg_mode=agg_mode,
-            deg_max=deg_max,
             expected_num_cols=expected_num_cols,
             expected_mask_cols=expected_mask_cols,
             src_num_cols=src_num_cols,
             src_mask_cols=src_mask_cols,
             allow_pad_slice=allow_pad_slice,
             onnx_label=onnx_path.name,
+            chunk_stats_out=chunk_stats_out,
         )
 
     sub_py = resolve_ort_python(ort_python)
@@ -856,13 +928,38 @@ def run_chunked_ort_inference(
             feed,
             chunk_size=chunk_size,
             agg_mode=agg_mode,
-            deg_max=deg_max,
             expected_num_cols=expected_num_cols,
             expected_mask_cols=expected_mask_cols,
             src_num_cols=src_num_cols,
             src_mask_cols=src_mask_cols,
             allow_pad_slice=allow_pad_slice,
             onnx_label=onnx_path.name,
+            chunk_stats_out=chunk_stats_out,
+        )
+
+    n_total = int(feed["x_num"].shape[0])
+    cs = max(1, int(chunk_size))
+    dropped_edges, total_edges = count_dropped_cross_chunk_edges(feed, cs, agg_mode=agg_mode)
+    n_chunks = (n_total + cs - 1) // cs if n_total > 0 else 0
+    if dropped_edges > 0:
+        log.warning(
+            "[rtrm] %s chunk_size=%d across %d nodes (%d chunks) dropped %d/%d cross-chunk edges (%.2f%%)",
+            onnx_path.name,
+            cs,
+            n_total,
+            n_chunks,
+            dropped_edges,
+            total_edges,
+            100.0 * dropped_edges / max(1, total_edges),
+        )
+    if chunk_stats_out is not None:
+        chunk_stats_out.update(
+            {
+                "n_nodes": n_total,
+                "n_chunks": n_chunks,
+                "total_edges": total_edges,
+                "dropped_cross_chunk_edges": dropped_edges,
+            }
         )
 
     with tempfile.TemporaryDirectory(prefix="rtrm_ort_") as td:
@@ -898,17 +995,22 @@ def run_chunked_ort_inference(
             "--threads",
             str(max(1, int(n_threads))),
             "--chunk-size",
-            str(max(1, int(chunk_size))),
+            str(cs),
             "--agg-mode",
             str(agg_mode),
-            "--deg-max",
-            str(int(deg_max)),
         ]
         sub_env = os.environ.copy()
         sub_env["OMP_NUM_THREADS"] = "1"
         sub_env["MKL_NUM_THREADS"] = "1"
         sub_env["OPENBLAS_NUM_THREADS"] = "1"
-        proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(
+                cmd, env=sub_env, capture_output=True, text=True, timeout=float(timeout_sec)
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(
+                f"ORT subprocess inference timed out after {float(timeout_sec):.1f}s for {onnx_path.name}"
+            ) from exc
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(
@@ -933,11 +1035,13 @@ class CancelLgbmOverride:
         feature_cols: Sequence[str] | None = None,
         meta_path: Path | None = None,
         n_threads: int = 4,
+        max_missing_frac: float = 0.10,
     ) -> None:
         self.model_path = model_path.resolve()
         self.explicit_features = list(feature_cols) if feature_cols is not None else None
         self.meta_path = meta_path.resolve() if meta_path is not None else None
         self.n_threads = max(1, int(n_threads))
+        self.max_missing_frac = float(max_missing_frac)
         self.booster: Any | None = None
         self.feature_cols: list[str] = []
 
@@ -983,12 +1087,29 @@ class CancelLgbmOverride:
         if n_rows == 0:
             return np.zeros(0, dtype=np.float64)
         X = np.empty((n_rows, len(self.feature_cols)), dtype=np.float32)
+        missing_cols: list[str] = []
         for j, col in enumerate(self.feature_cols):
             arr = feature_dict.get(col)
             if arr is None:
+                missing_cols.append(col)
                 X[:, j] = np.nan
             else:
                 X[:, j] = np.asarray(arr, dtype=np.float32)
+        if missing_cols:
+            miss_frac = len(missing_cols) / max(1, len(self.feature_cols))
+            sample = ", ".join(missing_cols[:8])
+            if len(missing_cols) > 8:
+                sample += ", ..."
+            msg = (
+                f"cancel_lgbm override {self.model_path.name} missing "
+                f"{len(missing_cols)}/{len(self.feature_cols)} features "
+                f"({miss_frac:.1%}): [{sample}]"
+            )
+            log.warning("[rtrm] %s", msg)
+            if miss_frac > self.max_missing_frac:
+                raise ValueError(
+                    f"{msg} (exceeds max_missing_frac={self.max_missing_frac:.1%})"
+                )
         preds = self.booster.predict(X, num_threads=self.n_threads)
         return np.clip(np.asarray(preds, dtype=np.float64), 1e-6, 1.0 - 1e-6)
 
@@ -1033,6 +1154,9 @@ class RtrmModelEngine:
         self._cancel_override: CancelLgbmOverride | None = None
         self.last_factor_L: np.ndarray | None = None
         self._last_gnn_out: dict[str, np.ndarray] | None = None
+        self.last_chunk_stats: dict[str, int] = {}
+        self.total_dropped_cross_chunk_edges: int = 0
+        self.total_edges_seen: int = 0
         self._loaded: bool = False
 
     def load(self) -> str:
@@ -1072,6 +1196,7 @@ class RtrmModelEngine:
                 feature_cols=self.spec.cancel_lgbm_features,
                 meta_path=self.spec.cancel_lgbm_meta_path,
                 n_threads=self.n_threads,
+                max_missing_frac=self.spec.cancel_max_missing_frac,
             )
             self._cancel_override.load()
 
@@ -1175,21 +1300,26 @@ class RtrmModelEngine:
 
         assert self.scaler is not None
         feed = self._build_feed(feature_dict, n, live_graph_ctx)
+        chunk_stats: dict[str, int] = {}
         outs = run_chunked_ort_inference(
             self.spec.onnx_path,
             feed,
             n_threads=self.n_threads,
             chunk_size=self.spec.chunk_size,
             agg_mode=self.spec.agg_mode,
-            deg_max=self.spec.deg_max,
             expected_num_cols=self.spec.expected_num_cols,
             expected_mask_cols=self.spec.expected_mask_cols,
             src_num_cols=[str(c) for c in self.scaler["num_cols"]],
             src_mask_cols=[str(c) for c in self.scaler["nullable_cols"]],
             allow_pad_slice=self.spec.allow_feature_pad_slice,
             ort_python=self.spec.ort_python,
+            timeout_sec=self.spec.ort_timeout_sec,
             session=self._session,
+            chunk_stats_out=chunk_stats,
         )
+        self.last_chunk_stats = chunk_stats
+        self.total_dropped_cross_chunk_edges += int(chunk_stats.get("dropped_cross_chunk_edges", 0))
+        self.total_edges_seen += int(chunk_stats.get("total_edges", 0))
 
         pmf = discretize_hurdle_moln_to_pmf20(
             outs["w0"],
@@ -1213,7 +1343,7 @@ class RtrmModelEngine:
         # Enforce live GTFS-RT cancellations deterministically (matches LiveModelEngine)
         is_can_live = feature_dict.get("is_canceled_ris")
         if is_can_live is not None:
-            p_can = np.where(np.asarray(is_can_live) >= 0.5, 1.0, p_can)
+            p_can = np.where(np.nan_to_num(np.asarray(is_can_live, dtype=np.float32), nan=0.0) >= 0.5, 1.0, p_can)
 
         factors = np.asarray(outs["factors"], dtype=np.float32)
         if factors.shape == (n, FACTOR_DIM):
@@ -1232,6 +1362,42 @@ class RtrmModelEngine:
         self._last_gnn_out = outs
         return pmf, p_can
 
+    def predict_subset(
+        self,
+        feature_dict: dict[str, np.ndarray],
+        eb_pmf_20: np.ndarray,
+        eb_p_cancel: np.ndarray,
+        subset_indices: Sequence[int] | np.ndarray,
+        live_graph_ctx: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Subset inference for OpenBoards shadow Arm-A compatibility without clobbering Arm-B state."""
+        self.load()
+        sub_idx = np.asarray(subset_indices, dtype=np.int64)
+        m = int(len(sub_idx))
+        if m == 0:
+            return np.zeros((0, _DEFAULT_NUM_BINS), dtype=np.float64), np.zeros(0, dtype=np.float64)
+
+        any_col = next(iter(feature_dict.values()))
+        sub_fdict = feature_dict if len(any_col) == m else {k: v[sub_idx] for k, v in feature_dict.items()}
+        sub_eb_pmf = eb_pmf_20 if len(eb_pmf_20) == m else eb_pmf_20[sub_idx]
+        sub_eb_can = eb_p_cancel if len(eb_p_cancel) == m else eb_p_cancel[sub_idx]
+
+        saved_L = self.last_factor_L
+        saved_gnn = self._last_gnn_out
+        saved_nu = self.copula_nu
+        saved_stats = self.last_chunk_stats
+        saved_dropped = self.total_dropped_cross_chunk_edges
+        saved_edges = self.total_edges_seen
+        try:
+            return self.predict(sub_fdict, sub_eb_pmf, sub_eb_can, live_graph_ctx=live_graph_ctx)
+        finally:
+            self.last_factor_L = saved_L
+            self._last_gnn_out = saved_gnn
+            self.copula_nu = saved_nu
+            self.last_chunk_stats = saved_stats
+            self.total_dropped_cross_chunk_edges = saved_dropped
+            self.total_edges_seen = saved_edges
+
 
 # ---------------------------------------------------------------------------
 # Subprocess ORT Worker Entrypoint (zero LightGBM / Torch imports)
@@ -1248,7 +1414,6 @@ def _run_ort_worker_cli(args: argparse.Namespace) -> None:
         feed,
         chunk_size=args.chunk_size,
         agg_mode=args.agg_mode,
-        deg_max=args.deg_max,
         expected_num_cols=meta.get("expected_num_cols"),
         expected_mask_cols=meta.get("expected_mask_cols"),
         src_num_cols=meta.get("src_num_cols"),
@@ -1269,7 +1434,6 @@ def main() -> None:
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--chunk-size", type=int, default=4096)
     p.add_argument("--agg-mode", type=str, default="scatter_max")
-    p.add_argument("--deg-max", type=int, default=8)
     args = p.parse_args()
     _run_ort_worker_cli(args)
 
