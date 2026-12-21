@@ -12,6 +12,8 @@
 
 #include "dedup.hpp"
 #include "journey_uid.hpp"
+#include "meat_nigiri.hpp"
+#include "meat_rerank.hpp"
 #include "sweep.hpp"
 
 // Real motis-project/nigiri headers (pinned commit 6606beada78f4ab8d69c6987002aaa59da9566aa).
@@ -263,6 +265,42 @@ class NigiriBackend final : public RoutingBackend {
     return rt_feed_ts_;
   }
 
+  bool meat_dp_enabled() const override { return cfg_.use_meat_dp; }
+
+  std::size_t override_count() const override {
+    std::lock_guard lock(mu_);
+    return overrides_.size();
+  }
+
+  std::size_t overlay_entry_count() const override {
+    std::lock_guard lock(mu_);
+    return delay_overlay_.size();
+  }
+
+  void upsert_transfer_override(meat::TransferOverrideKey const& key,
+                                meat::TransferOverride const& val) override {
+    std::lock_guard lock(mu_);
+    overrides_.upsert(key, val);
+  }
+
+  void set_delay_overlay_entry(meat::DelayOverlayKey const& key,
+                               meat::DelayOverlayEntry const& entry) override {
+    std::lock_guard lock(mu_);
+    delay_overlay_.set_entry(key, entry);
+  }
+
+  void set_trip_canceled_overlay(std::string const& trip_uid,
+                                 bool partial) override {
+    std::lock_guard lock(mu_);
+    delay_overlay_.set_trip_canceled(trip_uid, partial);
+  }
+
+  void clear_overlays() override {
+    std::lock_guard lock(mu_);
+    overrides_.clear();
+    delay_overlay_.clear();
+  }
+
   ReloadResult reload(std::string const& timetable_path,
                       std::string const& gtfsrt_path) override {
     ReloadResult res;
@@ -308,10 +346,14 @@ class NigiriBackend final : public RoutingBackend {
 
     std::shared_ptr<cista::wrapped<nigiri::timetable>> tt_snap;
     std::shared_ptr<nigiri::rt_timetable> rtt_snap;
+    meat::TransferOverrideTable overrides_snap;
+    meat::SubMinuteDelayOverlay overlay_snap;
     {
       std::lock_guard lock(mu_);
       tt_snap = tt_;
       rtt_snap = rtt_;
+      overrides_snap = overrides_;
+      overlay_snap = delay_overlay_;
     }
     if (!tt_snap) {
       resp.ok = false;
@@ -428,6 +470,46 @@ class NigiriBackend final : public RoutingBackend {
       resp.leg_alt_added = resp.leg_alternatives.size();
     }
 
+    // Opt-in Phase B: sibling backward MEAT DP with TransferOverrideTable +
+    // SubMinuteDelayOverlay (0 LOC modified in motis-project/nigiri).
+    bool const do_meat_dp = req.use_meat_dp.value_or(cfg_.use_meat_dp);
+    resp.meat_dp_enabled = do_meat_dp;
+    resp.meat_override_count = overrides_snap.size();
+    if (do_meat_dp) {
+      if (req.sub_min_delay_sec.has_value()) {
+        std::int32_t const dsec = *req.sub_min_delay_sec;
+        for (auto const& cand : resp.candidates) {
+          for (auto const& leg : cand.legs) {
+            if (leg.is_footpath) {
+              continue;
+            }
+            auto const uid = meat::candidate_leg_trip_uid(leg);
+            std::uint16_t const exit_idx =
+                leg.stop_exit > leg.stop_enter
+                    ? leg.stop_exit
+                    : static_cast<std::uint16_t>(leg.stop_enter + 1);
+            overlay_snap.set_entry(
+                meat::DelayOverlayKey{uid, exit_idx, meat::DelayEventType::kArr},
+                meat::DelayOverlayEntry{
+                    .delay_sec = dsec,
+                    .source = meat::DelaySource::kPredicted,
+                });
+          }
+        }
+      }
+      meat::CorridorEnvelope empty_corridor;
+      auto const deadline_sec =
+          duration_cast<seconds>(end_tp.time_since_epoch()).count() +
+          static_cast<std::int64_t>(12 * 3600);
+      auto const meat_stats = meat::apply_meat_dp_to_candidates(
+          resp.candidates, req.to, deadline_sec, req.max_transfers,
+          overrides_snap, overlay_snap, empty_corridor,
+          cfg_.default_min_transfer_sec, true);
+      resp.meat_dp_applied = meat_stats.applied;
+      resp.meat_overrides_applied = meat_stats.overrides_applied;
+      resp.meat_subminute_events_used = meat_stats.subminute_events_used;
+    }
+
     auto const t1 = steady_clock::now();
     resp.query_ms = duration<double, std::milli>(t1 - t0).count();
     return resp;
@@ -438,6 +520,8 @@ class NigiriBackend final : public RoutingBackend {
   mutable std::mutex mu_;
   std::shared_ptr<cista::wrapped<nigiri::timetable>> tt_;
   std::shared_ptr<nigiri::rt_timetable> rtt_;
+  meat::TransferOverrideTable overrides_;
+  meat::SubMinuteDelayOverlay delay_overlay_;
   std::uint64_t generation_{0};
   std::int64_t rt_feed_ts_{0};
 };

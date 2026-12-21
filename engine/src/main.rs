@@ -15,6 +15,10 @@ use resilient_transit_router::meat::{
     query_resilient_routes, QueryParams, QueryResult, RiskProfile, TicketMode, WalkPace,
 };
 use resilient_transit_router::montecarlo::enter_rtrp_context;
+use resilient_transit_router::nigiri_gateway::{
+    fetch_gateway_routes, gateway_url_from_env, map_gateway_response_to_query_result,
+    GatewayRouteRequest, DEFAULT_TIMEOUT as NIGIRI_GATEWAY_TIMEOUT,
+};
 use resilient_transit_router::realtime::{
     berlin_today, parse_sim_overrides, rtrp_applies_to_date, LiveOverlay, OpenBoardsMergeStats,
     OpenBoardsOverlayRecord, OpenBoardsOverlayRequest, OPENBOARDS_MAX_AGE_SECS, RTRP_MAX_AGE_SECS,
@@ -1307,6 +1311,80 @@ async fn api_route(
     };
 
     let is_cacheable = sim_overrides.is_empty() && !replay_active;
+    let mut gateway_fallback_header: Option<&'static str> = None;
+
+    // Opt-in shadow path: when RTR_NIGIRI_GATEWAY_URL is unset (default), skip
+    // completely so legacy meat.rs behavior stays 100% unchanged.
+    if let Some(gw_url) = gateway_url_from_env() {
+        let midnight_ts = date
+            .and_hms_opt(0, 0, 0)
+            .and_then(|ndt| {
+                chrono_tz::Europe::Berlin
+                    .from_local_datetime(&ndt)
+                    .earliest()
+                    .or_else(|| chrono_tz::Europe::Berlin.from_local_datetime(&ndt).latest())
+                    .map(|dt| dt.timestamp())
+            })
+            .unwrap_or(now_ts);
+        let gw_req = GatewayRouteRequest {
+            from: q.from.trim().to_string(),
+            to: q.to.trim().to_string(),
+            date: Some(tt.date_str.clone()),
+            dep_epoch_sec: midnight_ts + (params.min_dep_min as i64) * 60,
+            window_min: (params.max_dep_min - params.min_dep_min).max(15),
+            max_transfers: params.max_transfers as u8,
+            include_static_pass: true,
+            include_leg_alternatives: true,
+            use_meat_dp: None,
+        };
+        match fetch_gateway_routes(&state.http_client, &gw_url, &gw_req, NIGIRI_GATEWAY_TIMEOUT).await {
+            Ok(gw_resp) if !gw_resp.candidates.is_empty() => {
+                let rtrp_ref = rtrp_for_date.as_deref().and_then(|o| o.as_ref());
+                let origin_lbl = params.origin_label.as_deref().unwrap_or(&q.from);
+                let dest_lbl = params.dest_label.as_deref().unwrap_or(&q.to);
+                let (result, matched_legs) = map_gateway_response_to_query_result(
+                    &gw_resp,
+                    rtrp_ref,
+                    model.meta.bin_upper.clone(),
+                    model.meta.bin_labels.clone(),
+                    origin_lbl,
+                    dest_lbl,
+                    &tt.date_str,
+                    &params,
+                );
+                let cache_control = if is_cacheable {
+                    "public, max-age=5, stale-while-revalidate=10"
+                } else {
+                    "no-store"
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+                headers.insert("x-rtr-backend", HeaderValue::from_static("nigiri-gateway"));
+                if let Ok(v) = HeaderValue::from_str(&matched_legs.to_string()) {
+                    headers.insert("x-rtr-rtrp-matched", v);
+                }
+                return (
+                    headers,
+                    Json(RouteApiResponse {
+                        result,
+                        live: resp_live,
+                        feed_timestamp,
+                        rtrp_snapshot_ts,
+                    }),
+                )
+                    .into_response();
+            }
+            Ok(_) => {
+                warn!("nigiri-gateway returned 0 candidates; falling back to meat.rs");
+                gateway_fallback_header = Some("meat-fallback");
+            }
+            Err(e) => {
+                warn!(error = %e, "nigiri-gateway request failed; falling back to meat.rs");
+                gateway_fallback_header = Some("meat-fallback");
+            }
+        }
+    }
+
     let permit = match Arc::clone(&state.route_semaphore).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -1347,8 +1425,13 @@ async fn api_route(
     } else {
         "no-store"
     };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Some(fb) = gateway_fallback_header {
+        headers.insert("x-rtr-backend", HeaderValue::from_static(fb));
+    }
     (
-        [(header::CACHE_CONTROL, cache_control)],
+        headers,
         Json(RouteApiResponse {
             result,
             live: resp_live,

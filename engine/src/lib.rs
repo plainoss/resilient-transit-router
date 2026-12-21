@@ -2,6 +2,7 @@ pub mod delay_model;
 pub mod gtfs;
 pub mod meat;
 pub mod montecarlo;
+pub mod nigiri_gateway;
 pub mod realtime;
 pub mod rtrp;
 pub mod station_search;

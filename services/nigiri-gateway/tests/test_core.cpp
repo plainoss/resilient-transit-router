@@ -1,10 +1,12 @@
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "dedup.hpp"
+#include "http_server.hpp"
 #include "json.hpp"
 #include "journey_uid.hpp"
 #include "sweep.hpp"
@@ -243,7 +245,26 @@ static void test_json_roundtrip_and_escaping() {
   REQUIRE(s.find("\"journey_uid\":\"v2:DE:DB:deadbeefcafebabe\"") !=
          std::string::npos);
   REQUIRE(s.find("\"leg_alternatives\":[]") != std::string::npos);
+  REQUIRE(s.find("\"meat_dp_enabled\":false") != std::string::npos);
+  REQUIRE(s.find("\"meat_dp_applied\":false") != std::string::npos);
   REQUIRE(json::escape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd");
+
+  auto const f = json::extract_f64(R"({"openboards_real_delay_sec":42.5})",
+                                   "openboards_real_delay_sec");
+  REQUIRE(f.has_value() && std::fabs(*f - 42.5) < 1e-6);
+}
+
+static void test_http_query_params() {
+  std::string const raw =
+      "GET /route?from=Frankfurt+%28Main%29+Hbf&to=8000261&use_meat_dp=1&window_min=90 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  auto const req = parse_http_request(raw);
+  REQUIRE(req.method == "GET");
+  REQUIRE(req.path == "/route");
+  auto const qp = parse_query_params(req.query);
+  REQUIRE(qp.at("from") == "Frankfurt (Main) Hbf");
+  REQUIRE(qp.at("to") == "8000261");
+  REQUIRE(qp.at("use_meat_dp") == "1");
+  REQUIRE(qp.at("window_min") == "90");
 }
 
 int main() {
@@ -251,6 +272,7 @@ int main() {
   test_journey_uid_v2();
   test_dedup_static_and_direct_alts();
   test_json_roundtrip_and_escaping();
+  test_http_query_params();
   std::cout << "All nigiri-gateway core tests PASSED\n";
   return 0;
 }

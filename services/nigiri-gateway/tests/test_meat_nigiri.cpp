@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "meat_nigiri.hpp"
+#include "meat_rerank.hpp"
 
 #define REQUIRE(cond)                                                          \
   do {                                                                         \
@@ -348,6 +349,91 @@ static void test_multi_candidate_fallback_independence() {
   REQUIRE(std::fabs(p->expected_arr_epoch_sec - expected) < 1e-3);
 }
 
+static void test_meat_rerank_wiring_and_fallback() {
+  using rtr::gateway::CandidateJourney;
+  using rtr::gateway::CandidateLeg;
+
+  auto make_leg = [](std::string uid, std::string route, std::string from,
+                     std::string to, std::uint16_t enter, std::uint16_t exit,
+                     std::int64_t dep, std::int64_t arr,
+                     std::string dep_trk = "1", std::string arr_trk = "1",
+                     bool canceled = false) {
+    CandidateLeg l;
+    l.journey_uid = std::move(uid);
+    l.route_short = std::move(route);
+    l.from_id = std::move(from);
+    l.to_id = std::move(to);
+    l.stop_enter = enter;
+    l.stop_exit = exit;
+    l.sched_dep_epoch_sec = dep;
+    l.sched_arr_epoch_sec = arr;
+    l.rt_dep_epoch_sec = dep;
+    l.rt_arr_epoch_sec = arr;
+    l.dep_track = std::move(dep_trk);
+    l.arr_track = std::move(arr_trk);
+    l.is_canceled = canceled;
+    return l;
+  };
+
+  CandidateJourney j_risky_fast;
+  j_risky_fast.id = "j_fast";
+  j_risky_fast.dep_epoch_sec = 0;
+  j_risky_fast.arr_epoch_sec = 1700;
+  j_risky_fast.transfers = 1;
+  j_risky_fast.legs = {
+      make_leg("v2:DE:DB:in", "ICE 512", "ORIGIN", "HUB", 0, 1, 0, 1000, "1", "2"),
+      make_leg("v2:DE:DB:fast", "RE 30", "HUB", "DEST", 0, 1, 1180, 1700, "3", "1"),
+  };
+
+  CandidateJourney j_safe_slow;
+  j_safe_slow.id = "j_slow";
+  j_safe_slow.dep_epoch_sec = 0;
+  j_safe_slow.arr_epoch_sec = 2200;
+  j_safe_slow.transfers = 1;
+  j_safe_slow.legs = {
+      make_leg("v2:DE:DB:in", "ICE 512", "ORIGIN", "HUB", 0, 1, 0, 1000, "1", "2"),
+      make_leg("v2:DE:DB:slow", "RE 40", "HUB", "DEST", 0, 1, 1500, 2200, "6", "1"),
+  };
+
+  std::vector<CandidateJourney> cands = {j_safe_slow, j_risky_fast};
+  TransferOverrideTable empty_ov;
+  SubMinuteDelayOverlay empty_delay;
+  CorridorEnvelope empty_env;
+
+  // 1. Clean fallback when no overlays/overrides/corridor loaded.
+  auto const fb = apply_meat_dp_to_candidates(
+      cands, "DEST", 3000, 4, empty_ov, empty_delay, empty_env, 240, true);
+  REQUIRE(!fb.applied);
+  REQUIRE(fb.fallback_no_overlay);
+  REQUIRE(cands[0].id == "j_slow");  // order untouched
+
+  // 2. With Systemanschluss override + sub-minute delay overlay, DP runs and
+  // populates meat_* fields on candidates and sub_min_* delay fields on legs.
+  TransferOverrideTable ov;
+  ov.set_systemanschluss("HUB", "ICE 512", "RE 30", 150, true, "Systemanschluss");
+  SubMinuteDelayOverlay delays;
+  delays.set_entry(
+      DelayOverlayKey{"v2:DE:DB:in", 1, DelayEventType::kArr},
+      DelayOverlayEntry{
+          .delay_sec = 0,
+          .openboards_real_delay_sec = 20.5,
+          .source = DelaySource::kGtfsRt,
+      });
+
+  auto const res = apply_meat_dp_to_candidates(
+      cands, "DEST", 3000, 4, ov, delays, empty_env, 240, true);
+  REQUIRE(res.applied);
+  REQUIRE(!res.fallback_no_overlay);
+  REQUIRE(res.overrides_applied >= 1);
+  REQUIRE(res.subminute_events_used >= 1);
+  REQUIRE(res.candidates_rescored == 2);
+  REQUIRE(cands[0].meat_expected_arr_epoch_sec.has_value());
+  REQUIRE(cands[0].meat_override_applied);
+  REQUIRE(cands[0].meat_subminute_applied);
+  REQUIRE(cands[0].legs[0].sub_min_arr_delay_sec.has_value());
+  REQUIRE(*cands[0].legs[0].sub_min_arr_delay_sec == 21);
+}
+
 int main() {
   test_transfer_override_precedence();
   test_clamped_monotonic_delay_propagation();
@@ -356,6 +442,7 @@ int main() {
   test_corridor_pruning_preserves_optimal_value();
   test_clamped_stop_slack_respects_monotonic_floor();
   test_multi_candidate_fallback_independence();
+  test_meat_rerank_wiring_and_fallback();
   std::cout << "All meat_nigiri DP tests PASSED\n";
   return 0;
 }

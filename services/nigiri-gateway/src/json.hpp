@@ -65,6 +65,15 @@ inline std::string opt_i32(std::optional<std::int32_t> const& v) {
   return v.has_value() ? std::to_string(*v) : "null";
 }
 
+inline std::string opt_f64(std::optional<double> const& v) {
+  if (!v.has_value()) {
+    return "null";
+  }
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(3) << *v;
+  return oss.str();
+}
+
 inline std::string serialize_str_array(std::vector<std::string> const& items) {
   std::string out = "[";
   for (std::size_t i = 0; i < items.size(); ++i) {
@@ -105,7 +114,9 @@ inline std::string serialize_leg(CandidateLeg const& l) {
     << "\"dep_min\":" << l.dep_min << ","
     << "\"arr_min\":" << l.arr_min << ","
     << "\"live_dep_delay_min\":" << opt_i32(l.live_dep_delay_min) << ","
-    << "\"live_arr_delay_min\":" << opt_i32(l.live_arr_delay_min)
+    << "\"live_arr_delay_min\":" << opt_i32(l.live_arr_delay_min) << ","
+    << "\"sub_min_dep_delay_sec\":" << opt_i32(l.sub_min_dep_delay_sec) << ","
+    << "\"sub_min_arr_delay_sec\":" << opt_i32(l.sub_min_arr_delay_sec)
     << "}";
   return o.str();
 }
@@ -125,6 +136,14 @@ inline std::string serialize_journey(CandidateJourney const& j) {
     << "\"arr_min\":" << j.arr_min << ","
     << "\"duration_min\":" << j.duration_min << ","
     << "\"matched_profiles\":" << serialize_str_array(j.matched_profiles) << ","
+    << "\"meat_expected_arr_epoch_sec\":"
+    << opt_f64(j.meat_expected_arr_epoch_sec) << ","
+    << "\"meat_p_catch_min\":" << opt_f64(j.meat_p_catch_min) << ","
+    << "\"meat_slack_sec\":" << opt_f64(j.meat_slack_sec) << ","
+    << "\"meat_override_applied\":"
+    << (j.meat_override_applied ? "true" : "false") << ","
+    << "\"meat_subminute_applied\":"
+    << (j.meat_subminute_applied ? "true" : "false") << ","
     << "\"legs\":[";
   for (std::size_t i = 0; i < j.legs.size(); ++i) {
     if (i > 0) {
@@ -150,6 +169,11 @@ inline std::string serialize_route_response(RouteResponse const& r) {
     << "\"deduped_candidates\":" << r.deduped_candidates << ","
     << "\"static_pass_added\":" << r.static_pass_added << ","
     << "\"leg_alt_added\":" << r.leg_alt_added << ","
+    << "\"meat_dp_enabled\":" << (r.meat_dp_enabled ? "true" : "false") << ","
+    << "\"meat_dp_applied\":" << (r.meat_dp_applied ? "true" : "false") << ","
+    << "\"meat_override_count\":" << r.meat_override_count << ","
+    << "\"meat_overrides_applied\":" << r.meat_overrides_applied << ","
+    << "\"meat_subminute_events_used\":" << r.meat_subminute_events_used << ","
     << "\"profiles_run\":" << serialize_str_array(r.profiles_run) << ","
     << "\"candidates\":[";
   for (std::size_t i = 0; i < r.candidates.size(); ++i) {
@@ -292,6 +316,42 @@ inline std::optional<bool> extract_bool(std::string_view body,
     return false;
   }
   return std::nullopt;
+}
+
+inline std::optional<double> extract_f64(std::string_view body,
+                                         std::string_view key) {
+  auto const needle = "\"" + std::string(key) + "\"";
+  auto pos = body.find(needle);
+  if (pos == std::string_view::npos) {
+    return std::nullopt;
+  }
+  pos = body.find(':', pos + needle.size());
+  if (pos == std::string_view::npos) {
+    return std::nullopt;
+  }
+  ++pos;
+  while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t' ||
+                               body[pos] == '\r' || body[pos] == '\n')) {
+    ++pos;
+  }
+  if (pos >= body.size()) {
+    return std::nullopt;
+  }
+  std::size_t end = pos;
+  while (end < body.size() &&
+         ((body[end] >= '0' && body[end] <= '9') || body[end] == '-' ||
+          body[end] == '+' || body[end] == '.' || body[end] == 'e' ||
+          body[end] == 'E')) {
+    ++end;
+  }
+  if (end == pos) {
+    return std::nullopt;
+  }
+  try {
+    return std::stod(std::string(body.substr(pos, end - pos)));
+  } catch (...) {
+    return std::nullopt;
+  }
 }
 
 }  // namespace rtr::gateway::json

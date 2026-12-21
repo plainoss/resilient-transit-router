@@ -1,14 +1,17 @@
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "dedup.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
+#include "meat_nigiri.hpp"
 #include "nigiri_backend.hpp"
 #include "sweep.hpp"
 
@@ -31,12 +34,72 @@ std::string env_or(char const* key, std::string const& fallback) {
   return fallback;
 }
 
+bool env_bool(char const* key, bool fallback = false) {
+  if (char const* v = std::getenv(key); v != nullptr && v[0] != '\0') {
+    std::string s(v);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s == "1" || s == "true" || s == "yes";
+  }
+  return fallback;
+}
+
+std::optional<bool> parse_bool_param(std::string const& s) {
+  std::string lower = s;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower == "1" || lower == "true" || lower == "yes") {
+    return true;
+  }
+  if (lower == "0" || lower == "false" || lower == "no") {
+    return false;
+  }
+  return std::nullopt;
+}
+
 class StubBackend final : public RoutingBackend {
  public:
+  explicit StubBackend(bool use_meat_dp = false) : use_meat_dp_(use_meat_dp) {}
+
   std::string backend_name() const override { return "stub-no-nigiri"; }
   bool ready() const override { return true; }
   std::uint64_t generation() const override { return generation_; }
   std::int64_t rt_feed_timestamp() const override { return 0; }
+  bool meat_dp_enabled() const override { return use_meat_dp_; }
+
+  std::size_t override_count() const override {
+    std::lock_guard lock(mu_);
+    return overrides_.size();
+  }
+
+  std::size_t overlay_entry_count() const override {
+    std::lock_guard lock(mu_);
+    return delay_overlay_.size();
+  }
+
+  void upsert_transfer_override(meat::TransferOverrideKey const& key,
+                                meat::TransferOverride const& val) override {
+    std::lock_guard lock(mu_);
+    overrides_.upsert(key, val);
+  }
+
+  void set_delay_overlay_entry(meat::DelayOverlayKey const& key,
+                               meat::DelayOverlayEntry const& entry) override {
+    std::lock_guard lock(mu_);
+    delay_overlay_.set_entry(key, entry);
+  }
+
+  void set_trip_canceled_overlay(std::string const& trip_uid,
+                                 bool partial) override {
+    std::lock_guard lock(mu_);
+    delay_overlay_.set_trip_canceled(trip_uid, partial);
+  }
+
+  void clear_overlays() override {
+    std::lock_guard lock(mu_);
+    overrides_.clear();
+    delay_overlay_.clear();
+  }
 
   RouteResponse route(RouteRequest const& req) override {
     auto const t0 = std::chrono::steady_clock::now();
@@ -44,6 +107,11 @@ class StubBackend final : public RoutingBackend {
     resp.backend = backend_name();
     resp.from = req.from;
     resp.to = req.to;
+    resp.meat_dp_enabled = req.use_meat_dp.value_or(use_meat_dp_);
+    {
+      std::lock_guard lock(mu_);
+      resp.meat_override_count = overrides_.size();
+    }
     for (auto const& p : k_default_sweep_profiles()) {
       resp.profiles_run.push_back(p.name);
     }
@@ -70,6 +138,10 @@ class StubBackend final : public RoutingBackend {
   }
 
  private:
+  bool use_meat_dp_{false};
+  mutable std::mutex mu_;
+  meat::TransferOverrideTable overrides_;
+  meat::SubMinuteDelayOverlay delay_overlay_;
   std::uint64_t generation_{0};
 };
 
@@ -89,12 +161,13 @@ int main() {
   cfg.timetable_path = env_or("NIGIRI_TIMETABLE_PATH", "");
   cfg.gtfsrt_path = env_or("NIGIRI_GTFSRT_PATH", "");
   cfg.feed_ns = env_or("NIGIRI_FEED_NS", "DE");
+  cfg.use_meat_dp = env_bool("NIGIRI_GATEWAY_USE_MEAT_DP", false);
 
   std::unique_ptr<RoutingBackend> backend;
 #if NIGIRI_GATEWAY_WITH_NIGIRI
   backend = make_nigiri_backend(cfg);
 #else
-  backend = std::make_unique<StubBackend>();
+  backend = std::make_unique<StubBackend>(cfg.use_meat_dp);
 #endif
 
   HttpServer server(
@@ -108,34 +181,206 @@ int main() {
               << "\"backend\":" << json::quote(backend->backend_name()) << ","
               << "\"timetable_generation\":" << backend->generation() << ","
               << "\"rt_feed_timestamp\":" << backend->rt_feed_timestamp() << ","
-              << "\"sweep_k\":4"
+              << "\"sweep_k\":4,"
+              << "\"meat_dp_enabled\":"
+              << (backend->meat_dp_enabled() ? "true" : "false") << ","
+              << "\"override_count\":" << backend->override_count() << ","
+              << "\"overlay_entry_count\":" << backend->overlay_entry_count()
               << "}";
           return HttpResponse{.status = ok ? 200 : 503, .body = oss.str()};
         }
 
-        if (req.path == "/route") {
+        if (req.path == "/overlay") {
+          if (req.method == "GET") {
+            std::ostringstream oss;
+            oss << "{"
+                << "\"ok\":true,"
+                << "\"meat_dp_enabled\":"
+                << (backend->meat_dp_enabled() ? "true" : "false") << ","
+                << "\"override_count\":" << backend->override_count() << ","
+                << "\"overlay_entry_count\":" << backend->overlay_entry_count()
+                << "}";
+            return HttpResponse{.status = 200, .body = oss.str()};
+          }
           if (req.method != "POST") {
             return HttpResponse{
                 .status = 405,
-                .body = R"({"ok":false,"error":"use POST /route"})"};
+                .body = R"({"ok":false,"error":"use GET or POST /overlay"})"};
           }
+          auto const action = json::extract_string(req.body, "action");
+          if (action.has_value() && *action == "clear") {
+            backend->clear_overlays();
+          } else if (auto const trip_uid =
+                         json::extract_string(req.body, "trip_uid");
+                     trip_uid.has_value() && !trip_uid->empty()) {
+            auto const stop_opt = json::extract_i64(req.body, "stop_idx");
+            bool const is_canceled =
+                json::extract_bool(req.body, "is_canceled").value_or(false);
+            if (!stop_opt.has_value() && is_canceled) {
+              bool const partial =
+                  json::extract_bool(req.body, "is_partial_cancel")
+                      .value_or(false);
+              backend->set_trip_canceled_overlay(*trip_uid, partial);
+            } else {
+              auto const ev_str =
+                  json::extract_string(req.body, "event_type").value_or("dep");
+              auto const ev_type = (ev_str == "arr")
+                                       ? meat::DelayEventType::kArr
+                                       : meat::DelayEventType::kDep;
+              auto const src_str =
+                  json::extract_string(req.body, "source").value_or("gtfsrt");
+              meat::DelaySource src = meat::DelaySource::kGtfsRt;
+              if (src_str == "openboards_real") {
+                src = meat::DelaySource::kOpenBoardsReal;
+              } else if (src_str == "predicted") {
+                src = meat::DelaySource::kPredicted;
+              } else if (src_str == "static") {
+                src = meat::DelaySource::kStatic;
+              }
+              meat::DelayOverlayEntry entry{
+                  .delay_sec = static_cast<std::int32_t>(
+                      json::extract_i64(req.body, "delay_sec").value_or(0)),
+                  .openboards_real_delay_sec =
+                      json::extract_f64(req.body, "openboards_real_delay_sec"),
+                  .updated_epoch_sec =
+                      json::extract_i64(req.body, "updated_epoch_sec")
+                          .value_or(0),
+                  .is_canceled = is_canceled,
+                  .is_partial_cancel =
+                      json::extract_bool(req.body, "is_partial_cancel")
+                          .value_or(false),
+                  .source = src,
+              };
+              auto const stop_idx = static_cast<std::uint16_t>(
+                  std::clamp<std::int64_t>(stop_opt.value_or(0), 0, 65535));
+              backend->set_delay_overlay_entry(
+                  meat::DelayOverlayKey{*trip_uid, stop_idx, ev_type}, entry);
+            }
+          } else if (auto const station_id =
+                         json::extract_string(req.body, "station_id");
+                     station_id.has_value() && !station_id->empty()) {
+            auto const kind_str =
+                json::extract_string(req.body, "kind").value_or("hub_platform");
+            meat::TransferOverrideKind kind =
+                meat::TransferOverrideKind::kHubPlatform;
+            if (kind_str == "systemanschluss") {
+              kind = meat::TransferOverrideKind::kSystemanschluss;
+            } else if (kind_str == "kopfbahnhof") {
+              kind = meat::TransferOverrideKind::kKopfbahnhof;
+            } else if (kind_str == "manual") {
+              kind = meat::TransferOverrideKind::kManual;
+            }
+            meat::TransferOverrideKey key{
+                .station_id = *station_id,
+                .from_route =
+                    json::extract_string(req.body, "from_route").value_or("*"),
+                .to_route =
+                    json::extract_string(req.body, "to_route").value_or("*"),
+                .from_track =
+                    json::extract_string(req.body, "from_track").value_or("*"),
+                .to_track =
+                    json::extract_string(req.body, "to_track").value_or("*"),
+            };
+            meat::TransferOverride val{
+                .kind = kind,
+                .min_transfer_sec = static_cast<std::int32_t>(
+                    json::extract_i64(req.body, "min_transfer_sec")
+                        .value_or(240)),
+                .extra_buffer_sec = static_cast<std::int32_t>(
+                    json::extract_i64(req.body, "extra_buffer_sec")
+                        .value_or(0)),
+                .guaranteed =
+                    json::extract_bool(req.body, "guaranteed").value_or(false),
+                .label = json::extract_string(req.body, "label").value_or(""),
+            };
+            backend->upsert_transfer_override(key, val);
+          } else {
+            return HttpResponse{
+                .status = 400,
+                .body = R"({"ok":false,"error":"expected action=clear, station_id, or trip_uid"})"};
+          }
+          std::ostringstream oss;
+          oss << "{"
+              << "\"ok\":true,"
+              << "\"meat_dp_enabled\":"
+              << (backend->meat_dp_enabled() ? "true" : "false") << ","
+              << "\"override_count\":" << backend->override_count() << ","
+              << "\"overlay_entry_count\":" << backend->overlay_entry_count()
+              << "}";
+          return HttpResponse{.status = 200, .body = oss.str()};
+        }
+
+        if (req.path == "/route") {
           RouteRequest r;
-          r.from = json::extract_string(req.body, "from").value_or("");
-          r.to = json::extract_string(req.body, "to").value_or("");
-          r.date = json::extract_string(req.body, "date").value_or("");
-          r.dep_epoch_sec =
-              json::extract_i64(req.body, "dep_epoch_sec").value_or(0);
-          r.window_min = static_cast<std::int32_t>(
-              json::extract_i64(req.body, "window_min").value_or(120));
-          auto const raw_transfers =
-              json::extract_i64(req.body, "max_transfers").value_or(4);
-          r.max_transfers = static_cast<std::uint8_t>(
-              std::clamp<std::int64_t>(raw_transfers, 0, 10));
-          r.include_static_pass =
-              json::extract_bool(req.body, "include_static_pass").value_or(true);
-          r.include_leg_alternatives =
-              json::extract_bool(req.body, "include_leg_alternatives")
-                  .value_or(true);
+          if (req.method == "POST") {
+            r.from = json::extract_string(req.body, "from").value_or("");
+            r.to = json::extract_string(req.body, "to").value_or("");
+            r.date = json::extract_string(req.body, "date").value_or("");
+            r.dep_epoch_sec =
+                json::extract_i64(req.body, "dep_epoch_sec").value_or(0);
+            r.window_min = static_cast<std::int32_t>(
+                json::extract_i64(req.body, "window_min").value_or(120));
+            auto const raw_transfers =
+                json::extract_i64(req.body, "max_transfers").value_or(4);
+            r.max_transfers = static_cast<std::uint8_t>(
+                std::clamp<std::int64_t>(raw_transfers, 0, 10));
+            r.include_static_pass =
+                json::extract_bool(req.body, "include_static_pass")
+                    .value_or(true);
+            r.include_leg_alternatives =
+                json::extract_bool(req.body, "include_leg_alternatives")
+                    .value_or(true);
+            r.use_meat_dp = json::extract_bool(req.body, "use_meat_dp");
+            if (auto const sm =
+                    json::extract_i64(req.body, "sub_min_delay_sec");
+                sm.has_value()) {
+              r.sub_min_delay_sec = static_cast<std::int32_t>(*sm);
+            }
+          } else if (req.method == "GET") {
+            auto const qp = parse_query_params(req.query);
+            auto get_str = [&](char const* k) -> std::string {
+              auto it = qp.find(k);
+              return it == qp.end() ? "" : it->second;
+            };
+            auto get_i64 = [&](char const* k) -> std::optional<std::int64_t> {
+              auto it = qp.find(k);
+              if (it == qp.end() || it->second.empty()) {
+                return std::nullopt;
+              }
+              try {
+                return std::stoll(it->second);
+              } catch (...) {
+                return std::nullopt;
+              }
+            };
+            r.from = get_str("from");
+            r.to = get_str("to");
+            r.date = get_str("date");
+            r.dep_epoch_sec = get_i64("dep_epoch_sec").value_or(0);
+            r.window_min = static_cast<std::int32_t>(
+                get_i64("window_min").value_or(120));
+            auto const raw_transfers = get_i64("max_transfers").value_or(4);
+            r.max_transfers = static_cast<std::uint8_t>(
+                std::clamp<std::int64_t>(raw_transfers, 0, 10));
+            if (auto it = qp.find("include_static_pass"); it != qp.end()) {
+              r.include_static_pass =
+                  parse_bool_param(it->second).value_or(true);
+            }
+            if (auto it = qp.find("include_leg_alternatives"); it != qp.end()) {
+              r.include_leg_alternatives =
+                  parse_bool_param(it->second).value_or(true);
+            }
+            if (auto it = qp.find("use_meat_dp"); it != qp.end()) {
+              r.use_meat_dp = parse_bool_param(it->second);
+            }
+            if (auto const sm = get_i64("sub_min_delay_sec"); sm.has_value()) {
+              r.sub_min_delay_sec = static_cast<std::int32_t>(*sm);
+            }
+          } else {
+            return HttpResponse{
+                .status = 405,
+                .body = R"({"ok":false,"error":"use GET or POST /route"})"};
+          }
 
           if (r.from.empty() || r.to.empty()) {
             return HttpResponse{
