@@ -81,6 +81,15 @@ def _to_int64(val: int) -> int:
     return val
 
 
+def _read_ld(buf: bytes | memoryview, pos: int, end: int) -> tuple[int, int]:
+    """Read length-delimited field bounds `(start, stop)` with strict truncation check."""
+    ln, pos = _read_varint(buf, pos, end)
+    stop = pos + ln
+    if stop > end:
+        raise ValueError("truncated length-delimited field")
+    return pos, stop
+
+
 def _skip_field(buf: bytes | memoryview, pos: int, end: int, wire: int) -> int:
     if wire == 0:  # varint
         _, pos = _read_varint(buf, pos, end)
@@ -90,10 +99,8 @@ def _skip_field(buf: bytes | memoryview, pos: int, end: int, wire: int) -> int:
             raise ValueError("truncated 64-bit field")
         return pos + 8
     if wire == 2:  # length-delimited
-        ln, pos = _read_varint(buf, pos, end)
-        if pos + ln > end:
-            raise ValueError("truncated length-delimited field")
-        return pos + ln
+        _, stop = _read_ld(buf, pos, end)
+        return stop
     if wire == 5:  # 32-bit
         if pos + 4 > end:
             raise ValueError("truncated 32-bit field")
@@ -129,17 +136,17 @@ def _decode_stop_time_update(buf: memoryview, start: int, end: int) -> StopTimeU
             v, pos = _read_varint(buf, pos, end)
             rec.stop_sequence = int(v)
         elif fn == 2 and wire == 2:
-            ln, pos = _read_varint(buf, pos, end)
-            rec.arr_delay_sec, rec.arr_time_sec = _decode_stop_time_event(buf, pos, pos + ln)
-            pos += ln
+            s_pos, s_end = _read_ld(buf, pos, end)
+            rec.arr_delay_sec, rec.arr_time_sec = _decode_stop_time_event(buf, s_pos, s_end)
+            pos = s_end
         elif fn == 3 and wire == 2:
-            ln, pos = _read_varint(buf, pos, end)
-            rec.dep_delay_sec, rec.dep_time_sec = _decode_stop_time_event(buf, pos, pos + ln)
-            pos += ln
+            s_pos, s_end = _read_ld(buf, pos, end)
+            rec.dep_delay_sec, rec.dep_time_sec = _decode_stop_time_event(buf, s_pos, s_end)
+            pos = s_end
         elif fn == 4 and wire == 2:
-            ln, pos = _read_varint(buf, pos, end)
-            rec.stop_id = bytes(buf[pos : pos + ln]).decode("utf-8", errors="replace")
-            pos += ln
+            s_pos, s_end = _read_ld(buf, pos, end)
+            rec.stop_id = bytes(buf[s_pos:s_end]).decode("utf-8", errors="replace")
+            pos = s_end
         elif fn == 5 and wire == 0:
             v, pos = _read_varint(buf, pos, end)
             rec.schedule_relationship = int(v)
@@ -158,20 +165,20 @@ def _decode_trip_descriptor(buf: memoryview, start: int, end: int) -> tuple[str,
         tag, pos = _read_varint(buf, pos, end)
         fn, wire = tag >> 3, tag & 0x7
         if fn == 1 and wire == 2:
-            ln, pos = _read_varint(buf, pos, end)
-            trip_id = bytes(buf[pos : pos + ln]).decode("utf-8", errors="replace")
-            pos += ln
+            s_pos, s_end = _read_ld(buf, pos, end)
+            trip_id = bytes(buf[s_pos:s_end]).decode("utf-8", errors="replace")
+            pos = s_end
         elif fn == 3 and wire == 2:
-            ln, pos = _read_varint(buf, pos, end)
-            start_date = bytes(buf[pos : pos + ln]).decode("utf-8", errors="replace")
-            pos += ln
+            s_pos, s_end = _read_ld(buf, pos, end)
+            start_date = bytes(buf[s_pos:s_end]).decode("utf-8", errors="replace")
+            pos = s_end
         elif fn == 4 and wire == 0:
             v, pos = _read_varint(buf, pos, end)
             sched_rel = int(v)
         elif fn == 5 and wire == 2:
-            ln, pos = _read_varint(buf, pos, end)
-            route_id = bytes(buf[pos : pos + ln]).decode("utf-8", errors="replace")
-            pos += ln
+            s_pos, s_end = _read_ld(buf, pos, end)
+            route_id = bytes(buf[s_pos:s_end]).decode("utf-8", errors="replace")
+            pos = s_end
         else:
             pos = _skip_field(buf, pos, end, wire)
     return trip_id, route_id, start_date, sched_rel
@@ -186,16 +193,16 @@ def _decode_trip_update(
         tag, pos = _read_varint(buf, pos, end)
         fn, wire = tag >> 3, tag & 0x7
         if fn == 1 and wire == 2:
-            ln, pos = _read_varint(buf, pos, end)
+            s_pos, s_end = _read_ld(buf, pos, end)
             tu.trip_id, tu.route_id, tu.start_date, tu.schedule_relationship = _decode_trip_descriptor(
-                buf, pos, pos + ln
+                buf, s_pos, s_end
             )
-            pos += ln
+            pos = s_end
         elif fn == 2 and wire == 2:
-            ln, pos = _read_varint(buf, pos, end)
+            s_pos, s_end = _read_ld(buf, pos, end)
             if max_stus is None or len(tu.stop_time_updates) < max_stus:
-                tu.stop_time_updates.append(_decode_stop_time_update(buf, pos, pos + ln))
-            pos += ln
+                tu.stop_time_updates.append(_decode_stop_time_update(buf, s_pos, s_end))
+            pos = s_end
         else:
             pos = _skip_field(buf, pos, end, wire)
     return tu
@@ -217,9 +224,7 @@ def decode_feed_message(
         tag, pos = _read_varint(mv, pos, end)
         fn, wire = tag >> 3, tag & 0x7
         if fn == 1 and wire == 2:  # header
-            ln, pos = _read_varint(mv, pos, end)
-            h_pos = pos
-            h_end = pos + ln
+            h_pos, h_end = _read_ld(mv, pos, end)
             while h_pos < h_end:
                 htag, h_pos = _read_varint(mv, h_pos, h_end)
                 hfn, hwire = htag >> 3, htag & 0x7
@@ -230,31 +235,29 @@ def decode_feed_message(
                     h_pos = _skip_field(mv, h_pos, h_end, hwire)
             pos = h_end
         elif fn == 2 and wire == 2:  # entity
-            ln, pos = _read_varint(mv, pos, end)
+            e_pos, e_end = _read_ld(mv, pos, end)
             feed.total_entities += 1
             if max_trips is None or len(feed.trip_updates) < max_trips:
-                e_pos = pos
-                e_end = pos + ln
                 entity_id = ""
                 tu_range: tuple[int, int] | None = None
                 while e_pos < e_end:
                     etag, e_pos = _read_varint(mv, e_pos, e_end)
                     efn, ewire = etag >> 3, etag & 0x7
                     if efn == 1 and ewire == 2:
-                        eln, e_pos = _read_varint(mv, e_pos, e_end)
-                        entity_id = bytes(mv[e_pos : e_pos + eln]).decode("utf-8", errors="replace")
-                        e_pos += eln
+                        s_pos, s_end = _read_ld(mv, e_pos, e_end)
+                        entity_id = bytes(mv[s_pos:s_end]).decode("utf-8", errors="replace")
+                        e_pos = s_end
                     elif efn == 3 and ewire == 2:
-                        eln, e_pos = _read_varint(mv, e_pos, e_end)
-                        tu_range = (e_pos, e_pos + eln)
-                        e_pos += eln
+                        s_pos, s_end = _read_ld(mv, e_pos, e_end)
+                        tu_range = (s_pos, s_end)
+                        e_pos = s_end
                     else:
                         e_pos = _skip_field(mv, e_pos, e_end, ewire)
                 if tu_range is not None:
                     feed.trip_updates.append(
                         _decode_trip_update(mv, tu_range[0], tu_range[1], entity_id, max_stus_per_trip)
                     )
-            pos += ln
+            pos = e_end
         else:
             pos = _skip_field(mv, pos, end, wire)
 

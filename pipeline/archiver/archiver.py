@@ -170,12 +170,64 @@ class BronzeWriteResult:
 class BronzeWriter:
     """Writes raw `.pb.zst` / `.json.zst` frames under strict `license=<tag>/` prefixes."""
 
-    def __init__(self, root_dir: Path, *, zstd_level: int = DEFAULT_ZSTD_LEVEL, dry_run: bool = False) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        *,
+        zstd_level: int = DEFAULT_ZSTD_LEVEL,
+        dry_run: bool = False,
+        persist_state: bool = True,
+    ) -> None:
         self.root_dir = Path(root_dir)
         self.zstd_level = int(zstd_level)
         self.dry_run = bool(dry_run)
+        self.persist_state = bool(persist_state)
+        self._state_path = self.root_dir / ".archiver_state.json"
         self._seen_sha: dict[str, set[str]] = {}
         self._validators: dict[str, HttpValidatorState] = {}
+        if self.persist_state:
+            self._load_state()
+
+    def _load_state(self) -> None:
+        if not self._state_path.exists():
+            return
+        try:
+            doc = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        raw_seen = doc.get("seen_sha", {})
+        if isinstance(raw_seen, dict):
+            for tag, digests in raw_seen.items():
+                if isinstance(digests, list):
+                    self._seen_sha[str(tag)] = set(str(d) for d in digests)
+        raw_val = doc.get("validators", {})
+        if isinstance(raw_val, dict):
+            for url, st in raw_val.items():
+                if isinstance(st, dict):
+                    self._validators[str(url)] = HttpValidatorState(
+                        etag=st.get("etag"),
+                        last_modified=st.get("last_modified"),
+                        last_sha256=st.get("last_sha256"),
+                    )
+
+    def _save_state(self) -> None:
+        if not self.persist_state or self.dry_run:
+            return
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "seen_sha": {tag: sorted(s)[-2000:] for tag, s in self._seen_sha.items()},
+            "validators": {
+                url: {
+                    "etag": st.etag,
+                    "last_modified": st.last_modified,
+                    "last_sha256": st.last_sha256,
+                }
+                for url, st in self._validators.items()
+            },
+        }
+        tmp = self._state_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(self._state_path)
 
     def _validate_ext(self, fmt: str) -> str:
         ext = fmt.strip().lower().lstrip(".")
@@ -243,6 +295,7 @@ class BronzeWriter:
         tmp_path.write_bytes(comp)
         tmp_path.replace(out_path)
         seen.add(digest)
+        self._save_state()
         return BronzeWriteResult(
             written=True,
             reason="ok",
@@ -297,10 +350,14 @@ class BronzeWriter:
                     )
                 raw = resp.read()
                 enc = (resp.headers.get("Content-Encoding") or "").lower()
-                if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+                if "gzip" in enc or (not enc and raw[:2] == b"\x1f\x8b"):
                     import gzip
 
-                    raw = gzip.decompress(raw)
+                    try:
+                        raw = gzip.decompress(raw)
+                    except (gzip.BadGzipFile, OSError):
+                        if "gzip" in enc:
+                            raise
                 st.etag = resp.headers.get("ETag") or st.etag
                 st.last_modified = resp.headers.get("Last-Modified") or st.last_modified
         except urllib.error.HTTPError as exc:
@@ -326,6 +383,7 @@ class BronzeWriter:
         )
         if res.sha256:
             st.last_sha256 = res.sha256
+        self._save_state()
         return res
 
 
@@ -336,16 +394,28 @@ class SilverDeltaEncoder:
     root_dir: Path
     zstd_level: int = DEFAULT_ZSTD_LEVEL
     dry_run: bool = False
+    state_ttl_sec: int = 6 * 3600
     _prior_state: dict[tuple[str, str, str, int, str], tuple[int | None, int | None, bool, str]] = field(
         default_factory=dict
     )
+    _state_last_seen_ts: dict[tuple[str, str, str, int, str], int] = field(default_factory=dict)
     _buffers: dict[tuple[str, str, str], list[dict[str, Any]]] = field(default_factory=dict)
     _written_files: dict[tuple[str, str, str], list[Path]] = field(default_factory=dict)
     total_seen_rows: int = 0
     total_emitted_rows: int = 0
 
+    def _evict_expired_state(self, now_ts_sec: int) -> None:
+        if self.state_ttl_sec <= 0:
+            return
+        cutoff = int(now_ts_sec) - int(self.state_ttl_sec)
+        expired = [k for k, ts in self._state_last_seen_ts.items() if ts < cutoff]
+        for k in expired:
+            self._state_last_seen_ts.pop(k, None)
+            self._prior_state.pop(k, None)
+
     def ingest_rows(self, rows: Sequence[Mapping[str, Any]], *, bucket_ts_sec: int) -> int:
         """Filter incoming observations to deltas vs prior frame and buffer per `(license, dt, hr)`."""
+        self._evict_expired_state(bucket_ts_sec)
         dt_str, hr_str = _utc_dt_hr(bucket_ts_sec)
         emitted = 0
         for row in rows:
@@ -356,11 +426,15 @@ class SilverDeltaEncoder:
             stop_seq = int(row.get("stop_sequence", 0))
             event_kind = str(row.get("event_kind", "dep"))
             is_no_data = bool(row.get("is_no_data", False))
-            pred_sec = None if row.get("pred_sec") is None else int(row["pred_sec"])
             actual_sec = None if row.get("actual_sec") is None else int(row["actual_sec"])
-            delay_mod60 = row.get("delay_mod60_sec")
-            if delay_mod60 is None and pred_sec is not None and not is_no_data:
-                delay_mod60 = compute_delay_mod60_sec(pred_sec)
+            if is_no_data:
+                pred_sec = None
+                delay_mod60 = None
+            else:
+                pred_sec = None if row.get("pred_sec") is None else int(row["pred_sec"])
+                delay_mod60 = row.get("delay_mod60_sec")
+                if delay_mod60 is None and pred_sec is not None:
+                    delay_mod60 = compute_delay_mod60_sec(pred_sec)
             split_role_val = row.get("split_role", SplitRole.NONE.value)
             if isinstance(split_role_val, SplitRole):
                 split_role_val = split_role_val.value
@@ -368,6 +442,7 @@ class SilverDeltaEncoder:
 
             state_key = (tag, j_uid, sc_id, stop_seq, event_kind)
             state_val = (pred_sec, actual_sec, is_no_data, split_role)
+            self._state_last_seen_ts[state_key] = int(bucket_ts_sec)
             if self._prior_state.get(state_key) == state_val:
                 continue
             self._prior_state[state_key] = state_val
@@ -396,6 +471,16 @@ class SilverDeltaEncoder:
             self.total_emitted_rows += 1
         return emitted
 
+    def _discover_existing_parts(self, key: tuple[str, str, str], part_dir: Path) -> list[Path]:
+        existing = self._written_files.setdefault(key, [])
+        if part_dir.exists():
+            on_disk = sorted(part_dir.glob("rt_deltas_part-*.parquet"))
+            for p in on_disk:
+                if p not in existing:
+                    existing.append(p)
+        existing.sort()
+        return existing
+
     def flush_all(self) -> list[Path]:
         """Flush buffered deltas to `zstd-3` Parquet, enforcing `<= 2` files/hr per license prefix."""
         written: list[Path] = []
@@ -404,8 +489,8 @@ class SilverDeltaEncoder:
             if not rows:
                 continue
             tag, dt_str, hr_str = key
-            existing = self._written_files.setdefault(key, [])
             part_dir = self.root_dir / "silver" / license_prefix(tag) / f"dt={dt_str}" / f"hr={hr_str}"
+            existing = self._discover_existing_parts(key, part_dir)
 
             new_table = pa.Table.from_pylist(rows, schema=SILVER_SCHEMA)
             if self.dry_run:
@@ -417,7 +502,8 @@ class SilverDeltaEncoder:
 
             part_dir.mkdir(parents=True, exist_ok=True)
             if len(existing) < MAX_PARQUET_FILES_PER_HOUR:
-                part_path = part_dir / f"rt_deltas_part-{len(existing):03d}.parquet"
+                part_idx = len(existing)
+                part_path = part_dir / f"rt_deltas_part-{part_idx:03d}.parquet"
                 tmp = part_path.with_suffix(".parquet.tmp")
                 pq.write_table(
                     new_table,
@@ -459,24 +545,39 @@ def build_rclone_upload_cmd(local_dir: Path, cfg: ArchiverConfig) -> list[str]:
     if ssl_cert:
         cmd.extend(["--ca-cert", ssl_cert])
     dest = f"{cfg.r2_remote}:{cfg.r2_bucket}"
-    cmd.extend([str(local_dir), dest, "--exclude", "*.rtrp.zlib", "--exclude", "*.tmp"])
+    cmd.extend(
+        [
+            str(local_dir),
+            dest,
+            "--exclude",
+            "*.rtrp.zlib",
+            "--exclude",
+            "*.rtrp",
+            "--exclude",
+            "*.rtrp.zst",
+            "--exclude",
+            "*.tmp",
+            "--exclude",
+            ".archiver_state.json*",
+        ]
+    )
     return cmd
 
 
-def maybe_upload_r2(local_dir: Path, cfg: ArchiverConfig) -> bool:
+def maybe_upload_r2(local_dir: Path, cfg: ArchiverConfig, *, timeout_sec: float = 120.0) -> bool:
     """Upload staging dir to R2 only when `cfg.upload_r2` is True and not `cfg.dry_run`."""
     if not cfg.upload_r2 or cfg.dry_run:
         return False
     cmd = build_rclone_upload_cmd(local_dir, cfg)
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=timeout_sec)
     return True
 
 
-def run_shadow_once(cfg: ArchiverConfig) -> dict[str, Any]:
+def run_shadow_once(cfg: ArchiverConfig, *, bronze: BronzeWriter | None = None) -> dict[str, Any]:
     """Run one conditional fetch + Bronze write + optional R2 upload."""
-    bronze = BronzeWriter(cfg.out_dir, zstd_level=cfg.zstd_level, dry_run=cfg.dry_run)
+    writer = bronze or BronzeWriter(cfg.out_dir, zstd_level=cfg.zstd_level, dry_run=cfg.dry_run)
     ts = int(time.time())
-    res = bronze.fetch_and_write_conditional(
+    res = writer.fetch_and_write_conditional(
         url=cfg.gtfs_rt_url,
         license_tag=cfg.gtfs_rt_license,
         fmt="pb",
@@ -531,9 +632,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(run_shadow_once(cfg), indent=2))
         return 0
     if args.shadow_loop:
+        bronze = BronzeWriter(cfg.out_dir, zstd_level=cfg.zstd_level, dry_run=cfg.dry_run)
         iters = 0
         while True:
-            print(json.dumps(run_shadow_once(cfg)), flush=True)
+            print(json.dumps(run_shadow_once(cfg, bronze=bronze)), flush=True)
             iters += 1
             if args.max_iterations and iters >= args.max_iterations:
                 return 0

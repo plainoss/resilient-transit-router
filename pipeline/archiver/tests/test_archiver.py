@@ -20,7 +20,7 @@ from pipeline.archiver.archiver import (
     decompress_zst,
     sha256_hex,
 )
-from pipeline.archiver.backfill_verify import run_backfill_verify
+from pipeline.archiver.backfill_verify import _verify_license_isolation, run_backfill_verify
 from pipeline.archiver.pb_decoder import (
     STOP_REL_NO_DATA,
     DecodedFeed,
@@ -368,3 +368,101 @@ def test_backfill_verify_synthetic_sqlite(tmp_path: Path) -> None:
     assert report["isolation_check"]["passed"] is True
     assert report["max_parquet_files_per_hr"] <= 2
     assert report["projected_r2_gb_per_day"] < 1.2
+
+
+def test_bronze_state_persistence_across_restart(tmp_path: Path) -> None:
+    bw1 = BronzeWriter(tmp_path, zstd_level=3, persist_state=True)
+    payload = b"unique-pb-bytes-restart"
+    r1 = bw1.write_frame(payload=payload, license_tag="cc_by_4", fmt="pb", captured_ts=1797854400)
+    assert r1.written is True
+    assert (tmp_path / ".archiver_state.json").exists()
+
+    # Simulate restart with a fresh BronzeWriter instance
+    bw2 = BronzeWriter(tmp_path, zstd_level=3, persist_state=True)
+    r2 = bw2.write_frame(payload=payload, license_tag="cc_by_4", fmt="pb", captured_ts=1797854700)
+    assert r2.written is False
+    assert r2.reason == "duplicate_sha256"
+
+
+def test_silver_restart_discovers_existing_parts_and_no_data_sanitizes(tmp_path: Path) -> None:
+    ts = 1797854400
+    row_a = {
+        "pred_sec": 999,  # must be forced to None because is_no_data=True
+        "actual_sec": None,
+        "delay_mod60_sec": 39,  # must be forced to None because is_no_data=True
+        "obs_age_sec": 5,
+        "is_no_data": True,
+        "journey_uid": "jv2_0000000000000010",
+        "operator_uid": "fv:DB",
+        "split_role": SplitRole.NONE.value,
+        "level_tag": "surface",
+        "stop_cluster_id": "sc_surface_10",
+        "license_tag": "cc_by_4",
+        "source_frame_ts_ms": ts * 1000,
+        "stop_sequence": 1,
+        "event_kind": "dep",
+    }
+    enc1 = SilverDeltaEncoder(tmp_path, zstd_level=3)
+    assert enc1.ingest_rows([row_a], bucket_ts_sec=ts) == 1
+    p1 = enc1.flush_all()[0]
+    assert p1.name == "rt_deltas_part-000.parquet"
+    t1 = pq.read_table(p1)
+    assert t1.column("pred_sec").to_pylist() == [None]
+    assert t1.column("delay_mod60_sec").to_pylist() == [None]
+
+    # Restarted encoder must NOT overwrite part-000.parquet
+    enc2 = SilverDeltaEncoder(tmp_path, zstd_level=3, state_ttl_sec=60)
+    row_b = dict(row_a, is_no_data=False, pred_sec=120, delay_mod60_sec=0)
+    assert enc2.ingest_rows([row_b], bucket_ts_sec=ts + 300) == 1
+    p2 = enc2.flush_all()[0]
+    assert p2.name == "rt_deltas_part-001.parquet"
+    assert p1.exists()
+
+    # Third encoder compacts into part-001.parquet (still <= 2 files/hr)
+    enc3 = SilverDeltaEncoder(tmp_path, zstd_level=3)
+    row_c = dict(row_b, pred_sec=180)
+    assert enc3.ingest_rows([row_c], bucket_ts_sec=ts + 600) == 1
+    enc3.flush_all()
+    assert len(list(p1.parent.glob("rt_deltas_part-*.parquet"))) == 2
+    assert pq.read_table(p2).num_rows == 2
+
+    # TTL eviction removes stale keys
+    enc2.ingest_rows([dict(row_b, journey_uid="jv2_fresh")], bucket_ts_sec=ts + 1000)
+    assert ("cc_by_4", "jv2_0000000000000010", "sc_surface_10", 1, "dep") not in enc2._prior_state
+
+
+def test_pb_decoder_rejects_truncated_length_delimited() -> None:
+    # Field 1 (header), wire type 2 (length-delimited), length=50, only 3 bytes follow
+    truncated = bytes([0x0A, 50, 0x01, 0x02, 0x03])
+    with pytest.raises(ValueError, match="truncated length-delimited field"):
+        decode_feed_message(truncated)
+
+
+def test_high_latitude_clique_east_west_neighbors() -> None:
+    # Hamburg (~53.55°N): Δlon=0.0018° is ~119m east-west (well within 150m)
+    stops = [
+        StopPoint("hh:a", "Hamburg Hbf", 53.5527, 10.0060, "surface"),
+        StopPoint("hh:b", "Hamburg Hbf", 53.5527, 10.0078, "surface"),
+    ]
+    res = build_stop_clusters(stops, radius_m=150.0)
+    assert res.stop_to_cluster["hh:a"] == res.stop_to_cluster["hh:b"]
+    assert res.max_diameter_m <= 150.0
+
+
+def test_verify_license_isolation_catches_opaque_ob_payload(tmp_path: Path) -> None:
+    open_dir = tmp_path / "bronze/license=cc_by_4/dt=2026-12-21/hr=10"
+    open_dir.mkdir(parents=True)
+    leaked = open_dir / "raw_5min_1797854400_deadbeef1234.json.zst"
+    ob_payload = json.dumps({"polled_evas": ["8000105"], "records": [{"eva": "8000105", "dm": 5.0}]}).encode()
+    leaked.write_bytes(compress_zst(ob_payload))
+    res = _verify_license_isolation(tmp_path)
+    assert res["passed"] is False
+    assert any(v.startswith("ob_payload_in_open:") for v in res["violations"])
+
+
+def test_rclone_cmd_excludes_all_rtrp_and_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", "/tmp/test-ca.pem")
+    cfg = ArchiverConfig(out_dir=tmp_path, r2_remote="r2", r2_bucket="example-bucket", upload_r2=True)
+    cmd = build_rclone_upload_cmd(tmp_path, cfg)
+    for pat in ("*.rtrp.zlib", "*.rtrp", "*.rtrp.zst", "*.tmp", ".archiver_state.json*"):
+        assert pat in cmd

@@ -312,13 +312,20 @@ def _build_level_cliques(
     with zero transitive chaining.
     """
     ordered = sorted(pts, key=lambda x: (x[1], x[0]))
-    grid_deg = max(radius_m, 10.0) / 111_000.0 * 1.6
+    grid_lat_deg = max(radius_m, 10.0) / 111_000.0 * 1.6
+    # Scale longitude cell width for the highest-latitude point so east-west neighbors
+    # within `radius_m` are always in the 3x3 cell neighborhood (e.g. >51.3°N in DE).
+    min_cos_lat = min(
+        (max(math.cos(math.radians(p[2])), 1e-3) for p in ordered),
+        default=1.0,
+    )
+    grid_lon_deg = grid_lat_deg / min_cos_lat
     grid: dict[tuple[int, int], list[int]] = defaultdict(list)
     members: list[list[int]] = []
 
     for i, (_sid, _nm, lat, lon) in enumerate(ordered):
-        gx = int(math.floor(lat / grid_deg))
-        gy = int(math.floor(lon / grid_deg))
+        gx = int(math.floor(lat / grid_lat_deg))
+        gy = int(math.floor(lon / grid_lon_deg))
         placed = False
         seen_c: set[int] = set()
         for dx in (-1, 0, 1):

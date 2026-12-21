@@ -21,9 +21,12 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import urllib.parse
 import zlib
 from pathlib import Path
 from typing import Any
+
+import pyarrow.parquet as pq
 
 from .archiver import BronzeWriter, SilverDeltaEncoder, decompress_zst, sha256_hex
 from .pb_decoder import STOP_REL_NO_DATA, decode_feed_message
@@ -50,7 +53,8 @@ GATE1_MAX_PARQUET_PER_HR = 2
 
 
 def open_sqlite_ro(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    encoded = urllib.parse.quote(str(db_path), safe="/:")
+    conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
     conn.execute("PRAGMA query_only = ON;")
     return conn
 
@@ -67,10 +71,10 @@ def _extract_silver_rows_from_pb(
     *,
     license_tag: str,
     frame_ts_sec: int,
-    max_trips: int = 2000,
-    max_stus_per_trip: int = 8,
+    max_trips: int | None = None,
+    max_stus_per_trip: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[JourneyKey]]:
-    """Decode a bounded slice of GTFS-RT trip updates into Silver rows + `JourneyKey`s."""
+    """Decode GTFS-RT trip updates (full un-truncated feed by default) into Silver rows + `JourneyKey`s."""
     feed = decode_feed_message(raw_pb, max_trips=max_trips, max_stus_per_trip=max_stus_per_trip)
     op_uid = make_operator_uid("gtfs_rt", "delfi_free")
     src_ts_ms = int(frame_ts_sec) * 1000
@@ -245,6 +249,22 @@ def _verify_clique_invariants() -> dict[str, Any]:
     }
 
 
+def _looks_like_openboards_json(path: Path) -> bool:
+    """Inspect decompressed `.json.zst` payload shape to detect OpenBoards data regardless of filename."""
+    try:
+        doc = json.loads(decompress_zst(path.read_bytes()).decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    if "polled_evas" in doc:
+        return True
+    recs = doc.get("records")
+    if isinstance(recs, list) and recs and isinstance(recs[0], dict):
+        return {"eva", "dm"}.issubset(recs[0].keys())
+    return False
+
+
 def _verify_license_isolation(root_dir: Path) -> dict[str, Any]:
     """Ensure no `commercial_gated` artifacts leak into open license prefixes and vice versa."""
     violations: list[str] = []
@@ -262,8 +282,20 @@ def _verify_license_isolation(root_dir: Path) -> dict[str, Any]:
             for p in files:
                 if ".rtrp" in p.name:
                     violations.append(f"forbidden_rtrp:{p}")
-                if tag in OPEN_LICENSE_TAGS and "openboards" in p.name.lower():
-                    violations.append(f"ob_in_open:{p}")
+                if layer == "bronze" and tag in OPEN_LICENSE_TAGS:
+                    if "openboards" in p.name.lower():
+                        violations.append(f"ob_name_in_open:{p}")
+                    elif p.name.endswith(".json.zst") and _looks_like_openboards_json(p):
+                        violations.append(f"ob_payload_in_open:{p}")
+                if layer == "silver" and p.name.endswith(".parquet"):
+                    tbl = pq.read_table(p, columns=["license_tag", "operator_uid"])
+                    lic_vals = set(tbl.column("license_tag").to_pylist())
+                    if any(v != tag for v in lic_vals):
+                        violations.append(f"silver_license_mismatch:{p}:{sorted(lic_vals)}")
+                    if tag in OPEN_LICENSE_TAGS:
+                        op_vals = set(tbl.column("operator_uid").to_pylist())
+                        if any(str(v).startswith("openboards:") for v in op_vals):
+                            violations.append(f"silver_ob_operator_in_open:{p}")
     return {"counts": counts, "violations": violations, "passed": len(violations) == 0}
 
 
