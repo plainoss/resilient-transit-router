@@ -2122,6 +2122,14 @@ async fn api_rt_openboards_overlay(
         if live_guard.date_str.is_empty() {
             live_guard.date_str = tt.date_str.clone();
             live_guard.feeds_generation = expected_gen;
+        } else if live_guard.date_str != tt.date_str || live_guard.feeds_generation != expected_gen {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "LiveOverlay is on a stale service date or GTFS generation; retry after GTFS-RT refresh"
+                })),
+            )
+                .into_response();
         }
         let st = live_guard.merge_openboards_overlay(&tt, &req, now_ts);
         (

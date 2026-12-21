@@ -3064,8 +3064,6 @@ mod tests {
 
     #[test]
     fn test_merge_openboards_overlay_freshness_submin_plat_and_cancel() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let model = DelayModel::load(&root.join("data/processed/delay_model.json")).expect("load model");
         let make_station = |idx: u32, id: &str, name: &str, sk: &str| Station {
             idx,
             gtfs_id: id.to_string(),
@@ -3151,7 +3149,6 @@ mod tests {
             hub_platforms_cfg: Default::default(),
             kopfbahnhof_keys: HashSet::new(),
         };
-        let _ = model;
 
         let now_ts = 1_766_220_000i64;
         let mut live = LiveOverlay {

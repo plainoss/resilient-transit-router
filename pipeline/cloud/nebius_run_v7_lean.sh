@@ -210,7 +210,7 @@ sync_completed_artifacts_best_effort() {
   elif [ "$MODE" = "gpu" ]; then
     [ -f "$CACHE_V7_DIR/cache_manifest.json" ] && [ -f "$CACHE_V7_DIR/scaler_stats.pt" ] && sync_dir_to_r2 "$CACHE_V7_DIR" "gnn_cache_v7" || true
     for comp in hurdle_moln iter7 seq_gnn iter9 iter9_ens; do
-      [ -d "$MODELS_V7_DIR/$comp/preds" ] && sync_dir_to_r2 "$MODELS_V7_DIR/$comp" "models_v7/$comp" || true
+      [ -f "$BENCH_V7_DIR/${comp}_results.json" ] && [ -d "$MODELS_V7_DIR/$comp/preds" ] && sync_dir_to_r2 "$MODELS_V7_DIR/$comp" "models_v7/$comp" || true
     done
   fi
   [ -d "$BENCH_V7_DIR" ] && sync_dir_to_r2 "$BENCH_V7_DIR" "benchmarks_v7" || true
@@ -281,7 +281,6 @@ PY
       over_cap_upper="$(printf '%s' "$over_cap" | tr '[:lower:]' '[:upper:]')"
       echo "[v7-watchdog] ${over_cap_upper} LIMIT HIT: elapsed=${el}s spend=\$${sp} soft=\$${SOFT_CAP_USD} hard=\$${HARD_CAP_USD}" >&2
       printf '%s_limit_hit_spend_%s' "$over_cap" "$sp" > "$BUDGET_STOP_FILE" 2>/dev/null || true
-      pkill -TERM -P $$ 2>/dev/null || true
       kill -TERM $$ 2>/dev/null || true
       break
     fi
