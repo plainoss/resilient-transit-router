@@ -73,14 +73,17 @@ RECALIB_MIN_LAG_HOURS: float = 4.0
 RECALIB_TAU_EFF: float = 2000.0
 FILM_MAX_PARAMS: int = 10_000
 
-# Exact BIN_CENTERS matching pipeline/models/common.py
-BIN_CENTERS_V2: np.ndarray = np.array(
-    [
-        0.0, 1.0, 2.0, 3.0, 4.0, 5.5, 7.5, 10.0, 13.5, 18.0,
-        23.5, 31.0, 40.5, 53.0, 68.0, 85.5, 108.0, 135.5, 165.5, 210.0,
-    ],
-    dtype=np.float32,
-)
+# Exact BIN_EDGES / BIN_CENTERS matching pipeline/models/common.py
+from pipeline.models.common import BIN_CENTERS as _COMMON_BIN_CENTERS
+from pipeline.models.common import BIN_EDGES as _COMMON_BIN_EDGES
+from pipeline.models.common import NUM_BINS as _COMMON_NUM_BINS
+
+BIN_EDGES_V2: np.ndarray = np.asarray(_COMMON_BIN_EDGES, dtype=np.float64)
+BIN_CENTERS_V2: np.ndarray = np.asarray(_COMMON_BIN_CENTERS, dtype=np.float32)
+NUM_BINS_V2: int = int(_COMMON_NUM_BINS)
+COPULA_NLL_WEIGHT: float = 0.10
+PAIR_MARGIN_NAN_FILL: float = 0.0
+PAIR_ACTUAL_MARGIN_NAN_FILL: float = -1.0
 PRIOR_DELAY_DIM: int = 20
 PRIOR_EXTRA_DIM: int = 9
 PRIOR_IN_DIM: int = PRIOR_DELAY_DIM + 1 + PRIOR_EXTRA_DIM  # 30
@@ -274,6 +277,415 @@ def censored_hurdle_moln_crps(
     pair_ln = torch.sum((wm_f.unsqueeze(2) * wm_f.unsqueeze(1)) * e_abs_ij, dim=(-2, -1))
 
     return (term_data - 0.5 * (self_u0 + cross_u0 + pair_ln)).clamp(min=0.0)
+
+
+def discretize_hurdle_moln_to_bins(
+    w0: np.ndarray,
+    w_mix: np.ndarray,
+    mu: np.ndarray,
+    sigma: np.ndarray,
+    *,
+    delta: float = HURDLE_DELTA,
+    t_max: float = HURDLE_T_MAX,
+    sigma_min: float = HURDLE_SIGMA_MIN,
+    bin_edges: np.ndarray | None = None,
+) -> np.ndarray:
+    """Discretize Hurdle-MoLN CDF onto 20-bin PMF grid (`pipeline/models/common.py` `BIN_EDGES`).
+
+    Places the exact Dirac spike of mass ``w0`` at ``y = 0.0`` into the bin containing ``0.0``
+    (bin 0: ``(-inf, 0.5]``), right-censors at ``t_max`` into the top bin, and guarantees each
+    row sums to ``1.0`` with zero NaNs/Infs.
+    """
+    from scipy.special import ndtr
+
+    edges = BIN_EDGES_V2 if bin_edges is None else np.asarray(bin_edges, dtype=np.float64)
+    if edges.ndim != 1 or len(edges) < 2:
+        raise ValueError(f"bin_edges must be 1D with >=2 entries, got shape {edges.shape}")
+    w0_raw = np.nan_to_num(np.asarray(w0, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0)
+    w0_1d = np.clip(w0_raw, 0.0, 1.0)
+    n = len(w0_1d)
+    n_bins = len(edges) - 1
+    if n == 0:
+        return np.zeros((0, n_bins), dtype=np.float64)
+
+    wm_raw = np.nan_to_num(np.asarray(w_mix, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    wm = np.maximum(wm_raw, 0.0)
+    wm_sum = wm.sum(axis=-1, keepdims=True)
+    # If all mixture weights vanish, assign remaining mass safely to the Dirac 0.0 atom (never +inf bin).
+    degenerate_mix = wm_sum[:, 0] <= 1e-12
+    w0_1d = np.where(degenerate_mix, 1.0, w0_1d)
+    target_ln = (1.0 - w0_1d)[:, None]
+    wm = np.where(wm_sum > 1e-12, wm * (target_ln / np.maximum(wm_sum, 1e-12)), 0.0)
+    mu_raw = np.nan_to_num(np.asarray(mu, dtype=np.float64), nan=0.0, posinf=7.0, neginf=-3.0)
+    sg_raw = np.nan_to_num(np.asarray(sigma, dtype=np.float64), nan=float(sigma_min), posinf=1.5, neginf=float(sigma_min))
+    mu_f = np.clip(mu_raw, -3.0, 7.0)
+    sg_f = np.clip(sg_raw, max(float(sigma_min), 1e-6), 1.5)
+
+    # Evaluate CDF at every bin edge: shape (n, len(edges))
+    cdf = np.empty((n, len(edges)), dtype=np.float64)
+    cdf[:, 0] = 0.0
+    cdf[:, -1] = 1.0
+    for k in range(1, len(edges) - 1):
+        e = float(edges[k])
+        if e >= t_max:
+            cdf[:, k] = 1.0
+            continue
+        u0_cdf = 1.0 if e >= 0.0 else 0.0
+        y_t = e - float(delta)
+        if y_t <= 0.0:
+            ln_cdf = 0.0
+        else:
+            z = (math.log(y_t) - mu_f) / sg_f
+            ln_cdf = np.sum(wm * ndtr(z), axis=-1)
+        cdf[:, k] = np.clip(w0_1d * u0_cdf + ln_cdf, 0.0, 1.0)
+
+    # Enforce monotonic CDF before differencing
+    cdf = np.maximum.accumulate(cdf, axis=1)
+    pmf = np.maximum(cdf[:, 1:] - cdf[:, :-1], 0.0)
+    row_sums = pmf.sum(axis=1, keepdims=True)
+    bad = row_sums[:, 0] <= 0.0
+    if np.any(bad):
+        pmf[bad] = 0.0
+        pmf[bad, 0] = 1.0
+        row_sums[bad] = 1.0
+    return pmf / row_sums
+
+
+def _student_t_even_cdf_torch(t: torch.Tensor, nu: int) -> torch.Tensor:
+    """Exact closed-form Student-t_nu CDF for even integer nu >= 2."""
+    n = nu // 2
+    nu_f = float(nu)
+    inv_sqrt = torch.rsqrt(nu_f + t * t)
+    s = t * inv_sqrt
+    c2 = nu_f * (inv_sqrt * inv_sqrt)
+    acc = torch.ones_like(t)
+    term = torch.ones_like(t)
+    for k in range(1, n):
+        term = term * ((2.0 * k - 1.0) / (2.0 * k)) * c2
+        acc = acc + term
+    return (0.5 + 0.5 * s * acc).clamp(1e-7, 1.0 - 1e-7)
+
+
+def _student_t_cdf_on_device_torch(t: torch.Tensor, nu: float) -> torch.Tensor:
+    """On-device Student-t_nu CDF with exact even-int closed form and 1/nu interpolation otherwise."""
+    nu_c = float(np.clip(float(nu), NU_MIN, NU_MAX))
+    if abs(nu_c - round(nu_c)) < 1e-6 and int(round(nu_c)) % 2 == 0:
+        return _student_t_even_cdf_torch(t, int(round(nu_c)))
+    nu_lo = max(2, 2 * int(math.floor(nu_c / 2.0)))
+    nu_hi = nu_lo + 2
+    # Interpolating linearly in 1/nu cuts max CDF error by 5-13x vs linear in nu.
+    w_inv = (1.0 / float(nu_lo) - 1.0 / nu_c) / (1.0 / float(nu_lo) - 1.0 / float(nu_hi))
+    u_lo = _student_t_even_cdf_torch(t, nu_lo)
+    u_hi = _student_t_even_cdf_torch(t, nu_hi)
+    return ((1.0 - w_inv) * u_lo + w_inv * u_hi).clamp(1e-7, 1.0 - 1e-7)
+
+
+@torch.no_grad()
+def eval_copula_transfer_mc(
+    w0_a: np.ndarray,
+    w_mix_a: np.ndarray,
+    mu_a: np.ndarray,
+    sigma_a: np.ndarray,
+    p_can_a: np.ndarray,
+    L_a: np.ndarray,
+    w0_b: np.ndarray,
+    w_mix_b: np.ndarray,
+    mu_b: np.ndarray,
+    sigma_b: np.ndarray,
+    p_can_b: np.ndarray,
+    L_b: np.ndarray,
+    sched_margin_min: np.ndarray,
+    *,
+    nu: float = 6.0,
+    mc_draws: int = 4000,
+    seed: int = 42,
+    chunk_size: int = 4096,
+    delta: float = HURDLE_DELTA,
+    t_max: float = HURDLE_T_MAX,
+    sigma_min: float = HURDLE_SIGMA_MIN,
+    device: torch.device | str = "cpu",
+    bin_edges: np.ndarray | None = None,
+    bin_centers: np.ndarray | None = None,
+) -> np.ndarray:
+    """Student-t factor copula MC transfer evaluator matching v7 production semantics.
+
+    Stays 100% on-device (no CPU scipy/numpy stalls on GPU): discretizes predicted Hurdle-MoLN
+    marginals onto the 20-bin ``BIN_EDGES`` grid, draws antithetic Student-t_nu uniforms driven
+    by factor loadings ``L_k`` (projected to ``||L_k||_2 <= 0.98``) and ``nu`` clipped to
+    ``[3.0, 30.0]`` (using exact even-int closed form or 1/nu-interpolated even-int CDF), and
+    computes ``(1 - p_can_a) * (1 - p_can_b) * P(sched_margin_min + Y_B - Y_A >= 0)``.
+    """
+    if mc_draws < 2 or mc_draws % 2 != 0:
+        raise ValueError(f"mc_draws must be an even integer >= 2, got {mc_draws}")
+    sched_m = np.asarray(sched_margin_min, dtype=np.float32).reshape(-1)
+    n = len(sched_m)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+
+    nu_c = float(np.clip(float(nu), NU_MIN, NU_MAX))
+    is_even_int_nu = abs(nu_c - round(nu_c)) < 1e-6 and int(round(nu_c)) % 2 == 0
+    nu_int = int(round(nu_c)) if is_even_int_nu else 0
+
+    pmf_a = discretize_hurdle_moln_to_bins(
+        w0_a, w_mix_a, mu_a, sigma_a,
+        delta=delta, t_max=t_max, sigma_min=sigma_min, bin_edges=bin_edges,
+    )
+    pmf_b = discretize_hurdle_moln_to_bins(
+        w0_b, w_mix_b, mu_b, sigma_b,
+        delta=delta, t_max=t_max, sigma_min=sigma_min, bin_edges=bin_edges,
+    )
+    pca = np.clip(np.asarray(p_can_a, dtype=np.float64).reshape(-1), 0.0, 1.0)
+    pcb = np.clip(np.asarray(p_can_b, dtype=np.float64).reshape(-1), 0.0, 1.0)
+
+    la = np.asarray(L_a, dtype=np.float32)
+    lb = np.asarray(L_b, dtype=np.float32)
+    la_n = np.linalg.norm(la, axis=-1, keepdims=True)
+    lb_n = np.linalg.norm(lb, axis=-1, keepdims=True)
+    la = la * np.where(la_n > MAX_FACTOR_NORM, MAX_FACTOR_NORM / np.maximum(la_n, 1e-8), 1.0).astype(np.float32)
+    lb = lb * np.where(lb_n > MAX_FACTOR_NORM, MAX_FACTOR_NORM / np.maximum(lb_n, 1e-8), 1.0).astype(np.float32)
+
+    dev = torch.device(device)
+    centers_np = BIN_CENTERS_V2 if bin_centers is None else np.asarray(bin_centers, dtype=np.float32)
+    centers_t = torch.tensor(centers_np, dtype=torch.float32, device=dev)
+    n_bins = int(centers_t.shape[0])
+    gen_dev = dev if dev.type in ("cuda", "mps") else torch.device("cpu")
+    gen = torch.Generator(device=gen_dev).manual_seed(seed)
+    fork_devices = [dev.index if dev.index is not None else 0] if dev.type == "cuda" else []
+    chi2_dist = None if is_even_int_nu else torch.distributions.Chi2(torch.tensor(nu_c, dtype=torch.float32, device=dev))
+    factor_dim = int(la.shape[1])
+    half_m = mc_draws // 2
+
+    out = np.empty(n, dtype=np.float64)
+    for chunk_idx, s in enumerate(range(0, n, chunk_size)):
+        e = min(n, s + chunk_size)
+        bs = e - s
+        la_t = torch.from_numpy(np.ascontiguousarray(la[s:e])).to(dev, dtype=torch.float32)
+        lb_t = torch.from_numpy(np.ascontiguousarray(lb[s:e])).to(dev, dtype=torch.float32)
+        cdf_a = torch.cumsum(torch.from_numpy(np.ascontiguousarray(pmf_a[s:e])).to(dev, dtype=torch.float32), dim=-1)
+        cdf_b = torch.cumsum(torch.from_numpy(np.ascontiguousarray(pmf_b[s:e])).to(dev, dtype=torch.float32), dim=-1)
+        cdf_a[:, -1] = 1.0
+        cdf_b[:, -1] = 1.0
+
+        sig_a = torch.sqrt((1.0 - (la_t * la_t).sum(dim=-1)).clamp(min=1e-4))[:, None]
+        sig_b = torch.sqrt((1.0 - (lb_t * lb_t).sum(dim=-1)).clamp(min=1e-4))[:, None]
+
+        z_f = torch.randn((bs, factor_dim, half_m), generator=gen, device=gen_dev, dtype=torch.float32)
+        e_a = torch.randn((bs, half_m), generator=gen, device=gen_dev, dtype=torch.float32)
+        e_b = torch.randn((bs, half_m), generator=gen, device=gen_dev, dtype=torch.float32)
+        if is_even_int_nu:
+            chi2 = torch.zeros((bs, half_m), device=gen_dev, dtype=torch.float32)
+            for _ in range(nu_int // 2):
+                u_c = torch.rand((bs, half_m), generator=gen, device=gen_dev, dtype=torch.float32).clamp_(min=1e-7)
+                chi2.add_(-2.0 * torch.log(u_c))
+            if gen_dev != dev:
+                z_f, e_a, e_b, chi2 = z_f.to(dev), e_a.to(dev), e_b.to(dev), chi2.to(dev)
+        else:
+            assert chi2_dist is not None
+            with torch.random.fork_rng(devices=fork_devices):
+                torch.manual_seed(seed + 10_007 + chunk_idx)
+                chi2 = chi2_dist.sample((bs, half_m))
+            if gen_dev != dev:
+                z_f, e_a, e_b = z_f.to(dev), e_a.to(dev), e_b.to(dev)
+
+        inv_s = torch.rsqrt((chi2 / nu_c).clamp(min=1e-5))
+        x_a_pos = (torch.bmm(la_t.unsqueeze(1), z_f).squeeze(1) + sig_a * e_a) * inv_s
+        x_b_pos = (torch.bmm(lb_t.unsqueeze(1), z_f).squeeze(1) + sig_b * e_b) * inv_s
+        t_a = torch.cat([x_a_pos, -x_a_pos], dim=-1)
+        t_b = torch.cat([x_b_pos, -x_b_pos], dim=-1)
+
+        u_a = _student_t_cdf_on_device_torch(t_a, nu_c)
+        u_b = _student_t_cdf_on_device_torch(t_b, nu_c)
+
+        idx_a = torch.searchsorted(cdf_a, u_a).clamp(0, n_bins - 1)
+        idx_b = torch.searchsorted(cdf_b, u_b).clamp(0, n_bins - 1)
+        d_a = centers_t[idx_a]
+        d_b = centers_t[idx_b]
+
+        slack = torch.from_numpy(np.ascontiguousarray(sched_m[s:e])).to(dev, dtype=torch.float32)[:, None]
+        p_cond = ((slack + d_b - d_a) >= 0.0).float().mean(dim=-1).cpu().numpy().astype(np.float64)
+        out[s:e] = (1.0 - pca[s:e]) * (1.0 - pcb[s:e]) * p_cond
+
+    return np.clip(out, 0.0, 1.0)
+
+
+def _biv_student_t_copula_nll_np(
+    u1: np.ndarray,
+    u2: np.ndarray,
+    rho: np.ndarray,
+    nu_val: float,
+) -> float:
+    """Exact scalar bivariate Student-t copula NLL for fixed uniforms (u1, u2) and rho."""
+    from scipy.special import gammaln, stdtrit
+
+    nu_f = float(np.clip(nu_val, NU_MIN, NU_MAX))
+    t1 = np.clip(stdtrit(nu_f, u1), -25.0, 25.0)
+    t2 = np.clip(stdtrit(nu_f, u2), -25.0, 25.0)
+    r = np.clip(rho, -0.95, 0.95)
+    omr2 = np.maximum(1.0 - r * r, 1e-4)
+    quad = np.maximum((t1 * t1 - 2.0 * r * t1 * t2 + t2 * t2) / (nu_f * omr2), 0.0)
+    c_norm = -gammaln(0.5 * (nu_f + 2.0)) - gammaln(0.5 * nu_f) + 2.0 * gammaln(0.5 * (nu_f + 1.0))
+    nll = (
+        c_norm
+        + 0.5 * np.log(omr2)
+        + 0.5 * (nu_f + 2.0) * np.log1p(quad)
+        - 0.5 * (nu_f + 1.0) * (np.log1p((t1 * t1) / nu_f) + np.log1p((t2 * t2) / nu_f))
+    )
+    return float(np.mean(nll))
+
+
+def _student_t_copula_nll_torch(
+    w0: torch.Tensor,
+    w_mix: torch.Tensor,
+    mu: torch.Tensor,
+    sigma: torch.Tensor,
+    y_delay: torch.Tensor,
+    factors: torch.Tensor,
+    nu: torch.Tensor,
+    arr_idx: torch.Tensor,
+    dep_idx: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    nu_fd_eps: float = 0.25,
+) -> torch.Tensor:
+    """Bivariate Student-t copula NLL supervising factor loadings ``L_k`` and ``nu`` directly.
+
+    Computes exact analytic ``dNLL/drho`` for ``factors`` while estimating ``dNLL/dnu`` via a
+    central finite-difference surrogate holding PITs ``(u1, u2)`` fixed so the implicit
+    quantile Jacobian ``dF_nu^{-1}/dnu`` is included (preventing wrong-sign collapse to ``NU_MIN``).
+    """
+    from scipy.special import stdtrit
+
+    if not valid_mask.any():
+        return torch.zeros((), device=factors.device)
+
+    a = arr_idx[valid_mask]
+    d = dep_idx[valid_mask]
+    nu_raw = nu.float().squeeze()
+    rho = (factors[a].float() * factors[d].float()).sum(dim=-1).clamp(-0.95, 0.95)
+    omr2 = (1.0 - rho * rho).clamp_min(1e-4)
+
+    with torch.no_grad():
+        def _pit(idx: torch.Tensor) -> torch.Tensor:
+            y_v = y_delay[idx].float()
+            w0_v = w0[idx].squeeze(-1).float().clamp(1e-6, 1.0 - 1e-6)
+            wm_v = w_mix[idx].float()
+            mu_v = mu[idx].float().clamp(-3.0, 7.0)
+            sg_v = sigma[idx].float().clamp(HURDLE_SIGMA_MIN, 1.5)
+            y_t = y_v - HURDLE_DELTA
+            y_t_c = y_t.clamp(min=1e-9, max=HURDLE_T_MAX - HURDLE_DELTA).unsqueeze(-1)
+            z_y = (torch.log(y_t_c) - mu_v) / sg_v
+            ln_cdf = torch.where(y_t.unsqueeze(-1) <= 0.0, torch.zeros_like(wm_v), wm_v * _norm_cdf(z_y)).sum(dim=-1)
+            cdf_hi = torch.where(
+                y_v >= HURDLE_T_MAX,
+                torch.ones_like(w0_v),
+                w0_v * (y_v >= 0.0).float() + ln_cdf,
+            ).clamp(1e-4, 1.0 - 1e-4)
+            # Midpoint PIT inside the Dirac atom at 0.0
+            cdf_lo = torch.where(y_v == 0.0, ln_cdf, cdf_hi).clamp(1e-4, 1.0 - 1e-4)
+            return (0.5 * (cdf_lo + cdf_hi)).clamp(1e-4, 1.0 - 1e-4)
+
+        u1 = _pit(a)
+        u2 = _pit(d)
+        u1_np = u1.cpu().numpy().astype(np.float64)
+        u2_np = u2.cpu().numpy().astype(np.float64)
+        nu_det = float(np.clip(nu_raw.detach().item(), NU_MIN, NU_MAX))
+        t1 = torch.from_numpy(np.clip(stdtrit(nu_det, u1_np), -25.0, 25.0).astype(np.float32)).to(factors.device)
+        t2 = torch.from_numpy(np.clip(stdtrit(nu_det, u2_np), -25.0, 25.0).astype(np.float32)).to(factors.device)
+
+        # Total derivative dNLL/dnu at fixed (u1, u2) and rho (includes dF_nu^{-1}/dnu).
+        rho_np = rho.detach().cpu().numpy().astype(np.float64)
+        nu_lo = max(NU_MIN, nu_det - nu_fd_eps)
+        nu_hi = min(NU_MAX, nu_det + nu_fd_eps)
+        nll_lo = _biv_student_t_copula_nll_np(u1_np, u2_np, rho_np, nu_lo)
+        nll_hi = _biv_student_t_copula_nll_np(u1_np, u2_np, rho_np, nu_hi)
+        d_nll_d_nu = (nll_hi - nll_lo) / max(nu_hi - nu_lo, 1e-6)
+
+    quad = (t1 * t1 - 2.0 * rho * t1 * t2 + t2 * t2) / (nu_det * omr2)
+    c_norm = (
+        -math.lgamma(0.5 * (nu_det + 2.0))
+        - math.lgamma(0.5 * nu_det)
+        + 2.0 * math.lgamma(0.5 * (nu_det + 1.0))
+    )
+    nll_rho = (
+        c_norm
+        + 0.5 * torch.log(omr2)
+        + 0.5 * (nu_det + 2.0) * torch.log1p(quad.clamp_min(0.0))
+        - 0.5 * (nu_det + 1.0) * (torch.log1p((t1 * t1) / nu_det) + torch.log1p((t2 * t2) / nu_det))
+    ).mean()
+    return nll_rho + (nu_raw - nu_raw.detach()) * float(d_nll_d_nu)
+
+
+def _resolve_pair_y_catch(
+    margin_sched: np.ndarray,
+    y_can: np.ndarray | None,
+    y_delay: np.ndarray | None,
+    arr_idx: np.ndarray,
+    dep_idx: np.ndarray,
+    *,
+    pair_actual_margin: np.ndarray | None = None,
+    pair_margin_is_scheduled: bool = False,
+) -> np.ndarray:
+    """Compute leak-free binary transfer catch label without double-adding realized delays.
+
+    - When ``pair_actual_margin`` is present (fixed cache): ``y_catch = (actual >= 0)``
+      (and both legs non-canceled when ``y_can`` is provided).
+    - When ``pair_actual_margin`` is absent: ONLY compute from ``margin_sched + y_delay[d] - y_delay[a]``
+      when ``pair_margin_is_scheduled=True`` is explicitly confirmed; otherwise raise ``ValueError``
+      to prevent silent double-leakage on legacy caches.
+    """
+    if pair_actual_margin is not None:
+        caught = np.asarray(pair_actual_margin, dtype=np.float32) >= 0.0
+        if y_can is not None:
+            caught &= (y_can[arr_idx] < 0.5) & (y_can[dep_idx] < 0.5)
+        return caught.astype(np.float32)
+    if not pair_margin_is_scheduled:
+        raise ValueError(
+            "Cache chunk lacks 'pair_actual_margin' and is not confirmed scheduled-only. "
+            "Legacy gnn_cache_v2 caches leaked realized delays/cancellations into 'pair_margin'; "
+            "rebuild the cache with build_gnn_graphs_v2.py (pair_margin_semantics='scheduled_only') "
+            "or pass pair_margin_is_scheduled=True only when 'pair_margin' is confirmed scheduled."
+        )
+    if y_delay is None or y_can is None:
+        return np.ones(len(arr_idx), dtype=np.float32)
+    caught = (y_can[arr_idx] < 0.5) & (y_can[dep_idx] < 0.5) & (
+        (margin_sched + y_delay[dep_idx] - y_delay[arr_idx]) >= 0.0
+    )
+    return caught.astype(np.float32)
+
+
+def _compute_copula_transfer_probs_from_heads(
+    w0: torch.Tensor,
+    w_mix: torch.Tensor,
+    mu: torch.Tensor,
+    sigma: torch.Tensor,
+    p_cancel: torch.Tensor,
+    factors: torch.Tensor,
+    nu: torch.Tensor,
+    arr_idx: np.ndarray,
+    dep_idx: np.ndarray,
+    sched_margin_min: np.ndarray,
+    *,
+    mc_draws: int = 4000,
+    seed: int = 42,
+    device: torch.device | str = "cpu",
+) -> np.ndarray:
+    """Slice head tensors by ``(arr_idx, dep_idx)`` and evaluate via Student-t copula MC."""
+    w0_n = w0.detach().cpu().numpy()
+    wm_n = w_mix.detach().cpu().numpy()
+    mu_n = mu.detach().cpu().numpy()
+    sg_n = sigma.detach().cpu().numpy()
+    pc_n = p_cancel.detach().squeeze(-1).cpu().numpy()
+    f_n = factors.detach().cpu().numpy()
+    nu_val = float(nu.detach().item())
+    return eval_copula_transfer_mc(
+        w0_n[arr_idx], wm_n[arr_idx], mu_n[arr_idx], sg_n[arr_idx], pc_n[arr_idx], f_n[arr_idx],
+        w0_n[dep_idx], wm_n[dep_idx], mu_n[dep_idx], sg_n[dep_idx], pc_n[dep_idx], f_n[dep_idx],
+        sched_margin_min,
+        nu=nu_val,
+        mc_draws=mc_draws,
+        seed=seed,
+        device=device,
+    )
 
 
 def moln_expected_value_np(
@@ -954,12 +1366,18 @@ def compute_total_loss(
     margin = torch.from_numpy(feed["margin_min"]).to(device)
     y_catch = torch.from_numpy(feed["y_catch"]).to(device)
     if arr_idx.numel() > 0:
+        # Strictly scheduled margin_min enters catch_head (never pair_actual_margin).
         catch_logit = model.catch_head(h_out, factors, arr_idx, dep_idx, margin)
         bce_catch = F.binary_cross_entropy_with_logits(catch_logit, y_catch)
+        valid_pairs = (y_can[arr_idx] < 0.5) & (y_can[dep_idx] < 0.5)
+        loss_copula = _student_t_copula_nll_torch(
+            w0, w_mix, mu, sigma, y_delay, factors, nu, arr_idx, dep_idx, valid_pairs,
+        )
     else:
         bce_catch = torch.zeros((), device=device)
+        loss_copula = torch.zeros((), device=device)
 
-    total = crps + bce_can + CANCEL_INTR_AUX_WEIGHT * bce_intr + 0.25 * bce_catch
+    total = crps + bce_can + CANCEL_INTR_AUX_WEIGHT * bce_intr + 0.25 * bce_catch + COPULA_NLL_WEIGHT * loss_copula
 
     # KD slot for v7_distilled_l4 (cancel logit BCE KD + delay E[Y] SmoothL1 KD)
     kd_val = 0.0
@@ -988,6 +1406,7 @@ def compute_total_loss(
         "bce_can": float(bce_can.detach().item()),
         "bce_intr": float(bce_intr.detach().item()),
         "bce_catch": float(bce_catch.detach().item()),
+        "loss_copula": float(loss_copula.detach().item()),
         "kd": kd_val,
         "nu": float(nu.detach().item()),
     }
@@ -1037,10 +1456,17 @@ def evaluate_metrics(
         args = _model_args_from_feed(feed, agg_mode, device)
         h_out = model.encode(*args, use_film=True)
         w0, w_mix, mu, sigma, z_intr, z_feed, z_gate, z_can, p_cancel, factors, nu = model.run_heads(h_out)
-        arr_idx = torch.from_numpy(feed["arr_idx"]).to(device)
-        dep_idx = torch.from_numpy(feed["dep_idx"]).to(device)
-        margin = torch.from_numpy(feed["margin_min"]).to(device)
-        p_catch = torch.sigmoid(model.catch_head(h_out, factors, arr_idx, dep_idx, margin)).cpu().numpy()
+        arr_idx_np = feed["arr_idx"]
+        dep_idx_np = feed["dep_idx"]
+        margin_np = feed["margin_min"]
+        if len(arr_idx_np) > 0:
+            p_catch = _compute_copula_transfer_probs_from_heads(
+                w0, w_mix, mu, sigma, p_cancel, factors, nu,
+                arr_idx_np, dep_idx_np, margin_np,
+                mc_draws=4000, seed=42, device=device,
+            )
+        else:
+            p_catch = np.zeros(0, dtype=np.float64)
 
         y_can = feed["y_can"].astype(np.float64)
         y_delay = feed["y_delay"].astype(np.float64)
@@ -1585,6 +2011,8 @@ def _slice_chunk_batch(
     agg_mode: AggMode,
     trip_len: int = 16,
     deg_max: int = 8,
+    *,
+    pair_margin_is_scheduled: bool = False,
 ) -> dict[str, np.ndarray]:
     """Slice snapshots `[snap_start, snap_end)` from a cache chunk with snapshot-local index offsets."""
     node_ptr = chunk["node_ptr"].numpy()
@@ -1668,11 +2096,12 @@ def _slice_chunk_batch(
         feed["prior_vec"] = store["prior_vec"][ridx]
 
     # Pairs (transfer_hub pair_type == 0 only, with snapshot-local offsets)
-    pa_l, pd_l, pm_l = [], [], []
+    pa_l, pd_l, pm_l, pact_l = [], [], [], []
     if "pair_ptr" in chunk and chunk["pair_ptr"] is not None:
         pp = chunk["pair_ptr"].numpy()
         p_idx_all = chunk["pair_index"]
         p_mar_all = chunk["pair_margin"]
+        p_act_all = chunk["pair_actual_margin"] if "pair_actual_margin" in chunk else None
         p_type_all = chunk["pair_type"] if "pair_type" in chunk else None
         for s in range(snap_start, snap_end):
             p0, p1 = int(pp[s]), int(pp[s + 1])
@@ -1681,7 +2110,7 @@ def _slice_chunk_batch(
             s_off = int(node_ptr[s]) - n0
             s_end = int(node_ptr[s + 1]) - n0
             pi = p_idx_all[:, p0:p1].numpy().astype(np.int64) + s_off
-            pm = np.nan_to_num(p_mar_all[p0:p1].numpy().astype(np.float32), nan=5.0)
+            pm = np.nan_to_num(p_mar_all[p0:p1].numpy().astype(np.float32), nan=PAIR_MARGIN_NAN_FILL)
             pvalid = (pi[0] >= s_off) & (pi[0] < s_end) & (pi[1] >= s_off) & (pi[1] < s_end)
             if p_type_all is not None:
                 pvalid &= (p_type_all[p0:p1].numpy() == 0)  # transfer_hub only
@@ -1689,19 +2118,27 @@ def _slice_chunk_batch(
                 pa_l.append(pi[0, pvalid])
                 pd_l.append(pi[1, pvalid])
                 pm_l.append(pm[pvalid])
+                if p_act_all is not None:
+                    pact_l.append(
+                        np.nan_to_num(p_act_all[p0:p1].numpy().astype(np.float32), nan=PAIR_ACTUAL_MARGIN_NAN_FILL)[pvalid]
+                    )
 
     if pa_l:
         feed["arr_idx"] = np.concatenate(pa_l)
         feed["dep_idx"] = np.concatenate(pd_l)
         feed["margin_min"] = np.concatenate(pm_l)
-        if "y_delay" in feed and "y_can" in feed:
-            a, d = feed["arr_idx"], feed["dep_idx"]
-            caught = (feed["y_can"][a] < 0.5) & (feed["y_can"][d] < 0.5) & (
-                (feed["margin_min"] + feed["y_delay"][d] - feed["y_delay"][a]) >= 0.0
-            )
-            feed["y_catch"] = caught.astype(np.float32)
-        else:
-            feed["y_catch"] = np.ones(len(feed["arr_idx"]), dtype=np.float32)
+        pair_act_arr = np.concatenate(pact_l) if pact_l else None
+        if pair_act_arr is not None:
+            feed["actual_margin_min"] = pair_act_arr  # label/audit only — never fed to model inputs
+        feed["y_catch"] = _resolve_pair_y_catch(
+            feed["margin_min"],
+            feed.get("y_can"),
+            feed.get("y_delay"),
+            feed["arr_idx"],
+            feed["dep_idx"],
+            pair_actual_margin=pair_act_arr,
+            pair_margin_is_scheduled=pair_margin_is_scheduled,
+        )
     else:
         feed["arr_idx"] = np.zeros(0, dtype=np.int64)
         feed["dep_idx"] = np.zeros(0, dtype=np.int64)
@@ -1814,8 +2251,10 @@ def _eval_transfers_test_chunks(
     *,
     snaps_per_batch: int = 256,
     max_chunks: int | None = None,
+    mc_draws: int = 4000,
+    seed: int = 42,
 ) -> tuple[float, float]:
-    """Evaluate real `transfers_test/chunk_*.pt` pairs -> `(transfer_brier, transfer_auc)`."""
+    """Evaluate real `transfers_test/chunk_*.pt` pairs via Student-t copula MC -> `(transfer_brier, transfer_auc)`."""
     if "transfers_test" not in manifest["splits"]:
         return float("nan"), float("nan")
     feat_path = cache_dir.parent / "features_v2" / "features_transfers_test.parquet"
@@ -1823,22 +2262,22 @@ def _eval_transfers_test_chunks(
         return float("nan"), float("nan")
 
     side_a, side_b = _load_transfers_test_side_arrays(cache_dir, scaler, load_prior_vec=model.use_prior)
-    # Use TRUE scheduled margin (sched_buffer_min - min_transfer_min) from snapshots_v2/transfers_test.parquet.
-    # gnn_cache_v2/transfers_test/chunk_*.pt stores realized actual_transfer_margin_min in ch["pair_margin"] (leakage!).
+    manifest_is_sched = manifest.get("pair_margin_semantics") == "scheduled_only"
     tr_snap_path = cache_dir.parent / "snapshots_v2" / "transfers_test.parquet"
     if not tr_snap_path.exists():
         tr_snap_path = cache_dir.parent / "snapshots" / "transfers_test.parquet"
     sched_margin_all: np.ndarray | None = None
-    if tr_snap_path.exists():
-        import pyarrow.parquet as pq
+    if not manifest_is_sched:
+        if tr_snap_path.exists():
+            import pyarrow.parquet as pq
 
-        _tr_tbl = pq.read_table(tr_snap_path, columns=["sched_buffer_min", "min_transfer_min"])
-        _sb = _tr_tbl["sched_buffer_min"].to_numpy(zero_copy_only=False).astype(np.float32)
-        _mt = _tr_tbl["min_transfer_min"].to_numpy(zero_copy_only=False).astype(np.float32)
-        sched_margin_all = np.nan_to_num(_sb - _mt, nan=5.0).astype(np.float32)
-        del _tr_tbl, _sb, _mt
-    else:
-        raise FileNotFoundError(f"Missing transfers_test.parquet for leak-free scheduled margin: {tr_snap_path}")
+            _tr_tbl = pq.read_table(tr_snap_path, columns=["sched_buffer_min", "min_transfer_min"])
+            _sb = _tr_tbl["sched_buffer_min"].to_numpy(zero_copy_only=False).astype(np.float32)
+            _mt = _tr_tbl["min_transfer_min"].to_numpy(zero_copy_only=False).astype(np.float32)
+            sched_margin_all = np.nan_to_num(_sb - _mt, nan=PAIR_MARGIN_NAN_FILL).astype(np.float32)
+            del _tr_tbl, _sb, _mt
+        else:
+            raise FileNotFoundError(f"Missing transfers_test.parquet for leak-free scheduled margin: {tr_snap_path}")
     entries = manifest["splits"]["transfers_test"]["chunks"]
     if max_chunks is not None:
         entries = entries[:max_chunks]
@@ -1941,12 +2380,21 @@ def _eval_transfers_test_chunks(
                 args = _model_args_from_feed(feed, agg_mode, device)
                 prior_vec_t = torch.from_numpy(pvec).to(device) if pvec is not None else None
                 h_out = model.encode(*args, use_film=True, prior_vec=prior_vec_t)
-                *_, factors, _nu = model.run_heads(h_out)
+                w0, w_mix, mu, sigma, _zi, _zf, _zg, _zc, p_cancel, factors, nu = model.run_heads(h_out)
 
                 pa_l, pd_l, pm_l, py_l = [], [], [], []
                 p_idx_all = ch["pair_index"]
                 p_ridx_all = ch["pair_row_idx"].numpy().astype(np.int64)
-                p_mar_all = sched_margin_all[p_ridx_all]
+                chunk_has_sched = manifest_is_sched or ("pair_actual_margin" in ch)
+                if chunk_has_sched and "pair_margin" in ch:
+                    p_mar_all = ch["pair_margin"].numpy().astype(np.float32)
+                elif sched_margin_all is not None:
+                    p_mar_all = sched_margin_all[p_ridx_all]
+                else:
+                    raise ValueError(
+                        "transfers_test chunk lacks 'pair_actual_margin' and transfers_test.parquet is missing; "
+                        "cannot guarantee leak-free scheduled margin."
+                    )
                 p_caught_all = ch["pair_caught"]
                 for s in range(s0, s1):
                     sp0, sp1 = int(pair_ptr[s]), int(pair_ptr[s + 1])
@@ -1955,7 +2403,7 @@ def _eval_transfers_test_chunks(
                     s_off = int(node_ptr[s]) - n0
                     s_end = int(node_ptr[s + 1]) - n0
                     pi = p_idx_all[:, sp0:sp1].numpy().astype(np.int64) + s_off
-                    pm = np.nan_to_num(p_mar_all[sp0:sp1].astype(np.float32), nan=5.0)
+                    pm = np.nan_to_num(p_mar_all[sp0:sp1].astype(np.float32), nan=PAIR_MARGIN_NAN_FILL)
                     yc = p_caught_all[sp0:sp1].numpy().astype(np.float64)
                     pv = (pi[0] >= s_off) & (pi[0] < s_end) & (pi[1] >= s_off) & (pi[1] < s_end)
                     if np.any(pv):
@@ -1964,10 +2412,14 @@ def _eval_transfers_test_chunks(
                         pm_l.append(pm[pv])
                         py_l.append(yc[pv])
                 if pa_l:
-                    arr_t = torch.from_numpy(np.concatenate(pa_l)).to(device)
-                    dep_t = torch.from_numpy(np.concatenate(pd_l)).to(device)
-                    mar_t = torch.from_numpy(np.concatenate(pm_l)).to(device)
-                    pc = torch.sigmoid(model.catch_head(h_out, factors, arr_t, dep_t, mar_t)).cpu().numpy().astype(np.float64)
+                    arr_np = np.concatenate(pa_l)
+                    dep_np = np.concatenate(pd_l)
+                    mar_np = np.concatenate(pm_l)
+                    pc = _compute_copula_transfer_probs_from_heads(
+                        w0, w_mix, mu, sigma, p_cancel, factors, nu,
+                        arr_np, dep_np, mar_np,
+                        mc_draws=mc_draws, seed=seed, device=device,
+                    )
                     ty_l.append(np.concatenate(py_l))
                     tp_l.append(pc)
             del ch
@@ -1990,6 +2442,9 @@ def _eval_split_chunks(
     *,
     snaps_per_batch: int = 8,
     max_chunks: int | None = None,
+    pair_margin_is_scheduled: bool = False,
+    mc_draws: int = 4000,
+    seed: int = 42,
 ) -> dict[str, float]:
     """Stream over cached chunks and compute exact aggregated metrics."""
     model.eval()
@@ -2010,7 +2465,10 @@ def _eval_split_chunks(
             n_snaps = int(ch["n_snaps"])
             for s0 in range(0, n_snaps, snaps_per_batch):
                 s1 = min(n_snaps, s0 + snaps_per_batch)
-                feed = _slice_chunk_batch(ch, store, None, s0, s1, agg_mode)
+                feed = _slice_chunk_batch(
+                    ch, store, None, s0, s1, agg_mode,
+                    pair_margin_is_scheduled=pair_margin_is_scheduled,
+                )
                 args = _model_args_from_feed(feed, agg_mode, device)
                 prior_vec = (
                     torch.from_numpy(feed["prior_vec"]).to(device)
@@ -2018,7 +2476,7 @@ def _eval_split_chunks(
                     else None
                 )
                 h_out = model.encode(*args, use_film=True, prior_vec=prior_vec)
-                w0, w_mix, mu, sigma, _zi, _zf, _zg, _zc, p_cancel, factors, _nu = model.run_heads(h_out)
+                w0, w_mix, mu, sigma, _zi, _zf, _zg, _zc, p_cancel, factors, nu = model.run_heads(h_out)
 
                 y_can = feed["y_can"].astype(np.float64)
                 y_delay = feed["y_delay"].astype(np.float64)
@@ -2051,12 +2509,13 @@ def _eval_split_chunks(
                 pb0_l.append(feed["y_pb0"] > 0.5)
 
                 if len(feed["arr_idx"]) > 0:
-                    arr_t = torch.from_numpy(feed["arr_idx"]).to(device)
-                    dep_t = torch.from_numpy(feed["dep_idx"]).to(device)
-                    mar_t = torch.from_numpy(feed["margin_min"]).to(device)
-                    pc = torch.sigmoid(model.catch_head(h_out, factors, arr_t, dep_t, mar_t)).cpu().numpy()
+                    pc = _compute_copula_transfer_probs_from_heads(
+                        w0, w_mix, mu, sigma, p_cancel, factors, nu,
+                        feed["arr_idx"], feed["dep_idx"], feed["margin_min"],
+                        mc_draws=mc_draws, seed=seed, device=device,
+                    )
                     tr_y_l.append(feed["y_catch"].astype(np.float64))
-                    tr_p_l.append(pc.astype(np.float64))
+                    tr_p_l.append(pc)
             del ch
 
     cy = np.concatenate(can_y_l)
@@ -2122,7 +2581,11 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
             "Pass --smoke-test for local $0 verification without staged data."
         )
 
-    manifest = json.loads((args.cache_dir / "manifest.json").read_text())
+    manifest_path = args.cache_dir / "cache_manifest.json"
+    if not manifest_path.exists():
+        manifest_path = args.cache_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    pair_margin_is_scheduled = manifest.get("pair_margin_semantics") == "scheduled_only"
     scaler = torch.load(args.cache_dir / manifest["scaler_file"], map_location="cpu", weights_only=True)
     spec = _spec_from_scaler(ARM_SPECS[args.arm], scaler)
     use_prior = args.prior_mode == "lgb_prior"
@@ -2194,7 +2657,10 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
             n_snaps = int(ch["n_snaps"])
             for s0 in range(0, n_snaps, args.snaps_per_batch):
                 s1 = min(n_snaps, s0 + args.snaps_per_batch)
-                feed = _slice_chunk_batch(ch, store_tr, row_remap, s0, s1, args.agg_mode)
+                feed = _slice_chunk_batch(
+                    ch, store_tr, row_remap, s0, s1, args.agg_mode,
+                    pair_margin_is_scheduled=pair_margin_is_scheduled,
+                )
                 opt.zero_grad(set_to_none=True)
                 loss, parts = compute_total_loss(
                     model, feed, args.agg_mode, device,
@@ -2214,6 +2680,7 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
             model, args.cache_dir, val_entries, store_va, args.agg_mode, device,
             snaps_per_batch=args.eval_snaps_per_batch,
             max_chunks=args.max_eval_chunks,
+            pair_margin_is_scheduled=pair_margin_is_scheduled,
         )
         ep_sec = time.time() - ep_t0
         if val_m["crps"] < best_val_crps:
@@ -2231,6 +2698,7 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
         model, args.cache_dir, test_entries, store_te, args.agg_mode, device,
         snaps_per_batch=args.eval_snaps_per_batch,
         max_chunks=args.max_eval_chunks,
+        pair_margin_is_scheduled=pair_margin_is_scheduled,
     )
     if math.isnan(test_m["transfer_brier"]) or math.isnan(test_m["transfer_auc"]):
         tr_brier, tr_auc = _eval_transfers_test_chunks(
