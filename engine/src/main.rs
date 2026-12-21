@@ -15,6 +15,10 @@ use resilient_transit_router::meat::{
     query_resilient_routes, QueryParams, QueryResult, RiskProfile, TicketMode, WalkPace,
 };
 use resilient_transit_router::montecarlo::enter_rtrp_context;
+use resilient_transit_router::nigiri_gateway::{
+    fetch_gateway_routes, gateway_url_from_env, map_gateway_response_to_query_result,
+    GatewayRouteRequest, DEFAULT_TIMEOUT as NIGIRI_GATEWAY_TIMEOUT,
+};
 use resilient_transit_router::realtime::{
     berlin_today, parse_sim_overrides, rtrp_applies_to_date, LiveOverlay, OpenBoardsMergeStats,
     OpenBoardsOverlayRecord, OpenBoardsOverlayRequest, OPENBOARDS_MAX_AGE_SECS, RTRP_MAX_AGE_SECS,
@@ -373,6 +377,25 @@ fn berlin_noon_ts(date: NaiveDate) -> i64 {
         .or_else(|| chrono_tz::Europe::Berlin.from_local_datetime(&naive).latest())
         .map(|dt| dt.timestamp())
         .unwrap_or_else(|| naive.and_utc().timestamp())
+}
+
+/// Converts a `Europe/Berlin` local `(date, min_of_day)` to `(utc_epoch_sec, tz_offset_min)`.
+fn berlin_local_to_utc_ts(date: NaiveDate, min_of_day: i32) -> (i64, i32) {
+    let extra_days = min_of_day.div_euclid(1440) as i64;
+    let rem_min = min_of_day.rem_euclid(1440) as u32;
+    let target_date = date + chrono::Duration::days(extra_days);
+    let naive = target_date
+        .and_hms_opt(rem_min / 60, rem_min % 60, 0)
+        .expect("valid local minute");
+    let utc_naive = naive.and_utc().timestamp();
+    let utc_ts = chrono_tz::Europe::Berlin
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| chrono_tz::Europe::Berlin.from_local_datetime(&naive).latest())
+        .map(|dt| dt.timestamp())
+        .unwrap_or(utc_naive);
+    let tz_offset_min = ((utc_naive - utc_ts) / 60) as i32;
+    (utc_ts, tz_offset_min)
 }
 
 impl AppState {
@@ -1307,6 +1330,103 @@ async fn api_route(
     };
 
     let is_cacheable = sim_overrides.is_empty() && !replay_active;
+    let mut gateway_fallback_header: Option<&'static str> = None;
+
+    // Opt-in shadow path: when RTR_NIGIRI_GATEWAY_URL is unset (default), skip
+    // completely so legacy meat.rs behavior stays 100% unchanged.
+    if let Some(gw_url) = gateway_url_from_env() {
+        let (dep_epoch_sec, tz_offset_min) = berlin_local_to_utc_ts(date, params.min_dep_min);
+        let from_id = tt
+            .stations
+            .get(params.origin_idx as usize)
+            .map(|s| s.gtfs_id.as_str())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| q.from.trim())
+            .to_string();
+        let to_id = tt
+            .stations
+            .get(params.dest_idx as usize)
+            .map(|s| s.gtfs_id.as_str())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| q.to.trim())
+            .to_string();
+        let mode_str = q.mode.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let walk_pace_str = q.walk_pace.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let gw_req = GatewayRouteRequest {
+            from: from_id,
+            to: to_id,
+            date: Some(tt.date_str.clone()),
+            dep_epoch_sec,
+            window_min: (params.max_dep_min - params.min_dep_min).max(15),
+            max_transfers: params.max_transfers as u8,
+            include_static_pass: true,
+            include_leg_alternatives: true,
+            use_meat_dp: None,
+            tz_offset_min: Some(tz_offset_min),
+            mode: mode_str.clone(),
+            walk_pace: walk_pace_str.clone(),
+        };
+        match fetch_gateway_routes(&state.http_client, &gw_url, &gw_req, NIGIRI_GATEWAY_TIMEOUT).await {
+            Ok(gw_resp) if !gw_resp.candidates.is_empty() => {
+                let rtrp_ref = rtrp_for_date.as_deref().and_then(|o| o.as_ref());
+                let origin_lbl = params.origin_label.as_deref().unwrap_or(&q.from);
+                let dest_lbl = params.dest_label.as_deref().unwrap_or(&q.to);
+                let (result, matched_legs, match_mode) = map_gateway_response_to_query_result(
+                    &gw_resp,
+                    rtrp_ref,
+                    model.meta.bin_upper.clone(),
+                    model.meta.bin_labels.clone(),
+                    origin_lbl,
+                    dest_lbl,
+                    &tt.date_str,
+                    &params,
+                );
+                let cache_control = if is_cacheable {
+                    "public, max-age=5, stale-while-revalidate=10"
+                } else {
+                    "no-store"
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+                headers.insert("x-rtr-backend", HeaderValue::from_static("nigiri-gateway"));
+                headers.insert("x-rtr-rtrp-match-mode", HeaderValue::from_static(match_mode));
+                if let Ok(v) = HeaderValue::from_str(&matched_legs.to_string()) {
+                    headers.insert("x-rtr-rtrp-matched", v);
+                }
+                let mut unforwarded = Vec::new();
+                if mode_str.as_deref().is_some_and(|m| m != "flex") {
+                    unforwarded.push("mode");
+                }
+                if walk_pace_str.as_deref().is_some_and(|w| w != "normal") {
+                    unforwarded.push("walk_pace");
+                }
+                if !unforwarded.is_empty() {
+                    if let Ok(v) = HeaderValue::from_str(&unforwarded.join(",")) {
+                        headers.insert("x-rtr-unforwarded-params", v);
+                    }
+                }
+                return (
+                    headers,
+                    Json(RouteApiResponse {
+                        result,
+                        live: resp_live,
+                        feed_timestamp,
+                        rtrp_snapshot_ts,
+                    }),
+                )
+                    .into_response();
+            }
+            Ok(_) => {
+                warn!("nigiri-gateway returned 0 candidates; falling back to meat.rs");
+                gateway_fallback_header = Some("meat-fallback");
+            }
+            Err(e) => {
+                warn!(error = %e, "nigiri-gateway request failed; falling back to meat.rs");
+                gateway_fallback_header = Some("meat-fallback");
+            }
+        }
+    }
+
     let permit = match Arc::clone(&state.route_semaphore).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -1347,8 +1467,13 @@ async fn api_route(
     } else {
         "no-store"
     };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Some(fb) = gateway_fallback_header {
+        headers.insert("x-rtr-backend", HeaderValue::from_static(fb));
+    }
     (
-        [(header::CACHE_CONTROL, cache_control)],
+        headers,
         Json(RouteApiResponse {
             result,
             live: resp_live,
@@ -2504,6 +2629,25 @@ mod tests {
             replay_clock: RwLock::new(None),
             rt_sync: RtSyncState::default(),
         })
+    }
+
+    #[test]
+    fn test_berlin_local_to_utc_ts_cet_and_cest() {
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let (winter_ts, winter_off) = berlin_local_to_utc_ts(winter, 8 * 60);
+        assert_eq!(winter_off, 60);
+        assert_eq!(
+            winter_ts,
+            winter.and_hms_opt(7, 0, 0).unwrap().and_utc().timestamp()
+        );
+
+        let summer = NaiveDate::from_ymd_opt(2026, 6, 21).unwrap();
+        let (summer_ts, summer_off) = berlin_local_to_utc_ts(summer, 8 * 60);
+        assert_eq!(summer_off, 120);
+        assert_eq!(
+            summer_ts,
+            summer.and_hms_opt(6, 0, 0).unwrap().and_utc().timestamp()
+        );
     }
 
     #[test]

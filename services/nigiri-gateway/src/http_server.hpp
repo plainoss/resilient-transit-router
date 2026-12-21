@@ -14,7 +14,9 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 
 #include "json.hpp"
 
@@ -23,6 +25,7 @@ namespace rtr::gateway {
 struct HttpRequest {
   std::string method;
   std::string path;
+  std::string query;
   std::string body;
 };
 
@@ -53,6 +56,67 @@ inline std::string reason_phrase(int status) {
   }
 }
 
+inline int hex_digit_value(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return 10 + (c - 'a');
+  }
+  if (c >= 'A' && c <= 'F') {
+    return 10 + (c - 'A');
+  }
+  return -1;
+}
+
+inline std::string url_decode(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '+') {
+      out.push_back(' ');
+    } else if (s[i] == '%' && i + 2 < s.size()) {
+      int const hi = hex_digit_value(s[i + 1]);
+      int const lo = hex_digit_value(s[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+      } else {
+        out.push_back(s[i]);
+      }
+    } else {
+      out.push_back(s[i]);
+    }
+  }
+  return out;
+}
+
+inline std::unordered_map<std::string, std::string> parse_query_params(
+    std::string_view query) {
+  std::unordered_map<std::string, std::string> params;
+  std::size_t pos = 0;
+  while (pos < query.size()) {
+    auto const amp = query.find('&', pos);
+    auto const pair = query.substr(
+        pos, amp == std::string_view::npos ? std::string_view::npos
+                                           : amp - pos);
+    if (!pair.empty()) {
+      auto const eq = pair.find('=');
+      if (eq == std::string_view::npos) {
+        params[url_decode(pair)] = "";
+      } else {
+        params[url_decode(pair.substr(0, eq))] =
+            url_decode(pair.substr(eq + 1));
+      }
+    }
+    if (amp == std::string_view::npos) {
+      break;
+    }
+    pos = amp + 1;
+  }
+  return params;
+}
+
 inline HttpRequest parse_http_request(std::string const& raw) {
   HttpRequest req;
   auto const header_end = raw.find("\r\n\r\n");
@@ -65,7 +129,12 @@ inline HttpRequest parse_http_request(std::string const& raw) {
   std::string target;
   iss >> req.method >> target;
   auto const qpos = target.find('?');
-  req.path = qpos == std::string::npos ? target : target.substr(0, qpos);
+  if (qpos == std::string::npos) {
+    req.path = target;
+  } else {
+    req.path = target.substr(0, qpos);
+    req.query = target.substr(qpos + 1);
+  }
   return req;
 }
 

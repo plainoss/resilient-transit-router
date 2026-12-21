@@ -1747,6 +1747,17 @@ impl RtrpSnapshot {
                 && self.trip_index.contains_key(raw_trip_id))
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.trip_index.is_empty()
+    }
+
+    /// Returns `true` if any key in `trip_index` uses the `journey_uid` v2 namespace (`v2:...`).
+    #[inline]
+    pub fn has_v2_journey_uid_keys(&self) -> bool {
+        self.trip_index.keys().any(|k| k.starts_with("v2:"))
+    }
+
     /// O(1) trip lookup + O(log K) binary search by `stop_seq`.
     pub fn lookup_event(
         &self,

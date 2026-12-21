@@ -94,6 +94,8 @@ struct CandidateLeg {
   std::int32_t arr_min{0};
   std::optional<std::int32_t> live_dep_delay_min;
   std::optional<std::int32_t> live_arr_delay_min;
+  std::optional<std::int32_t> sub_min_dep_delay_sec;
+  std::optional<std::int32_t> sub_min_arr_delay_sec;
 
   RunEnterExitKey run_key;
 };
@@ -112,6 +114,11 @@ struct CandidateJourney {
   std::int32_t duration_min{0};
   std::vector<CandidateLeg> legs;
   std::vector<std::string> matched_profiles;
+  std::optional<double> meat_expected_arr_epoch_sec;
+  std::optional<double> meat_p_catch_min;
+  std::optional<double> meat_slack_sec;
+  bool meat_override_applied{false};
+  bool meat_subminute_applied{false};
 };
 
 struct RouteRequest {
@@ -123,6 +130,11 @@ struct RouteRequest {
   std::uint8_t max_transfers{4};
   bool include_static_pass{true};
   bool include_leg_alternatives{true};
+  std::optional<bool> use_meat_dp;
+  std::optional<std::int32_t> sub_min_delay_sec;
+  std::optional<std::int32_t> tz_offset_min;
+  std::optional<std::string> mode;
+  std::optional<std::string> walk_pace;
 };
 
 struct RouteResponse {
@@ -136,6 +148,11 @@ struct RouteResponse {
   std::size_t deduped_candidates{0};
   std::size_t static_pass_added{0};
   std::size_t leg_alt_added{0};
+  bool meat_dp_enabled{false};
+  bool meat_dp_applied{false};
+  std::size_t meat_override_count{0};
+  std::size_t meat_overrides_applied{0};
+  std::size_t meat_subminute_events_used{0};
   std::vector<std::string> profiles_run;
   std::vector<CandidateJourney> candidates;
   std::vector<CandidateLeg> leg_alternatives;  // direct single-leg only
