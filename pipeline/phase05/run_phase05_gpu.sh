@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Remote runner for Phase 0.5 Option A on Nebius eu-south1 (gpu-rtx6000-a, $1.80/hr).
-# Runs: (1) full-43ch A0b tie-breaker (lgb_prior vs zero_prior_plr vs zero_prior_plr_k16)
-#       (2) PyTorch CUDA (FP32/BF16/FP16) + ONNX Runtime CUDA EP (FP32) latency bench
-# Anchors hard stop to VM_CREATED_EPOCH at $4.50 ($0.50 headroom below $5.00 cap).
+# Remote runner for Phase 0.5 Option A GPU tie-breaker & CUDA ONNX bench.
+# Runs: (1) PyTorch CUDA (FP32/BF16/FP16) + ONNX Runtime CUDA EP (FP32) latency bench
+#       (2) full-43ch A0b tie-breaker (lgb_prior vs zero_prior_plr vs zero_prior_plr_k16)
+# Requires R2_PREFIX, VM_CREATED_EPOCH, HOURLY_USD, and SOFT_CAP_USD via env.
 
 WORK="${HOME}/rtr_phase05"
 OUT_DIR="${WORK}/out"
 LOG_DIR="${WORK}/logs"
+R2_PREFIX="${R2_PREFIX:?R2_PREFIX must be set (e.g. r2:<bucket>/phase05_a0b)}"
 HOURLY_USD="${HOURLY_USD:-1.80}"
 SOFT_CAP_USD="${SOFT_CAP_USD:-4.50}"
 VM_CREATED_EPOCH="${VM_CREATED_EPOCH:?VM_CREATED_EPOCH must be set to cloud created_at epoch}"
@@ -33,6 +34,10 @@ check_budget() {
   python3 -c "import sys; sys.exit(0 if float('${spend}') < float('${SOFT_CAP_USD}') else 1)"
 }
 
+remaining_sec() {
+  python3 -c "import time; max_s=(${SOFT_CAP_USD}/${HOURLY_USD})*3600.0; print(max(60, int(max_s - (time.time() - ${VM_CREATED_EPOCH}))))"
+}
+
 # Start 30s GPU telemetry logger
 (
   while true; do
@@ -55,11 +60,11 @@ if ! command -v rclone >/dev/null 2>&1; then
 fi
 
 echo "[pull][$(date -u +%H:%M:%SZ)] Pulling code + 3.5G data from R2..."
-rclone copy r2:rtr-ml-archive/phase05_a0b/code_pipeline.tar.gz "${WORK}/" --transfers 4
+rclone copy "${R2_PREFIX}/code_pipeline.tar.gz" "${WORK}/" --transfers 4
 tar -xzf "${WORK}/code_pipeline.tar.gz" -C "${WORK}/"
-rclone copy r2:rtr-ml-archive/phase05_a0b/gnn_cache_v2/ "${WORK}/data/processed/gnn_cache_v2/" --transfers 16 --checkers 16
-rclone copy r2:rtr-ml-archive/phase05_a0b/features_v2/ "${WORK}/data/processed/features_v2/" --transfers 16 --checkers 16
-rclone copy r2:rtr-ml-archive/phase05_a0b/snapshots/ "${WORK}/data/processed/snapshots/" --transfers 8
+rclone copy "${R2_PREFIX}/gnn_cache_v2/" "${WORK}/data/processed/gnn_cache_v2/" --transfers 16 --checkers 16
+rclone copy "${R2_PREFIX}/features_v2/" "${WORK}/data/processed/features_v2/" --transfers 16 --checkers 16
+rclone copy "${R2_PREFIX}/snapshots/" "${WORK}/data/processed/snapshots/" --transfers 8
 for f in snapshots_val.parquet snapshots_test.parquet transfers_test.parquet knockon_slice_test.parquet; do
   ln -sf "../snapshots/${f}" "${WORK}/data/processed/snapshots_v2/${f}"
 done
@@ -107,7 +112,7 @@ export OMP_NUM_THREADS=4
 export PYTHONPATH="${WORK}"
 
 echo "[job1][$(date -u +%H:%M:%SZ)] Running CUDA ONNX + PyTorch latency benchmark FIRST (~3-5 min, small & decisive)..."
-"$PY_BIN" -u pipeline/phase05/onnx_spike/bench_cuda.py \
+timeout --signal=TERM "$(remaining_sec)" "$PY_BIN" -u pipeline/phase05/onnx_spike/bench_cuda.py \
   --out-json "${OUT_DIR}/onnx_cuda_bench.json" \
   --tmp-dir /tmp/onnx_cuda_bench \
   2>&1 | tee "${LOG_DIR}/onnx_cuda_bench.log" || echo "[job1][WARN] bench_cuda exited non-zero"
@@ -115,7 +120,7 @@ rm -rf /tmp/onnx_cuda_bench
 check_budget "after_onnx_cuda_bench"
 
 echo "[job2][$(date -u +%H:%M:%SZ)] Running A0b full-43ch tie-breaker: lgb_prior (10ep)..."
-"$PY_BIN" -u pipeline/phase05/a0b_spike.py \
+timeout --signal=TERM "$(remaining_sec)" "$PY_BIN" -u pipeline/phase05/a0b_spike.py \
   --device cuda --amp-bf16 \
   --arms lgb_prior \
   --chunks "${ALL_CHUNKS}" \
@@ -127,7 +132,7 @@ echo "[job2][$(date -u +%H:%M:%SZ)] Running A0b full-43ch tie-breaker: lgb_prior
 check_budget "after_lgb_prior"
 
 echo "[job3][$(date -u +%H:%M:%SZ)] Running A0b full-43ch tie-breaker: zero_prior_plr (k=8, 20ep)..."
-"$PY_BIN" -u pipeline/phase05/a0b_spike.py \
+timeout --signal=TERM "$(remaining_sec)" "$PY_BIN" -u pipeline/phase05/a0b_spike.py \
   --device cuda --amp-bf16 \
   --arms zero_prior_plr \
   --chunks "${ALL_CHUNKS}" \
@@ -139,7 +144,7 @@ echo "[job3][$(date -u +%H:%M:%SZ)] Running A0b full-43ch tie-breaker: zero_prio
 check_budget "after_zero_plr_k8"
 
 echo "[job4][$(date -u +%H:%M:%SZ)] Running A0b full-43ch tie-breaker: zero_prior_plr_k16 (k=16, 20ep)..."
-"$PY_BIN" -u pipeline/phase05/a0b_spike.py \
+timeout --signal=TERM "$(remaining_sec)" "$PY_BIN" -u pipeline/phase05/a0b_spike.py \
   --device cuda --amp-bf16 \
   --arms zero_prior_plr_k16 \
   --chunks "${ALL_CHUNKS}" \

@@ -646,8 +646,6 @@ def train_arm(
                 optimizer.step()
                 scheduler.step()
                 ema.update(model)
-                if max_steps_per_ep is not None and (n_steps + 1) >= max_steps_per_ep:
-                    break
 
                 l_tot += float(loss.item())
                 l_del += float(res["loss_delay"].item())
@@ -657,6 +655,8 @@ def train_arm(
                 total_steps_done += 1
 
                 del batch, out, res, loss
+                if max_steps_per_ep is not None and n_steps >= max_steps_per_ep:
+                    break
                 if n_steps % 20 == 0:
                     device_empty_cache(device)
                 if log_every > 0 and n_steps % log_every == 0:
@@ -839,7 +839,7 @@ def _evaluate_all_test(
         ck = torch.load(run["ckpt_path"], map_location="cpu", weights_only=True)
         model.load_state_dict(ck["state_dict"], strict=True)
         model.eval()
-        eval_spb = 1 if arm == "zero_prior_plr" else 2
+        eval_spb = 1 if arm.startswith("zero_prior_plr") else 2
 
         rt = predict_split_from_cache(
             model, "test", store_test, device=device, cache_dir=cache_dir, snaps_per_batch=eval_spb, temperature=1.0
@@ -1005,7 +1005,7 @@ def _load_reused_arm_from_ckpt_and_log(
     model.load_state_dict(ck["state_dict"], strict=True)
     model.eval()
     n_params = sum(p.numel() for p in model.parameters())
-    eval_spb = 1 if arm == "zero_prior_plr" else 2
+    eval_spb = 1 if arm.startswith("zero_prior_plr") else 2
     val_preds = predict_split_from_cache(
         model, "val", store_val, device=device, cache_dir=cache_dir, snaps_per_batch=eval_spb, temperature=1.0
     )

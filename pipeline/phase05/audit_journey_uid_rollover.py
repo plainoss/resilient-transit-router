@@ -31,7 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path("/Users/manu/development/w69b/resilient-transit-router")
+REPO_ROOT = Path(__file__).resolve().parents[2]
 EVAL_DB_PATH = REPO_ROOT / "data/live/eval_audit.sqlite"
 FV_ZIP = REPO_ROOT / "data/raw/fv_free.zip"
 RV_ZIP = REPO_ROOT / "data/raw/rv_free.zip"

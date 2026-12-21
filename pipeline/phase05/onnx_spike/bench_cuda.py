@@ -109,37 +109,24 @@ def _bench_torch_cuda(
 
 
 def _dynamic_shapes_for(agg_mode: AggMode) -> dict[str, Any]:
-    n_dim = torch.export.Dim("n_nodes", min=2)
-    t_dim = torch.export.Dim("n_trips", min=1)
-    s_dim = torch.export.Dim("trip_len", min=2)
-    base: dict[str, Any] = {
+    n_dim = torch.export.Dim("N", min=2)
+    t_dim = torch.export.Dim("T", min=1)
+    s_dim = torch.export.Dim("S", min=2)
+    e_dim = torch.export.Dim("E", min=1)
+    d_dim = torch.export.Dim("D", min=1)
+    # Must match DFSTGSN.forward() parameter names (edge_a..edge_d)
+    edge_axes = {0: n_dim, 1: d_dim} if agg_mode == "padded_reducemax" else {0: e_dim}
+    return {
         "x_num": {0: n_dim},
         "x_mask": {0: n_dim},
         "x_cat": {0: n_dim},
         "trip_node_idx": {0: t_dim, 1: s_dim},
         "trip_valid": {0: t_dim, 1: s_dim},
+        "edge_a": edge_axes,
+        "edge_b": edge_axes,
+        "edge_c": edge_axes,
+        "edge_d": edge_axes,
     }
-    if agg_mode == "padded_reducemax":
-        d_dim = torch.export.Dim("deg_max", min=1)
-        base.update(
-            {
-                "nbr_src": {0: n_dim, 1: d_dim},
-                "nbr_type": {0: n_dim, 1: d_dim},
-                "nbr_attr": {0: n_dim, 1: d_dim},
-                "nbr_mask": {0: n_dim, 1: d_dim},
-            }
-        )
-    else:
-        e_dim = torch.export.Dim("n_edges", min=1)
-        base.update(
-            {
-                "edge_src": {0: e_dim},
-                "edge_dst": {0: e_dim},
-                "edge_type": {0: e_dim},
-                "edge_attr": {0: e_dim},
-            }
-        )
-    return base
 
 
 def _bench_ort_cuda(
@@ -172,28 +159,32 @@ def _bench_ort_cuda(
     sample_inputs = feed_to_torch(sample_feed, torch.device("cpu"), agg_mode)
     names = input_names_for(agg_mode)
 
-    print(f"[ort_cuda] Exporting {onnx_path.name} (opset 18, dynamo=True)...", flush=True)
-    torch.onnx.export(
-        cpu_model,
-        sample_inputs,
-        str(onnx_path),
-        opset_version=18,
-        dynamo=True,
-        input_names=names,
-        output_names=OUTPUT_NAMES,
-        dynamic_shapes=_dynamic_shapes_for(agg_mode),
-    )
-    onnx_mb = onnx_path.stat().st_size / (1024**2)
+    try:
+        print(f"[ort_cuda] Exporting {onnx_path.name} (opset 18, dynamo=True)...", flush=True)
+        torch.onnx.export(
+            cpu_model,
+            sample_inputs,
+            str(onnx_path),
+            opset_version=18,
+            dynamo=True,
+            external_data=False,
+            input_names=names,
+            output_names=OUTPUT_NAMES,
+            dynamic_shapes=_dynamic_shapes_for(agg_mode),
+        )
+        onnx_mb = onnx_path.stat().st_size / (1024**2)
 
-    so = ort.SessionOptions()
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
-    active_providers = sess.get_providers()
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+        active_providers = sess.get_providers()
 
-    with torch.no_grad():
-        ref_out = cpu_model(*sample_inputs)
-    got_small = sess.run(None, sample_feed)
-    max_abs_diff = max(float(np.max(np.abs(r.numpy() - g))) for r, g in zip(ref_out, got_small))
+        with torch.no_grad():
+            ref_out = cpu_model(*sample_inputs)
+        got_small = sess.run(None, sample_feed)
+        max_abs_diff = max(float(np.max(np.abs(r.numpy() - g))) for r, g in zip(ref_out, got_small))
+    except Exception as e:
+        return [{"runtime": "ort_cuda_fp32", "cfg": spec.name, "agg_mode": agg_mode, "error": f"export/load failed: {e}"}]
 
     rows: list[dict[str, Any]] = []
     for n_nodes, n_edges, trip_len in sizes:
@@ -236,7 +227,7 @@ def _bench_ort_cuda(
             }
             print(f"[ort_cuda][ERR] {row}", flush=True)
             rows.append(row)
-    del sess, cpu_model
+    del sess
     return rows
 
 
