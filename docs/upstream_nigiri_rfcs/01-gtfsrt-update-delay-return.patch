@@ -1,0 +1,12 @@
+--- a/src/rt/gtfsrt_update.cc
++++ b/src/rt/gtfsrt_update.cc
+@@ -132,7 +132,8 @@ delay_propagation update_delay(timetable const& tt,
+     rtt.dispatch_delay(r, stop_idx, ev_type,
+                        lower_bounded_new_time - static_time);
+   }
+-  return {rtt.unix_event_time(r.rt_, stop_idx, ev_type), delay};
++  auto const t = rtt.unix_event_time(r.rt_, stop_idx, ev_type);
++  return {t, t - static_time};
+ }
+ 
+ delay_propagation update_event(timetable const& tt,
