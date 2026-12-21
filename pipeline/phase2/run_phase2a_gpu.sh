@@ -84,11 +84,17 @@ rclone copy "${R2_PREFIX}/code_pipeline.tar.gz" "${WORK}/" --transfers 4
 tar -xzf "${WORK}/code_pipeline.tar.gz" -C "${WORK}/"
 rclone copy "${R2_PREFIX}/gnn_cache_v2/" "${WORK}/data/processed/gnn_cache_v2/" --transfers 16 --checkers 16
 rclone copy "${R2_PREFIX}/features_v2/" "${WORK}/data/processed/features_v2/" --transfers 16 --checkers 16
-rclone copy "${R2_PREFIX}/snapshots/" "${WORK}/data/processed/snapshots/" --transfers 8
+rclone copy "${R2_PREFIX}/snapshots_v2/" "${WORK}/data/processed/snapshots_v2/" --transfers 8
 
 # Immediately delete R2 credentials after pull completes
 rm -f "${HOME}/.config/rclone/rclone.conf" "${WORK}/.rclone.conf"
 echo "[pull][$(date -u +%H:%M:%SZ)] Pull complete & R2 creds deleted!"
+for req in snapshots_train_v2.parquet snapshots_val.parquet snapshots_test.parquet transfers_test.parquet; do
+  if [ ! -f "${WORK}/data/processed/snapshots_v2/${req}" ]; then
+    echo "[ERROR] Missing required snapshot parquet: ${WORK}/data/processed/snapshots_v2/${req}" >&2
+    exit 1
+  fi
+done
 du -sh "${WORK}/data/processed/"*
 check_budget "after_pull"
 
@@ -107,9 +113,9 @@ else
 fi
 echo "[env] Using PY_BIN=${PY_BIN}"
 if command -v uv >/dev/null 2>&1; then
-  uv pip install --python "$PY_BIN" --quiet numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu 2>&1 || true
+  uv pip install --python "$PY_BIN" numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
 else
-  "$PY_BIN" -m pip install -q --break-system-packages numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu 2>&1 || true
+  "$PY_BIN" -m pip install --break-system-packages numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
 fi
 export KMP_DUPLICATE_LIB_OK=TRUE
 export OMP_NUM_THREADS=4
@@ -117,34 +123,52 @@ export PYTHONPATH="${WORK}"
 check_budget "after_env"
 
 # 3. Sequential Phase 2A bake-off arms (each writes its own milestone JSON for rsync -a --partial)
+REF_OBS_UP_AUC=""
+
 run_arm() {
   local arm="$1"
   local epochs="$2"
-  echo "[arm:${arm}][$(date -u +%H:%M:%SZ)] Starting (agg_mode=${AGG_MODE}, epochs=${epochs})..."
+  local prior_mode="${3:-none}"
+  local do_export="${4:-1}"
+  local tag="${arm}_${prior_mode}_${AGG_MODE}"
+  local extra_args=()
+  if [ "${do_export}" -eq 1 ]; then
+    extra_args+=("--export-onnx")
+  fi
+  if [ -n "${REF_OBS_UP_AUC}" ]; then
+    extra_args+=("--ref-obs-up-auc" "${REF_OBS_UP_AUC}")
+  fi
+  echo "[arm:${tag}][$(date -u +%H:%M:%SZ)] Starting (epochs=${epochs}, prior_mode=${prior_mode})..."
   timeout --signal=TERM "$(remaining_sec)" "$PY_BIN" -u pipeline/phase2/train_rtrm_bakeoff.py \
     --arm "${arm}" \
+    --prior-mode "${prior_mode}" \
     --agg-mode "${AGG_MODE}" \
     --device cuda \
     --cache-dir "${WORK}/data/processed/gnn_cache_v2" \
     --epochs "${epochs}" \
-    --eval-snaps-per-batch 8 \
-    --export-onnx \
-    --out-json "${OUT_DIR}/${arm}_${AGG_MODE}.json" \
-    2>&1 | tee "${LOG_DIR}/${arm}_${AGG_MODE}.log"
+    --eval-snaps-per-batch 2 \
+    "${extra_args[@]}" \
+    --out-json "${OUT_DIR}/${tag}.json" \
+    2>&1 | tee "${LOG_DIR}/${tag}.log"
   local onnx_file="${OUT_DIR}/${arm}_${AGG_MODE}.onnx"
-  if [ -f "pipeline/ci/check_onnx_safety.py" ] && [ -f "${onnx_file}" ]; then
-    echo "[arm:${arm}] Running pipeline/ci/check_onnx_safety.py on ${onnx_file}..."
-    "$PY_BIN" pipeline/ci/check_onnx_safety.py "${onnx_file}" 2>&1 | tee -a "${LOG_DIR}/${arm}_${AGG_MODE}.log"
+  if [ "${do_export}" -eq 1 ] && [ -f "pipeline/ci/check_onnx_safety.py" ] && [ -f "${onnx_file}" ]; then
+    echo "[arm:${tag}] Running pipeline/ci/check_onnx_safety.py on ${onnx_file}..."
+    "$PY_BIN" pipeline/ci/check_onnx_safety.py "${onnx_file}" 2>&1 | tee -a "${LOG_DIR}/${tag}.log"
   fi
   "$PY_BIN" -c "import torch; torch.cuda.empty_cache() if torch.cuda.is_available() else None" || true
-  check_budget "after_${arm}"
+  check_budget "after_${tag}"
 }
 
-run_arm "a0b_tiebreaker" 20
-run_arm "v7_distilled_l4" 15
-run_arm "scratch_l4" 20
-run_arm "cond_l3" 15
-run_arm "cond_l6" 15
+# Arm 1: A0b tie-breaker (BOTH lgb_prior and zero_prior_plr)
+run_arm "a0b_tiebreaker" 10 "lgb_prior" 0
+REF_OBS_UP_AUC="$("$PY_BIN" -c "import json; d=json.load(open('${OUT_DIR}/a0b_tiebreaker_lgb_prior_${AGG_MODE}.json')); print(d['cancel_obs_up_auc'])")"
+echo "[gate-g3] Captured ref_obs_up_auc=${REF_OBS_UP_AUC} from a0b_tiebreaker lgb_prior"
+run_arm "a0b_tiebreaker" 20 "none" 1
+
+run_arm "v7_distilled_l4" 15 "none" 1
+run_arm "scratch_l4" 20 "none" 1
+run_arm "cond_l3" 15 "none" 1
+run_arm "cond_l6" 15 "none" 1
 
 echo "[done][$(date -u +%H:%M:%SZ)] PHASE 2A BAKE-OFF COMPLETE! Final est spend=\$$(budget_elapsed_usd)"
 ls -lh "${OUT_DIR}/"

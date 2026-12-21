@@ -73,6 +73,18 @@ RECALIB_MIN_LAG_HOURS: float = 4.0
 RECALIB_TAU_EFF: float = 2000.0
 FILM_MAX_PARAMS: int = 10_000
 
+# Exact BIN_CENTERS matching pipeline/models/common.py
+BIN_CENTERS_V2: np.ndarray = np.array(
+    [
+        0.0, 1.0, 2.0, 3.0, 4.0, 5.5, 7.5, 10.0, 13.5, 18.0,
+        23.5, 31.0, 40.5, 53.0, 68.0, 85.5, 108.0, 135.5, 165.5, 210.0,
+    ],
+    dtype=np.float32,
+)
+PRIOR_DELAY_DIM: int = 20
+PRIOR_EXTRA_DIM: int = 9
+PRIOR_IN_DIM: int = PRIOR_DELAY_DIM + 1 + PRIOR_EXTRA_DIM  # 30
+
 # Gate G3 cancel auto-fallback thresholds
 GATE_G3_OBS_UP_AUC_MARGIN: float = 0.005
 GATE_G3_LIVE_BRIER_MAX: float = 0.02188
@@ -301,16 +313,17 @@ def moln_quantile_np(
     q: float = 0.90, *, delta: float = HURDLE_DELTA, t_max: float = HURDLE_T_MAX,
 ) -> np.ndarray:
     """Bisection quantile for Hurdle-MoLN (Dirac at 0.0)."""
+    from scipy.special import ndtr
     lo = np.full(len(w0), delta, dtype=np.float64)
     hi = np.full(len(w0), t_max, dtype=np.float64)
+    w0_1d = w0.reshape(-1)
     for _ in range(28):
         mid = 0.5 * (lo + hi)
-        from scipy.special import ndtr
         u0_cdf = (mid >= 0.0).astype(np.float64)
         y_t = np.maximum(mid - delta, 1e-9)[:, None]
         z = (np.log(y_t) - mu) / sigma
         ln_cdf = np.sum(w_mix * ndtr(z), axis=-1)
-        cdf = np.where(mid >= t_max, 1.0, w0.reshape(-1) * u0_cdf + np.where(mid - delta <= 0.0, 0.0, ln_cdf))
+        cdf = np.where(mid >= t_max, 1.0, w0_1d * u0_cdf + np.where(mid - delta <= 0.0, 0.0, ln_cdf))
         hi = np.where(cdf >= q, mid, hi)
         lo = np.where(cdf < q, mid, lo)
     return 0.5 * (lo + hi)
@@ -631,12 +644,24 @@ class PairwiseCatchHead(nn.Module):
 class RTRMModel(nn.Module):
     """Unified `.rtrm` DF-ST-GSN with Zero-Init FiLM, Dual-Mode Cancel, Student-t Factors & P(catch)."""
 
-    def __init__(self, spec: ModelSpec, agg_mode: AggMode = "scatter_max") -> None:
+    def __init__(self, spec: ModelSpec, agg_mode: AggMode = "scatter_max", use_prior: bool = False) -> None:
         super().__init__()
         self.spec = spec
         self.agg_mode = agg_mode
+        self.use_prior = use_prior
 
         self.stem = PLRStem(spec)
+        # Optional GBDT prior injection projection (only for `a0b_tiebreaker --prior-mode lgb_prior`).
+        # Excluded from zero-prior / `.rtrm` ONNX ABI.
+        self.prior_proj: nn.Module | None = (
+            nn.Sequential(
+                nn.Linear(PRIOR_IN_DIM, spec.d_model),
+                nn.LayerNorm(spec.d_model),
+                nn.SiLU(),
+            )
+            if use_prior
+            else None
+        )
         self.blocks = nn.ModuleList([DFSTGSNBlock(spec, agg_mode=agg_mode) for _ in range(spec.n_layers)])
         self.norm_out = nn.LayerNorm(spec.d_model)
         self.film = ZeroInitFeedFiLM(spec.d_model, n_feeds=spec.n_feeds)
@@ -676,8 +701,11 @@ class RTRMModel(nn.Module):
         floor_bias_indicator: torch.Tensor,
         *,
         use_film: bool = True,
+        prior_vec: torch.Tensor | None = None,
     ) -> torch.Tensor:
         h = self.stem(x_num, x_mask, x_cat)
+        if self.prior_proj is not None and prior_vec is not None:
+            h = h + self.prior_proj(prior_vec.to(h.dtype))
         for blk in self.blocks:
             h = blk(h, trip_node_idx, trip_valid, edge_a, edge_b, edge_c, edge_d)
         h_out = self.norm_out(h)
@@ -832,18 +860,51 @@ def _model_args_from_feed(feed: dict[str, np.ndarray], agg_mode: AggMode, device
     return tuple(torch.from_numpy(feed[n]).to(device) for n in names)
 
 
+def _is_feed_num_col(name: str) -> bool:
+    return (
+        name.startswith(("d_obs_", "iris_"))
+        or name in {
+            "d_ris", "ris_age_min", "obs_age_min", "has_ris_snapshot", "has_obs_upstream",
+            "is_canceled_ris", "ris_minus_eb", "has_iris_feed",
+            "umlauf_d_obs", "umlauf_d_ris", "umlauf_is_canceled_ris",
+        }
+    )
+
+
+def _feed_feature_indices(scaler: dict[str, Any]) -> tuple[list[int], list[int]]:
+    num_idx = [i for i, c in enumerate(scaler["num_cols"]) if _is_feed_num_col(c)]
+    mask_idx = [i for i, c in enumerate(scaler["nullable_cols"]) if _is_feed_num_col(c)]
+    return num_idx, mask_idx
+
+
 def apply_ph05_parity_augs(
     x_num: torch.Tensor,
     x_mask: torch.Tensor,
     floor_bias_indicator: torch.Tensor,
     p_drop_feed: float = 0.15,
+    feed_num_idx: list[int] | None = None,
+    feed_mask_idx: list[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Ph0.5 feed parity augmentation: randomly simulate feed-dropped / floor-biased states."""
+    """Ph0.5 feed parity augmentation: mask real feed features + masks when simulating feed drop."""
     if p_drop_feed <= 0.0:
         return x_num, x_mask, floor_bias_indicator
-    drop = (torch.rand(x_num.shape[0], device=x_num.device) < p_drop_feed).float()
-    fb_aug = torch.clamp(floor_bias_indicator + drop, 0.0, 1.0)
-    return x_num, x_mask, fb_aug
+    drop = torch.rand(x_num.shape[0], device=x_num.device) < p_drop_feed
+    if not torch.any(drop):
+        return x_num, x_mask, floor_bias_indicator
+    xn = x_num.clone()
+    xm = x_mask.clone()
+    if feed_num_idx:
+        idx_n = torch.tensor(feed_num_idx, device=xn.device, dtype=torch.long)
+        col_mask_n = torch.zeros(xn.shape[1], device=xn.device, dtype=torch.bool)
+        col_mask_n[idx_n] = True
+        xn[drop.unsqueeze(1) & col_mask_n.unsqueeze(0)] = 0.0
+    if feed_mask_idx:
+        idx_m = torch.tensor(feed_mask_idx, device=xm.device, dtype=torch.long)
+        col_mask_m = torch.zeros(xm.shape[1], device=xm.device, dtype=torch.bool)
+        col_mask_m[idx_m] = True
+        xm[drop.unsqueeze(1) & col_mask_m.unsqueeze(0)] = 0.0
+    fb_aug = torch.clamp(floor_bias_indicator + drop.float(), 0.0, 1.0)
+    return xn, xm, fb_aug
 
 
 def compute_total_loss(
@@ -854,12 +915,23 @@ def compute_total_loss(
     *,
     apply_augs: bool = True,
     teacher_kd_w: float = 0.0,
+    feed_num_idx: list[int] | None = None,
+    feed_mask_idx: list[int] | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     args = list(_model_args_from_feed(feed, agg_mode, device))
     if apply_augs:
-        args[0], args[1], args[-1] = apply_ph05_parity_augs(args[0], args[1], args[-1])
+        args[0], args[1], args[-1] = apply_ph05_parity_augs(
+            args[0], args[1], args[-1],
+            feed_num_idx=feed_num_idx,
+            feed_mask_idx=feed_mask_idx,
+        )
 
-    h_out = model.encode(*args, use_film=True)
+    prior_vec = (
+        torch.from_numpy(feed["prior_vec"]).to(device)
+        if model.use_prior and "prior_vec" in feed
+        else None
+    )
+    h_out = model.encode(*args, use_film=True, prior_vec=prior_vec)
     w0, w_mix, mu, sigma, z_intr, z_feed, z_gate, z_can, p_cancel, factors, nu = model.run_heads(h_out)
 
     y_can = torch.from_numpy(feed["y_can"]).to(device)
@@ -984,6 +1056,7 @@ def evaluate_metrics(
 
         p_gt15 = 1.0 - moln_cdf_scalar_np(w0_n, wm_n, mu_n, sg_n, 15.5)
         q90 = moln_quantile_np(w0_n, wm_n, mu_n, sg_n, q=0.90)
+        mean_ed = float(np.mean(moln_expected_value_np(w0_n, wm_n, mu_n, sg_n))) if len(yd_n) else 0.0
         pc = p_cancel.squeeze(-1).cpu().numpy().astype(np.float64)
 
         obs_up = feed["y_obs_up"] > 0.5
@@ -995,6 +1068,7 @@ def evaluate_metrics(
         "fv_crps": round(float(np.mean(crps_all[fv_nc])), 5) if np.any(fv_nc) else 0.0,
         "brier_gt15": round(float(np.mean((p_gt15 - (yd_n > 15.5).astype(np.float64)) ** 2)), 6) if len(yd_n) else 0.0,
         "cov_le_q90": round(float(np.mean(yd_n <= q90)), 5) if len(yd_n) else 0.0,
+        "mean_expected_delay": round(mean_ed, 5),
         "cancel_brier": round(float(np.mean((pc - y_can) ** 2)), 6),
         "cancel_auc": round(_safe_auc(y_can, pc), 6),
         "cancel_obs_up_auc": round(_safe_auc(y_can[obs_up], pc[obs_up]), 6) if np.any(obs_up) else float("nan"),
@@ -1030,15 +1104,32 @@ def check_cancel_fallback_gate(
 
 def assert_onnx_op_safety(onnx_path: Path) -> dict[str, Any]:
     import onnx
+    import subprocess
+
     model = onnx.load(str(onnx_path), load_external_data=False)
     op_counts = Counter(node.op_type for node in model.graph.node)
     forbidden = [op for op in ("IndexReduce", "IndexAdd") if op_counts[op] > 0]
     assert not forbidden, f"Forbidden ONNX ops emitted: {forbidden}"
     onnx.checker.check_model(str(onnx_path))
+
+    # Delegate static op-safety check directly to pipeline/ci/check_onnx_safety.py
+    ci_gate = Path(__file__).resolve().parents[1] / "ci" / "check_onnx_safety.py"
+    ci_gate_status = "missing"
+    if ci_gate.exists():
+        proc = subprocess.run(
+            [sys.executable, str(ci_gate), str(onnx_path)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"check_onnx_safety.py failed ({proc.returncode}): {proc.stdout} {proc.stderr}")
+        ci_gate_status = "pass"
+
     return {
         "total_nodes": len(model.graph.node),
         "op_counts_key": {k: op_counts[k] for k in ("ScatterElements", "ScatterND", "ReduceMax", "Softmax", "Sin", "Cos") if op_counts[k] > 0},
         "forbidden_ops": forbidden,
+        "ci_safety_gate": ci_gate_status,
     }
 
 
@@ -1193,7 +1284,7 @@ def run_smoke_test(args: argparse.Namespace) -> dict[str, Any]:
 
     # 5. Evaluate benchmarks_v7-compatible metrics
     metrics = evaluate_metrics(model, f_ev, agg_mode, device)
-    gate_g3 = check_cancel_fallback_gate(metrics, ref_obs_up_auc=args.ref_obs_up_auc)
+    gate_g3 = check_cancel_fallback_gate(metrics, ref_obs_up_auc=args.ref_obs_up_auc, live_brier=args.live_brier)
 
     # 6. Optional ONNX opset-18 dynamo export + parity + t=8 det check
     onnx_info: dict[str, Any] = {"ort_parity_max_diff": None, "t8_det_diff": None}
@@ -1209,6 +1300,7 @@ def run_smoke_test(args: argparse.Namespace) -> dict[str, Any]:
 
     payload: dict[str, Any] = {
         "arm": args.arm,
+        "prior_mode": args.prior_mode,
         "spec": spec.name,
         "agg_mode": agg_mode,
         "smoke_test": True,
@@ -1260,7 +1352,7 @@ def _parquet_pair_for_split(cache_dir: Path, split: str) -> tuple[Path, Path]:
     feat_dir = proc_root / "features_v2"
     snap_dir = proc_root / "snapshots_v2"
     if not snap_dir.exists():
-        snap_dir = proc_root / "snapshots"
+        raise FileNotFoundError(f"Expected snapshots_v2 directory at {snap_dir}")
     if split == "train":
         f_p = feat_dir / "features_train_v2.parquet"
         s_p = snap_dir / "snapshots_train_v2.parquet"
@@ -1270,6 +1362,71 @@ def _parquet_pair_for_split(cache_dir: Path, split: str) -> tuple[Path, Path]:
     return f_p, s_p
 
 
+def _build_trip_groups_from_edges(
+    n_nodes: int,
+    trip_next_src: np.ndarray,
+    trip_next_dst: np.ndarray,
+    trip_len: int = 16,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build real trip chains by following `trip_next` edges, padded to `trip_len`."""
+    if n_nodes == 0:
+        return np.zeros((1, trip_len), dtype=np.int64), np.zeros((1, trip_len), dtype=np.float32)
+
+    nxt = np.full(n_nodes, -1, dtype=np.int32)
+    has_prev = np.zeros(n_nodes, dtype=bool)
+    for u, v in zip(trip_next_src, trip_next_dst):
+        ui, vi = int(u), int(v)
+        if ui != vi and 0 <= ui < n_nodes and 0 <= vi < n_nodes and nxt[ui] == -1:
+            nxt[ui] = vi
+            has_prev[vi] = True
+
+    visited = np.zeros(n_nodes, dtype=bool)
+    rows_idx: list[list[int]] = []
+    rows_val: list[list[float]] = []
+
+    def _emit_chain(start: int) -> None:
+        cur = start
+        buf: list[int] = []
+        while cur != -1 and not visited[cur]:
+            visited[cur] = True
+            buf.append(cur)
+            if len(buf) == trip_len:
+                rows_idx.append(buf)
+                rows_val.append([1.0] * trip_len)
+                buf = []
+            cur = int(nxt[cur])
+        if buf:
+            pad_n = trip_len - len(buf)
+            last = buf[-1]
+            rows_idx.append(buf + [last] * pad_n)
+            rows_val.append([1.0] * len(buf) + [0.0] * pad_n)
+
+    # Start from chain heads first
+    for i in range(n_nodes):
+        if not has_prev[i] and not visited[i]:
+            _emit_chain(i)
+    # Catch any cycles
+    for i in range(n_nodes):
+        if not visited[i]:
+            _emit_chain(i)
+
+    return np.asarray(rows_idx, dtype=np.int64), np.asarray(rows_val, dtype=np.float32)
+
+
+def _compute_teacher_delay_exp_chunked(dl_raw: np.ndarray, row_subset: np.ndarray | None = None, chunk_size: int = 200_000) -> np.ndarray:
+    """Compute E_teacher[Y] using exact BIN_CENTERS_V2 in bounded memory chunks (no fp32 spike)."""
+    n = len(row_subset) if row_subset is not None else dl_raw.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    for s in range(0, n, chunk_size):
+        e = min(n, s + chunk_size)
+        sl = np.asarray(dl_raw[row_subset[s:e]] if row_subset is not None else dl_raw[s:e], dtype=np.float32)
+        sl -= np.max(sl, axis=1, keepdims=True)
+        ex = np.exp(np.clip(sl, -30.0, 0.0))
+        pmf = ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-8)
+        out[s:e] = pmf @ BIN_CENTERS_V2
+    return out
+
+
 def _load_split_arrays(
     cache_dir: Path,
     split: str,
@@ -1277,11 +1434,15 @@ def _load_split_arrays(
     *,
     row_subset: np.ndarray | None = None,
     with_labels: bool = True,
+    require_priors: bool = False,
+    load_prior_vec: bool = False,
 ) -> dict[str, np.ndarray]:
-    """Load & standardize features/labels for a split (optionally taking only `row_subset`)."""
+    """Load & standardize features/labels/priors for a split (optionally taking only `row_subset`)."""
     import pyarrow.parquet as pq
 
     f_path, s_path = _parquet_pair_for_split(cache_dir, split)
+    if with_labels and not s_path.exists():
+        raise FileNotFoundError(f"Required snapshot label parquet missing for split={split}: {s_path}")
     num_cols: list[str] = list(scaler["num_cols"])
     nullable_cols: list[str] = list(scaler["nullable_cols"])
     cat_cols: list[str] = list(scaler["cat_cols"])
@@ -1330,7 +1491,7 @@ def _load_split_arrays(
         "y_pb0": (is_can_ris < 0.5).astype(np.float32),
     }
 
-    if with_labels and s_path.exists():
+    if with_labels:
         tbl_s = pq.read_table(s_path, columns=["y_delay_min", "y_canceled", "train_cat"])
         if row_subset is not None:
             tbl_s = tbl_s.take(row_subset)
@@ -1345,35 +1506,29 @@ def _load_split_arrays(
         out["y_can"] = yc
         out["is_fv"] = is_fv
 
-    # Optional teacher prior logits (for KD in v7_distilled_l4 & reference AUC)
-    p_name = "train_oof_prior_cancel_logit.npy" if split == "train" else f"{split}_prior_cancel_logit.npy"
-    prior_path = cache_dir / "priors" / p_name
-    if prior_path.exists():
-        pc_log = np.load(prior_path, mmap_mode="r")
-        if row_subset is not None:
-            pc_log = np.asarray(pc_log[row_subset], dtype=np.float32)
-        else:
-            pc_log = np.asarray(pc_log, dtype=np.float32)
-        out["teacher_cancel_logit"] = pc_log
+    # Teacher prior logits (required when `require_priors=True`, e.g. v7_distilled_l4 / lgb_prior)
+    prefix = "train_oof" if split == "train" else split
+    c_path = cache_dir / "priors" / f"{prefix}_prior_cancel_logit.npy"
+    d_path = cache_dir / "priors" / f"{prefix}_prior_delay_logits.npy"
+    e_path = cache_dir / "priors" / f"{prefix}_prior_extra.npy"
+    if require_priors:
+        for pp in (c_path, d_path, e_path):
+            if not pp.exists():
+                raise FileNotFoundError(f"Required prior array missing for split={split}: {pp}")
 
-    d_name = "train_oof_prior_delay_logits.npy" if split == "train" else f"{split}_prior_delay_logits.npy"
-    d_prior_path = cache_dir / "priors" / d_name
-    if d_prior_path.exists():
-        dl_raw = np.load(d_prior_path, mmap_mode="r")
-        if row_subset is not None:
-            dl_arr = np.asarray(dl_raw[row_subset], dtype=np.float32)
-        else:
-            dl_arr = np.asarray(dl_raw, dtype=np.float32)
-        # Convert 20-bin teacher logits to expected delay minutes for stable KD against E[Y]
-        dl_shift = dl_arr - np.max(dl_arr, axis=1, keepdims=True)
-        dl_exp = np.exp(np.clip(dl_shift, -30.0, 0.0))
-        dl_pmf = dl_exp / np.maximum(np.sum(dl_exp, axis=1, keepdims=True), 1e-8)
-        bin_centers = np.array(
-            [-10.0, -5.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 45.0, 75.0, 150.0],
-            dtype=np.float32,
-        )
-        if dl_pmf.shape[1] == len(bin_centers):
-            out["teacher_delay_exp"] = (dl_pmf @ bin_centers).astype(np.float32)
+    if c_path.exists():
+        pc_log = np.load(c_path, mmap_mode="r")
+        out["teacher_cancel_logit"] = np.asarray(pc_log[row_subset] if row_subset is not None else pc_log, dtype=np.float32)
+
+    if d_path.exists():
+        dl_raw = np.load(d_path, mmap_mode="r")
+        out["teacher_delay_exp"] = _compute_teacher_delay_exp_chunked(dl_raw, row_subset=row_subset)
+        if load_prior_vec and e_path.exists() and "teacher_cancel_logit" in out:
+            pe_raw = np.load(e_path, mmap_mode="r")
+            pe_arr = np.asarray(pe_raw[row_subset] if row_subset is not None else pe_raw, dtype=np.float32)
+            dl_arr = np.asarray(dl_raw[row_subset] if row_subset is not None else dl_raw, dtype=np.float32)
+            tc = out["teacher_cancel_logit"].reshape(-1, 1)
+            out["prior_vec"] = np.concatenate([dl_arr, tc, pe_arr], axis=1).astype(np.float32)
 
     return out
 
@@ -1421,7 +1576,7 @@ def _slice_chunk_batch(
     trip_len: int = 16,
     deg_max: int = 8,
 ) -> dict[str, np.ndarray]:
-    """Slice a contiguous range of snapshots `[snap_start, snap_end)` from a cache chunk."""
+    """Slice snapshots `[snap_start, snap_end)` from a cache chunk with snapshot-local index offsets."""
     node_ptr = chunk["node_ptr"].numpy()
     n0, n1 = int(node_ptr[snap_start]), int(node_ptr[snap_end])
     n_nodes = n1 - n0
@@ -1430,25 +1585,34 @@ def _slice_chunk_batch(
         ridx = np.fromiter((row_remap[int(r)] for r in ridx), dtype=np.int64, count=n_nodes)
 
     srcs, dsts, types, attrs = [], [], [], []
+    tn_srcs, tn_dsts = [], []
     for et_i, et in enumerate(EDGE_TYPES_V2):
         ep = chunk["edge_ptr"][et].numpy()
-        e0, e1 = int(ep[snap_start]), int(ep[snap_end])
-        if e1 <= e0:
-            continue
-        ei = chunk["edge_index"][et][:, e0:e1].numpy().astype(np.int64) - n0
-        valid = (ei[0] >= 0) & (ei[0] < n_nodes) & (ei[1] >= 0) & (ei[1] < n_nodes)
-        if not np.any(valid):
-            continue
-        ei = ei[:, valid]
-        ea = chunk["edge_attr"][et][e0:e1].numpy().astype(np.float32)[valid]
-        ea = np.nan_to_num(ea, nan=0.0, posinf=0.0, neginf=0.0)
-        if ea.shape[1] < EDGE_ATTR_MAX_DIM:
-            pad = np.zeros((ea.shape[0], EDGE_ATTR_MAX_DIM - ea.shape[1]), dtype=np.float32)
-            ea = np.concatenate([ea, pad], axis=1)
-        srcs.append(ei[0])
-        dsts.append(ei[1])
-        types.append(np.full(ei.shape[1], et_i, dtype=np.int64))
-        attrs.append(ea[:, :EDGE_ATTR_MAX_DIM])
+        ei_all = chunk["edge_index"][et]
+        ea_all = chunk["edge_attr"][et]
+        for s in range(snap_start, snap_end):
+            e0, e1 = int(ep[s]), int(ep[s + 1])
+            if e1 <= e0:
+                continue
+            s_off = int(node_ptr[s]) - n0
+            s_end = int(node_ptr[s + 1]) - n0
+            ei = ei_all[:, e0:e1].numpy().astype(np.int64) + s_off
+            valid = (ei[0] >= s_off) & (ei[0] < s_end) & (ei[1] >= s_off) & (ei[1] < s_end)
+            if not np.any(valid):
+                continue
+            ei = ei[:, valid]
+            ea = ea_all[e0:e1].numpy().astype(np.float32)[valid]
+            ea = np.nan_to_num(ea, nan=0.0, posinf=0.0, neginf=0.0)
+            if ea.shape[1] < EDGE_ATTR_MAX_DIM:
+                pad = np.zeros((ea.shape[0], EDGE_ATTR_MAX_DIM - ea.shape[1]), dtype=np.float32)
+                ea = np.concatenate([ea, pad], axis=1)
+            srcs.append(ei[0])
+            dsts.append(ei[1])
+            types.append(np.full(ei.shape[1], et_i, dtype=np.int64))
+            attrs.append(ea[:, :EDGE_ATTR_MAX_DIM])
+            if et == "trip_next":
+                tn_srcs.append(ei[0])
+                tn_dsts.append(ei[1])
 
     if srcs:
         e_src = np.concatenate(srcs)
@@ -1461,10 +1625,14 @@ def _slice_chunk_batch(
         e_type = np.zeros(0, dtype=np.int64)
         e_attr = np.zeros((0, EDGE_ATTR_MAX_DIM), dtype=np.float32)
 
-    n_trips = max(1, math.ceil(n_nodes / trip_len))
-    idx_flat = np.arange(n_trips * trip_len, dtype=np.int64)
-    trip_valid = (idx_flat < n_nodes).astype(np.float32).reshape(n_trips, trip_len)
-    trip_node_idx = np.minimum(idx_flat, max(0, n_nodes - 1)).reshape(n_trips, trip_len)
+    if tn_srcs:
+        trip_node_idx, trip_valid = _build_trip_groups_from_edges(
+            n_nodes, np.concatenate(tn_srcs), np.concatenate(tn_dsts), trip_len=trip_len
+        )
+    else:
+        trip_node_idx, trip_valid = _build_trip_groups_from_edges(
+            n_nodes, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), trip_len=trip_len
+        )
 
     feed: dict[str, np.ndarray] = {
         "x_num": store["x_num"][ridx],
@@ -1486,20 +1654,36 @@ def _slice_chunk_batch(
         feed["teacher_p_can"] = (1.0 / (1.0 + np.exp(-np.clip(tl, -20.0, 20.0)))).astype(np.float32)
     if "teacher_delay_exp" in store:
         feed["teacher_delay_exp"] = store["teacher_delay_exp"][ridx]
+    if "prior_vec" in store:
+        feed["prior_vec"] = store["prior_vec"][ridx]
 
-    # Pairs (transfer catch / copula supervision; absent on splits with n_pairs=0 such as test)
+    # Pairs (transfer_hub pair_type == 0 only, with snapshot-local offsets)
+    pa_l, pd_l, pm_l = [], [], []
     if "pair_ptr" in chunk and chunk["pair_ptr"] is not None:
         pp = chunk["pair_ptr"].numpy()
-        p0, p1 = int(pp[snap_start]), int(pp[snap_end])
-    else:
-        p0, p1 = 0, 0
-    if p1 > p0:
-        pi = chunk["pair_index"][:, p0:p1].numpy().astype(np.int64) - n0
-        pm = np.nan_to_num(chunk["pair_margin"][p0:p1].numpy().astype(np.float32), nan=5.0)
-        pvalid = (pi[0] >= 0) & (pi[0] < n_nodes) & (pi[1] >= 0) & (pi[1] < n_nodes)
-        feed["arr_idx"] = pi[0, pvalid]
-        feed["dep_idx"] = pi[1, pvalid]
-        feed["margin_min"] = pm[pvalid]
+        p_idx_all = chunk["pair_index"]
+        p_mar_all = chunk["pair_margin"]
+        p_type_all = chunk["pair_type"] if "pair_type" in chunk else None
+        for s in range(snap_start, snap_end):
+            p0, p1 = int(pp[s]), int(pp[s + 1])
+            if p1 <= p0:
+                continue
+            s_off = int(node_ptr[s]) - n0
+            s_end = int(node_ptr[s + 1]) - n0
+            pi = p_idx_all[:, p0:p1].numpy().astype(np.int64) + s_off
+            pm = np.nan_to_num(p_mar_all[p0:p1].numpy().astype(np.float32), nan=5.0)
+            pvalid = (pi[0] >= s_off) & (pi[0] < s_end) & (pi[1] >= s_off) & (pi[1] < s_end)
+            if p_type_all is not None:
+                pvalid &= (p_type_all[p0:p1].numpy() == 0)  # transfer_hub only
+            if np.any(pvalid):
+                pa_l.append(pi[0, pvalid])
+                pd_l.append(pi[1, pvalid])
+                pm_l.append(pm[pvalid])
+
+    if pa_l:
+        feed["arr_idx"] = np.concatenate(pa_l)
+        feed["dep_idx"] = np.concatenate(pd_l)
+        feed["margin_min"] = np.concatenate(pm_l)
         if "y_delay" in feed and "y_can" in feed:
             a, d = feed["arr_idx"], feed["dep_idx"]
             caught = (feed["y_can"][a] < 0.5) & (feed["y_can"][d] < 0.5) & (
@@ -1657,23 +1841,32 @@ def _eval_transfers_test_chunks(
                     fb[m_b] = side_b["floor_bias_indicator"][ridx[m_b]]
 
                 srcs, dsts, types, attrs = [], [], [], []
+                tn_srcs, tn_dsts = [], []
                 for et_i, et in enumerate(EDGE_TYPES_V2):
                     ep = ch["edge_ptr"][et].numpy()
-                    e0, e1 = int(ep[s0]), int(ep[s1])
-                    if e1 <= e0:
-                        continue
-                    ei = ch["edge_index"][et][:, e0:e1].numpy().astype(np.int64) - n0
-                    valid = (ei[0] >= 0) & (ei[0] < n_nodes) & (ei[1] >= 0) & (ei[1] < n_nodes)
-                    if not np.any(valid):
-                        continue
-                    ei = ei[:, valid]
-                    ea = np.nan_to_num(ch["edge_attr"][et][e0:e1].numpy().astype(np.float32)[valid], nan=0.0, posinf=0.0, neginf=0.0)
-                    if ea.shape[1] < EDGE_ATTR_MAX_DIM:
-                        ea = np.concatenate([ea, np.zeros((ea.shape[0], EDGE_ATTR_MAX_DIM - ea.shape[1]), dtype=np.float32)], axis=1)
-                    srcs.append(ei[0])
-                    dsts.append(ei[1])
-                    types.append(np.full(ei.shape[1], et_i, dtype=np.int64))
-                    attrs.append(ea[:, :EDGE_ATTR_MAX_DIM])
+                    ei_all = ch["edge_index"][et]
+                    ea_all = ch["edge_attr"][et]
+                    for s in range(s0, s1):
+                        e0, e1 = int(ep[s]), int(ep[s + 1])
+                        if e1 <= e0:
+                            continue
+                        s_off = int(node_ptr[s]) - n0
+                        s_end = int(node_ptr[s + 1]) - n0
+                        ei = ei_all[:, e0:e1].numpy().astype(np.int64) + s_off
+                        valid = (ei[0] >= s_off) & (ei[0] < s_end) & (ei[1] >= s_off) & (ei[1] < s_end)
+                        if not np.any(valid):
+                            continue
+                        ei = ei[:, valid]
+                        ea = np.nan_to_num(ea_all[e0:e1].numpy().astype(np.float32)[valid], nan=0.0, posinf=0.0, neginf=0.0)
+                        if ea.shape[1] < EDGE_ATTR_MAX_DIM:
+                            ea = np.concatenate([ea, np.zeros((ea.shape[0], EDGE_ATTR_MAX_DIM - ea.shape[1]), dtype=np.float32)], axis=1)
+                        srcs.append(ei[0])
+                        dsts.append(ei[1])
+                        types.append(np.full(ei.shape[1], et_i, dtype=np.int64))
+                        attrs.append(ea[:, :EDGE_ATTR_MAX_DIM])
+                        if et == "trip_next":
+                            tn_srcs.append(ei[0])
+                            tn_dsts.append(ei[1])
                 if srcs:
                     e_src, e_dst, e_type, e_attr = np.concatenate(srcs), np.concatenate(dsts), np.concatenate(types), np.concatenate(attrs, axis=0)
                 else:
@@ -1682,11 +1875,10 @@ def _eval_transfers_test_chunks(
                     e_type = np.zeros(0, dtype=np.int64)
                     e_attr = np.zeros((0, EDGE_ATTR_MAX_DIM), dtype=np.float32)
 
-                trip_len = 16
-                n_trips = max(1, math.ceil(n_nodes / trip_len))
-                idx_flat = np.arange(n_trips * trip_len, dtype=np.int64)
-                trip_valid = (idx_flat < n_nodes).astype(np.float32).reshape(n_trips, trip_len)
-                trip_node_idx = np.minimum(idx_flat, max(0, n_nodes - 1)).reshape(n_trips, trip_len)
+                if tn_srcs:
+                    trip_node_idx, trip_valid = _build_trip_groups_from_edges(n_nodes, np.concatenate(tn_srcs), np.concatenate(tn_dsts), trip_len=16)
+                else:
+                    trip_node_idx, trip_valid = _build_trip_groups_from_edges(n_nodes, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), trip_len=16)
 
                 feed: dict[str, np.ndarray] = {
                     "x_num": x_num,
@@ -1706,16 +1898,31 @@ def _eval_transfers_test_chunks(
                 h_out = model.encode(*args, use_film=True)
                 *_, factors, _nu = model.run_heads(h_out)
 
-                pi = ch["pair_index"][:, p0:p1].numpy().astype(np.int64) - n0
-                pm = np.nan_to_num(ch["pair_margin"][p0:p1].numpy().astype(np.float32), nan=5.0)
-                yc = ch["pair_caught"][p0:p1].numpy().astype(np.float64)
-                pv = (pi[0] >= 0) & (pi[0] < n_nodes) & (pi[1] >= 0) & (pi[1] < n_nodes)
-                if np.any(pv):
-                    arr_t = torch.from_numpy(pi[0, pv]).to(device)
-                    dep_t = torch.from_numpy(pi[1, pv]).to(device)
-                    mar_t = torch.from_numpy(pm[pv]).to(device)
+                pa_l, pd_l, pm_l, py_l = [], [], [], []
+                p_idx_all = ch["pair_index"]
+                p_mar_all = ch["pair_margin"]
+                p_caught_all = ch["pair_caught"]
+                for s in range(s0, s1):
+                    sp0, sp1 = int(pair_ptr[s]), int(pair_ptr[s + 1])
+                    if sp1 <= sp0:
+                        continue
+                    s_off = int(node_ptr[s]) - n0
+                    s_end = int(node_ptr[s + 1]) - n0
+                    pi = p_idx_all[:, sp0:sp1].numpy().astype(np.int64) + s_off
+                    pm = np.nan_to_num(p_mar_all[sp0:sp1].numpy().astype(np.float32), nan=5.0)
+                    yc = p_caught_all[sp0:sp1].numpy().astype(np.float64)
+                    pv = (pi[0] >= s_off) & (pi[0] < s_end) & (pi[1] >= s_off) & (pi[1] < s_end)
+                    if np.any(pv):
+                        pa_l.append(pi[0, pv])
+                        pd_l.append(pi[1, pv])
+                        pm_l.append(pm[pv])
+                        py_l.append(yc[pv])
+                if pa_l:
+                    arr_t = torch.from_numpy(np.concatenate(pa_l)).to(device)
+                    dep_t = torch.from_numpy(np.concatenate(pd_l)).to(device)
+                    mar_t = torch.from_numpy(np.concatenate(pm_l)).to(device)
                     pc = torch.sigmoid(model.catch_head(h_out, factors, arr_t, dep_t, mar_t)).cpu().numpy().astype(np.float64)
-                    ty_l.append(yc[pv])
+                    ty_l.append(np.concatenate(py_l))
                     tp_l.append(pc)
             del ch
 
@@ -1745,6 +1952,7 @@ def _eval_split_chunks(
     fv_crps_sum = 0.0
     fv_crps_n = 0
     br15_sum = 0.0
+    ed_sum = 0.0
     q90_hits = 0
     can_y_l, can_p_l, obs_l, pb0_l = [], [], [], []
     tr_y_l, tr_p_l = [], []
@@ -1758,7 +1966,12 @@ def _eval_split_chunks(
                 s1 = min(n_snaps, s0 + snaps_per_batch)
                 feed = _slice_chunk_batch(ch, store, None, s0, s1, agg_mode)
                 args = _model_args_from_feed(feed, agg_mode, device)
-                h_out = model.encode(*args, use_film=True)
+                prior_vec = (
+                    torch.from_numpy(feed["prior_vec"]).to(device)
+                    if model.use_prior and "prior_vec" in feed
+                    else None
+                )
+                h_out = model.encode(*args, use_film=True, prior_vec=prior_vec)
                 w0, w_mix, mu, sigma, _zi, _zf, _zg, _zc, p_cancel, factors, _nu = model.run_heads(h_out)
 
                 y_can = feed["y_can"].astype(np.float64)
@@ -1782,6 +1995,7 @@ def _eval_split_chunks(
                     yd_n = y_delay[nc]
                     p_gt15 = 1.0 - moln_cdf_scalar_np(w0_n, wm_n, mu_n, sg_n, 15.5)
                     q90 = moln_quantile_np(w0_n, wm_n, mu_n, sg_n, q=0.90)
+                    ed_sum += float(np.sum(moln_expected_value_np(w0_n, wm_n, mu_n, sg_n)))
                     br15_sum += float(np.sum((p_gt15 - (yd_n > 15.5).astype(np.float64)) ** 2))
                     q90_hits += int(np.sum(yd_n <= q90))
 
@@ -1817,6 +2031,7 @@ def _eval_split_chunks(
         "fv_crps": round(fv_crps_sum / max(1, fv_crps_n), 5),
         "brier_gt15": round(br15_sum / max(1, crps_n), 6),
         "cov_le_q90": round(q90_hits / max(1, crps_n), 5),
+        "mean_expected_delay": round(ed_sum / max(1, crps_n), 5),
         "cancel_brier": round(float(np.mean((cp - cy) ** 2)), 6),
         "cancel_auc": round(_safe_auc(cy, cp), 6),
         "cancel_obs_up_auc": round(_safe_auc(cy[obs], cp[obs]), 6) if np.any(obs) else float("nan"),
@@ -1864,9 +2079,14 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
     manifest = json.loads((args.cache_dir / "manifest.json").read_text())
     scaler = torch.load(args.cache_dir / manifest["scaler_file"], map_location="cpu", weights_only=True)
     spec = _spec_from_scaler(ARM_SPECS[args.arm], scaler)
-    model = RTRMModel(spec, agg_mode=args.agg_mode).to(device)
+    use_prior = args.prior_mode == "lgb_prior"
+    if use_prior and args.export_onnx:
+        raise ValueError("--export-onnx is disabled for --prior-mode lgb_prior (GBDT prior excluded from .rtrm ABI)")
+    model = RTRMModel(spec, agg_mode=args.agg_mode, use_prior=use_prior).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     film_params = sum(p.numel() for p in model.film.parameters())
+    feed_num_idx, feed_mask_idx = _feed_feature_indices(scaler)
+    require_priors = use_prior or (args.arm == "v7_distilled_l4")
 
     train_entries = manifest["splits"]["train"]["chunks"]
     if args.max_train_chunks is not None:
@@ -1875,8 +2095,9 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
     test_entries = manifest["splits"]["test"]["chunks"]
 
     print(
-        f"[train] arm={args.arm} spec={spec.name} agg_mode={args.agg_mode} device={device} "
-        f"params={n_params:,} film_params={film_params} train_chunks={len(train_entries)} epochs={args.epochs}",
+        f"[train] arm={args.arm} prior_mode={args.prior_mode} spec={spec.name} agg_mode={args.agg_mode} device={device} "
+        f"params={n_params:,} film_params={film_params} feed_mask_cols={len(feed_num_idx)}/{len(feed_mask_idx)} "
+        f"train_chunks={len(train_entries)} epochs={args.epochs}",
         flush=True,
     )
 
@@ -1892,9 +2113,19 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
         train_row_subset = np.unique(np.concatenate(uniq))
         row_remap = {int(orig): i for i, orig in enumerate(train_row_subset)}
 
-    store_tr = _load_split_arrays(args.cache_dir, "train", scaler, row_subset=train_row_subset, with_labels=True)
-    store_va = _load_split_arrays(args.cache_dir, "val", scaler, with_labels=True)
-    store_te = _load_split_arrays(args.cache_dir, "test", scaler, with_labels=True)
+    store_tr = _load_split_arrays(
+        args.cache_dir, "train", scaler,
+        row_subset=train_row_subset, with_labels=True,
+        require_priors=require_priors, load_prior_vec=use_prior,
+    )
+    store_va = _load_split_arrays(
+        args.cache_dir, "val", scaler,
+        with_labels=True, require_priors=require_priors, load_prior_vec=use_prior,
+    )
+    store_te = _load_split_arrays(
+        args.cache_dir, "test", scaler,
+        with_labels=True, require_priors=require_priors, load_prior_vec=use_prior,
+    )
     print(
         f"[data] train_rows={len(store_tr['x_num']):,} val_rows={len(store_va['x_num']):,} "
         f"test_rows={len(store_te['x_num']):,} rss={_peak_rss_gib():.2f}GiB",
@@ -1919,7 +2150,11 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
                 s1 = min(n_snaps, s0 + args.snaps_per_batch)
                 feed = _slice_chunk_batch(ch, store_tr, row_remap, s0, s1, args.agg_mode)
                 opt.zero_grad(set_to_none=True)
-                loss, parts = compute_total_loss(model, feed, args.agg_mode, device, apply_augs=True, teacher_kd_w=kd_w)
+                loss, parts = compute_total_loss(
+                    model, feed, args.agg_mode, device,
+                    apply_augs=True, teacher_kd_w=kd_w,
+                    feed_num_idx=feed_num_idx, feed_mask_idx=feed_mask_idx,
+                )
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"Non-finite loss at ep={ep} step={ep_steps}: {parts}")
                 loss.backward()
@@ -1959,7 +2194,7 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
         )
         test_m["transfer_brier"] = tr_brier
         test_m["transfer_auc"] = tr_auc
-    gate_g3 = check_cancel_fallback_gate(test_m, ref_obs_up_auc=args.ref_obs_up_auc)
+    gate_g3 = check_cancel_fallback_gate(test_m, ref_obs_up_auc=args.ref_obs_up_auc, live_brier=args.live_brier)
 
     onnx_info: dict[str, Any] = {"ort_parity_max_diff": None, "t8_det_diff": None}
     if args.export_onnx:
@@ -1970,6 +2205,7 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
 
     payload: dict[str, Any] = {
         "arm": args.arm,
+        "prior_mode": args.prior_mode,
         "spec": spec.name,
         "agg_mode": args.agg_mode,
         "smoke_test": False,
@@ -2007,17 +2243,24 @@ def parse_args() -> argparse.Namespace:
         choices=["padded_reducemax", "scatter_max", "softcap_add"],
         help="ONNX opset-18 safe Edge-GATv2 aggregation mode.",
     )
+    p.add_argument(
+        "--prior-mode",
+        default="none",
+        choices=["none", "lgb_prior"],
+        help="Input prior mode: 'none' (zero_prior_plr) or 'lgb_prior' (for a0b_tiebreaker).",
+    )
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--cache-dir", type=Path, default=Path("data/processed/gnn_cache_v2"))
     p.add_argument("--max-train-chunks", type=int, default=None, help="Cap number of train chunks (default None = all 43).")
     p.add_argument("--max-eval-chunks", type=int, default=None, help="Optional cap on val/test chunks for fast smoke tests.")
     p.add_argument("--snaps-per-batch", type=int, default=4)
-    p.add_argument("--eval-snaps-per-batch", type=int, default=8)
+    p.add_argument("--eval-snaps-per-batch", type=int, default=2)
     p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=2e-4)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--ref-obs-up-auc", type=float, default=None)
+    p.add_argument("--live-brier", type=float, default=None)
     p.add_argument("--cancel-lgbm-fallback", type=str, default=None, help="Optional single cancel_lgbm.txt fallback slot path.")
     p.add_argument("--smoke-test", action="store_true", help="Run fast (<30s) $0 local CPU verification.")
     p.add_argument("--export-onnx", action="store_true", help="Export dynamo=True opset-18 ONNX + verify ORT parity & t=8 determinism.")
