@@ -672,6 +672,7 @@ def _run_generation_replay(
     ob_exposure_out: dict[tuple[int, str], int] | None = None,
     zero_const_offline_cols: bool = False,
     promote_ob_real_upstream: bool = False,
+    rtrm_spec: Any = None,
 ) -> tuple[dict[tuple[int, str], tuple[np.ndarray, float, np.ndarray]], dict[str, Any]]:
     from pipeline.openboards_poller import OpenBoardsPoller
     from pipeline.rt_inference_daemon import (
@@ -697,7 +698,12 @@ def _run_generation_replay(
 
     ring_buf = RollingAnomalyRingBuffer(db_path=ring_path)
     state = DaemonState(ring_buffer=ring_buf)
-    engine = LiveModelEngine(models_dir=model_dir, n_threads=threads)
+    if rtrm_spec is not None:
+        from pipeline.rtrm_eval_adapter import RtrmModelEngine
+
+        engine: Any = RtrmModelEngine(spec=rtrm_spec, n_threads=threads)
+    else:
+        engine = LiveModelEngine(models_dir=model_dir, n_threads=threads)
     ref_stores = ReferenceStores()
     preds: dict[tuple[int, str], tuple[np.ndarray, float, np.ndarray]] = {}
     cycle_secs: list[float] = []
@@ -732,6 +738,15 @@ def _run_generation_replay(
             "has_hurdle_moln": bool(engine.has_hurdle_moln),
             "has_seq_gnn": bool(engine.has_seq_gnn),
         }
+        if rtrm_spec is not None:
+            try:
+                rel_onnx = rtrm_spec.onnx_path.relative_to(ROOT).as_posix()
+            except ValueError:
+                rel_onnx = rtrm_spec.onnx_path.name
+            meta["rtrm_onnx_path"] = rel_onnx
+            meta["rtrm_agg_mode"] = str(rtrm_spec.agg_mode)
+            meta["rtrm_chunk_size"] = int(rtrm_spec.chunk_size)
+            meta["rtrm_has_cancel_lgbm"] = bool(rtrm_spec.cancel_lgbm_path is not None)
         print(f"[{gen_name}] Loaded {meta}", flush=True)
 
         pb_cache_dir = tmp_root / "pb_cache"
@@ -874,6 +889,8 @@ def _run_generation_replay(
                     cutoff_rev = int(cts) - 48 * 3600
                     state.ris_revs = {k: v for k, v in state.ris_revs.items() if v[1] >= cutoff_rev}
 
+        if rtrm_spec is not None:
+            meta["copula_nu"] = int(engine.copula_nu)
         meta["total_seconds"] = round(time.time() - t0, 2)
         meta["mean_cycle_seconds"] = round(float(np.mean(cycle_secs)), 2) if cycle_secs else None
         meta["n_predictions_kept"] = len(preds)
@@ -1532,6 +1549,14 @@ def _score_payload_subprocess(payload_dir: Path, out_path: Path, n_boot: int, se
         comparisons_all.append((f"{g_ab}_zero_const_vs_base", f"{g_ab}_zero_const", f"{g_ab}_base"))
         comparisons_all.append((f"{g_ab}_zc_obreal_vs_base", f"{g_ab}_zc_obreal", f"{g_ab}_base"))
         comparisons_all.append((f"{g_ab}_zc_obreal_vs_zc", f"{g_ab}_zc_obreal", f"{g_ab}_zero_const"))
+    # Opt-in `.rtrm` comparisons against present baseline systems (and each other)
+    rtrm_sys_names = [s for s in eval_gens if s == "rtrm" or s.startswith("rtrm_")]
+    for g_r in rtrm_sys_names:
+        for ref_s in ("v7", "v6", "v5", "v4", "v3", "db_ris_live"):
+            comparisons_all.append((f"{g_r}_vs_{ref_s}", g_r, ref_s))
+    for i_r in range(len(rtrm_sys_names)):
+        for j_r in range(i_r + 1, len(rtrm_sys_names)):
+            comparisons_all.append((f"{rtrm_sys_names[j_r]}_vs_{rtrm_sys_names[i_r]}", rtrm_sys_names[j_r], rtrm_sys_names[i_r]))
     comparisons = [(n, b, a) for (n, b, a) in comparisons_all if b in systems and a in systems]
     bootstrap_results: dict[str, dict[str, Any]] = {}
     fv_nc_mask = nc_global & is_fv
@@ -1654,6 +1679,72 @@ def _print_summary(report_path: Path) -> None:
         )
 
 
+def _resolve_requested_gens(
+    *,
+    gens_arg: str | None,
+    rtrm_specs: list[Path] | None,
+    include_v6: bool,
+    include_v7: bool,
+) -> list[tuple[str, Path, Any]]:
+    """Resolve requested generations into `(label, model_dir, rtrm_spec_or_None)` tuples."""
+    gen_dir_map = {
+        "v3": MODELS_V3_DIR,
+        "v4": MODELS_V4_DIR,
+        "v5": MODELS_V5_DIR,
+        "v6": MODELS_V6_DIR,
+        "v7": MODELS_V7_DIR,
+    }
+    spec_map: dict[str, Any] = {}
+    loaded_specs: list[Any] = []
+    if rtrm_specs:
+        from pipeline.rtrm_eval_adapter import load_rtrm_spec_manifest
+
+        for sp_path in rtrm_specs:
+            sp = load_rtrm_spec_manifest(sp_path)
+            if sp.label in spec_map:
+                raise ValueError(f"Duplicate --rtrm-spec label: {sp.label!r}")
+            spec_map[sp.label] = sp
+            loaded_specs.append(sp)
+        if len(loaded_specs) == 1 and "rtrm" not in spec_map:
+            spec_map["rtrm"] = loaded_specs[0]
+
+    gens: list[tuple[str, Path, Any]] = []
+    if gens_arg:
+        from pipeline.rtrm_eval_adapter import parse_rtrm_gen_entry
+
+        req_gens = [g.strip() for g in gens_arg.split(",") if g.strip()]
+        seen_labels: set[str] = set()
+        for g in req_gens:
+            if g in gen_dir_map:
+                label, mdir, sp_obj = g, gen_dir_map[g], None
+            else:
+                parsed = parse_rtrm_gen_entry(g, spec_map=spec_map)
+                if parsed is None:
+                    raise ValueError(
+                        f"Unknown generation in --gens: {g!r} "
+                        f"(expected subset of {sorted(gen_dir_map)} or rtrm:<onnx_or_manifest>)"
+                    )
+                label, sp_obj = parsed
+                mdir = sp_obj.onnx_path.parent
+            if label in seen_labels:
+                raise ValueError(f"Duplicate generation label in --gens: {label!r}")
+            seen_labels.add(label)
+            gens.append((label, mdir, sp_obj))
+    else:
+        gens = [
+            ("v3", MODELS_V3_DIR, None),
+            ("v4", MODELS_V4_DIR, None),
+            ("v5", MODELS_V5_DIR, None),
+        ]
+        if include_v6:
+            gens.append(("v6", MODELS_V6_DIR, None))
+        if include_v7:
+            gens.append(("v7", MODELS_V7_DIR, None))
+        for sp in loaded_specs:
+            gens.append((sp.label, sp.onnx_path.parent, sp))
+    return gens
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live Vault Replay Apples-to-Apples A/B Benchmark")
     parser.add_argument("--n-frames", type=int, default=12, help="Number of evenly spaced eval frames (default: 12)")
@@ -1673,7 +1764,8 @@ def main() -> None:
     parser.add_argument("--parity-ab", action="store_true", help="Run v6 (or --gens) comparing baseline vs zero_const vs zero_const+ob_real_up")
     parser.add_argument("--include-v6", action="store_true", help="Also evaluate models_v6 alongside v3, v4, v5")
     parser.add_argument("--include-v7", action="store_true", help="Also evaluate models_v7 alongside v3, v4, v5")
-    parser.add_argument("--gens", type=str, default=None, help="Comma-separated subset of generations to evaluate (e.g. v5,v6,v7)")
+    parser.add_argument("--gens", type=str, default=None, help="Comma-separated subset of generations to evaluate (e.g. v5,v6,v7,rtrm:<model.onnx>)")
+    parser.add_argument("--rtrm-spec", action="append", type=Path, default=None, help="Opt-in .rtrm JSON manifest (repeatable; references onnx_path, optional cancel_lgbm.txt, scaler_stats.pt, agg_mode, chunk_size, copula_nu, floor_bias_indicator)")
     parser.add_argument("--score-only-dir", type=Path, default=None, help="Internal subprocess Torch scoring mode")
     args = parser.parse_args()
 
@@ -1707,30 +1799,17 @@ def main() -> None:
             )
         )
 
-        gen_dir_map = {
-            "v3": MODELS_V3_DIR,
-            "v4": MODELS_V4_DIR,
-            "v5": MODELS_V5_DIR,
-            "v6": MODELS_V6_DIR,
-            "v7": MODELS_V7_DIR,
-        }
-        if args.gens:
-            req_gens = [g.strip() for g in args.gens.split(",") if g.strip()]
-            for g in req_gens:
-                if g not in gen_dir_map:
-                    raise ValueError(f"Unknown generation in --gens: {g!r} (expected subset of {sorted(gen_dir_map)})")
-            gens = [(g, gen_dir_map[g]) for g in req_gens]
-        else:
-            gens = [("v3", MODELS_V3_DIR), ("v4", MODELS_V4_DIR), ("v5", MODELS_V5_DIR)]
-            if args.include_v6:
-                gens.append(("v6", MODELS_V6_DIR))
-            if args.include_v7:
-                gens.append(("v7", MODELS_V7_DIR))
+        gens = _resolve_requested_gens(
+            gens_arg=args.gens,
+            rtrm_specs=args.rtrm_spec,
+            include_v6=args.include_v6,
+            include_v7=args.include_v7,
+        )
         gen_names: list[str] = []
         gen_preds: dict[str, dict[tuple[int, str], tuple[np.ndarray, float, np.ndarray]]] = {}
         gen_meta: dict[str, dict[str, Any]] = {}
         ob_exposure_map: dict[tuple[int, str], int] = {}
-        for gen_name, model_dir in gens:
+        for gen_name, model_dir, rtrm_spec in gens:
             if args.parity_ab:
                 run_variants_p = [
                     (f"{gen_name}_base", True, False, False),
@@ -1764,6 +1843,7 @@ def main() -> None:
                     ob_exposure_out=(ob_exposure_map if use_ob else None),
                     zero_const_offline_cols=zc_flag,
                     promote_ob_real_upstream=obreal_flag,
+                    rtrm_spec=rtrm_spec,
                 )
                 gen_preds[run_label] = p_map
                 gen_meta[run_label] = m_dict
@@ -1891,7 +1971,7 @@ def main() -> None:
             "models": gen_meta,
             "dataset_coverage": {
                 "n_frames_evaluated": len(eval_indices),
-                **({f"n_{g}_raw": len(key_sets[g]) for g in ("v3", "v4", "v5", "v6", "v7") if g in key_sets}),
+                **{f"n_{g}_raw": len(key_sets[g]) for g in gen_names if g in key_sets},
                 "n_common_events": n_common,
                 "intersection_coverage_vs_max": round(cov_pct, 5),
                 "n_common_noncanceled": int(np.sum(y_can == 0)),
