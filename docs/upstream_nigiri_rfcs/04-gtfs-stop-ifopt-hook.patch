@@ -1,0 +1,51 @@
+--- a/include/nigiri/loader/gtfs/stop.h
++++ b/include/nigiri/loader/gtfs/stop.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <functional>
+ #include <string>
+ 
+ #include "nigiri/loader/gtfs/translations.h"
+@@ -17,6 +18,8 @@ using stops_map_t = hash_map<std::string, location_idx_t>;
+ 
+ using location_accessible_map_t = hash_map<location_idx_t, bool>;
+ 
++using ifopt_normalizer_t = std::function<std::string(std::string_view)>;
++
+ std::pair<stops_map_t, location_accessible_map_t> read_stops(
+     source_idx_t,
+     timetable&,
+@@ -26,6 +29,7 @@ std::pair<stops_map_t, location_accessible_map_t> read_stops(
+     std::string_view stops_file_content,
+     unsigned link_stop_distance,
+     duration_t default_transfer_time = duration_t{2},
+-    script_runner const& = script_runner{});
++    script_runner const& = script_runner{},
++    ifopt_normalizer_t const& = {});
+ 
+ }  // namespace nigiri::loader::gtfs
+--- a/src/loader/gtfs/stop.cc
++++ b/src/loader/gtfs/stop.cc
+@@ -114,7 +114,8 @@ std::pair<stops_map_t, location_accessible_map_t> read_stops(
+     std::string_view stops_file_content,
+     unsigned link_stop_distance,
+     duration_t const default_transfer_time,
+-    script_runner const& r) {
++    script_runner const& r,
++    ifopt_normalizer_t const& normalize_ifopt) {
+   auto const timer = scoped_timer{"gtfs.loader.stops"};
+ 
+   auto const progress_tracker = utl::get_active_progress_tracker();
+@@ -154,7 +155,10 @@ std::pair<stops_map_t, location_accessible_map_t> read_stops(
+                                 return std::make_unique<stop>();
+                               }).get();
+ 
+-        new_stop->id_ = s.id_->view();
++        auto const normalized_id =
++            normalize_ifopt ? normalize_ifopt(s.id_->view()) : std::string{};
++        new_stop->id_ =
++            normalized_id.empty() ? s.id_->view() : std::string_view{normalized_id};
+         new_stop->name_ = std::move(*s.name_);
+         new_stop->coord_ = {
+             std::clamp(utl::parse<double>(s.lat_->trim()), -90.0, 90.0),
