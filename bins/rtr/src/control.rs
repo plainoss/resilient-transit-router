@@ -409,7 +409,7 @@ impl EmbeddedScaler {
             let norm = normalize_token(token);
             let &idx = self.owner_vocab_idx.get(&norm)?;
             let clamped = idx.clamp(0, max_idx);
-            (clamped != unk || norm == "__UNK__").then_some(clamped)
+            (clamped != unk).then_some(clamped)
         };
         let name = agency_name.map(str::trim).unwrap_or("");
         // 1. Leading whitespace-delimited token from `agency_name` (e.g.
@@ -420,7 +420,8 @@ impl EmbeddedScaler {
             return (idx, false);
         }
         // 2. Explicit carrier aliases matching pipeline/rt_inference_daemon.py
-        //    for major carriers that omit a numeric/operator prefix in fv_free.zip.
+        //    (plus verified fv_free UIC/operator extras: ZSSK, MAV, Trenitalia,
+        //    HŽPP/HZZP, and TRI) for carriers omitting a code prefix.
         let alow = name.to_lowercase();
         let sc = service_class.trim().to_ascii_uppercase();
         let alias = if alow.contains("flix") || sc.starts_with("FLX") {
@@ -442,6 +443,7 @@ impl EmbeddedScaler {
             Some("86")
         } else if alow.contains("tschechische")
             || alow.contains("ceske drahy")
+            || alow.contains("české dráhy")
             || alow.contains("čd")
         {
             Some("54")
@@ -449,11 +451,11 @@ impl EmbeddedScaler {
             Some("51")
         } else if alow.contains("zssk") {
             Some("56")
-        } else if alow.contains("mav") || alow.contains("máv") {
+        } else if alow.split_whitespace().any(|w| matches!(w, "mav" | "máv")) {
             Some("55")
         } else if alow.contains("trenitalia") {
             Some("83")
-        } else if alow.contains("hzzp") || alow.contains("hžpp") {
+        } else if alow.contains("hzzp") || alow.contains("hzpp") || alow.contains("hžpp") {
             Some("78")
         } else if alow.contains("tri train rental") {
             Some("TRI")
@@ -2423,19 +2425,19 @@ fn parse_track_number(raw: &str) -> Option<i32> {
     trimmed.get(0..digit_end)?.parse::<i32>().ok()
 }
 
-/// Extracts a normalized operator/agency string for `owner_vocab` and `owner_cancel_rate_3h`.
+/// Extracts a feed-qualified operator key for `owner_cancel_rate_3h` grouping
+/// (never uses bare sequential `agency_id`, avoiding cross-feed collisions).
 fn line_owner_key(line: &rtr_serve::rtr_timetable::Line) -> Option<&str> {
-    if let Some(ref ag) = line.agency {
-        let s = ag.as_str().trim();
+    if let Some(ref op) = line.operator_uid {
+        let s = op.as_str().trim();
         if !s.is_empty() {
             return Some(s);
         }
     }
-    if let Some(ref op) = line.operator_uid {
-        let raw = op.as_str().trim();
-        let after = raw.rsplit(':').next().unwrap_or(raw).trim();
-        if !after.is_empty() {
-            return Some(after);
+    if let Some(ref name) = line.agency_name {
+        let s = name.trim();
+        if !s.is_empty() {
+            return Some(s);
         }
     }
     None
