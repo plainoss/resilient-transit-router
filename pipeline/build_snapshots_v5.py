@@ -1329,6 +1329,24 @@ def _build_sample_routes_test_v5(
             "CREATE OR REPLACE TEMP TABLE _sr_chg (id VARCHAR, is_arrival BOOLEAN, ris_ts_utc TIMESTAMP, d_ris DOUBLE, is_cancelled BOOLEAN)"
         )
 
+    sr_cols = {row[1] for row in con.execute("PRAGMA table_info('_sr_rail')").fetchall()}
+    has_station_name = "station_name" in sr_cols
+    station_key_lookup: dict[str, set[str]] = {}
+    if has_station_name:
+        for s_key, s_name in con.execute(
+            "SELECT DISTINCT station_key, station_name FROM _sr_rail WHERE station_key IS NOT NULL"
+        ).fetchall():
+            if s_name:
+                station_key_lookup.setdefault(norm_station(s_name), set()).add(s_key)
+
+    def _spec_station_keys(raw_name: str) -> list[str]:
+        nk = norm_station(raw_name)
+        keys = {nk} | station_key_lookup.get(nk, set())
+        return sorted(k for k in keys if k)
+
+    def _sql_in(keys: list[str]) -> str:
+        return ", ".join("'" + k.replace("'", "''") + "'" for k in keys)
+
     test_start_dt = datetime.fromisoformat(f"{test_start} 00:00:00")
     all_itins: list[tuple[Any, ...]] = []
 
@@ -1339,8 +1357,12 @@ def _build_sample_routes_test_v5(
         min_tr = float(spec["min_transfer_min"])
 
         if len(legs) == 1:
-            o_key = norm_station(legs[0][0])
-            d_key = norm_station(legs[0][1])
+            o_keys = _spec_station_keys(legs[0][0])
+            d_keys = _spec_station_keys(legs[0][1])
+            if not o_keys or not d_keys:
+                continue
+            o_in = _sql_in(o_keys)
+            d_in = _sql_in(d_keys)
             cat_filter = ""
             if cats[0]:
                 cat_list = ", ".join(f"'{c}'" for c in cats[0])
@@ -1358,7 +1380,7 @@ def _build_sample_routes_test_v5(
                         ROW_NUMBER() OVER (PARTITION BY CAST(a.dep_plan_local AS DATE) ORDER BY abs(EXTRACT(HOUR FROM a.dep_plan_local) - 10), a.dep_plan_utc) AS rn
                     FROM _sr_rail a
                     JOIN _sr_rail b ON a.rid = b.rid AND a.seq < b.seq
-                    WHERE a.station_key = '{o_key}' AND b.station_key = '{d_key}'
+                    WHERE a.station_key IN ({o_in}) AND b.station_key IN ({d_in})
                       AND a.dep_plan_local BETWEEN TIMESTAMP '{test_start} 06:00:00' AND TIMESTAMP '{test_end} 20:00:00'
                       AND b.arr_plan_local <= TIMESTAMP '{test_end} 23:59:59'
                       AND a.dep_plan_utc IS NOT NULL AND b.arr_plan_utc IS NOT NULL
@@ -1382,43 +1404,52 @@ def _build_sample_routes_test_v5(
                     itin_id = f"sr_{spec_idx}_{sdate}_{r_idx}_h{h_q}"
                     all_itins.append(
                         (
-                            itin_id, corridor_name, o_key, d_key, sdate, t_now_utc, t_now_local, h_q, 1, 1,
+                            itin_id, corridor_name, from_k, to_k, sdate, t_now_utc, t_now_local, h_q, 1, 1,
                             dep_id, arr_id, rid, dep_seq, arr_seq, from_k, to_k, ttype, tcat, line, tnum,
                             dep_utc, arr_utc, dep_act, arr_act, int(dep_can), int(arr_can), None, None,
                         )
                     )
         else:
             (s0, s1), (_, s2), (_, s3) = legs
-            k0, k1, k2, k3 = norm_station(s0), norm_station(s1), norm_station(s2), norm_station(s3)
+            k0_keys = _spec_station_keys(s0)
+            k1_keys = _spec_station_keys(s1)
+            k2_keys = _spec_station_keys(s2)
+            k3_keys = _spec_station_keys(s3)
+            if not (k0_keys and k1_keys and k2_keys and k3_keys):
+                continue
+            k0_in, k1_in, k2_in, k3_in = (_sql_in(ks) for ks in (k0_keys, k1_keys, k2_keys, k3_keys))
             rows = con.execute(
                 f"""
                 WITH l1 AS (
                     SELECT a.id AS dep_id, b.id AS arr_id, a.rid, a.seq AS dep_seq, b.seq AS arr_seq,
+                           a.station_key AS from_key, b.station_key AS to_key,
                            a.train_type, a.train_cat, a.line_clean, a.train_number,
                            a.dep_plan_local, a.dep_plan_utc, a.dep_act_utc, a.dep_canceled,
                            b.arr_plan_utc, b.arr_act_utc, b.arr_canceled
                     FROM _sr_rail a JOIN _sr_rail b ON a.rid = b.rid AND a.seq < b.seq
-                    WHERE a.station_key = '{k0}' AND b.station_key = '{k1}'
+                    WHERE a.station_key IN ({k0_in}) AND b.station_key IN ({k1_in})
                       AND a.dep_plan_local BETWEEN TIMESTAMP '{test_start} 06:00:00' AND TIMESTAMP '{test_end} 19:00:00'
                       AND a.dep_plan_utc IS NOT NULL AND b.arr_plan_utc IS NOT NULL
                 ),
                 l2 AS (
                     SELECT a.id AS dep_id, b.id AS arr_id, a.rid, a.seq AS dep_seq, b.seq AS arr_seq,
+                           a.station_key AS from_key, b.station_key AS to_key,
                            a.train_type, a.train_cat, a.line_clean, a.train_number,
                            a.dep_plan_utc, a.dep_act_utc, a.dep_canceled,
                            b.arr_plan_utc, b.arr_act_utc, b.arr_canceled
                     FROM _sr_rail a JOIN _sr_rail b ON a.rid = b.rid AND a.seq < b.seq
-                    WHERE a.station_key = '{k1}' AND b.station_key = '{k2}'
+                    WHERE a.station_key IN ({k1_in}) AND b.station_key IN ({k2_in})
                       AND a.dep_plan_local BETWEEN TIMESTAMP '{test_start} 06:00:00' AND TIMESTAMP '{test_end} 21:00:00'
                       AND a.dep_plan_utc IS NOT NULL AND b.arr_plan_utc IS NOT NULL
                 ),
                 l3 AS (
                     SELECT a.id AS dep_id, b.id AS arr_id, a.rid, a.seq AS dep_seq, b.seq AS arr_seq,
+                           a.station_key AS from_key, b.station_key AS to_key,
                            a.train_type, a.train_cat, a.line_clean, a.train_number,
                            a.dep_plan_utc, a.dep_act_utc, a.dep_canceled,
                            b.arr_plan_utc, b.arr_act_utc, b.arr_canceled
                     FROM _sr_rail a JOIN _sr_rail b ON a.rid = b.rid AND a.seq < b.seq
-                    WHERE a.station_key = '{k2}' AND b.station_key = '{k3}'
+                    WHERE a.station_key IN ({k2_in}) AND b.station_key IN ({k3_in})
                       AND a.dep_plan_local BETWEEN TIMESTAMP '{test_start} 06:00:00' AND TIMESTAMP '{test_end} 23:00:00'
                       AND a.dep_plan_utc IS NOT NULL AND b.arr_plan_utc IS NOT NULL
                       AND b.arr_plan_local <= TIMESTAMP '{test_end} 23:59:59'
@@ -1426,14 +1457,17 @@ def _build_sample_routes_test_v5(
                 joined AS (
                     SELECT
                         l1.dep_id AS d1, l1.arr_id AS a1, l1.rid AS r1, l1.dep_seq AS ds1, l1.arr_seq AS as1,
+                        l1.from_key AS mk0, l1.to_key AS mk1,
                         l1.train_type AS tt1, l1.train_cat AS tc1, l1.line_clean AS ln1, l1.train_number AS tn1,
                         l1.dep_plan_local AS dl1, l1.dep_plan_utc AS du1, l1.dep_act_utc AS dau1, l1.dep_canceled AS dc1,
                         l1.arr_plan_utc AS au1, l1.arr_act_utc AS aau1, l1.arr_canceled AS ac1,
                         l2.dep_id AS d2, l2.arr_id AS a2, l2.rid AS r2, l2.dep_seq AS ds2, l2.arr_seq AS as2,
+                        l2.to_key AS mk2,
                         l2.train_type AS tt2, l2.train_cat AS tc2, l2.line_clean AS ln2, l2.train_number AS tn2,
                         l2.dep_plan_utc AS du2, l2.dep_act_utc AS dau2, l2.dep_canceled AS dc2,
                         l2.arr_plan_utc AS au2, l2.arr_act_utc AS aau2, l2.arr_canceled AS ac2,
                         l3.dep_id AS d3, l3.arr_id AS a3, l3.rid AS r3, l3.dep_seq AS ds3, l3.arr_seq AS as3,
+                        l3.to_key AS mk3,
                         l3.train_type AS tt3, l3.train_cat AS tc3, l3.line_clean AS ln3, l3.train_number AS tn3,
                         l3.dep_plan_utc AS du3, l3.dep_act_utc AS dau3, l3.dep_canceled AS dc3,
                         l3.arr_plan_utc AS au3, l3.arr_act_utc AS aau3, l3.arr_canceled AS ac3,
@@ -1441,12 +1475,16 @@ def _build_sample_routes_test_v5(
                         EXTRACT(EPOCH FROM (l2.dep_plan_utc - l1.arr_plan_utc)) / 60.0 AS buf12,
                         EXTRACT(EPOCH FROM (l3.dep_plan_utc - l2.arr_plan_utc)) / 60.0 AS buf23
                     FROM l1
-                    JOIN l2 ON l2.dep_plan_utc BETWEEN l1.arr_plan_utc + INTERVAL '6 minutes' AND l1.arr_plan_utc + INTERVAL '45 minutes' AND l1.rid != l2.rid
-                    JOIN l3 ON l3.dep_plan_utc BETWEEN l2.arr_plan_utc + INTERVAL '6 minutes' AND l2.arr_plan_utc + INTERVAL '45 minutes' AND l2.rid != l3.rid
+                    JOIN l2 ON l2.from_key = l1.to_key
+                     AND l2.dep_plan_utc BETWEEN l1.arr_plan_utc + INTERVAL '6 minutes' AND l1.arr_plan_utc + INTERVAL '45 minutes'
+                     AND l1.rid != l2.rid
+                    JOIN l3 ON l3.from_key = l2.to_key
+                     AND l3.dep_plan_utc BETWEEN l2.arr_plan_utc + INTERVAL '6 minutes' AND l2.arr_plan_utc + INTERVAL '45 minutes'
+                     AND l2.rid != l3.rid
                 )
-                SELECT d1, a1, r1, ds1, as1, tt1, tc1, ln1, tn1, dl1, du1, dau1, dc1, au1, aau1, ac1,
-                       d2, a2, r2, ds2, as2, tt2, tc2, ln2, tn2, du2, dau2, dc2, au2, aau2, ac2,
-                       d3, a3, r3, ds3, as3, tt3, tc3, ln3, tn3, du3, dau3, dc3, au3, aau3, ac3,
+                SELECT d1, a1, r1, ds1, as1, mk0, mk1, tt1, tc1, ln1, tn1, dl1, du1, dau1, dc1, au1, aau1, ac1,
+                       d2, a2, r2, ds2, as2, mk2, tt2, tc2, ln2, tn2, du2, dau2, dc2, au2, aau2, ac2,
+                       d3, a3, r3, ds3, as3, mk3, tt3, tc3, ln3, tn3, du3, dau3, dc3, au3, aau3, ac3,
                        service_date, buf12, buf23
                 FROM joined
                 ORDER BY du1
@@ -1455,9 +1493,9 @@ def _build_sample_routes_test_v5(
             ).fetchall()
             for r_idx, r in enumerate(rows):
                 (
-                    d1, a1, r1, ds1, as1, tt1, tc1, ln1, tn1, dl1, du1, dau1, dc1, au1, aau1, ac1,
-                    d2, a2, r2, ds2, as2, tt2, tc2, ln2, tn2, du2, dau2, dc2, au2, aau2, ac2,
-                    d3, a3, r3, ds3, as3, tt3, tc3, ln3, tn3, du3, dau3, dc3, au3, aau3, ac3,
+                    d1, a1, r1, ds1, as1, k0, k1, tt1, tc1, ln1, tn1, dl1, du1, dau1, dc1, au1, aau1, ac1,
+                    d2, a2, r2, ds2, as2, k2, tt2, tc2, ln2, tn2, du2, dau2, dc2, au2, aau2, ac2,
+                    d3, a3, r3, ds3, as3, k3, tt3, tc3, ln3, tn3, du3, dau3, dc3, au3, aau3, ac3,
                     sdate, buf12, buf23
                 ) = r
                 c12 = 1 if (not ac1 and not dc2 and (dau2 - aau1).total_seconds() / 60.0 >= min_tr) else 0
@@ -1475,19 +1513,56 @@ def _build_sample_routes_test_v5(
                     all_itins.append((itin_id, corridor_name, k0, k3, sdate, t_now_utc, t_now_local, h_q, 3, 3,
                                       d3, a3, r3, ds3, as3, k2, k3, tt3, tc3, ln3, tn3, du3, au3, dau3, aau3, int(dc3), int(ac3), None, None))
 
-    # Fallback / auto-discovery for smoke-test or whenever no multi-leg itinerary matched SAMPLE_ROUTE_SPECS
+    # Fallback / auto-discovery for smoke-test or whenever no multi-leg itinerary matched SAMPLE_ROUTE_SPECS.
+    # Strictly bounded to top-30 busiest stations (by scheduled stop count, zero target leakage) over a
+    # 1-day window [test_start, min(test_start+1d, test_end)] so eva_* station_keys never trigger an
+    # unbounded multi-day all-station self-join.
     if not any(row[8] > 1 for row in all_itins):
+        fb_start = f"{test_start} 00:00:00"
+        fb_end_dt = min(
+            test_start_dt + timedelta(days=1),
+            datetime.fromisoformat(f"{test_end} 23:59:59"),
+        )
+        fb_end = fb_end_dt.strftime("%Y-%m-%d %H:%M:%S")
         two_leg_rows = con.execute(
             f"""
-            WITH l1 AS (
+            WITH top_stations AS (
+                SELECT station_key
+                FROM _sr_rail
+                WHERE (
+                    dep_plan_local BETWEEN TIMESTAMP '{fb_start}' AND TIMESTAMP '{fb_end}'
+                    AND dep_plan_utc IS NOT NULL
+                ) OR (
+                    arr_plan_local BETWEEN TIMESTAMP '{fb_start}' AND TIMESTAMP '{fb_end}' + INTERVAL '2 hours'
+                    AND arr_plan_utc IS NOT NULL
+                )
+                GROUP BY 1
+                ORDER BY COUNT(*) DESC, station_key ASC
+                LIMIT 30
+            ),
+            fb_rail AS (
+                SELECT s.*
+                FROM _sr_rail s
+                JOIN top_stations t ON s.station_key = t.station_key
+                WHERE (
+                    s.dep_plan_local BETWEEN TIMESTAMP '{fb_start}' AND TIMESTAMP '{fb_end}' + INTERVAL '2 hours'
+                    AND s.dep_plan_utc IS NOT NULL
+                ) OR (
+                    s.arr_plan_local BETWEEN TIMESTAMP '{fb_start}' AND TIMESTAMP '{fb_end}' + INTERVAL '2 hours'
+                    AND s.arr_plan_utc IS NOT NULL
+                )
+            ),
+            l1 AS (
                 SELECT a.id AS d1, b.id AS a1, a.rid AS r1, a.seq AS ds1, b.seq AS as1,
                        a.station_key AS k0, b.station_key AS k1,
                        a.train_type AS tt1, a.train_cat AS tc1, a.line_clean AS ln1, a.train_number AS tn1,
                        a.dep_plan_local AS dl1, a.dep_plan_utc AS du1, a.dep_act_utc AS dau1, a.dep_canceled AS dc1,
                        b.arr_plan_utc AS au1, b.arr_act_utc AS aau1, b.arr_canceled AS ac1
-                FROM _sr_rail a JOIN _sr_rail b ON a.rid = b.rid AND a.seq < b.seq
-                WHERE a.dep_plan_local BETWEEN TIMESTAMP '{test_start} 00:00:00' AND TIMESTAMP '{test_end} 23:59:59'
+                FROM fb_rail a JOIN fb_rail b ON a.rid = b.rid AND a.seq < b.seq
+                WHERE a.dep_plan_local BETWEEN TIMESTAMP '{fb_start}' + INTERVAL '15 minutes' AND TIMESTAMP '{fb_end}'
                   AND a.dep_plan_utc IS NOT NULL AND b.arr_plan_utc IS NOT NULL
+                  AND a.station_key != b.station_key
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY a.rid, b.station_key ORDER BY a.seq) = 1
             ),
             l2 AS (
                 SELECT a.id AS d2, b.id AS a2, a.rid AS r2, a.seq AS ds2, b.seq AS as2,
@@ -1495,9 +1570,11 @@ def _build_sample_routes_test_v5(
                        a.train_type AS tt2, a.train_cat AS tc2, a.line_clean AS ln2, a.train_number AS tn2,
                        a.dep_plan_utc AS du2, a.dep_act_utc AS dau2, a.dep_canceled AS dc2,
                        b.arr_plan_utc AS au2, b.arr_act_utc AS aau2, b.arr_canceled AS ac2
-                FROM _sr_rail a JOIN _sr_rail b ON a.rid = b.rid AND a.seq < b.seq
-                WHERE a.dep_plan_local BETWEEN TIMESTAMP '{test_start} 00:00:00' AND TIMESTAMP '{test_end} 23:59:59' + INTERVAL '2 hours'
+                FROM fb_rail a JOIN fb_rail b ON a.rid = b.rid AND a.seq < b.seq
+                WHERE a.dep_plan_local BETWEEN TIMESTAMP '{fb_start}' AND TIMESTAMP '{fb_end}' + INTERVAL '2 hours'
                   AND a.dep_plan_utc IS NOT NULL AND b.arr_plan_utc IS NOT NULL
+                  AND a.station_key != b.station_key
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY a.rid, a.station_key ORDER BY b.seq DESC) = 1
             )
             SELECT l1.*, l2.d2, l2.a2, l2.r2, l2.ds2, l2.as2, l2.k2,
                    l2.tt2, l2.tc2, l2.ln2, l2.tn2, l2.du2, l2.dau2, l2.dc2, l2.au2, l2.aau2, l2.ac2,
@@ -1529,17 +1606,44 @@ def _build_sample_routes_test_v5(
                 all_itins.append((itin_id, corr, k0, k2, sdate, t_now_utc, t_now_local, h_q, 2, 2,
                                   d2, a2, r2, ds2, as2, k1, k2, tt2, tc2, ln2, tn2, du2, au2, dau2, aau2, int(dc2), int(ac2), None, None))
 
-        # Also add single-leg fallback if still empty
+        # Also add single-leg fallback if still empty (bounded to same top-30 stations & 1-day window)
         if not all_itins:
             one_leg = con.execute(
                 f"""
+                WITH top_stations AS (
+                    SELECT station_key
+                    FROM _sr_rail
+                    WHERE (
+                        dep_plan_local BETWEEN TIMESTAMP '{fb_start}' AND TIMESTAMP '{fb_end}'
+                        AND dep_plan_utc IS NOT NULL
+                    ) OR (
+                        arr_plan_local BETWEEN TIMESTAMP '{fb_start}' AND TIMESTAMP '{fb_end}' + INTERVAL '2 hours'
+                        AND arr_plan_utc IS NOT NULL
+                    )
+                    GROUP BY 1
+                    ORDER BY COUNT(*) DESC, station_key ASC
+                    LIMIT 30
+                ),
+                fb_rail AS (
+                    SELECT s.*
+                    FROM _sr_rail s
+                    JOIN top_stations t ON s.station_key = t.station_key
+                    WHERE (
+                        s.dep_plan_local BETWEEN TIMESTAMP '{fb_start}' AND TIMESTAMP '{fb_end}' + INTERVAL '2 hours'
+                        AND s.dep_plan_utc IS NOT NULL
+                    ) OR (
+                        s.arr_plan_local BETWEEN TIMESTAMP '{fb_start}' AND TIMESTAMP '{fb_end}' + INTERVAL '2 hours'
+                        AND s.arr_plan_utc IS NOT NULL
+                    )
+                )
                 SELECT a.id, b.id, a.rid, a.seq, b.seq, a.station_key, b.station_key,
                        a.train_type, a.train_cat, a.line_clean, a.train_number,
                        a.dep_plan_local, a.dep_plan_utc, a.dep_act_utc, a.dep_canceled,
                        b.arr_plan_utc, b.arr_act_utc, b.arr_canceled, CAST(a.dep_plan_local AS DATE)
-                FROM _sr_rail a JOIN _sr_rail b ON a.rid = b.rid AND a.seq < b.seq
-                WHERE a.dep_plan_local BETWEEN TIMESTAMP '{test_start} 00:00:00' AND TIMESTAMP '{test_end} 23:59:59'
+                FROM fb_rail a JOIN fb_rail b ON a.rid = b.rid AND a.seq < b.seq
+                WHERE a.dep_plan_local BETWEEN TIMESTAMP '{fb_start}' + INTERVAL '15 minutes' AND TIMESTAMP '{fb_end}'
                   AND a.dep_plan_utc IS NOT NULL AND b.arr_plan_utc IS NOT NULL
+                  AND a.station_key != b.station_key
                 ORDER BY a.dep_plan_utc LIMIT 20
                 """
             ).fetchall()
