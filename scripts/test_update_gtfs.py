@@ -56,6 +56,14 @@ class _FailIfCalledHttpHandler(urllib.request.HTTPHandler):
         raise AssertionError(f"Plain HTTP handler must never be called: {req.full_url}")
 
 
+class _TrackingStream:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class UpdateGtfsSecurityTests(unittest.TestCase):
     def test_cookie_preserved_across_https_redirect(self) -> None:
         start_url = "https://opendata-oepnv.de/download/start?token=abc"
@@ -119,32 +127,75 @@ class UpdateGtfsSecurityTests(unittest.TestCase):
         for secret in (start_secret, target_secret, cred_secret, "user:", "frag1", "frag2"):
             self.assertNotIn(secret, err_msg)
 
-    def test_https_to_non_http_scheme_downgrade_rejected(self) -> None:
+    def test_http_error_302_and_aliases_reject_file_and_data_redirects_and_close_fp(self) -> None:
         handler = update_gtfs._NoHttpsDowngradeRedirectHandler()
+        for code in (301, 302, 303, 307, 308):
+            meth = getattr(handler, f"http_error_{code}")
+            self.assertIs(meth.__func__, update_gtfs._NoHttpsDowngradeRedirectHandler.http_error_302)
+
+        for scheme_target, leak_token, expected in (
+            ("file:///etc/passwd?secret=xyz", "etc/passwd", "file:<redacted>"),
+            ("data:text/plain;base64,VE9QX1NFQ1JFVA==", "VE9QX1NFQ1JFVA", "data:<redacted>"),
+            ("javascript:alert('TOP_SECRET')", "TOP_SECRET", "javascript:<redacted>"),
+        ):
+            fp = _TrackingStream()
+            headers = Message()
+            headers.add_header("Location", scheme_target)
+            req = urllib.request.Request("https://example.com/start.zip?tok=start_secret")
+            with self.assertRaises(urllib.error.URLError) as ctx:
+                handler.http_error_302(req, fp, 302, "Found", headers)
+            err_msg = str(ctx.exception)
+            self.assertTrue(fp.closed, f"fp must be closed for {scheme_target}")
+            self.assertIn(expected, err_msg)
+            self.assertNotIn(leak_token, err_msg)
+            self.assertNotIn("start_secret", err_msg)
+
+    def test_redirect_request_closes_fp_and_rejects_non_https_scheme(self) -> None:
+        handler = update_gtfs._NoHttpsDowngradeRedirectHandler()
+        fp = _TrackingStream()
         req = urllib.request.Request("https://example.com/feed.zip?key=secret")
         with self.assertRaises(urllib.error.URLError) as ctx:
             handler.redirect_request(
-                req, None, 302, "Found", Message(), "ftp://example.com/feed.zip?key=other"
+                req, fp, 302, "Found", Message(), "ftp://example.com/feed.zip?key=other"
             )
         err_msg = str(ctx.exception)
+        self.assertTrue(fp.closed)
         self.assertIn("https -> ftp", err_msg)
         self.assertNotIn("secret", err_msg)
         self.assertNotIn("other", err_msg)
 
-    def test_relative_redirect_stays_https(self) -> None:
+    def test_relative_redirect_with_query_token_stays_https(self) -> None:
         handler = update_gtfs._NoHttpsDowngradeRedirectHandler()
         req = urllib.request.Request("https://example.com/a/start.zip")
         new_req = handler.redirect_request(
-            req, None, 302, "Found", Message(), "/b/final.zip"
+            req, None, 302, "Found", Message(), "/next?tok=secret"
         )
         self.assertIsNotNone(new_req)
-        self.assertEqual(new_req.full_url, "https://example.com/b/final.zip")
+        self.assertEqual(new_req.full_url, "https://example.com/next?tok=secret")
 
-    def test_redact_url_handles_ipv6_and_port(self) -> None:
+    def test_redact_url_handles_ipv6_opaque_and_malformed_urls(self) -> None:
         self.assertEqual(
             update_gtfs._redact_url("https://alice:pw@[::1]:8443/gtfs.zip?api_key=123#top"),
             "https://[::1]:8443/gtfs.zip",
         )
+        self.assertEqual(
+            update_gtfs._redact_url("data:text/plain;base64,SECRET"),
+            "data:<redacted>",
+        )
+        self.assertEqual(
+            update_gtfs._redact_url("mailto:alice@example.com?subject=secret"),
+            "mailto:<redacted>",
+        )
+        self.assertEqual(
+            update_gtfs._redact_url("file:///etc/shadow"),
+            "file:<redacted>",
+        )
+        for bad in (
+            "https://example.com:abc/gtfs.zip",
+            "https://example.com:99999/gtfs.zip",
+            "https://[::1/foo",
+        ):
+            self.assertEqual(update_gtfs._redact_url(bad), "<invalid-url>", f"bad={bad!r}")
 
 
 if __name__ == "__main__":

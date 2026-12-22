@@ -420,7 +420,10 @@ impl EmbeddedScaler {
         let name = agency_name.map(str::trim).unwrap_or("");
         // 1. Leading whitespace-delimited token from `agency_name` (e.g.
         //    "800318 DB Regio AG NRW" -> "800318", "NBRB61 NEB ..." -> "NBRB61").
+        //    Skip ambiguous multi-word "Hans <name>" prefixes so e.g.
+        //    "Hans Müller Omnibus" falls through to the stricter HANS alias rule.
         if let Some(tok) = name.split_whitespace().next()
+            && !(tok.eq_ignore_ascii_case("hans") && tok.len() != name.len())
             && let Some(idx) = lookup(tok)
         {
             return (idx, false);
@@ -438,161 +441,163 @@ impl EmbeddedScaler {
         //    never matches "STB", while trailing digits like "CFL1" still match.
         let alow = name.to_lowercase();
         let sc = service_class.trim().to_ascii_uppercase();
-        let aliases: &[&str] = if alow.contains("s-bahn berlin") || alow.contains("s bahn berlin") {
-            &["08", "S_BAHN_BERLIN"]
+        let (aliases, allow_sc_fallback): (&[&str], bool) = if alow.contains("s-bahn berlin")
+            || alow.contains("s bahn berlin")
+        {
+            (&["08", "S_BAHN_BERLIN"], false)
         } else if alow.contains("s-bahn hamburg") || alow.contains("s bahn hamburg") {
-            &["0S", "S_BAHN_HAMBURG"]
+            (&["0S", "S_BAHN_HAMBURG"], false)
         } else if alow.contains("s-bahn hannover")
             || alow.contains("s bahn hannover")
             || alow.contains("transdev hannover")
         {
-            &["S_BAHN_HANNOVER"]
+            (&["S_BAHN_HANNOVER"], false)
         } else if alow.contains("s-bahn münchen")
             || alow.contains("s-bahn muenchen")
             || alow.contains("s bahn münchen")
             || alow.contains("s bahn muenchen")
         {
-            &["S_BAHN_MUENCHEN"]
+            (&["S_BAHN_MUENCHEN"], false)
         } else if alow.contains("s-bahn stuttgart")
             || alow.contains("s bahn stuttgart")
             || alow.contains("verkehrsverbund stuttgart")
         {
-            &["DB_REGIO_SBAHN_STUTTGART"]
+            (&["DB_REGIO_SBAHN_STUTTGART"], false)
         } else if alow.contains("flix") || sc.starts_with("FLX") {
-            &["FLX10", "FLIXTRAIN"]
+            (&["FLX10", "FLIXTRAIN"], false)
         } else if alow.contains("sbb") || alow.contains("schweizerische") || alow.contains("thurbo")
         {
-            &["85", "SBB"]
+            (&["85", "SBB"], false)
         } else if alow.contains("öbb")
             || alow.contains("oebb")
             || alow.contains("österreichische")
             || alow.contains("montafoner")
         {
-            &["81", "OEBB"]
+            (&["81", "OEBB"], false)
         } else if alow.contains("sncf") || alow.contains("französische") {
-            &["87", "SNCF"]
+            (&["87", "SNCF"], false)
         } else if alow.contains("sncb") || alow.contains("belgische") || alow.contains("nmbs") {
-            &["SNCB"]
+            (&["SNCB"], false)
         } else if alow.contains("niederländische")
             || alow.contains("nederlandse")
             || has_alpha_word(&alow, "ns")
         {
-            &["84", "NS"]
+            (&["84", "NS"], false)
         } else if alow.contains("dänische") || has_alpha_word(&alow, "dsb") {
-            &["86", "DSB"]
+            (&["86", "DSB"], false)
         } else if alow.contains("luxemburg") || has_alpha_word(&alow, "cfl") {
-            &["CFL"]
+            (&["CFL"], false)
         } else if alow.contains("tschechische")
             || alow.contains("ceske drahy")
             || alow.contains("české dráhy")
             || has_alpha_word(&alow, "cd")
             || has_alpha_word(&alow, "čd")
         {
-            &["54", "CD"]
+            (&["54", "CD"], false)
         } else if alow.contains("polnische") || has_alpha_word(&alow, "pkp") {
-            &["51", "PKP"]
+            (&["51", "PKP"], false)
         } else if alow.contains("zssk") {
-            &["56", "ZSSK"]
+            (&["56", "ZSSK"], false)
         } else if has_alpha_word(&alow, "mav") || has_alpha_word(&alow, "máv") {
-            &["55", "MAV"]
+            (&["55", "MAV"], false)
         } else if alow.contains("trenitalia") {
-            &["83", "TRENITALIA"]
+            (&["83", "TRENITALIA"], false)
         } else if alow.contains("hzzp") || alow.contains("hzpp") || alow.contains("hžpp") {
-            &["78", "HZPP"]
+            (&["78", "HZPP"], false)
         } else if alow.contains("eurostar") {
-            &["EUROSTAR"]
+            (&["EUROSTAR"], false)
         } else if alow.contains("leo express") {
-            &["LEO_EXPRESS"]
+            (&["LEO_EXPRESS"], false)
         } else if alow.contains("european sleeper") {
-            &["EUROPEAN_SLEEPER"]
+            (&["EUROPEAN_SLEEPER"], false)
         } else if alow.contains("db fernverkehr") {
-            &["80", "DB_FERN"]
+            (&["80", "DB_FERN"], true)
         } else if alow.contains("südostbayernbahn")
             || alow.contains("westfrankenbahn")
             || alow.contains("db regio ag bayern")
             || alow.contains("db regio bayern")
         {
-            &["DB_REGIO_BY"]
+            (&["DB_REGIO_BY"], true)
         } else if alow.contains("db regio ag nrw") || alow.contains("db regio nrw") {
-            &["DB_REGIO_NRW"]
+            (&["DB_REGIO_NRW"], true)
         } else if alow.contains("db regio ag mitte")
             || alow.contains("db regio mitte")
             || alow.contains("kurhessenbahn")
             || alow.contains("süwex")
             || alow.contains("suwex")
         {
-            &["DB_REGIO_MITTE"]
+            (&["DB_REGIO_MITTE"], true)
         } else if alow.contains("db regio ag nordost") || alow.contains("db regio nordost") {
-            &["DB_REGIO_NORDOST"]
+            (&["DB_REGIO_NORDOST"], true)
         } else if alow.contains("db regio ag südost")
             || alow.contains("db regio südost")
             || alow.contains("erzgebirgsbahn")
             || alow.contains("oberweisbacher")
         {
-            &["DB_REGIO_SUEDOST"]
+            (&["DB_REGIO_SUEDOST"], true)
         } else if alow.contains("db regio ag baden-württemberg")
             || alow.contains("db regio baden-württemberg")
             || alow.contains("db regio bw")
         {
-            &["DB_REGIO_BW"]
+            (&["DB_REGIO_BW"], true)
         } else if alow.contains("db regio ag nord") || alow.contains("db regio nord") {
-            &["DB_REGIO_NORD"]
+            (&["DB_REGIO_NORD"], true)
         } else if alow.contains("db regionetz") || alow.contains("db regio") {
-            &["DB_REGIO_OTHER"]
+            (&["DB_REGIO_OTHER"], true)
         } else if alow.contains("albtal-verkehrs-gesellschaft") || has_alpha_word(&alow, "avg") {
-            &["AVG"]
+            (&["AVG"], false)
         } else if alow.contains("hessische landesbahn") || has_alpha_word(&alow, "hlb") {
-            &["HLB"]
+            (&["HLB"], false)
         } else if alow.contains("national express") {
-            &["NX"]
+            (&["NX"], false)
         } else if alow.contains("südwestdeutsche") || has_alpha_word(&alow, "sweg") {
-            &["SWEG"]
+            (&["SWEG"], false)
         } else if alow.contains("bayerische regionalbahn")
             || alow.contains("bayerische regiobahn")
             || has_alpha_word(&alow, "brb")
         {
-            &["BRB"]
+            (&["BRB"], false)
         } else if alow.contains("vias") {
-            &["VIAS"]
+            (&["VIAS"], false)
         } else if alow.contains("nordwestbahn") || has_alpha_word(&alow, "nwb") {
-            &["NWB"]
+            (&["NWB"], false)
         } else if alow.contains("westbahn") {
-            &["WESTBAHN"]
+            (&["WESTBAHN"], false)
         } else if alow.contains("ostdeutsche eisenbahn") || has_alpha_word(&alow, "odeg") {
-            &["ODEG"]
+            (&["ODEG"], false)
         } else if alow.contains("rheinruhrbahn") || has_alpha_word(&alow, "rrb") {
-            &["RRB"]
+            (&["RRB"], false)
         } else if alow.contains("agilis") {
-            &["AGILIS"]
+            (&["AGILIS"], false)
         } else if alow.contains("eurobahn") {
-            &["EUROBAHN"]
+            (&["EUROBAHN"], false)
         } else if alow.contains("vlexx") {
-            &["VLEXX"]
+            (&["VLEXX"], false)
         } else if alow.contains("nordbahn") {
-            &["NORDBAHN"]
+            (&["NORDBAHN"], false)
         } else if has_alpha_word(&alow, "akn") {
-            &["AKN"]
+            (&["AKN"], false)
         } else if alow.contains("mitteldeutsche regiobahn")
             || alow.contains("mittelsachsen")
             || has_alpha_word(&alow, "mrb")
         {
-            &["MRB"]
+            (&["MRB"], false)
         } else if alow.contains("regiobahn") {
-            &["REGIOBAHN"]
+            (&["REGIOBAHN"], false)
         } else if alow.contains("rurtalbahn") {
-            &["RURTALBAHN"]
+            (&["RURTALBAHN"], false)
         } else if alow.contains("rhenus veniro")
             || alow.contains("trans regio")
             || alow.contains("mittelrheinbahn")
         {
-            &["RHENUS_VENIRO"]
+            (&["RHENUS_VENIRO"], false)
         } else if alow.contains("metronom")
             || alow.contains("erixx")
             || has_alpha_word(&alow, "enno")
         {
-            &["METRONOM"]
+            (&["METRONOM"], false)
         } else if alow.contains("niederbarnimer") || has_alpha_word(&alow, "neb") {
-            &["NEB"]
+            (&["NEB"], false)
         } else if has_alpha_word(&alow, "alex")
             || alow.contains("länderbahn")
             || alow.contains("vogtlandbahn")
@@ -600,64 +605,76 @@ impl EmbeddedScaler {
             || alow.contains("waldbahn")
             || alow.contains("trilex")
         {
-            &["ALEX_DLB"]
+            (&["ALEX_DLB"], false)
         } else if alow.contains("abellio") {
-            &["ABELLIO"]
+            (&["ABELLIO"], false)
         } else if alow.contains("cantus") {
-            &["CANTUS"]
+            (&["CANTUS"], false)
         } else if alow.contains("arverio") || alow.contains("go-ahead") || alow.contains("go ahead")
         {
-            &["GO_AHEAD_ARVERIO"]
+            (&["GO_AHEAD_ARVERIO"], false)
         } else if alow.contains("regionalverkehre start")
             || alow.contains("start deutschland")
             || alow.contains("start niedersachsen")
             || alow.contains("start mitteldeutschland")
         {
-            &["START"]
+            (&["START"], false)
         } else if alow.contains("westfalenbahn") || has_alpha_word(&alow, "wfb") {
-            &["WFB"]
+            (&["WFB"], false)
         } else if alow.contains("bayerische oberlandbahn")
             || alow.contains("meridian")
             || alow.contains("bodensee-oberschwaben-bahn")
         {
-            &["BOB_BRB"]
+            (&["BOB_BRB"], false)
         } else if alow.contains("hohenzollerische")
             || has_alpha_word(&alow, "hzll")
             || has_alpha_word(&alow, "hzl")
         {
-            &["HEG_HZL"]
+            (&["HEG_HZL"], false)
         } else if has_alpha_word(&alow, "evb") || alow.contains("elbe-weser") {
-            &["EVB"]
-        } else if alow.contains("hanseatische eisenbahn") || has_alpha_word(&alow, "hans") {
-            &["HANS"]
+            (&["EVB"], false)
+        } else if alow.contains("hanseatische")
+            || (alow.contains("hans ") && alow.contains("eisenbahn"))
+            || alow.contains("hans-")
+            || alow == "hans"
+        {
+            (&["HANS"], false)
         } else if alow.contains("erfurter bahn")
             || alow.contains("süd-thüringen-bahn")
             || has_alpha_word(&alow, "stb")
         {
-            &["STB_EB"]
+            (&["STB_EB"], false)
         } else if alow.contains("berchtesgadener land bahn") || has_alpha_word(&alow, "blb") {
-            &["BLB"]
+            (&["BLB"], false)
         } else if alow.contains("tri train rental") {
-            &["TRI"]
+            (&["TRI"], false)
         } else if has_alpha_word(&alow, "zvon") {
-            &["ZVON"]
+            (&["ZVON"], false)
         } else if alow.contains("oberbayernbus") || has_alpha_word(&alow, "rbo") {
-            &["RBO_SB"]
+            (&["RBO_SB"], false)
         } else if alow.contains("verkehrsbetriebe karlsruhe")
             || has_alpha_word(&alow, "vbk")
             || has_alpha_word(&alow, "kvv")
         {
-            &["VBK_SBAHN"]
+            (&["VBK_SBAHN"], false)
         } else if has_alpha_word(&alow, "kvg") {
-            &["KVG_OTHER_REG"]
-        } else if matches!(sc.as_str(), "ICE" | "IC") {
-            &["80", "DB_FERN"]
+            (&["KVG_OTHER_REG"], false)
         } else {
-            &[]
+            (&[], true)
         };
         for tok in aliases {
             if let Some(idx) = lookup(tok) {
                 return (idx, false);
+            }
+        }
+        // Preserve legacy 317-token service-class fallback for DB/unmapped
+        // carriers when canonical tokens are absent, without misattributing
+        // explicit foreign/private carriers to DB Fernverkehr ("80").
+        if allow_sc_fallback && matches!(sc.as_str(), "ICE" | "IC") {
+            for tok in ["80", "DB_FERN"] {
+                if let Some(idx) = lookup(tok) {
+                    return (idx, false);
+                }
             }
         }
         (unk, true)
@@ -7061,6 +7078,8 @@ mod tests {
             ("Bodensee-Oberschwaben-Bahn", "RB", "BOB_BRB"),
             ("EVB ELBE-WESER GmbH", "RB", "EVB"),
             ("Hanseatische Eisenbahn GmbH", "RB", "HANS"),
+            ("HANS", "RB", "HANS"),
+            ("HANS Eisenbahn", "RB", "HANS"),
             ("Erfurter Bahn", "RB", "STB_EB"),
             ("Süd-Thüringen-Bahn", "RB", "STB_EB"),
             ("TRI Train Rental GmbH", "RE", "TRI"),
@@ -7082,6 +7101,8 @@ mod tests {
             ("Ostbahn GmbH", "RB"),
             ("Mavericks Rail", "RB"),
             ("Transfer Bus", "RB"),
+            ("Hans Müller Omnibus", "RB"),
+            ("Autobus Hans Müller", "RB"),
         ] {
             assert_eq!(
                 sc.resolve_owner_idx(Some(agency), sc_name, vocab70.len()),
@@ -7089,8 +7110,12 @@ mod tests {
                 "unexpected match for agency={agency:?}"
             );
         }
-        // Legacy 317-token vocab non-regression: canonical-only tokens do not match.
-        let legacy_vocab = ["__UNK__", "800318", "80", "08", "0S", "FLX10", "54"];
+        // Legacy 317-token vocab non-regression: canonical-only tokens do not match,
+        // UIC fallbacks (85, 81, 54, FLX10, 80) keep working, and explicit foreign
+        // carriers missing from vocab do not fall back to DB Fernverkehr ("80").
+        let legacy_vocab = [
+            "__UNK__", "800318", "80", "08", "0S", "FLX10", "54", "81", "85",
+        ];
         spec.n_owner_vocab = legacy_vocab.len();
         let legacy_json = legacy_vocab
             .iter()
@@ -7103,13 +7128,18 @@ mod tests {
         let lsc = EmbeddedScaler::from_manifest_json(legacy_manifest.as_bytes(), &spec)
             .unwrap()
             .unwrap();
+        let lidx = |tok: &str| legacy_vocab.iter().position(|&v| v == tok).unwrap() as i64;
         assert_eq!(
             lsc.resolve_owner_idx(Some("DB Regio AG Bayern"), "RE", legacy_vocab.len()),
             (0, true)
         );
         assert_eq!(
+            lsc.resolve_owner_idx(Some("DB Regio AG Bayern"), "IC", legacy_vocab.len()),
+            (lidx("80"), false)
+        );
+        assert_eq!(
             lsc.resolve_owner_idx(Some("800318 DB Regio AG NRW"), "RE", legacy_vocab.len()),
-            (1, false)
+            (lidx("800318"), false)
         );
         assert_eq!(
             lsc.resolve_owner_idx(
@@ -7121,7 +7151,35 @@ mod tests {
         );
         assert_eq!(
             lsc.resolve_owner_idx(Some("S-Bahn Berlin GmbH"), "S", legacy_vocab.len()),
-            (3, false)
+            (lidx("08"), false)
+        );
+        assert_eq!(
+            lsc.resolve_owner_idx(Some("SBB GmbH"), "IC", legacy_vocab.len()),
+            (lidx("85"), false)
+        );
+        assert_eq!(
+            lsc.resolve_owner_idx(
+                Some("Österreichische Bundesbahnen"),
+                "RJ",
+                legacy_vocab.len()
+            ),
+            (lidx("81"), false)
+        );
+        assert_eq!(
+            lsc.resolve_owner_idx(Some("Ceske Drahy"), "EC", legacy_vocab.len()),
+            (lidx("54"), false)
+        );
+        assert_eq!(
+            lsc.resolve_owner_idx(Some("FlixTrain-de"), "FLX", legacy_vocab.len()),
+            (lidx("FLX10"), false)
+        );
+        assert_eq!(
+            lsc.resolve_owner_idx(Some("DB Fernverkehr AG"), "ICE", legacy_vocab.len()),
+            (lidx("80"), false)
+        );
+        assert_eq!(
+            lsc.resolve_owner_idx(Some("SNCB"), "IC", legacy_vocab.len()),
+            (0, true)
         );
     }
 

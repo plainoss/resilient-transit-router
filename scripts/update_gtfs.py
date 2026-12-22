@@ -221,29 +221,61 @@ def _build_ssl_context(client_cert: Path | None, client_key: Path | None) -> ssl
 
 def _redact_url(url: str) -> str:
     """Return scheme://host[:port]/path without userinfo, query tokens, or fragments."""
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return "<invalid-url>"
+    scheme = (parsed.scheme or "").lower()
     hostname = parsed.hostname or ""
-    if ":" in hostname:
-        netloc = f"[{hostname}]"
-    else:
-        netloc = hostname
-    if parsed.port is not None:
-        netloc = f"{netloc}:{parsed.port}"
-    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    if scheme not in ("http", "https", "ftp") or not hostname:
+        return f"{scheme}:<redacted>" if scheme else "<redacted>"
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunsplit((scheme, netloc, parsed.path, "", ""))
+
+
+def _close_quietly(fp) -> None:
+    if fp is None:
+        return
+    try:
+        fp.close()
+    except OSError:
+        pass
 
 
 class _NoHttpsDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Reject redirects that downgrade https:// to http:// or any non-https scheme."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        resolved_newurl = urllib.parse.urljoin(req.full_url, newurl)
-        old_scheme = (urllib.parse.urlsplit(req.full_url).scheme or "").lower()
-        new_scheme = (urllib.parse.urlsplit(resolved_newurl).scheme or "").lower()
+    def _validate_redirect(self, old_url: str, new_url: str, fp=None) -> str:
+        try:
+            resolved_newurl = urllib.parse.urljoin(old_url, new_url)
+            old_scheme = (urllib.parse.urlsplit(old_url).scheme or "").lower()
+            new_scheme = (urllib.parse.urlsplit(resolved_newurl).scheme or "").lower()
+        except ValueError:
+            _close_quietly(fp)
+            raise urllib.error.URLError(
+                f"Refusing malformed redirect: {_redact_url(old_url)} -> <invalid-url>"
+            ) from None
         if old_scheme == "https" and new_scheme != "https":
+            _close_quietly(fp)
             raise urllib.error.URLError(
                 f"Refusing insecure redirect downgrade ({old_scheme} -> {new_scheme or 'unknown'}): "
-                f"{_redact_url(req.full_url)} -> {_redact_url(resolved_newurl)}"
+                f"{_redact_url(old_url)} -> {_redact_url(resolved_newurl)}"
             )
+        return resolved_newurl
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        newurl = headers.get("location") or headers.get("uri")
+        if newurl is not None:
+            self._validate_redirect(req.full_url, newurl, fp=fp)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_newurl = self._validate_redirect(req.full_url, newurl, fp=fp)
         return super().redirect_request(req, fp, code, msg, headers, resolved_newurl)
 
 
