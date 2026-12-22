@@ -22,6 +22,8 @@ pub use error::{MlError, Result};
 pub use gemm::{BlockedGemm, FaerGemm, Gemm};
 pub use rtr_core;
 pub use wal::{
-    CalibRecord, CausalRecalibrator, HourlyWal, MAX_RETENTION_HOURS, MIN_RETENTION_HOURS,
-    RECALIB_TAU_EFF, RecoveryStats,
+    CalibRecord, CancelCalibRecord, CancelCalibrator, CausalRecalibrator,
+    DEFAULT_MIN_RECALIB_SAMPLES, HourlyWal, MAX_CANCEL_DELTA_LOGIT, MAX_DELAY_OFFSET_MIN,
+    MAX_RETENTION_HOURS, MIN_RETENTION_HOURS, RECALIB_TAU_EFF, RecoveryStats, apply_cancel_prob,
+    replay_wal_dir, safe_logit, sigmoid,
 };

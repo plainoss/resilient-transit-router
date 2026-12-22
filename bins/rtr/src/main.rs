@@ -180,6 +180,36 @@ struct Args {
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_ARCHIVE_RETENTION_HOURS", default_value_t = 48)]
     archive_retention_hours: u64,
+
+    /// Live ML inference lookahead horizon in seconds (default `21600` = 6h).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_LIVE_LOOKAHEAD_SECS", default_value_t = 21_600)]
+    live_lookahead_secs: i64,
+
+    /// Maximum stops retained per trip in live ML inference batches (default `64`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_LIVE_MAX_STOPS_PER_TRIP", default_value_t = 64)]
+    live_max_stops_per_trip: usize,
+
+    /// Maximum sequential inference batches per live ML snapshot (default `4`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_LIVE_MAX_BATCHES", default_value_t = 4)]
+    live_max_batches: usize,
+
+    /// Path to German holidays/school-break JSON (defaults to `<data-dir>/calendar_ferien_de.json`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_CALENDAR_JSON")]
+    calendar_json: Option<PathBuf>,
+
+    /// Enable online causal delay + cancellation recalibration from `HourlyWal`.
+    #[cfg(feature = "control")]
+    #[arg(
+        long,
+        env = "RTR_ENABLE_RECALIBRATOR",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    enable_recalibrator: bool,
 }
 
 fn init_tracing() {
@@ -309,6 +339,13 @@ async fn run(args: Args) -> Result<(), String> {
     let state = AppState::new(config, clock, audit, reload_source).map_err(|e| e.to_string())?;
 
     #[cfg(feature = "control")]
+    let calendar_json = args.calendar_json.clone().or_else(|| {
+        args.data_dir
+            .as_ref()
+            .map(|d| d.join("calendar_ferien_de.json"))
+            .filter(|p| p.is_file())
+    });
+    #[cfg(feature = "control")]
     let control_plane = control::ControlPlane::start(
         Arc::clone(&state),
         control::ControlConfig {
@@ -322,6 +359,11 @@ async fn run(args: Args) -> Result<(), String> {
             archive_max_mb: args.archive_max_mb,
             archive_retention_hours: args.archive_retention_hours,
             ml_threads: args.ml_threads,
+            live_lookahead_secs: args.live_lookahead_secs,
+            live_max_stops_per_trip: args.live_max_stops_per_trip,
+            live_max_batches: args.live_max_batches,
+            calendar_json,
+            enable_recalibrator: args.enable_recalibrator,
         },
     )?;
 

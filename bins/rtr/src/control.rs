@@ -22,18 +22,20 @@ use std::time::{Instant, UNIX_EPOCH};
 use chrono::{Datelike, NaiveDate, Timelike};
 use rtr_archive::{ArchiveWriter, DELFI_RT_DEFAULT_LICENSE, ZstdNdjsonCodec};
 use rtr_ml::rtr_core::{
-    AgencyId, Clock, ClusterEpoch, ClusterId, EpochSec, FactorVec, JourneyUidKey, JourneyUidV2,
-    MAX_OBS_UPSTREAM_WEIGHT, MIN_LEAD_SEC, OpenPayload, OperatorUid, RTRM_ALIGNMENT,
-    RTRM_HEADER_SIZE, RtrmHeader, SETTLE_LAG_SEC, SettledAt, StopId, sha256_hex,
+    AgencyId, Clock, ClusterEpoch, ClusterId, DegradedReason, EpochSec, FactorVec, JourneyUidKey,
+    JourneyUidV2, MAX_OBS_UPSTREAM_WEIGHT, MIN_LEAD_SEC, OpenPayload, OperatorUid, RTRM_ALIGNMENT,
+    RTRM_HEADER_SIZE, RtrmHeader, SETTLE_LAG_SEC, SettledAt, StopId, TripId, sha256_hex,
 };
 use rtr_ml::{
-    CalibRecord, HURDLE_DELTA_F64, HourlyWal, LatestWinsTrigger, MAX_RETENTION_HOURS,
-    MIN_RETENTION_HOURS, ModelSpec, RtrmEngine, RtrmInputs, RtrmOutputs, load_rtrm_v2,
-    moln_cdf_f64, moln_mean_f64, moln_quantile_f64, parse_verifying_key,
+    CalibRecord, CancelCalibRecord, CancelCalibrator, CausalRecalibrator,
+    DEFAULT_MIN_RECALIB_SAMPLES, HURDLE_DELTA_F64, HourlyWal, LatestWinsTrigger,
+    MAX_RETENTION_HOURS, MIN_RETENTION_HOURS, ModelSpec, RECALIB_TAU_EFF, RtrmEngine, RtrmInputs,
+    RtrmOutputs, apply_cancel_prob, load_rtrm_v2, moln_cdf_f64, moln_mean_f64, moln_quantile_f64,
+    parse_verifying_key,
 };
 use rtr_serve::rtr_routing::{
-    DELAY_BIN_BOUNDS_MIN, ForecastAvailability, ForecastSnapshotMeta, InMemoryForecastSource,
-    MolnParams, NUM_DELAY_BINS, StopEventForecast,
+    DELAY_BIN_BOUNDS_MIN, ForecastAvailability, ForecastSnapshotMeta, HolidayCalendar,
+    InMemoryForecastSource, MolnParams, NUM_DELAY_BINS, StopEventForecast,
 };
 use rtr_serve::rtr_timetable::{
     ClusterIdx, LineIdx, RouteIdx, RtOverlay, Timetable, TripIdx, haversine_m,
@@ -52,17 +54,25 @@ const TILE_NODES: usize = 4096;
 const BRONZE_QUEUE_CAP: usize = 64;
 const LIVE_WINDOW_LOOKBACK_SEC: i64 = 1800;
 const LIVE_WINDOW_LOOKAHEAD_SEC: i64 = 4 * 3600;
+const DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC: i64 = 6 * 3600;
 const MAX_STOPS_PER_TRIP: usize = 48;
+const DEFAULT_LIVE_MAX_STOPS_PER_TRIP: usize = 64;
 const MAX_BATCH_NODES: usize = 131_072;
-const MAX_LIVE_BATCHES: usize = 3;
+const DEFAULT_LIVE_MAX_BATCHES: usize = 4;
 const DEFAULT_ARCHIVE_MAX_MB: u64 = 2048;
 const DEFAULT_ARCHIVE_RETENTION_HOURS: u64 = 48;
 const MAX_PENDING_FORECASTS: usize = 200_000;
+const PENDING_TTL_SEC: i64 = 48 * 3600;
 const MAX_SETTLED_KEYS: usize = 250_000;
+const MAX_LIVE_SCORE_ENTRIES: usize = 50_000;
+const LIVE_SCORE_WINDOW_SEC: i64 = 24 * 3600;
+const MAX_RT_HISTORY_ENTRIES: usize = 500_000;
+const CALENDAR_HORIZON_WARN_DAYS: i64 = 180;
 const LATE_THRESHOLD_SEC: i32 = 360;
 const FEATURE_CLIP_ABS: f32 = 20.0;
 const STD_EPS: f32 = 1e-6;
 const OBS_WEIGHT_MAX_EXCLUSIVE: f32 = MAX_OBS_UPSTREAM_WEIGHT - 0.01;
+const MIN_PROB_CLAMP: f64 = 1e-6;
 
 /// Resolves the ML inference worker thread cap (`0` = auto `(avail / 2).clamp(2, 4)`).
 ///
@@ -91,6 +101,11 @@ pub struct ControlConfig {
     pub archive_max_mb: u64,
     pub archive_retention_hours: u64,
     pub ml_threads: usize,
+    pub live_lookahead_secs: i64,
+    pub live_max_stops_per_trip: usize,
+    pub live_max_batches: usize,
+    pub calendar_json: Option<PathBuf>,
+    pub enable_recalibrator: bool,
 }
 
 impl Default for ControlConfig {
@@ -106,8 +121,46 @@ impl Default for ControlConfig {
             archive_max_mb: DEFAULT_ARCHIVE_MAX_MB,
             archive_retention_hours: DEFAULT_ARCHIVE_RETENTION_HOURS,
             ml_threads: 0,
+            live_lookahead_secs: DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC,
+            live_max_stops_per_trip: DEFAULT_LIVE_MAX_STOPS_PER_TRIP,
+            live_max_batches: DEFAULT_LIVE_MAX_BATCHES,
+            calendar_json: None,
+            enable_recalibrator: true,
         }
     }
+}
+
+/// Snapshot of online recalibration state (ready for Prometheus/World glue).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[allow(dead_code)]
+pub struct CalibrationMetrics {
+    pub delay_offset_min: f64,
+    pub cancel_delta_logit: f64,
+    pub settled_n: usize,
+    pub cancel_settled_n: usize,
+    pub frozen: bool,
+}
+
+/// Summary of rolling 24h live scoring metrics (ready for Prometheus/World glue).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[allow(dead_code)]
+pub struct LiveScoreSummary {
+    pub n: usize,
+    pub n_delay: usize,
+    pub n_cancel: usize,
+    pub mae_min: Option<f64>,
+    pub brier_gt15: Option<f64>,
+    pub cancel_brier: Option<f64>,
+    pub q90_coverage: Option<f64>,
+}
+
+/// Snapshot of live feature completeness metrics (ready for Prometheus/World glue).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[allow(dead_code)]
+pub struct LiveFeatureMetrics {
+    pub imputation_ratio: f64,
+    pub owner_unk_ratio: f64,
+    pub n_nodes: usize,
 }
 
 /// Embedded scaler metadata parsed from a verified `.rtrm` v2 manifest JSON (`"scaler"`).
@@ -120,7 +173,48 @@ struct EmbeddedScaler {
     std: Vec<f32>,
     impute_vals: Vec<f32>,
     cat_vocab_idx: HashMap<String, i64>,
+    owner_vocab_idx: HashMap<String, i64>,
     x_mask_missing_is_one: bool,
+}
+
+fn normalize_token(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+/// Checks manifest JSON + `ModelSpec` and fails closed if the bundle requires a
+/// LightGBM prior (`use_prior == true` or `prior_mode != "none"`).
+fn validate_no_prior_required(manifest_bytes: &[u8], spec: &ModelSpec) -> Result<(), String> {
+    let trimmed = trim_trailing_ascii_spaces(manifest_bytes);
+    let mut prior_mode: Option<String> = None;
+    if let Ok(text) = std::str::from_utf8(trimmed)
+        && let Ok(root) = parse_json(text)
+        && let Some(root_obj) = root.as_obj()
+    {
+        if let Some(m) = root_obj.get("prior_mode").and_then(JsonVal::as_str) {
+            prior_mode = Some(m.trim().to_string());
+        } else if let Some(ms_obj) = root_obj.get("model_spec").and_then(JsonVal::as_obj)
+            && let Some(m) = ms_obj.get("prior_mode").and_then(JsonVal::as_str)
+        {
+            prior_mode = Some(m.trim().to_string());
+        }
+    }
+    let bad_mode = prior_mode
+        .as_deref()
+        .is_some_and(|m| !m.eq_ignore_ascii_case("none"));
+    if spec.use_prior || bad_mode {
+        let mode_label =
+            prior_mode
+                .as_deref()
+                .unwrap_or(if spec.use_prior { "enabled" } else { "none" });
+        return Err(format!(
+            "Model requires LightGBM prior (prior_mode={mode_label:?}, use_prior={}, prior_in_dim={}), which is not supported in pure-Rust rtr v2; deploy a prior_mode=\"none\" bundle such as s2_l4_can_only.rtrm",
+            spec.use_prior, spec.prior_in_dim
+        ));
+    }
+    Ok(())
 }
 
 impl EmbeddedScaler {
@@ -153,6 +247,13 @@ impl EmbeddedScaler {
         };
         let cat_vocab = if obj.contains_key("cat_vocab") {
             extract_string_array(obj, "cat_vocab")?
+        } else {
+            Vec::new()
+        };
+        let owner_vocab = if obj.contains_key("owner_vocab") {
+            extract_string_array(obj, "owner_vocab")?
+        } else if root_obj.contains_key("owner_vocab") {
+            extract_string_array(root_obj, "owner_vocab")?
         } else {
             Vec::new()
         };
@@ -218,6 +319,12 @@ impl EmbeddedScaler {
                 cat_vocab_idx.insert(tok.trim().to_ascii_uppercase(), idx);
             }
         }
+        let mut owner_vocab_idx = HashMap::with_capacity(owner_vocab.len());
+        for (i, tok) in owner_vocab.iter().enumerate() {
+            if let Ok(idx) = i64::try_from(i) {
+                owner_vocab_idx.insert(normalize_token(tok), idx);
+            }
+        }
 
         Ok(Some(Self {
             num_cols,
@@ -227,6 +334,7 @@ impl EmbeddedScaler {
             std,
             impute_vals,
             cat_vocab_idx,
+            owner_vocab_idx,
             x_mask_missing_is_one,
         }))
     }
@@ -278,12 +386,32 @@ impl EmbeddedScaler {
         }
         0
     }
+
+    /// Maps an operator/agency string to `(owner_idx, is_unk)`.
+    fn owner_idx_for(&self, owner: Option<&str>, vocab_size: usize) -> (i64, bool) {
+        if vocab_size <= 1 || self.owner_vocab_idx.is_empty() {
+            return (0, true);
+        }
+        let unk = self
+            .owner_vocab_idx
+            .get("__UNK__")
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, vocab_size.saturating_sub(1) as i64);
+        let Some(raw) = owner.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (unk, true);
+        };
+        let norm = normalize_token(raw);
+        let max_idx = vocab_size.saturating_sub(1) as i64;
+        if let Some(&idx) = self.owner_vocab_idx.get(&norm) {
+            let clamped = idx.clamp(0, max_idx);
+            return (clamped, clamped == unk && norm != "__UNK__");
+        }
+        (unk, true)
+    }
 }
 
-fn read_embedded_scaler_from_bundle_bytes(
-    bundle_bytes: &[u8],
-    spec: &ModelSpec,
-) -> Result<Option<EmbeddedScaler>, String> {
+fn read_manifest_slice(bundle_bytes: &[u8]) -> Result<&[u8], String> {
     let hdr_bytes = bundle_bytes
         .get(0..RTRM_HEADER_SIZE)
         .ok_or_else(|| "bundle too short for RTRM header".to_string())?;
@@ -304,9 +432,16 @@ fn read_embedded_scaler_from_bundle_bytes(
     let end = RTRM_HEADER_SIZE
         .checked_add(manifest_len)
         .ok_or_else(|| "manifest end overflow".to_string())?;
-    let manifest_bytes = bundle_bytes
+    bundle_bytes
         .get(RTRM_HEADER_SIZE..end)
-        .ok_or_else(|| "manifest slice out of bounds".to_string())?;
+        .ok_or_else(|| "manifest slice out of bounds".to_string())
+}
+
+fn read_embedded_scaler_from_bundle_bytes(
+    bundle_bytes: &[u8],
+    spec: &ModelSpec,
+) -> Result<Option<EmbeddedScaler>, String> {
+    let manifest_bytes = read_manifest_slice(bundle_bytes)?;
     EmbeddedScaler::from_manifest_json(manifest_bytes, spec)
 }
 
@@ -1045,56 +1180,169 @@ fn prune_bronze_archive(
     pruned
 }
 
-// --- Causal SettlementTracker -> HourlyWal ---
+// --- Causal SettlementTracker + LiveScoreWindow -> HourlyWal ---
 
 #[derive(Debug, Clone)]
 struct PendingCandidate {
     juid: JourneyUidV2,
     seq: u32,
+    tt_epoch: u64,
     tidx: TripIdx,
     pos: usize,
+    gtfs_trip_id: String,
+    service_date: NaiveDate,
     feed_id: u32,
     sched_arr_sec: i64,
     forecast_ts: EpochSec,
+    /// Raw (uncalibrated) model outputs so settlement never oscillates with online recalibration.
     expected_delay_min: f64,
+    p_cancel: f64,
+    #[allow(dead_code)]
+    p_gt5: f64,
+    p_gt15: f64,
+    p90: f64,
     obs_upstream_weight: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScoredEntry {
+    event_ts: i64,
+    actual_canceled: bool,
+    actual_delay_min: f64,
+    pred_expected_min: f64,
+    pred_p_gt15: f64,
+    pred_p_cancel: f64,
+    pred_p90: f64,
+}
+
+/// Bounded rolling 24h scoring ring buffer computing MAE, Brier>15m, cancel Brier,
+/// and q90 coverage on causally matured forecasts.
+#[derive(Default)]
+struct LiveScoreWindow {
+    entries: VecDeque<ScoredEntry>,
+}
+
+impl LiveScoreWindow {
+    fn push(&mut self, entry: ScoredEntry, now_s: i64) {
+        self.prune(now_s);
+        while self.entries.len() >= MAX_LIVE_SCORE_ENTRIES {
+            let _ = self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn prune(&mut self, now_s: i64) {
+        let cutoff = now_s.saturating_sub(LIVE_SCORE_WINDOW_SEC);
+        while let Some(front) = self.entries.front() {
+            if front.event_ts < cutoff {
+                let _ = self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn summary(&mut self, now_s: i64) -> LiveScoreSummary {
+        self.prune(now_s);
+        let n = self.entries.len();
+        if n == 0 {
+            return LiveScoreSummary::default();
+        }
+        let mut n_delay = 0usize;
+        let mut n_cancel = 0usize;
+        let mut ae_sum = 0.0f64;
+        let mut brier15_sum = 0.0f64;
+        let mut cancel_brier_sum = 0.0f64;
+        let mut q90_hit_sum = 0usize;
+
+        for e in &self.entries {
+            let y_can = if e.actual_canceled { 1.0 } else { 0.0 };
+            let pc = e.pred_p_cancel.clamp(0.0, 1.0);
+            cancel_brier_sum += (pc - y_can) * (pc - y_can);
+            if e.actual_canceled {
+                n_cancel = n_cancel.saturating_add(1);
+            } else {
+                n_delay = n_delay.saturating_add(1);
+                ae_sum += (e.actual_delay_min - e.pred_expected_min).abs();
+                let y15 = if e.actual_delay_min > 15.0 { 1.0 } else { 0.0 };
+                let p15 = e.pred_p_gt15.clamp(0.0, 1.0);
+                brier15_sum += (p15 - y15) * (p15 - y15);
+                if e.actual_delay_min <= e.pred_p90 {
+                    q90_hit_sum = q90_hit_sum.saturating_add(1);
+                }
+            }
+        }
+
+        LiveScoreSummary {
+            n,
+            n_delay,
+            n_cancel,
+            mae_min: (n_delay > 0).then(|| ae_sum / (n_delay as f64)),
+            brier_gt15: (n_delay > 0).then(|| brier15_sum / (n_delay as f64)),
+            cancel_brier: Some(cancel_brier_sum / (n as f64)),
+            q90_coverage: (n_delay > 0).then(|| (q90_hit_sum as f64) / (n_delay as f64)),
+        }
+    }
 }
 
 #[derive(Default)]
 struct SettlementTracker {
-    timetable_epoch: u64,
     pending: HashMap<(JourneyUidV2, u32), PendingCandidate>,
+    pending_fifo: VecDeque<(JourneyUidV2, u32)>,
     settled_set: HashSet<(JourneyUidV2, u32)>,
     settled_ring: VecDeque<(JourneyUidV2, u32)>,
+    scores: LiveScoreWindow,
 }
 
 impl SettlementTracker {
-    fn sync_epoch(&mut self, timetable_epoch: u64) {
-        if self.timetable_epoch != timetable_epoch {
-            self.timetable_epoch = timetable_epoch;
-            self.pending.clear();
-            self.settled_set.clear();
-            self.settled_ring.clear();
+    /// Evicts expired pending entries (TTL 48h), and if still at capacity evicts the oldest entries.
+    fn evict_for_capacity(&mut self, now_s: i64, ttl_sec: i64) {
+        if self.pending.len() < MAX_PENDING_FORECASTS {
+            return;
+        }
+        // First pass: drop TTL-expired entries.
+        let expired: Vec<(JourneyUidV2, u32)> = self
+            .pending
+            .iter()
+            .filter(|(_, c)| {
+                now_s.saturating_sub(c.sched_arr_sec) > ttl_sec
+                    || now_s.saturating_sub(c.forecast_ts.get()) > ttl_sec
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            self.pending.remove(&k);
+        }
+        // Second pass: bound strictly by oldest FIFO insertions.
+        while self.pending.len() >= MAX_PENDING_FORECASTS {
+            let Some(oldest) = self.pending_fifo.pop_front() else {
+                break;
+            };
+            self.pending.remove(&oldest);
         }
     }
 
     fn record_forecasts(&mut self, timetable_epoch: u64, items: Vec<PendingCandidate>) {
-        self.sync_epoch(timetable_epoch);
-        for item in items {
+        for mut item in items {
+            let now_s = item.forecast_ts.get();
             // Only track candidates with scheduled arrival at least MIN_LEAD_SEC after forecast_ts.
-            if item.sched_arr_sec.saturating_sub(item.forecast_ts.get()) < MIN_LEAD_SEC {
+            if item.sched_arr_sec.saturating_sub(now_s) < MIN_LEAD_SEC {
                 continue;
             }
-            if !item.expected_delay_min.is_finite() {
+            if !item.expected_delay_min.is_finite()
+                || !item.p_cancel.is_finite()
+                || !item.p_gt15.is_finite()
+                || !item.p90.is_finite()
+            {
                 continue;
             }
+            item.tt_epoch = timetable_epoch;
             let key = (item.juid.clone(), item.seq);
             if self.settled_set.contains(&key) || self.pending.contains_key(&key) {
                 continue;
             }
-            if self.pending.len() >= MAX_PENDING_FORECASTS {
-                break;
-            }
+            self.evict_for_capacity(now_s, PENDING_TTL_SEC);
+            self.pending_fifo.push_back(key.clone());
             self.pending.insert(key, item);
         }
     }
@@ -1110,46 +1358,136 @@ impl SettlementTracker {
         }
     }
 
-    /// Emits causally settled `CalibRecord`s into `wal` strictly respecting
-    /// `SettledAt` (`hr <= cur_hour_epoch - 1`, `settle_lag >= 120s`,
-    /// `lead >= 1200s`, `is_canceled_ris < 0.5`). Returns `(emitted, latest_offset)`.
-    fn settle_due(
+    fn resolve_candidate_indices(
+        cand: &mut PendingCandidate,
+        timetable_epoch: u64,
+        tt: Option<&Timetable>,
+    ) -> bool {
+        if cand.tt_epoch == timetable_epoch {
+            return true;
+        }
+        let Some(tt) = tt else {
+            return false;
+        };
+        if cand.gtfs_trip_id.is_empty() {
+            return false;
+        }
+        let Ok(trip_id) = TripId::new(cand.gtfs_trip_id.as_str()) else {
+            return false;
+        };
+        let Some(new_tidx) = tt.trip_idx(&trip_id, cand.service_date) else {
+            return false;
+        };
+        let stop_times = tt.stop_times_of_trip(new_tidx);
+        let Some(new_pos) = stop_times.iter().position(|st| st.seq == cand.seq) else {
+            return false;
+        };
+        cand.tidx = new_tidx;
+        cand.pos = new_pos;
+        cand.tt_epoch = timetable_epoch;
+        true
+    }
+
+    /// Emits causally settled delay (`CalibRecord` via `SettledAt`) and cancellation
+    /// (`CancelCalibRecord` with `is_canceled_ris = 1.0` or `0.0`) records into `wal`,
+    /// updates the rolling 24h `LiveScoreWindow`, and **preserves** pending entries across
+    /// compatible GTFS timetable reloads. Returns `(emitted_delay, emitted_cancel, latest_offset)`.
+    fn settle_due_with_tt(
         &mut self,
         timetable_epoch: u64,
+        tt: Option<&Timetable>,
         overlay: &RtOverlay,
-        wal: &mut HourlyWal,
+        mut wal: Option<&mut HourlyWal>,
         clock: &dyn Clock,
-    ) -> (usize, Option<u64>) {
-        self.sync_epoch(timetable_epoch);
+    ) -> (usize, usize, Option<u64>) {
         let now = clock.now_epoch_sec();
+        let now_s = now.get();
         let cur_closed_max = now.floor_hour_epoch() - 1;
-        let max_stale_sec = (wal.retention_hours() as i64)
-            .saturating_mul(3600)
-            .max(6 * 3600);
+        let max_stale_sec = wal
+            .as_deref()
+            .map_or(PENDING_TTL_SEC, |w| {
+                (w.retention_hours() as i64).saturating_mul(3600)
+            })
+            .clamp(6 * 3600, PENDING_TTL_SEC);
 
         let keys: Vec<(JourneyUidV2, u32)> = self.pending.keys().cloned().collect();
-        let mut emitted = 0usize;
+        let mut emitted_delay = 0usize;
+        let mut emitted_cancel = 0usize;
         let mut latest_offset: Option<u64> = None;
 
         for key in keys {
-            let Some(cand) = self.pending.get(&key).cloned() else {
+            let Some(mut cand) = self.pending.get(&key).cloned() else {
                 continue;
             };
-            // Drop abandoned forecasts far past their scheduled arrival without RT observation.
-            if now.get().saturating_sub(cand.sched_arr_sec) > max_stale_sec {
+            // Drop abandoned forecasts past TTL without RT observation.
+            if now_s.saturating_sub(cand.sched_arr_sec) > max_stale_sec {
                 self.pending.remove(&key);
                 continue;
             }
+            if !Self::resolve_candidate_indices(&mut cand, timetable_epoch, tt) {
+                // Keep entry across reload if it might reappear or until TTL expires.
+                continue;
+            }
+            // Persist lazily remapped (tt_epoch, tidx, pos).
+            if let Some(slot) = self.pending.get_mut(&key) {
+                slot.tt_epoch = cand.tt_epoch;
+                slot.tidx = cand.tidx;
+                slot.pos = cand.pos;
+            }
+
             let trip_unavail = overlay
                 .trip_rt(cand.tidx)
                 .is_some_and(|t| t.state.is_unavailable());
             let ev_unavail = overlay.stop_event(cand.tidx, cand.pos).is_unavailable();
+
             if trip_unavail || ev_unavail {
-                // Never emit canceled/skipped stops (is_canceled_ris >= 0.5) into delay-residual WAL.
+                let event_ts = EpochSec::new(cand.sched_arr_sec);
+                let hour_epoch = event_ts.floor_hour_epoch();
+                if hour_epoch > cur_closed_max {
+                    continue;
+                }
+                if now_s.saturating_sub(event_ts.get()) < SETTLE_LAG_SEC {
+                    continue;
+                }
+                if event_ts.get().saturating_sub(cand.forecast_ts.get()) < MIN_LEAD_SEC {
+                    self.pending.remove(&key);
+                    continue;
+                }
+                if let Some(w) = wal.as_deref_mut()
+                    && let Ok((_, crec)) = CancelCalibRecord::new_checked(
+                        hour_epoch,
+                        event_ts,
+                        cand.forecast_ts,
+                        cand.feed_id,
+                        cand.p_cancel.clamp(0.0, 1.0),
+                        1.0,
+                        clock,
+                    )
+                {
+                    match w.append_cancel(&crec, clock) {
+                        Ok(_) => emitted_cancel = emitted_cancel.saturating_add(1),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "causal cancel HourlyWal append skipped")
+                        }
+                    }
+                }
+                self.scores.push(
+                    ScoredEntry {
+                        event_ts: event_ts.get(),
+                        actual_canceled: true,
+                        actual_delay_min: 0.0,
+                        pred_expected_min: cand.expected_delay_min,
+                        pred_p_gt15: cand.p_gt15,
+                        pred_p_cancel: cand.p_cancel,
+                        pred_p90: cand.p90,
+                    },
+                    now_s,
+                );
                 self.pending.remove(&key);
                 self.mark_settled(key);
                 continue;
             }
+
             let Some(actual_delay_sec) = overlay
                 .arr_delay_sec(cand.tidx, cand.pos)
                 .or_else(|| overlay.dep_delay_sec(cand.tidx, cand.pos))
@@ -1164,7 +1502,7 @@ impl SettlementTracker {
             if hour_epoch > cur_closed_max {
                 continue;
             }
-            if now.get().saturating_sub(event_ts.get()) < SETTLE_LAG_SEC {
+            if now_s.saturating_sub(event_ts.get()) < SETTLE_LAG_SEC {
                 continue;
             }
             if event_ts.get().saturating_sub(cand.forecast_ts.get()) < MIN_LEAD_SEC {
@@ -1179,45 +1517,159 @@ impl SettlementTracker {
                     Ok(w) => w,
                     Err(_) => continue,
                 };
-            let residual = (f64::from(actual_delay_sec) / 60.0) - cand.expected_delay_min;
+            let actual_delay_min = f64::from(actual_delay_sec) / 60.0;
+            let residual = actual_delay_min - cand.expected_delay_min;
             if !residual.is_finite() {
                 self.pending.remove(&key);
                 continue;
             }
-            let rec = match CalibRecord::from_settled(
-                &witness,
-                event_ts,
-                cand.forecast_ts,
-                cand.feed_id,
-                obs_w,
-                0.0,
-                residual,
-            ) {
-                Ok(r) => r,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to construct CalibRecord");
-                    self.pending.remove(&key);
-                    continue;
+            if let Some(w) = wal.as_deref_mut() {
+                let rec = match CalibRecord::from_settled(
+                    &witness,
+                    event_ts,
+                    cand.forecast_ts,
+                    cand.feed_id,
+                    obs_w,
+                    0.0,
+                    residual,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to construct CalibRecord");
+                        self.pending.remove(&key);
+                        continue;
+                    }
+                };
+                match w.append(&rec, clock) {
+                    Ok(offset) => {
+                        latest_offset = Some(offset);
+                        emitted_delay = emitted_delay.saturating_add(1);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "causal HourlyWal append skipped");
+                        self.pending.remove(&key);
+                        continue;
+                    }
                 }
-            };
-            match wal.append(&rec, clock) {
-                Ok(offset) => {
-                    latest_offset = Some(offset);
-                    emitted = emitted.saturating_add(1);
-                    self.pending.remove(&key);
-                    self.mark_settled(key);
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "causal HourlyWal append skipped");
-                    self.pending.remove(&key);
+                if let Ok((_, crec)) = CancelCalibRecord::new_checked(
+                    hour_epoch,
+                    event_ts,
+                    cand.forecast_ts,
+                    cand.feed_id,
+                    cand.p_cancel.clamp(0.0, 1.0),
+                    0.0,
+                    clock,
+                ) {
+                    match w.append_cancel(&crec, clock) {
+                        Ok(_) => emitted_cancel = emitted_cancel.saturating_add(1),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "causal cancel HourlyWal append skipped")
+                        }
+                    }
                 }
             }
+            self.scores.push(
+                ScoredEntry {
+                    event_ts: event_ts.get(),
+                    actual_canceled: false,
+                    actual_delay_min,
+                    pred_expected_min: cand.expected_delay_min,
+                    pred_p_gt15: cand.p_gt15,
+                    pred_p_cancel: cand.p_cancel,
+                    pred_p90: cand.p90,
+                },
+                now_s,
+            );
+            self.pending.remove(&key);
+            self.mark_settled(key);
         }
-        (emitted, latest_offset)
+        (emitted_delay, emitted_cancel, latest_offset)
+    }
+
+    #[cfg(test)]
+    fn settle_due(
+        &mut self,
+        timetable_epoch: u64,
+        overlay: &RtOverlay,
+        wal: &mut HourlyWal,
+        clock: &dyn Clock,
+    ) -> (usize, Option<u64>) {
+        let (emitted_delay, _emitted_cancel, off) =
+            self.settle_due_with_tt(timetable_epoch, None, overlay, Some(wal), clock);
+        (emitted_delay, off)
+    }
+
+    fn score_summary(&mut self, now_s: i64) -> LiveScoreSummary {
+        self.scores.summary(now_s)
     }
 }
 
+/// Loads `calendar_ferien_de.json` and logs a loud `WARN` if the maximum date in
+/// the calendar is less than 180 days in the future.
+fn load_holiday_calendar(path: &Path, now: EpochSec) -> Option<Arc<HolidayCalendar>> {
+    let cal = match HolidayCalendar::from_file(path) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "failed to load calendar_ferien_de.json; calendar holiday features will stay masked");
+            return None;
+        }
+    };
+    let mut max_date: Option<NaiveDate> = None;
+    let parse_upd = |s: &str, cur: &mut Option<NaiveDate>| {
+        if let Ok(d) = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+            && cur.is_none_or(|m| d > m)
+        {
+            *cur = Some(d);
+        }
+    };
+    for s in &cal.national_holidays {
+        parse_upd(s, &mut max_date);
+    }
+    for s in cal.state_holidays.keys() {
+        parse_upd(s, &mut max_date);
+    }
+    for s in &cal.bridge_days {
+        parse_upd(s, &mut max_date);
+    }
+    for rngs in cal.ferien_ranges.values() {
+        for (_, end) in rngs {
+            parse_upd(end, &mut max_date);
+        }
+    }
+    if let (Some(max_d), Some(now_dt)) = (
+        max_date,
+        chrono::DateTime::from_timestamp(now.get(), 0).map(|dt| dt.date_naive()),
+    ) {
+        let days_left = (max_d - now_dt).num_days();
+        if days_left < CALENDAR_HORIZON_WARN_DAYS {
+            tracing::warn!(
+                path = %path.display(),
+                max_date = %max_d,
+                days_remaining = days_left,
+                "calendar_ferien_de.json expires in < 180 days; refresh holiday & Schulferien table"
+            );
+        } else {
+            tracing::info!(
+                path = %path.display(),
+                version = %cal.version,
+                max_date = %max_d,
+                days_remaining = days_left,
+                "loaded German holiday/Schulferien calendar"
+            );
+        }
+    }
+    Some(Arc::new(cal))
+}
+
 // --- ControlPlane lifecycle ---
+
+/// Shared runtime metrics published by the control-plane worker (ready for Prometheus/World glue).
+#[derive(Default)]
+struct SharedControlMetrics {
+    calib: CalibrationMetrics,
+    scores: LiveScoreSummary,
+    features: LiveFeatureMetrics,
+}
 
 /// Active control-plane runtime handles (joined/flushed on graceful shutdown).
 pub struct ControlPlane {
@@ -1226,14 +1678,17 @@ pub struct ControlPlane {
     worker: Mutex<Option<JoinHandle<()>>>,
     wal: Arc<Mutex<Option<HourlyWal>>>,
     bronze: Option<Arc<BronzeObserver>>,
+    metrics: Arc<Mutex<SharedControlMetrics>>,
 }
 
 impl ControlPlane {
     /// Starts control-plane subsystems: verifies/loads `.rtrm` v2 bundles,
-    /// parses embedded `"scaler"` metadata, registers `ModelReloader` +
+    /// rejects unsupported LightGBM-prior bundles, parses embedded `"scaler"`
+    /// metadata + `calendar_ferien_de.json`, registers `ModelReloader` +
     /// `WorldUpdateObserver`, spawns the dedicated single-flight inference
-    /// thread (with isolated `ml_threads`), opens optional `HourlyWal`, and
-    /// spawns optional Bronze `zstd` archiver with retention pruning.
+    /// thread (with isolated `ml_threads`), opens optional `HourlyWal` (with
+    /// online recalibrator replay), and spawns optional Bronze `zstd` archiver
+    /// with retention pruning.
     pub fn start(state: Arc<AppState>, cfg: ControlConfig) -> Result<Self, String> {
         if !(MIN_RETENTION_HOURS..=MAX_RETENTION_HOURS).contains(&cfg.wal_retention_hours) {
             return Err(format!(
@@ -1259,6 +1714,9 @@ impl ControlPlane {
                     Err(err) => {
                         tracing::error!(error = %err, "champion .rtrm v2 load failed; marking model_checksum_failed");
                         state.world.set_model_checksum_failed(true);
+                        if err.contains("LightGBM prior") {
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -1285,6 +1743,9 @@ impl ControlPlane {
                     Err(err) => {
                         tracing::error!(error = %err, "challenger .rtrm v2 load failed; marking model_checksum_failed");
                         state.world.set_model_checksum_failed(true);
+                        if err.contains("LightGBM prior") {
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -1305,6 +1766,8 @@ impl ControlPlane {
                 tracing::info!(
                     segments_loaded = stats.segments_loaded,
                     records_loaded = stats.records_loaded,
+                    cancel_segments_loaded = stats.cancel_segments_loaded,
+                    cancel_records_loaded = stats.cancel_records_loaded,
                     last_offset = stats.last_offset,
                     "HourlyWal opened"
                 );
@@ -1313,6 +1776,11 @@ impl ControlPlane {
             None => None,
         };
         let wal = Arc::new(Mutex::new(wal));
+
+        let calendar = cfg
+            .calendar_json
+            .as_deref()
+            .and_then(|p| load_holiday_calendar(p, state.now()));
 
         let bronze = match cfg.archive_dir.clone() {
             Some(dir) => Some(BronzeObserver::spawn_with_retention(
@@ -1325,6 +1793,7 @@ impl ControlPlane {
 
         let slots = Arc::new(Mutex::new(initial_slots));
         let signal = Arc::new(WorkerSignal::new());
+        let metrics = Arc::new(Mutex::new(SharedControlMetrics::default()));
         let has_model_cfg = cfg.rtrm_bundle.is_some() && cfg.rtrm_pubkey.is_some();
         if has_model_cfg {
             state.set_model_reloader(Arc::new(ReloaderImpl {
@@ -1340,10 +1809,25 @@ impl ControlPlane {
         let worker_slots = Arc::clone(&slots);
         let worker_signal = Arc::clone(&signal);
         let worker_wal = Arc::clone(&wal);
+        let worker_metrics = Arc::clone(&metrics);
+        let worker_params = LiveInferParams {
+            lookahead_sec: cfg.live_lookahead_secs.max(60),
+            max_stops_per_trip: cfg.live_max_stops_per_trip.max(1),
+            max_batches: cfg.live_max_batches.max(1),
+            calendar,
+            enable_recalibrator: cfg.enable_recalibrator,
+        };
         let worker = std::thread::Builder::new()
             .name("rtr-ml-worker".to_string())
             .spawn(move || {
-                run_inference_worker(worker_state, worker_slots, worker_signal, worker_wal);
+                run_inference_worker(
+                    worker_state,
+                    worker_slots,
+                    worker_signal,
+                    worker_wal,
+                    worker_metrics,
+                    worker_params,
+                );
             })
             .map_err(|e| format!("failed to spawn ML inference worker: {e}"))?;
 
@@ -1363,7 +1847,35 @@ impl ControlPlane {
             worker: Mutex::new(Some(worker)),
             wal,
             bronze,
+            metrics,
         })
+    }
+
+    /// Returns the latest online recalibration metrics snapshot.
+    #[allow(dead_code)]
+    pub fn calib_metrics(&self) -> CalibrationMetrics {
+        self.metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .calib
+    }
+
+    /// Returns the latest rolling 24h live scoring metrics snapshot.
+    #[allow(dead_code)]
+    pub fn live_score_summary(&self) -> LiveScoreSummary {
+        self.metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .scores
+    }
+
+    /// Returns the latest live feature completeness metrics snapshot.
+    #[allow(dead_code)]
+    pub fn live_feature_metrics(&self) -> LiveFeatureMetrics {
+        self.metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .features
     }
 
     /// Optional [`RtFrameObserver`] handle to pass into `run_refresh_loop_with_observer`.
@@ -1444,6 +1956,27 @@ fn encode_hex(bytes: &[u8]) -> String {
     s
 }
 
+#[derive(Clone)]
+struct LiveInferParams {
+    lookahead_sec: i64,
+    max_stops_per_trip: usize,
+    max_batches: usize,
+    calendar: Option<Arc<HolidayCalendar>>,
+    enable_recalibrator: bool,
+}
+
+impl Default for LiveInferParams {
+    fn default() -> Self {
+        Self {
+            lookahead_sec: DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC,
+            max_stops_per_trip: DEFAULT_LIVE_MAX_STOPS_PER_TRIP,
+            max_batches: DEFAULT_LIVE_MAX_BATCHES,
+            calendar: None,
+            enable_recalibrator: true,
+        }
+    }
+}
+
 fn load_engine_from_paths(
     bundle_path: &Path,
     pubkey_path: &Path,
@@ -1453,6 +1986,8 @@ fn load_engine_from_paths(
     let vk = parse_verifying_key(&key_bytes).map_err(|e| e.to_string())?;
     let bundle_bytes = read_bounded(bundle_path, MAX_BUNDLE_FILE_BYTES, "rtrm bundle")?;
     let bundle = load_rtrm_v2(&bundle_bytes, &vk, None, None).map_err(|e| e.to_string())?;
+    let manifest_bytes = read_manifest_slice(&bundle_bytes)?;
+    validate_no_prior_required(manifest_bytes, &bundle.weights.spec)?;
     let scaler = match read_embedded_scaler_from_bundle_bytes(&bundle_bytes, &bundle.weights.spec) {
         Ok(s) => s.map(Arc::new),
         Err(err) => {
@@ -1471,13 +2006,78 @@ fn load_engine_from_paths(
     })
 }
 
+fn refit_recalibrators(
+    delay_recal: &mut CausalRecalibrator,
+    cancel_recal: &mut CancelCalibrator,
+    wal: &HourlyWal,
+    clock: &dyn Clock,
+    rt_frozen: bool,
+) -> CalibrationMetrics {
+    delay_recal.set_frozen(rt_frozen);
+    cancel_recal.set_frozen(rt_frozen);
+    let delay_n = if rt_frozen {
+        delay_recal.total_samples()
+    } else {
+        delay_recal.fit_from_wal(wal, clock)
+    };
+    let cancel_n = if rt_frozen {
+        cancel_recal.total_samples()
+    } else {
+        cancel_recal.fit_from_wal(wal, clock)
+    };
+    let cm = CalibrationMetrics {
+        delay_offset_min: delay_recal.summary_offset(),
+        cancel_delta_logit: cancel_recal.global_delta_logit(),
+        settled_n: delay_n,
+        cancel_settled_n: cancel_n,
+        frozen: rt_frozen,
+    };
+    tracing::info!(
+        offset_min = cm.delay_offset_min,
+        cancel_delta_logit = cm.cancel_delta_logit,
+        settled_n = cm.settled_n,
+        cancel_settled_n = cm.cancel_settled_n,
+        frozen = cm.frozen,
+        "online recalibrator state updated"
+    );
+    cm
+}
+
 fn run_inference_worker(
     state: Arc<AppState>,
     slots: Arc<Mutex<EngineSlots>>,
     signal: Arc<WorkerSignal>,
     wal: Arc<Mutex<Option<HourlyWal>>>,
+    metrics: Arc<Mutex<SharedControlMetrics>>,
+    params: LiveInferParams,
 ) {
     let mut tracker = SettlementTracker::default();
+    let mut delay_recal =
+        CausalRecalibrator::new_guarded(RECALIB_TAU_EFF, DEFAULT_MIN_RECALIB_SAMPLES);
+    let mut cancel_recal = CancelCalibrator::new(RECALIB_TAU_EFF, DEFAULT_MIN_RECALIB_SAMPLES);
+    let mut last_refit_hour: Option<i64> = None;
+    let mut hub_topo_cache: Option<HubTopologyCache> = None;
+    let mut rt_history = RtHistoryState::default();
+
+    // Replay retained WAL segments on startup so online calibration survives restarts.
+    if params.enable_recalibrator {
+        let now = state.now();
+        let rt_frozen =
+            state.world.health().snapshot(now).degraded_reason == DegradedReason::RtFrozen;
+        let guard = wal.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref w) = *guard {
+            let cm = refit_recalibrators(
+                &mut delay_recal,
+                &mut cancel_recal,
+                w,
+                &*state.clock,
+                rt_frozen,
+            );
+            last_refit_hour = Some(now.floor_hour_epoch());
+            metrics.lock().unwrap_or_else(PoisonError::into_inner).calib = cm;
+        }
+    }
+
     while let Some(mut ran_gen) = signal.wait_for_work() {
         loop {
             if signal.shutdown.load(Ordering::SeqCst) {
@@ -1490,24 +2090,89 @@ fn run_inference_worker(
             if let Ok(world_snap) = state.world.snapshot() {
                 let tt_epoch = state.world.epoch();
                 let now = state.now();
-                // Settle any matured forecast residuals into HourlyWal on every world update.
+                let cur_hour = now.floor_hour_epoch();
+                let rt_frozen =
+                    state.world.health().snapshot(now).degraded_reason == DegradedReason::RtFrozen;
+
+                // Refresh timetable-epoch-scoped caches lazily.
+                if hub_topo_cache
+                    .as_ref()
+                    .is_none_or(|c| c.tt_epoch != tt_epoch)
+                {
+                    hub_topo_cache = Some(HubTopologyCache::build(tt_epoch, &world_snap.timetable));
+                }
+                rt_history.update(tt_epoch, &world_snap.timetable, &world_snap.overlay, now);
+
+                // Settle matured delay + cancel outcomes into HourlyWal and rolling 24h LiveScoreWindow.
                 {
                     let mut wal_guard = wal.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(ref mut w) = *wal_guard {
-                        let (emitted, offset) =
-                            tracker.settle_due(tt_epoch, &world_snap.overlay, w, &*state.clock);
-                        if let Some(off) = offset {
-                            state.world.set_calib_wal_offset(off);
-                            tracing::info!(
-                                emitted,
-                                wal_offset = off,
-                                "settled causal residuals into HourlyWal"
+                    let (emitted_delay, emitted_cancel, offset) = tracker.settle_due_with_tt(
+                        tt_epoch,
+                        Some(&world_snap.timetable),
+                        &world_snap.overlay,
+                        wal_guard.as_mut(),
+                        &*state.clock,
+                    );
+                    if let Some(off) = offset {
+                        state.world.set_calib_wal_offset(off);
+                    }
+                    if emitted_delay > 0 || emitted_cancel > 0 {
+                        tracing::info!(
+                            emitted_delay,
+                            emitted_cancel,
+                            wal_offset = offset,
+                            "settled causal delay/cancel outcomes"
+                        );
+                    }
+                    // Hourly refit when a new WAL hour bucket closes (freeze if RT is degraded).
+                    if params.enable_recalibrator
+                        && let Some(ref w) = *wal_guard
+                    {
+                        delay_recal.set_frozen(rt_frozen);
+                        cancel_recal.set_frozen(rt_frozen);
+                        let should_refit = last_refit_hour.is_none_or(|h| cur_hour > h);
+                        if should_refit && !rt_frozen {
+                            let cm = refit_recalibrators(
+                                &mut delay_recal,
+                                &mut cancel_recal,
+                                w,
+                                &*state.clock,
+                                false,
                             );
+                            last_refit_hour = Some(cur_hour);
+                            metrics.lock().unwrap_or_else(PoisonError::into_inner).calib = cm;
+                        } else if rt_frozen {
+                            metrics
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .calib
+                                .frozen = true;
                         }
                     }
                 }
+                let score_summary = tracker.score_summary(now.get());
+                metrics
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .scores = score_summary;
+
+                let active_recal = if params.enable_recalibrator && !rt_frozen {
+                    Some((&delay_recal, &cancel_recal))
+                } else {
+                    None
+                };
+
                 if let Some(ref c) = champ {
-                    match infer_snapshot(&world_snap.timetable, &world_snap.overlay, c, now) {
+                    match infer_snapshot_with_context(
+                        &world_snap.timetable,
+                        &world_snap.overlay,
+                        c,
+                        now,
+                        &params,
+                        hub_topo_cache.as_ref(),
+                        Some(&rt_history),
+                        active_recal,
+                    ) {
                         Ok(Some((source, stats, candidates))) => {
                             let gen_id = state.world.next_forecast_generation();
                             state.world.set_forecast(ForecastSnapshot::new(
@@ -1516,9 +2181,15 @@ fn run_inference_worker(
                                 "champion",
                                 Arc::new(source),
                             ));
-                            if wal.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
-                                tracker.record_forecasts(tt_epoch, candidates);
-                            }
+                            tracker.record_forecasts(tt_epoch, candidates);
+                            metrics
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .features = LiveFeatureMetrics {
+                                imputation_ratio: stats.imputation_ratio,
+                                owner_unk_ratio: stats.owner_unk_ratio,
+                                n_nodes: stats.n_nodes,
+                            };
                             tracing::info!(
                                 role = "champion",
                                 n_nodes = stats.n_nodes,
@@ -1527,6 +2198,13 @@ fn run_inference_worker(
                                 n_edges = stats.n_edges,
                                 n_batches = stats.n_batches,
                                 elapsed_ms = stats.elapsed_ms,
+                                imputation_ratio = stats.imputation_ratio,
+                                owner_unk_ratio = stats.owner_unk_ratio,
+                                scored_n = score_summary.n,
+                                mae_min = score_summary.mae_min,
+                                brier_gt15 = score_summary.brier_gt15,
+                                cancel_brier = score_summary.cancel_brier,
+                                q90_coverage = score_summary.q90_coverage,
                                 gen = gen_id,
                                 "forecast snapshot published"
                             );
@@ -1548,7 +2226,16 @@ fn run_inference_worker(
                     }
                 }
                 if let Some(ref ch) = chall {
-                    match infer_snapshot(&world_snap.timetable, &world_snap.overlay, ch, now) {
+                    match infer_snapshot_with_context(
+                        &world_snap.timetable,
+                        &world_snap.overlay,
+                        ch,
+                        now,
+                        &params,
+                        hub_topo_cache.as_ref(),
+                        Some(&rt_history),
+                        active_recal,
+                    ) {
                         Ok(Some((source, stats, _))) => {
                             let gen_id = state.world.next_forecast_generation();
                             state
@@ -1567,6 +2254,8 @@ fn run_inference_worker(
                                 n_edges = stats.n_edges,
                                 n_batches = stats.n_batches,
                                 elapsed_ms = stats.elapsed_ms,
+                                imputation_ratio = stats.imputation_ratio,
+                                owner_unk_ratio = stats.owner_unk_ratio,
                                 gen = gen_id,
                                 "forecast snapshot published"
                             );
@@ -1602,6 +2291,8 @@ struct NodeMeta {
     seq: u32,
     tidx: TripIdx,
     pos: usize,
+    gtfs_trip_id: String,
+    service_date: NaiveDate,
     feed_id: u32,
     sched_arr_sec: i64,
     obs_upstream_weight: f32,
@@ -1625,6 +2316,191 @@ struct OwnedRtrmInputs {
     floor_bias: Vec<f32>,
     prior_vec: Option<Vec<f32>>,
     node_meta: Vec<NodeMeta>,
+    present_num_cells: usize,
+    total_num_cells: usize,
+    owner_unk_count: usize,
+    owner_total_count: usize,
+}
+
+/// Parses the leading ASCII integer track number from a platform string (e.g. `"12 A-C"` -> `12`).
+fn parse_track_number(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    let digit_end = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end == 0 {
+        return None;
+    }
+    trimmed.get(0..digit_end)?.parse::<i32>().ok()
+}
+
+/// Extracts a normalized operator/agency string for `owner_vocab` and `owner_cancel_rate_3h`.
+fn line_owner_key(line: &rtr_serve::rtr_timetable::Line) -> Option<&str> {
+    if let Some(ref ag) = line.agency {
+        let s = ag.as_str().trim();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    if let Some(ref op) = line.operator_uid {
+        let raw = op.as_str().trim();
+        let after = raw.rsplit(':').next().unwrap_or(raw).trim();
+        if !after.is_empty() {
+            return Some(after);
+        }
+    }
+    None
+}
+
+/// Per-`Timetable`-epoch cached static hub topology (`hub_in_deg`, `hub_out_deg`, `hub_has_sbahn_and_fv`).
+#[derive(Debug, Clone)]
+struct HubTopology {
+    in_deg: u32,
+    out_deg: u32,
+    has_sbahn_and_fv: bool,
+}
+
+struct HubTopologyCache {
+    tt_epoch: u64,
+    by_cluster: HashMap<ClusterIdx, HubTopology>,
+}
+
+impl HubTopologyCache {
+    fn build(tt_epoch: u64, tt: &Timetable) -> Self {
+        let mut in_nbrs: HashMap<ClusterIdx, HashSet<ClusterIdx>> = HashMap::new();
+        let mut out_nbrs: HashMap<ClusterIdx, HashSet<ClusterIdx>> = HashMap::new();
+        let mut flags: HashMap<ClusterIdx, (bool, bool)> = HashMap::new(); // (has_sbahn, has_fv)
+
+        for route in tt.routes() {
+            let line_opt = tt.line(route.line);
+            let is_sbahn = line_opt.is_some_and(|l| l.service_class.eq_ignore_ascii_case("S"));
+            let is_fv = line_opt.is_some_and(|l| l.is_long_distance);
+            let mut prev_cluster: Option<ClusterIdx> = None;
+            for &sidx in &route.stops {
+                let Some(cidx) = tt.cluster_of(sidx) else {
+                    continue;
+                };
+                let f = flags.entry(cidx).or_insert((false, false));
+                f.0 |= is_sbahn;
+                f.1 |= is_fv;
+                if let Some(prev) = prev_cluster
+                    && prev != cidx
+                {
+                    out_nbrs.entry(prev).or_default().insert(cidx);
+                    in_nbrs.entry(cidx).or_default().insert(prev);
+                }
+                prev_cluster = Some(cidx);
+            }
+        }
+
+        let mut by_cluster = HashMap::with_capacity(flags.len());
+        for (cidx, (has_sbahn, has_fv)) in flags {
+            let in_deg = in_nbrs
+                .get(&cidx)
+                .map_or(0, |s| u32::try_from(s.len()).unwrap_or(u32::MAX));
+            let out_deg = out_nbrs
+                .get(&cidx)
+                .map_or(0, |s| u32::try_from(s.len()).unwrap_or(u32::MAX));
+            by_cluster.insert(
+                cidx,
+                HubTopology {
+                    in_deg,
+                    out_deg,
+                    has_sbahn_and_fv: has_sbahn && has_fv,
+                },
+            );
+        }
+        Self {
+            tt_epoch,
+            by_cluster,
+        }
+    }
+
+    fn get(&self, cluster: ClusterIdx) -> Option<&HubTopology> {
+        self.by_cluster.get(&cluster)
+    }
+}
+
+/// Lightweight in-process RT delta tracker across consecutive polls (bounded & epoch-scoped).
+#[derive(Debug, Clone, Copy)]
+struct RtStopObs {
+    last_d_ris_min: f64,
+    last_change_ts: i64,
+    update_count: u32,
+    vel_per_h: Option<f64>,
+    last_seen_gen: u64,
+}
+
+#[derive(Default)]
+struct RtHistoryState {
+    tt_epoch: u64,
+    poll_gen: u64,
+    stops: HashMap<(TripIdx, u32), RtStopObs>,
+}
+
+impl RtHistoryState {
+    fn update(&mut self, tt_epoch: u64, tt: &Timetable, overlay: &RtOverlay, now: EpochSec) {
+        if self.tt_epoch != tt_epoch {
+            self.tt_epoch = tt_epoch;
+            self.poll_gen = 0;
+            self.stops.clear();
+        }
+        self.poll_gen = self.poll_gen.wrapping_add(1);
+        let cur_gen = self.poll_gen;
+        let now_s = now.get();
+
+        for (&tidx, tr) in &overlay.trips {
+            if tr.state.is_unavailable() {
+                continue;
+            }
+            let stop_times = tt.stop_times_of_trip(tidx);
+            for (pos, st) in stop_times.iter().enumerate() {
+                let ev = tr.event_at(pos);
+                if ev.is_unavailable() {
+                    continue;
+                }
+                let Some(d_sec) = ev.arr_delay_sec.or(ev.dep_delay_sec).or(tr.trip_delay_sec)
+                else {
+                    continue;
+                };
+                let d_min = f64::from(d_sec) / 60.0;
+                if !d_min.is_finite() {
+                    continue;
+                }
+                let obs_ts = tr.update_ts.map_or(now_s, EpochSec::get).min(now_s);
+                let key = (tidx, st.seq);
+                if let Some(prev) = self.stops.get_mut(&key) {
+                    prev.last_seen_gen = cur_gen;
+                    if (d_min - prev.last_d_ris_min).abs() > 1e-3 {
+                        let dt_sec = now_s.saturating_sub(prev.last_change_ts);
+                        if dt_sec >= 10 {
+                            let dt_h = (dt_sec as f64) / 3600.0;
+                            prev.vel_per_h =
+                                Some(((d_min - prev.last_d_ris_min) / dt_h).clamp(-120.0, 120.0));
+                        }
+                        prev.last_d_ris_min = d_min;
+                        prev.last_change_ts = obs_ts;
+                        prev.update_count = prev.update_count.saturating_add(1);
+                    }
+                } else if self.stops.len() < MAX_RT_HISTORY_ENTRIES {
+                    self.stops.insert(
+                        key,
+                        RtStopObs {
+                            last_d_ris_min: d_min,
+                            last_change_ts: obs_ts,
+                            update_count: 1,
+                            vel_per_h: None,
+                            last_seen_gen: cur_gen,
+                        },
+                    );
+                }
+            }
+        }
+        // Prune stops whose trips left the active RT overlay.
+        self.stops.retain(|_, obs| obs.last_seen_gen == cur_gen);
+    }
+
+    fn obs_for(&self, tidx: TripIdx, seq: u32) -> Option<RtStopObs> {
+        self.stops.get(&(tidx, seq)).copied()
+    }
 }
 
 fn compute_trip_juid(tt: &Timetable, trip_idx: TripIdx) -> Option<JourneyUidV2> {
@@ -1737,22 +2613,32 @@ fn bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 struct LiveNetworkStats {
     hub_15m: HashMap<ClusterIdx, (u32, u32)>,
     hub_60m: HashMap<ClusterIdx, (u32, u32, u32)>, // (late, cancel, total)
-    line_60m: HashMap<LineIdx, (u32, u32)>,        // (cancel, total)
-    corridor_60m: HashMap<RouteIdx, (u32, u32)>,   // (late, total)
+    hub_180m: HashMap<ClusterIdx, (u32, u32)>,     // (late, total)
+    hub_p90_60m: HashMap<ClusterIdx, f32>,
+    line_60m: HashMap<LineIdx, (u32, u32)>, // (cancel, total)
+    corridor_60m: HashMap<RouteIdx, (u32, u32)>, // (late, total)
+    owner_cancel_3h: HashMap<String, (u32, u32)>, // (cancel, total)
+    fv_disrupted_clusters: HashSet<ClusterIdx>,
 }
 
 impl LiveNetworkStats {
     /// One linear causal pass over `overlay.trips` counting events with `eff_dep <= now`.
     fn compute(tt: &Timetable, overlay: &RtOverlay, now: EpochSec) -> Self {
         let mut stats = Self::default();
+        let mut hub_delays_60m: HashMap<ClusterIdx, Vec<f32>> = HashMap::new();
         let now_s = now.get();
         let win_15 = now_s.saturating_sub(900);
         let win_60 = now_s.saturating_sub(3600);
+        let win_75 = now_s.saturating_sub(4500);
+        let win_180 = now_s.saturating_sub(10_800);
 
         for (&tidx, tr) in &overlay.trips {
             let Some(trip) = tt.trip(tidx) else {
                 continue;
             };
+            let line_opt = tt.line(trip.line);
+            let is_fv = line_opt.is_some_and(|l| l.is_long_distance);
+            let owner_norm = line_opt.and_then(line_owner_key).map(normalize_token);
             let stops = tt.stops_of_trip(tidx);
             let stop_times = tt.stop_times_of_trip(tidx);
             let trip_cancelled = tr.state.is_unavailable();
@@ -1769,38 +2655,84 @@ impl LiveNetworkStats {
                     .dep
                     .get()
                     .saturating_add(i64::from(delay_opt.unwrap_or(0)));
-                if eff_dep > now_s || eff_dep < win_60 {
+                if eff_dep > now_s || eff_dep < win_180 {
                     continue;
                 }
                 let is_late = delay_opt.is_some_and(|d| d >= LATE_THRESHOLD_SEC);
-                if let Some(cluster) = tt.cluster_of(sidx) {
-                    let h60 = stats.hub_60m.entry(cluster).or_insert((0, 0, 0));
-                    h60.2 = h60.2.saturating_add(1);
+                if let Some(ref ok) = owner_norm {
+                    let oc = stats.owner_cancel_3h.entry(ok.clone()).or_insert((0, 0));
+                    oc.1 = oc.1.saturating_add(1);
                     if is_can {
-                        h60.1 = h60.1.saturating_add(1);
-                    } else if is_late {
-                        h60.0 = h60.0.saturating_add(1);
+                        oc.0 = oc.0.saturating_add(1);
                     }
-                    if eff_dep >= win_15 && !is_can {
-                        let h15 = stats.hub_15m.entry(cluster).or_insert((0, 0));
-                        h15.1 = h15.1.saturating_add(1);
+                }
+                if let Some(cluster) = tt.cluster_of(sidx) {
+                    if !is_can {
+                        let h180 = stats.hub_180m.entry(cluster).or_insert((0, 0));
+                        h180.1 = h180.1.saturating_add(1);
                         if is_late {
-                            h15.0 = h15.0.saturating_add(1);
+                            h180.0 = h180.0.saturating_add(1);
+                        }
+                    }
+                    if is_fv
+                        && eff_dep >= win_75
+                        && (is_can || delay_opt.is_some_and(|d| d >= 1800))
+                    {
+                        stats.fv_disrupted_clusters.insert(cluster);
+                    }
+                    if eff_dep >= win_60 {
+                        let h60 = stats.hub_60m.entry(cluster).or_insert((0, 0, 0));
+                        h60.2 = h60.2.saturating_add(1);
+                        if is_can {
+                            h60.1 = h60.1.saturating_add(1);
+                        } else {
+                            if is_late {
+                                h60.0 = h60.0.saturating_add(1);
+                            }
+                            if let Some(d) = delay_opt {
+                                let d_min =
+                                    (f32::from(i16::try_from(d.clamp(-900, 14_400)).unwrap_or(0)))
+                                        / 60.0;
+                                let vec = hub_delays_60m.entry(cluster).or_default();
+                                if vec.len() < 256 {
+                                    vec.push(d_min);
+                                }
+                            }
+                        }
+                        if eff_dep >= win_15 && !is_can {
+                            let h15 = stats.hub_15m.entry(cluster).or_insert((0, 0));
+                            h15.1 = h15.1.saturating_add(1);
+                            if is_late {
+                                h15.0 = h15.0.saturating_add(1);
+                            }
                         }
                     }
                 }
-                let l60 = stats.line_60m.entry(trip.line).or_insert((0, 0));
-                l60.1 = l60.1.saturating_add(1);
-                if is_can {
-                    l60.0 = l60.0.saturating_add(1);
-                }
-                if !is_can {
-                    let c60 = stats.corridor_60m.entry(trip.route).or_insert((0, 0));
-                    c60.1 = c60.1.saturating_add(1);
-                    if is_late {
-                        c60.0 = c60.0.saturating_add(1);
+                if eff_dep >= win_60 {
+                    let l60 = stats.line_60m.entry(trip.line).or_insert((0, 0));
+                    l60.1 = l60.1.saturating_add(1);
+                    if is_can {
+                        l60.0 = l60.0.saturating_add(1);
+                    }
+                    if !is_can {
+                        let c60 = stats.corridor_60m.entry(trip.route).or_insert((0, 0));
+                        c60.1 = c60.1.saturating_add(1);
+                        if is_late {
+                            c60.0 = c60.0.saturating_add(1);
+                        }
                     }
                 }
+            }
+        }
+        // Compute p90 delay per active cluster once in O(samples log samples).
+        for (cluster, mut vals) in hub_delays_60m {
+            if vals.is_empty() {
+                continue;
+            }
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((vals.len().saturating_sub(1)) as f64 * 0.90).round() as usize;
+            if let Some(&p90) = vals.get(idx.min(vals.len() - 1)) {
+                stats.hub_p90_60m.insert(cluster, p90);
             }
         }
         stats
@@ -1816,6 +2748,15 @@ impl LiveNetworkStats {
         (total > 0).then_some(late as f32 / total as f32)
     }
 
+    fn hub_late_180m(&self, cluster: ClusterIdx) -> Option<f32> {
+        let &(late, total) = self.hub_180m.get(&cluster)?;
+        (total > 0).then_some(late as f32 / total as f32)
+    }
+
+    fn hub_p90_delay_60m(&self, cluster: ClusterIdx) -> Option<f32> {
+        self.hub_p90_60m.get(&cluster).copied()
+    }
+
     fn hub_cancel_60m(&self, cluster: ClusterIdx) -> Option<f32> {
         let &(_, can, total) = self.hub_60m.get(&cluster)?;
         (total > 0).then_some(can as f32 / total as f32)
@@ -1829,6 +2770,16 @@ impl LiveNetworkStats {
     fn corridor_late_60m(&self, route: RouteIdx) -> Option<f32> {
         let &(late, total) = self.corridor_60m.get(&route)?;
         (total > 0).then_some(late as f32 / total as f32)
+    }
+
+    fn owner_cancel_3h(&self, owner_norm: &str) -> Option<f32> {
+        let &(can, total) = self.owner_cancel_3h.get(owner_norm)?;
+        (total > 0).then_some(can as f32 / total as f32)
+    }
+
+    fn is_fv_disrupted(&self, cluster: ClusterIdx, prev_cluster: Option<ClusterIdx>) -> bool {
+        self.fv_disrupted_clusters.contains(&cluster)
+            || prev_cluster.is_some_and(|p| self.fv_disrupted_clusters.contains(&p))
     }
 }
 
@@ -2079,15 +3030,17 @@ fn finalize_node_features(
     x_num_row: &mut [f32],
     x_mask_row: &mut [f32],
     col_vals: &[Option<f32>],
-) {
+) -> usize {
     let missing_m = scaler.missing_mask_val();
     let present_m = scaler.present_mask_val();
+    let mut present_cells = 0usize;
     for m in x_mask_row.iter_mut() {
         *m = missing_m;
     }
     for (idx, dst) in x_num_row.iter_mut().enumerate() {
         match col_vals.get(idx).copied().flatten() {
             Some(raw) if raw.is_finite() => {
+                present_cells = present_cells.saturating_add(1);
                 *dst = scaler.standardize(idx, raw);
                 if let Some(col_name) = scaler.num_cols.get(idx)
                     && let Some(&m_idx) = scaler.mask_col_idx.get(col_name)
@@ -2101,6 +3054,7 @@ fn finalize_node_features(
             }
         }
     }
+    present_cells
 }
 
 struct InferStats {
@@ -2110,6 +3064,8 @@ struct InferStats {
     n_edges: usize,
     n_batches: usize,
     elapsed_ms: u128,
+    imputation_ratio: f64,
+    owner_unk_ratio: f64,
 }
 
 struct CandidateTrip {
@@ -2125,11 +3081,12 @@ fn collect_candidate_trips(
     tt: &Timetable,
     overlay: &RtOverlay,
     now: EpochSec,
+    lookahead_sec: i64,
     max_stops_per_trip: usize,
 ) -> (Vec<CandidateTrip>, bool) {
     let n_trips_total = tt.n_trips();
     let win_start = now.get().saturating_sub(LIVE_WINDOW_LOOKBACK_SEC);
-    let win_end = now.get().saturating_add(LIVE_WINDOW_LOOKAHEAD_SEC);
+    let win_end = now.get().saturating_add(lookahead_sec.max(60));
     let mut candidates = Vec::new();
 
     for i in 0..n_trips_total {
@@ -2306,12 +3263,43 @@ fn build_input_batches_with_limits(
     max_batch_nodes: usize,
     max_batches: usize,
 ) -> Vec<OwnedRtrmInputs> {
+    build_input_batches_with_context(
+        tt,
+        overlay,
+        spec,
+        scaler,
+        now,
+        LIVE_WINDOW_LOOKAHEAD_SEC,
+        max_stops_per_trip,
+        max_batch_nodes,
+        max_batches,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_input_batches_with_context(
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    spec: &ModelSpec,
+    scaler: Option<&EmbeddedScaler>,
+    now: EpochSec,
+    lookahead_sec: i64,
+    max_stops_per_trip: usize,
+    max_batch_nodes: usize,
+    max_batches: usize,
+    calendar: Option<&HolidayCalendar>,
+    hub_topo: Option<&HubTopologyCache>,
+    rt_history: Option<&RtHistoryState>,
+) -> Vec<OwnedRtrmInputs> {
     if tt.n_trips() == 0 || max_stops_per_trip == 0 || max_batch_nodes == 0 || max_batches == 0 {
         return Vec::new();
     }
 
     let (mut candidates, used_fallback) =
-        collect_candidate_trips(tt, overlay, now, max_stops_per_trip);
+        collect_candidate_trips(tt, overlay, now, lookahead_sec, max_stops_per_trip);
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -2409,6 +3397,9 @@ fn build_input_batches_with_limits(
             spec,
             scaler,
             net_stats.as_ref(),
+            calendar,
+            hub_topo,
+            rt_history,
             now,
             batch.trips,
             batch.n_nodes,
@@ -2426,6 +3417,9 @@ fn materialize_batch(
     spec: &ModelSpec,
     scaler: Option<&EmbeddedScaler>,
     net_stats: Option<&LiveNetworkStats>,
+    calendar: Option<&HolidayCalendar>,
+    hub_topo: Option<&HubTopologyCache>,
+    rt_history: Option<&RtHistoryState>,
     now: EpochSec,
     active_trips: Vec<(TripIdx, JourneyUidV2, Vec<usize>)>,
     n_nodes_alloc: usize,
@@ -2457,6 +3451,9 @@ fn materialize_batch(
 
     let mut node_cursor = 0usize;
     let mut edge_cursor = 0usize;
+    let mut present_num_cells = 0usize;
+    let mut owner_unk_count = 0usize;
+    let mut owner_total_count = 0usize;
 
     for (t_row, (tidx, juid, stop_positions)) in active_trips.into_iter().enumerate() {
         let Some(trip) = tt.trip(tidx) else {
@@ -2464,6 +3461,12 @@ fn materialize_batch(
         };
         let line_opt = tt.line(trip.line);
         let is_long_distance = line_opt.is_some_and(|l| l.is_long_distance);
+        let owner_raw = line_opt.and_then(line_owner_key);
+        let owner_norm = owner_raw.map(normalize_token);
+        let (owner_idx, owner_is_unk) = match scaler {
+            Some(sc) => sc.owner_idx_for(owner_raw, spec.n_owner_vocab),
+            None => (0, true),
+        };
         let cat_idx = match (line_opt, scaler) {
             (Some(l), Some(sc)) => sc.cat_idx_for(&l.service_class, spec.n_cat_vocab),
             (Some(l), None) => service_class_idx(&l.service_class, spec.n_cat_vocab),
@@ -2473,6 +3476,7 @@ fn materialize_batch(
         let feed_u32 = u32::try_from(feed.max(0)).unwrap_or(0);
         let stops = tt.stops_of_trip(tidx);
         let stop_times = tt.stop_times_of_trip(tidx);
+        let first_dep_sec = stop_times.first().map(|s| s.dep.get());
         let total_stops = stop_times.len();
         let has_ris_snapshot = overlay.trip_rt(tidx).is_some();
 
@@ -2530,6 +3534,65 @@ fn materialize_batch(
                             &mut col_vals,
                             "asinh_d_ris",
                             (d_ris / 10.0).asinh(),
+                        );
+                    }
+                    // In-process RT history deltas: ris_age_min, d_ris_vel_per_h, d_ris_update_count
+                    let rt_obs = rt_history.and_then(|rh| rh.obs_for(tidx, st.seq));
+                    let ris_age_min_opt = rt_obs
+                        .map(|o| ((now_s.saturating_sub(o.last_change_ts)).max(0) as f64) / 60.0);
+                    if let Some(age) = ris_age_min_opt {
+                        write_node_features(sc, xnr, xmr, &mut col_vals, "ris_age_min", age);
+                    }
+                    if let Some(obs) = rt_obs {
+                        write_node_features(
+                            sc,
+                            xnr,
+                            xmr,
+                            &mut col_vals,
+                            "d_ris_update_count",
+                            f64::from(obs.update_count),
+                        );
+                        if let Some(vel) = obs.vel_per_h {
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "d_ris_vel_per_h",
+                                vel,
+                            );
+                        }
+                    }
+                    // Platform delta tracks when both scheduled & RT track parse to integers.
+                    if let Some(&sidx_cur) = stops.get(pos)
+                        && let Some(stop_cur) = tt.stop(sidx_cur)
+                        && let (Some(sched_plat), Some(live_plat)) = (
+                            stop_cur.platform_code.as_deref(),
+                            u32::try_from(pos)
+                                .ok()
+                                .and_then(|p| overlay.live_track_at(tidx, p)),
+                        )
+                        && let (Some(sp), Some(lp)) = (
+                            parse_track_number(sched_plat),
+                            parse_track_number(live_plat),
+                        )
+                    {
+                        write_node_features(
+                            sc,
+                            xnr,
+                            xmr,
+                            &mut col_vals,
+                            "platform_delta_tracks",
+                            f64::from((lp - sp).abs()),
+                        );
+                    } else if has_ris_snapshot && !is_plat_chg {
+                        write_node_features(
+                            sc,
+                            xnr,
+                            xmr,
+                            &mut col_vals,
+                            "platform_delta_tracks",
+                            0.0,
                         );
                     }
                     write_node_features(
@@ -2608,17 +3671,25 @@ fn materialize_batch(
                         let mut skip_ahead = 0usize;
                         let mut bypassed_min = 0.0f64;
                         let mut rem_non_can = 0usize;
+                        let mut rem_dwell_slack = 0.0f64;
                         for q in start_q..=pos {
                             let q_can = is_can_vec.get(q).copied().unwrap_or(false);
-                            if q < pos && q_can {
-                                skip_ahead = skip_ahead.saturating_add(1);
-                                if let (Some(a0), Some(a1)) =
-                                    (stop_times.get(q), stop_times.get(q.saturating_add(1)))
-                                {
-                                    bypassed_min +=
-                                        ((a1.arr.get() - a0.arr.get()).max(0) as f64) / 60.0;
+                            if q < pos {
+                                if q_can {
+                                    skip_ahead = skip_ahead.saturating_add(1);
+                                    if let (Some(a0), Some(a1)) =
+                                        (stop_times.get(q), stop_times.get(q.saturating_add(1)))
+                                    {
+                                        bypassed_min +=
+                                            ((a1.arr.get() - a0.arr.get()).max(0) as f64) / 60.0;
+                                    }
+                                } else if let Some(sq) = stop_times.get(q) {
+                                    let dwell_q =
+                                        ((sq.dep.get() - sq.arr.get()).max(0) as f64) / 60.0;
+                                    rem_dwell_slack += (dwell_q - 1.0).max(0.0);
                                 }
-                            } else if !q_can {
+                            }
+                            if !q_can {
                                 rem_non_can = rem_non_can.saturating_add(1);
                             }
                         }
@@ -2643,9 +3714,92 @@ fn materialize_batch(
                             xnr,
                             xmr,
                             &mut col_vals,
+                            "rem_dwell_slack_ahead_min",
+                            rem_dwell_slack,
+                        );
+                        write_node_features(
+                            sc,
+                            xnr,
+                            xmr,
+                            &mut col_vals,
                             "stops_remaining",
                             rem_non_can.max(1) as f64,
                         );
+                        // Overdue ghost-start or unpassed overdue stop.
+                        let eff_dep_sec = st.dep.get().saturating_add(
+                            overlay
+                                .dep_delay_sec(tidx, pos)
+                                .or_else(|| overlay.arr_delay_sec(tidx, pos))
+                                .map_or(0, i64::from),
+                        );
+                        let stop_unpassed = overlay.arr_delay_sec(tidx, pos).is_none()
+                            && overlay.dep_delay_sec(tidx, pos).is_none();
+                        let origin_ghost = !u.has_obs
+                            && first_dep_sec.is_some_and(|fd| fd <= now_s.saturating_sub(90));
+                        let stop_ghost = !is_can && stop_unpassed && now_s > eff_dep_sec;
+                        if origin_ghost || stop_ghost {
+                            let ref_ts = if origin_ghost {
+                                first_dep_sec.unwrap_or(eff_dep_sec)
+                            } else {
+                                eff_dep_sec
+                            };
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "is_overdue_ghost",
+                                1.0,
+                            );
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "overdue_ghost_min",
+                                ((now_s.saturating_sub(ref_ts)) as f64 / 60.0).max(0.0),
+                            );
+                        } else {
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "is_overdue_ghost",
+                                0.0,
+                            );
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "overdue_ghost_min",
+                                0.0,
+                            );
+                        }
+                        if u.has_obs
+                            && let Some(d_ris) = d_ris_opt
+                        {
+                            let diff = d_ris - u.d_obs_upstream;
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "ris_vs_obs_diff",
+                                diff,
+                            );
+                            if let Some(age) = ris_age_min_opt {
+                                write_node_features(
+                                    sc,
+                                    xnr,
+                                    xmr,
+                                    &mut col_vals,
+                                    "ris_fresh_x_obs",
+                                    (-age.max(0.0) / 20.0).exp() * diff,
+                                );
+                            }
+                        }
 
                         if u.has_obs {
                             write_node_features(
@@ -2862,6 +4016,56 @@ fn materialize_batch(
                                 0.0
                             },
                         );
+                        if let Some(cal) = calendar {
+                            let iso_date = local_dt.date_naive().format("%Y-%m-%d").to_string();
+                            let cf = cal.features_for(
+                                &iso_date,
+                                u8::try_from(isodow).unwrap_or(1),
+                                u8::try_from(hr).unwrap_or(0),
+                                None,
+                            );
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "is_public_holiday",
+                                if cf.is_public_holiday { 1.0 } else { 0.0 },
+                            );
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "is_bridge_day",
+                                if cf.is_bridge_day { 1.0 } else { 0.0 },
+                            );
+                            // Majority share fallback when stop Bundesland is unavailable.
+                            let is_ferien_fallback =
+                                cf.is_ferien_local || cf.ferien_pop_share >= 0.5;
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "is_ferien_local",
+                                if is_ferien_fallback { 1.0 } else { 0.0 },
+                            );
+                            // RV gating matches build_features_v5.py (0.0 for regional trains).
+                            let ferien_share = if is_long_distance {
+                                cf.ferien_pop_share
+                            } else {
+                                0.0
+                            };
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "ferien_pop_share",
+                                ferien_share,
+                            );
+                        }
                     }
 
                     // Geometry & live hub/line/corridor stats
@@ -2887,8 +4091,36 @@ fn materialize_batch(
                             "hub_n_platforms",
                             n_plats as f64,
                         );
+                        if let Some(ht) = hub_topo.and_then(|c| c.get(stop.cluster)) {
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "hub_in_deg",
+                                f64::from(ht.in_deg),
+                            );
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "hub_out_deg",
+                                f64::from(ht.out_deg),
+                            );
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "hub_has_sbahn_and_fv",
+                                if ht.has_sbahn_and_fv { 1.0 } else { 0.0 },
+                            );
+                        }
                         if let Some(ns) = net_stats {
-                            if let Some(r) = ns.hub_late_15m(stop.cluster) {
+                            let h15 = ns.hub_late_15m(stop.cluster);
+                            let h60 = ns.hub_late_60m(stop.cluster);
+                            if let Some(r) = h15 {
                                 write_node_features(
                                     sc,
                                     xnr,
@@ -2898,7 +4130,7 @@ fn materialize_batch(
                                     f64::from(r),
                                 );
                             }
-                            if let Some(r) = ns.hub_late_60m(stop.cluster) {
+                            if let Some(r) = h60 {
                                 write_node_features(
                                     sc,
                                     xnr,
@@ -2914,6 +4146,36 @@ fn materialize_batch(
                                     &mut col_vals,
                                     "hub_late_rate_at_tnow",
                                     f64::from(r),
+                                );
+                            }
+                            if let (Some(r15), Some(r60)) = (h15, h60) {
+                                write_node_features(
+                                    sc,
+                                    xnr,
+                                    xmr,
+                                    &mut col_vals,
+                                    "hub_shock_trend",
+                                    f64::from(r15 - r60),
+                                );
+                            }
+                            if let Some(r) = ns.hub_late_180m(stop.cluster) {
+                                write_node_features(
+                                    sc,
+                                    xnr,
+                                    xmr,
+                                    &mut col_vals,
+                                    "hub_late_180m",
+                                    f64::from(r),
+                                );
+                            }
+                            if let Some(p90) = ns.hub_p90_delay_60m(stop.cluster) {
+                                write_node_features(
+                                    sc,
+                                    xnr,
+                                    xmr,
+                                    &mut col_vals,
+                                    "hub_p90_delay_60m",
+                                    f64::from(p90),
                                 );
                             }
                             if let Some(r) = ns.hub_cancel_60m(stop.cluster) {
@@ -2946,10 +4208,39 @@ fn materialize_batch(
                                     f64::from(r),
                                 );
                             }
+                            if let Some(ref ok) = owner_norm
+                                && let Some(r) = ns.owner_cancel_3h(ok)
+                            {
+                                write_node_features(
+                                    sc,
+                                    xnr,
+                                    xmr,
+                                    &mut col_vals,
+                                    "owner_cancel_rate_3h",
+                                    f64::from(r),
+                                );
+                            }
+                            let prev_cluster = pos
+                                .checked_sub(1)
+                                .and_then(|p| stops.get(p))
+                                .and_then(|&ps| tt.cluster_of(ps));
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "same_corridor_fv_disrupted",
+                                if ns.is_fv_disrupted(stop.cluster, prev_cluster) {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
+                            );
                         }
                     }
 
-                    finalize_node_features(sc, xnr, xmr, &col_vals);
+                    present_num_cells = present_num_cells
+                        .saturating_add(finalize_node_features(sc, xnr, xmr, &col_vals));
                 }
             } else if let Some(delay_sec) = overlay
                 .dep_delay_sec(tidx, pos)
@@ -2962,6 +4253,7 @@ fn materialize_batch(
                         && let Some(slot) = x_num.get_mut(num_start)
                     {
                         *slot = delay_min;
+                        present_num_cells = present_num_cells.saturating_add(1);
                     }
                     if n_mask > 0
                         && let Some(slot) = x_mask.get_mut(mask_start)
@@ -2977,7 +4269,11 @@ fn materialize_batch(
                 .saturating_add(europe_berlin_offset_sec(st.dep.get()));
             let tod = (local_dep.rem_euclid(86_400) / 3600).min(max_tod);
             x_cat.push(cat_idx);
-            x_cat.push(0); // owner_idx unavailable live -> __UNK__ (0)
+            x_cat.push(owner_idx);
+            owner_total_count = owner_total_count.saturating_add(1);
+            if owner_is_unk {
+                owner_unk_count = owner_unk_count.saturating_add(1);
+            }
             x_cat.push(tod);
             feed_id.push(feed);
             node_meta.push(NodeMeta {
@@ -2985,6 +4281,8 @@ fn materialize_batch(
                 seq: st.seq,
                 tidx,
                 pos,
+                gtfs_trip_id: trip.gtfs_id.as_str().to_string(),
+                service_date: trip.service_date,
                 feed_id: feed_u32,
                 sched_arr_sec: st.arr.get(),
                 obs_upstream_weight: obs_weight,
@@ -3017,11 +4315,8 @@ fn materialize_batch(
         }
     }
 
-    let prior_vec = if spec.use_prior {
-        Some(vec![0.0f32; node_cursor.saturating_mul(spec.prior_in_dim)])
-    } else {
-        None
-    };
+    // use_prior == true bundles are rejected at load time; never fabricate all-zero prior_vec.
+    let prior_vec = None;
 
     OwnedRtrmInputs {
         n_nodes: node_cursor,
@@ -3041,6 +4336,10 @@ fn materialize_batch(
         floor_bias,
         prior_vec,
         node_meta,
+        present_num_cells,
+        total_num_cells: node_cursor.saturating_mul(n_num),
+        owner_unk_count,
+        owner_total_count,
     }
 }
 
@@ -3054,23 +4353,71 @@ fn outputs_all_finite(out: &RtrmOutputs) -> bool {
         && out.factors.iter().all(|v| v.is_finite())
 }
 
-fn infer_snapshot(
+/// Applies online delay offset (preserving `0.0 <= p50 <= p80 <= p90 <= p95 <= cvar90`
+/// finite) and cancellation log-odds bias (clamping `p_cancel` finite in `(0, 1)`).
+#[allow(clippy::too_many_arguments)]
+fn apply_recalibration(
+    expected: f64,
+    p50: f64,
+    p80: f64,
+    p90: f64,
+    p95: f64,
+    cvar90: f64,
+    p_cancel: f64,
+    delay_offset_min: f64,
+    cancel_delta_logit: f64,
+) -> (f64, f64, f64, f64, f64, f64, f64) {
+    let off = if delay_offset_min.is_finite() {
+        delay_offset_min
+    } else {
+        0.0
+    };
+    let finite_nonneg = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let exp_adj = finite_nonneg(expected + off);
+    let p50_adj = finite_nonneg(p50 + off);
+    let p80_adj = finite_nonneg(p80 + off).max(p50_adj);
+    let p90_adj = finite_nonneg(p90 + off).max(p80_adj);
+    let p95_adj = finite_nonneg(p95 + off).max(p90_adj);
+    let cvar90_adj = finite_nonneg(cvar90 + off).max(p95_adj);
+    let p_cancel_adj =
+        apply_cancel_prob(p_cancel, cancel_delta_logit).clamp(MIN_PROB_CLAMP, 1.0 - MIN_PROB_CLAMP);
+    (
+        exp_adj,
+        p50_adj,
+        p80_adj,
+        p90_adj,
+        p95_adj,
+        cvar90_adj,
+        p_cancel_adj,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_snapshot_with_context(
     tt: &Timetable,
     overlay: &RtOverlay,
     loaded: &LoadedEngine,
     now: EpochSec,
+    params: &LiveInferParams,
+    hub_topo: Option<&HubTopologyCache>,
+    rt_history: Option<&RtHistoryState>,
+    recalibrators: Option<(&CausalRecalibrator, &CancelCalibrator)>,
 ) -> Result<Option<(InMemoryForecastSource, InferStats, Vec<PendingCandidate>)>, String> {
     let started = Instant::now();
     let spec = loaded.engine.spec();
-    let batches = build_input_batches_with_limits(
+    let batches = build_input_batches_with_context(
         tt,
         overlay,
         spec,
         loaded.scaler.as_deref(),
         now,
-        MAX_STOPS_PER_TRIP,
+        params.lookahead_sec,
+        params.max_stops_per_trip,
         MAX_BATCH_NODES,
-        MAX_LIVE_BATCHES,
+        params.max_batches,
+        params.calendar.as_deref(),
+        hub_topo,
+        rt_history,
     );
     if batches.is_empty() {
         return Ok(None);
@@ -3081,6 +4428,10 @@ fn infer_snapshot(
     let mut total_trips = 0usize;
     let mut max_trip_len = 0usize;
     let mut total_edges = 0usize;
+    let mut total_present_cells = 0usize;
+    let mut total_num_cells = 0usize;
+    let mut total_owner_unk = 0usize;
+    let mut total_owner = 0usize;
     let n_batches = batches.len();
     let k = spec.n_moln_components;
     let mut pending = Vec::new();
@@ -3090,6 +4441,10 @@ fn infer_snapshot(
         total_trips = total_trips.saturating_add(owned.n_trips);
         max_trip_len = max_trip_len.max(owned.trip_len);
         total_edges = total_edges.saturating_add(owned.n_edges);
+        total_present_cells = total_present_cells.saturating_add(owned.present_num_cells);
+        total_num_cells = total_num_cells.saturating_add(owned.total_num_cells);
+        total_owner_unk = total_owner_unk.saturating_add(owned.owner_unk_count);
+        total_owner = total_owner.saturating_add(owned.owner_total_count);
         let inputs = RtrmInputs {
             n_nodes: owned.n_nodes,
             n_trips: owned.n_trips,
@@ -3128,7 +4483,7 @@ fn infer_snapshot(
         let fdim = outputs.factor_dim;
         for (i, meta) in owned.node_meta.into_iter().enumerate() {
             let w0 = outputs.w0.get(i).copied().unwrap_or(0.0);
-            let p_cancel =
+            let p_cancel_raw =
                 f64::from(outputs.p_cancel.get(i).copied().unwrap_or(0.0)).clamp(0.0, 1.0);
             let m_start = i.saturating_mul(k);
             let m_end = m_start.saturating_add(k);
@@ -3136,18 +4491,67 @@ fn infer_snapshot(
             let mu = outputs.mu.get(m_start..m_end).unwrap_or(&[]);
             let sigma = outputs.sigma.get(m_start..m_end).unwrap_or(&[]);
 
-            let expected = moln_mean_f64(w_mix, mu, sigma);
+            let expected_raw = moln_mean_f64(w_mix, mu, sigma);
             let p_gt5 = (1.0 - moln_cdf_f64(w0, w_mix, mu, sigma, 5.0)).clamp(0.0, 1.0);
             let p_gt15 = (1.0 - moln_cdf_f64(w0, w_mix, mu, sigma, 15.0)).clamp(0.0, 1.0);
-            let p50 = moln_quantile_f64(w0, w_mix, mu, sigma, 0.50);
-            let p80 = moln_quantile_f64(w0, w_mix, mu, sigma, 0.80);
-            let p90 = moln_quantile_f64(w0, w_mix, mu, sigma, 0.90);
-            let p95 = moln_quantile_f64(w0, w_mix, mu, sigma, 0.95);
-            let cvar90 = [0.91, 0.93, 0.95, 0.97, 0.99]
+            let p50_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.50);
+            let p80_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.80);
+            let p90_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.90);
+            let p95_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.95);
+            let cvar90_raw = [0.91, 0.93, 0.95, 0.97, 0.99]
                 .iter()
                 .map(|&q| moln_quantile_f64(w0, w_mix, mu, sigma, q))
                 .sum::<f64>()
                 / 5.0;
+
+            // Record RAW (uncalibrated) model outputs BEFORE recalibration to prevent feedback loops.
+            if meta.sched_arr_sec.saturating_sub(now.get()) >= MIN_LEAD_SEC
+                && pending.len() < MAX_PENDING_FORECASTS
+            {
+                pending.push(PendingCandidate {
+                    juid: meta.juid.clone(),
+                    seq: meta.seq,
+                    tt_epoch: 0,
+                    tidx: meta.tidx,
+                    pos: meta.pos,
+                    gtfs_trip_id: meta.gtfs_trip_id,
+                    service_date: meta.service_date,
+                    feed_id: meta.feed_id,
+                    sched_arr_sec: meta.sched_arr_sec,
+                    forecast_ts: now,
+                    expected_delay_min: expected_raw,
+                    p_cancel: p_cancel_raw,
+                    p_gt5,
+                    p_gt15,
+                    p90: p90_raw,
+                    obs_upstream_weight: meta.obs_upstream_weight,
+                });
+            }
+
+            let (expected, p50, p80, p90, p95, cvar90, p_cancel) =
+                if let Some((delay_recal, cancel_recal)) = recalibrators {
+                    apply_recalibration(
+                        expected_raw,
+                        p50_raw,
+                        p80_raw,
+                        p90_raw,
+                        p95_raw,
+                        cvar90_raw,
+                        p_cancel_raw,
+                        delay_recal.offset_for_feed(meta.feed_id),
+                        cancel_recal.delta_logit_for_feed(meta.feed_id),
+                    )
+                } else {
+                    (
+                        expected_raw,
+                        p50_raw,
+                        p80_raw,
+                        p90_raw,
+                        p95_raw,
+                        cvar90_raw,
+                        p_cancel_raw,
+                    )
+                };
 
             let mut pmf15 = [0.0f32; NUM_DELAY_BINS];
             let mut prev_cdf = 0.0f64;
@@ -3194,22 +4598,6 @@ fn infer_snapshot(
                 None
             };
 
-            if meta.sched_arr_sec.saturating_sub(now.get()) >= MIN_LEAD_SEC
-                && pending.len() < MAX_PENDING_FORECASTS
-            {
-                pending.push(PendingCandidate {
-                    juid: meta.juid.clone(),
-                    seq: meta.seq,
-                    tidx: meta.tidx,
-                    pos: meta.pos,
-                    feed_id: meta.feed_id,
-                    sched_arr_sec: meta.sched_arr_sec,
-                    forecast_ts: now,
-                    expected_delay_min: expected,
-                    obs_upstream_weight: meta.obs_upstream_weight,
-                });
-            }
-
             source.insert(
                 meta.juid,
                 meta.seq,
@@ -3234,6 +4622,16 @@ fn infer_snapshot(
     let Some(source) = source_opt else {
         return Ok(None);
     };
+    let imputation_ratio = if total_num_cells > 0 {
+        1.0 - (total_present_cells as f64 / total_num_cells as f64)
+    } else {
+        1.0
+    };
+    let owner_unk_ratio = if total_owner > 0 {
+        total_owner_unk as f64 / total_owner as f64
+    } else {
+        1.0
+    };
     let elapsed_ms = started.elapsed().as_millis();
     Ok(Some((
         source,
@@ -3244,6 +4642,8 @@ fn infer_snapshot(
             n_edges: total_edges,
             n_batches,
             elapsed_ms,
+            imputation_ratio,
+            owner_unk_ratio,
         },
         pending,
     )))
@@ -4495,42 +5895,35 @@ mod tests {
         let j_short = JourneyUidV2::parse("jv2_0000000000000002").unwrap();
         let j_can = JourneyUidV2::parse("jv2_0000000000000003").unwrap();
 
+        let mk_cand = |juid: JourneyUidV2,
+                       tidx: TripIdx,
+                       sched_arr_sec: i64,
+                       expected_delay_min: f64,
+                       obs_upstream_weight: f32| PendingCandidate {
+            juid,
+            seq: 1,
+            tt_epoch: 1,
+            tidx,
+            pos: 0,
+            gtfs_trip_id: format!("T{}", tidx.0),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+            feed_id: 0,
+            sched_arr_sec,
+            forecast_ts,
+            expected_delay_min,
+            p_cancel: 0.1,
+            p_gt5: 0.2,
+            p_gt15: 0.05,
+            p90: 6.0,
+            obs_upstream_weight,
+        };
+
         tracker.record_forecasts(
             1,
             vec![
-                PendingCandidate {
-                    juid: j_ok,
-                    seq: 1,
-                    tidx: TripIdx(0),
-                    pos: 0,
-                    feed_id: 0,
-                    sched_arr_sec: sched_arr_ok,
-                    forecast_ts,
-                    expected_delay_min: 1.5,
-                    obs_upstream_weight: 2.0,
-                },
-                PendingCandidate {
-                    juid: j_short,
-                    seq: 1,
-                    tidx: TripIdx(1),
-                    pos: 0,
-                    feed_id: 0,
-                    sched_arr_sec: sched_arr_short,
-                    forecast_ts,
-                    expected_delay_min: 0.0,
-                    obs_upstream_weight: 0.0,
-                },
-                PendingCandidate {
-                    juid: j_can,
-                    seq: 1,
-                    tidx: TripIdx(2),
-                    pos: 0,
-                    feed_id: 0,
-                    sched_arr_sec: sched_arr_can,
-                    forecast_ts,
-                    expected_delay_min: 0.0,
-                    obs_upstream_weight: 0.0,
-                },
+                mk_cand(j_ok, TripIdx(0), sched_arr_ok, 1.5, 2.0),
+                mk_cand(j_short, TripIdx(1), sched_arr_short, 0.0, 0.0),
+                mk_cand(j_can, TripIdx(2), sched_arr_can, 0.0, 0.0),
             ],
         );
 
@@ -4573,17 +5966,7 @@ mod tests {
         let j_lag = JourneyUidV2::parse("jv2_0000000000000004").unwrap();
         tracker.record_forecasts(
             1,
-            vec![PendingCandidate {
-                juid: j_lag,
-                seq: 1,
-                tidx: TripIdx(3),
-                pos: 0,
-                feed_id: 0,
-                sched_arr_sec: hr * 3600 + 3550,
-                forecast_ts,
-                expected_delay_min: 0.0,
-                obs_upstream_weight: 0.0,
-            }],
+            vec![mk_cand(j_lag, TripIdx(3), hr * 3600 + 3550, 0.0, 0.0)],
         );
         overlay.trips.insert(
             TripIdx(3),
@@ -4615,7 +5998,237 @@ mod tests {
         let (n3, _) = tracker.settle_due(1, &overlay, &mut wal, &closed_late);
         assert_eq!(n3, 0);
 
+        // Verify skipped stop emitted a positive cancel record (is_canceled_ris == 1.0) into cancel WAL!
+        let cancel_recs = wal.replay_cancel_causal(&closed_late);
+        assert!(
+            cancel_recs
+                .iter()
+                .any(|(_, r)| (r.is_canceled_ris - 1.0).abs() < 1e-6),
+            "expected is_canceled_ris == 1.0 record for SKIPPED stop"
+        );
+        // Verify rolling 24h LiveScoreWindow includes both delay and cancel outcomes.
+        let summary = tracker.score_summary(closed_late.now_epoch_sec().get());
+        assert_eq!(summary.n, 3);
+        assert_eq!(summary.n_delay, 2);
+        assert_eq!(summary.n_cancel, 1);
+        assert!(summary.mae_min.is_some());
+        assert!(summary.brier_gt15.is_some());
+        assert!(summary.cancel_brier.is_some());
+        assert!(summary.q90_coverage.is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_lightgbm_prior_bundles_on_startup_and_reload() {
+        let mut spec = tiny_spec();
+        spec.use_prior = false;
+        assert!(validate_no_prior_required(br#"{"prior_mode":"none"}"#, &spec).is_ok());
+        assert!(validate_no_prior_required(br#"{}"#, &spec).is_ok());
+
+        let err_mode =
+            validate_no_prior_required(br#"{"prior_mode":"lgbm_v5"}"#, &spec).unwrap_err();
+        assert!(err_mode.contains("LightGBM prior"), "got: {err_mode}");
+        assert!(err_mode.contains("prior_mode=\"none\""), "got: {err_mode}");
+
+        spec.use_prior = true;
+        spec.prior_in_dim = 30;
+        let err_flag = validate_no_prior_required(br#"{"prior_mode":"none"}"#, &spec).unwrap_err();
+        assert!(err_flag.contains("prior_in_dim=30"), "got: {err_flag}");
+        assert!(err_flag.contains("s2_l4_can_only.rtrm"), "got: {err_flag}");
+    }
+
+    #[test]
+    fn apply_recalibration_preserves_monotonicity_and_bounds() {
+        let (exp, p50, p80, p90, p95, cvar90, pc) =
+            apply_recalibration(3.0, 2.0, 5.0, 8.0, 11.0, 14.0, 0.05, -10.0, 2.0);
+        assert_eq!(exp, 0.0);
+        assert!(0.0 <= p50 && p50 <= p80 && p80 <= p90 && p90 <= p95 && p95 <= cvar90);
+        assert!(pc > 0.05 && pc < 1.0 && pc.is_finite());
+
+        let (exp2, p50_2, p80_2, p90_2, p95_2, cvar90_2, pc2) =
+            apply_recalibration(1.0, 2.0, 1.0, 5.0, 4.0, 6.0, f64::NAN, 1.5, f64::INFINITY);
+        assert!((exp2 - 2.5).abs() < 1e-12);
+        assert!(
+            0.0 <= p50_2 && p50_2 <= p80_2 && p80_2 <= p90_2 && p90_2 <= p95_2 && p95_2 <= cvar90_2
+        );
+        assert!(pc2.is_finite() && (0.0..1.0).contains(&pc2));
+    }
+
+    #[test]
+    fn settlement_tracker_preserves_pending_across_timetable_reload() {
+        let dir = temp_dir("settle-reload");
+        let (mut wal, _) = HourlyWal::open(&dir, 48).unwrap();
+        let mut tracker = SettlementTracker::default();
+        let (tt, _ov) = build_window_test_timetable(1_797_940_000);
+        let hr = 500_000i64;
+        let forecast_ts = EpochSec::new(hr * 3600 + 600);
+        let j = JourneyUidV2::parse("jv2_00000000000000aa").unwrap();
+        let sample_trip = tt.trip(TripIdx(0)).unwrap();
+        let sample_seq = tt.stop_times_of_trip(TripIdx(0))[0].seq;
+
+        tracker.record_forecasts(
+            1,
+            vec![PendingCandidate {
+                juid: j,
+                seq: sample_seq,
+                tt_epoch: 1,
+                tidx: TripIdx(99), // stale index from old epoch
+                pos: 99,
+                gtfs_trip_id: sample_trip.gtfs_id.as_str().to_string(),
+                service_date: sample_trip.service_date,
+                feed_id: 0,
+                sched_arr_sec: hr * 3600 + 2400,
+                forecast_ts,
+                expected_delay_min: 1.0,
+                p_cancel: 0.02,
+                p_gt5: 0.1,
+                p_gt15: 0.02,
+                p90: 5.0,
+                obs_upstream_weight: 1.0,
+            }],
+        );
+        // Epoch bumped from 1 -> 2: pending MUST NOT be cleared and MUST remap to TripIdx(0)!
+        let mut overlay = RtOverlay::empty();
+        overlay.trips.insert(
+            TripIdx(0),
+            TripRt {
+                state: RealtimeState::Delayed(180),
+                trip_delay_sec: Some(180),
+                stop_events: Vec::new(),
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        let clock = FixedClock((hr + 1) * 3600 + 300);
+        let (emitted_d, emitted_c, off) =
+            tracker.settle_due_with_tt(2, Some(&tt), &overlay, Some(&mut wal), &clock);
+        assert_eq!(emitted_d, 1);
+        assert_eq!(emitted_c, 1);
+        assert!(off.unwrap() > 0);
+        assert_eq!(tracker.pending.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_features_calendar_owner_rt_history_topology_and_network_stats() {
+        let now = 1_797_940_000i64; // 2026-12-22 CET
+        let (tt, mut overlay) = build_window_test_timetable(now);
+        // Add delayed & updated RT observation on trip 0.
+        let mut t0_rt = TripRt {
+            state: RealtimeState::Delayed(600),
+            trip_delay_sec: Some(600),
+            stop_events: Vec::new(),
+            update_ts: Some(EpochSec::new(now - 120)),
+            track_overrides: vec![(0, "5 A".to_string())],
+        };
+        overlay.trips.insert(TripIdx(0), t0_rt.clone());
+
+        // Consecutive RT poll updates d_ris_vel_per_h and d_ris_update_count.
+        let mut rt_hist = RtHistoryState::default();
+        rt_hist.update(1, &tt, &overlay, EpochSec::new(now - 600));
+        t0_rt.trip_delay_sec = Some(900);
+        t0_rt.update_ts = Some(EpochSec::new(now - 60));
+        overlay.trips.insert(TripIdx(0), t0_rt);
+        rt_hist.update(1, &tt, &overlay, EpochSec::new(now));
+        let seq0 = tt.stop_times_of_trip(TripIdx(0))[0].seq;
+        let obs = rt_hist.obs_for(TripIdx(0), seq0).expect("rt history obs");
+        assert_eq!(obs.update_count, 2);
+        assert!(obs.vel_per_h.is_some());
+        assert!((obs.vel_per_h.unwrap() - 30.0).abs() < 5.0);
+
+        // Hub topology cache computed once per epoch.
+        let topo = HubTopologyCache::build(1, &tt);
+        let c0 = tt.cluster_of(tt.stops_of_trip(TripIdx(0))[0]).unwrap();
+        assert!(topo.get(c0).is_some());
+
+        // Holiday calendar loader (using synthetic bridge day & ferien majority share).
+        let cal = HolidayCalendar::from_json_str(
+            r#"{
+                "version": "test",
+                "state_pop_share": {"DE-NW": 0.6, "DE-BY": 0.4},
+                "national_holidays": [],
+                "state_holidays": {},
+                "bridge_days": ["2026-12-22"],
+                "ferien_ranges": {"DE-NW": [["2026-12-20", "2026-12-30"]]}
+            }"#,
+        )
+        .unwrap();
+
+        let num_cols = vec![
+            "d_ris",
+            "ris_age_min",
+            "d_ris_vel_per_h",
+            "d_ris_update_count",
+            "platform_delta_tracks",
+            "rem_dwell_slack_ahead_min",
+            "is_overdue_ghost",
+            "overdue_ghost_min",
+            "is_public_holiday",
+            "is_bridge_day",
+            "is_ferien_local",
+            "ferien_pop_share",
+            "hub_in_deg",
+            "hub_out_deg",
+            "hub_has_sbahn_and_fv",
+            "hub_late_180m",
+            "hub_p90_delay_60m",
+            "owner_cancel_rate_3h",
+            "same_corridor_fv_disrupted",
+            "wx_temp_c",
+        ];
+        let mut spec = tiny_spec();
+        spec.n_num_features = num_cols.len();
+        spec.n_mask_features = 2;
+        spec.n_owner_vocab = 4;
+        let mean_json = vec!["0.0"; num_cols.len()].join(",");
+        let std_json = vec!["1.0"; num_cols.len()].join(",");
+        let cols_json = num_cols
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let manifest = format!(
+            r#"{{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{{"num_cols":[{cols_json}],"mask_cols":["wx_temp_c","d_ris"],"mean":[{mean_json}],"std":[{std_json}],"owner_vocab":["__UNK__","DB","SBB"],"x_mask_missing_is_one":false}}}}"#
+        );
+        let scaler = EmbeddedScaler::from_manifest_json(manifest.as_bytes(), &spec)
+            .unwrap()
+            .unwrap();
+
+        let batches = build_input_batches_with_context(
+            &tt,
+            &overlay,
+            &spec,
+            Some(&scaler),
+            EpochSec::new(now),
+            DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC,
+            DEFAULT_LIVE_MAX_STOPS_PER_TRIP,
+            MAX_BATCH_NODES,
+            1,
+            Some(&cal),
+            Some(&topo),
+            Some(&rt_hist),
+        );
+        assert_eq!(batches.len(), 1);
+        let b = &batches[0];
+        // owner_vocab maps "DB" -> 1 (not __UNK__ = 0)!
+        assert_eq!(b.x_cat[1], 1);
+        assert_eq!(b.owner_unk_count, 0);
+        // Offline wx_temp_c remains masked while live features populate.
+        assert!(b.present_num_cells > 0 && b.present_num_cells < b.total_num_cells);
+        let idx_of = |name: &str| *scaler.num_col_idx.get(name).unwrap();
+        let bridge_idx = idx_of("is_bridge_day");
+        let ferien_idx = idx_of("is_ferien_local");
+        let plat_idx = idx_of("platform_delta_tracks");
+        let age_idx = idx_of("ris_age_min");
+        let upd_idx = idx_of("d_ris_update_count");
+        let wx_idx = idx_of("wx_temp_c");
+        // Verify node 0 populated calendar & RT history features.
+        assert!(b.x_num[bridge_idx] == 1.0 || b.x_num[ferien_idx] == 1.0);
+        assert_eq!(b.x_num[wx_idx], 0.0); // masked offline feature
+        assert!(b.x_num[age_idx] >= 0.0);
+        assert!(b.x_num[upd_idx] >= 0.0);
+        assert!(b.x_num[plat_idx].is_finite());
     }
 
     #[test]
