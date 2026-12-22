@@ -1,6 +1,7 @@
 #include "nigiri_backend.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -323,12 +324,22 @@ class NigiriBackend final : public RoutingBackend {
 
   ReloadResult reload(std::string const& timetable_path,
                       std::string const& gtfsrt_path) override {
+    // Serialize reloads (keeps mu_ free so /route and /health stay non-blocking).
+    std::lock_guard reload_lock(reload_mu_);
     ReloadResult res;
+    if (timetable_path.empty()) {
+      res.ok = false;
+      res.message = "timetable_path is empty";
+      return res;
+    }
     try {
       auto holder = std::make_shared<TimetableHolder>();
       std::filesystem::path const p(timetable_path);
-      if (std::filesystem::is_directory(p) || p.extension() == ".zip") {
-        auto const today = date::floor<date::days>(system_clock::now());
+      std::string ext = p.extension().string();
+      std::transform(ext.begin(), ext.end(), ext.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      auto const today = date::floor<date::days>(system_clock::now());
+      if (std::filesystem::is_directory(p) || ext == ".zip") {
         // Wide service window covering active & upcoming GTFS feeds.
         nigiri::interval<date::sys_days> const range{
             today - date::days{14}, today + date::days{45}};
@@ -344,8 +355,11 @@ class NigiriBackend final : public RoutingBackend {
         holder->mapped.emplace(nigiri::timetable::read(p));
       }
       auto const& loaded_tt = holder->get();
-      auto rt_day = date::floor<date::days>(system_clock::now());
       auto const tt_iv = loaded_tt.internal_interval_days();
+      if (tt_iv.from_ >= tt_iv.to_) {
+        throw std::runtime_error("loaded timetable has empty active date interval");
+      }
+      auto rt_day = today;
       if (rt_day < tt_iv.from_ || rt_day >= tt_iv.to_) {
         rt_day = tt_iv.from_;
       }
@@ -570,11 +584,18 @@ class NigiriBackend final : public RoutingBackend {
     std::optional<cista::wrapped<nigiri::timetable>> mapped;
     std::optional<nigiri::timetable> loaded;
     nigiri::timetable const& get() const {
-      return loaded.has_value() ? *loaded : **mapped;
+      if (loaded.has_value()) {
+        return *loaded;
+      }
+      if (mapped.has_value()) {
+        return **mapped;
+      }
+      throw std::logic_error("TimetableHolder is empty");
     }
   };
 
   GatewayConfig cfg_;
+  std::mutex reload_mu_;
   mutable std::mutex mu_;
   std::shared_ptr<TimetableHolder> tt_;
   std::shared_ptr<nigiri::rt_timetable> rtt_;

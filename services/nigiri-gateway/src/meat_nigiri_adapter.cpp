@@ -12,6 +12,7 @@
 #include <limits>
 #include <string>
 
+#include "cista/strong.h"
 #include "nigiri/routing/mc_criteria.h"
 #include "nigiri/routing/one_to_all.h"
 #include "nigiri/routing/query.h"
