@@ -165,10 +165,16 @@ impl ArchiveCodec for ZstdNdjsonCodec {
     }
 
     fn decode(&self, bytes: &[u8]) -> Result<Vec<SilverRecord>> {
-        let mut dec = zstd::Decoder::new(Cursor::new(bytes))
+        const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+        let dec = zstd::Decoder::new(Cursor::new(bytes))
             .map_err(|e| ArchiveError::Codec(format!("zstd decoder init failed: {e}")))?;
         let mut raw = String::new();
-        dec.read_to_string(&mut raw)?;
+        dec.take(MAX_DECODED_BYTES + 1).read_to_string(&mut raw)?;
+        if raw.len() as u64 > MAX_DECODED_BYTES {
+            return Err(ArchiveError::Codec(
+                "decoded Silver NDJSON exceeds 64 MiB safety cap".into(),
+            ));
+        }
         let mut lines = raw.lines();
         let hdr_line = lines
             .next()

@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use rtr_core::{
     FeatureSchema, FieldDtype, RTRM_ALIGNMENT, RTRM_HEADER_SIZE, RTRM_TRAILER_SIZE, RTRM_VERSION,
     RtrmHeader, RtrmManifest, RtrmSection, RtrmTrailer, StudentNu, XMaskPolarity, sha256_bytes,
@@ -364,10 +364,10 @@ pub fn load_rtrm_v2_timed(
     if trailer.payload_sha256 != header.payload_sha256 {
         return Err(MlError::Container("trailer/header SHA-256 mismatch".into()));
     }
-    // 2. Verify Ed25519 signature over header || manifest || payload.
+    // 2. Verify Ed25519 signature strictly over header || manifest || payload.
     let sig = Signature::from_bytes(&trailer.ed25519_sig);
     verifying_key
-        .verify(signed_region, &sig)
+        .verify_strict(signed_region, &sig)
         .map_err(|e| MlError::Signature(e.to_string()))?;
 
     // 3. Verify CRC32C (fast LUT) and SHA-256 over payload bytes.

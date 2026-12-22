@@ -263,6 +263,7 @@ impl RtrmEngine {
         tile_nodes: usize,
     ) -> Result<RtrmOutputs> {
         let s = &self.weights.spec;
+        validate_inputs(s, inputs)?;
         let n = inputs.n_nodes;
         let mm = s.n_moln_components;
         let fd = s.factor_dim;
@@ -1209,7 +1210,7 @@ fn build_rope(s_len: usize, half: usize) -> (Vec<f32>, Vec<f32>) {
     (cos_t, sin_t)
 }
 
-/// High-precision `f64` standard normal CDF via Abramowitz-Stegun 26.2.17-style erf.
+/// `f64` standard normal CDF via Abramowitz-Stegun 7.1.26 (~1.5e-7 max error).
 #[inline]
 pub fn normal_cdf_f64(x: f64) -> f64 {
     if x.is_nan() {

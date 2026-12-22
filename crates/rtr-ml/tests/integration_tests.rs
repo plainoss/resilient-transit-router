@@ -524,6 +524,30 @@ fn inference_determinism_t1_vs_t4_and_invariants() {
         .expect("tiled");
     assert_eq!(tiled.w0.len(), n);
     assert!(e4.forward_budgeted(&inp, 1, 64).is_err());
+    // Invalid slice length must return Err(MlError::Input), never panic on the tiled path.
+    let mut bad_inp = RtrmInputs {
+        n_nodes: n,
+        n_trips: t,
+        trip_len: slen,
+        n_edges: e,
+        x_num: &x_num[..x_num.len() - 1],
+        x_mask: &x_mask,
+        x_cat: &x_cat,
+        trip_node_idx: &trip_node_idx,
+        trip_valid: &trip_valid,
+        edge_src: &edge_src,
+        edge_dst: &edge_dst,
+        edge_type: &edge_type,
+        edge_attr: &edge_attr,
+        feed_id: &feed_id,
+        floor_bias: &floor_bias,
+        prior_vec: Some(&prior_vec),
+        fp16_ecsr: false,
+    };
+    assert!(e4.forward_tiled_nodes(&bad_inp, 64).is_err());
+    bad_inp.x_num = &x_num;
+    bad_inp.edge_attr = &edge_attr[..edge_attr.len() - 1];
+    assert!(e4.forward_tiled_nodes(&bad_inp, 64).is_err());
     trip_valid[0] = 1.0;
 }
 
