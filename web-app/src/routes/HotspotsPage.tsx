@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { IconClose, IconExpandMore, IconSearch } from '../components/Icons';
 import type { BottleneckRow } from '../types';
 
@@ -11,34 +11,50 @@ export function HotspotsPage() {
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<HotspotSortKey>('avg_added_delay');
   const [isLiveFallback, setIsLiveFallback] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   const fetchRows = () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setLoading(true);
     setErr(null);
     setIsLiveFallback(false);
-    fetch('/api/bottlenecks?limit=50&min_events=2000')
+    fetch('/api/bottlenecks?limit=50&min_events=2000', { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error('load_failed');
         const d: BottleneckRow[] = await r.json();
         if (Array.isArray(d) && d.length > 0) {
           return { rows: d, liveFallback: false };
         }
-        const fb = await fetch('/api/bottlenecks?limit=50&min_events=1');
+        const fb = await fetch('/api/bottlenecks?limit=50&min_events=1', { signal: controller.signal });
         if (!fb.ok) throw new Error('load_failed');
         const fbRows: BottleneckRow[] = await fb.json();
         const next = Array.isArray(fbRows) ? fbRows : [];
         return { rows: next, liveFallback: next.length > 0 };
       })
       .then(({ rows: nextRows, liveFallback }) => {
+        if (controller.signal.aborted) return;
         setRows(nextRows);
         setIsLiveFallback(liveFallback);
       })
-      .catch(() => setErr("Couldn't load delay hotspots."))
-      .finally(() => setLoading(false));
+      .catch((e: unknown) => {
+        if (controller.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return;
+        setErr("Couldn't load delay hotspots.");
+      })
+      .finally(() => {
+        if (abortRef.current === controller) {
+          setLoading(false);
+        }
+      });
   };
 
   useEffect(() => {
     fetchRows();
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, []);
 
   const filtered = useMemo(() => {
@@ -56,7 +72,7 @@ export function HotspotsPage() {
           <h2>German rail delay hotspots</h2>
           <p className="muted">
             {isLiveFallback
-              ? 'Stations ranked by incremental delay added per train (live rolling window). Spillover (ρ) measures multi-train delay propagation.'
+              ? 'Stations ranked by incremental delay added per train (live rolling window).'
               : 'Stations ranked by incremental delay added per train (n ≥ 2,000 events, DB IRIS archive). Spillover (ρ) measures multi-train delay propagation.'}
           </p>
         </div>

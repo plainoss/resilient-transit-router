@@ -378,7 +378,7 @@ fn format_train_label(raw_short: &str, train_cat: &str) -> String {
         let num = if trimmed.is_empty() { "0" } else { trimmed };
         format!("{cat} {num}")
     } else {
-        raw_short.to_string()
+        raw.to_string()
     }
 }
 

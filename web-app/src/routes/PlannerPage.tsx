@@ -475,6 +475,7 @@ export function PlannerPage() {
               ) : Number.isFinite(schedDepMin) ? (
                 <span className="u4b-sub is-muted" title="No live DB departure telemetry (showing scheduled)">
                   {fmtTime(schedDepMin)}
+                  <span className="sr-only"> (scheduled)</span>
                 </span>
               ) : (
                 <span className="u4b-sub is-muted" title="No live DB departure telemetry">
@@ -487,6 +488,7 @@ export function PlannerPage() {
               ) : Number.isFinite(schedArrMin) ? (
                 <span className="u4b-sub is-muted" title="No live DB arrival telemetry (showing scheduled)">
                   {fmtTime(schedArrMin)}
+                  <span className="sr-only"> (scheduled)</span>
                 </span>
               ) : (
                 <span className="u4b-sub is-muted" title="No live DB arrival telemetry">
@@ -569,8 +571,17 @@ export function PlannerPage() {
 
                         {hasLive && (
                           <>
-                            {!bothHaveDb && <span className="u4b-prefix">DB</span>}
-                            {dbDepEl}
+                            {!bothHaveDb ? (
+                              <>
+                                <span className="u4b-prefix">DB</span>
+                                {dbDepEl}
+                              </>
+                            ) : (
+                              <span style={{ display: 'inline' }}>
+                                <span className="sr-only">DB live </span>
+                                {dbDepEl}
+                              </span>
+                            )}
                             <span className="u4b-sub is-dash">–</span>
                             {dbArrEl}
                           </>
