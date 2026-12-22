@@ -15,13 +15,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rtr_core::FeedId;
+use rtr_core::{EpochSec, FeedId};
 use rtr_ingest::{HealthCounters, decode_gtfs_rt_into_overlay};
 use serde::Serialize;
 use tokio::sync::Notify;
 
 use crate::audit::AuditEvent;
 use crate::state::AppState;
+
+/// Optional observer called whenever a fetched RT frame's payload SHA-256
+/// changes (e.g. Bronze archiving in `bins/rtr`'s `control` feature).
+/// Must never block the routing hot path; keep work fast or offload to a
+/// bounded background channel.
+pub trait RtFrameObserver: Send + Sync {
+    fn on_frame_changed(&self, feed_id: &str, raw_bytes: &[u8], fetched_ts: EpochSec);
+}
 
 /// Source of raw GTFS-RT protobuf frames (blocking; called on `spawn_blocking`).
 pub trait RtFrameSource: Send + Sync {
@@ -166,6 +174,7 @@ pub struct RefreshOutcome {
 fn refresh_blocking(
     state: &AppState,
     source: &dyn RtFrameSource,
+    observer: Option<&dyn RtFrameObserver>,
 ) -> Result<RefreshOutcome, String> {
     let epoch = state.world.epoch();
     if epoch & 1 == 1 {
@@ -192,6 +201,12 @@ fn refresh_blocking(
     if !state.world.publish_overlay(epoch, overlay, health) {
         return Err("discarded: timetable reloaded during decode".to_string());
     }
+    if changed {
+        if let Some(obs) = observer {
+            obs.on_frame_changed(&state.config.rt_feed_id, &bytes, now);
+        }
+        state.notify_world_updated();
+    }
     Ok(RefreshOutcome {
         changed,
         entity_count,
@@ -205,10 +220,21 @@ pub async fn refresh_once(
     state: &Arc<AppState>,
     source: &Arc<dyn RtFrameSource>,
 ) -> Result<RefreshOutcome, String> {
+    refresh_once_with_observer(state, source, None).await
+}
+
+/// Same as [`refresh_once`], invoking an optional [`RtFrameObserver`] whenever
+/// the payload content hash changes.
+pub async fn refresh_once_with_observer(
+    state: &Arc<AppState>,
+    source: &Arc<dyn RtFrameSource>,
+    observer: Option<&Arc<dyn RtFrameObserver>>,
+) -> Result<RefreshOutcome, String> {
     state.refresh.runs.fetch_add(1, Ordering::Relaxed);
     let st = Arc::clone(state);
     let src = Arc::clone(source);
-    let result = tokio::task::spawn_blocking(move || refresh_blocking(&st, &*src))
+    let obs = observer.cloned();
+    let result = tokio::task::spawn_blocking(move || refresh_blocking(&st, &*src, obs.as_deref()))
         .await
         .map_err(|e| format!("refresh task failed: {e}"))
         .and_then(|r| r);
@@ -237,6 +263,17 @@ pub async fn run_refresh_loop(
     source: Arc<dyn RtFrameSource>,
     poll: Duration,
 ) {
+    run_refresh_loop_with_observer(state, source, poll, None).await;
+}
+
+/// Same as [`run_refresh_loop`], invoking an optional [`RtFrameObserver`] on
+/// every changed RT frame.
+pub async fn run_refresh_loop_with_observer(
+    state: Arc<AppState>,
+    source: Arc<dyn RtFrameSource>,
+    poll: Duration,
+    observer: Option<Arc<dyn RtFrameObserver>>,
+) {
     let mut interval = tokio::time::interval(poll.max(Duration::from_secs(1)));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -244,7 +281,7 @@ pub async fn run_refresh_loop(
             _ = interval.tick() => {}
             () = state.refresh.notified() => {}
         }
-        if let Err(reason) = refresh_once(&state, &source).await {
+        if let Err(reason) = refresh_once_with_observer(&state, &source, observer.as_ref()).await {
             tracing::warn!(%reason, "RT refresh failed");
         }
     }

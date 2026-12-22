@@ -1,13 +1,18 @@
 #![forbid(unsafe_code)]
-//! Unified Resilient Transit Router server binary (`--role monolith | control | edge`).
+//! Unified Resilient Transit Router binary (`--role monolith | control | edge`).
 //!
 //! Wires `rtr-serve` (public + admin HTTP), the static GTFS pair loader
 //! (`--gtfs-dir`), the optional local GTFS-RT poller (`--rt-file`), static
-//! config hashing (`--data-dir`) and the audit bus (`--audit-jsonl`).
+//! config hashing (`--data-dir`), the audit bus (`--audit-jsonl`), and under
+//! `--features control` the `rtr-ml` `.rtrm` v2 inference worker, `HourlyWal`,
+//! and `rtr-archive` Bronze `zstd` archiver.
 //!
 //! Feature split: `--no-default-features --features edge` compiles **without**
 //! `rtr-archive`, `rtr-ml` (and therefore `zstd-sys`). Roles `monolith` /
 //! `control` are rejected at startup by an edge-only build.
+
+#[cfg(feature = "control")]
+mod control;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,7 +25,7 @@ use clap::{Parser, ValueEnum};
 use rtr_core::{Clock, SystemClock};
 use rtr_serve::{
     AppState, AuditBus, FileRtSource, ReloadSource, RtFrameSource, ServeConfig,
-    load_static_config_hashes, reload_timetable, run_refresh_loop, spawn_servers,
+    load_static_config_hashes, reload_timetable, run_refresh_loop_with_observer, spawn_servers,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -111,6 +116,41 @@ struct Args {
     /// Max concurrent `/api/route` computations before `503`.
     #[arg(long, default_value_t = 16)]
     max_concurrent_routes: usize,
+
+    /// Champion `.rtrm` v2 model bundle path (`control`/`monolith` only).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RTRM_BUNDLE")]
+    rtrm_bundle: Option<PathBuf>,
+
+    /// Champion `.rtrm` v2 Ed25519 verifying key path (`control`/`monolith` only).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RTRM_PUBKEY")]
+    rtrm_pubkey: Option<PathBuf>,
+
+    /// Optional challenger `.rtrm` v2 bundle path for shadow A/B evaluation.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RTRM_CHALLENGER_BUNDLE")]
+    rtrm_challenger_bundle: Option<PathBuf>,
+
+    /// Optional challenger `.rtrm` v2 Ed25519 verifying key path.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RTRM_CHALLENGER_PUBKEY")]
+    rtrm_challenger_pubkey: Option<PathBuf>,
+
+    /// Directory for the hourly CRC32C causal calibration WAL.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_WAL_DIR")]
+    wal_dir: Option<PathBuf>,
+
+    /// Hourly WAL retention window in hours (`1..=168`, default `48`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_WAL_RETENTION_HOURS", default_value_t = 48)]
+    wal_retention_hours: usize,
+
+    /// Root directory for immutable `zstd` Bronze GTFS-RT archives.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_ARCHIVE_DIR")]
+    archive_dir: Option<PathBuf>,
 }
 
 fn init_tracing() {
@@ -128,6 +168,27 @@ fn parse_dates(raw: &[String]) -> Result<Vec<NaiveDate>, String> {
                 .map_err(|e| format!("invalid --service-date {s:?}: {e}"))
         })
         .collect()
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => tracing::info!("received SIGINT; shutting down gracefully"),
+        () = terminate => tracing::info!("received SIGTERM; shutting down gracefully"),
+    }
 }
 
 #[tokio::main]
@@ -178,6 +239,25 @@ async fn run(args: Args) -> Result<(), String> {
     });
     let state = AppState::new(config, clock, audit, reload_source).map_err(|e| e.to_string())?;
 
+    #[cfg(feature = "control")]
+    let control_plane = control::ControlPlane::start(
+        Arc::clone(&state),
+        control::ControlConfig {
+            rtrm_bundle: args.rtrm_bundle.clone(),
+            rtrm_pubkey: args.rtrm_pubkey.clone(),
+            rtrm_challenger_bundle: args.rtrm_challenger_bundle.clone(),
+            rtrm_challenger_pubkey: args.rtrm_challenger_pubkey.clone(),
+            wal_dir: args.wal_dir.clone(),
+            wal_retention_hours: args.wal_retention_hours,
+            archive_dir: args.archive_dir.clone(),
+        },
+    )?;
+
+    #[cfg(feature = "control")]
+    let rt_observer = control_plane.rt_observer();
+    #[cfg(not(feature = "control"))]
+    let rt_observer: Option<Arc<dyn rtr_serve::RtFrameObserver>> = None;
+
     if state.reload_source.is_some() {
         match reload_timetable(&state).await {
             Ok(report) => tracing::info!(
@@ -195,10 +275,11 @@ async fn run(args: Args) -> Result<(), String> {
 
     let refresh_task = args.rt_file.clone().map(|rt_file| {
         let source: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(rt_file));
-        tokio::spawn(run_refresh_loop(
+        tokio::spawn(run_refresh_loop_with_observer(
             Arc::clone(&state),
             source,
             Duration::from_secs(args.rt_poll_secs.max(1)),
+            rt_observer,
         ))
     });
 
@@ -211,15 +292,15 @@ async fn run(args: Args) -> Result<(), String> {
         role = args.role.as_str(),
         "rtr listening"
     );
-    handle.shutdown_on(async {
-        let _ = tokio::signal::ctrl_c().await;
-    });
+    handle.shutdown_on(shutdown_signal());
     handle.wait().await;
     if let Some(task) = refresh_task {
         task.abort();
         let _ = task.await;
     }
+    #[cfg(feature = "control")]
+    control_plane.shutdown();
     drop(state);
-    let _ = tokio::time::timeout(Duration::from_secs(2), audit_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), audit_task).await;
     Ok(())
 }

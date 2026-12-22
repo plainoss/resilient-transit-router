@@ -870,3 +870,312 @@ async fn trimmed_empty_min_dep_uses_full_day_span_with_date() {
     assert_eq!(req_empty.max_dep.get() - req_empty.min_dep.get(), 24 * 3600);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn prometheus_metrics_exposes_all_required_series() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+    h.state.world.set_calib_wal_offset(4096);
+    assert_eq!(h.get(&h.route_path("")).await.status, 200);
+    assert_eq!(h.get("/api/route?from=2or8").await.status, 400);
+
+    let r = h.admin_get("/metrics").await;
+    assert_eq!(r.status, 200);
+    let ct = r.headers.get("content-type").cloned().unwrap_or_default();
+    assert!(ct.contains("text/plain"), "unexpected content-type: {ct}");
+    for metric in [
+        "rtr_route_requests_total",
+        "rtr_route_rejected_total",
+        "rtr_route_overloaded_total",
+        "rtr_active_delayed_trips",
+        "rtr_cumulative_delayed_trips",
+        "rtr_rt_entity_count",
+        "rtr_rt_matched_trips",
+        "rtr_rt_last_entity_change_ts",
+        "rtr_rt_failures_total",
+        "rtr_forecast_generation",
+        "rtr_forecast_age_sec",
+        "rtr_calib_wal_offset",
+        "rtr_audit_dropped_total",
+        "rtr_audit_written_total",
+        "rtr_ready",
+    ] {
+        assert!(
+            r.body.contains(metric),
+            "missing metric {metric} in:\n{}",
+            r.body
+        );
+    }
+    assert!(r.body.contains("rtr_calib_wal_offset 4096"));
+    assert!(r.body.contains("rtr_route_requests_total 2"));
+    assert!(r.body.contains("rtr_route_rejected_total 1"));
+    assert!(r.body.contains("rtr_ready 1"));
+    // Public router must never expose /metrics.
+    assert_eq!(h.get("/metrics").await.status, 404);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn spawn_servers_refuses_non_loopback_admin_bind_without_token() {
+    let clock: Arc<dyn rtr_core::Clock> = Arc::new(ManualClock::new(at(9, 0)));
+    let (audit, _rx) = rtr_serve::AuditBus::new(8, Arc::clone(&clock));
+    let state = rtr_serve::AppState::new(
+        ServeConfig {
+            admin_token: None,
+            ..ServeConfig::default()
+        },
+        clock,
+        audit,
+        None,
+    )
+    .unwrap();
+    let public_bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let non_loopback: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
+    let err =
+        match rtr_serve::spawn_servers(Arc::clone(&state), public_bind, Some(non_loopback)).await {
+            Ok(handle) => {
+                handle.shutdown().await;
+                panic!("expected non-loopback admin_bind without token to be refused");
+            }
+            Err(e) => e,
+        };
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("RTR_ADMIN_TOKEN"));
+
+    // Empty/whitespace token is also rejected.
+    let clock2: Arc<dyn rtr_core::Clock> = Arc::new(ManualClock::new(at(9, 0)));
+    let (audit2, _rx2) = rtr_serve::AuditBus::new(8, Arc::clone(&clock2));
+    let state2 = rtr_serve::AppState::new(
+        ServeConfig {
+            admin_token: Some("   ".to_string()),
+            ..ServeConfig::default()
+        },
+        clock2,
+        audit2,
+        None,
+    )
+    .unwrap();
+    assert!(
+        rtr_serve::spawn_servers(state2, public_bind, Some(non_loopback))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn public_responses_include_security_headers() {
+    let h = Harness::default().await;
+    for path in ["/livez", "/api/health", "/api/unknown-endpoint"] {
+        let r = h.get(path).await;
+        assert_eq!(
+            r.headers.get("x-content-type-options").map(String::as_str),
+            Some("nosniff"),
+            "{path}"
+        );
+        assert_eq!(
+            r.headers.get("referrer-policy").map(String::as_str),
+            Some("no-referrer"),
+            "{path}"
+        );
+        assert_eq!(
+            r.headers.get("x-frame-options").map(String::as_str),
+            Some("DENY"),
+            "{path}"
+        );
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn calib_wal_offset_propagates_into_replay_manifest() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+    let r0 = h.get(&h.route_path("")).await;
+    let stamp0 = r0.json()["replay_manifest"]["stamp_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        r0.json()["replay_manifest"]["inputs"]["calib_wal_offset"],
+        0
+    );
+
+    h.state.world.set_calib_wal_offset(12345);
+    let r1 = h.get(&h.route_path("")).await;
+    let j1 = r1.json();
+    assert_eq!(j1["replay_manifest"]["inputs"]["calib_wal_offset"], 12345);
+    assert_ne!(
+        j1["replay_manifest"]["stamp_sha256"].as_str().unwrap(),
+        stamp0
+    );
+    h.stop().await;
+}
+
+struct StubReloader {
+    fail: bool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl rtr_serve::ModelReloader for StubReloader {
+    fn reload(&self) -> Result<rtr_serve::ModelReloadReport, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail {
+            Err("bad signature".to_string())
+        } else {
+            Ok(rtr_serve::ModelReloadReport {
+                reloaded: true,
+                label: "champion".to_string(),
+                bundle_sha256: Some("deadbeef".to_string()),
+                challenger_bundle_sha256: None,
+                model_checksum_failed: false,
+                message: "ok".to_string(),
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_reload_model_and_shadow_promote_rollback() {
+    let h = Harness::default().await;
+    // Unconfigured reloader => 501.
+    let unconf = http(h.admin, "POST", "/admin/reload-model", None, &[]).await;
+    assert_eq!(unconf.status, 501);
+
+    // Public router must never serve admin model/shadow endpoints.
+    for p in [
+        "/admin/reload-model",
+        "/admin/shadow-promote",
+        "/admin/shadow-rollback",
+    ] {
+        assert_eq!(http(h.public, "POST", p, None, &[]).await.status, 404);
+    }
+
+    // Configured reloader => 200.
+    let stub = Arc::new(StubReloader {
+        fail: false,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    h.state
+        .set_model_reloader(Arc::clone(&stub) as Arc<dyn rtr_serve::ModelReloader>);
+    let ok = http(h.admin, "POST", "/admin/reload-model", None, &[]).await;
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    assert_eq!(ok.json()["reloaded"], true);
+    assert_eq!(ok.json()["bundle_sha256"], "deadbeef");
+    assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Failing reloader => 500.
+    h.state.set_model_reloader(Arc::new(StubReloader {
+        fail: true,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    }));
+    let fail = http(h.admin, "POST", "/admin/reload-model", None, &[]).await;
+    assert_eq!(fail.status, 500);
+
+    // Shadow promote / rollback without challenger / previous => 409.
+    assert_eq!(
+        http(h.admin, "POST", "/admin/shadow-promote", None, &[])
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        http(h.admin, "POST", "/admin/shadow-rollback", None, &[])
+            .await
+            .status,
+        409
+    );
+
+    // Install challenger -> promote -> rollback works over HTTP.
+    let tt = h.tt();
+    let champ = snapshot_of(
+        &h.state,
+        "champion",
+        forecast_source(&tt, None, 0.02, 4.0, "c1"),
+    );
+    let chall = snapshot_of(
+        &h.state,
+        "challenger",
+        forecast_source(&tt, None, 0.10, 8.0, "c2"),
+    );
+    h.state.world.forecast_slot().store(champ);
+    h.state.shadow.set_challenger(Some(chall));
+    let prom = http(h.admin, "POST", "/admin/shadow-promote", None, &[]).await;
+    assert_eq!(prom.status, 200, "{}", prom.body);
+    assert_eq!(prom.json()["promoted"], true);
+    assert_eq!(h.state.shadow.champion().label, "challenger");
+
+    let rb = http(h.admin, "POST", "/admin/shadow-rollback", None, &[]).await;
+    assert_eq!(rb.status, 200, "{}", rb.body);
+    assert_eq!(rb.json()["rolled_back"], true);
+    assert_eq!(h.state.shadow.champion().label, "champion");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn spa_compat_rt_refresh_trip_bottlenecks_and_aliases() {
+    let h = Harness::default().await;
+    let (src, path) = rt_source(&h);
+    std::fs::write(&path, rt_frame("t_ice22", 600, at(9, 0))).unwrap();
+    refresh_once(&h.state, &src).await.unwrap();
+
+    // 1. POST /api/rt/refresh -> 202 JSON status + triggers coalesced refresh.
+    let rr = http(h.public, "POST", "/api/rt/refresh", None, &[]).await;
+    assert_eq!(rr.status, 202, "{}", rr.body);
+    let rj = rr.json();
+    assert_eq!(rj["status"], "accepted");
+    assert_eq!(rj["triggered"], true);
+    assert!(rj["refresh"]["triggers"].as_u64().unwrap() >= 1);
+
+    // 2. GET /api/trip -> honest timetable + RT overlay trajectory; 400/404 on bad input.
+    assert_eq!(h.get("/api/trip").await.status, 400);
+    assert_eq!(
+        h.get("/api/trip?trip_id=t_ice22&date=bad-date")
+            .await
+            .status,
+        400
+    );
+    assert_eq!(h.get("/api/trip?trip_id=nonexistent").await.status, 404);
+    let tr = h.get("/api/trip?trip_id=t_ice22&date=2026-12-22").await;
+    assert_eq!(tr.status, 200, "{}", tr.body);
+    let tj = tr.json();
+    assert_eq!(tj["trip_id"], "t_ice22");
+    assert_eq!(tj["route_short"], "ICE 22");
+    assert_eq!(tj["total_stops"], 2);
+    let stops = tj["stops"].as_array().unwrap();
+    assert_eq!(stops[0]["live_dep_delay_min"], 10.0);
+    assert_eq!(stops[0]["has_forecast"], false);
+    assert_eq!(stops[0]["segment"], "ridden");
+
+    // 3. GET /api/bottlenecks -> honest live stats, rho == 0.0, honors min_events.
+    let bn = h.get("/api/bottlenecks?limit=10").await;
+    assert_eq!(bn.status, 200, "{}", bn.body);
+    let rows = bn.json();
+    let rows = rows.as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert_eq!(rows[0]["rho"], 0.0);
+    assert!(rows[0]["avg_delay"].as_f64().unwrap() >= 9.9);
+    let filtered = h
+        .get("/api/bottlenecks?limit=10&min_events=2000")
+        .await
+        .json();
+    assert!(filtered.as_array().unwrap().is_empty());
+
+    // 4. GET /api/stations includes legacy SPA aliases alongside canonical fields.
+    let st = h.get("/api/stations?q=frank&limit=5").await.json();
+    assert_eq!(st[0]["anchor_stop_id"], "2or8");
+    assert_eq!(st[0]["gtfs_id"], "2or8");
+    assert_eq!(st[0]["id"], "e1:2or8");
+    assert!(st[0]["daily_departures"].as_u64().unwrap() >= 1);
+
+    // 5. GET /api/route accepts legacy SPA aliases without weakening validation.
+    let leg = h
+        .get(&format!(
+            "{}&include_alternatives=false&miss_penalty=15",
+            h.route_path("")
+        ))
+        .await;
+    assert_eq!(leg.status, 200, "{}", leg.body);
+    assert_eq!(leg.json()["alternatives_included"], false);
+    assert_eq!(leg.json()["itineraries"].as_array().unwrap().len(), 1);
+    h.stop().await;
+}

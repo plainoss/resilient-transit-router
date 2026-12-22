@@ -27,6 +27,9 @@ pub enum ApiError {
     /// Another reload is already running (`409`).
     #[error("{0}")]
     Conflict(String),
+    /// Optional feature / hook is not configured (`501`).
+    #[error("{0}")]
+    NotImplemented(String),
     /// Unexpected internal failure (`500`); message is intentionally generic.
     #[error("{0}")]
     Internal(String),
@@ -46,6 +49,7 @@ impl ApiError {
             Self::Unavailable(_) | Self::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -58,6 +62,7 @@ impl ApiError {
             Self::Overloaded => "overloaded",
             Self::Unauthorized => "unauthorized",
             Self::Conflict(_) => "conflict",
+            Self::NotImplemented(_) => "not_implemented",
             Self::Internal(_) => "internal",
         }
     }

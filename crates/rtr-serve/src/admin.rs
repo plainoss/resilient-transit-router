@@ -4,6 +4,7 @@
 //! default `127.0.0.1:8081`); the public router never serves `/admin/*`, and
 //! the admin router never serves `/api/*`.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::Json;
@@ -19,7 +20,7 @@ use crate::readiness::{Assessment, assess};
 use crate::refresh::RefreshStats;
 use crate::reload::{ReloadReport, reload_timetable};
 use crate::shadow::ShadowStats;
-use crate::state::{AppState, RouteCountersSnapshot};
+use crate::state::{AppState, ModelReloadReport, RouteCountersSnapshot};
 
 /// Optional bearer-token gate (`Authorization: Bearer <token>`).
 pub async fn require_admin(
@@ -61,6 +62,8 @@ pub struct StatusBody {
     pub max_concurrent_routes: usize,
     pub route_permits_available: usize,
     pub reload_configured: bool,
+    pub model_reload_configured: bool,
+    pub calib_wal_offset: u64,
     pub uptime_sec: i64,
     pub assessment: Assessment,
     pub routes: RouteCountersSnapshot,
@@ -87,6 +90,8 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusBody> {
         max_concurrent_routes: state.config.max_concurrent_routes,
         route_permits_available: state.route_gate.available_permits(),
         reload_configured: state.reload_source.is_some(),
+        model_reload_configured: state.model_reloader().is_some(),
+        calib_wal_offset: state.world.calib_wal_offset(),
         uptime_sec: now.get().saturating_sub(state.started_at.get()),
         assessment: assess(&state, now),
         routes: state.route_counters(),
@@ -104,6 +109,217 @@ pub async fn reload(State(state): State<Arc<AppState>>) -> Result<Json<ReloadRep
 /// `GET /admin/audit-stats`.
 pub async fn audit_stats(State(state): State<Arc<AppState>>) -> Json<AuditStats> {
     Json(state.audit.stats())
+}
+
+/// `POST /admin/reload-model` — invokes optional [`crate::ModelReloader`].
+/// Returns `501 Not Implemented` when no model loader is wired (e.g. edge build).
+pub async fn reload_model(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<ModelReloadReport>, ApiError> {
+    let Some(reloader) = state.model_reloader() else {
+        return Err(ApiError::NotImplemented(
+            "model reloader not configured".to_string(),
+        ));
+    };
+    let report = tokio::task::spawn_blocking(move || reloader.reload())
+        .await
+        .map_err(|e| ApiError::Internal(format!("model reload task failed: {e}")))?
+        .map_err(ApiError::Internal)?;
+    Ok(Json(report))
+}
+
+#[derive(Serialize)]
+pub struct ShadowTransitionBody {
+    pub promoted: bool,
+    pub rolled_back: bool,
+    pub shadow: ShadowStats,
+}
+
+/// `POST /admin/shadow-promote` — promotes the current challenger to champion,
+/// pinning the previous champion as `N-1`.
+pub async fn shadow_promote(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<ShadowTransitionBody>, ApiError> {
+    if !state.shadow.promote_challenger() {
+        return Err(ApiError::Conflict(
+            "no challenger forecast installed".to_string(),
+        ));
+    }
+    Ok(Json(ShadowTransitionBody {
+        promoted: true,
+        rolled_back: false,
+        shadow: state.shadow.stats(),
+    }))
+}
+
+/// `POST /admin/shadow-rollback` — restores the pinned `N-1` champion.
+pub async fn shadow_rollback(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<ShadowTransitionBody>, ApiError> {
+    if !state.shadow.rollback() {
+        return Err(ApiError::Conflict(
+            "no previous (N-1) champion forecast pinned".to_string(),
+        ));
+    }
+    Ok(Json(ShadowTransitionBody {
+        promoted: false,
+        rolled_back: true,
+        shadow: state.shadow.stats(),
+    }))
+}
+
+/// `GET /metrics` — Prometheus text exposition (`0.0.4`, pure safe Rust).
+pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
+    let body = render_prometheus_metrics(&state);
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+fn push_metric(
+    out: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    value: impl std::fmt::Display,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+/// Renders all serving metrics in Prometheus exposition format `0.0.4`.
+pub fn render_prometheus_metrics(state: &AppState) -> String {
+    let now = state.now();
+    let assessment = assess(state, now);
+    let routes = state.route_counters();
+    let route_requests_total = routes
+        .served
+        .saturating_add(routes.rejected)
+        .saturating_add(routes.overloaded);
+    let refresh = state.refresh.stats();
+    let audit = state.audit.stats();
+    let last_entity_change_ts = assessment
+        .health
+        .feeds
+        .iter()
+        .map(|f| f.last_entity_change_ts.get())
+        .max()
+        .unwrap_or(0);
+    let forecast_age_sec = assessment.forecast.age_sec.unwrap_or(-1);
+
+    let mut out = String::with_capacity(2048);
+    push_metric(
+        &mut out,
+        "rtr_route_requests_total",
+        "counter",
+        "Total /api/route requests handled (served + rejected + overloaded).",
+        route_requests_total,
+    );
+    push_metric(
+        &mut out,
+        "rtr_route_rejected_total",
+        "counter",
+        "Total /api/route requests rejected with 4xx/5xx (excluding overload).",
+        routes.rejected,
+    );
+    push_metric(
+        &mut out,
+        "rtr_route_overloaded_total",
+        "counter",
+        "Total /api/route requests shed with 503 overload.",
+        routes.overloaded,
+    );
+    push_metric(
+        &mut out,
+        "rtr_active_delayed_trips",
+        "gauge",
+        "Trips with at least one unpassed stop delayed > 0s.",
+        assessment.health.active_delayed_trips,
+    );
+    push_metric(
+        &mut out,
+        "rtr_cumulative_delayed_trips",
+        "counter",
+        "Cumulative delayed trips observed in the current process/service day.",
+        assessment.health.cumulative_delayed_today,
+    );
+    push_metric(
+        &mut out,
+        "rtr_rt_entity_count",
+        "gauge",
+        "Total GTFS-RT entities in the current overlay snapshot.",
+        assessment.rt.entity_count,
+    );
+    push_metric(
+        &mut out,
+        "rtr_rt_matched_trips",
+        "gauge",
+        "Trips matched between GTFS-RT and the static timetable.",
+        assessment.rt.matched_trips,
+    );
+    push_metric(
+        &mut out,
+        "rtr_rt_last_entity_change_ts",
+        "gauge",
+        "Latest Unix timestamp when any RT feed payload hash changed (0 if none).",
+        last_entity_change_ts,
+    );
+    push_metric(
+        &mut out,
+        "rtr_rt_failures_total",
+        "counter",
+        "Total failed RT refresh attempts.",
+        refresh.failures,
+    );
+    push_metric(
+        &mut out,
+        "rtr_forecast_generation",
+        "gauge",
+        "Generation id of the active champion ForecastSnapshot.",
+        assessment.forecast.generation,
+    );
+    push_metric(
+        &mut out,
+        "rtr_forecast_age_sec",
+        "gauge",
+        "Age in seconds of the active champion forecast (-1 if unknown).",
+        forecast_age_sec,
+    );
+    push_metric(
+        &mut out,
+        "rtr_calib_wal_offset",
+        "gauge",
+        "Current byte offset of the causal calibration WAL (0 if disabled).",
+        state.world.calib_wal_offset(),
+    );
+    push_metric(
+        &mut out,
+        "rtr_audit_dropped_total",
+        "counter",
+        "Total audit events dropped due to bounded queue saturation.",
+        audit.dropped,
+    );
+    push_metric(
+        &mut out,
+        "rtr_audit_written_total",
+        "counter",
+        "Total audit events durably written to the JSONL sink.",
+        audit.written,
+    );
+    push_metric(
+        &mut out,
+        "rtr_ready",
+        "gauge",
+        "1 when /readyz is healthy (ready), 0 otherwise.",
+        u8::from(assessment.ready),
+    );
+    out
 }
 
 #[cfg(test)]

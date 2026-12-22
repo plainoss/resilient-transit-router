@@ -26,7 +26,7 @@ pub struct StampedManifest {
 ///    (`rt:<feed>`) *of this exact snapshot*;
 /// 2. `rtrm_bundle_hash`: forecast bundle SHA-256 or `"none"`;
 /// 3. `wall_clock_now`;
-/// 4. `calib_wal_offset`: `0` until the `rtr-ml` WAL is wired;
+/// 4. `calib_wal_offset`: live offset from [`crate::World::calib_wal_offset`];
 /// 5. `static_config_hashes` (`--data-dir`);
 /// 6. RNG algo/seed/trials + ISA/thread mode.
 pub fn stamp(
@@ -58,7 +58,7 @@ pub fn stamp(
         feed_content_hashes,
         rtrm_bundle_hash,
         wall_clock_now: now,
-        calib_wal_offset: 0,
+        calib_wal_offset: state.world.calib_wal_offset(),
         static_config_hashes: state.config.static_config_hashes.clone(),
         rng_algo_and_seed: rng_stamp,
         isa_thread_mode: format!(

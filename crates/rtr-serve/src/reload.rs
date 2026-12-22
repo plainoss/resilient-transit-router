@@ -91,6 +91,7 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
         trips: out.trips,
     });
     state.refresh.trigger();
+    state.notify_world_updated();
     Ok(ReloadReport {
         timetable_generation: generation,
         ..out

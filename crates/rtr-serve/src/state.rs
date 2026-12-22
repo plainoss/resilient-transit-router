@@ -1,7 +1,7 @@
 //! Shared application state.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use chrono::NaiveDate;
 use rtr_core::{Clock, DegradedReason, EpochSec};
@@ -23,6 +23,31 @@ pub struct ReloadSource {
     pub gtfs_dir: PathBuf,
     /// Explicit service dates; empty means "today in Europe/Berlin".
     pub service_dates: Vec<NaiveDate>,
+}
+
+/// Summary returned by [`ModelReloader::reload`] (`POST /admin/reload-model`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelReloadReport {
+    pub reloaded: bool,
+    pub label: String,
+    pub bundle_sha256: Option<String>,
+    pub challenger_bundle_sha256: Option<String>,
+    pub model_checksum_failed: bool,
+    pub message: String,
+}
+
+/// Optional control-plane hook invoked by `POST /admin/reload-model`.
+///
+/// Implemented by `bins/rtr`'s `control` feature so `rtr-serve` stays free of
+/// `rtr-ml` / `rtr-archive` / `zstd-sys` dependencies.
+pub trait ModelReloader: Send + Sync {
+    fn reload(&self) -> Result<ModelReloadReport, String>;
+}
+
+/// Optional hook notified after a timetable reload or RT overlay publish so
+/// out-of-band workers (e.g. `rtr-ml` inference) can coalesce and run.
+pub trait WorldUpdateObserver: Send + Sync {
+    fn on_world_updated(&self);
 }
 
 /// Route request counters.
@@ -54,6 +79,8 @@ pub struct AppState {
     pub reload_source: Option<ReloadSource>,
     pub counters: RouteCounters,
     pub started_at: EpochSec,
+    model_reloader: RwLock<Option<Arc<dyn ModelReloader>>>,
+    world_observer: RwLock<Option<Arc<dyn WorldUpdateObserver>>>,
     last_readiness: AtomicU8,
 }
 
@@ -94,6 +121,8 @@ impl AppState {
             reload_source,
             counters: RouteCounters::default(),
             started_at,
+            model_reloader: RwLock::new(None),
+            world_observer: RwLock::new(None),
             last_readiness: AtomicU8::new(u8::MAX),
             clock,
             config,
@@ -109,6 +138,40 @@ impl AppState {
             served: self.counters.served.load(Ordering::Relaxed),
             rejected: self.counters.rejected.load(Ordering::Relaxed),
             overloaded: self.counters.overloaded.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn set_model_reloader(&self, reloader: Arc<dyn ModelReloader>) {
+        let mut slot = self
+            .model_reloader
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(reloader);
+    }
+
+    pub fn model_reloader(&self) -> Option<Arc<dyn ModelReloader>> {
+        self.model_reloader
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_world_observer(&self, observer: Arc<dyn WorldUpdateObserver>) {
+        let mut slot = self
+            .world_observer
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(observer);
+    }
+
+    pub fn notify_world_updated(&self) {
+        let observer = self
+            .world_observer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(obs) = observer {
+            obs.on_world_updated();
         }
     }
 

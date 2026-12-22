@@ -60,6 +60,7 @@ pub struct World {
     tt_generation: AtomicU64,
     overlay_generation: AtomicU64,
     forecast_generation: AtomicU64,
+    calib_wal_offset: AtomicU64,
     model_checksum_failed: AtomicBool,
 }
 
@@ -86,6 +87,7 @@ impl World {
             tt_generation: AtomicU64::new(0),
             overlay_generation: AtomicU64::new(0),
             forecast_generation: AtomicU64::new(0),
+            calib_wal_offset: AtomicU64::new(0),
             model_checksum_failed: AtomicBool::new(false),
         }
     }
@@ -101,6 +103,18 @@ impl World {
 
     pub fn timetable(&self) -> Option<Arc<Timetable>> {
         self.timetable.load_full()
+    }
+
+    pub fn overlay(&self) -> Arc<RtOverlay> {
+        self.overlay.load_full()
+    }
+
+    pub fn calib_wal_offset(&self) -> u64 {
+        self.calib_wal_offset.load(Ordering::Acquire)
+    }
+
+    pub fn set_calib_wal_offset(&self, offset: u64) {
+        self.calib_wal_offset.store(offset, Ordering::Release);
     }
 
     pub fn epoch(&self) -> u64 {

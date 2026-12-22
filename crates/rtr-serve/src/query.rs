@@ -22,10 +22,13 @@ use crate::config::{MAX_ROUTE_WINDOW_SEC, MAX_TRANSFERS_CAP};
 use crate::error::ApiError;
 use crate::reload::berlin_date;
 
-/// Raw `GET /api/route` parameters.
+/// Raw `GET /api/route` parameters (accepting legacy SPA query aliases without
+/// weakening strict [`QueryRequest`] validation).
 #[derive(Debug, Default, Deserialize)]
 pub struct RouteParams {
+    #[serde(alias = "origin")]
     pub from: Option<String>,
+    #[serde(alias = "destination")]
     pub to: Option<String>,
     pub date: Option<String>,
     pub min_dep: Option<String>,
@@ -33,9 +36,21 @@ pub struct RouteParams {
     pub mode: Option<String>,
     pub walk_pace: Option<String>,
     pub max_transfers: Option<String>,
+    #[serde(alias = "risk_profile")]
     pub risk: Option<String>,
     pub theta: Option<String>,
+    #[serde(alias = "include_alternatives")]
     pub alternatives: Option<String>,
+    /// Legacy SPA parameter accepted for compatibility (not yet modeled in v2 routing).
+    pub miss_penalty: Option<String>,
+    /// Legacy SPA parameter accepted for compatibility.
+    pub hub_walks: Option<String>,
+    /// Legacy SPA parameter accepted for compatibility.
+    pub sim: Option<String>,
+    /// Legacy SPA parameter accepted for compatibility.
+    pub deadline: Option<String>,
+    /// Legacy SPA parameter accepted for compatibility.
+    pub walk_offset: Option<String>,
 }
 
 fn required<'a>(name: &str, value: &'a Option<String>) -> Result<&'a str, ApiError> {
