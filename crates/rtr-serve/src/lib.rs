@@ -42,8 +42,10 @@ pub use audit::{
     AuditBus, AuditEnvelope, AuditEvent, AuditReceiver, AuditStats, DEFAULT_AUDIT_CAPACITY,
 };
 pub use config::{
-    ABSENT_HASH, MAX_ROUTE_WINDOW_SEC, MAX_TRANSFERS_CAP, STATIC_CONFIG_NAMES, ServeConfig,
-    load_static_config_hashes,
+    ABSENT_HASH, CrossKeyTwin, DEFAULT_SERVICE_DAYS_AHEAD, HubTransferOverride,
+    MAX_ROUTE_WINDOW_SEC, MAX_TRANSFER_TIMES_BYTES, MAX_TRANSFERS_CAP, ParametricTransferDefaults,
+    STATIC_CONFIG_NAMES, ServeConfig, TransferTimesConfig, ZonePairTransfer,
+    load_static_config_hashes, parse_transfer_times_json, resolve_transfer_times_path,
 };
 pub use error::{ApiError, ServeError};
 pub use forecast::ForecastSnapshot;
@@ -53,8 +55,14 @@ pub use refresh::{
     FileRtSource, RefreshOutcome, RefreshStats, RefreshTrigger, RtFrameObserver, RtFrameSource,
     refresh_once, refresh_once_with_observer, run_refresh_loop, run_refresh_loop_with_observer,
 };
-pub use reload::{ReloadReport, berlin_date, reload_timetable};
+pub use reload::{
+    ReloadReport, berlin_date, needs_midnight_rollover, reload_timetable, rolling_service_dates,
+    summarize_service_dates,
+};
 pub use server::{ServerHandle, admin_router, public_router, spawn_servers};
 pub use shadow::{ShadowForecastSlots, ShadowJob, ShadowOutcome, ShadowStats, compare_responses};
 pub use state::{AppState, ModelReloadReport, ModelReloader, ReloadSource, WorldUpdateObserver};
-pub use world::{Generations, SnapshotError, World, WorldSnapshot};
+pub use world::{
+    Generations, RuntimeObservability, RuntimeObservabilitySnapshot, SnapshotError, World,
+    WorldSnapshot,
+};

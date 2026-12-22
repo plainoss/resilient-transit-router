@@ -1311,3 +1311,299 @@ async fn skipped_stops_surface_in_rt_refresh_metrics_status_and_bottlenecks() {
 
     h.stop().await;
 }
+
+#[tokio::test]
+async fn inference_failed_is_split_from_model_checksum_failed() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+
+    // 1. inference_failed alone -> 503 with degraded_reason="inference_failed".
+    h.state.world.set_inference_failed(true);
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status, 503);
+    let j = r.json();
+    assert_eq!(j["degraded_reason"], "inference_failed");
+    assert_eq!(j["inference_failed"], true);
+    assert!(
+        j["degraded_flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "inference_failed")
+    );
+    let hj = h.get("/api/health").await.json();
+    assert_eq!(hj["degraded_reason"], "inference_failed");
+    assert_eq!(hj["inference_failed"], true);
+    let sj = h.admin_get("/admin/status").await.json();
+    assert_eq!(sj["inference_failed"], true);
+    assert_eq!(sj["assessment"]["inference_failed"], true);
+    let m = h.admin_get("/metrics").await;
+    assert!(m.body.contains("rtr_inference_failed 1"), "{}", m.body);
+    assert!(m.body.contains("rtr_ready 0"), "{}", m.body);
+
+    // 2. publish_forecast auto-clears inference_failed -> 200 ready.
+    let gen1 = h.state.world.next_forecast_generation();
+    let src = forecast_source(&h.tt(), Some(at(9, 0)), 0.05, 5.0, "fresh");
+    h.state
+        .world
+        .publish_forecast(rtr_serve::ForecastSnapshot::new(
+            gen1,
+            rtr_core::EpochSec::new(at(9, 0)),
+            "champion",
+            Arc::new(src),
+        ));
+    let r2 = h.get("/readyz").await;
+    assert_eq!(r2.status, 200);
+    assert_eq!(r2.json()["degraded_reason"], "none");
+    assert_eq!(r2.json()["inference_failed"], false);
+    assert!(
+        h.admin_get("/metrics")
+            .await
+            .body
+            .contains("rtr_inference_failed 0")
+    );
+
+    // 3. Precedence: model_checksum_failed wins over inference_failed and stays
+    //    sticky across publish_forecast (while inference_failed clears).
+    h.state.world.set_model_checksum_failed(true);
+    h.state.world.set_inference_failed(true);
+    let r3 = h.get("/readyz").await;
+    assert_eq!(r3.status, 503);
+    assert_eq!(r3.json()["degraded_reason"], "model_checksum_failed");
+    assert_eq!(r3.json()["inference_failed"], true);
+    let gen2 = h.state.world.next_forecast_generation();
+    let src2 = forecast_source(&h.tt(), Some(at(9, 0)), 0.05, 5.0, "fresh2");
+    h.state
+        .world
+        .publish_forecast(rtr_serve::ForecastSnapshot::new(
+            gen2,
+            rtr_core::EpochSec::new(at(9, 0)),
+            "champion",
+            Arc::new(src2),
+        ));
+    let r4 = h.get("/readyz").await;
+    assert_eq!(r4.status, 503);
+    assert_eq!(r4.json()["degraded_reason"], "model_checksum_failed");
+    assert_eq!(r4.json()["inference_failed"], false);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn observability_metrics_and_admin_status_expose_all_gauges_and_omit_nan() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+
+    // Unset optional float gauges must be omitted from /metrics and null in /admin/status.
+    let m0 = h.admin_get("/metrics").await;
+    assert_eq!(m0.status, 200);
+    for absent in [
+        "rtr_rt_unmatched_ratio",
+        "rtr_calib_offset_min",
+        "rtr_calib_cancel_offset_logit",
+        "rtr_live_mae_min",
+        "rtr_live_brier_gt15",
+        "rtr_live_brier_cancel",
+        "rtr_live_q90_cov",
+        "rtr_feature_imputed_ratio",
+        "rtr_owner_unk_ratio",
+    ] {
+        assert!(
+            !m0.body.contains(absent),
+            "unexpected {absent} in:\n{}",
+            m0.body
+        );
+    }
+    assert!(m0.body.contains("rtr_static_gtfs_age_sec -1"));
+    assert!(m0.body.contains("rtr_static_gtfs_days_remaining -1"));
+    assert!(m0.body.contains("rtr_inference_failed 0"));
+    assert!(m0.body.contains("rtr_transfer_times_hubs 0"));
+
+    // Populate all observability signals.
+    let loaded_ts = at(9, 0) - 120;
+    h.state.world.record_static_gtfs_loaded(
+        loaded_ts,
+        vec!["2026-12-22".to_string(), "2026-12-23".to_string()],
+        Some("2026-12-22".to_string()),
+        Some("2026-12-23".to_string()),
+        1,
+    );
+    let tt_cfg = rtr_serve::parse_transfer_times_json(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/transfer_times.json"),
+    )
+    .unwrap();
+    let expected_hubs = tt_cfg.hub_count() as u64;
+    h.state.world.set_transfer_times(tt_cfg);
+    h.state.world.set_rt_unmatched_ratio(Some(0.125));
+    h.state
+        .world
+        .set_calibration_metrics(Some(1.5), 42, Some(-0.25));
+    h.state
+        .world
+        .set_live_accuracy_metrics(Some(2.25), Some(0.08), Some(0.04), Some(0.91), 300);
+    h.state
+        .world
+        .set_feature_drift_metrics(Some(0.02), Some(0.03));
+
+    let m = h.admin_get("/metrics").await;
+    assert_eq!(m.status, 200);
+    for expected in [
+        "rtr_static_gtfs_age_sec 120",
+        "rtr_static_gtfs_days_remaining 1",
+        "rtr_rt_unmatched_ratio 0.125",
+        "rtr_calib_offset_min 1.5",
+        "rtr_calib_sample_count 42",
+        "rtr_calib_cancel_offset_logit -0.25",
+        "rtr_live_mae_min 2.25",
+        "rtr_live_brier_gt15 0.08",
+        "rtr_live_brier_cancel 0.04",
+        "rtr_live_q90_cov 0.91",
+        "rtr_live_scored_n 300",
+        "rtr_feature_imputed_ratio 0.02",
+        "rtr_owner_unk_ratio 0.03",
+        "rtr_inference_failed 0",
+    ] {
+        assert!(
+            m.body.contains(expected),
+            "missing '{expected}' in:\n{}",
+            m.body
+        );
+    }
+    assert!(
+        m.body
+            .contains(&format!("rtr_transfer_times_hubs {expected_hubs}"))
+    );
+
+    let st = h.admin_get("/admin/status").await.json();
+    let obs = &st["observability"];
+    assert_eq!(obs["static_gtfs_age_sec"], 120);
+    assert_eq!(obs["static_gtfs_days_remaining"], 1);
+    assert_eq!(obs["static_gtfs_min_date"], "2026-12-22");
+    assert_eq!(obs["static_gtfs_max_date"], "2026-12-23");
+    assert_eq!(obs["transfer_times_loaded_hubs"], expected_hubs);
+    assert_eq!(obs["rt_unmatched_ratio"], 0.125);
+    assert_eq!(obs["calib_offset_min"], 1.5);
+    assert_eq!(obs["calib_sample_count"], 42);
+    assert_eq!(obs["calib_cancel_offset_logit"], -0.25);
+    assert_eq!(obs["live_mae_min"], 2.25);
+    assert_eq!(obs["live_brier_gt15"], 0.08);
+    assert_eq!(obs["live_brier_cancel"], 0.04);
+    assert_eq!(obs["live_q90_cov"], 0.91);
+    assert_eq!(obs["live_scored_n"], 300);
+    assert_eq!(obs["feature_imputed_ratio"], 0.02);
+    assert_eq!(obs["owner_unk_ratio"], 0.03);
+    assert_eq!(obs["inference_failed"], false);
+
+    // Non-finite floats are normalized back to None/omitted.
+    h.state.world.set_live_accuracy_metrics(
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        None,
+        Some(f64::NEG_INFINITY),
+        10,
+    );
+    let m2 = h.admin_get("/metrics").await;
+    assert!(!m2.body.contains("rtr_live_mae_min"));
+    assert!(!m2.body.contains("rtr_live_brier_gt15"));
+    assert!(!m2.body.contains("rtr_live_brier_cancel"));
+    assert!(!m2.body.contains("rtr_live_q90_cov"));
+    assert!(m2.body.contains("rtr_live_scored_n 10"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn admin_reload_uses_rolling_window_and_loads_transfer_times() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/synthetic");
+    let tt_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/transfer_times.json");
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        config: ServeConfig {
+            allow_no_forecast: true,
+            service_days_ahead: 2,
+            db_rail_only: true,
+            transfer_times_path: Some(tt_path),
+            ..ServeConfig::default()
+        },
+        reload_source: Some(rtr_serve::ReloadSource {
+            gtfs_dir: fixtures,
+            service_dates: Vec::new(),
+        }),
+        ..HarnessOpts::default()
+    })
+    .await;
+
+    let r = http(h.admin, "POST", "/admin/reload", None, &[]).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(
+        j["service_dates"].as_array().unwrap().len(),
+        3,
+        "expected [today, today+1, today+2]: {j}"
+    );
+    assert_eq!(j["service_dates"][0], "2026-12-22");
+    assert_eq!(j["service_dates"][1], "2026-12-23");
+    assert_eq!(j["service_dates"][2], "2026-12-24");
+    assert!(j["transfer_times_hubs"].as_u64().unwrap() >= 10);
+
+    let st = h.admin_get("/admin/status").await.json();
+    assert_eq!(st["service_days_ahead"], 2);
+    assert_eq!(st["db_rail_only"], true);
+    assert_eq!(st["transfer_times_configured"], true);
+    assert_eq!(st["observability"]["static_gtfs_age_sec"], 0);
+    assert_eq!(st["observability"]["static_gtfs_days_remaining"], 2);
+    assert_eq!(st["observability"]["static_gtfs_min_date"], "2026-12-22");
+    assert_eq!(st["observability"]["static_gtfs_max_date"], "2026-12-24");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn admin_reload_rejects_malformed_explicit_transfer_times() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/synthetic");
+    let bad_dir = TempDir::new("bad-tt");
+    let bad_file = bad_dir.path().join("transfer_times.json");
+    std::fs::write(&bad_file, "{not valid json").unwrap();
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        config: ServeConfig {
+            allow_no_forecast: true,
+            transfer_times_path: Some(bad_file),
+            ..ServeConfig::default()
+        },
+        reload_source: Some(rtr_serve::ReloadSource {
+            gtfs_dir: fixtures,
+            service_dates: vec![chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap()],
+        }),
+        ..HarnessOpts::default()
+    })
+    .await;
+    let r = http(h.admin, "POST", "/admin/reload", None, &[]).await;
+    assert_eq!(r.status, 500, "{}", r.body);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn refresh_once_updates_rt_unmatched_ratio_and_detects_hash_changes() {
+    let h = Harness::default().await;
+    let (src, path) = rt_source(&h);
+    let matched_pb = rt_frame("t_ice22", 180, at(9, 0));
+    std::fs::write(&path, &matched_pb).unwrap();
+    let o1 = refresh_once(&h.state, &src).await.unwrap();
+    assert!(o1.changed);
+    assert_eq!(o1.matched_trips, 1);
+    assert_eq!(h.state.world.rt_unmatched_ratio(), Some(0.0));
+
+    // Re-fetching identical bytes reports changed=false.
+    let o2 = refresh_once(&h.state, &src).await.unwrap();
+    assert!(!o2.changed);
+    assert_eq!(h.state.world.rt_unmatched_ratio(), Some(0.0));
+
+    // Unmatched trip reports changed=true and ratio=1.0.
+    std::fs::write(&path, rt_frame("t_unknown", 180, at(9, 1))).unwrap();
+    let o3 = refresh_once(&h.state, &src).await.unwrap();
+    assert!(o3.changed);
+    assert_eq!(o3.matched_trips, 0);
+    assert_eq!(h.state.world.rt_unmatched_ratio(), Some(1.0));
+    h.stop().await;
+}

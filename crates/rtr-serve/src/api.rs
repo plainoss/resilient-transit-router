@@ -17,7 +17,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
 use rtr_core::{
-    AgencyId, ClusterEpoch, ClusterId, DegradedReason, HealthSnapshot, JourneyUidKey, JourneyUidV2,
+    AgencyId, ClusterEpoch, ClusterId, DegradedReason, FeedHealth, JourneyUidKey, JourneyUidV2,
     OperatorUid, QueryRequest, StopId, TripId,
 };
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
@@ -33,7 +33,7 @@ use crate::audit::AuditEvent;
 use crate::error::ApiError;
 use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request};
-use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess, assess_for_snapshot};
+use crate::readiness::{ForecastStatus, RtStatus, assess, assess_for_snapshot};
 use crate::shadow::ShadowJob;
 use crate::state::AppState;
 use crate::world::{Generations, SnapshotError, WorldSnapshot};
@@ -47,8 +47,15 @@ pub async fn livez() -> Json<serde_json::Value> {
 
 #[derive(Serialize)]
 struct ReadyBody {
-    #[serde(flatten)]
-    assessment: Assessment,
+    ready: bool,
+    degraded: bool,
+    degraded_reason: &'static str,
+    degraded_flags: Vec<&'static str>,
+    inference_failed: bool,
+    timetable_loaded: bool,
+    forecast: ForecastStatus,
+    rt: RtStatus,
+    generations: Generations,
     mode: &'static str,
 }
 
@@ -66,11 +73,20 @@ pub async fn readyz(State(state): Shared) -> Response {
     } else {
         "full"
     };
+    let degraded_reason = a.degraded_reason_str();
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
         Json(ReadyBody {
-            assessment: a,
+            ready: a.ready,
+            degraded: a.degraded,
+            degraded_reason,
+            degraded_flags: a.degraded_flags,
+            inference_failed: a.inference_failed,
+            timetable_loaded: a.timetable_loaded,
+            forecast: a.forecast,
+            rt: a.rt,
+            generations: a.generations,
             mode,
         }),
     )
@@ -88,22 +104,26 @@ struct TimetableInfo {
 
 #[derive(Serialize)]
 struct HealthBody {
-    #[serde(flatten)]
-    snapshot: HealthSnapshot,
+    active_delayed_trips: u64,
+    cumulative_delayed_today: u64,
+    degraded_reason: &'static str,
+    feeds: Vec<FeedHealth>,
     ready: bool,
     degraded: bool,
     degraded_flags: Vec<&'static str>,
+    inference_failed: bool,
     generations: Generations,
     forecast: ForecastStatus,
     rt: RtStatus,
     timetable: TimetableInfo,
 }
 
-/// `GET /api/health` — [`HealthSnapshot`] plus generation ids and flags.
+/// `GET /api/health` — [`rtr_core::HealthSnapshot`] plus generation ids and flags.
 pub async fn health(State(state): Shared) -> Response {
     let now = state.now();
     let a = assess(&state, now);
     state.note_readiness(a.ready, a.degraded_reason);
+    let degraded_reason = a.degraded_reason_str();
     let timetable = match state.world.timetable() {
         Some(tt) => TimetableInfo {
             loaded: true,
@@ -127,10 +147,14 @@ pub async fn health(State(state): Shared) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(HealthBody {
-            snapshot: a.health,
+            active_delayed_trips: a.health.active_delayed_trips,
+            cumulative_delayed_today: a.health.cumulative_delayed_today,
+            degraded_reason,
+            feeds: a.health.feeds,
             ready: a.ready,
             degraded: a.degraded,
             degraded_flags: a.degraded_flags,
+            inference_failed: a.inference_failed,
             generations: a.generations,
             forecast: a.forecast,
             rt: a.rt,
