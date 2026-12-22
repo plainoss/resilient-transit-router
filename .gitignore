@@ -60,6 +60,11 @@ web-app/dist/
 *.pt
 *.pem
 *.key
+*.crt
+*.p12
+*.pfx
+secrets/
+certs/
 *.pid
 .ruff_cache/
 
