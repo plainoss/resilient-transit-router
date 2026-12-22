@@ -527,3 +527,51 @@
    - *Rationale:* Preserves exact unit-ball direction for large finite factor outputs while preserving `NaN` and returning finite `0.0` on literal `±inf`.
 4. **Enforced `payload_len % RTRM_ALIGNMENT == 0` in `rtr-ml::container::load_rtrm_v2_timed`.**
    - *Rationale:* Both `pipeline/rtrm_v2/export_rtrm_v2.py` and `rtr-ml::container::pack_rtrm_v2` always pad payloads to 64 B; left `rtr-cli::rtrm::pack_bundle` unpadded to preserve its existing arbitrary-payload API.
+
+## Stage 3.3 — audit-fix-route-serve
+
+- **Branch:** `feat/audit-fix-route-serve` (rebased onto `origin/main` `cbc9824`)
+- **Ownership:** `crates/rtr-routing/`, `crates/rtr-serve/`, `bins/rtr/`, and this section of `safe_rust_port_status.md`. `rtr-core`, `rtr-timetable`, `rtr-ingest`, `rtr-ml`, `rtr-archive`, `bins/rtr-cli`, `Cargo.lock`, `engine/`, and `services/` untouched.
+
+### Audit Subagent 2 Fixes Landed (16/16 + coordinator follow-up #56)
+**HIGH**
+1. `crates/rtr-routing/src/corridor.rs`: Relaxed horizontal footpaths with `0.35` (`0.70 * 0.50` matching `WalkPace::Fast` and the `0.50` floor in `scale_intermediate_transfer_sec`) so backward corridor pruning is strictly admissible; added exhaustive relaxation and end-to-end `Fast` + `k=0.5` tests.
+2. `crates/rtr-routing/src/raptor.rs`: Computed `rem_legs` from the round budget (`max_legs.saturating_sub(round + 1)` after alighting, `max_legs.saturating_sub(round)` before boarding) at all 4 sites instead of `max_transfers.saturating_sub(transfers)`; added stay-seated 3-leg chain regression test.
+
+**MEDIUM**
+3. `crates/rtr-routing/src/raptor.rs` + `meat.rs`: Stored unscaled `base_transfer_walk_before_sec` in `FastLabel` (keeping `FastLabel` at 56 B) and exposed it on `CandidateTransitLeg` (with `#[serde(default)]`); `materialize_itinerary` computes scaled `transfer_walk_before_sec`, while MC `walk_triangular_params_with_platform` uses `base_transfer_walk_before_sec` so `walk_pace` is applied once and `k_sweep_scale` never distorts MC scoring; added test.
+4. `crates/rtr-routing/src/meat.rs`: Fixed dead `rt_floor_arr.min(leg_sched_arr_min - 15.0)` floor (now respects live `rt_arr` when present while preserving `-15 min` early MoLN recovery when `rt_arr` is `None`); on cancellation, set `cur_arr_min = cur_arr_min.max(cand.arr_sched / 60.0)` and `break` without double-penalizing `fc.p95_delay_min.max(30.0)` on top of `miss_penalty_min`; added both tests.
+5. `crates/rtr-routing/src/raptor.rs`: Updated `visited_cluster` and `visited_ancestor_cluster` to also inspect each ancestor leg's boarding stop cluster via `view.trip_stop_at(node.trip, usize::from(node.board_pos))`, preventing inter-cluster footpath + leg chains from looping back into a previously boarded cluster; added test.
+6. `crates/rtr-serve/src/readiness.rs` + `api.rs`: Added `assess_for_snapshot(state, Option<&WorldSnapshot>, now)` reusing cached `health.active_delayed_trips` (zero `overlay.trips` scan on HTTP requests); `/api/route` evaluates degradation flags against its captured `snapshot` (no second `world.snapshot()` skew). Updated `health_separates_active_from_cumulative_delayed_trips` to call `refresh_once` after advancing the clock.
+7. `crates/rtr-serve/src/shadow.rs` + `api.rs`: Guarded `set_challenger`, `promote_challenger`, and `rollback` with `transition_lock: Mutex<()>` (keeping atomic `N-1` swap semantics; `rollback` logs rolled-back generation and returns `bool` consuming `N-1`); skipped shadow dispatch (and called `record_skipped_busy()`) when `route_gate.available_permits() == 0`; added test.
+8. `crates/rtr-routing/src/raptor.rs`: Added bounded static `SCRATCH_POOL` (`OnceLock<Mutex<Vec<RaptorScratch>>>`, capped at `(2 * rayon::current_num_threads()).clamp(2, 16)`) with RAII `ScratchGuard` and `RaptorScratch::reset_for` to reuse scratch buffers across Round 1 and all K-sweep jobs; covered by repeated-query reuse assertion.
+
+**LOW**
+9. `crates/rtr-serve/src/refresh.rs`: Added `MAX_RT_FILE_BYTES` (64 MiB) metadata + `.take(MAX + 1)` cap and 3-attempt short torn-read retry (25 ms) on `FileRtSource::fetch`; added empty/oversized test.
+10. `crates/rtr-serve/src/readiness.rs`: Aligned `degraded_reason` precedence strictly with docs (`missing_feed` → `model_checksum_failed` → `rt_frozen` → `forecast_stale`); added test.
+11. `crates/rtr-serve/src/query.rs`: Treated trimmed-empty `?min_dep=` (and `?max_dep=`) identically to `None` for the 24 h vs 3 h default span; added test.
+12. `crates/rtr-serve/src/admin.rs`: Compared fixed-length `rtr_core::sha256_bytes` digests in `constant_time_eq` (no early return on length mismatch); added test.
+13. `crates/rtr-serve/src/server.rs`: Routed bare `/api` to `api::api_not_found` (404 JSON, never SPA `index.html`); asserted in `spa_is_served_when_dist_exists_and_absent_dist_never_fails_startup`.
+14. `crates/rtr-serve/src/audit.rs`: Set `jsonl_sink = true` inside `drain()` only when opening the JSONL sink succeeds (not preemptively in `AuditBus::spawn`); added failing-open test (uses `handle.abort()` since `drain` holds a clone of `AuditBus`/`tx`).
+15. `crates/rtr-routing/src/raptor.rs`: Added total-order `cmp_transit_keys` tie-breaker in `deduplicate_candidates` sort for cross-process determinism; added test.
+16. `crates/rtr-routing/src/forecast.rs`: Marked future-dated `generated_at` (negative age or overflow) as `Degraded(DegradedReason::ForecastStale)`; added test.
+
+**Follow-up (#56)**
+17. `crates/rtr-routing/src/rtr_timetable_adapter.rs`: Guarded `trip_stop_rt` against `trip_state.is_unavailable()` and explicit `ev.state == RealtimeState::NoData` (matching `rt_overlay.rs:324-350`), preserving `trip_state` when the trip is cancelled/skipped and clearing delays.
+
+### Verification (`CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2`)
+- `cargo +stable fmt --all --check` — passed
+- `cargo +stable clippy --workspace --all-targets --locked --ignore-rust-version -- -D warnings` — passed (0 warnings)
+- `cargo test --workspace --locked` — `181` passed + `2` doc-tests (`183` total), `0` failed, `4` ignored (`rtr_archive: 4`, `rtr_cli: 32`, `rtr_core: 29`, `rtr_ingest: 10+6`, `rtr_ml: 16+3`, `rtr_routing: 20+5+9` incl. 40-graph recall, `nigiri` oracle, §7 fixtures, `fixture8`, `rtr_serve: 1+12+22+0`, `rtr_timetable: 12`, doc-tests: `2`)
+- `cargo check -p rtr --no-default-features --features edge --locked` — passed
+- `cargo tree -p rtr --no-default-features --features edge --locked -e normal --prefix none` exact `zstd-sys` guard — passed (`OK: zstd-sys absent`)
+
+### Autonomous Engineering Decisions (`audit-fix-route-serve`)
+1. **Conservative `0.35` horizontal footpath relaxation in `corridor.rs`.**
+   - *Rationale:* Matches `WalkPace::Fast` (`0.70`) × minimum `k_sweep_scale` clamp (`0.50`) without breaking `CorridorConfig` or `compute_backward_corridor_bound` signatures.
+2. **Stored `base_transfer_walk_before_sec` in `FastLabel` instead of adding a second `u32` field.**
+   - *Rationale:* Preserves `FastLabel`'s `56 B` cache-line footprint (retaining the `86c7e04` tail-latency win); `materialize_itinerary` computes scaled `transfer_walk_before_sec` once per surviving candidate.
+3. **Preserved `ShadowForecastSlots::rollback(&self) -> bool` and `ShadowJob` signatures.**
+   - *Rationale:* Keeps existing public API and test contract (`audit_shadow.rs:192` asserts `N-1` slot consumption) while guarding all transitions with `transition_lock: Mutex<()>` and checking `route_gate.available_permits() > 0` before dispatch in `api.rs`.
+4. **Module-level bounded `SCRATCH_POOL` (`OnceLock<Mutex<Vec<RaptorScratch>>>`) in `raptor.rs`.**
+   - *Rationale:* Reuses scratch buffers even for direct `discover_candidates` / `route_query` callers that do not pass `&RoutingPool`; capped at `(2 * rayon::current_num_threads()).clamp(2, 16)`.

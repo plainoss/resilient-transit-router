@@ -846,8 +846,8 @@ async fn trimmed_empty_min_dep_uses_full_day_span_with_date() {
     let h = Harness::default().await;
     let tt = h.tt();
     let base = rtr_serve::query::RouteParams {
-        from: Some("2or8".to_string()),
-        to: Some("8000261".to_string()),
+        from: Some(h.fra.as_ref().unwrap().to_string()),
+        to: Some(h.muc.as_ref().unwrap().to_string()),
         date: Some("2026-12-22".to_string()),
         min_dep: None,
         max_dep: None,

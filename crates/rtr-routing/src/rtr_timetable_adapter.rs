@@ -301,30 +301,37 @@ impl<'a> TimetableView for TimetableRtView<'a> {
 
     fn trip_stop_rt(&self, trip: u32, pos: usize) -> ViewStopRt {
         let base_t = self.timetable.n_trips() as u32;
-        let (ev, trip_delay_sec) = if trip < base_t {
+        let (ev, trip_delay_sec, trip_state) = if trip < base_t {
             match self.rt.trip_rt(TripIdx(trip)) {
-                Some(tr) => (tr.event_at(pos), tr.trip_delay_sec),
+                Some(tr) => (tr.event_at(pos), tr.trip_delay_sec, tr.state),
                 None => return ViewStopRt::NO_DATA,
             }
         } else {
             let idx = (trip - base_t) as usize;
-            let ev = self
+            let (ev, st) = self
                 .extra_trips
                 .get(idx)
-                .and_then(|t| t.rt_events.get(pos).copied())
-                .unwrap_or_default();
-            (ev, None)
+                .map(|t| (t.rt_events.get(pos).copied().unwrap_or_default(), t.state))
+                .unwrap_or((Default::default(), RealtimeState::NoData));
+            (ev, None, st)
         };
-        let (arr_delay_sec, dep_delay_sec) = if ev.is_unavailable() {
-            (None, None)
+        let trip_unavailable = trip_state.is_unavailable();
+        let state = if trip_unavailable && !ev.is_unavailable() {
+            trip_state
         } else {
-            (
-                ev.arr_delay_sec.or(trip_delay_sec),
-                ev.dep_delay_sec.or(trip_delay_sec),
-            )
+            ev.state
         };
+        let (arr_delay_sec, dep_delay_sec) =
+            if trip_unavailable || ev.is_unavailable() || ev.state == RealtimeState::NoData {
+                (None, None)
+            } else {
+                (
+                    ev.arr_delay_sec.or(trip_delay_sec),
+                    ev.dep_delay_sec.or(trip_delay_sec),
+                )
+            };
         ViewStopRt {
-            state: ev.state,
+            state,
             arr_delay_sec,
             dep_delay_sec,
             track_changed: ev.track_changed,
