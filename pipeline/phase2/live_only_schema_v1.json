@@ -1,0 +1,922 @@
+{
+  "schema_version": "live_only_v1",
+  "source_rust_file": "bins/rtr/src/control.rs",
+  "source_feature_commit": "e4f1d12",
+  "x_mask_missing_is_one": false,
+  "x_mask_polarity": "one_is_present_zero_is_missing",
+  "prior_mode": "none",
+  "floor_bias_indicator": "constant_0.0",
+  "pair_margin_semantics": "scheduled_only",
+  "n_num_cols": 78,
+  "n_mask_cols": 26,
+  "n_cat_cols": 3,
+  "num_cols": [
+    "d_ris",
+    "d_obs_upstream",
+    "d_obs_arr_last",
+    "d_obs_dep_last",
+    "v_delay",
+    "dwell_recovery_min",
+    "h_arr_min",
+    "log1p_h_arr_min",
+    "sqrt_h_arr_min",
+    "ris_age_min",
+    "has_ris_snapshot",
+    "has_obs_upstream",
+    "is_platform_changed",
+    "is_canceled_ris",
+    "hub_late_rate_at_tnow",
+    "elapsed_stops",
+    "stops_remaining",
+    "stop_seq",
+    "frac_done",
+    "tod_sin",
+    "tod_cos",
+    "is_weekend",
+    "lat",
+    "lon",
+    "dist_km",
+    "bearing",
+    "dwell_sched_min",
+    "is_regional",
+    "d_obs_origin",
+    "d_obs_max_so_far",
+    "d_obs_min_so_far",
+    "d_obs_delta_3stops",
+    "n_stops_gained_delay",
+    "frac_stops_late",
+    "h_arr_log1p",
+    "h_arr_clamped_210",
+    "h_over_210",
+    "hub_late_15m",
+    "hub_late_60m",
+    "hub_late_180m",
+    "hub_shock_trend",
+    "hub_p90_delay_60m",
+    "hub_cancel_rate_60m",
+    "line_cancel_rate_60m",
+    "corridor_late_60m",
+    "dow_sin",
+    "dow_cos",
+    "is_friday_pm",
+    "is_sunday_pm",
+    "is_public_holiday",
+    "is_bridge_day",
+    "is_ferien_local",
+    "ferien_pop_share",
+    "stops_to_terminus",
+    "is_terminus_stop",
+    "platform_delta_tracks",
+    "rem_dwell_slack_ahead_min",
+    "n_upstream_stops_canceled",
+    "is_overdue_ghost",
+    "overdue_ghost_min",
+    "owner_cancel_rate_3h",
+    "skipped_stops_ahead",
+    "bypassed_sched_min",
+    "ris_vs_obs_diff",
+    "asinh_d_ris",
+    "d_ris_vel_per_h",
+    "d_ris_update_count",
+    "ris_fresh_x_obs",
+    "platform_changed_upstream",
+    "hub_in_deg",
+    "hub_out_deg",
+    "hub_n_platforms",
+    "hub_has_sbahn_and_fv",
+    "same_corridor_fv_disrupted",
+    "asinh_d_obs_upstream",
+    "obs_age_min",
+    "d_obs_decayed",
+    "obs_ris_age_diff"
+  ],
+  "mask_cols": [
+    "asinh_d_obs_upstream",
+    "corridor_late_60m",
+    "d_obs_arr_last",
+    "d_obs_decayed",
+    "d_obs_delta_3stops",
+    "d_obs_dep_last",
+    "d_obs_max_so_far",
+    "d_obs_min_so_far",
+    "d_obs_origin",
+    "d_obs_upstream",
+    "d_ris_vel_per_h",
+    "dwell_recovery_min",
+    "frac_stops_late",
+    "hub_cancel_rate_60m",
+    "hub_late_15m",
+    "hub_late_180m",
+    "hub_late_60m",
+    "hub_p90_delay_60m",
+    "hub_shock_trend",
+    "line_cancel_rate_60m",
+    "obs_age_min",
+    "obs_ris_age_diff",
+    "owner_cancel_rate_3h",
+    "ris_age_min",
+    "ris_fresh_x_obs",
+    "ris_vs_obs_diff"
+  ],
+  "cat_cols": [
+    "cat_idx",
+    "owner_idx",
+    "tod_bucket"
+  ],
+  "cat_vocab": [
+    "__UNK__",
+    "ICE",
+    "IC",
+    "RE",
+    "RB",
+    "S"
+  ],
+  "edge_types": [
+    "trip_next"
+  ],
+  "edge_direction": "forward_only",
+  "edge_attr_dims": {
+    "trip_next": 1
+  },
+  "edge_attr_cols": {
+    "trip_next": [
+      "run_min"
+    ]
+  },
+  "edge_attr_note": "Directed forward stop-to-stop edges within each active trip only (edge_type=0). Slot 0 is run_min = clamp((v_sched_arr - u_sched_dep_or_arr) / 60.0, 0.0, 240.0), matching control.rs.",
+  "canonical_owner_vocab_size": 70,
+  "owner_vocab": [
+    "__UNK__",
+    "DB_FERN",
+    "DB_REGIO_SBAHN_STUTTGART",
+    "DB_REGIO_BY",
+    "DB_REGIO_NRW",
+    "DB_REGIO_MITTE",
+    "DB_REGIO_NORDOST",
+    "DB_REGIO_SUEDOST",
+    "DB_REGIO_BW",
+    "DB_REGIO_NORD",
+    "DB_REGIO_OTHER",
+    "S_BAHN_BERLIN",
+    "S_BAHN_HAMBURG",
+    "S_BAHN_HANNOVER",
+    "S_BAHN_MUENCHEN",
+    "FLIXTRAIN",
+    "OEBB",
+    "SBB",
+    "SNCF",
+    "SNCB",
+    "NS",
+    "DSB",
+    "CFL",
+    "CD",
+    "PKP",
+    "ZSSK",
+    "MAV",
+    "TRENITALIA",
+    "HZPP",
+    "EUROSTAR",
+    "WESTBAHN",
+    "LEO_EXPRESS",
+    "EUROPEAN_SLEEPER",
+    "AVG",
+    "HLB",
+    "NX",
+    "SWEG",
+    "BRB",
+    "VIAS",
+    "NWB",
+    "ODEG",
+    "RRB",
+    "AGILIS",
+    "EUROBAHN",
+    "VLEXX",
+    "NORDBAHN",
+    "AKN",
+    "REGIOBAHN",
+    "RURTALBAHN",
+    "RHENUS_VENIRO",
+    "METRONOM",
+    "NEB",
+    "ALEX_DLB",
+    "ABELLIO",
+    "CANTUS",
+    "GO_AHEAD_ARVERIO",
+    "START",
+    "WFB",
+    "MRB",
+    "BOB_BRB",
+    "HEG_HZL",
+    "EVB",
+    "HANS",
+    "STB_EB",
+    "BLB",
+    "TRI",
+    "ZVON",
+    "RBO_SB",
+    "VBK_SBAHN",
+    "KVG_OTHER_REG"
+  ],
+  "owner_mapping_rules": {
+    "description": "Maps legacy IRIS/UIC train_owner tokens (317-token v5/v7 vocab) and GTFS agency_name strings into the canonical 70-token owner_vocab. Exact token matches run first, then prefix rules (longest prefix wins), then case-insensitive agency_name substring rules.",
+    "legacy_exact_to_canonical": {
+      "__UNK__": "__UNK__",
+      "08": "S_BAHN_BERLIN",
+      "0S": "S_BAHN_HAMBURG",
+      "51": "PKP",
+      "54": "CD",
+      "55": "MAV",
+      "56": "ZSSK",
+      "78": "HZPP",
+      "80": "DB_FERN",
+      "80SSP": "DB_FERN",
+      "8003MW": "DB_REGIO_NORD",
+      "800603": "DB_REGIO_BY",
+      "8006A7": "DB_REGIO_BY",
+      "800640": "DB_REGIO_MITTE",
+      "800643": "DB_REGIO_SBAHN_STUTTGART",
+      "8013D": "DB_REGIO_OTHER",
+      "81": "OEBB",
+      "810003": "OEBB",
+      "82": "CFL",
+      "83": "TRENITALIA",
+      "84": "NS",
+      "85": "SBB",
+      "850065": "SBB",
+      "85DBSH": "DB_REGIO_BW",
+      "85NZ": "OEBB",
+      "86": "DSB",
+      "87": "SNCF",
+      "88": "SNCB",
+      "TRI": "TRI",
+      "SAB": "KVG_OTHER_REG",
+      "SAD003": "KVG_OTHER_REG",
+      "R4WEST": "VIAS",
+      "R4NRN": "VIAS",
+      "R4RH": "VIAS",
+      "R4": "VIAS",
+      "EB": "STB_EB",
+      "AL": "KVG_OTHER_REG",
+      "CLR": "KVG_OTHER_REG",
+      "MW": "KVG_OTHER_REG",
+      "LD": "ALEX_DLB",
+      "LDTLX": "ALEX_DLB",
+      "LBCZ": "ALEX_DLB",
+      "HL": "KVG_OTHER_REG",
+      "GA": "GO_AHEAD_ARVERIO",
+      "GAIRE": "GO_AHEAD_ARVERIO",
+      "GAMEX": "GO_AHEAD_ARVERIO",
+      "GARB": "GO_AHEAD_ARVERIO",
+      "GARE": "GO_AHEAD_ARVERIO",
+      "GYRB": "GO_AHEAD_ARVERIO",
+      "GYRE": "GO_AHEAD_ARVERIO",
+      "SBX": "STB_EB",
+      "vvs012": "KVG_OTHER_REG",
+      "vvs013": "KVG_OTHER_REG",
+      "kvv021": "VBK_SBAHN",
+      "kvv22E": "AVG",
+      "bod033": "KVG_OTHER_REG",
+      "vgsSBS": "KVG_OTHER_REG",
+      "AMHBX": "ABELLIO",
+      "AMRB": "ABELLIO",
+      "AMRE": "ABELLIO",
+      "AMS": "ABELLIO",
+      "ASNX": "AGILIS",
+      "CXRB": "MRB",
+      "CXRE": "MRB",
+      "K4RB": "HLB",
+      "K4RE": "HLB",
+      "NXRB": "NX",
+      "NXRE": "NX",
+      "OWRB": "ODEG",
+      "OWRE": "ODEG",
+      "R2RB": "EUROBAHN",
+      "R2RE": "EUROBAHN",
+      "V6RB": "VLEXX",
+      "V6RE": "VLEXX",
+      "NYUEX": "KVG_OTHER_REG",
+      "A6": "AVG",
+      "CD": "CD",
+      "NB": "NEB"
+    },
+    "legacy_prefix_to_canonical": [
+      [
+        "8001",
+        "DB_REGIO_NORDOST"
+      ],
+      [
+        "8002",
+        "DB_REGIO_NORD"
+      ],
+      [
+        "8003",
+        "DB_REGIO_NRW"
+      ],
+      [
+        "8004",
+        "DB_REGIO_SUEDOST"
+      ],
+      [
+        "8005",
+        "DB_REGIO_MITTE"
+      ],
+      [
+        "8015",
+        "DB_REGIO_MITTE"
+      ],
+      [
+        "8006",
+        "DB_REGIO_BW"
+      ],
+      [
+        "8007",
+        "DB_REGIO_BY"
+      ],
+      [
+        "8100",
+        "OEBB"
+      ],
+      [
+        "8405",
+        "NS"
+      ],
+      [
+        "8500",
+        "SBB"
+      ],
+      [
+        "857L",
+        "SBB"
+      ],
+      [
+        "85L7",
+        "SBB"
+      ],
+      [
+        "8600",
+        "DSB"
+      ],
+      [
+        "5111",
+        "PKP"
+      ],
+      [
+        "5188",
+        "PKP"
+      ],
+      [
+        "518Q",
+        "PKP"
+      ],
+      [
+        "51KD",
+        "PKP"
+      ],
+      [
+        "51PR",
+        "PKP"
+      ],
+      [
+        "54A8",
+        "CD"
+      ],
+      [
+        "5500",
+        "MAV"
+      ],
+      [
+        "FLX",
+        "FLIXTRAIN"
+      ],
+      [
+        "NBRB",
+        "NEB"
+      ],
+      [
+        "NBRG",
+        "NEB"
+      ],
+      [
+        "NX",
+        "NX"
+      ],
+      [
+        "GY",
+        "GO_AHEAD_ARVERIO"
+      ],
+      [
+        "GA",
+        "GO_AHEAD_ARVERIO"
+      ],
+      [
+        "A6S",
+        "AVG"
+      ],
+      [
+        "SBS",
+        "SWEG"
+      ]
+    ],
+    "agency_name_substring_rules": [
+      [
+        [
+          "s-bahn berlin",
+          "s bahn berlin"
+        ],
+        "S_BAHN_BERLIN"
+      ],
+      [
+        [
+          "s-bahn hamburg",
+          "s bahn hamburg"
+        ],
+        "S_BAHN_HAMBURG"
+      ],
+      [
+        [
+          "s-bahn hannover",
+          "s bahn hannover",
+          "transdev hannover"
+        ],
+        "S_BAHN_HANNOVER"
+      ],
+      [
+        [
+          "s-bahn m\u00fcnchen",
+          "s-bahn muenchen",
+          "s bahn m\u00fcnchen"
+        ],
+        "S_BAHN_MUENCHEN"
+      ],
+      [
+        [
+          "s-bahn stuttgart",
+          "verkehrsverbund stuttgart"
+        ],
+        "DB_REGIO_SBAHN_STUTTGART"
+      ],
+      [
+        [
+          "db fernverkehr"
+        ],
+        "DB_FERN"
+      ],
+      [
+        [
+          "s\u00fcdostbayernbahn",
+          "db regio ag bayern",
+          "db regio bayern",
+          "westfrankenbahn"
+        ],
+        "DB_REGIO_BY"
+      ],
+      [
+        [
+          "db regio ag nrw",
+          "db regio nrw"
+        ],
+        "DB_REGIO_NRW"
+      ],
+      [
+        [
+          "db regio ag mitte",
+          "db regio mitte",
+          "kurhessenbahn",
+          "s\u00fcwex",
+          "suwex"
+        ],
+        "DB_REGIO_MITTE"
+      ],
+      [
+        [
+          "db regio ag nordost",
+          "db regio nordost"
+        ],
+        "DB_REGIO_NORDOST"
+      ],
+      [
+        [
+          "db regio ag s\u00fcdost",
+          "db regio s\u00fcdost",
+          "erzgebirgsbahn",
+          "oberweisbacher"
+        ],
+        "DB_REGIO_SUEDOST"
+      ],
+      [
+        [
+          "db regio ag baden-w\u00fcrttemberg",
+          "db regio baden-w\u00fcrttemberg",
+          "db regio bw"
+        ],
+        "DB_REGIO_BW"
+      ],
+      [
+        [
+          "db regio ag nord",
+          "db regio nord"
+        ],
+        "DB_REGIO_NORD"
+      ],
+      [
+        [
+          "db regionetz",
+          "db regio"
+        ],
+        "DB_REGIO_OTHER"
+      ],
+      [
+        [
+          "flix"
+        ],
+        "FLIXTRAIN"
+      ],
+      [
+        [
+          "\u00f6bb",
+          "oebb",
+          "\u00f6sterreichische",
+          "montafoner"
+        ],
+        "OEBB"
+      ],
+      [
+        [
+          "sbb",
+          "schweizerische",
+          "thurbo"
+        ],
+        "SBB"
+      ],
+      [
+        [
+          "sncf",
+          "franz\u00f6sische"
+        ],
+        "SNCF"
+      ],
+      [
+        [
+          "sncb",
+          "belgische",
+          "nmbs"
+        ],
+        "SNCB"
+      ],
+      [
+        [
+          "nederlandse spoorwegen",
+          "niederl\u00e4ndische"
+        ],
+        "NS"
+      ],
+      [
+        [
+          "d\u00e4nische",
+          "dsb"
+        ],
+        "DSB"
+      ],
+      [
+        [
+          "cfl",
+          "luxemburg"
+        ],
+        "CFL"
+      ],
+      [
+        [
+          "ceske drahy",
+          "\u010desk\u00e9 dr\u00e1hy",
+          "tschechische",
+          "\u010dd"
+        ],
+        "CD"
+      ],
+      [
+        [
+          "pkp",
+          "polnische"
+        ],
+        "PKP"
+      ],
+      [
+        [
+          "zssk"
+        ],
+        "ZSSK"
+      ],
+      [
+        [
+          "trenitalia"
+        ],
+        "TRENITALIA"
+      ],
+      [
+        [
+          "hzpp",
+          "hzzp",
+          "h\u017epp"
+        ],
+        "HZPP"
+      ],
+      [
+        [
+          "eurostar"
+        ],
+        "EUROSTAR"
+      ],
+      [
+        [
+          "westbahn"
+        ],
+        "WESTBAHN"
+      ],
+      [
+        [
+          "leo express"
+        ],
+        "LEO_EXPRESS"
+      ],
+      [
+        [
+          "european sleeper"
+        ],
+        "EUROPEAN_SLEEPER"
+      ],
+      [
+        [
+          "albtal-verkehrs-gesellschaft",
+          "avg"
+        ],
+        "AVG"
+      ],
+      [
+        [
+          "hessische landesbahn",
+          "hlb"
+        ],
+        "HLB"
+      ],
+      [
+        [
+          "national express"
+        ],
+        "NX"
+      ],
+      [
+        [
+          "s\u00fcdwestdeutsche",
+          "sweg"
+        ],
+        "SWEG"
+      ],
+      [
+        [
+          "bayerische regionalbahn",
+          "bayerische regiobahn",
+          "brb"
+        ],
+        "BRB"
+      ],
+      [
+        [
+          "vias"
+        ],
+        "VIAS"
+      ],
+      [
+        [
+          "nordwestbahn",
+          "nwb"
+        ],
+        "NWB"
+      ],
+      [
+        [
+          "ostdeutsche eisenbahn",
+          "odeg"
+        ],
+        "ODEG"
+      ],
+      [
+        [
+          "rheinruhrbahn",
+          "rrb"
+        ],
+        "RRB"
+      ],
+      [
+        [
+          "agilis"
+        ],
+        "AGILIS"
+      ],
+      [
+        [
+          "eurobahn"
+        ],
+        "EUROBAHN"
+      ],
+      [
+        [
+          "vlexx"
+        ],
+        "VLEXX"
+      ],
+      [
+        [
+          "nordbahn"
+        ],
+        "NORDBAHN"
+      ],
+      [
+        [
+          "akn"
+        ],
+        "AKN"
+      ],
+      [
+        [
+          "regiobahn"
+        ],
+        "REGIOBAHN"
+      ],
+      [
+        [
+          "rurtalbahn"
+        ],
+        "RURTALBAHN"
+      ],
+      [
+        [
+          "rhenus veniro",
+          "trans regio",
+          "mittelrheinbahn"
+        ],
+        "RHENUS_VENIRO"
+      ],
+      [
+        [
+          "metronom",
+          "erixx",
+          "enno"
+        ],
+        "METRONOM"
+      ],
+      [
+        [
+          "niederbarnimer",
+          "neb"
+        ],
+        "NEB"
+      ],
+      [
+        [
+          "alex",
+          "l\u00e4nderbahn",
+          "vogtlandbahn",
+          "oberpfalzbahn",
+          "trilex"
+        ],
+        "ALEX_DLB"
+      ],
+      [
+        [
+          "abellio"
+        ],
+        "ABELLIO"
+      ],
+      [
+        [
+          "cantus"
+        ],
+        "CANTUS"
+      ],
+      [
+        [
+          "arverio",
+          "go-ahead",
+          "go ahead"
+        ],
+        "GO_AHEAD_ARVERIO"
+      ],
+      [
+        [
+          "regionalverkehre start",
+          "start deutschland",
+          "start niedersachsen",
+          "start mitteldeutschland"
+        ],
+        "START"
+      ],
+      [
+        [
+          "westfalenbahn",
+          "wfb"
+        ],
+        "WFB"
+      ],
+      [
+        [
+          "mitteldeutsche regiobahn",
+          "mittelsachsen",
+          "mrb"
+        ],
+        "MRB"
+      ],
+      [
+        [
+          "bayerische oberlandbahn",
+          "meridian"
+        ],
+        "BOB_BRB"
+      ],
+      [
+        [
+          "hohenzollerische",
+          "hzll",
+          "hzl"
+        ],
+        "HEG_HZL"
+      ],
+      [
+        [
+          "evb",
+          "elbe-weser"
+        ],
+        "EVB"
+      ],
+      [
+        [
+          "hanseatische eisenbahn",
+          "hans"
+        ],
+        "HANS"
+      ],
+      [
+        [
+          "erfurter bahn",
+          "s\u00fcd-th\u00fcringen-bahn",
+          "stb"
+        ],
+        "STB_EB"
+      ],
+      [
+        [
+          "berchtesgadener land bahn",
+          "blb"
+        ],
+        "BLB"
+      ],
+      [
+        [
+          "tri train rental"
+        ],
+        "TRI"
+      ],
+      [
+        [
+          "zvon"
+        ],
+        "ZVON"
+      ],
+      [
+        [
+          "oberbayernbus",
+          "rbo"
+        ],
+        "RBO_SB"
+      ],
+      [
+        [
+          "verkehrsbetriebe karlsruhe",
+          "vbk",
+          "kvv"
+        ],
+        "VBK_SBAHN"
+      ]
+    ],
+    "agency_name_word_rules": [
+      [
+        [
+          "ns"
+        ],
+        "NS"
+      ],
+      [
+        [
+          "mav",
+          "m\u00e1v"
+        ],
+        "MAV"
+      ],
+      [
+        [
+          "cd"
+        ],
+        "CD"
+      ]
+    ]
+  }
+}
