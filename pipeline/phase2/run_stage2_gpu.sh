@@ -196,10 +196,10 @@ if [ "$DRY_RUN" != "1" ]; then
 fi
 check_budget "start"
 
-# 1. Install rclone if missing & pull staged Stage 2A bundle from R2 at datacenter speed
-if [ "$DRY_RUN" != "1" ] && ! command -v rclone >/dev/null 2>&1; then
-  echo "[setup] Installing rclone..."
-  sudo apt-get update -qq && sudo apt-get install -y -qq rclone curl unzip >/dev/null
+# 1. Install rclone + libgomp1 if missing & pull staged Stage 2A bundle from R2 at datacenter speed
+if [ "$DRY_RUN" != "1" ] && { ! command -v rclone >/dev/null 2>&1 || ! dpkg -s libgomp1 >/dev/null 2>&1; }; then
+  echo "[setup] Installing rclone and libgomp1..."
+  sudo apt-get update -qq && sudo apt-get install -y -qq rclone curl unzip libgomp1 >/dev/null
 fi
 
 echo "[pull] Pulling code_pipeline.tar.gz + staged v7 artifacts from ${R2_STAGE_PREFIX}..."
@@ -207,7 +207,8 @@ run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%
 run_cmd timeout --signal=TERM "$(remaining_sec)" tar -xzf "${WORK}/code_pipeline.tar.gz" -C "${WORK}/"
 run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/gnn_cache_v7/" "${CACHE_V7_DIR}/" --transfers 16 --checkers 16
 run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/features_v7/" "${FEAT_V7_DIR}/" --transfers 16 --checkers 16
-run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/snapshots_v7/" "${SNAP_V7_DIR}/" --transfers 8 --checkers 16
+run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/snapshots_v7/" "${SNAP_V7_DIR}/" \
+  --exclude "_aux_*.parquet" --exclude ".bv_v5_work/**" --transfers 8 --checkers 16
 run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy "${R2_STAGE_PREFIX%/}/models_v7/iter5/" "${MODELS_V7_DIR}/iter5/" \
   --exclude "preds/**" --exclude "_parts/**" --transfers 8 --checkers 16
 
@@ -251,7 +252,7 @@ if [ "$DRY_RUN" = "1" ]; then
   PY_BIN="${WORK}/.venv/bin/python"
   run_cmd uv venv "${WORK}/.venv" --python 3.12
   run_cmd timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" torch --index-url https://download.pytorch.org/whl/cu128
-  run_cmd timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
+  run_cmd timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" numpy pyarrow pandas scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
 else
   cd "$WORK"
   if ! command -v uv >/dev/null 2>&1; then
@@ -273,9 +274,9 @@ else
   fi
   echo "[env] Using PY_BIN=${PY_BIN}"
   if command -v uv >/dev/null 2>&1; then
-    timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" --break-system-packages numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
+    timeout --signal=TERM "$(remaining_sec)" uv pip install --python "$PY_BIN" --break-system-packages numpy pyarrow pandas scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
   else
-    timeout --signal=TERM "$(remaining_sec)" "$PY_BIN" -m pip install --break-system-packages numpy pyarrow scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
+    timeout --signal=TERM "$(remaining_sec)" "$PY_BIN" -m pip install --break-system-packages numpy pyarrow pandas scipy scikit-learn lightgbm psutil onnx onnxscript onnxruntime-gpu
   fi
 fi
 export KMP_DUPLICATE_LIB_OK=TRUE

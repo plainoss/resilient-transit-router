@@ -177,10 +177,10 @@ fi
 
 check_budget "start"
 
-# 1. Install rclone + curl if missing, pull code_pipeline.tar.gz + raw 2024/2025 tarballs
-if [ "$DRY_RUN" != "1" ] && ! command -v rclone >/dev/null 2>&1; then
-  echo "[setup] Installing rclone..."
-  sudo apt-get update -qq && sudo apt-get install -y -qq rclone curl tar unzip >/dev/null
+# 1. Install rclone + libgomp1 if missing, pull code_pipeline.tar.gz + raw 2024/2025 tarballs
+if [ "$DRY_RUN" != "1" ] && { ! command -v rclone >/dev/null 2>&1 || ! dpkg -s libgomp1 >/dev/null 2>&1; }; then
+  echo "[setup] Installing rclone and libgomp1..."
+  sudo apt-get update -qq && sudo apt-get install -y -qq rclone curl tar unzip libgomp1 >/dev/null
 fi
 
 echo "[pull] Pulling code_pipeline.tar.gz from ${R2_STAGE_PREFIX}..."
@@ -335,11 +335,12 @@ run_cmd timeout --signal=TERM "$(remaining_sec)" "$PY_BIN" -u -m pipeline.models
   --cache-dir "$CACHE_V7_DIR" --models-dir "$MODELS_V7_DIR" \
   --max-cache-gib "$GNN_MAX_CACHE_GIB" --device cpu --verify-only
 
-# 10. Upload staged artifacts to R2 (exclude */preds/*, _parts/*, .duckdb_tmp/*, .env*)
+# 10. Upload staged artifacts to R2 (exclude */preds/*, _parts/*, _aux_*.parquet, .bv_v5_work/**, .duckdb_tmp/*, .env*)
 check_budget "before_r2_upload"
 rclone_copy_safe "$CACHE_V7_DIR" "${R2_STAGE_PREFIX%/}/gnn_cache_v7" --transfers 16 --checkers 16
 rclone_copy_safe "$FEAT_V7_DIR" "${R2_STAGE_PREFIX%/}/features_v7" --transfers 16 --checkers 16
-rclone_copy_safe "$SNAP_V7_DIR" "${R2_STAGE_PREFIX%/}/snapshots_v7" --transfers 8 --checkers 16
+rclone_copy_safe "$SNAP_V7_DIR" "${R2_STAGE_PREFIX%/}/snapshots_v7" \
+  --exclude "_aux_*.parquet" --exclude ".bv_v5_work/**" --transfers 8 --checkers 16
 rclone_copy_safe "${MODELS_V7_DIR}/iter5" "${R2_STAGE_PREFIX%/}/models_v7/iter5" \
   --exclude "preds/**" --exclude "_parts/**" --transfers 8 --checkers 16
 rclone_copy_safe "${MODELS_V7_DIR}/iter6" "${R2_STAGE_PREFIX%/}/models_v7/iter6" \
