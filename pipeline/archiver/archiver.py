@@ -173,7 +173,7 @@ class ArchiverConfig:
     r2_remote: str = ""
     r2_bucket: str = ""
     gtfs_rt_url: str = "https://realtime.gtfs.de/realtime-free.pb"
-    gtfs_rt_license: str = "cc_by_4"
+    gtfs_rt_license: str = "cc_by_sa_4"
     openboards_url: str = ""
     openboards_license: str = COMMERCIAL_GATED_TAG
     zstd_level: int = DEFAULT_ZSTD_LEVEL
@@ -240,7 +240,7 @@ class ArchiverConfig:
                 "GTFS_RT_FALLBACK_URL", "https://realtime.gtfs.de/realtime-free.pb"
             ).strip(),
             gtfs_rt_license=validate_license_tag(
-                os.environ.get("RTR_GTFS_RT_LICENSE", "cc_by_4")
+                os.environ.get("RTR_GTFS_RT_LICENSE", "cc_by_sa_4")
             ),
             openboards_url=resolved_ob_url,
             openboards_license=COMMERCIAL_GATED_TAG,

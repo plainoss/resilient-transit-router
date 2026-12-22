@@ -229,3 +229,49 @@
 
 6. **Zero-copy `TimetableRtView` adapter directly compiled against merged `rtr_timetable` (`27e39b5`).**
    - *Rationale:* Rebased onto `@timetable`'s frozen API SHA so `rtr-routing` compiles and tests directly against the real `Timetable` and `RtOverlay` types (no feature-gated stub drift), including virtual route injection for unmatched `ADDED`/`DUPLICATED` overlay trips.
+---
+---
+## Stage 2 — ml
+
+- **Branch:** `feat/s2-ml`
+- **Ownership:** `crates/rtr-ml/`, `crates/rtr-archive/`, `pipeline/rtrm_v2/`, `pipeline/archiver/{archiver.py,backfill_verify.py,tests/test_archiver.py}`, `scripts/rtr_shadow_verify.py`, `Cargo.lock` (`rtr-core` and all other crates untouched).
+
+### Deliverables Summary
+1. **`crates/rtr-ml` (`#![forbid(unsafe_code)]`, zero non-test `unwrap`/`expect`/`panic`):**
+   - `src/container.rs` (`#![deny(clippy::indexing_slicing)]`): `.rtrm` v2 loader/packer aligned with `rtr-core::schema` and `rtr-cli` (`header[128] || manifest[64B-padded] || payload || trailer[100]`). Verifies CRC32C (fast 256-entry Castagnoli LUT matching `rtr_core::crc32c` RFC 3720 `0xE306_9283`), SHA-256, Ed25519 signature over `header || manifest || payload` (`ed25519-dalek` 2.2), canonical `FeatureSchema` hash, explicit `x_mask` polarity, continuous `StudentNu`, non-overlapping 64B-aligned sections, and `bytemuck`/checked decoding. Pre-packs `eg_e_w_t`, `eg_rel_plus_eb`, `eg_qkv_w`, `ffn_gu_w` on load (`0.22 ms` tile-pack on L3-sized bundle, `< 5 ms` gate PASS).
+   - `src/gemm.rs`: `Gemm` trait with `FaerGemm` (`faer 0.20.2`, `Parallelism::None` inside outer `rayon` regions) and pure safe-Rust cache-blocked `BlockedGemm` fallback.
+   - `src/simd.rs`: `pulp 0.18.22` vector add, IEEE-754 NaN-safe `clamp_nan_safe` / `fast_expf` / `fast_silu` / `fast_sigmoid` / `fast_softplus` / `leaky_relu_02`, portable `sincos_slice` (no `vvsincosf`).
+   - `src/engine.rs`: Pure safe-Rust DF-ST-GSN inference mirroring `services/rtrm-cpu/src/rtrm_cpu.cpp` v3 — tiled PLR stem + optional GBDT prior, `AxialTripTransformer` with RoPE + deterministic parallel node-CSR direct writes, lock-free dst-sorted CSR max-subtracted softmax attention (`FactorizedEdgeGATv2`, zero `[E, d]` materialization, inline transposed `e_proj`), optional `#[cfg(feature = "fp16_ecsr")]` (`half 2.7`), tiled SwiGLUFFN with `for_each_init` slab reuse, final norm + FiLM + delay MLP + Hurdle-MoLN (`f64` mean/CDF/quantile, `delta=-15`, `t_max=240`) + dual-mode cancel + `FactorVec` loadings, explicit P-core `rayon` pool sizing (`DEFAULT_MAX_PCORES = 8`), tiled inference for `N > 250_000` with `activation_workspace_bytes(n, d) = 7*N*d*4`, and reusable lock-free `LatestWinsTrigger`.
+   - `src/wal.rs` (`#![deny(clippy::indexing_slicing)]`): Hourly-rotated CRC32C append-only WAL (`wal_hour_<epoch>.seg`), bounded `1..=168h` ring buffer, O(1) GC via segment unlink, crash-safe tail truncation (tested for torn writes and bad CRCs), and `CausalRecalibrator` accepting only `rtr_core::causal::SettledAt` witnesses with explicit `&dyn Clock` (`FixedClock` replay never leaks future labels).
+2. **`crates/rtr-archive` (`#![forbid(unsafe_code)]`, sole crate with `zstd`/`zstd-sys`):**
+   - `BronzeWriter` + `ArchiveWriter` enforcing compile-time `OpenPayload<T>` vs `GatedPayload<T>` isolation (`compile_fail` doctest verifies `write_silver` rejects `GatedPayload`).
+   - `ArchiveCodec` trait with default `ZstdNdjsonCodec` (strict 17-column `SILVER_SCHEMA` header check) and optional `feature = "parquet"` `ParquetCodec` (`arrow`/`parquet` `53.4.1`, `Compression::ZSTD(3)`).
+   - `DELFI_RT_DEFAULT_LICENSE = OpenLicense::CcBySa4`. Excluded from `bins/rtr --no-default-features --features edge` (`zstd-sys` absent from edge tree).
+3. **Python `.rtrm` v2 exporter, archiver license fix, and shadow verifier:**
+   - `pipeline/rtrm_v2/export_rtrm_v2.py` (pure-stdlib RFC 8032 Ed25519 signing, `numpy.tobytes()`, canonical-JSON `FeatureSchema` hash, key path CLI arg, zero committed keys), `pipeline/rtrm_v2/self_check.py` (pytest-free self-check PASS), `pipeline/rtrm_v2/verify_parity.py`.
+   - Fixed DELFI-RT default `cc_by_4` → `cc_by_sa_4` in `pipeline/archiver/archiver.py` and `pipeline/archiver/backfill_verify.py`, plus affected assertions in `pipeline/archiver/tests/test_archiver.py` (`42 passed in 0.64s`).
+   - `scripts/rtr_shadow_verify.py`: shadow diff tool refusing protected ports `:8080`, `:8082`, `:8090`.
+
+### Stage 5 Parity & Benchmark Gates (M1 Max, `t=8`, `--release`)
+
+| Gate | Model / Graph | Measured | Target | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| Tile-pack on load | L3-sized synthetic (5.17 MB) | `0.22 ms` (`total=54.03 ms`, `verify=38.12 ms`) | `< 5 ms` | **PASS** (tile-pack); note pure-Rust SW SHA-256 × 3 accounts for verify time |
+| FP32 parity vs PyTorch | `s2_l3_lgb_prior` (`N=125,631 / E=868,492`, synthetic inputs, real weights) | `max_abs <= 3.719e-5` (`mu`), `p99 <= 5.484e-6` | `max_abs < 1e-4`, `p99 <= 1e-5` | **PASS** |
+| FP32 parity vs PyTorch | `s2_l3_lgb_prior` (`N=256 / E=1,200`) | `max_abs <= 1.109e-5`, `p99 <= 4.530e-6` | `max_abs < 1e-4`, `p99 <= 1e-5` | **PASS** |
+| FP32 parity vs PyTorch | `s2_l4_can_only` (`N=256 / E=1,200`) | `max_abs <= 5.245e-6`, `p99 <= 2.384e-6` | `max_abs < 1e-4`, `p99 <= 1e-5` | **PASS** |
+| FP32 parity vs PyTorch | `s2_l4_lgb_prior` (`N=256 / E=1,200`) | `max_abs <= 3.767e-5`, `p99 <= 9.537e-6` | `max_abs < 1e-4`, `p99 <= 1e-5` | **PASS** |
+| Thread determinism (`t=1` vs `t=8`) | `s2_l3_lgb_prior` (`N=125,631`) & all 3 (`N=256`) | `0.000e0` across all outputs | `<= 1e-6` | **PASS** |
+| M1 Max latency vs C++ v3 | `s2_l3_lgb_prior` (`N=125,631 / E=868,492`, `t=8`) | `med 1,467.5 ms` (`min 1,433.3 ms`), RSS `1.12 GB` | `490 ms` C++ v3 (ref: ORT `t=8` `3,689 ms`, `t=4` `6,881 ms`) | **2.5× faster than ORT `t=8`, 3.0× slower than C++ v3 (Accelerate/NEON)** — RSS `1.12 GB` beats C++ v3 `1.49 GB` |
+| M1 Max latency vs C++ v3 | `s2_l4_can_only` (`N=125,631 / E=868,492`, `t=8`) | `med 2,766.1 ms` (`min 2,614.3 ms`), RSS `1.38 GB` | `914 ms` C++ v3 (ref: ORT `t=4` `14,100 ms`) | **5.1× faster than ORT `t=4`, 3.0× slower than C++ v3** |
+| Linux `x86_64` AVX-512 benchmark | — | Not run (no paid cloud VMs allowed) | Dual-arch gate before retiring `services/rtrm-cpu/` | **DEFERRED** |
+
+> Note on inputs: Real Stage 2 checkpoints (`s2_l3_lgb_prior`, `s2_l4_can_only`, `s2_l4_lgb_prior`) were loaded read-only from `$RTR_STAGE2_DIR`. Graph tensors used the exact `N=125,631 / E=868,492` synthetic generator from `rtrm_extreme_speed_bench.md` (same distribution as the C++ v3 baseline); real live-vault frame tensors were not used offline.
+
+### Autonomous Engineering Decisions
+1. **One-shot `cargo fetch` succeeded:** `faer 0.20.2`, `pulp 0.18.22`, `gemm 0.18.2`, `arrow 53.4.1`, and `parquet 53.4.1` downloaded cleanly into the local cargo cache and all subsequent builds ran with `CARGO_NET_OFFLINE=true`. Used `faer` (safe wrapper over `gemm`) behind `trait Gemm` with `BlockedGemm` fallback, and `parquet` (`default-features = false, features = ["arrow", "zstd"]`) as an opt-in `rtr-archive` feature alongside default `ZstdNdjsonCodec`.
+   - *Alternative considered:* Hand-rolled GEMM-only fallback and NDJSON-only archive — kept both behind traits/features so offline/minimal builds remain simple.
+2. **Pure-stdlib RFC 8032 Ed25519 in `pipeline/rtrm_v2/export_rtrm_v2.py`:** `pipeline/.venv` lacks `cryptography` and `PyNaCl` and pip installs are forbidden. Pure Python stdlib Ed25519 verified directly against Rust `ed25519-dalek` 2.2 on all 3 real checkpoints.
+3. **Deterministic node→`(trip, pos)` CSR writeback + fixed `KTILE = 1024` partitioning:** Guarantees exact `0.000e0` `t=1` vs `t=8` determinism even on overlapping trips, matching plan §5.3 without mutex contention or atomic float ordering drift.
+4. **Fast 256-entry Castagnoli CRC32C LUT in `rtr-ml/src/container.rs`:** `rtr_core` is frozen with a bit-by-bit CRC32C loop (~50 ms on 6 MB). Adding a private table-driven CRC32C verified equal to `rtr_core::crc32c` speeds up bundle verification without modifying `rtr-core`.
+5. **Follow-up optimization opportunity before retiring `services/rtrm-cpu/`:** Closing the remaining `3.0×` gap vs C++ v3 (`1.47s → ~0.5s` on L3) can be done with explicit `pulp` SIMD inside `FactorizedEdgeGATv2` gather/softmax, `sha2/asm` (or `ring::digest`) to cut crypto verify from `38 ms → < 5 ms`, and reusing workspace buffers across `forward()` calls (plus validating on Linux AVX-512).

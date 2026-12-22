@@ -653,7 +653,7 @@ def test_shadow_loop_writes_bronze_silver_and_isolates_openboards(
     cfg = ArchiverConfig(
         out_dir=tmp_path,
         gtfs_rt_url="https://example.invalid/gtfs-rt.pb",
-        gtfs_rt_license="cc_by_4",
+        gtfs_rt_license="cc_by_sa_4",
         zstd_level=9,
         silver_zstd_level=3,
         http_timeout_sec=11.0,
@@ -678,12 +678,12 @@ def test_shadow_loop_writes_bronze_silver_and_isolates_openboards(
         assert s["openboards"]["license_tag"] == COMMERCIAL_GATED_TAG
         assert s["silver_max_files_per_hour"] <= 2
 
-    open_bronze = sorted((tmp_path / "bronze/license=cc_by_4").rglob("*.pb.zst"))
+    open_bronze = sorted((tmp_path / "bronze/license=cc_by_sa_4").rglob("*.pb.zst"))
     ob_bronze = sorted((tmp_path / "bronze/license=commercial_gated").rglob("*.json.zst"))
     assert len(open_bronze) == 3
     assert len(ob_bronze) == 3
 
-    open_silver = sorted((tmp_path / "silver/license=cc_by_4").rglob("rt_deltas_part-*.parquet"))
+    open_silver = sorted((tmp_path / "silver/license=cc_by_sa_4").rglob("rt_deltas_part-*.parquet"))
     ob_silver = sorted((tmp_path / "silver/license=commercial_gated").rglob("rt_deltas_part-*.parquet"))
     assert 1 <= len(open_silver) <= 2
     assert 1 <= len(ob_silver) <= 2
@@ -722,7 +722,7 @@ def test_shadow_once_openboards_url_uses_timeout_and_isolates_payload(
     cfg = ArchiverConfig(
         out_dir=tmp_path,
         gtfs_rt_url=pb_url,
-        gtfs_rt_license="cc_by_4",
+        gtfs_rt_license="cc_by_sa_4",
         openboards_url=ob_url,
         http_timeout_sec=9.0,
         upload_r2=False,
@@ -733,7 +733,7 @@ def test_shadow_once_openboards_url_uses_timeout_and_isolates_payload(
     assert summary["openboards"]["enabled"] is True
     assert summary["openboards"]["written"] is True
     assert "license=commercial_gated" in str(summary["openboards"]["bronze_path"])
-    assert "license=cc_by_4" in str(summary["bronze_path"])
+    assert "license=cc_by_sa_4" in str(summary["bronze_path"])
     assert _verify_license_isolation(tmp_path)["passed"] is True
 
     # Second call with 304 skips Silver write cleanly
@@ -842,7 +842,7 @@ def test_shadow_once_isolates_malformed_pb_invalid_ob_and_fetch_error(
     assert sum_b["written"] is True
     assert sum_b["silver_rows_emitted"] == 1
     assert len(sum_b["silver_files_written"]) == 1
-    assert "license=cc_by_4" in sum_b["silver_files_written"][0]
+    assert "license=cc_by_sa_4" in sum_b["silver_files_written"][0]
 
     # Case C: GTFS-RT fetch raises URLError -> OpenBoards still writes & flushes
     dir_c = tmp_path / "case_c"

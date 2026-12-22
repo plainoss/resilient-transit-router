@@ -370,7 +370,7 @@ def run_backfill_verify(
                 orig_sha = sha256_hex(raw_pb)
                 bres = bronze.write_frame(
                     payload=raw_pb,
-                    license_tag="cc_by_4",
+                    license_tag="cc_by_sa_4",
                     fmt="pb",
                     captured_ts=ts_sec,
                     source_key=pb_path.name,
@@ -386,7 +386,7 @@ def run_backfill_verify(
                     pb_matched += 1
 
                 srows, jks = _extract_silver_rows_from_pb(
-                    raw_pb, license_tag="cc_by_4", frame_ts_sec=ts_sec
+                    raw_pb, license_tag="cc_by_sa_4", frame_ts_sec=ts_sec
                 )
                 all_jkeys.extend(jks)
                 silver.ingest_rows(srows, bucket_ts_sec=ts_sec)

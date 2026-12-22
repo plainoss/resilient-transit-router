@@ -1,7 +1,27 @@
 #![forbid(unsafe_code)]
 //! `.rtrm` v2 container loader, CSR feature builder, pure-Rust tiled inference,
-//! Hurdle-MoLN / cancel AST scoring, and hourly CRC32C causal WAL.
-//!
-//! Stage 1 scaffold — full implementation lands in Stage 3.
+//! Hurdle-MoLN (`f64`) / cancel scoring, and hourly CRC32C causal WAL.
 
+pub mod container;
+pub mod engine;
+pub mod error;
+pub mod gemm;
+pub mod simd;
+pub mod wal;
+
+pub use container::{
+    BlockWeights, LoadedWeights, ModelSpec, RtrmBundle, load_rtrm_v2, pack_rtrm_v2,
+    parse_signing_key, parse_verifying_key,
+};
+pub use engine::{
+    DEFAULT_MAX_PCORES, HURDLE_DELTA_F64, HURDLE_T_MAX_F64, KTILE, LatestWinsTrigger, RtrmEngine,
+    RtrmInputs, RtrmOutputs, TILED_NODE_THRESHOLD, activation_workspace_bytes, moln_cdf_f64,
+    moln_mean_f64, moln_quantile_f64, normal_cdf_f64,
+};
+pub use error::{MlError, Result};
+pub use gemm::{BlockedGemm, FaerGemm, Gemm};
 pub use rtr_core;
+pub use wal::{
+    CalibRecord, CausalRecalibrator, HourlyWal, MAX_RETENTION_HOURS, MIN_RETENTION_HOURS,
+    RECALIB_TAU_EFF, RecoveryStats,
+};
