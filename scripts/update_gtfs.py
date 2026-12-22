@@ -10,6 +10,7 @@ import argparse
 import csv
 from datetime import date, datetime, timezone
 import hashlib
+import http.cookiejar
 import io
 import json
 import logging
@@ -218,6 +219,50 @@ def _build_ssl_context(client_cert: Path | None, client_key: Path | None) -> ssl
     return ctx
 
 
+def _redact_url(url: str) -> str:
+    """Return scheme://host[:port]/path without userinfo, query tokens, or fragments."""
+    parsed = urllib.parse.urlsplit(url)
+    hostname = parsed.hostname or ""
+    if ":" in hostname:
+        netloc = f"[{hostname}]"
+    else:
+        netloc = hostname
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
+class _NoHttpsDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that downgrade https:// to http:// or any non-https scheme."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_newurl = urllib.parse.urljoin(req.full_url, newurl)
+        old_scheme = (urllib.parse.urlsplit(req.full_url).scheme or "").lower()
+        new_scheme = (urllib.parse.urlsplit(resolved_newurl).scheme or "").lower()
+        if old_scheme == "https" and new_scheme != "https":
+            raise urllib.error.URLError(
+                f"Refusing insecure redirect downgrade ({old_scheme} -> {new_scheme or 'unknown'}): "
+                f"{_redact_url(req.full_url)} -> {_redact_url(resolved_newurl)}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved_newurl)
+
+
+def _build_fetch_opener(
+    ssl_context: ssl.SSLContext | None = None,
+    extra_handlers: tuple[urllib.request.BaseHandler, ...] = (),
+) -> tuple[urllib.request.OpenerDirector, http.cookiejar.CookieJar]:
+    """Build a urllib opener with an isolated CookieJar and https-downgrade protection."""
+    cookie_jar = http.cookiejar.CookieJar()
+    handlers: list[urllib.request.BaseHandler] = [
+        urllib.request.HTTPCookieProcessor(cookie_jar),
+        _NoHttpsDowngradeRedirectHandler(),
+    ]
+    if ssl_context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+    handlers.extend(extra_handlers)
+    return urllib.request.build_opener(*handlers), cookie_jar
+
+
 def _fetch_conditional(
     url: str,
     dest_part: Path,
@@ -237,9 +282,10 @@ def _fetch_conditional(
         if last_modified:
             headers["If-Modified-Since"] = last_modified
 
+    opener, _cookie_jar = _build_fetch_opener(ssl_context=ssl_context)
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec, context=ssl_context) as resp:
+        with opener.open(req, timeout=timeout_sec) as resp:
             tmp_dir = dest_part.parent
             tmp_dir.mkdir(parents=True, exist_ok=True)
             with dest_part.open("wb") as out:
