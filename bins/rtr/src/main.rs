@@ -106,13 +106,15 @@ struct Args {
     rt_fallback_urls: Vec<String>,
 
     /// Optional PEM-encoded mTLS client certificate path for `--rt-url` (`control`/`monolith` only).
-    /// Falls back to `MOBILITHEK_CERT_PATH` when `--rt-url` is set and neither explicit flag is given.
+    /// Falls back to `MOBILITHEK_CERT_PATH` only when `--rt-url` targets `mobilithek.info`
+    /// (or a subdomain) and neither explicit flag is given.
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_RT_CLIENT_CERT")]
     rt_client_cert: Option<PathBuf>,
 
     /// Optional PEM-encoded mTLS client private key path for `--rt-url` (`control`/`monolith` only).
-    /// Falls back to `MOBILITHEK_KEY_PATH` when `--rt-url` is set and neither explicit flag is given.
+    /// Falls back to `MOBILITHEK_KEY_PATH` only when `--rt-url` targets `mobilithek.info`
+    /// (or a subdomain) and neither explicit flag is given.
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_RT_CLIENT_KEY")]
     rt_client_key: Option<PathBuf>,
@@ -305,19 +307,43 @@ fn non_empty_path(path: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 #[cfg(feature = "control")]
+fn is_mobilithek_url(raw_url: &str) -> bool {
+    let Some((_scheme, rest)) = raw_url.trim().split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let Some(authority) = rest.get(..authority_end) else {
+        return false;
+    };
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, after)| after);
+    if hostport.starts_with('[') {
+        return false;
+    }
+    let host = hostport
+        .split(':')
+        .next()
+        .unwrap_or(hostport)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    host == "mobilithek.info" || host.ends_with(".mobilithek.info")
+}
+
+#[cfg(feature = "control")]
 fn resolve_rt_client_identity(
     explicit_cert: Option<PathBuf>,
     explicit_key: Option<PathBuf>,
     fallback_cert: Option<PathBuf>,
     fallback_key: Option<PathBuf>,
-    has_rt_url: bool,
+    rt_url: Option<&str>,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
     let explicit_cert = non_empty_path(explicit_cert);
     let explicit_key = non_empty_path(explicit_key);
-    if !has_rt_url {
+    let Some(url) = rt_url else {
         return (explicit_cert, explicit_key);
-    }
-    if explicit_cert.is_none() && explicit_key.is_none() {
+    };
+    if explicit_cert.is_none() && explicit_key.is_none() && is_mobilithek_url(url) {
         (non_empty_path(fallback_cert), non_empty_path(fallback_key))
     } else {
         (explicit_cert, explicit_key)
@@ -374,7 +400,7 @@ async fn run(args: Args) -> Result<(), String> {
         args.rt_client_key,
         std::env::var_os("MOBILITHEK_CERT_PATH").map(PathBuf::from),
         std::env::var_os("MOBILITHEK_KEY_PATH").map(PathBuf::from),
-        rt_url.is_some(),
+        rt_url,
     );
     #[cfg(not(feature = "control"))]
     let (rt_client_cert, rt_client_key): (Option<PathBuf>, Option<PathBuf>) = (None, None);
@@ -714,17 +740,58 @@ mod tests {
     fn mtls_identity_resolution_handles_fallbacks_and_empty_paths() {
         let fb_cert = Some(PathBuf::from("fb.crt"));
         let fb_key = Some(PathBuf::from("fb.key"));
+        let mobilithek = Some("https://api.mobilithek.info/feed.pb");
+        let non_mobilithek = Some("https://realtime.gtfs.de/realtime-free.pb");
 
         // Fallback env vars are ignored when --rt-url is unset.
         assert_eq!(
-            resolve_rt_client_identity(None, None, fb_cert.clone(), fb_key.clone(), false),
+            resolve_rt_client_identity(None, None, fb_cert.clone(), fb_key.clone(), None),
             (None, None)
         );
 
-        // Fallback env vars apply when --rt-url is set and explicit flags are unset.
+        // Fallback env vars apply on mobilithek.info and subdomains (case-insensitive).
         assert_eq!(
-            resolve_rt_client_identity(None, None, fb_cert.clone(), fb_key.clone(), true),
+            resolve_rt_client_identity(None, None, fb_cert.clone(), fb_key.clone(), mobilithek),
             (fb_cert.clone(), fb_key.clone())
+        );
+        assert_eq!(
+            resolve_rt_client_identity(
+                None,
+                None,
+                fb_cert.clone(),
+                fb_key.clone(),
+                Some("https://MOBILITHEK.INFO:443/feed.pb")
+            ),
+            (fb_cert.clone(), fb_key.clone())
+        );
+
+        // Fallback env vars must NOT apply to non-Mobilithek hosts or lookalikes.
+        for other in [
+            non_mobilithek,
+            Some("https://evil-mobilithek.info/feed.pb"),
+            Some("https://mobilithek.info.evil.example/feed.pb"),
+            Some("https://user@mobilithek.info@evil.example/feed.pb"),
+            Some("https://evil.example?https://mobilithek.info"),
+        ] {
+            assert_eq!(
+                resolve_rt_client_identity(None, None, fb_cert.clone(), fb_key.clone(), other),
+                (None, None),
+                "unexpected fallback for {other:?}"
+            );
+        }
+
+        // Explicit flags always apply regardless of host.
+        let ex_cert = Some(PathBuf::from("ex.crt"));
+        let ex_key = Some(PathBuf::from("ex.key"));
+        assert_eq!(
+            resolve_rt_client_identity(
+                ex_cert.clone(),
+                ex_key.clone(),
+                fb_cert.clone(),
+                fb_key.clone(),
+                non_mobilithek
+            ),
+            (ex_cert, ex_key)
         );
 
         // Empty/whitespace env strings normalize to None.
@@ -734,14 +801,20 @@ mod tests {
                 Some(PathBuf::from("   ")),
                 Some(PathBuf::from("")),
                 Some(PathBuf::from(" ")),
-                true
+                mobilithek
             ),
             (None, None)
         );
 
         // Partial explicit flag must NOT silently mix with fallback env vars.
         assert_eq!(
-            resolve_rt_client_identity(Some(PathBuf::from("ex.crt")), None, fb_cert, fb_key, true),
+            resolve_rt_client_identity(
+                Some(PathBuf::from("ex.crt")),
+                None,
+                fb_cert,
+                fb_key,
+                mobilithek
+            ),
             (Some(PathBuf::from("ex.crt")), None)
         );
     }

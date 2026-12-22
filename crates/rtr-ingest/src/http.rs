@@ -289,10 +289,11 @@ impl HttpConditionalFetcher {
 
         let allow_http_loopback = config.allow_http_loopback;
         let has_identity = identity.is_some();
+        let primary_origin = has_identity.then(|| parsed_url.origin());
         let mut primary_builder = Client::builder()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
-            .redirect(make_redirect_policy(allow_http_loopback));
+            .redirect(make_redirect_policy(allow_http_loopback, primary_origin));
         if let Some(id) = identity {
             primary_builder = primary_builder.identity(id);
         }
@@ -305,7 +306,7 @@ impl HttpConditionalFetcher {
                 Client::builder()
                     .connect_timeout(config.connect_timeout)
                     .timeout(config.request_timeout)
-                    .redirect(make_redirect_policy(allow_http_loopback))
+                    .redirect(make_redirect_policy(allow_http_loopback, None))
                     .build()
                     .map_err(|e| HttpFetchError::ClientBuild(e.to_string()))?,
             )
@@ -794,13 +795,34 @@ impl HttpGtfsFetcher {
     }
 }
 
-fn make_redirect_policy(allow_http_loopback: bool) -> RedirectPolicy {
+fn is_redirect_target_allowed(
+    target: &Url,
+    allow_http_loopback: bool,
+    same_origin: Option<&url::Origin>,
+) -> Result<(), &'static str> {
+    if !is_url_allowed(target, allow_http_loopback) {
+        return Err("redirect to insecure non-loopback HTTP URL rejected");
+    }
+    if let Some(origin) = same_origin
+        && target.origin() != *origin
+    {
+        return Err("cross-origin redirect rejected when mTLS client identity is configured");
+    }
+    Ok(())
+}
+
+fn make_redirect_policy(
+    allow_http_loopback: bool,
+    same_origin: Option<url::Origin>,
+) -> RedirectPolicy {
     RedirectPolicy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECT_HOPS {
             return attempt.error("too many redirects");
         }
-        if !is_url_allowed(attempt.url(), allow_http_loopback) {
-            return attempt.error("redirect to insecure non-loopback HTTP URL rejected");
+        if let Err(reason) =
+            is_redirect_target_allowed(attempt.url(), allow_http_loopback, same_origin.as_ref())
+        {
+            return attempt.error(reason);
         }
         attempt.follow()
     })
@@ -1873,5 +1895,28 @@ mod tests {
         assert!(err_big.to_string().contains("exceeds maximum size"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mtls_redirect_policy_rejects_cross_origin_redirects() {
+        let primary = Url::parse("https://api.mobilithek.info/feed.pb").unwrap();
+        let origin = primary.origin();
+
+        // Same-origin redirect is permitted.
+        let same = Url::parse("https://api.mobilithek.info/v2/feed.pb").unwrap();
+        assert!(is_redirect_target_allowed(&same, true, Some(&origin)).is_ok());
+
+        // Different host, port, or scheme must be rejected when mTLS origin is pinned.
+        let diff_host = Url::parse("https://other.example/feed.pb").unwrap();
+        let diff_port = Url::parse("https://api.mobilithek.info:8443/feed.pb").unwrap();
+        let diff_scheme = Url::parse("http://api.mobilithek.info/feed.pb").unwrap();
+        assert!(is_redirect_target_allowed(&diff_host, true, Some(&origin)).is_err());
+        assert!(is_redirect_target_allowed(&diff_port, true, Some(&origin)).is_err());
+        assert!(is_redirect_target_allowed(&diff_scheme, true, Some(&origin)).is_err());
+
+        // Fallback client (same_origin = None) still allows cross-origin HTTPS,
+        // while rejecting insecure non-loopback HTTP.
+        assert!(is_redirect_target_allowed(&diff_host, true, None).is_ok());
+        assert!(is_redirect_target_allowed(&diff_scheme, true, None).is_err());
     }
 }
