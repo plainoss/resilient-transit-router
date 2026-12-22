@@ -125,14 +125,12 @@ pub fn compute_backward_corridor_bound<T: TimetableView>(
         }
     }
 
-    // 2. Reverse transit edges across ALL trips (including ADDED/DUPLICATED,
-    //    excluding Cancelled trips and services forbidden by TicketMode).
+    // 2. Reverse transit edges across ALL trips (including ADDED/DUPLICATED and
+    //    RT-Cancelled/Skipped trips so the static fallback pass never loses a
+    //    valid itinerary; excluding only services forbidden by TicketMode).
     let n_trips = view.n_trips();
     for trip in 0..n_trips {
         let tid = trip as u32;
-        if view.trip_state(tid) == RealtimeState::Cancelled {
-            continue;
-        }
         let Some(meta) = view.trip_meta(tid) else {
             continue;
         };
@@ -148,18 +146,21 @@ pub fn compute_backward_corridor_bound<T: TimetableView>(
             let b = sts[pos + 1];
             let rt_a = view.trip_stop_rt(tid, pos);
             let rt_b = view.trip_stop_rt(tid, pos + 1);
-            if rt_a.is_unavailable() && rt_b.is_unavailable() {
-                continue;
-            }
             let sched_dur = b.sched_arr.get().saturating_sub(a.sched_dep.get()).max(0);
-            let eff_dep_rt = rt_a
-                .rt_dep(a.sched_dep)
-                .map(|r| r.get())
-                .unwrap_or_else(|| a.sched_dep.get());
-            let eff_arr_rt = rt_b
-                .rt_arr(b.sched_arr)
-                .map(|r| r.get())
-                .unwrap_or_else(|| b.sched_arr.get());
+            let eff_dep_rt = if rt_a.is_unavailable() {
+                a.sched_dep.get()
+            } else {
+                rt_a.rt_dep(a.sched_dep)
+                    .map(|r| r.get())
+                    .unwrap_or_else(|| a.sched_dep.get())
+            };
+            let eff_arr_rt = if rt_b.is_unavailable() {
+                b.sched_arr.get()
+            } else {
+                rt_b.rt_arr(b.sched_arr)
+                    .map(|r| r.get())
+                    .unwrap_or_else(|| b.sched_arr.get())
+            };
             let rt_dur = eff_arr_rt.saturating_sub(eff_dep_rt).max(0);
             let min_dur = sched_dur.min(rt_dur);
             // Subtract max recovery margin (early trains + Hurdle-MoLN -15m) per hop,
@@ -175,7 +176,6 @@ pub fn compute_backward_corridor_bound<T: TimetableView>(
         // Stay-seated continuation (`block_id`): 0-penalty edge connecting last
         // stop of `tid` to first stop of `next_tid`.
         if let Some(next_tid) = view.stay_seated_next(tid)
-            && view.trip_state(next_tid) != RealtimeState::Cancelled
             && let Some(next_meta) = view.trip_meta(next_tid)
             && mode_allows_service(mode, next_meta.is_long_distance)
         {
@@ -193,9 +193,6 @@ pub fn compute_backward_corridor_bound<T: TimetableView>(
         // (already same stop, kept explicit for multi-stop platform variants).
         for st in &sts {
             for peer in view.coupling_peers_at(tid, st.stop) {
-                if view.trip_state(peer) == RealtimeState::Cancelled {
-                    continue;
-                }
                 let peer_sts = view.trip_stop_times(peer);
                 if let Some(peer_st) = peer_sts.first() {
                     let u = st.stop as usize;

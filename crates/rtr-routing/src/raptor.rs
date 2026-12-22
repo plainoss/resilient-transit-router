@@ -285,19 +285,21 @@ fn run_single_pass<T: TimetableView, F: ForecastSource>(
     let recovery_margin = config.corridor_config.max_recovery_margin_sec();
     let slack_sec = config.risk_slack_sec.max(0);
 
-    // Best arrival observed at destination cluster per departure epoch:
-    // `(dep_sched_sec, arr_sec)` used strictly for profile-admissible corridor
-    // pruning (only prunes against a feasible trip departing >= `dep_sched_sec`).
-    let mut dest_frontier: Vec<(i64, i64)> = Vec::new();
+    // Best arrival observed at destination cluster per departure epoch & transfers:
+    // `(dep_sched_sec, arr_sec, transfers)` used strictly for profile- and
+    // transfer-admissible corridor pruning (only prunes against a feasible trip
+    // departing >= `dep_sched_sec` with `<= cand_transfers`).
+    let mut dest_frontier: Vec<(i64, i64, u8)> = Vec::new();
     let mut dest_labels: Vec<Label> = Vec::new();
 
-    let best_arr_at_or_after = |frontier: &[(i64, i64)], dep_sec: i64| -> Option<i64> {
-        frontier
-            .iter()
-            .filter(|&&(d, _)| d >= dep_sec)
-            .map(|&(_, a)| a)
-            .min()
-    };
+    let best_arr_at_or_after =
+        |frontier: &[(i64, i64, u8)], dep_sec: i64, max_t: u8| -> Option<i64> {
+            frontier
+                .iter()
+                .filter(|&&(d, _, tr)| d >= dep_sec && tr <= max_t)
+                .map(|&(_, a, _)| a)
+                .min()
+        };
 
     // Per-round stop bags: `round_bags[r][stop]`.
     // Round 0 is the virtual origin seed (no transit legs yet); we scan leg 0
@@ -369,13 +371,14 @@ fn run_single_pass<T: TimetableView, F: ForecastSource>(
                         .min(eff_arr)
                         .saturating_sub(recovery_margin);
 
-                    // Profile-admissible backward corridor check.
+                    // Profile- and transfer-admissible backward corridor check.
                     if let Some(corr) = corridor {
                         if !corr.is_stop_reachable(alight_st.stop) {
                             continue;
                         }
-                        if let Some(best_later_arr) =
-                            best_arr_at_or_after(&dest_frontier, board_st.sched_dep.get())
+                        if !config.retain_direct_and_one_transfer
+                            && let Some(best_later_arr) =
+                                best_arr_at_or_after(&dest_frontier, board_st.sched_dep.get(), 0)
                             && !corr.can_beat_limit(
                                 alight_st.stop,
                                 earliest_arr,
@@ -454,7 +457,7 @@ fn run_single_pass<T: TimetableView, F: ForecastSource>(
                     };
 
                     if dest_access_map.contains_key(&alight_st.stop) {
-                        dest_frontier.push((label.dep_sched_sec, label.arr_sec));
+                        dest_frontier.push((label.dep_sched_sec, label.arr_sec, label.transfers));
                         insert_label(
                             &mut dest_labels,
                             label,
@@ -597,13 +600,21 @@ fn run_single_pass<T: TimetableView, F: ForecastSource>(
                                     .saturating_sub(recovery_margin)
                                     .min(label.earliest_possible_arr_sec);
 
-                                // Profile-admissible backward corridor check.
+                                // Profile- and transfer-admissible backward corridor check.
+                                // When retaining direct & 1-transfer candidates, never prune
+                                // `next_transfers <= 1` labels via the frontier bound.
                                 if let Some(corr) = corridor {
                                     if !corr.is_stop_reachable(alight_st.stop) {
                                         continue;
                                     }
-                                    if let Some(best_later_arr) =
-                                        best_arr_at_or_after(&dest_frontier, label.dep_sched_sec)
+                                    let skip_frontier = config.retain_direct_and_one_transfer
+                                        && next_transfers <= 1;
+                                    if !skip_frontier
+                                        && let Some(best_later_arr) = best_arr_at_or_after(
+                                            &dest_frontier,
+                                            label.dep_sched_sec,
+                                            next_transfers,
+                                        )
                                         && !corr.can_beat_limit(
                                             alight_st.stop,
                                             earliest_arr,
@@ -693,8 +704,11 @@ fn run_single_pass<T: TimetableView, F: ForecastSource>(
                                 };
 
                                 if dest_access_map.contains_key(&alight_st.stop) {
-                                    dest_frontier
-                                        .push((new_label.dep_sched_sec, new_label.arr_sec));
+                                    dest_frontier.push((
+                                        new_label.dep_sched_sec,
+                                        new_label.arr_sec,
+                                        new_label.transfers,
+                                    ));
                                     insert_label(
                                         &mut dest_labels,
                                         new_label,
@@ -730,7 +744,8 @@ fn run_single_pass<T: TimetableView, F: ForecastSource>(
         };
         if config.retain_direct_and_one_transfer
             && l.transfers > 1
-            && let Some(best_later_arr) = best_arr_at_or_after(&dest_frontier, l.dep_sched_sec)
+            && let Some(best_later_arr) =
+                best_arr_at_or_after(&dest_frontier, l.dep_sched_sec, l.transfers)
             && l.arr_sec > best_later_arr.saturating_add(slack_sec)
         {
             continue;
@@ -774,8 +789,8 @@ pub fn deduplicate_candidates(candidates: Vec<CandidateItinerary>) -> Vec<Candid
                     (true, false) => true,
                     // Never let static overwrite an RT entry.
                     (false, true) => false,
-                    // Both same kind: prefer lower risk bound, then fewer transfers,
-                    // then earlier arrival, then lower K-sweep scale (deterministic tie-break).
+                    // Both same kind: prefer earlier arrival, then fewer transfers,
+                    // then lower risk bound, then lower K-sweep scale (deterministic tie-break).
                     _ => {
                         (
                             cand.eff_arr_sec(),

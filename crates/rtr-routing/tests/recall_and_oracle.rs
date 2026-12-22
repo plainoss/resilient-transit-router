@@ -460,3 +460,296 @@ fn joint_meat_dp_penalizes_miss_risk_monotonically_with_theta() {
         "risk_averse={risk_averse} must exceed mean={mean}"
     );
 }
+
+#[test]
+fn corridor_retains_static_fallback_for_rt_cancelled_trip() {
+    let fra = cluster("2or8");
+    let mid = cluster("mid");
+    let muc = cluster("11vv");
+    let mut tt = SyntheticTimetable::new();
+    let s_fra = tt.add_stop(
+        StopId::new("2or8_p1").unwrap(),
+        "FRA",
+        fra.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let s_mid = tt.add_stop(
+        StopId::new("mid_p1").unwrap(),
+        "MID",
+        mid.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let s_muc = tt.add_stop(
+        StopId::new("11vv_p1").unwrap(),
+        "MUC",
+        muc.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let fv = op_uid("fv_free", "DB");
+
+    // Sole link mid -> muc is CANCELLED in RT; static fallback pass MUST still find it.
+    let u1 = juid(&fv, "ICE", "ICE 10", &fra, &mid, "c1");
+    let u2 = juid(&fv, "ICE", "ICE 12", &mid, &muc, "c2");
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("ICE 10", "ICE", true, fv.clone(), u1, false),
+        vec![
+            ViewStopTime {
+                stop: s_fra,
+                seq: 1,
+                sched_arr: hhmm(10, 0),
+                sched_dep: hhmm(10, 0),
+                pickup: true,
+                drop_off: false,
+            },
+            ViewStopTime {
+                stop: s_mid,
+                seq: 2,
+                sched_arr: hhmm(11, 0),
+                sched_dep: hhmm(11, 0),
+                pickup: false,
+                drop_off: true,
+            },
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("ICE 12", "ICE", true, fv, u2, false),
+        vec![
+            ViewStopTime {
+                stop: s_mid,
+                seq: 1,
+                sched_arr: hhmm(11, 15),
+                sched_dep: hhmm(11, 15),
+                pickup: true,
+                drop_off: false,
+            },
+            ViewStopTime {
+                stop: s_muc,
+                seq: 2,
+                sched_arr: hhmm(12, 30),
+                sched_dep: hhmm(12, 30),
+                pickup: false,
+                drop_off: true,
+            },
+        ],
+        vec![
+            ViewStopRt {
+                state: RealtimeState::Cancelled,
+                arr_delay_sec: None,
+                dep_delay_sec: None,
+                track_changed: false,
+            },
+            ViewStopRt {
+                state: RealtimeState::Cancelled,
+                arr_delay_sec: None,
+                dep_delay_sec: None,
+                track_changed: false,
+            },
+        ],
+        RealtimeState::Cancelled,
+    );
+
+    let req = QueryRequest {
+        origin: fra,
+        destination: muc,
+        min_dep: hhmm(9, 30),
+        max_dep: hhmm(10, 30),
+        mode: TicketMode::Flex,
+        walk_pace: WalkPace::Normal,
+        max_transfers: 2,
+        risk: RiskProfile::Balanced,
+        theta: RiskProfile::Balanced.default_theta(),
+        include_alternatives: true,
+    };
+    let cfg = RaptorConfig {
+        enable_corridor_pruning: true,
+        ..Default::default()
+    };
+    let cands = discover_candidates(&tt, &NoForecastSource, &req, &cfg).unwrap();
+    assert_eq!(
+        cands.len(),
+        1,
+        "static fallback must survive RT cancellation under corridor pruning"
+    );
+    assert!(cands[0].from_static_pass);
+    assert_eq!(cands[0].legs.len(), 2);
+}
+
+#[test]
+fn fast_two_transfer_does_not_prune_slower_direct_candidate() {
+    let fra = cluster("2or8");
+    let h1 = cluster("h1");
+    let h2 = cluster("h2");
+    let muc = cluster("11vv");
+    let mut tt = SyntheticTimetable::new();
+    let s_fra = tt.add_stop(
+        StopId::new("2or8_p1").unwrap(),
+        "FRA",
+        fra.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let s_h1 = tt.add_stop(
+        StopId::new("h1_p1").unwrap(),
+        "H1",
+        h1.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let s_h2 = tt.add_stop(
+        StopId::new("h2_p1").unwrap(),
+        "H2",
+        h2.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let s_muc = tt.add_stop(
+        StopId::new("11vv_p1").unwrap(),
+        "MUC",
+        muc.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let fv = op_uid("fv_free", "DB");
+
+    // Slow direct ICE (0 transfers): 10:00 -> 14:30 (270 min).
+    let ud = juid(&fv, "ICE", "ICE Direct", &fra, &muc, "direct");
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("ICE Direct", "ICE", true, fv.clone(), ud, false),
+        vec![
+            ViewStopTime {
+                stop: s_fra,
+                seq: 1,
+                sched_arr: hhmm(10, 0),
+                sched_dep: hhmm(10, 0),
+                pickup: true,
+                drop_off: false,
+            },
+            ViewStopTime {
+                stop: s_muc,
+                seq: 2,
+                sched_arr: hhmm(14, 30),
+                sched_dep: hhmm(14, 30),
+                pickup: false,
+                drop_off: true,
+            },
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+
+    // Fast 2-transfer route departing LATER (10:05) arriving 12:30 (120 min faster than direct!).
+    let l1 = juid(&fv, "ICE", "ICE A", &fra, &h1, "a");
+    let l2 = juid(&fv, "ICE", "ICE B", &h1, &h2, "b");
+    let l3 = juid(&fv, "ICE", "ICE C", &h2, &muc, "c");
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("ICE A", "ICE", true, fv.clone(), l1, false),
+        vec![
+            ViewStopTime {
+                stop: s_fra,
+                seq: 1,
+                sched_arr: hhmm(10, 5),
+                sched_dep: hhmm(10, 5),
+                pickup: true,
+                drop_off: false,
+            },
+            ViewStopTime {
+                stop: s_h1,
+                seq: 2,
+                sched_arr: hhmm(10, 45),
+                sched_dep: hhmm(10, 45),
+                pickup: false,
+                drop_off: true,
+            },
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("ICE B", "ICE", true, fv.clone(), l2, false),
+        vec![
+            ViewStopTime {
+                stop: s_h1,
+                seq: 1,
+                sched_arr: hhmm(10, 55),
+                sched_dep: hhmm(10, 55),
+                pickup: true,
+                drop_off: false,
+            },
+            ViewStopTime {
+                stop: s_h2,
+                seq: 2,
+                sched_arr: hhmm(11, 35),
+                sched_dep: hhmm(11, 35),
+                pickup: false,
+                drop_off: true,
+            },
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("ICE C", "ICE", true, fv, l3, false),
+        vec![
+            ViewStopTime {
+                stop: s_h2,
+                seq: 1,
+                sched_arr: hhmm(11, 45),
+                sched_dep: hhmm(11, 45),
+                pickup: true,
+                drop_off: false,
+            },
+            ViewStopTime {
+                stop: s_muc,
+                seq: 2,
+                sched_arr: hhmm(12, 30),
+                sched_dep: hhmm(12, 30),
+                pickup: false,
+                drop_off: true,
+            },
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+
+    let req = QueryRequest {
+        origin: fra,
+        destination: muc,
+        min_dep: hhmm(9, 45),
+        max_dep: hhmm(10, 30),
+        mode: TicketMode::Flex,
+        walk_pace: WalkPace::Normal,
+        max_transfers: 2,
+        risk: RiskProfile::Balanced,
+        theta: RiskProfile::Balanced.default_theta(),
+        include_alternatives: true,
+    };
+    let cfg = RaptorConfig {
+        enable_corridor_pruning: true,
+        retain_direct_and_one_transfer: true,
+        risk_slack_sec: 45 * 60,
+        ..Default::default()
+    };
+    let cands = discover_candidates(&tt, &NoForecastSource, &req, &cfg).unwrap();
+    assert!(
+        cands
+            .iter()
+            .any(|c| c.transfers == 0 && c.legs[0].line_name == "ICE Direct"),
+        "slower direct candidate must NOT be pruned by a faster 2-transfer route"
+    );
+    assert!(
+        cands.iter().any(|c| c.transfers == 2),
+        "fast 2-transfer route should also be present"
+    );
+}

@@ -189,7 +189,7 @@
 6. **Note on `Cargo.lock`:** `chrono` uses `features = ["std", "serde"]` (offline cached `0.4.46`); `chrono-tz` (`0.10.4`), `csv` (`1.4.0`), `zip` (`2.6.1`, `deflate` only), and `prost` (`0.13.5`) resolved strictly offline.
 ## Stage 2 — routing
 
-**Branch:** `feat/s2-routing` (rebased onto `rtr-timetable` Step 0 API freeze `b58e682`)
+**Branch:** `feat/s2-routing` (rebased onto `origin/main` `27e39b5`, which includes `rtr-timetable` + `rtr-ingest`)
 **Crate owned:** `crates/rtr-routing` (plus appended schema docs in `oracles/README.md`)
 
 ### Deliverables
@@ -227,5 +227,5 @@
 5. **Real-data structural regression and median latency benchmark deferred to `#[ignore]` hook pending `rtr-ingest` GTFS loader.**
    - *Rationale:* `rtr-ingest` is being built concurrently by `@timetable`. Once merged, `real_data_structural_regression_and_latency_bench` can wire `rtr_ingest::load_gtfs_pair` over `RTR_GTFS_DIR` without changing any `rtr-routing` algorithms.
 
-6. **Zero-copy `TimetableRtView` adapter directly compiled against frozen `rtr_timetable` (`b58e682`).**
+6. **Zero-copy `TimetableRtView` adapter directly compiled against merged `rtr_timetable` (`27e39b5`).**
    - *Rationale:* Rebased onto `@timetable`'s frozen API SHA so `rtr-routing` compiles and tests directly against the real `Timetable` and `RtOverlay` types (no feature-gated stub drift), including virtual route injection for unmatched `ADDED`/`DUPLICATED` overlay trips.
