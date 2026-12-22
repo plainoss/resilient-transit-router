@@ -421,53 +421,59 @@ impl EmbeddedScaler {
         }
         // 2. Explicit carrier aliases matching pipeline/rt_inference_daemon.py
         //    (plus verified fv_free UIC/operator extras: ZSSK, MAV, Trenitalia,
-        //    HŽPP/HZZP, and TRI) for carriers omitting a code prefix.
+        //    HŽPP/HZZP, TRI, and rv_free S-Bahn Berlin/Hamburg: 08 / 0S).
+        //    Each branch checks the legacy 317-token IRIS code first and falls
+        //    back to the canonical carrier token for future 70-token vocabs.
         let alow = name.to_lowercase();
         let sc = service_class.trim().to_ascii_uppercase();
-        let alias = if alow.contains("flix") || sc.starts_with("FLX") {
-            Some("FLX10")
+        let aliases: &[&str] = if alow.contains("flix") || sc.starts_with("FLX") {
+            &["FLX10", "FLIXTRAIN"]
         } else if alow.contains("sbb") || alow.contains("schweizerische") {
-            Some("85")
+            &["85", "SBB"]
         } else if alow.contains("öbb") || alow.contains("oebb") || alow.contains("österreichische")
         {
-            Some("81")
+            &["81", "OEBB"]
         } else if alow.contains("sncf") || alow.contains("französische") {
-            Some("87")
+            &["87", "SNCF"]
         } else if alow.contains("niederländische")
             || alow.contains("nederlandse")
             || alow.contains("ns ")
             || alow == "ns"
         {
-            Some("84")
+            &["84", "NS"]
         } else if alow.contains("dänische") || alow.contains("dsb") {
-            Some("86")
+            &["86", "DSB"]
         } else if alow.contains("tschechische")
             || alow.contains("ceske drahy")
             || alow.contains("české dráhy")
             || alow.contains("čd")
         {
-            Some("54")
+            &["54", "CD"]
         } else if alow.contains("polnische") || alow.contains("pkp") {
-            Some("51")
+            &["51", "PKP"]
         } else if alow.contains("zssk") {
-            Some("56")
+            &["56", "ZSSK"]
         } else if alow.split_whitespace().any(|w| matches!(w, "mav" | "máv")) {
-            Some("55")
+            &["55", "MAV"]
         } else if alow.contains("trenitalia") {
-            Some("83")
+            &["83", "TRENITALIA"]
         } else if alow.contains("hzzp") || alow.contains("hzpp") || alow.contains("hžpp") {
-            Some("78")
+            &["78", "HZPP"]
         } else if alow.contains("tri train rental") {
-            Some("TRI")
+            &["TRI"]
+        } else if alow.contains("s-bahn berlin") || alow.contains("s bahn berlin") {
+            &["08", "S_BAHN_BERLIN"]
+        } else if alow.contains("s-bahn hamburg") || alow.contains("s bahn hamburg") {
+            &["0S", "S_BAHN_HAMBURG"]
         } else if alow.contains("db fernverkehr") || matches!(sc.as_str(), "ICE" | "IC") {
-            Some("80")
+            &["80", "DB_FERN"]
         } else {
-            None
+            &[]
         };
-        if let Some(tok) = alias
-            && let Some(idx) = lookup(tok)
-        {
-            return (idx, false);
+        for tok in aliases {
+            if let Some(idx) = lookup(tok) {
+                return (idx, false);
+            }
         }
         (unk, true)
     }
@@ -1252,6 +1258,7 @@ struct PendingCandidate {
     tidx: TripIdx,
     pos: usize,
     gtfs_trip_id: String,
+    gtfs_feed_id: String,
     service_date: NaiveDate,
     feed_id: u32,
     sched_arr_sec: i64,
@@ -1447,7 +1454,17 @@ impl SettlementTracker {
         let Ok(trip_id) = TripId::new(cand.gtfs_trip_id.as_str()) else {
             return false;
         };
-        let Some(new_tidx) = tt.trip_idx(&trip_id, cand.service_date) else {
+        let Some(new_tidx) = tt.trip_instances(&trip_id).iter().copied().find(|&t| {
+            tt.trip(t).is_some_and(|tr| {
+                tr.service_date == cand.service_date
+                    && if !cand.gtfs_feed_id.is_empty() {
+                        tt.feed(tr.feed)
+                            .is_some_and(|f| f.id.as_str() == cand.gtfs_feed_id)
+                    } else {
+                        tr.feed.0 == cand.feed_id
+                    }
+            })
+        }) else {
             return false;
         };
         let stop_times = tt.stop_times_of_trip(new_tidx);
@@ -2385,6 +2402,7 @@ struct NodeMeta {
     tidx: TripIdx,
     pos: usize,
     gtfs_trip_id: String,
+    gtfs_feed_id: String,
     service_date: NaiveDate,
     feed_id: u32,
     sched_arr_sec: i64,
@@ -2879,6 +2897,7 @@ impl LiveNetworkStats {
 struct UpstreamState {
     has_obs: bool,
     last_obs_pos: Option<usize>,
+    obs_last_ts: Option<i64>,
     d_obs_upstream: f64,
     d_obs_arr_last: Option<f64>,
     d_obs_dep_last: Option<f64>,
@@ -3014,6 +3033,7 @@ fn compute_trip_upstream(
         out.push(UpstreamState {
             has_obs,
             last_obs_pos,
+            obs_last_ts,
             d_obs_upstream,
             d_obs_arr_last,
             d_obs_dep_last,
@@ -3059,6 +3079,14 @@ fn compute_trip_upstream(
             .dep
             .get()
             .saturating_add(i64::from(rep_d_sec.unwrap_or(0)));
+        // Match build_features_v5.py `COALESCE(u_dep_ts, u_arr_ts) AS obs_ts`.
+        let obs_ts = if let Some(d_dep) = overlay.dep_delay_sec(tidx, pos) {
+            st.dep.get().saturating_add(i64::from(d_dep))
+        } else if let Some(d_arr) = overlay.arr_delay_sec(tidx, pos) {
+            st.arr.get().saturating_add(i64::from(d_arr))
+        } else {
+            eff_dep
+        };
         if eff_dep <= now_s {
             elapsed_stops = elapsed_stops.saturating_add(1);
             if let Some(d_min) = dep_d.or(arr_d) {
@@ -3069,9 +3097,9 @@ fn compute_trip_upstream(
                 }
                 if obs_hist.is_empty() {
                     d_obs_origin = d_min;
-                    obs_first_ts = Some(eff_dep);
+                    obs_first_ts = Some(obs_ts);
                 }
-                obs_last_ts = Some(eff_dep);
+                obs_last_ts = Some(obs_ts);
                 d_obs_upstream = d_min;
                 d_obs_arr_last = arr_d;
                 d_obs_dep_last = dep_d;
@@ -3569,6 +3597,10 @@ fn materialize_batch(
         };
         let feed = i64::from(trip.feed.0).min(max_feed);
         let feed_u32 = u32::try_from(feed.max(0)).unwrap_or(0);
+        let gtfs_feed_id = tt
+            .feed(trip.feed)
+            .map(|f| f.id.as_str().to_string())
+            .unwrap_or_default();
         let stops = tt.stops_of_trip(tidx);
         let stop_times = tt.stop_times_of_trip(tidx);
         let first_dep_sec = stop_times.first().map(|s| s.dep.get());
@@ -3896,6 +3928,31 @@ fn materialize_batch(
                             }
                         }
 
+                        let obs_age_min_opt = u
+                            .obs_last_ts
+                            .filter(|_| u.has_obs)
+                            .map(|t_last| ((now_s.saturating_sub(t_last)) as f64 / 60.0).max(0.0));
+                        if let Some(obs_age) = obs_age_min_opt {
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "obs_age_min",
+                                obs_age,
+                            );
+                            if let Some(ris_age) = ris_age_min_opt {
+                                write_node_features(
+                                    sc,
+                                    xnr,
+                                    xmr,
+                                    &mut col_vals,
+                                    "obs_ris_age_diff",
+                                    obs_age - ris_age,
+                                );
+                            }
+                        }
+
                         if u.has_obs {
                             write_node_features(
                                 sc,
@@ -3904,6 +3961,23 @@ fn materialize_batch(
                                 &mut col_vals,
                                 "d_obs_upstream",
                                 u.d_obs_upstream,
+                            );
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "asinh_d_obs_upstream",
+                                (u.d_obs_upstream / 10.0).asinh(),
+                            );
+                            let obs_decay = (-obs_age_min_opt.unwrap_or(0.0).max(0.0) / 60.0).exp();
+                            write_node_features(
+                                sc,
+                                xnr,
+                                xmr,
+                                &mut col_vals,
+                                "d_obs_decayed",
+                                u.d_obs_upstream * obs_decay,
                             );
                             write_node_features(
                                 sc,
@@ -4377,6 +4451,7 @@ fn materialize_batch(
                 tidx,
                 pos,
                 gtfs_trip_id: trip.gtfs_id.as_str().to_string(),
+                gtfs_feed_id: gtfs_feed_id.clone(),
                 service_date: trip.service_date,
                 feed_id: feed_u32,
                 sched_arr_sec: st.arr.get(),
@@ -4610,6 +4685,7 @@ fn infer_snapshot_with_context(
                     tidx: meta.tidx,
                     pos: meta.pos,
                     gtfs_trip_id: meta.gtfs_trip_id,
+                    gtfs_feed_id: meta.gtfs_feed_id,
                     service_date: meta.service_date,
                     feed_id: meta.feed_id,
                     sched_arr_sec: meta.sched_arr_sec,
@@ -6006,6 +6082,7 @@ mod tests {
             tidx,
             pos: 0,
             gtfs_trip_id: format!("T{}", tidx.0),
+            gtfs_feed_id: String::new(),
             service_date: NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
             feed_id: 0,
             sched_arr_sec,
@@ -6176,6 +6253,7 @@ mod tests {
                 tidx: TripIdx(99), // stale index from old epoch
                 pos: 99,
                 gtfs_trip_id: sample_trip.gtfs_id.as_str().to_string(),
+                gtfs_feed_id: tt.feed(sample_trip.feed).unwrap().id.as_str().to_string(),
                 service_date: sample_trip.service_date,
                 feed_id: 0,
                 sched_arr_sec: hr * 3600 + 2400,
@@ -6207,6 +6285,60 @@ mod tests {
         assert_eq!(emitted_c, 1);
         assert!(off.unwrap() > 0);
         assert_eq!(tracker.pending.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settlement_tracker_reload_remap_matches_gtfs_feed_id() {
+        let dir = temp_dir("settle-reload-feed");
+        let (mut wal, _) = HourlyWal::open(&dir, 48).unwrap();
+        let mut tracker = SettlementTracker::default();
+        let (tt, _ov) = build_window_test_timetable(1_797_940_000);
+        let hr = 500_000i64;
+        let forecast_ts = EpochSec::new(hr * 3600 + 600);
+        let sample_trip = tt.trip(TripIdx(0)).unwrap();
+        let sample_seq = tt.stop_times_of_trip(TripIdx(0))[0].seq;
+        let j = JourneyUidV2::parse("jv2_00000000000000bb").unwrap();
+
+        tracker.record_forecasts(
+            1,
+            vec![PendingCandidate {
+                juid: j,
+                seq: sample_seq,
+                tt_epoch: 1,
+                tidx: TripIdx(99),
+                pos: 99,
+                gtfs_trip_id: sample_trip.gtfs_id.as_str().to_string(),
+                gtfs_feed_id: "other_feed".to_string(),
+                service_date: sample_trip.service_date,
+                feed_id: 0,
+                sched_arr_sec: hr * 3600 + 2400,
+                forecast_ts,
+                expected_delay_min: 1.0,
+                p_cancel: 0.02,
+                p_gt5: 0.1,
+                p_gt15: 0.02,
+                p90: 5.0,
+                obs_upstream_weight: 1.0,
+            }],
+        );
+        let mut overlay = RtOverlay::empty();
+        overlay.trips.insert(
+            TripIdx(0),
+            TripRt {
+                state: RealtimeState::Delayed(180),
+                trip_delay_sec: Some(180),
+                stop_events: Vec::new(),
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        let clock = FixedClock((hr + 1) * 3600 + 300);
+        let (emitted_d, emitted_c, _off) =
+            tracker.settle_due_with_tt(2, Some(&tt), &overlay, Some(&mut wal), &clock);
+        assert_eq!(emitted_d, 0);
+        assert_eq!(emitted_c, 0);
+        assert_eq!(tracker.pending.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6388,8 +6520,8 @@ mod tests {
         spec.n_num_features = 1;
         spec.n_mask_features = 0;
         let vocab = [
-            "__UNK__", "800318", "NBRB61", "80", "81", "84", "85", "86", "87", "51", "54", "FLX10",
-            "TRI", "10", "5",
+            "__UNK__", "800318", "NBRB61", "08", "0S", "80", "81", "84", "85", "86", "87", "51",
+            "54", "FLX10", "TRI", "10", "5",
         ];
         spec.n_owner_vocab = vocab.len();
         let vocab_json = vocab
@@ -6417,6 +6549,23 @@ mod tests {
                 vocab.len()
             ),
             (idx_of("NBRB61"), false)
+        );
+        // Verified rv_free S-Bahn Berlin / Hamburg aliases (8.65% / 2.80% of rv_free).
+        assert_eq!(
+            sc.resolve_owner_idx(Some("S Bahn Berlin GmbH"), "S", vocab.len()),
+            (idx_of("08"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("S-Bahn Berlin"), "S", vocab.len()),
+            (idx_of("08"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("S-Bahn Hamburg"), "S", vocab.len()),
+            (idx_of("0S"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("S Bahn Hamburg GmbH"), "S", vocab.len()),
+            (idx_of("0S"), false)
         );
         // Major carriers without leading code prefix (FV operators).
         assert_eq!(
@@ -6470,5 +6619,221 @@ mod tests {
             sc.resolve_owner_idx(None, "ICE", vocab.len()),
             (idx_of("80"), false)
         );
+
+        // Compatibility with future canonical carrier owner_vocab.
+        let canon_vocab = [
+            "__UNK__",
+            "DB_FERN",
+            "S_BAHN_BERLIN",
+            "S_BAHN_HAMBURG",
+            "FLIXTRAIN",
+            "OEBB",
+            "SBB",
+            "SNCF",
+            "NS",
+            "DSB",
+            "CD",
+            "PKP",
+            "ZSSK",
+            "MAV",
+            "TRENITALIA",
+            "HZPP",
+            "TRI",
+        ];
+        spec.n_owner_vocab = canon_vocab.len();
+        let canon_json = canon_vocab
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let canon_manifest = format!(
+            r#"{{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{{"num_cols":["d_ris"],"mask_cols":[],"mean":[0.0],"std":[1.0],"owner_vocab":[{canon_json}],"x_mask_missing_is_one":false}}}}"#
+        );
+        let csc = EmbeddedScaler::from_manifest_json(canon_manifest.as_bytes(), &spec)
+            .unwrap()
+            .unwrap();
+        let cidx = |tok: &str| canon_vocab.iter().position(|&v| v == tok).unwrap() as i64;
+        assert_eq!(
+            csc.resolve_owner_idx(Some("S Bahn Berlin GmbH"), "S", canon_vocab.len()),
+            (cidx("S_BAHN_BERLIN"), false)
+        );
+        assert_eq!(
+            csc.resolve_owner_idx(Some("S-Bahn Hamburg"), "S", canon_vocab.len()),
+            (cidx("S_BAHN_HAMBURG"), false)
+        );
+        assert_eq!(
+            csc.resolve_owner_idx(Some("DB Fernverkehr AG"), "ICE", canon_vocab.len()),
+            (cidx("DB_FERN"), false)
+        );
+        assert_eq!(
+            csc.resolve_owner_idx(Some("Ceske Drahy"), "EC", canon_vocab.len()),
+            (cidx("CD"), false)
+        );
+        assert_eq!(
+            csc.resolve_owner_idx(Some("Flixtrain"), "FLX", canon_vocab.len()),
+            (cidx("FLIXTRAIN"), false)
+        );
+    }
+
+    #[test]
+    fn live_derived_upstream_features_match_build_features_v5() {
+        let now = 1_797_940_000i64;
+        let (tt, mut overlay) = build_window_test_timetable(now);
+        let st0 = tt.stop_times_of_trip(TripIdx(0))[0];
+        // Set stop 0's departure delay so its effective departure is strictly in the past (obs_age = 15 min)
+        // and its RIS update timestamp is 3 min ago (ris_age = 3 min).
+        let delay_sec = 600i32; // +10 min
+        let obs_age_target_sec = 900i64; // 15 min ago
+        let shifted_now = st0.dep.get() + i64::from(delay_sec) + obs_age_target_sec;
+        let ris_age_target_sec = 180i64; // 3 min ago
+
+        let t0_rt = TripRt {
+            state: RealtimeState::Delayed(delay_sec),
+            trip_delay_sec: Some(delay_sec),
+            stop_events: vec![
+                StopEventRt {
+                    state: RealtimeState::Delayed(delay_sec),
+                    arr_delay_sec: Some(delay_sec),
+                    dep_delay_sec: Some(delay_sec),
+                    ..Default::default()
+                },
+                StopEventRt {
+                    state: RealtimeState::Delayed(delay_sec),
+                    arr_delay_sec: Some(delay_sec),
+                    dep_delay_sec: Some(delay_sec),
+                    ..Default::default()
+                },
+            ],
+            update_ts: Some(EpochSec::new(shifted_now - ris_age_target_sec)),
+            track_overrides: Vec::new(),
+        };
+        overlay.trips.insert(TripIdx(0), t0_rt);
+
+        let mut rt_hist = RtHistoryState::default();
+        rt_hist.update(1, &tt, &overlay, EpochSec::new(shifted_now));
+
+        let num_cols = [
+            "d_obs_upstream",
+            "asinh_d_obs_upstream",
+            "obs_age_min",
+            "d_obs_decayed",
+            "ris_age_min",
+            "obs_ris_age_diff",
+            "rem_recovery_capacity",
+            "rem_reserve_est",
+        ];
+        let mask_cols = [
+            "d_obs_upstream",
+            "asinh_d_obs_upstream",
+            "obs_age_min",
+            "d_obs_decayed",
+            "ris_age_min",
+            "obs_ris_age_diff",
+        ];
+        let mut spec = tiny_spec();
+        spec.n_num_features = num_cols.len();
+        spec.n_mask_features = mask_cols.len();
+        let cols_json = num_cols
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mask_json = mask_cols
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mean_json = vec!["0.0"; num_cols.len()].join(",");
+        let std_json = vec!["1.0"; num_cols.len()].join(",");
+        let imp_json = num_cols
+            .iter()
+            .map(|c| {
+                if *c == "obs_age_min" || *c == "ris_age_min" {
+                    "-1.0"
+                } else {
+                    "0.0"
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let manifest = format!(
+            r#"{{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{{"num_cols":[{cols_json}],"mask_cols":[{mask_json}],"mean":[{mean_json}],"std":[{std_json}],"impute_vals":[{imp_json}],"x_mask_missing_is_one":false}}}}"#
+        );
+        let scaler = EmbeddedScaler::from_manifest_json(manifest.as_bytes(), &spec)
+            .unwrap()
+            .unwrap();
+
+        let batches = build_input_batches_with_context(
+            &tt,
+            &overlay,
+            &spec,
+            Some(&scaler),
+            EpochSec::new(shifted_now),
+            DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC,
+            DEFAULT_LIVE_MAX_STOPS_PER_TRIP,
+            MAX_BATCH_NODES,
+            1,
+            None,
+            None,
+            Some(&rt_hist),
+        );
+        assert_eq!(batches.len(), 1);
+        let b = &batches[0];
+        let n_num = num_cols.len();
+        let n_mask = mask_cols.len();
+        let cidx = |name: &str| *scaler.num_col_idx.get(name).unwrap();
+        let midx = |name: &str| *scaler.mask_col_idx.get(name).unwrap();
+        let n_stops_t0 = tt.stop_times_of_trip(TripIdx(0)).len();
+        assert!(n_stops_t0 >= 2);
+
+        let node0 = b
+            .node_meta
+            .iter()
+            .position(|m| m.tidx == TripIdx(0) && m.pos == 0)
+            .expect("trip 0 stop 0 node");
+        let node1 = b
+            .node_meta
+            .iter()
+            .position(|m| m.tidx == TripIdx(0) && m.pos == 1)
+            .expect("trip 0 stop 1 node");
+
+        // Node 0 (origin): no upstream obs -> all 4 derived upstream features masked (0.0 in x_mask).
+        let n0_n = node0 * n_num;
+        let n0_m = node0 * n_mask;
+        assert_eq!(b.x_mask[n0_m + midx("d_obs_upstream")], 0.0);
+        assert_eq!(b.x_mask[n0_m + midx("asinh_d_obs_upstream")], 0.0);
+        assert_eq!(b.x_mask[n0_m + midx("obs_age_min")], 0.0);
+        assert_eq!(b.x_mask[n0_m + midx("d_obs_decayed")], 0.0);
+        assert_eq!(b.x_mask[n0_m + midx("obs_ris_age_diff")], 0.0);
+        assert_eq!(b.x_num[n0_n + cidx("obs_age_min")], -1.0); // matches scaler_stats.pt impute=-1
+
+        // Node 1 (downstream stop with observed stop 0 at obs_age=15m, ris_age=3m, d_obs=10m).
+        let base_n = node1 * n_num;
+        let base_m = node1 * n_mask;
+        let expected_d_obs = 10.0f64;
+        let expected_asinh = (expected_d_obs / 10.0).asinh();
+        let expected_obs_age = 15.0f64;
+        let expected_ris_age = 3.0f64;
+        let expected_decayed = expected_d_obs * (-expected_obs_age / 60.0).exp();
+        let expected_age_diff = expected_obs_age - expected_ris_age;
+
+        assert!((b.x_num[base_n + cidx("d_obs_upstream")] as f64 - expected_d_obs).abs() < 1e-4);
+        assert!(
+            (b.x_num[base_n + cidx("asinh_d_obs_upstream")] as f64 - expected_asinh).abs() < 1e-4
+        );
+        assert!((b.x_num[base_n + cidx("obs_age_min")] as f64 - expected_obs_age).abs() < 1e-4);
+        assert!((b.x_num[base_n + cidx("d_obs_decayed")] as f64 - expected_decayed).abs() < 1e-4);
+        assert!((b.x_num[base_n + cidx("ris_age_min")] as f64 - expected_ris_age).abs() < 1e-4);
+        assert!(
+            (b.x_num[base_n + cidx("obs_ris_age_diff")] as f64 - expected_age_diff).abs() < 1e-4
+        );
+        assert_eq!(b.x_mask[base_m + midx("asinh_d_obs_upstream")], 1.0);
+        assert_eq!(b.x_mask[base_m + midx("obs_age_min")], 1.0);
+        assert_eq!(b.x_mask[base_m + midx("d_obs_decayed")], 1.0);
+        assert_eq!(b.x_mask[base_m + midx("obs_ris_age_diff")], 1.0);
+
+        // Offline-dependent cols stay honestly masked (imputed to 0.0).
+        assert_eq!(b.x_num[base_n + cidx("rem_recovery_capacity")], 0.0);
+        assert_eq!(b.x_num[base_n + cidx("rem_reserve_est")], 0.0);
     }
 }
