@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.22)
+project(rtrm_cpu LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(RTRM_CPU_BUILD_TESTS "Build C++ unit tests" ON)
+option(RTRM_CPU_NATIVE_OPT "Enable -mcpu=native / -march=native optimization" ON)
+
+set(RTRM_CPU_TILE_SIZE "1024" CACHE STRING "Cache tile size (rows per slab)")
+
+find_package(Threads REQUIRED)
+
+add_library(rtrm_cpu SHARED src/rtrm_cpu.cpp)
+target_include_directories(rtrm_cpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_definitions(rtrm_cpu PRIVATE KTILE=${RTRM_CPU_TILE_SIZE})
+target_compile_options(rtrm_cpu PRIVATE -O3 -Wall -Wextra -Wpedantic)
+if (RTRM_CPU_NATIVE_OPT)
+  if (APPLE)
+    target_compile_options(rtrm_cpu PRIVATE -mcpu=native)
+  else ()
+    target_compile_options(rtrm_cpu PRIVATE -march=native)
+  endif ()
+endif ()
+
+if (APPLE)
+  target_compile_definitions(rtrm_cpu PRIVATE ACCELERATE_NEW_LAPACK)
+  target_link_libraries(rtrm_cpu PRIVATE "-framework Accelerate" Threads::Threads)
+else ()
+  find_package(BLAS REQUIRED)
+  target_link_libraries(rtrm_cpu PRIVATE ${BLAS_LIBRARIES} Threads::Threads m)
+  target_include_directories(rtrm_cpu PRIVATE ${BLAS_INCLUDE_DIRS})
+endif ()
+
+add_executable(rtrm-cpu src/cli.cpp)
+target_link_libraries(rtrm-cpu PRIVATE rtrm_cpu Threads::Threads)
+target_compile_options(rtrm-cpu PRIVATE -O3 -Wall -Wextra -Wpedantic)
+
+if (RTRM_CPU_BUILD_TESTS)
+  enable_testing()
+  add_executable(rtrm-cpu-tests tests/test_rtrm_cpu.cpp)
+  target_link_libraries(rtrm-cpu-tests PRIVATE rtrm_cpu Threads::Threads)
+  target_compile_options(rtrm-cpu-tests PRIVATE -O2 -Wall -Wextra -Wpedantic)
+  add_test(NAME rtrm_cpu_unit_tests COMMAND rtrm-cpu-tests)
+endif ()

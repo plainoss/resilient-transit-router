@@ -70,6 +70,7 @@ OUTPUT_NAMES: tuple[str, ...] = (
 
 _SAFE_LABEL_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _VALID_AGG_MODES = frozenset({"scatter_max", "softcap_add", "padded_reducemax"})
+_VALID_BACKENDS = frozenset({"ort", "native_cpu"})
 
 
 def _sanitize_label(raw: str) -> str:
@@ -112,6 +113,9 @@ class RtrmSpec:
     ort_python: str | None = None
     ort_timeout_sec: float = 300.0
     cancel_max_missing_frac: float = 0.10
+    backend: str = "ort"
+    rtrmbin_path: Path | None = None
+    fp16_ecsr: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -120,6 +124,12 @@ class RtrmSpec:
             raise ValueError(
                 f"Unsupported agg_mode={self.agg_mode!r}; expected one of {sorted(_VALID_AGG_MODES)}"
             )
+        if self.backend not in _VALID_BACKENDS:
+            raise ValueError(
+                f"Unsupported backend={self.backend!r}; expected one of {sorted(_VALID_BACKENDS)}"
+            )
+        if self.backend == "native_cpu" and self.rtrmbin_path is None:
+            raise ValueError("backend='native_cpu' requires rtrmbin_path")
         if int(self.chunk_size) < 1:
             raise ValueError(f"chunk_size must be >= 1, got {self.chunk_size}")
         self.chunk_size = int(self.chunk_size)
@@ -142,12 +152,15 @@ def load_rtrm_spec_manifest(manifest_path: Path, *, label_override: str | None =
     data = json.loads(mp.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"RTRM manifest must be a JSON object: {mp}")
+    raw_onnx = None
     if "model.onnx" in data and "onnx_path" not in data:
         raw_onnx = data["model.onnx"]
     elif "onnx_path" in data:
         raw_onnx = data["onnx_path"]
     elif "onnx" in data:
         raw_onnx = data["onnx"]
+    elif str(data.get("backend", "ort")) == "native_cpu" and data.get("rtrmbin_path"):
+        raw_onnx = data["rtrmbin_path"]
     else:
         raise ValueError(f"RTRM manifest missing required 'onnx_path' (or 'model.onnx'): {mp}")
 
@@ -156,6 +169,7 @@ def load_rtrm_spec_manifest(manifest_path: Path, *, label_override: str | None =
     scaler_raw = data.get("scaler_path", data.get("scaler_stats"))
     cancel_raw = data.get("cancel_lgbm_path", data.get("cancel_lgbm"))
     cancel_meta_raw = data.get("cancel_lgbm_meta_path", data.get("cancel_lgbm_meta"))
+    rtrmbin_raw = data.get("rtrmbin_path")
 
     raw_label = label_override or str(data.get("label") or data.get("name") or f"rtrm_{mp.stem}")
     copula_nu_raw = data.get("copula_nu")
@@ -180,6 +194,9 @@ def load_rtrm_spec_manifest(manifest_path: Path, *, label_override: str | None =
         ort_python=str(data["ort_python"]) if data.get("ort_python") else None,
         ort_timeout_sec=float(data.get("ort_timeout_sec", 300.0)),
         cancel_max_missing_frac=float(data.get("cancel_max_missing_frac", 0.10)),
+        backend=str(data.get("backend", "ort")),
+        rtrmbin_path=_resolve_path(rtrmbin_raw, base) if rtrmbin_raw else None,
+        fp16_ecsr=bool(data.get("fp16_ecsr", False)),
     )
 
 
@@ -241,6 +258,9 @@ def parse_rtrm_gen_entry(
             ort_python=base_spec.ort_python,
             ort_timeout_sec=base_spec.ort_timeout_sec,
             cancel_max_missing_frac=base_spec.cancel_max_missing_frac,
+            backend=base_spec.backend,
+            rtrmbin_path=base_spec.rtrmbin_path,
+            fp16_ecsr=base_spec.fp16_ecsr,
         )
     else:
         spec = RtrmSpec(label=label, onnx_path=target)
@@ -1171,6 +1191,7 @@ class RtrmModelEngine:
         self.scaler_path: Path | None = spec.scaler_path
         self.scaler: dict[str, Any] | None = None
         self._session: Any | None = None
+        self._native_engine: Any | None = None
         self._cancel_override: CancelLgbmOverride | None = None
         self.last_factor_L: np.ndarray | None = None
         self._last_gnn_out: dict[str, np.ndarray] | None = None
@@ -1220,6 +1241,19 @@ class RtrmModelEngine:
             )
             self._cancel_override.load()
 
+        if self.spec.backend == "native_cpu":
+            assert self.spec.rtrmbin_path is not None
+            from pipeline.rtrm_native import NativeRtrmEngine
+
+            self.active_tier = "rtrm_native_cpu"
+            self._native_engine = NativeRtrmEngine(
+                self.spec.rtrmbin_path,
+                n_threads=self.n_threads,
+                fp16_ecsr=self.spec.fp16_ecsr,
+            )
+            self._loaded = True
+            return self.active_tier
+
         # Keep in-process session when onnxruntime is installed in this interpreter
         if resolve_ort_python(self.spec.ort_python) is None:
             self._session = create_ort_cpu_session(self.spec.onnx_path, n_threads=self.n_threads)
@@ -1229,6 +1263,9 @@ class RtrmModelEngine:
 
     def close(self) -> None:
         self._session = None
+        if self._native_engine is not None:
+            self._native_engine.close()
+            self._native_engine = None
         self._cancel_override = None
 
     def _build_feed(
@@ -1321,22 +1358,49 @@ class RtrmModelEngine:
         assert self.scaler is not None
         feed = self._build_feed(feature_dict, n, live_graph_ctx)
         chunk_stats: dict[str, int] = {}
-        outs = run_chunked_ort_inference(
-            self.spec.onnx_path,
-            feed,
-            n_threads=self.n_threads,
-            chunk_size=self.spec.chunk_size,
-            agg_mode=self.spec.agg_mode,
-            expected_num_cols=self.spec.expected_num_cols,
-            expected_mask_cols=self.spec.expected_mask_cols,
-            src_num_cols=[str(c) for c in self.scaler["num_cols"]],
-            src_mask_cols=[str(c) for c in self.scaler["nullable_cols"]],
-            allow_pad_slice=self.spec.allow_feature_pad_slice,
-            ort_python=self.spec.ort_python,
-            timeout_sec=self.spec.ort_timeout_sec,
-            session=self._session,
-            chunk_stats_out=chunk_stats,
-        )
+        if self.spec.backend == "native_cpu":
+            assert self._native_engine is not None
+            if self.spec.agg_mode == "padded_reducemax":
+                raise ValueError("native_cpu backend requires COO inputs (agg_mode='scatter_max' or 'softcap_add')")
+            x_num_al, x_mask_al = align_features_to_onnx(
+                feed["x_num"],
+                feed["x_mask"],
+                expected_n_num=int(self._native_engine.spec.n_num),
+                expected_n_mask=int(self._native_engine.spec.n_mask),
+                num_cols=[str(c) for c in self.scaler["num_cols"]],
+                mask_cols=[str(c) for c in self.scaler["nullable_cols"]],
+                manifest_num_cols=self.spec.expected_num_cols,
+                manifest_mask_cols=self.spec.expected_mask_cols,
+                allow_pad_slice=self.spec.allow_feature_pad_slice,
+                onnx_label=str(self.spec.rtrmbin_path.name if self.spec.rtrmbin_path else "rtrmbin"),
+            )
+            feed["x_num"] = x_num_al
+            feed["x_mask"] = x_mask_al
+            outs = self._native_engine.predict_feed(feed)
+            n_edges = int(feed["edge_src"].shape[0])
+            chunk_stats = {
+                "n_chunks": 1,
+                "total_edges": n_edges,
+                "kept_edges": n_edges,
+                "dropped_cross_chunk_edges": 0,
+            }
+        else:
+            outs = run_chunked_ort_inference(
+                self.spec.onnx_path,
+                feed,
+                n_threads=self.n_threads,
+                chunk_size=self.spec.chunk_size,
+                agg_mode=self.spec.agg_mode,
+                expected_num_cols=self.spec.expected_num_cols,
+                expected_mask_cols=self.spec.expected_mask_cols,
+                src_num_cols=[str(c) for c in self.scaler["num_cols"]],
+                src_mask_cols=[str(c) for c in self.scaler["nullable_cols"]],
+                allow_pad_slice=self.spec.allow_feature_pad_slice,
+                ort_python=self.spec.ort_python,
+                timeout_sec=self.spec.ort_timeout_sec,
+                session=self._session,
+                chunk_stats_out=chunk_stats,
+            )
         self.last_chunk_stats = chunk_stats
         self.total_dropped_cross_chunk_edges += int(chunk_stats.get("dropped_cross_chunk_edges", 0))
         self.total_edges_seen += int(chunk_stats.get("total_edges", 0))
