@@ -1326,18 +1326,14 @@ def run_smoke_test(schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
         assert list(ch["edge_index"].keys()) == ["trip_next"]
         assert ch["edge_attr"]["trip_next"].shape[1] == 1
 
-        # Probe whether unmodified train_rtrm_bakeoff._slice_chunk_batch supports trip_next-only 1-dim chunks
-        try:
-            _ = tb._slice_chunk_batch(
-                ch, store_tr, None, 0, int(ch["n_snaps"]), "scatter_max", pair_margin_is_scheduled=True
-            )
-            print("[smoke] train_rtrm_bakeoff._slice_chunk_batch native compatibility: PASS", flush=True)
-        except Exception as exc:
-            print(
-                f"[smoke][WARN] Unmodified train_rtrm_bakeoff._slice_chunk_batch raised {type(exc).__name__}: {exc} "
-                "(expected until _slice_chunk_batch/_eval_transfers_test_chunks read edge_types & n_edge_features from manifest instead of global EDGE_TYPES_V2/EDGE_ATTR_MAX_DIM=6)",
-                flush=True,
-            )
+        # Verify train_rtrm_bakeoff._slice_chunk_batch natively supports trip_next-only 1-dim chunks
+        _ = tb._slice_chunk_batch(
+            ch, store_tr, None, 0, int(ch["n_snaps"]), "scatter_max",
+            pair_margin_is_scheduled=True,
+            edge_types=manifest["edge_types"],
+            edge_attr_dim=1,
+        )
+        print("[smoke] train_rtrm_bakeoff._slice_chunk_batch native compatibility: PASS", flush=True)
 
         # Build exact live-schema feed & run 1 forward+backward step on RTRMModel (78 / 26 / 1x1 / 70)
         n_nodes = int(ch["n_nodes"])

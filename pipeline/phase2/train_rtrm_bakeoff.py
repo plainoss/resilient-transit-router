@@ -2290,6 +2290,8 @@ def _slice_chunk_batch(
     deg_max: int = 8,
     *,
     pair_margin_is_scheduled: bool = False,
+    edge_types: tuple[str, ...] | list[str] = EDGE_TYPES_V2,
+    edge_attr_dim: int = EDGE_ATTR_MAX_DIM,
 ) -> dict[str, np.ndarray]:
     """Slice snapshots `[snap_start, snap_end)` from a cache chunk with snapshot-local index offsets."""
     node_ptr = chunk["node_ptr"].numpy()
@@ -2301,7 +2303,7 @@ def _slice_chunk_batch(
 
     srcs, dsts, types, attrs = [], [], [], []
     tn_srcs, tn_dsts = [], []
-    for et_i, et in enumerate(EDGE_TYPES_V2):
+    for et_i, et in enumerate(edge_types):
         ep = chunk["edge_ptr"][et].numpy()
         ei_all = chunk["edge_index"][et]
         ea_all = chunk["edge_attr"][et]
@@ -2318,13 +2320,13 @@ def _slice_chunk_batch(
             ei = ei[:, valid]
             ea = ea_all[e0:e1].numpy().astype(np.float32)[valid]
             ea = np.nan_to_num(ea, nan=0.0, posinf=0.0, neginf=0.0)
-            if ea.shape[1] < EDGE_ATTR_MAX_DIM:
-                pad = np.zeros((ea.shape[0], EDGE_ATTR_MAX_DIM - ea.shape[1]), dtype=np.float32)
+            if ea.shape[1] < edge_attr_dim:
+                pad = np.zeros((ea.shape[0], edge_attr_dim - ea.shape[1]), dtype=np.float32)
                 ea = np.concatenate([ea, pad], axis=1)
             srcs.append(ei[0])
             dsts.append(ei[1])
             types.append(np.full(ei.shape[1], et_i, dtype=np.int64))
-            attrs.append(ea[:, :EDGE_ATTR_MAX_DIM])
+            attrs.append(ea[:, :edge_attr_dim])
             if et == "trip_next":
                 tn_srcs.append(ei[0])
                 tn_dsts.append(ei[1])
@@ -2338,7 +2340,7 @@ def _slice_chunk_batch(
         e_src = np.zeros(0, dtype=np.int64)
         e_dst = np.zeros(0, dtype=np.int64)
         e_type = np.zeros(0, dtype=np.int64)
-        e_attr = np.zeros((0, EDGE_ATTR_MAX_DIM), dtype=np.float32)
+        e_attr = np.zeros((0, edge_attr_dim), dtype=np.float32)
 
     if tn_srcs:
         trip_node_idx, trip_valid = _build_trip_groups_from_edges(
@@ -2610,7 +2612,10 @@ def _eval_transfers_test_chunks(
 
                 srcs, dsts, types, attrs = [], [], [], []
                 tn_srcs, tn_dsts = [], []
-                for et_i, et in enumerate(EDGE_TYPES_V2):
+                ev_edge_types = tuple(manifest.get("edge_types") or EDGE_TYPES_V2)
+                ev_attr_dims = manifest.get("edge_attr_dims") or {}
+                ev_edge_attr_dim = max((int(v) for v in ev_attr_dims.values()), default=EDGE_ATTR_MAX_DIM)
+                for et_i, et in enumerate(ev_edge_types):
                     ep = ch["edge_ptr"][et].numpy()
                     ei_all = ch["edge_index"][et]
                     ea_all = ch["edge_attr"][et]
@@ -2626,12 +2631,12 @@ def _eval_transfers_test_chunks(
                             continue
                         ei = ei[:, valid]
                         ea = np.nan_to_num(ea_all[e0:e1].numpy().astype(np.float32)[valid], nan=0.0, posinf=0.0, neginf=0.0)
-                        if ea.shape[1] < EDGE_ATTR_MAX_DIM:
-                            ea = np.concatenate([ea, np.zeros((ea.shape[0], EDGE_ATTR_MAX_DIM - ea.shape[1]), dtype=np.float32)], axis=1)
+                        if ea.shape[1] < ev_edge_attr_dim:
+                            ea = np.concatenate([ea, np.zeros((ea.shape[0], ev_edge_attr_dim - ea.shape[1]), dtype=np.float32)], axis=1)
                         srcs.append(ei[0])
                         dsts.append(ei[1])
                         types.append(np.full(ei.shape[1], et_i, dtype=np.int64))
-                        attrs.append(ea[:, :EDGE_ATTR_MAX_DIM])
+                        attrs.append(ea[:, :ev_edge_attr_dim])
                         if et == "trip_next":
                             tn_srcs.append(ei[0])
                             tn_dsts.append(ei[1])
@@ -2641,7 +2646,7 @@ def _eval_transfers_test_chunks(
                     e_src = np.zeros(0, dtype=np.int64)
                     e_dst = np.zeros(0, dtype=np.int64)
                     e_type = np.zeros(0, dtype=np.int64)
-                    e_attr = np.zeros((0, EDGE_ATTR_MAX_DIM), dtype=np.float32)
+                    e_attr = np.zeros((0, ev_edge_attr_dim), dtype=np.float32)
 
                 if tn_srcs:
                     trip_node_idx, trip_valid = _build_trip_groups_from_edges(n_nodes, np.concatenate(tn_srcs), np.concatenate(tn_dsts), trip_len=16)
@@ -2730,6 +2735,8 @@ def _eval_split_chunks(
     pair_margin_is_scheduled: bool = False,
     mc_draws: int = 4000,
     seed: int = 42,
+    edge_types: tuple[str, ...] | list[str] = EDGE_TYPES_V2,
+    edge_attr_dim: int = EDGE_ATTR_MAX_DIM,
 ) -> dict[str, float]:
     """Stream over cached chunks and compute exact aggregated metrics."""
     model.eval()
@@ -2753,6 +2760,8 @@ def _eval_split_chunks(
                 feed = _slice_chunk_batch(
                     ch, store, None, s0, s1, agg_mode,
                     pair_margin_is_scheduled=pair_margin_is_scheduled,
+                    edge_types=edge_types,
+                    edge_attr_dim=edge_attr_dim,
                 )
                 args = _model_args_from_feed(feed, agg_mode, device)
                 prior_vec = (
@@ -2971,6 +2980,8 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
                 feed = _slice_chunk_batch(
                     ch, store_tr, row_remap, s0, s1, args.agg_mode,
                     pair_margin_is_scheduled=pair_margin_is_scheduled,
+                    edge_types=edge_types,
+                    edge_attr_dim=spec.n_edge_features,
                 )
                 opt.zero_grad(set_to_none=True)
                 loss, parts = compute_total_loss(
@@ -2992,6 +3003,8 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
             snaps_per_batch=args.eval_snaps_per_batch,
             max_chunks=args.max_eval_chunks,
             pair_margin_is_scheduled=pair_margin_is_scheduled,
+            edge_types=edge_types,
+            edge_attr_dim=spec.n_edge_features,
         )
         ep_sec = time.time() - ep_t0
         if val_m["crps"] < best_val_crps:
@@ -3010,6 +3023,8 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
         snaps_per_batch=args.eval_snaps_per_batch,
         max_chunks=args.max_eval_chunks,
         pair_margin_is_scheduled=pair_margin_is_scheduled,
+        edge_types=edge_types,
+        edge_attr_dim=spec.n_edge_features,
     )
     if math.isnan(test_m["transfer_brier"]) or math.isnan(test_m["transfer_auc"]):
         tr_brier, tr_auc = _eval_transfers_test_chunks(

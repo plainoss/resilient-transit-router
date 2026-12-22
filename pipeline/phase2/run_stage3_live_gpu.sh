@@ -304,7 +304,7 @@ st_dummy = {
     'y_obs_up': np.zeros(2, dtype=np.float32),
     'y_pb0': np.ones(2, dtype=np.float32),
 }
-feed = tb._slice_chunk_batch(ch_dummy, st_dummy, None, 0, 1, 'scatter_max', pair_margin_is_scheduled=True)
+feed = tb._slice_chunk_batch(ch_dummy, st_dummy, None, 0, 1, 'scatter_max', pair_margin_is_scheduled=True, edge_types=['trip_next'], edge_attr_dim=1)
 assert feed['edge_attr'].shape == (1, 1), f\"train_rtrm_bakeoff._slice_chunk_batch produced edge_attr shape {feed['edge_attr'].shape}; expected (1, 1) — patch _slice_chunk_batch/_eval_transfers_test_chunks to use manifest edge_types & edge_attr_dims!\"
 print('[verify] train_rtrm_bakeoff._slice_chunk_batch live-only compat OK')
 "
