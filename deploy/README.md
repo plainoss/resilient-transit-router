@@ -27,8 +27,9 @@ For container deployments, [`Dockerfile.rtr`](Dockerfile.rtr) builds static musl
 3. Forward **only** `http://127.0.0.1:8080` through `cloudflared` (see [`cloudflared-config.yml.example`](cloudflared-config.yml.example)) or Caddy.
 4. Runtime directories (writable by user `rtr`):
    - `data/raw/` — `fv_free.zip`, `rv_free.zip`
-   - `data/live/` — `realtime-free.pb`, `audit.jsonl`, `wal/`
+   - `data/live/` — `rt_etag.json`, `audit.jsonl`, `wal/` (plus optional offline `realtime-free.pb`)
    - `data/archive/` — immutable `zstd` Bronze GTFS-RT archives
+   - `data/archive_staging/` — staging dir for optional hourly `rtr-archive-sync.timer` R2 uploads
    - `data/models/` — signed `.rtrm` v2 bundle + Ed25519 `.pub` key (**never** deploy secret signing keys to prod)
    - `data/*.json` — static config JSONs hashed into every `ReplayManifest`
    - `web-app/dist/` — built SPA bundle
@@ -38,14 +39,17 @@ For container deployments, [`Dockerfile.rtr`](Dockerfile.rtr) builds static musl
 ```bash
 sudo cp deploy/systemd/rtr-engine.service deploy/systemd/rtr-gtfs-update.service \
         deploy/systemd/rtr-gtfs-update.timer deploy/systemd/rtr-healthcheck.service \
-        deploy/systemd/rtr-healthcheck.timer /etc/systemd/system/
+        deploy/systemd/rtr-healthcheck.timer deploy/systemd/rtr-archive-sync.service \
+        deploy/systemd/rtr-archive-sync.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now rtr-engine.service rtr-gtfs-update.timer rtr-healthcheck.timer
+sudo systemctl enable --now rtr-engine.service rtr-gtfs-update.timer rtr-healthcheck.timer rtr-archive-sync.timer
 ```
 
 - `rtr-sidecar.service` is **deprecated** — leave it disabled (`sudo systemctl disable --now rtr-sidecar.service`).
 - `rtr-healthcheck.service` probes `http://127.0.0.1:8080/readyz` every 5 min and fails loudly on any non-200 status.
-- `rtr-gtfs-update.service` conditionally fetches/validates `fv_free.zip` + `rv_free.zip` and triggers `POST http://127.0.0.1:8081/admin/reload` with `Authorization: Bearer $RTR_ADMIN_TOKEN` (rolling back swapped zips on non-2xx).
+- `rtr-gtfs-update.service` conditionally fetches/validates `fv_free.zip` + `rv_free.zip` and triggers `POST http://127.0.0.1:8081/admin/reload` with `Authorization: Bearer $RTR_ADMIN_TOKEN` (rolling back swapped zips on non-2xx). It also triggers a daily reload whenever the `Europe/Berlin` date advances even if both zips returned `304`/unchanged SHA-256, and warns when calendar coverage drops below 7 days.
+- `rtr-archive-sync.service` runs hourly via `rtr-archive-sync.timer` and calls `python3 -m pipeline.archiver.archiver --shadow-once --upload-r2`. When `RTR_R2_BUCKET`/`R2_BUCKET` or `RTR_R2_REMOTE` are unset, it logs a notice and exits `0` cleanly instead of failing.
+- Live GTFS-RT defaults to `RTR_RT_URL=https://realtime.gtfs.de/realtime-free.pb` with `RTR_RT_ETAG_FILE=/opt/resilient-transit-router/data/live/rt_etag.json` (primary + optional `RTR_RT_FALLBACK_URL` or Mobilithek DELFI-Realtime credentials in `.env`). Comment out `RTR_RT_URL` and set `RTR_RT_FILE` only for offline snapshot replay.
 
 ## 4. `rtr-cli` Ops Commands
 

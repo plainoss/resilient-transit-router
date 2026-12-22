@@ -20,7 +20,8 @@ Start v2 alongside live `:8080` **without** `--allow-no-forecast`:
 ```bash
 RTR_BIND=127.0.0.1:8084 ADMIN_BIND=127.0.0.1:8085 RTR_ADMIN_TOKEN="$RTR_ADMIN_TOKEN" \
 RTR_GTFS_DIR=/opt/resilient-transit-router/data/raw \
-RTR_RT_FILE=/opt/resilient-transit-router/data/live/realtime-free.pb \
+RTR_RT_URL=https://realtime.gtfs.de/realtime-free.pb \
+RTR_RT_ETAG_FILE=/opt/resilient-transit-router/data/live/rt_etag.json \
 RTR_DATA_DIR=/opt/resilient-transit-router/data \
 RTR_WEB_DIST=/opt/resilient-transit-router/web-app/dist \
 RTR_AUDIT_JSONL=/opt/resilient-transit-router/data/live/audit-shadow.jsonl \
@@ -30,6 +31,8 @@ RTR_WAL_DIR=/opt/resilient-transit-router/data/live/wal \
 RTR_ARCHIVE_DIR=/opt/resilient-transit-router/data/archive \
 ./target-v2/release/rtr --role monolith
 ```
+
+> Note: `RTR_RT_URL` supports primary + optional `RTR_RT_FALLBACK_URL` failover. For authenticated Mobilithek DELFI-Realtime feeds, configure `MOBILITHEK_DELFI_RT_URL`, `MOBILITHEK_CERT_PATH`, `MOBILITHEK_KEY_PATH`, `MOBILITHEK_API_KEY`, and `MOBILITHEK_HEADER_NAME` in `/opt/resilient-transit-router/.env` (chmod `0600`). For offline snapshot replay only, unset `RTR_RT_URL` and pass `RTR_RT_FILE`. Optional ingest knobs: `RTR_DB_RAIL_ONLY=false`, `RTR_SERVICE_DAYS_AHEAD=2`.
 
 Verify before shifting traffic:
 1. `/readyz` (full mode): `curl -fsS http://127.0.0.1:8084/readyz` → HTTP `200`, `degraded: false` (never `no_forecast_allowed`, `forecast_stale`, or `rt_frozen`).
@@ -47,10 +50,11 @@ Verify before shifting traffic:
    ```bash
    sudo cp deploy/systemd/rtr-engine.service deploy/systemd/rtr-gtfs-update.service \
            deploy/systemd/rtr-gtfs-update.timer deploy/systemd/rtr-healthcheck.service \
-           deploy/systemd/rtr-healthcheck.timer /etc/systemd/system/
+           deploy/systemd/rtr-healthcheck.timer deploy/systemd/rtr-archive-sync.service \
+           deploy/systemd/rtr-archive-sync.timer /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl disable --now rtr-sidecar.service 2>/dev/null || true
-   sudo systemctl enable --now rtr-engine.service rtr-gtfs-update.timer rtr-healthcheck.timer
+   sudo systemctl enable --now rtr-engine.service rtr-gtfs-update.timer rtr-healthcheck.timer rtr-archive-sync.timer
    ```
 4. Confirm `http://127.0.0.1:8080/readyz` is HTTP `200`, repoint `cloudflared`/Caddy to `:8080`, reload, then `SIGTERM` the temporary `:8084` process.
 
@@ -59,7 +63,8 @@ Verify before shifting traffic:
 - `rtr-healthcheck.timer`: `100%` HTTP `200` on `/readyz` (zero `rt_frozen` or `forecast_stale > 900s`).
 - Steady RSS safely below `MemoryMax=3G` (no monotonic growth across RT ticks or GTFS reloads).
 - `rtr_audit_dropped_total == 0`, `rtr_rt_failures_total` flat, `rtr_route_overloaded_total` near zero.
-- At least one `rtr-gtfs-update.service` run succeeded (`POST /admin/reload` HTTP `200`).
+- At least one `rtr-gtfs-update.service` run succeeded (`POST /admin/reload` HTTP `200`), and daily `Europe/Berlin` date rollovers trigger `/admin/reload` even when static zips return `304`.
+- `rtr-archive-sync.timer` runs hourly (exiting `0` with a skip notice when `RTR_R2_BUCKET`/`R2_BUCKET` or `RTR_R2_REMOTE` are unset; uploading Bronze/Silver archives when configured).
 - Sampled `x-rtr-replay-manifest` stamps pass `rtr-cli replay`; `rtr_calib_wal_offset > 0`.
 
 ## 5. Instant Rollback

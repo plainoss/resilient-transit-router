@@ -38,7 +38,8 @@ pub use time::{
 #[cfg(feature = "gtfs")]
 pub use gtfs::{
     FeedInput, FeedKind, FeedSource, IngestOptions, InterLevelCsvRow, ParseReport,
-    ingest_gtfs_feeds, ingest_gtfs_pair_from_dir, parse_levels_csv,
+    ingest_gtfs_feeds, ingest_gtfs_pair_from_dir, is_db_rail_agency, load_cluster_epoch,
+    parse_levels_csv, save_cluster_epoch,
 };
 #[cfg(feature = "gtfs")]
 pub use gtfs_rt::{

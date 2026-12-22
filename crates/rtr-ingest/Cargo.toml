@@ -13,7 +13,7 @@ workspace = true
 default = ["gtfs"]
 gtfs = ["dep:csv", "dep:zip", "dep:prost"]
 # Conditional-GET HTTP fetcher for GTFS static zips and GTFS-RT feeds (rustls only).
-http = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio", "dep:url"]
+http = ["dep:flate2", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio", "dep:url"]
 # NeTEx / SIRI / VDV-454 / Darwin / IRIS parsers (control/monolith + Stage 6).
 eu-xml = []
 # Commercial-gated DB OpenBoards poller emitting GatedPayload<T> only (Stage 6).
@@ -30,6 +30,7 @@ thiserror.workspace = true
 csv = { version = "1.4", optional = true }
 zip = { version = "2.6", default-features = false, features = ["deflate"], optional = true }
 prost = { version = "0.13", default-features = false, features = ["std", "prost-derive"], optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

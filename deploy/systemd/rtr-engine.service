@@ -14,7 +14,14 @@ WorkingDirectory=/opt/resilient-transit-router
 Environment=RTR_BIND=127.0.0.1:8080
 Environment=ADMIN_BIND=127.0.0.1:8081
 Environment=RTR_GTFS_DIR=/opt/resilient-transit-router/data/raw
-Environment=RTR_RT_FILE=/opt/resilient-transit-router/data/live/realtime-free.pb
+Environment=RTR_RT_URL=https://realtime.gtfs.de/realtime-free.pb
+Environment=RTR_RT_ETAG_FILE=/opt/resilient-transit-router/data/live/rt_etag.json
+# Optional fallback URL and ingest controls (override in /opt/resilient-transit-router/.env):
+# Environment=RTR_RT_FALLBACK_URL=
+# Environment=RTR_DB_RAIL_ONLY=false
+# Environment=RTR_SERVICE_DAYS_AHEAD=2
+# Offline/local snapshot override (comment out RTR_RT_URL when using a static .pb file):
+# Environment=RTR_RT_FILE=/opt/resilient-transit-router/data/live/realtime-free.pb
 Environment=RTR_DATA_DIR=/opt/resilient-transit-router/data
 Environment=RTR_WEB_DIST=/opt/resilient-transit-router/web-app/dist
 Environment=RTR_AUDIT_JSONL=/opt/resilient-transit-router/data/live/audit.jsonl

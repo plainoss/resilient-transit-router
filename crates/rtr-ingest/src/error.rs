@@ -38,6 +38,11 @@ pub enum IngestError {
     #[error("invalid GTFS-RT protobuf payload: {0}")]
     Protobuf(String),
 
+    #[error(
+        "unsupported GTFS-RT FeedHeader.incrementality value {value} (only FULL_DATASET=0 is supported)"
+    )]
+    UnsupportedIncrementality { value: i32 },
+
     #[error("timetable build error: {0}")]
     Timetable(#[from] rtr_timetable::TimetableError),
 }

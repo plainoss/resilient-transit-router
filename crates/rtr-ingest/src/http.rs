@@ -15,14 +15,15 @@
 //!   static GTFS `.zip` refreshes atomically (`PID/nonce .tmp -> sync_all -> rename`).
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use flate2::read::GzDecoder;
 use reqwest::header::{
-    ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
-    USER_AGENT,
+    ACCEPT_ENCODING, CONTENT_ENCODING, ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER, USER_AGENT,
 };
 use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{Client, StatusCode};
@@ -48,6 +49,8 @@ pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 const MAX_REDIRECT_HOPS: usize = 10;
 const ZIP_LOCAL_FILE_MAGIC: &[u8; 4] = b"PK\x03\x04";
+const GZIP_MAGIC: &[u8; 2] = &[0x1f, 0x8b];
+const GZIP_READ_CHUNK_BYTES: usize = 16 * 1024;
 const INITIAL_RESERVE_CAP: usize = 1024 * 1024;
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -76,6 +79,9 @@ pub enum HttpFetchError {
     #[error("response body from {url} exceeded hard limit of {max_bytes} bytes")]
     TooLarge { url: String, max_bytes: usize },
 
+    #[error("failed to decompress gzip payload from {url}: {reason}")]
+    Decompress { url: String, reason: String },
+
     #[error("invalid GTFS zip payload from {url}: {reason}")]
     InvalidZip { url: String, reason: String },
 
@@ -102,6 +108,9 @@ pub struct HttpFeedConfig {
     /// Allows plaintext `http://` only for loopback hosts (`localhost`,
     /// `127.0.0.0/8`, `::1`). Non-loopback plaintext HTTP is always rejected.
     pub allow_http_loopback: bool,
+    /// Optional ordered fallback URLs tried if the primary URL fails after
+    /// retries (`429`, `5xx`, or transient network error — never on `304`).
+    pub fallback_urls: Vec<String>,
 }
 
 impl HttpFeedConfig {
@@ -116,7 +125,15 @@ impl HttpFeedConfig {
             max_retries: DEFAULT_MAX_RETRIES,
             base_backoff: DEFAULT_BASE_BACKOFF,
             allow_http_loopback: true,
+            fallback_urls: Vec::new(),
         }
+    }
+
+    /// Sets ordered fallback URLs validated with the same HTTPS/loopback policy
+    /// as the primary URL.
+    pub fn with_fallback_urls(mut self, urls: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.fallback_urls = urls.into_iter().map(Into::into).collect();
+        self
     }
 }
 
@@ -129,6 +146,8 @@ pub struct HttpCacheState {
     pub last_modified: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 /// Outcome of a single conditional HTTP fetch.
@@ -183,6 +202,7 @@ pub struct HttpConditionalFetcher {
     client: Client,
     config: HttpFeedConfig,
     parsed_url: Url,
+    parsed_fallback_urls: Vec<Url>,
     user_agent_header: HeaderValue,
     state: HttpCacheState,
     state_path: Option<PathBuf>,
@@ -194,6 +214,10 @@ impl HttpConditionalFetcher {
     /// rustls-backed `reqwest::Client`.
     pub fn new(config: HttpFeedConfig) -> Result<Self, HttpFetchError> {
         let parsed_url = validate_feed_url(&config.url, config.allow_http_loopback)?;
+        let mut parsed_fallback_urls = Vec::with_capacity(config.fallback_urls.len());
+        for fb in &config.fallback_urls {
+            parsed_fallback_urls.push(validate_feed_url(fb, config.allow_http_loopback)?);
+        }
         if config.max_bytes == 0 {
             return Err(HttpFetchError::InvalidConfig {
                 reason: "max_bytes must be > 0".to_string(),
@@ -242,6 +266,7 @@ impl HttpConditionalFetcher {
             client,
             config,
             parsed_url,
+            parsed_fallback_urls,
             user_agent_header,
             state: HttpCacheState::default(),
             state_path: None,
@@ -288,10 +313,11 @@ impl HttpConditionalFetcher {
         save_cache_state(path, &self.state)
     }
 
-    /// Performs a conditional `GET` request with retries, backoff, hard size
-    /// capping, and SHA-256 hashing.
+    /// Performs a conditional `GET` request with retries, backoff, gzip
+    /// decompression, hard size capping, primary-to-fallback failover, and
+    /// SHA-256 hashing over the decompressed payload.
     pub async fn fetch(&mut self) -> Result<HttpFetchOutcome, HttpFetchError> {
-        let (outcome, pending) = self.fetch_checked(|_| Ok(())).await?;
+        let (outcome, pending) = self.fetch_checked(true, |_| Ok(())).await?;
         if let Some(commit) = pending {
             self.commit_body_state(commit)?;
         }
@@ -300,40 +326,141 @@ impl HttpConditionalFetcher {
 
     /// Commits cache metadata from a validated `200` body and persists state.
     fn commit_body_state(&mut self, pending: PendingStateCommit) -> Result<(), HttpFetchError> {
-        if let Some(e) = pending.etag {
-            self.state.etag = Some(e);
-        }
-        if let Some(lm) = pending.last_modified {
-            self.state.last_modified = Some(lm);
-        }
+        self.state.etag = pending.etag;
+        self.state.last_modified = pending.last_modified;
         self.state.last_sha256_hex = Some(pending.sha256_hex);
+        self.state.source_url = Some(pending.source_url);
         self.persist_state()
     }
 
-    /// Performs a conditional `GET` and runs `validate_body` without committing
-    /// cache headers or persisting state for a `200` response; callers commit
-    /// via [`Self::commit_body_state`] once downstream processing succeeds.
+    /// Performs a conditional `GET` with optional fallback failover and runs
+    /// `validate_body` without committing cache headers or persisting state for
+    /// a `200` response; callers commit via [`Self::commit_body_state`] once
+    /// downstream processing succeeds.
     async fn fetch_checked<F>(
         &mut self,
+        allow_gzip_magic: bool,
         validate_body: F,
     ) -> Result<(HttpFetchOutcome, Option<PendingStateCommit>), HttpFetchError>
     where
         F: FnOnce(&[u8]) -> Result<(), HttpFetchError>,
     {
+        let mut candidates: Vec<(Url, String)> =
+            Vec::with_capacity(1 + self.parsed_fallback_urls.len());
+        candidates.push((self.parsed_url.clone(), self.config.url.clone()));
+        for (parsed, raw) in self
+            .parsed_fallback_urls
+            .iter()
+            .zip(self.config.fallback_urls.iter())
+        {
+            candidates.push((parsed.clone(), raw.clone()));
+        }
+
+        let mut last_err: Option<HttpFetchError> = None;
+        let mut validate_opt = Some(validate_body);
+
+        for (idx, (candidate_url, raw_url)) in candidates.into_iter().enumerate() {
+            let redacted = redact_url_for_log(&raw_url);
+            let is_primary = idx == 0;
+            let send_conditional = is_primary
+                && self
+                    .state
+                    .source_url
+                    .as_deref()
+                    .is_none_or(|s| s == raw_url.as_str());
+
+            match self
+                .fetch_single_url(
+                    &candidate_url,
+                    &redacted,
+                    send_conditional,
+                    allow_gzip_magic,
+                )
+                .await
+            {
+                Ok(SingleFetchResult::NotModified {
+                    status,
+                    fetched_ts,
+                    etag,
+                    last_modified,
+                }) => {
+                    return Ok((
+                        HttpFetchOutcome::NotModified {
+                            status,
+                            fetched_ts,
+                            etag,
+                            last_modified,
+                        },
+                        None,
+                    ));
+                }
+                Ok(SingleFetchResult::Body {
+                    bytes,
+                    sha256_hex,
+                    status,
+                    fetched_ts,
+                    etag,
+                    last_modified,
+                }) => {
+                    if let Some(validator) = validate_opt.take() {
+                        validator(&bytes)?;
+                    }
+                    let pending = PendingStateCommit {
+                        etag: etag.clone(),
+                        last_modified: last_modified.clone(),
+                        sha256_hex: sha256_hex.clone(),
+                        source_url: raw_url,
+                    };
+                    return Ok((
+                        HttpFetchOutcome::Body {
+                            bytes,
+                            sha256_hex,
+                            status,
+                            fetched_ts,
+                            etag,
+                            last_modified,
+                        },
+                        Some(pending),
+                    ));
+                }
+                Err(err) if is_failover_eligible(&err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| HttpFetchError::Request {
+            url: redact_url_for_log(&self.config.url),
+            reason: "no feed URL candidates available".to_string(),
+        }))
+    }
+
+    async fn fetch_single_url(
+        &mut self,
+        target_url: &Url,
+        redacted_url: &str,
+        send_conditional: bool,
+        allow_gzip_magic: bool,
+    ) -> Result<SingleFetchResult, HttpFetchError> {
         let mut attempt: u32 = 0;
         let max_retries = self.config.max_retries;
 
         loop {
             let mut req = self
                 .client
-                .get(self.parsed_url.clone())
-                .header(USER_AGENT, self.user_agent_header.clone());
+                .get(target_url.clone())
+                .header(USER_AGENT, self.user_agent_header.clone())
+                .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
 
-            if let Some(etag) = self.state.etag.as_deref() {
-                req = req.header(IF_NONE_MATCH, etag);
-            }
-            if let Some(last_mod) = self.state.last_modified.as_deref() {
-                req = req.header(IF_MODIFIED_SINCE, last_mod);
+            if send_conditional {
+                if let Some(etag) = self.state.etag.as_deref() {
+                    req = req.header(IF_NONE_MATCH, etag);
+                }
+                if let Some(last_mod) = self.state.last_modified.as_deref() {
+                    req = req.header(IF_MODIFIED_SINCE, last_mod);
+                }
             }
 
             let resp = match req.send().await {
@@ -346,7 +473,7 @@ impl HttpConditionalFetcher {
                         continue;
                     }
                     return Err(HttpFetchError::Request {
-                        url: self.config.url.clone(),
+                        url: redacted_url.to_string(),
                         reason: err.to_string(),
                     });
                 }
@@ -372,15 +499,12 @@ impl HttpConditionalFetcher {
                 if changed {
                     self.persist_state()?;
                 }
-                return Ok((
-                    HttpFetchOutcome::NotModified {
-                        status: status.as_u16(),
-                        fetched_ts,
-                        etag: self.state.etag.clone(),
-                        last_modified: self.state.last_modified.clone(),
-                    },
-                    None,
-                ));
+                return Ok(SingleFetchResult::NotModified {
+                    status: status.as_u16(),
+                    fetched_ts,
+                    etag: self.state.etag.clone(),
+                    last_modified: self.state.last_modified.clone(),
+                });
             }
 
             if is_retryable_status(status) {
@@ -393,22 +517,23 @@ impl HttpConditionalFetcher {
                     continue;
                 }
                 return Err(HttpFetchError::HttpStatus {
-                    url: self.config.url.clone(),
+                    url: redacted_url.to_string(),
                     status: status.as_u16(),
                 });
             }
 
             if status != StatusCode::OK {
                 return Err(HttpFetchError::HttpStatus {
-                    url: self.config.url.clone(),
+                    url: redacted_url.to_string(),
                     status: status.as_u16(),
                 });
             }
 
             let resp_etag = header_string(resp.headers(), ETAG);
             let resp_last_modified = header_string(resp.headers(), LAST_MODIFIED);
+            let is_gzip_header = has_gzip_content_encoding(resp.headers());
 
-            let bytes = match read_body_capped(resp, self.config.max_bytes, &self.config.url).await
+            let raw_bytes = match read_body_capped(resp, self.config.max_bytes, redacted_url).await
             {
                 Ok(b) => b,
                 Err(HttpFetchError::TooLarge { url, max_bytes }) => {
@@ -426,26 +551,23 @@ impl HttpConditionalFetcher {
                 Err(other) => return Err(other),
             };
 
-            validate_body(&bytes)?;
-
-            let sha256_hex = HealthCounters::payload_hash(&bytes);
-            let pending = PendingStateCommit {
-                etag: resp_etag.clone(),
-                last_modified: resp_last_modified.clone(),
-                sha256_hex: sha256_hex.clone(),
+            let should_gunzip =
+                is_gzip_header || (allow_gzip_magic && raw_bytes.starts_with(GZIP_MAGIC));
+            let bytes = if should_gunzip {
+                decompress_gzip_capped(&raw_bytes, self.config.max_bytes, redacted_url)?
+            } else {
+                raw_bytes
             };
 
-            return Ok((
-                HttpFetchOutcome::Body {
-                    bytes,
-                    sha256_hex,
-                    status: status.as_u16(),
-                    fetched_ts,
-                    etag: resp_etag,
-                    last_modified: resp_last_modified,
-                },
-                Some(pending),
-            ));
+            let sha256_hex = HealthCounters::payload_hash(&bytes);
+            return Ok(SingleFetchResult::Body {
+                bytes,
+                sha256_hex,
+                status: status.as_u16(),
+                fetched_ts,
+                etag: resp_etag,
+                last_modified: resp_last_modified,
+            });
         }
     }
 
@@ -495,6 +617,24 @@ struct PendingStateCommit {
     etag: Option<String>,
     last_modified: Option<String>,
     sha256_hex: String,
+    source_url: String,
+}
+
+enum SingleFetchResult {
+    NotModified {
+        status: u16,
+        fetched_ts: EpochSec,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    Body {
+        bytes: Vec<u8>,
+        sha256_hex: String,
+        status: u16,
+        fetched_ts: EpochSec,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
 }
 
 /// Conditional-GET refresher for static GTFS `.zip` feeds.
@@ -530,11 +670,13 @@ impl HttpGtfsFetcher {
     /// Performs a conditional refresh of the GTFS `.zip` file.
     pub async fn refresh(&mut self) -> Result<GtfsRefreshOutcome, HttpFetchError> {
         let prev_sha = self.inner.last_sha256_hex().map(str::to_owned);
-        let url_for_err = self.inner.config().url.clone();
+        let url_for_err = redact_url_for_log(&self.inner.config().url);
 
+        // For ZIP archives, only gunzip when Content-Encoding explicitly says gzip
+        // (never sniff magic bytes).
         let (outcome, pending) = self
             .inner
-            .fetch_checked(|bytes| validate_zip_magic(bytes, &url_for_err))
+            .fetch_checked(false, |bytes| validate_zip_magic(bytes, &url_for_err))
             .await?;
 
         match outcome {
@@ -593,16 +735,94 @@ impl HttpGtfsFetcher {
 }
 
 fn validate_feed_url(raw_url: &str, allow_http_loopback: bool) -> Result<Url, HttpFetchError> {
+    let redacted = redact_url_for_log(raw_url);
     let parsed = Url::parse(raw_url).map_err(|e| HttpFetchError::InvalidUrl {
-        url: raw_url.to_string(),
+        url: redacted.clone(),
         reason: e.to_string(),
     })?;
     if !is_url_allowed(&parsed, allow_http_loopback) {
-        return Err(HttpFetchError::InsecureUrl {
-            url: raw_url.to_string(),
-        });
+        return Err(HttpFetchError::InsecureUrl { url: redacted });
     }
     Ok(parsed)
+}
+
+/// Strips userinfo, query parameters, and fragments before logging/error output
+/// so tokens or API keys embedded in feed URLs are never leaked.
+fn redact_url_for_log(raw_url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw_url) else {
+        return "<invalid-url>".to_string();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
+}
+
+fn is_failover_eligible(err: &HttpFetchError) -> bool {
+    match err {
+        HttpFetchError::Request { .. } => true,
+        HttpFetchError::HttpStatus { status, .. } => {
+            *status == StatusCode::TOO_MANY_REQUESTS.as_u16() || *status >= 500
+        }
+        _ => false,
+    }
+}
+
+fn has_gzip_content_encoding(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|tok| {
+            let t = tok.trim();
+            t.eq_ignore_ascii_case("gzip") || t.eq_ignore_ascii_case("x-gzip")
+        })
+}
+
+fn decompress_gzip_capped(
+    compressed: &[u8],
+    max_bytes: usize,
+    url: &str,
+) -> Result<Vec<u8>, HttpFetchError> {
+    let mut decoder = GzDecoder::new(compressed);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; GZIP_READ_CHUNK_BYTES];
+    loop {
+        let remaining_allowed = max_bytes.saturating_sub(out.len()).saturating_add(1);
+        let to_read = chunk.len().min(remaining_allowed);
+        let Some(slice) = chunk.get_mut(..to_read) else {
+            return Err(HttpFetchError::TooLarge {
+                url: url.to_string(),
+                max_bytes,
+            });
+        };
+        let n = decoder
+            .read(slice)
+            .map_err(|e| HttpFetchError::Decompress {
+                url: url.to_string(),
+                reason: e.to_string(),
+            })?;
+        if n == 0 {
+            break;
+        }
+        let Some(read_bytes) = chunk.get(..n) else {
+            return Err(HttpFetchError::Decompress {
+                url: url.to_string(),
+                reason: "short buffer slice error".to_string(),
+            });
+        };
+        let next_len = out.len().saturating_add(n);
+        if next_len > max_bytes {
+            return Err(HttpFetchError::TooLarge {
+                url: url.to_string(),
+                max_bytes,
+            });
+        }
+        out.extend_from_slice(read_bytes);
+    }
+    Ok(out)
 }
 
 fn is_url_allowed(url: &Url, allow_http_loopback: bool) -> bool {
@@ -1268,5 +1488,197 @@ mod tests {
             HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
         assert_eq!(parse_retry_after_seconds(&h), None);
+    }
+
+    fn gzip_bytes(input: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(input).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn sends_accept_encoding_gzip_and_decompresses_with_decoded_sha256() {
+        let plain = b"decoded-gtfs-rt-protobuf-payload".to_vec();
+        let expected_sha = HealthCounters::payload_hash(&plain);
+        let gz = gzip_bytes(&plain);
+
+        let (url, recorded) = spawn_test_server(vec![
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("Content-Encoding", "GZIP")],
+                body: gz.clone(),
+            },
+            // Magic-byte gzip detection without Content-Encoding header.
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![],
+                body: gz,
+            },
+        ])
+        .await;
+
+        let mut fetcher =
+            HttpConditionalFetcher::new(HttpFeedConfig::new(url, "rtr-test/1.0")).unwrap();
+
+        let first = fetcher.fetch().await.unwrap();
+        match first {
+            HttpFetchOutcome::Body {
+                bytes, sha256_hex, ..
+            } => {
+                assert_eq!(bytes, plain);
+                assert_eq!(sha256_hex, expected_sha);
+            }
+            other => panic!("expected Body, got {other:?}"),
+        }
+
+        let second = fetcher.fetch().await.unwrap();
+        match second {
+            HttpFetchOutcome::Body {
+                bytes, sha256_hex, ..
+            } => {
+                assert_eq!(bytes, plain);
+                assert_eq!(sha256_hex, expected_sha);
+            }
+            other => panic!("expected Body, got {other:?}"),
+        }
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs[0].header("accept-encoding").as_deref(), Some("gzip"));
+        assert_eq!(reqs[1].header("accept-encoding").as_deref(), Some("gzip"));
+    }
+
+    #[tokio::test]
+    async fn rejects_gzip_bomb_and_corrupt_gzip() {
+        let bomb_gz = gzip_bytes(&vec![b'Z'; 4096]);
+        assert!(bomb_gz.len() < 128, "test payload should compress tightly");
+
+        let (url, _) = spawn_test_server(vec![
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("Content-Encoding", "gzip")],
+                body: bomb_gz,
+            },
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("Content-Encoding", "gzip")],
+                body: vec![0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef],
+            },
+        ])
+        .await;
+
+        let mut cfg = HttpFeedConfig::new(url, "rtr-test/1.0");
+        cfg.max_bytes = 256;
+        let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
+
+        let err = fetcher.fetch().await.unwrap_err();
+        assert!(matches!(
+            err,
+            HttpFetchError::TooLarge { max_bytes: 256, .. }
+        ));
+
+        let err2 = fetcher.fetch().await.unwrap_err();
+        assert!(matches!(err2, HttpFetchError::Decompress { .. }));
+    }
+
+    #[tokio::test]
+    async fn fails_over_to_fallback_on_5xx_but_not_on_304() {
+        let (primary_url, primary_reqs) = spawn_test_server(vec![
+            ScriptedResponse {
+                status_line: "503 Service Unavailable",
+                headers: vec![],
+                body: b"down".to_vec(),
+            },
+            ScriptedResponse {
+                status_line: "304 Not Modified",
+                headers: vec![],
+                body: Vec::new(),
+            },
+        ])
+        .await;
+        let (fallback_url, fallback_reqs) = spawn_test_server(vec![ScriptedResponse {
+            status_line: "200 OK",
+            headers: vec![("ETag", "\"fb-etag\"")],
+            body: b"from-fallback".to_vec(),
+        }])
+        .await;
+
+        let mut cfg =
+            HttpFeedConfig::new(format!("{primary_url}?token=supersecret"), "rtr-test/1.0")
+                .with_fallback_urls([format!("{fallback_url}?api_key=anothersecret")]);
+        cfg.max_retries = 0;
+        let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
+
+        let outcome = fetcher.fetch().await.unwrap();
+        match outcome {
+            HttpFetchOutcome::Body { bytes, .. } => assert_eq!(bytes, b"from-fallback"),
+            other => panic!("expected Body from fallback, got {other:?}"),
+        }
+        assert_eq!(primary_reqs.lock().unwrap().len(), 1);
+        assert_eq!(fallback_reqs.lock().unwrap().len(), 1);
+
+        // Next call hits primary and receives 304 -> must NOT hit fallback again.
+        let second = fetcher.fetch().await.unwrap();
+        assert!(matches!(second, HttpFetchOutcome::NotModified { .. }));
+        assert_eq!(primary_reqs.lock().unwrap().len(), 2);
+        assert_eq!(fallback_reqs.lock().unwrap().len(), 1);
+        // Primary request must NOT have sent fallback's ETag.
+        assert_eq!(
+            primary_reqs.lock().unwrap()[1].header("if-none-match"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn failover_error_redacts_query_secrets() {
+        let (primary_url, _) = spawn_test_server(vec![ScriptedResponse {
+            status_line: "500 Internal Server Error",
+            headers: vec![],
+            body: Vec::new(),
+        }])
+        .await;
+        let (fallback_url, _) = spawn_test_server(vec![ScriptedResponse {
+            status_line: "502 Bad Gateway",
+            headers: vec![],
+            body: Vec::new(),
+        }])
+        .await;
+
+        let mut cfg = HttpFeedConfig::new(
+            format!("{primary_url}?token=SECRET_PRIMARY"),
+            "rtr-test/1.0",
+        )
+        .with_fallback_urls([format!("{fallback_url}?key=SECRET_FALLBACK")]);
+        cfg.max_retries = 0;
+        let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
+
+        let err_msg = fetcher.fetch().await.unwrap_err().to_string();
+        assert!(!err_msg.contains("SECRET_PRIMARY"));
+        assert!(!err_msg.contains("SECRET_FALLBACK"));
+    }
+
+    #[test]
+    fn rejects_insecure_fallback_url() {
+        let cfg = HttpFeedConfig::new("https://example.com/primary.pb", "rtr-test/1.0")
+            .with_fallback_urls(["http://example.com/insecure-fallback.pb"]);
+        let err = HttpConditionalFetcher::new(cfg).unwrap_err();
+        assert!(matches!(err, HttpFetchError::InsecureUrl { .. }));
+    }
+
+    #[tokio::test]
+    async fn gtfs_fetcher_does_not_gunzip_by_magic_bytes() {
+        let gz_not_labeled = gzip_bytes(b"PK\x03\x04fake-zip");
+        let (url, _) = spawn_test_server(vec![ScriptedResponse {
+            status_line: "200 OK",
+            headers: vec![],
+            body: gz_not_labeled,
+        }])
+        .await;
+        let dir = temp_test_dir("gtfs-no-magic-gunzip");
+        let inner = HttpConditionalFetcher::new(HttpFeedConfig::new(url, "rtr-test/1.0")).unwrap();
+        let mut gtfs = HttpGtfsFetcher::new(inner, dir.join("fv_free.zip"));
+        // Without Content-Encoding: gzip, gzip bytes must fail ZIP magic check.
+        let err = gtfs.refresh().await.unwrap_err();
+        assert!(matches!(err, HttpFetchError::InvalidZip { .. }));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

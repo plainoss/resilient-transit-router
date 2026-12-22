@@ -41,6 +41,7 @@ pub struct HealthCounters {
     active_delayed_trips: u64,
     rt_freeze_threshold_sec: i64,
     forecast_stale: bool,
+    service_day_key: Option<String>,
 }
 
 impl HealthCounters {
@@ -51,6 +52,7 @@ impl HealthCounters {
             active_delayed_trips: 0,
             rt_freeze_threshold_sec: rt_freeze_threshold_sec.max(1),
             forecast_stale: false,
+            service_day_key: None,
         }
     }
 
@@ -141,6 +143,31 @@ impl HealthCounters {
 
     pub fn set_forecast_stale(&mut self, stale: bool) {
         self.forecast_stale = stale;
+    }
+
+    /// Returns the currently tracked service-day key, if set.
+    pub fn service_day_key(&self) -> Option<&str> {
+        self.service_day_key.as_deref()
+    }
+
+    /// Clears `cumulative_delayed_ids` when `day_key` differs from the
+    /// previously recorded service day, leaving `active_delayed_trips` and
+    /// `feeds` intact.
+    ///
+    /// On the first call (when no service day was previously recorded), stores
+    /// `day_key` without clearing existing counts and returns `false`.
+    /// Returns `true` when the service day rolled over and counters were reset.
+    pub fn reset_daily_counters_if_new_day(&mut self, day_key: &str) -> bool {
+        if self.service_day_key.as_deref() == Some(day_key) {
+            return false;
+        }
+        let had_previous = self.service_day_key.is_some();
+        self.service_day_key = Some(day_key.to_string());
+        if had_previous {
+            self.cumulative_delayed_ids.clear();
+            return true;
+        }
+        false
     }
 
     pub fn active_delayed_trips(&self) -> u64 {
@@ -356,5 +383,32 @@ mod tests {
         hc.update_from_overlay(&tt, &ov, EpochSec::new(900));
         assert_eq!(hc.active_delayed_trips(), 0);
         assert_eq!(hc.cumulative_delayed_today(), 0);
+    }
+
+    #[test]
+    fn reset_daily_counters_clears_cumulative_only_on_day_rollover() {
+        let mut hc = HealthCounters::new(900);
+        let fid = FeedId::new("delfi_rt").unwrap();
+        hc.record_feed_payload(fid.clone(), b"payload-v1", EpochSec::new(1000), 42);
+        hc.cumulative_delayed_ids.insert(TripIdx(7));
+        hc.active_delayed_trips = 3;
+
+        // First call records the initial service day without wiping existing state.
+        assert!(!hc.reset_daily_counters_if_new_day("2026-12-22"));
+        assert_eq!(hc.service_day_key(), Some("2026-12-22"));
+        assert_eq!(hc.cumulative_delayed_today(), 1);
+        assert_eq!(hc.active_delayed_trips(), 3);
+        assert!(hc.feed_state(&fid).is_some());
+
+        // Same day is a no-op.
+        assert!(!hc.reset_daily_counters_if_new_day("2026-12-22"));
+        assert_eq!(hc.cumulative_delayed_today(), 1);
+
+        // New day clears cumulative_delayed_ids while preserving active & feed state.
+        assert!(hc.reset_daily_counters_if_new_day("2026-12-23"));
+        assert_eq!(hc.service_day_key(), Some("2026-12-23"));
+        assert_eq!(hc.cumulative_delayed_today(), 0);
+        assert_eq!(hc.active_delayed_trips(), 3);
+        assert_eq!(hc.feed_state(&fid).unwrap().entity_count, 42);
     }
 }

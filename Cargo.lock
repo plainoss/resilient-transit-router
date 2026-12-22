@@ -2146,6 +2146,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "csv",
+ "flate2",
  "hex",
  "prost",
  "reqwest",

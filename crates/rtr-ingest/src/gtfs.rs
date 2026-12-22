@@ -12,9 +12,11 @@
 //! - `#![deny(clippy::indexing_slicing)]` is active across the entire crate.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Cursor, Read};
+use std::fs::{File, OpenOptions};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike, NaiveDate, Weekday};
 use csv::{ReaderBuilder, StringRecord};
@@ -37,6 +39,8 @@ use crate::time::{parse_gtfs_time_sec, parse_tz, parse_yyyymmdd, resolve_gtfs_of
 const MAX_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
 /// Upper bound on a compressed `.zip` archive file read from disk (1 GiB).
 const MAX_ZIP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+static EPOCH_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Raw source of a single GTFS static feed.
 #[derive(Debug, Clone)]
@@ -131,6 +135,12 @@ pub struct IngestOptions {
     pub extra_couplings: Vec<RawCoupling>,
     /// Optional per-cluster minimum change time overrides keyed by anchor `StopId`.
     pub cluster_overrides: Vec<(StopId, u32)>,
+    /// Optional explicit GTFS `agency_id` allowlist. When `Some`, only routes
+    /// whose `agency_id` is present in this set are ingested.
+    pub agency_allowlist: Option<HashSet<String>>,
+    /// When `true`, retain only agencies matching the conservative
+    /// [`is_db_rail_agency`] heuristic (defaults to `false`).
+    pub db_rail_only: bool,
 }
 
 impl IngestOptions {
@@ -143,8 +153,133 @@ impl IngestOptions {
             extra_inter_level: Vec::new(),
             extra_couplings: Vec::new(),
             cluster_overrides: Vec::new(),
+            agency_allowlist: None,
+            db_rail_only: false,
         }
     }
+
+    pub fn with_cluster_epoch(mut self, epoch: ClusterEpoch) -> Self {
+        self.cluster_epoch = epoch;
+        self
+    }
+
+    pub fn with_db_rail_only(mut self, enabled: bool) -> Self {
+        self.db_rail_only = enabled;
+        self
+    }
+
+    pub fn with_agency_allowlist(mut self, allowlist: HashSet<String>) -> Self {
+        self.agency_allowlist = Some(allowlist);
+        self
+    }
+}
+
+/// Conservative heuristic matching Deutsche Bahn (DB) and known DB regional
+/// rail subsidiaries by `agency_id` / `agency_name`.
+///
+/// NOTE: Prefer supplying an explicit [`IngestOptions::agency_allowlist`] for
+/// strict contractual or regulatory filtering; feed agency naming varies across
+/// DELFI/GTFS snapshots.
+pub fn is_db_rail_agency(agency_id: &str, agency_name: &str) -> bool {
+    let id = agency_id.trim().to_ascii_lowercase();
+    if id == "db"
+        || id.starts_with("db_")
+        || id.starts_with("db-")
+        || id == "80"
+        || id == "0080"
+        || id.contains("db_regio")
+        || id.contains("db_fernverkehr")
+        || id.contains("deutsche_bahn")
+    {
+        return true;
+    }
+
+    let name = agency_name.trim().to_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    if name == "db" || name.starts_with("db ") || name.starts_with("db-") {
+        return true;
+    }
+    const DB_NAME_MARKERS: &[&str] = &[
+        "deutsche bahn",
+        "db fernverkehr",
+        "db regio",
+        "db zugbus",
+        "db bahn",
+        "süwex",
+        "suwex",
+        "suewex",
+        "westfrankenbahn",
+        "kurhessenbahn",
+        "erzgebirgsbahn",
+        "südostbayernbahn",
+        "suedostbayernbahn",
+        "oberweißbacher bergbahn",
+        "oberweissbacher bergbahn",
+        "regionalverkehr alb-bodensee",
+        "s-bahn berlin",
+        "s-bahn hamburg",
+        "s-bahn münchen",
+        "s-bahn muenchen",
+        "s-bahn stuttgart",
+        "s-bahn rhein-main",
+        "s-bahn rhein-neckar",
+        "s-bahn mitteldeutschland",
+    ];
+    DB_NAME_MARKERS.iter().any(|m| name.contains(m))
+}
+
+/// Loads a persisted [`ClusterEpoch`] from `path` (plain decimal `u32`).
+///
+/// Falls back to `ClusterEpoch(1)` if the file does not exist, cannot be read,
+/// cannot be parsed, or contains `0`.
+pub fn load_cluster_epoch(path: &Path) -> ClusterEpoch {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return ClusterEpoch(1);
+    };
+    match raw.trim().parse::<u32>() {
+        Ok(v) if v >= 1 => ClusterEpoch(v),
+        _ => ClusterEpoch(1),
+    }
+}
+
+/// Atomically persists a [`ClusterEpoch`] to `path` (`tmp -> sync_all -> rename`).
+pub fn save_cluster_epoch(path: &Path, epoch: ClusterEpoch) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cluster_epoch");
+    let pid = std::process::id();
+    let nonce = EPOCH_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let ts_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.{pid}.{ts_nanos}.{nonce}.tmp"));
+
+    let payload = format!("{}\n", epoch.get());
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 /// Parsed row from an explicit inter-level edges CSV (`levels.csv`).
@@ -321,8 +456,9 @@ pub fn ingest_gtfs_feeds(
             content_sha256,
         )?;
 
-        // 2. agency.txt -> agency_id -> TzId (NO hardcoded Europe/Berlin).
-        let (agency_tz_map, default_feed_tz) = parse_agencies(&mut reader, &feed_in.id)?;
+        // 2. agency.txt -> agency_id -> TzId + agency_name (NO hardcoded Europe/Berlin).
+        let (agency_tz_map, agency_name_map, default_feed_tz) =
+            parse_agencies(&mut reader, &feed_in.id)?;
 
         // 3. calendar.txt + calendar_dates.txt -> service_id -> Vec<NaiveDate>.
         let (active_services, bad_cal) =
@@ -330,13 +466,16 @@ pub fn ingest_gtfs_feeds(
         report.bad_calendar_rows = report.bad_calendar_rows.saturating_add(bad_cal);
 
         // 4. routes.txt -> route_id -> (line_key, tz_id, short_name, service_class).
-        let (route_meta, bad_routes) = parse_routes(
+        let (route_meta, filtered_route_ids, bad_routes) = parse_routes(
             &mut reader,
             &feed_in.id,
             feed_idx,
             feed_in.kind,
             &agency_tz_map,
+            &agency_name_map,
             &default_feed_tz,
+            opts.agency_allowlist.as_ref(),
+            opts.db_rail_only,
             &mut builder,
         )?;
         report.bad_route_rows = report.bad_route_rows.saturating_add(bad_routes);
@@ -371,8 +510,13 @@ pub fn ingest_gtfs_feeds(
         }
 
         // 8. trips.txt -> active trips only.
-        let (active_trips, bad_trips) =
-            parse_trips(&mut reader, &feed_in.id, &route_meta, &active_services)?;
+        let (active_trips, bad_trips) = parse_trips(
+            &mut reader,
+            &feed_in.id,
+            &route_meta,
+            &filtered_route_ids,
+            &active_services,
+        )?;
         report.bad_trip_rows = report.bad_trip_rows.saturating_add(bad_trips);
 
         // 9. stop_times.txt -> stream rows into active trips, resolving DST per stop TzId.
@@ -652,11 +796,13 @@ fn col<'a>(rec: &'a StringRecord, hmap: &HashMap<String, usize>, name: &str) -> 
         .trim()
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_agencies(
     reader: &mut FeedReader,
     feed_id: &FeedId,
-) -> Result<(HashMap<String, TzId>, TzId), IngestError> {
+) -> Result<(HashMap<String, TzId>, HashMap<String, String>, TzId), IngestError> {
     let mut map: HashMap<String, TzId> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::new();
     let mut default_tz: Option<TzId> = None;
     if let Some(bytes) = reader.read_optional("agency.txt")? {
         let mut rdr = ReaderBuilder::new()
@@ -678,6 +824,11 @@ fn parse_agencies(
                 file: "agency.txt".to_string(),
                 reason: e.to_string(),
             })?;
+            let aid = col(&rec, &hmap, "agency_id");
+            let aname = col(&rec, &hmap, "agency_name");
+            if !aid.is_empty() && !aname.is_empty() {
+                names.insert(aid.to_string(), aname.to_string());
+            }
             let tz_raw = col(&rec, &hmap, "agency_timezone");
             let Ok(tz_id) = TzId::new(tz_raw) else {
                 continue;
@@ -688,7 +839,6 @@ fn parse_agencies(
             if default_tz.is_none() {
                 default_tz = Some(tz_id.clone());
             }
-            let aid = col(&rec, &hmap, "agency_id");
             if !aid.is_empty() {
                 map.insert(aid.to_string(), tz_id);
             }
@@ -701,7 +851,7 @@ fn parse_agencies(
             reason: "failed to construct fallback UTC TzId".to_string(),
         })?,
     };
-    Ok((map, fallback))
+    Ok((map, names, fallback))
 }
 
 fn parse_calendars(
@@ -869,16 +1019,19 @@ fn classify_service_class(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn parse_routes(
     reader: &mut FeedReader,
     feed_id: &FeedId,
     feed_idx: rtr_timetable::FeedIdx,
     feed_kind: FeedKind,
     agency_tz: &HashMap<String, TzId>,
+    agency_names: &HashMap<String, String>,
     default_tz: &TzId,
+    agency_allowlist: Option<&HashSet<String>>,
+    db_rail_only: bool,
     builder: &mut TimetableBuilder,
-) -> Result<(HashMap<String, RouteMeta>, u64), IngestError> {
+) -> Result<(HashMap<String, RouteMeta>, HashSet<String>, u64), IngestError> {
     let bytes = reader.read_required("routes.txt")?;
     let mut rdr = ReaderBuilder::new()
         .has_headers(true)
@@ -894,6 +1047,7 @@ fn parse_routes(
         .clone();
     let hmap = header_index(&headers);
     let mut out = HashMap::new();
+    let mut filtered_routes = HashSet::new();
     let mut bad = 0u64;
 
     for rec in rdr.records() {
@@ -906,6 +1060,20 @@ fn parse_routes(
             continue;
         };
         let agency_raw = col(&rec, &hmap, "agency_id");
+        let agency_name = agency_names
+            .get(agency_raw)
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Some(allow) = agency_allowlist
+            && !allow.contains(agency_raw)
+        {
+            filtered_routes.insert(rid.as_str().to_string());
+            continue;
+        }
+        if db_rail_only && !is_db_rail_agency(agency_raw, agency_name) {
+            filtered_routes.insert(rid.as_str().to_string());
+            continue;
+        }
         let agency = AgencyId::new(agency_raw).ok();
         let operator_uid = agency
             .as_ref()
@@ -939,7 +1107,7 @@ fn parse_routes(
             },
         );
     }
-    Ok((out, bad))
+    Ok((out, filtered_routes, bad))
 }
 
 #[allow(clippy::type_complexity)]
@@ -1090,6 +1258,7 @@ fn parse_trips(
     reader: &mut FeedReader,
     feed_id: &FeedId,
     route_meta: &HashMap<String, RouteMeta>,
+    filtered_routes: &HashSet<String>,
     active_services: &HashMap<String, Vec<NaiveDate>>,
 ) -> Result<(Vec<ActiveTrip>, u64), IngestError> {
     let bytes = reader.read_required("trips.txt")?;
@@ -1121,7 +1290,9 @@ fn parse_trips(
             continue;
         };
         let Some(rm) = route_meta.get(route_id) else {
-            bad = bad.saturating_add(1);
+            if !filtered_routes.contains(route_id) {
+                bad = bad.saturating_add(1);
+            }
             continue;
         };
         if !active_services.contains_key(service_id) {
@@ -1333,5 +1504,127 @@ mod tests {
         let err = parse_agencies(&mut reader, &fid).unwrap_err();
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(matches!(err, IngestError::Csv { .. }));
+    }
+
+    #[test]
+    fn db_rail_agency_heuristic_matches_db_and_excludes_others() {
+        assert!(is_db_rail_agency("DB", "Deutsche Bahn"));
+        assert!(is_db_rail_agency("123", "DB Regio AG Bayern"));
+        assert!(is_db_rail_agency("456", "DB Fernverkehr AG"));
+        assert!(is_db_rail_agency("789", "SÜWEX"));
+        assert!(is_db_rail_agency("100", "Westfrankenbahn"));
+        assert!(is_db_rail_agency("101", "Kurhessenbahn"));
+        assert!(is_db_rail_agency("102", "Erzgebirgsbahn"));
+        assert!(is_db_rail_agency("103", "Südostbayernbahn"));
+        assert!(is_db_rail_agency("104", "Oberweißbacher Bergbahn"));
+        assert!(is_db_rail_agency(
+            "105",
+            "DB ZugBus Regionalverkehr Alb-Bodensee"
+        ));
+        assert!(is_db_rail_agency("0080", "Unknown"));
+
+        assert!(!is_db_rail_agency("FLX", "FlixTrain GmbH"));
+        assert!(!is_db_rail_agency("ODEG", "Ostdeutsche Eisenbahn GmbH"));
+        assert!(!is_db_rail_agency("TD", "Transdev Hannover GmbH"));
+        assert!(!is_db_rail_agency("BVG", "Berliner Verkehrsbetriebe"));
+    }
+
+    #[test]
+    fn agency_filtering_drops_non_matching_routes_without_bad_trip_counts() {
+        let tmp = std::env::temp_dir().join(format!("rtr_gtfs_filter_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("agency.txt"),
+            "agency_id,agency_name,agency_timezone\nA_DB,DB Regio AG,Europe/Berlin\nA_FLX,FlixTrain GmbH,Europe/Berlin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("calendar.txt"),
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nD,1,1,1,1,1,1,1,20260101,20261231\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("stops.txt"),
+            "stop_id,stop_name,stop_lat,stop_lon,location_type\nS1,Start,50.0,8.0,0\nS2,End,50.1,8.1,0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("routes.txt"),
+            "route_id,agency_id,route_short_name,route_type\nR_DB,A_DB,RE1,106\nR_FLX,A_FLX,FLX10,101\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("trips.txt"),
+            "route_id,service_id,trip_id\nR_DB,D,T_DB\nR_FLX,D,T_FLX\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("stop_times.txt"),
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT_DB,10:00:00,10:00:00,S1,1\nT_DB,11:00:00,11:00:00,S2,2\nT_FLX,10:15:00,10:15:00,S1,1\nT_FLX,11:15:00,11:15:00,S2,2\n",
+        )
+        .unwrap();
+
+        let date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let feed = FeedInput::from_dir(FeedId::new("rv_test").unwrap(), OpenLicense::CcBy4, &tmp);
+
+        // Default keeps both trips.
+        let mut opts_all = IngestOptions::for_date(date);
+        opts_all.allow_single_feed_override = true;
+        let (tt_all, rep_all) = ingest_gtfs_feeds(std::slice::from_ref(&feed), &opts_all).unwrap();
+        assert_eq!(tt_all.n_trips(), 2);
+        assert_eq!(rep_all.bad_trip_rows, 0);
+
+        // db_rail_only keeps only DB Regio without counting FLX trip as bad.
+        let mut opts_db = IngestOptions::for_date(date).with_db_rail_only(true);
+        opts_db.allow_single_feed_override = true;
+        let (tt_db, rep_db) = ingest_gtfs_feeds(std::slice::from_ref(&feed), &opts_db).unwrap();
+        assert_eq!(tt_db.n_trips(), 1);
+        assert!(
+            tt_db
+                .trip_idx(&TripId::new("T_DB").unwrap(), date)
+                .is_some()
+        );
+        assert!(
+            tt_db
+                .trip_idx(&TripId::new("T_FLX").unwrap(), date)
+                .is_none()
+        );
+        assert_eq!(rep_db.bad_trip_rows, 0);
+
+        // Explicit allowlist overrides to FlixTrain only.
+        let mut opts_allow = IngestOptions::for_date(date)
+            .with_agency_allowlist(HashSet::from(["A_FLX".to_string()]));
+        opts_allow.allow_single_feed_override = true;
+        let (tt_allow, rep_allow) = ingest_gtfs_feeds(&[feed], &opts_allow).unwrap();
+        assert_eq!(tt_allow.n_trips(), 1);
+        assert!(
+            tt_allow
+                .trip_idx(&TripId::new("T_FLX").unwrap(), date)
+                .is_some()
+        );
+        assert_eq!(rep_allow.bad_trip_rows, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cluster_epoch_persists_atomically_and_defaults_on_missing_or_invalid() {
+        let dir = std::env::temp_dir().join(format!("rtr_epoch_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cluster_epoch");
+
+        assert_eq!(load_cluster_epoch(&path), ClusterEpoch(1));
+
+        save_cluster_epoch(&path, ClusterEpoch(42)).unwrap();
+        assert_eq!(load_cluster_epoch(&path), ClusterEpoch(42));
+
+        std::fs::write(&path, "not-a-number\n").unwrap();
+        assert_eq!(load_cluster_epoch(&path), ClusterEpoch(1));
+
+        std::fs::write(&path, "0\n").unwrap();
+        assert_eq!(load_cluster_epoch(&path), ClusterEpoch(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

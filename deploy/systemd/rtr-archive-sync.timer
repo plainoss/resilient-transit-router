@@ -1,0 +1,9 @@
+[Unit]
+Description=Run hourly GTFS-RT Bronze/Silver archive sync to R2
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

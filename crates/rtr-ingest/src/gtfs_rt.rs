@@ -103,6 +103,9 @@ pub struct StopTimeEvent {
     pub uncertainty: Option<i32>,
 }
 
+/// GTFS-RT `FeedHeader.Incrementality` values.
+const INCREMENTALITY_FULL_DATASET: i32 = 0;
+
 /// GTFS-RT `TripDescriptor.ScheduleRelationship` values.
 const TRIP_REL_SCHEDULED: i32 = 0;
 const TRIP_REL_ADDED: i32 = 1;
@@ -147,6 +150,11 @@ fn decode_gtfs_rt_inner(
     mut sig_builder: impl FnMut(&Timetable) -> SignatureIndex,
 ) -> Result<RtOverlay, IngestError> {
     let msg = FeedMessage::decode(bytes).map_err(|e| IngestError::Protobuf(e.to_string()))?;
+    if let Some(inc) = msg.header.incrementality
+        && inc != INCREMENTALITY_FULL_DATASET
+    {
+        return Err(IngestError::UnsupportedIncrementality { value: inc });
+    }
     let payload_sha256 = HealthCounters::payload_hash(bytes);
     let entity_count = msg.entity.len() as u64;
     let _changed = health.record_feed_payload_with_hash(
@@ -825,5 +833,78 @@ mod tests {
         .unwrap();
         assert_eq!(ov_dup.added_trips.len(), 1);
         assert_eq!(ov_dup.added_trips.first().unwrap().matched_static, None);
+    }
+
+    #[test]
+    fn rejects_differential_incrementality_and_accepts_full_dataset() {
+        let (tt, _d, _t1_id, _t2_id) = mini_tt(false);
+        let fid = FeedId::new("rt").unwrap();
+        let mut hc = HealthCounters::new(900);
+
+        // DIFFERENTIAL (1) must be rejected before poisoning HealthCounters.
+        let diff_msg = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(1),
+                timestamp: Some(2_000),
+            },
+            entity: vec![],
+        };
+        let err = decode_gtfs_rt_into_overlay(
+            &diff_msg.encode_to_vec(),
+            fid.clone(),
+            EpochSec::new(2_000),
+            &tt,
+            &mut hc,
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            IngestError::UnsupportedIncrementality { value: 1 }
+        ));
+        assert!(hc.feed_state(&fid).is_none());
+
+        // Omitted incrementality defaults to FULL_DATASET (0) and succeeds.
+        let omitted_msg = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: None,
+                timestamp: Some(2_010),
+            },
+            entity: vec![],
+        };
+        assert!(
+            decode_gtfs_rt_into_overlay(
+                &omitted_msg.encode_to_vec(),
+                fid.clone(),
+                EpochSec::new(2_010),
+                &tt,
+                &mut hc,
+                2,
+            )
+            .is_ok()
+        );
+
+        // Explicit FULL_DATASET (0) succeeds.
+        let full_msg = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(2_020),
+            },
+            entity: vec![],
+        };
+        assert!(
+            decode_gtfs_rt_into_overlay(
+                &full_msg.encode_to_vec(),
+                fid,
+                EpochSec::new(2_020),
+                &tt,
+                &mut hc,
+                3,
+            )
+            .is_ok()
+        );
     }
 }

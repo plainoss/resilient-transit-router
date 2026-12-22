@@ -32,6 +32,8 @@ DEFAULT_FEEDS: dict[str, tuple[str, int]] = {
     "rv_free.zip": ("https://download.gtfs.de/germany/rv_free/latest.zip", 1_000),
 }
 REQUIRED_GTFS_FILES = ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt")
+CALENDAR_EXPIRY_WARN_DAYS = 7
+RELOAD_STATE_KEY = "_reload_state"
 
 
 def _load_dotenv_if_present(path: Path) -> None:
@@ -117,6 +119,17 @@ def validate_gtfs_zip(path: Path, min_trips: int, reference_date: date | None = 
     if max_d < ref_date:
         raise ValueError(f"{path.name} expired (max_date={max_d.isoformat()} < today={ref_date.isoformat()})")
 
+    days_remaining = (max_d - ref_date).days
+    calendar_expiring_soon = days_remaining < CALENDAR_EXPIRY_WARN_DAYS
+    if calendar_expiring_soon:
+        log.warning(
+            "[expiry] %s calendar expires soon: max_date=%s (%d days remaining < %d-day threshold)",
+            path.name,
+            max_d.isoformat(),
+            days_remaining,
+            CALENDAR_EXPIRY_WARN_DAYS,
+        )
+
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -128,8 +141,29 @@ def validate_gtfs_zip(path: Path, min_trips: int, reference_date: date | None = 
         "trips": trip_count,
         "min_date": min_d.isoformat(),
         "max_date": max_d.isoformat(),
+        "days_remaining": days_remaining,
+        "calendar_expiring_soon": calendar_expiring_soon,
         "sha256": h.hexdigest(),
     }
+
+
+def berlin_today() -> date:
+    return datetime.now(tz=BERLIN_TZ).date()
+
+
+def should_reload_for_new_berlin_day(meta: dict[str, dict[str, str]], today_berlin: date) -> bool:
+    """Return True if the Europe/Berlin date differs from the last recorded reload date."""
+    state = meta.get(RELOAD_STATE_KEY)
+    last_reload = state.get("last_reload_date_berlin") if isinstance(state, dict) else None
+    return last_reload != today_berlin.isoformat()
+
+
+def record_reload_date_berlin(meta: dict[str, dict[str, str]], today_berlin: date) -> None:
+    state = meta.get(RELOAD_STATE_KEY)
+    if not isinstance(state, dict):
+        state = {}
+        meta[RELOAD_STATE_KEY] = state
+    state["last_reload_date_berlin"] = today_berlin.isoformat()
 
 
 def _load_meta(meta_path: Path) -> dict[str, dict[str, str]]:
@@ -227,9 +261,52 @@ def main() -> int:
     raw_dir.mkdir(parents=True, exist_ok=True)
     meta_path = raw_dir / ".gtfs_update_meta.json"
     meta = _load_meta(meta_path)
+    today_berlin = berlin_today()
 
     swapped: list[tuple[Path, Path | None]] = []
     staged: list[tuple[str, Path, Path, dict[str, str], dict[str, object]]] = []
+    validated_infos: list[dict[str, object]] = []
+
+    def _emit_summary(*, reloaded: bool, reload_reason: str) -> None:
+        days_list = [int(i["days_remaining"]) for i in validated_infos if "days_remaining" in i]
+        # Also include persisted max_date from unchanged/304 feeds for visibility.
+        for fname in DEFAULT_FEEDS:
+            if any(i.get("file") == fname for i in validated_infos):
+                continue
+            saved_max = _parse_yyyymmdd(str(meta.get(fname, {}).get("max_date") or "").replace("-", ""))
+            if saved_max is not None:
+                rem = (saved_max - today_berlin).days
+                days_list.append(rem)
+                if rem < CALENDAR_EXPIRY_WARN_DAYS:
+                    log.warning(
+                        "[expiry] %s cached calendar expires soon: max_date=%s (%d days remaining < %d-day threshold)",
+                        fname,
+                        saved_max.isoformat(),
+                        rem,
+                        CALENDAR_EXPIRY_WARN_DAYS,
+                    )
+        min_days_remaining = min(days_list) if days_list else None
+        expiring_soon = (
+            min_days_remaining is not None and min_days_remaining < CALENDAR_EXPIRY_WARN_DAYS
+        )
+        state = meta.get(RELOAD_STATE_KEY, {})
+        summary = {
+            "reloaded": reloaded,
+            "reload_reason": reload_reason,
+            "last_reload_date_berlin": state.get("last_reload_date_berlin"),
+            "calendar_expiring_soon": expiring_soon,
+            "days_remaining": min_days_remaining,
+            "feeds": [
+                {
+                    "file": i["file"],
+                    "max_date": i["max_date"],
+                    "days_remaining": i["days_remaining"],
+                    "calendar_expiring_soon": i["calendar_expiring_soon"],
+                }
+                for i in validated_infos
+            ],
+        }
+        print(json.dumps(summary, sort_keys=True), flush=True)
 
     def _rollback() -> None:
         for dest, prev_bak in reversed(swapped):
@@ -256,20 +333,22 @@ def main() -> int:
             if not updated:
                 log.info("[304] %s unchanged", fname)
                 continue
-            info = validate_gtfs_zip(part, min_trips=min_trips)
+            info = validate_gtfs_zip(part, min_trips=min_trips, reference_date=today_berlin)
+            validated_infos.append(info)
             log.info(
-                "[valid] %s: %d bytes, %d trips, bounds %s..%s, sha256=%s",
+                "[valid] %s: %d bytes, %d trips, bounds %s..%s (%d days left), sha256=%s",
                 fname,
                 info["bytes"],
                 info["trips"],
                 info["min_date"],
                 info["max_date"],
+                info["days_remaining"],
                 str(info["sha256"])[:12],
             )
             if prev_meta.get("sha256") == info["sha256"] and dest.exists() and not args.force:
                 log.info("[skip] %s content identical to active file (sha256 match)", fname)
                 part.unlink(missing_ok=True)
-                meta[fname] = {**prev_meta, **new_meta}
+                meta[fname] = {**prev_meta, **new_meta, "max_date": str(info["max_date"])}
                 continue
             if args.dry_run:
                 part.unlink(missing_ok=True)
@@ -277,9 +356,32 @@ def main() -> int:
             staged.append((fname, part, dest, new_meta, info))
 
         if not staged:
+            reloaded = False
+            reload_reason = "none"
+            if (
+                args.reload_url
+                and not args.dry_run
+                and should_reload_for_new_berlin_day(meta, today_berlin)
+            ):
+                log.info(
+                    "[daily-reload] Europe/Berlin date rolled over to %s; reloading %s despite unchanged zips",
+                    today_berlin.isoformat(),
+                    args.reload_url,
+                )
+                ok, status, body = _post_reload(
+                    args.reload_url, admin_token, timeout_sec=args.reload_timeout
+                )
+                if not ok:
+                    log.error("Daily rollover reload failed (%s %s)", status, body)
+                    return 1
+                record_reload_date_berlin(meta, today_berlin)
+                reloaded = True
+                reload_reason = "new_berlin_day"
+                log.info("[reloaded] %s HTTP %s: %s", args.reload_url, status, body)
             if not args.dry_run:
                 _save_meta(meta_path, meta)
             log.info("No GTFS feed updates to apply.")
+            _emit_summary(reloaded=reloaded, reload_reason=reload_reason)
             return 0
 
         # Backup active files as *.prev.zip, then atomically swap all updated feeds
@@ -295,15 +397,21 @@ def main() -> int:
             meta[fname] = {**new_meta, "sha256": str(info["sha256"]), "max_date": str(info["max_date"])}
             log.info("[swapped] %s -> %s", fname, dest)
 
+        reloaded = False
+        reload_reason = "none"
         if args.reload_url:
             ok, status, body = _post_reload(args.reload_url, admin_token, timeout_sec=args.reload_timeout)
             if not ok:
                 log.error("Engine reload failed (%s %s); rolling back swapped GTFS feeds!", status, body)
                 _rollback()
                 return 1
+            record_reload_date_berlin(meta, today_berlin)
+            reloaded = True
+            reload_reason = "feed_updated"
             log.info("[reloaded] %s HTTP %s: %s", args.reload_url, status, body)
 
         _save_meta(meta_path, meta)
+        _emit_summary(reloaded=reloaded, reload_reason=reload_reason)
         return 0
     except Exception as exc:
         log.error("GTFS update aborted: %s", exc)
