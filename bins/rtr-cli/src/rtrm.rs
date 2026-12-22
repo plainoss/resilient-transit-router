@@ -11,6 +11,7 @@
 //! - Key files contain a raw 32-byte key OR 64 hex chars (whitespace trimmed).
 //! - Key material is never logged or included in error messages.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -22,7 +23,7 @@ use rtr_core::{
 };
 
 use crate::error::{CliError, CliResult};
-use crate::util::{read_file, write_file};
+use crate::util::{read_file, write_file, write_secret_file};
 
 /// Required attribution substrings for open `.rtrm` v2 release bundles.
 pub const REQUIRED_ATTRIBUTION_TOKENS: &[&str] = &["CC BY-SA 4.0", "ODbL"];
@@ -80,6 +81,11 @@ pub fn parse_bundle(bytes: &[u8]) -> CliResult<ParsedBundle<'_>> {
         .map_err(|_| CliError::Verify("manifest_len overflows usize".into()))?;
     let payload_len = usize::try_from(header.payload_len)
         .map_err(|_| CliError::Verify("payload_len overflows usize".into()))?;
+    if !manifest_len.is_multiple_of(RTRM_ALIGNMENT) {
+        return Err(CliError::Verify(format!(
+            "manifest_len {manifest_len} is not {RTRM_ALIGNMENT}-byte aligned"
+        )));
+    }
 
     let manifest_end = RTRM_HEADER_SIZE
         .checked_add(manifest_len)
@@ -136,8 +142,16 @@ pub fn parse_bundle(bytes: &[u8]) -> CliResult<ParsedBundle<'_>> {
 }
 
 fn validate_sections(manifest: &RtrmManifest, payload_len: u64) -> CliResult<()> {
+    let mut seen_names = BTreeSet::new();
+    let mut spans: Vec<(u64, u64, &str)> = Vec::with_capacity(manifest.sections.len());
     for section in &manifest.sections {
         section.validate()?;
+        if !seen_names.insert(section.name.as_str()) {
+            return Err(CliError::Verify(format!(
+                "duplicate section name {:?}",
+                section.name
+            )));
+        }
         let end = section
             .byte_offset
             .checked_add(section.byte_len)
@@ -150,6 +164,17 @@ fn validate_sections(manifest: &RtrmManifest, payload_len: u64) -> CliResult<()>
                 section.name, section.byte_offset, end
             )));
         }
+        spans.push((section.byte_offset, end, section.name.as_str()));
+    }
+    spans.sort_unstable_by_key(|&(start, _, _)| start);
+    let mut prev_end = 0u64;
+    for (start, end, name) in spans {
+        if start < prev_end {
+            return Err(CliError::Verify(format!(
+                "section {name:?} overlaps previous section ({start} < {prev_end})"
+            )));
+        }
+        prev_end = end;
     }
     Ok(())
 }
@@ -232,6 +257,11 @@ pub fn sign_bundle_bytes(input: &[u8], sk: &SigningKey) -> CliResult<Vec<u8>> {
         .map_err(|_| CliError::Verify("manifest_len overflows usize".into()))?;
     let payload_len = usize::try_from(header.payload_len)
         .map_err(|_| CliError::Verify("payload_len overflows usize".into()))?;
+    if !manifest_len.is_multiple_of(RTRM_ALIGNMENT) {
+        return Err(CliError::Verify(format!(
+            "manifest_len {manifest_len} is not {RTRM_ALIGNMENT}-byte aligned"
+        )));
+    }
     let manifest_end = RTRM_HEADER_SIZE
         .checked_add(manifest_len)
         .ok_or_else(|| CliError::Verify("manifest_end overflow".into()))?;
@@ -395,18 +425,11 @@ pub fn keygen_to_files(secret_out: &Path, public_out: &Path, hex_format: bool) -
         s_hex.push('\n');
         let mut p_hex = hex::encode(pk.to_bytes());
         p_hex.push('\n');
-        write_file(secret_out, s_hex.as_bytes())?;
+        write_secret_file(secret_out, s_hex.as_bytes())?;
         write_file(public_out, p_hex.as_bytes())?;
     } else {
-        write_file(secret_out, &seed)?;
+        write_secret_file(secret_out, &seed)?;
         write_file(public_out, &pk.to_bytes())?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(secret_out, perms);
     }
     Ok(())
 }
@@ -433,11 +456,14 @@ pub fn leak_check_bytes(bytes: &[u8]) -> CliResult<LeakReport> {
         .map_err(|_| CliError::Verify("manifest bytes are not valid UTF-8".into()))?;
     let mut findings = Vec::new();
 
-    scan_text_for_leaks(text, "manifest", &mut findings);
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(val) => scan_json_value_for_leaks(&val, "manifest", &mut findings),
+        Err(e) if is_bundle => return Err(CliError::Json(e.to_string())),
+        Err(_) => scan_text_for_leaks(text, "manifest", &mut findings),
+    }
 
     let attribution_ok = match serde_json::from_str::<RtrmManifest>(text) {
         Ok(manifest) => {
-            scan_text_for_leaks(&manifest.attribution, "manifest.attribution", &mut findings);
             let missing: Vec<&str> = REQUIRED_ATTRIBUTION_TOKENS
                 .iter()
                 .copied()
@@ -490,6 +516,34 @@ pub fn leak_check_bytes(bytes: &[u8]) -> CliResult<LeakReport> {
         scanned_bytes: manifest_bytes.len(),
         findings,
     })
+}
+
+fn scan_json_value_for_leaks(
+    val: &serde_json::Value,
+    location: &str,
+    findings: &mut Vec<LeakFinding>,
+) {
+    match val {
+        serde_json::Value::String(s) => scan_text_for_leaks(s, location, findings),
+        serde_json::Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                scan_json_value_for_leaks(item, &format!("{location}[{i}]"), findings);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let before = findings.len();
+                scan_text_for_leaks(k, &format!("{location}[key]"), findings);
+                let key_loc = if findings.len() > before {
+                    format!("{location}.<redacted-key>")
+                } else {
+                    format!("{location}.{k}")
+                };
+                scan_json_value_for_leaks(v, &key_loc, findings);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
 }
 
 fn scan_text_for_leaks(text: &str, location: &str, findings: &mut Vec<LeakFinding>) {
@@ -670,6 +724,142 @@ mod tests {
             let sk = load_signing_key(Some(&sk_p), None).unwrap();
             let pk = load_verifying_key(Some(&pk_p), None).unwrap();
             assert_eq!(sk.verifying_key(), pk);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&sk_p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn unaligned_manifest_and_duplicate_or_overlapping_sections_rejected() {
+        // Duplicate section names.
+        let dup = RtrmManifest {
+            model_name: "dup".into(),
+            feature_schema_hash: sha256_hex(b"s"),
+            x_mask_polarity: XMaskPolarity::OneIsPresentZeroIsMissing,
+            student_nu: StudentNu::GAUSSIAN_SENTINEL,
+            attribution: "CC BY-SA 4.0 / ODbL".into(),
+            model_card: "x".into(),
+            has_cancel_lgbm_ast: false,
+            sections: vec![
+                RtrmSection {
+                    name: "w0".into(),
+                    dtype: FieldDtype::F32,
+                    shape: vec![16],
+                    byte_offset: 0,
+                    byte_len: 64,
+                },
+                RtrmSection {
+                    name: "w0".into(),
+                    dtype: FieldDtype::F32,
+                    shape: vec![16],
+                    byte_offset: 64,
+                    byte_len: 64,
+                },
+            ],
+        };
+        let dup_bytes = serde_json::to_vec(&dup).unwrap();
+        assert!(pack_bundle(&dup_bytes, &[0u8; 128], None).is_err());
+
+        // Overlapping section spans.
+        let ov = RtrmManifest {
+            sections: vec![
+                RtrmSection {
+                    name: "a".into(),
+                    dtype: FieldDtype::F32,
+                    shape: vec![32],
+                    byte_offset: 0,
+                    byte_len: 128,
+                },
+                RtrmSection {
+                    name: "b".into(),
+                    dtype: FieldDtype::F32,
+                    shape: vec![16],
+                    byte_offset: 64,
+                    byte_len: 64,
+                },
+            ],
+            ..dup
+        };
+        let ov_bytes = serde_json::to_vec(&ov).unwrap();
+        assert!(pack_bundle(&ov_bytes, &[0u8; 128], None).is_err());
+
+        // Unaligned manifest_len rejected by parse_bundle and sign_bundle_bytes.
+        let sk = fixed_signing_key(3);
+        let manifest_raw = sample_manifest_json("CC BY-SA 4.0 / ODbL", None);
+        let mut unaligned = manifest_raw.clone();
+        if unaligned.len().is_multiple_of(RTRM_ALIGNMENT) {
+            unaligned.push(b' ');
+        }
+        let payload = vec![0u8; 64];
+        let crc = crc32c(&payload);
+        let sha = sha256_bytes(&payload);
+        let hdr = RtrmHeader {
+            version: RTRM_VERSION,
+            student_nu: StudentNu::new(4.5).unwrap(),
+            manifest_len: unaligned.len() as u64,
+            payload_len: payload.len() as u64,
+            payload_crc32c: crc,
+            flags: 0,
+            payload_sha256: sha,
+        };
+        let mut raw_bundle = Vec::new();
+        raw_bundle.extend_from_slice(&hdr.encode().unwrap());
+        raw_bundle.extend_from_slice(&unaligned);
+        raw_bundle.extend_from_slice(&payload);
+        let trailer = RtrmTrailer {
+            ed25519_sig: [0u8; 64],
+            payload_crc32c: crc,
+            payload_sha256: sha,
+        };
+        raw_bundle.extend_from_slice(&trailer.encode());
+        assert!(parse_bundle(&raw_bundle).is_err());
+        assert!(sign_bundle_bytes(&raw_bundle, &sk).is_err());
+    }
+
+    #[test]
+    fn leak_check_detects_json_escaped_values_and_keys() {
+        let escaped_cases = [
+            (
+                r#"{"attribution":"CC BY-SA 4.0 / ODbL","model_card":"\/Users\/alice\/file"}"#,
+                "local_path_macos",
+            ),
+            (
+                r#"{"attribution":"CC BY-SA 4.0 / ODbL","model_card":"\u002fhome/bob/data"}"#,
+                "local_path_linux",
+            ),
+            (
+                r#"{"attribution":"CC BY-SA 4.0 / ODbL","model_card":"commercial\u005fgated"}"#,
+                "commercial_gated",
+            ),
+            (
+                r#"{"attribution":"CC BY-SA 4.0 / ODbL","commercial\u005fgated":"x"}"#,
+                "commercial_gated",
+            ),
+            (
+                r#"{"attribution":"CC BY-SA 4.0 / ODbL","nested":[{"k":"\u002fUsers\u002fsecret"}]}"#,
+                "local_path_macos",
+            ),
+        ];
+        for (raw, expected_rule) in escaped_cases {
+            let r = leak_check_bytes(raw.as_bytes()).unwrap();
+            assert!(!r.clean, "expected escaped leak for {raw}");
+            assert!(
+                r.findings.iter().any(|f| f.rule == expected_rule),
+                "expected {expected_rule} in {:?} for {raw}",
+                r.findings
+            );
+        }
+        // Secret in an object key must not leak into nested finding location strings.
+        let nested_key =
+            r#"{"attribution":"CC BY-SA 4.0 / ODbL","AKIA1234567890EXAMPLE":"\/Users\/alice"}"#;
+        let nr = leak_check_bytes(nested_key.as_bytes()).unwrap();
+        assert!(!nr.clean);
+        for f in &nr.findings {
+            assert!(!f.location.contains("1234567890"));
         }
     }
 

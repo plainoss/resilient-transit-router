@@ -185,7 +185,8 @@ impl ArchiveCodec for ZstdNdjsonCodec {
                 "Silver column header mismatch against SILVER_SCHEMA".into(),
             ));
         }
-        let mut out = Vec::with_capacity(hdr.row_count);
+        let cap = hdr.row_count.min(raw.len() / 64 + 1);
+        let mut out = Vec::with_capacity(cap);
         for line in lines {
             if line.trim().is_empty() {
                 continue;
@@ -444,6 +445,17 @@ impl<C: ArchiveCodec> ArchiveWriter<C> {
         fmt: &str,
         captured_ts_sec: i64,
     ) -> Result<WriteResult> {
+        let clean_fmt = fmt.trim_start_matches('.');
+        if clean_fmt.is_empty()
+            || clean_fmt.len() > 16
+            || !clean_fmt
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(ArchiveError::Schema(format!(
+                "invalid Bronze format extension {fmt:?}"
+            )));
+        }
         let sha = sha256_hex(raw);
         let (date, hour) = utc_date_hour(captured_ts_sec);
         let dir = self
@@ -453,11 +465,7 @@ impl<C: ArchiveCodec> ArchiveWriter<C> {
             .join(format!("dt={date}"))
             .join(format!("hr={hour:02}"));
         fs::create_dir_all(&dir)?;
-        let path = dir.join(format!(
-            "{}.{}.zst",
-            &sha[..16],
-            fmt.trim_start_matches('.')
-        ));
+        let path = dir.join(format!("{}.{}.zst", &sha[..16], clean_fmt));
         if path.exists() {
             return Ok(WriteResult {
                 path,
@@ -542,9 +550,39 @@ impl<C: ArchiveCodec> ArchiveWriter<C> {
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    let (tmp, mut file) = {
+        let mut attempt = 0u32;
+        loop {
+            let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = path.as_os_str().to_owned();
+            tmp_name.push(format!(".tmp.{}.{nonce}", std::process::id()));
+            let candidate = PathBuf::from(tmp_name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(ArchiveError::Io(e)),
+            }
+        }
+    };
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(ArchiveError::Io(e));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ArchiveError::Io(e));
+    }
     Ok(())
 }
 
@@ -654,6 +692,41 @@ mod tests {
             gr.path
                 .to_string_lossy()
                 .contains("license=commercial_gated")
+        );
+    }
+
+    #[test]
+    fn zstd_ndjson_rejects_inflated_row_count_without_oom() {
+        let hdr = SchemaHeader {
+            columns: canonical_column_names(),
+            row_count: usize::MAX,
+        };
+        let mut raw = serde_json::to_vec(&hdr).unwrap();
+        raw.push(b'\n');
+        let mut enc = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        enc.write_all(&raw).unwrap();
+        let compressed = enc.finish().unwrap();
+        let err = ZstdNdjsonCodec::default().decode(&compressed);
+        assert!(matches!(err, Err(ArchiveError::Schema(_))));
+    }
+
+    #[test]
+    fn bronze_rejects_invalid_fmt_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ArchiveWriter::new(dir.path(), ZstdNdjsonCodec::default());
+        let open_raw = OpenPayload::new(DELFI_RT_DEFAULT_LICENSE, b"payload".as_slice());
+        for bad in ["", ".", "../pb", "a/b", "a\\b", "..", "a.b.c"] {
+            assert!(
+                writer
+                    .write_bronze_open(&open_raw, bad, 1_766_397_600)
+                    .is_err(),
+                "expected rejection for fmt={bad:?}"
+            );
+        }
+        assert!(
+            writer
+                .write_bronze_open(&open_raw, ".pb", 1_766_397_600)
+                .is_ok()
         );
     }
 

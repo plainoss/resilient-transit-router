@@ -350,6 +350,11 @@ pub fn crps_student_t(mu: f64, sigma: f64, nu: f64, y: f64) -> CliResult<f64> {
     let ln_b_den = ln_beta(0.5, 0.5 * nu);
     let g_term = (2.0 * nu.sqrt() / (nu - 1.0)) * (ln_b_num - 2.0 * ln_b_den).exp();
     let crps = sigma * (z * (2.0 * cdf - 1.0) + 2.0 * pdf * ((nu + z * z) / (nu - 1.0)) - g_term);
+    if !crps.is_finite() {
+        return Err(CliError::invalid(
+            "Student-t CRPS overflowed to non-finite value",
+        ));
+    }
     Ok(crps.max(0.0))
 }
 
@@ -849,6 +854,13 @@ mod tests {
         assert_eq!(bins.len(), 2);
         let expected_ece = (2.0 * 0.3 + 1.0 * 0.2) / 3.0;
         assert!((ece - expected_ece).abs() < 1e-12);
+    }
+
+    #[test]
+    fn crps_student_t_rejects_non_finite_result() {
+        // Huge z overflows z*z to +inf -> pdf * inf = NaN; must return Err, never Ok(0.0).
+        let err = crps_student_t(0.0, 1e-308, 4.0, 1.0);
+        assert!(err.is_err());
     }
 
     #[test]

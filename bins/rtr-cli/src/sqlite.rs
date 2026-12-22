@@ -383,7 +383,17 @@ impl SqliteReader {
             return Err(SqliteError::Format("usable_size <= 4 for overflow".into()));
         }
         let max_chunk = usable - 4;
-        let mut out = Vec::with_capacity(total_len);
+        if (total_len as u64) > self.header.file_len {
+            return Err(SqliteError::Format(format!(
+                "declared overflow payload_len {total_len} exceeds database file_len {}",
+                self.header.file_len
+            )));
+        }
+        let init_cap = local
+            .len()
+            .saturating_add(max_chunk.saturating_mul(4))
+            .min(total_len);
+        let mut out = Vec::with_capacity(init_cap);
         out.extend_from_slice(local);
 
         let mut next_page = first_ovf_page;
@@ -738,11 +748,15 @@ pub fn parse_create_table_columns(sql: &str) -> Result<(Vec<ColumnDef>, bool), S
     let body = body_and_tail
         .get(..close_idx)
         .ok_or_else(|| SqliteError::Format("CREATE TABLE slice error".into()))?;
-    let tail = body_and_tail
-        .get(close_idx + 1..)
-        .unwrap_or("")
+    let tail = strip_sql_comments_and_literals(body_and_tail.get(close_idx + 1..).unwrap_or(""))
         .to_ascii_uppercase();
-    let is_without_rowid = tail.contains("WITHOUT ROWID");
+    let tail_tokens: Vec<&str> = tail
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let is_without_rowid = tail_tokens
+        .windows(2)
+        .any(|w| w.first() == Some(&"WITHOUT") && w.get(1) == Some(&"ROWID"));
 
     let items = split_top_level_commas(body);
     let mut cols = Vec::new();
@@ -765,20 +779,67 @@ pub fn parse_create_table_columns(sql: &str) -> Result<(Vec<ColumnDef>, bool), S
         let Some((name, rest)) = extract_ident(trimmed) else {
             continue;
         };
-        let rest_upper = rest.to_ascii_uppercase();
-        // Exact SQLite rowid alias rule: column type INTEGER (not INT) + PRIMARY KEY.
-        let mut tokens = rest_upper.split_whitespace();
-        let first_type = tokens.next().unwrap_or("");
-        let is_integer_pk_alias = first_type == "INTEGER"
-            && rest_upper.contains("PRIMARY")
-            && rest_upper.contains("KEY")
-            && !rest_upper.contains("DESC");
+        let rest_clean = strip_sql_comments_and_literals(rest).to_ascii_uppercase();
+        // Exact SQLite rowid alias rule: column type INTEGER (not INT) + PRIMARY KEY (not DESC).
+        let rest_tokens: Vec<&str> = rest_clean
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .collect();
+        let first_type = rest_tokens.first().copied().unwrap_or("");
+        let has_primary_key = rest_tokens
+            .windows(2)
+            .any(|w| w.first() == Some(&"PRIMARY") && w.get(1) == Some(&"KEY"));
+        let has_desc = rest_tokens.contains(&"DESC");
+        let is_integer_pk_alias = first_type == "INTEGER" && has_primary_key && !has_desc;
         cols.push(ColumnDef {
             name,
             is_integer_pk_alias,
         });
     }
     Ok((cols, is_without_rowid))
+}
+
+fn strip_sql_comments_and_literals(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                out.push(' ');
+                while let Some(c) = chars.next() {
+                    if c == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                chars.next();
+                out.push(' ');
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                out.push(' ');
+                while let Some(c) = chars.next() {
+                    if c == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {
@@ -976,6 +1037,40 @@ mod tests {
         assert_eq!(names, vec!["frame_id", "score", "note"]);
         assert!(cols[0].is_integer_pk_alias);
         assert!(!cols[1].is_integer_pk_alias);
+    }
+
+    #[test]
+    fn overflow_payload_rejects_total_len_exceeding_file_len() {
+        let dir = TempDir::new("ovf-cap");
+        let db = dir.path().join("tiny.sqlite");
+        std::fs::copy(synthetic_fixture_path(), &db).unwrap();
+        let mut r = SqliteReader::open_read_only(&db, true).unwrap();
+        let claimed = 64 * 1024 * 1024usize;
+        assert!(claimed as u64 > r.header.file_len);
+        let err = r.assemble_overflow_payload(&[1, 2, 3], 1, claimed);
+        assert!(matches!(err, Err(SqliteError::Format(_))));
+    }
+
+    #[test]
+    fn create_table_parser_ignores_comments_and_string_literals() {
+        let sql_alias = r#"CREATE TABLE t (
+            id INTEGER PRIMARY KEY /* DESC */ DEFAULT 'DESC',
+            note TEXT DEFAULT 'WITHOUT ROWID'
+        ) -- WITHOUT ROWID"#;
+        let (cols, wor) = parse_create_table_columns(sql_alias).unwrap();
+        assert!(!wor);
+        assert!(cols[0].is_integer_pk_alias);
+
+        let sql_desc = "CREATE TABLE t (id INTEGER PRIMARY KEY DESC) WITHOUT ROWID";
+        let (cols2, wor2) = parse_create_table_columns(sql_desc).unwrap();
+        assert!(wor2);
+        assert!(!cols2[0].is_integer_pk_alias);
+
+        let sql_commented_pk =
+            "CREATE TABLE t (id INTEGER /* PRIMARY KEY */ DEFAULT 'PRIMARY KEY')";
+        let (cols3, wor3) = parse_create_table_columns(sql_commented_pk).unwrap();
+        assert!(!wor3);
+        assert!(!cols3[0].is_integer_pk_alias);
     }
 
     #[test]

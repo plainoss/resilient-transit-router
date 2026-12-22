@@ -72,10 +72,10 @@ impl LatestWinsTrigger {
     /// Returns `Some(gen)` if this caller acquired the single-flight slot, or
     /// `None` if another worker is already running (it will pick up the latest gen).
     pub fn request(&self) -> Option<u64> {
-        let generation = self.requested_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.requested_gen.fetch_add(1, Ordering::SeqCst) + 1;
         if self
             .in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
             Some(generation)
@@ -89,17 +89,17 @@ impl LatestWinsTrigger {
     /// or `None` once idle.
     pub fn complete(&self, ran_gen: u64) -> Option<u64> {
         self.completed_gen.fetch_max(ran_gen, Ordering::AcqRel);
-        let latest = self.requested_gen.load(Ordering::Acquire);
+        let latest = self.requested_gen.load(Ordering::SeqCst);
         if latest > ran_gen {
             return Some(latest);
         }
-        self.in_flight.store(false, Ordering::Release);
+        self.in_flight.store(false, Ordering::SeqCst);
         // Double-check after releasing in_flight to avoid lost wakeups.
-        let latest_after = self.requested_gen.load(Ordering::Acquire);
+        let latest_after = self.requested_gen.load(Ordering::SeqCst);
         if latest_after > self.completed_gen.load(Ordering::Acquire)
             && self
                 .in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         {
             Some(latest_after)
@@ -724,7 +724,7 @@ impl RtrmEngine {
                             let m = msg_blk.len() / d;
                             let mut logits = Vec::new();
                             let mut weights = Vec::new();
-                            let mut mx = [-1e9f32; MAX_HEADS];
+                            let mut mx = [f32::NEG_INFINITY; MAX_HEADS];
                             let mut inv_den = [0.0f32; MAX_HEADS];
                             let mut ee = vec![0.0f32; dh];
 
@@ -744,7 +744,7 @@ impl RtrmEngine {
                                     weights.resize(lw_need, 0.0f32);
                                 }
                                 for mv in &mut mx[..hh] {
-                                    *mv = -1e9f32;
+                                    *mv = f32::NEG_INFINITY;
                                 }
 
                                 #[cfg(feature = "fp16_ecsr")]
@@ -1061,10 +1061,34 @@ impl RtrmEngine {
                             for &v in fr_r {
                                 n2 += v * v;
                             }
-                            let denom = clamp_nan_safe(n2.sqrt(), s.max_factor_norm, f32::MAX);
-                            let sc = s.max_factor_norm / denom;
-                            for j in 0..fd {
-                                fc_t[r * fd + j] = fr_r[j] * sc;
+                            if n2.is_finite() {
+                                let denom = clamp_nan_safe(n2.sqrt(), s.max_factor_norm, f32::MAX);
+                                let sc = s.max_factor_norm / denom;
+                                for j in 0..fd {
+                                    fc_t[r * fd + j] = fr_r[j] * sc;
+                                }
+                            } else if n2.is_nan() {
+                                for j in 0..fd {
+                                    fc_t[r * fd + j] = f32::NAN;
+                                }
+                            } else {
+                                let max_abs = fr_r.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                                if max_abs.is_finite() && max_abs > 0.0 {
+                                    let inv = 1.0 / max_abs;
+                                    let mut scaled_n2 = 0.0f32;
+                                    for &v in fr_r {
+                                        let sv = v * inv;
+                                        scaled_n2 += sv * sv;
+                                    }
+                                    let sc = (s.max_factor_norm / max_abs) / scaled_n2.sqrt();
+                                    for j in 0..fd {
+                                        fc_t[r * fd + j] = fr_r[j] * sc;
+                                    }
+                                } else {
+                                    for j in 0..fd {
+                                        fc_t[r * fd + j] = 0.0;
+                                    }
+                                }
                             }
                         }
                     },
@@ -1089,25 +1113,48 @@ fn validate_inputs(s: &crate::container::ModelSpec, inp: &RtrmInputs<'_>) -> Res
     let e = inp.n_edges;
     let t = inp.n_trips;
     let slen = inp.trip_len;
-    if inp.x_num.len() != n * s.n_num_features {
+    let x_num_need = n
+        .checked_mul(s.n_num_features)
+        .ok_or(MlError::Overflow("n_nodes * n_num_features"))?;
+    let x_mask_need = n
+        .checked_mul(s.n_mask_features)
+        .ok_or(MlError::Overflow("n_nodes * n_mask_features"))?;
+    let x_cat_need = n.checked_mul(3).ok_or(MlError::Overflow("n_nodes * 3"))?;
+    let trip_need = t
+        .checked_mul(slen)
+        .ok_or(MlError::Overflow("n_trips * trip_len"))?;
+    let edge_attr_need = e
+        .checked_mul(s.n_edge_features)
+        .ok_or(MlError::Overflow("n_edges * n_edge_features"))?;
+    if inp.x_num.len() != x_num_need {
         return Err(MlError::Input("x_num length mismatch".into()));
     }
-    if inp.x_mask.len() != n * s.n_mask_features {
+    if inp.x_mask.len() != x_mask_need {
         return Err(MlError::Input("x_mask length mismatch".into()));
     }
-    if inp.x_cat.len() != n * 3 {
+    if inp.x_cat.len() != x_cat_need {
         return Err(MlError::Input("x_cat length mismatch".into()));
     }
     if inp.feed_id.len() != n || inp.floor_bias.len() != n {
         return Err(MlError::Input("feed_id/floor_bias length mismatch".into()));
     }
     if s.use_prior {
+        let prior_need = n
+            .checked_mul(s.prior_in_dim)
+            .ok_or(MlError::Overflow("n_nodes * prior_in_dim"))?;
         match inp.prior_vec {
-            Some(pv) if pv.len() == n * s.prior_in_dim => {}
+            Some(pv) if pv.len() == prior_need => {}
             _ => return Err(MlError::Input("prior_vec missing or wrong length".into())),
         }
+    } else if let Some(pv) = inp.prior_vec {
+        let prior_need = n
+            .checked_mul(s.prior_in_dim)
+            .ok_or(MlError::Overflow("n_nodes * prior_in_dim"))?;
+        if pv.len() != prior_need {
+            return Err(MlError::Input("prior_vec wrong length".into()));
+        }
     }
-    if inp.trip_node_idx.len() != t * slen || inp.trip_valid.len() != t * slen {
+    if inp.trip_node_idx.len() != trip_need || inp.trip_valid.len() != trip_need {
         return Err(MlError::Input(
             "trip_node_idx/trip_valid length mismatch".into(),
         ));
@@ -1115,9 +1162,20 @@ fn validate_inputs(s: &crate::container::ModelSpec, inp: &RtrmInputs<'_>) -> Res
     if inp.edge_src.len() != e
         || inp.edge_dst.len() != e
         || inp.edge_type.len() != e
-        || inp.edge_attr.len() != e * s.n_edge_features
+        || inp.edge_attr.len() != edge_attr_need
     {
         return Err(MlError::Input("edge array length mismatch".into()));
+    }
+    let n_i64 = i64::try_from(n).map_err(|_| MlError::Overflow("n_nodes as i64"))?;
+    for (&src, &dst) in inp.edge_src.iter().zip(inp.edge_dst.iter()) {
+        if src < 0 || src >= n_i64 || dst < 0 || dst >= n_i64 {
+            return Err(MlError::Input("edge_src/edge_dst out of bounds".into()));
+        }
+    }
+    for &ni in inp.trip_node_idx {
+        if ni < 0 || ni >= n_i64 {
+            return Err(MlError::Input("trip_node_idx out of bounds".into()));
+        }
     }
     Ok(())
 }
@@ -1243,7 +1301,12 @@ pub fn moln_mean_f64(w_mix: &[f32], mu: &[f32], sigma: &[f32]) -> f64 {
     for ((&w, &m), &s) in w_mix.iter().zip(mu.iter()).zip(sigma.iter()) {
         let wf = f64::from(w);
         let mf = f64::from(m);
-        let sf = f64::from(s).max(1e-6);
+        let raw_sf = f64::from(s);
+        let sf = if raw_sf.is_nan() {
+            raw_sf
+        } else {
+            raw_sf.max(1e-6)
+        };
         let z_max = (log_b - mf) / sf;
         let p_cens = 1.0 - normal_cdf_f64(z_max);
         let m_trunc = (mf + 0.5 * sf * sf).clamp(-40.0, 40.0).exp() * normal_cdf_f64(z_max - sf);
@@ -1266,7 +1329,13 @@ pub fn moln_cdf_f64(w0: f32, w_mix: &[f32], mu: &[f32], sigma: &[f32], y: f64) -
         let log_y = y_t.ln();
         let mut s = 0.0f64;
         for ((&w, &m), &sg) in w_mix.iter().zip(mu.iter()).zip(sigma.iter()) {
-            let z = (log_y - f64::from(m)) / f64::from(sg).max(1e-6);
+            let raw_sg = f64::from(sg);
+            let sg_safe = if raw_sg.is_nan() {
+                raw_sg
+            } else {
+                raw_sg.max(1e-6)
+            };
+            let z = (log_y - f64::from(m)) / sg_safe;
             s += f64::from(w) * normal_cdf_f64(z);
         }
         s
@@ -1276,12 +1345,19 @@ pub fn moln_cdf_f64(w0: f32, w_mix: &[f32], mu: &[f32], sigma: &[f32], y: f64) -
 
 /// Hurdle-MoLN `f64` quantile via 40-step bisection matching `moln_quantile_np`.
 pub fn moln_quantile_f64(w0: f32, w_mix: &[f32], mu: &[f32], sigma: &[f32], q: f64) -> f64 {
+    if q.is_nan() {
+        return q;
+    }
     let mut lo = HURDLE_DELTA_F64;
     let mut hi = HURDLE_T_MAX_F64;
     let qc = q.clamp(0.0, 1.0);
     for _ in 0..40 {
         let mid = 0.5 * (lo + hi);
-        if moln_cdf_f64(w0, w_mix, mu, sigma, mid) >= qc {
+        let cdf = moln_cdf_f64(w0, w_mix, mu, sigma, mid);
+        if cdf.is_nan() {
+            return cdf;
+        }
+        if cdf >= qc {
             hi = mid;
         } else {
             lo = mid;
@@ -1324,6 +1400,146 @@ mod tests {
         assert!((c90 - 0.90).abs() < 1e-5, "c90={c90}");
         let mean = moln_mean_f64(&w_mix, &mu, &sigma);
         assert!(mean.is_finite() && mean > HURDLE_DELTA_F64);
+    }
+
+    #[test]
+    fn moln_f64_propagates_nan() {
+        assert!(moln_mean_f64(&[1.0], &[1.0], &[f32::NAN]).is_nan());
+        assert!(moln_cdf_f64(0.1, &[0.9], &[1.0], &[f32::NAN], 5.0).is_nan());
+        assert!(moln_quantile_f64(0.1, &[0.9], &[1.0], &[0.5], f64::NAN).is_nan());
+        assert!(moln_quantile_f64(0.1, &[0.9], &[1.0], &[f32::NAN], 0.5).is_nan());
+    }
+
+    #[test]
+    fn validate_inputs_checks_overflow_prior_and_indices() {
+        let spec = crate::container::ModelSpec {
+            n_layers: 1,
+            d_model: 4,
+            n_heads: 2,
+            d_ff: 8,
+            n_num_features: 2,
+            n_mask_features: 1,
+            n_edge_features: 2,
+            n_rel_types: 2,
+            n_plr_freqs: 2,
+            n_moln_components: 1,
+            factor_dim: 2,
+            n_cat_vocab: 2,
+            n_owner_vocab: 2,
+            n_tod_vocab: 2,
+            n_feeds: 1,
+            use_prior: false,
+            prior_in_dim: 3,
+            sigma_min: 0.05,
+            max_factor_norm: 1.0,
+        };
+        let empty = RtrmInputs {
+            n_nodes: usize::MAX,
+            n_trips: 0,
+            trip_len: 0,
+            n_edges: 0,
+            x_num: &[],
+            x_mask: &[],
+            x_cat: &[],
+            trip_node_idx: &[],
+            trip_valid: &[],
+            edge_src: &[],
+            edge_dst: &[],
+            edge_type: &[],
+            edge_attr: &[],
+            feed_id: &[],
+            floor_bias: &[],
+            prior_vec: None,
+            fp16_ecsr: false,
+        };
+        assert!(matches!(
+            validate_inputs(&spec, &empty),
+            Err(MlError::Overflow(_))
+        ));
+
+        let bad_prior = RtrmInputs {
+            n_nodes: 2,
+            x_num: &[0.0; 4],
+            x_mask: &[0.0; 2],
+            x_cat: &[0; 6],
+            feed_id: &[0; 2],
+            floor_bias: &[0.0; 2],
+            prior_vec: Some(&[0.0; 1]),
+            ..empty
+        };
+        assert!(matches!(
+            validate_inputs(&spec, &bad_prior),
+            Err(MlError::Input(_))
+        ));
+
+        let bad_edge = RtrmInputs {
+            n_nodes: 2,
+            n_edges: 1,
+            x_num: &[0.0; 4],
+            x_mask: &[0.0; 2],
+            x_cat: &[0; 6],
+            edge_src: &[0],
+            edge_dst: &[5],
+            edge_type: &[0],
+            edge_attr: &[0.0; 2],
+            feed_id: &[0; 2],
+            floor_bias: &[0.0; 2],
+            prior_vec: None,
+            ..empty
+        };
+        assert!(matches!(
+            validate_inputs(&spec, &bad_edge),
+            Err(MlError::Input(_))
+        ));
+
+        let bad_trip = RtrmInputs {
+            n_nodes: 2,
+            n_trips: 1,
+            trip_len: 1,
+            x_num: &[0.0; 4],
+            x_mask: &[0.0; 2],
+            x_cat: &[0; 6],
+            trip_node_idx: &[-1],
+            trip_valid: &[1.0],
+            feed_id: &[0; 2],
+            floor_bias: &[0.0; 2],
+            prior_vec: None,
+            ..empty
+        };
+        assert!(matches!(
+            validate_inputs(&spec, &bad_trip),
+            Err(MlError::Input(_))
+        ));
+    }
+
+    #[test]
+    fn latest_wins_trigger_stress_no_lost_wakeup() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let trig = Arc::new(LatestWinsTrigger::new());
+        let workers = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let t = Arc::clone(&trig);
+            let w = Arc::clone(&workers);
+            handles.push(thread::spawn(move || {
+                for _ in 0..500 {
+                    if let Some(mut g) = t.request() {
+                        w.fetch_add(1, Ordering::Relaxed);
+                        while let Some(next) = t.complete(g) {
+                            g = next;
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(!trig.is_in_flight());
+        assert_eq!(trig.completed_gen(), trig.requested_gen());
+        assert_eq!(trig.requested_gen(), 2000);
     }
 
     #[test]

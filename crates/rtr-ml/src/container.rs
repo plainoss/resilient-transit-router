@@ -318,9 +318,14 @@ pub fn load_rtrm_v2_timed(
     let payload_len = usize::try_from(header.payload_len)
         .map_err(|_| MlError::Container("payload_len overflows usize".into()))?;
 
-    if manifest_len % RTRM_ALIGNMENT != 0 {
+    if !manifest_len.is_multiple_of(RTRM_ALIGNMENT) {
         return Err(MlError::Container(format!(
             "manifest_len {manifest_len} is not {RTRM_ALIGNMENT}-byte aligned"
+        )));
+    }
+    if !payload_len.is_multiple_of(RTRM_ALIGNMENT) {
+        return Err(MlError::Container(format!(
+            "payload_len {payload_len} is not {RTRM_ALIGNMENT}-byte aligned"
         )));
     }
 
@@ -934,5 +939,36 @@ mod tests {
         assert_eq!(crc32c_fast(b"123456789"), 0xE306_9283);
         let sample = b"resilient transit router castagnoli crc32c lut check 12345";
         assert_eq!(crc32c_fast(sample), rtr_core::crc32c(sample));
+    }
+
+    #[test]
+    fn unaligned_payload_len_rejected() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let vk = sk.verifying_key();
+        let manifest_bytes = vec![b' '; RTRM_ALIGNMENT];
+        let payload = vec![0u8; 63]; // not 64-byte aligned
+        let crc = crc32c_fast(&payload);
+        let sha = sha256_bytes(&payload);
+        let header = RtrmHeader {
+            version: RTRM_VERSION,
+            student_nu: StudentNu::GAUSSIAN_SENTINEL,
+            manifest_len: manifest_bytes.len() as u64,
+            payload_len: payload.len() as u64,
+            payload_crc32c: crc,
+            flags: 0,
+            payload_sha256: sha,
+        };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&header.encode().unwrap());
+        buf.extend_from_slice(&manifest_bytes);
+        buf.extend_from_slice(&payload);
+        let trailer = RtrmTrailer {
+            ed25519_sig: [0u8; 64],
+            payload_crc32c: crc,
+            payload_sha256: sha,
+        };
+        buf.extend_from_slice(&trailer.encode());
+        let err = load_rtrm_v2(&buf, &vk, None, None).unwrap_err();
+        assert!(err.to_string().contains("64-byte aligned"), "got: {err}");
     }
 }
