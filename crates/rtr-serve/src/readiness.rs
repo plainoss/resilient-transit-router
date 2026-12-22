@@ -3,11 +3,17 @@
 //! `degraded_reason` precedence (first match wins):
 //! 1. `missing_feed` — timetable unloaded, or RT required but never received;
 //! 2. `model_checksum_failed` — the model loader flagged an Ed25519/CRC/NaN
-//!    failure (an `N-1` model may still be serving; see shadow `rollback`);
-//! 3. `rt_frozen` — a feed's payload content hash has not changed for
+//!    failure (sticky until cleared by a verified model reload; an `N-1` model
+//!    may still be serving; see shadow `rollback`);
+//! 3. `inference_failed` — live forecast inference failed independently of
+//!    model verification (mapped to `DegradedReason::ForecastStale` on the
+//!    typed `rtr-core` enum while surfaced as `"inference_failed"` in HTTP JSON,
+//!    `degraded_flags`, and `rtr_inference_failed`; auto-cleared on
+//!    `World::publish_forecast`);
+//! 4. `rt_frozen` — a feed's payload content hash has not changed for
 //!    `> rt_freeze_threshold_sec` (HTTP 200s that bump `fetched_ts` do **not**
 //!    count as progress);
-//! 4. `forecast_stale` — forecast age `> 900 s`, degraded, or missing.
+//! 5. `forecast_stale` — forecast age `> 900 s`, degraded, or missing.
 //!
 //! `--allow-no-forecast` turns only the *missing* forecast case into a ready-
 //! but-degraded mode, flagged `"no_forecast_allowed"` in `degraded_flags`; a
@@ -48,12 +54,34 @@ pub struct Assessment {
     pub degraded: bool,
     pub degraded_reason: DegradedReason,
     pub degraded_flags: Vec<&'static str>,
+    pub inference_failed: bool,
     pub timetable_loaded: bool,
     pub forecast: ForecastStatus,
     pub rt: RtStatus,
     pub generations: Generations,
     #[serde(skip)]
     pub health: HealthSnapshot,
+}
+
+impl Assessment {
+    /// Wire string for `degraded_reason`.
+    ///
+    /// Returns `"inference_failed"` when `inference_failed` is the active
+    /// cause (represented as `DegradedReason::ForecastStale` on the typed
+    /// `rtr-core` enum because `rtr-core` is unchanged in this crate).
+    pub const fn degraded_reason_str(&self) -> &'static str {
+        if self.inference_failed && matches!(self.degraded_reason, DegradedReason::ForecastStale) {
+            "inference_failed"
+        } else {
+            match self.degraded_reason {
+                DegradedReason::None => "none",
+                DegradedReason::ForecastStale => "forecast_stale",
+                DegradedReason::RtFrozen => "rt_frozen",
+                DegradedReason::ModelChecksumFailed => "model_checksum_failed",
+                DegradedReason::MissingFeed => "missing_feed",
+            }
+        }
+    }
 }
 
 /// Classifies serving health at `now` against an already-captured
@@ -99,14 +127,21 @@ pub fn assess_for_snapshot(
         None => (0, None, 0, 0),
     };
 
+    let inference_failed = world.inference_failed();
     let mut flags: Vec<&'static str> = Vec::new();
     let mut reason = DegradedReason::None;
     // Precedence (matches module docs):
-    // 1. missing_feed -> 2. model_checksum_failed -> 3. rt_frozen -> 4. forecast_stale
+    // 1. missing_feed -> 2. model_checksum_failed -> 3. inference_failed
+    // -> 4. rt_frozen -> 5. forecast_stale
     if !timetable_loaded || (state.config.require_rt && health.feeds.is_empty()) {
         reason = DegradedReason::MissingFeed;
     } else if world.model_checksum_failed() {
         reason = DegradedReason::ModelChecksumFailed;
+    } else if inference_failed {
+        // rtr-core::DegradedReason has no InferenceFailed variant (owned in a
+        // separate crate); map to ForecastStale on the typed enum while surfacing
+        // `"inference_failed"` in HTTP JSON, `degraded_flags`, and `/metrics`.
+        reason = DegradedReason::ForecastStale;
     } else if health.degraded_reason == DegradedReason::RtFrozen {
         reason = DegradedReason::RtFrozen;
     } else {
@@ -121,6 +156,9 @@ pub fn assess_for_snapshot(
                 }
             }
         }
+    }
+    if inference_failed {
+        flags.push("inference_failed");
     }
     if !state.config.require_rt {
         flags.push("rt_not_required");
@@ -145,6 +183,7 @@ pub fn assess_for_snapshot(
         degraded,
         degraded_reason: reason,
         degraded_flags: flags,
+        inference_failed,
         timetable_loaded,
         forecast: forecast_status,
         rt: RtStatus {

@@ -21,6 +21,7 @@ use crate::refresh::RefreshStats;
 use crate::reload::{ReloadReport, reload_timetable};
 use crate::shadow::ShadowStats;
 use crate::state::{AppState, ModelReloadReport, RouteCountersSnapshot};
+use crate::world::RuntimeObservabilitySnapshot;
 
 /// Optional bearer-token gate (`Authorization: Bearer <token>`).
 pub async fn require_admin(
@@ -63,9 +64,16 @@ pub struct StatusBody {
     pub route_permits_available: usize,
     pub reload_configured: bool,
     pub model_reload_configured: bool,
+    pub service_days_ahead: u32,
+    pub db_rail_only: bool,
+    pub transfer_times_configured: bool,
+    pub calendar_json_configured: bool,
+    pub rt_fallback_configured: bool,
+    pub inference_failed: bool,
     pub calib_wal_offset: u64,
     pub uptime_sec: i64,
     pub assessment: Assessment,
+    pub observability: RuntimeObservabilitySnapshot,
     pub skipped_stop_events: u64,
     pub trips_with_skipped_stops: u64,
     pub routes: RouteCountersSnapshot,
@@ -83,6 +91,8 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusBody> {
         .web_dist
         .as_ref()
         .is_some_and(|d| d.join("index.html").is_file());
+    let assessment = assess(&state, now);
+    let observability = state.world.observability_snapshot(now);
     Json(StatusBody {
         version: env!("CARGO_PKG_VERSION"),
         role: state.config.role.clone(),
@@ -94,9 +104,17 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusBody> {
         route_permits_available: state.route_gate.available_permits(),
         reload_configured: state.reload_source.is_some(),
         model_reload_configured: state.model_reloader().is_some(),
+        service_days_ahead: state.config.service_days_ahead,
+        db_rail_only: state.config.db_rail_only,
+        transfer_times_configured: state.config.transfer_times_path.is_some()
+            || observability.transfer_times_loaded_hubs > 0,
+        calendar_json_configured: state.config.calendar_json_path.is_some(),
+        rt_fallback_configured: state.config.rt_fallback_url.is_some(),
+        inference_failed: observability.inference_failed,
         calib_wal_offset: state.world.calib_wal_offset(),
         uptime_sec: now.get().saturating_sub(state.started_at.get()),
-        assessment: assess(&state, now),
+        assessment,
+        observability,
         skipped_stop_events: overlay.count_skipped_stop_events(),
         trips_with_skipped_stops: overlay.count_trips_with_skipped_stops(),
         routes: state.route_counters(),
@@ -198,11 +216,18 @@ fn push_metric(
     let _ = writeln!(out, "{name} {value}");
 }
 
+fn push_opt_metric(out: &mut String, name: &str, kind: &str, help: &str, value: Option<f64>) {
+    if let Some(v) = value.filter(|x| x.is_finite()) {
+        push_metric(out, name, kind, help, v);
+    }
+}
+
 /// Renders all serving metrics in Prometheus exposition format `0.0.4`.
 pub fn render_prometheus_metrics(state: &AppState) -> String {
     let now = state.now();
     let overlay = state.world.overlay();
     let assessment = assess(state, now);
+    let obs = state.world.observability_snapshot(now);
     let routes = state.route_counters();
     let route_requests_total = routes
         .served
@@ -338,6 +363,111 @@ pub fn render_prometheus_metrics(state: &AppState) -> String {
         "gauge",
         "1 when /readyz is healthy (ready), 0 otherwise.",
         u8::from(assessment.ready),
+    );
+    push_metric(
+        &mut out,
+        "rtr_inference_failed",
+        "gauge",
+        "1 when live forecast inference failed independently of model checksum verification.",
+        u8::from(obs.inference_failed),
+    );
+    push_metric(
+        &mut out,
+        "rtr_static_gtfs_age_sec",
+        "gauge",
+        "Age in seconds since the static GTFS timetable was loaded (-1 if unknown).",
+        obs.static_gtfs_age_sec.unwrap_or(-1),
+    );
+    push_metric(
+        &mut out,
+        "rtr_static_gtfs_days_remaining",
+        "gauge",
+        "Days remaining until the loaded static GTFS max service date (-1 if unknown).",
+        obs.static_gtfs_days_remaining,
+    );
+    push_metric(
+        &mut out,
+        "rtr_transfer_times_hubs",
+        "gauge",
+        "Number of hub entries loaded from transfer_times.json.",
+        obs.transfer_times_loaded_hubs,
+    );
+    push_opt_metric(
+        &mut out,
+        "rtr_rt_unmatched_ratio",
+        "gauge",
+        "Fraction of RT entities unmatched to static timetable trips.",
+        obs.rt_unmatched_ratio,
+    );
+    push_opt_metric(
+        &mut out,
+        "rtr_calib_offset_min",
+        "gauge",
+        "Current live delay calibration offset in minutes.",
+        obs.calib_offset_min,
+    );
+    push_metric(
+        &mut out,
+        "rtr_calib_sample_count",
+        "gauge",
+        "Sample count backing the live calibration offset.",
+        obs.calib_sample_count,
+    );
+    push_opt_metric(
+        &mut out,
+        "rtr_calib_cancel_offset_logit",
+        "gauge",
+        "Current live cancellation calibration logit offset.",
+        obs.calib_cancel_offset_logit,
+    );
+    push_opt_metric(
+        &mut out,
+        "rtr_live_mae_min",
+        "gauge",
+        "Rolling live arrival delay MAE in minutes.",
+        obs.live_mae_min,
+    );
+    push_opt_metric(
+        &mut out,
+        "rtr_live_brier_gt15",
+        "gauge",
+        "Rolling live Brier score for delay > 15 min probability.",
+        obs.live_brier_gt15,
+    );
+    push_opt_metric(
+        &mut out,
+        "rtr_live_brier_cancel",
+        "gauge",
+        "Rolling live Brier score for cancellation probability.",
+        obs.live_brier_cancel,
+    );
+    push_opt_metric(
+        &mut out,
+        "rtr_live_q90_cov",
+        "gauge",
+        "Rolling live empirical coverage of the q90 delay forecast.",
+        obs.live_q90_cov,
+    );
+    push_metric(
+        &mut out,
+        "rtr_live_scored_n",
+        "gauge",
+        "Number of live forecasts scored in the rolling accuracy window.",
+        obs.live_scored_n,
+    );
+    push_opt_metric(
+        &mut out,
+        "rtr_feature_imputed_ratio",
+        "gauge",
+        "Fraction of live model input features falling back to imputation.",
+        obs.feature_imputed_ratio,
+    );
+    push_opt_metric(
+        &mut out,
+        "rtr_owner_unk_ratio",
+        "gauge",
+        "Fraction of live trips with unknown operator/owner attribution.",
+        obs.owner_unk_ratio,
     );
     out
 }

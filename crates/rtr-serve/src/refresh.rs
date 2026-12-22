@@ -204,15 +204,27 @@ fn refresh_blocking(
         .feed_state(&feed_id)
         .map(|s| s.last_payload_sha256.clone());
     let generation = state.world.next_overlay_generation();
-    let overlay = decode_gtfs_rt_into_overlay(&bytes, feed_id, now, &tt, &mut health, generation)
-        .map_err(|e| e.to_string())?;
+    let overlay =
+        decode_gtfs_rt_into_overlay(&bytes, feed_id.clone(), now, &tt, &mut health, generation)
+            .map_err(|e| e.to_string())?;
     health.update_from_overlay(&tt, &overlay, now);
-    let changed = prev_hash.as_deref() != Some(HealthCounters::payload_hash(&bytes).as_str());
-    let entity_count = overlay.feed_meta.iter().map(|m| m.entity_count).sum();
-    let matched_trips = overlay.feed_meta.iter().map(|m| m.matched_trips).sum();
+    // Reuse the SHA-256 digest already computed by decode_gtfs_rt_into_overlay
+    // instead of hashing the raw protobuf bytes a second time.
+    let new_hash = health
+        .feed_state(&feed_id)
+        .map(|s| s.last_payload_sha256.as_str());
+    let changed = prev_hash.as_deref() != new_hash;
+    let entity_count: u64 = overlay.feed_meta.iter().map(|m| m.entity_count).sum();
+    let matched_trips: u64 = overlay.feed_meta.iter().map(|m| m.matched_trips).sum();
     if !state.world.publish_overlay(epoch, overlay, health) {
         return Err("discarded: timetable reloaded during decode".to_string());
     }
+    let unmatched_ratio = if entity_count > 0 {
+        Some(entity_count.saturating_sub(matched_trips) as f64 / entity_count as f64)
+    } else {
+        None
+    };
+    state.world.set_rt_unmatched_ratio(unmatched_ratio);
     if changed {
         if let Some(obs) = observer {
             obs.on_frame_changed(&state.config.rt_feed_id, &bytes, now);

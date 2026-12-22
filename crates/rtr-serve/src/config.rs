@@ -1,9 +1,12 @@
 //! Service configuration + static-config hashing (`--data-dir`).
 
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use rtr_core::sha256_hex;
 use rtr_routing::RoutingConfig;
+use serde::{Deserialize, Serialize};
 
 /// The four static configs stamped into every `ReplayManifest`
 /// (plan §6: `transfer_times`, `systemanschluss_holds`, `hub_platforms`,
@@ -22,6 +25,152 @@ pub const ABSENT_HASH: &str = "absent";
 pub const MAX_ROUTE_WINDOW_SEC: i64 = 48 * 3600;
 /// Hard cap on `max_transfers`.
 pub const MAX_TRANSFERS_CAP: u8 = 8;
+/// Default rolling service-date lookahead (`[today, today+1, today+2]`).
+pub const DEFAULT_SERVICE_DAYS_AHEAD: u32 = 2;
+/// Maximum accepted `transfer_times.json` file size (16 MiB).
+pub const MAX_TRANSFER_TIMES_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Parametric fallback transfer walk model from `transfer_times.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParametricTransferDefaults {
+    pub base_min: f64,
+    pub detour_factor: f64,
+    pub walk_speed_m_per_min: f64,
+    pub level_penalty_min: f64,
+    pub floor_ratio: f64,
+}
+
+/// Directed/undirected zone-pair transfer time override within a hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZonePairTransfer {
+    pub from_zone: String,
+    pub to_zone: String,
+    pub walk_min: u32,
+    pub floor_min: u32,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub valid_until: Option<String>,
+}
+
+/// Per-hub transfer override entry from `transfer_times.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubTransferOverride {
+    pub same_zone_min: u32,
+    pub same_zone_floor_min: u32,
+    #[serde(default)]
+    pub zone_same_min: BTreeMap<String, [u32; 2]>,
+    #[serde(default)]
+    pub zone_pairs: Vec<ZonePairTransfer>,
+}
+
+/// Transfer link between two distinct station keys (e.g. airport terminals).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossKeyTwin {
+    pub key_a: String,
+    pub key_b: String,
+    pub walk_min: u32,
+    pub floor_min: u32,
+    #[serde(default)]
+    pub hub_label: Option<String>,
+    #[serde(default)]
+    pub label_a: Option<String>,
+    #[serde(default)]
+    pub label_b: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Parsed `data/transfer_times.json` configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransferTimesConfig {
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parametric_defaults: Option<ParametricTransferDefaults>,
+    #[serde(default)]
+    pub hubs: BTreeMap<String, HubTransferOverride>,
+    #[serde(default)]
+    pub cross_key_twins: Vec<CrossKeyTwin>,
+}
+
+impl TransferTimesConfig {
+    /// Number of configured hub override entries.
+    pub fn hub_count(&self) -> usize {
+        self.hubs.len()
+    }
+
+    /// Returns `same_zone_min * 60` (seconds) for the given hub key (case-insensitive).
+    pub fn same_zone_override_sec(&self, hub_key: &str) -> Option<u32> {
+        let key = hub_key.trim().to_ascii_lowercase();
+        self.hubs
+            .get(&key)
+            .map(|h| h.same_zone_min.saturating_mul(60))
+    }
+}
+
+/// Resolves the `transfer_times.json` path from an explicit override or by
+/// auto-discovering `<data_dir>/transfer_times.json` when present.
+pub fn resolve_transfer_times_path(
+    explicit: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    let candidate = data_dir?.join("transfer_times.json");
+    candidate.is_file().then_some(candidate)
+}
+
+/// Reads and validates a `transfer_times.json` file with a size bound.
+pub fn parse_transfer_times_json(path: &Path) -> Result<TransferTimesConfig, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("transfer_times unreadable: {}", e.kind()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_TRANSFER_TIMES_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("transfer_times read failed: {}", e.kind()))?;
+    if (buf.len() as u64) > MAX_TRANSFER_TIMES_BYTES {
+        return Err(format!(
+            "transfer_times exceeds max size cap ({MAX_TRANSFER_TIMES_BYTES} bytes)"
+        ));
+    }
+    let cfg: TransferTimesConfig =
+        serde_json::from_slice(&buf).map_err(|e| format!("transfer_times invalid JSON: {e}"))?;
+    for (hub, entry) in &cfg.hubs {
+        if entry.same_zone_floor_min > entry.same_zone_min {
+            return Err(format!(
+                "transfer_times hub '{hub}': same_zone_floor_min > same_zone_min"
+            ));
+        }
+        for (zone, &[walk_min, floor_min]) in &entry.zone_same_min {
+            if floor_min > walk_min {
+                return Err(format!(
+                    "transfer_times hub '{hub}' zone '{zone}': floor_min > walk_min"
+                ));
+            }
+        }
+        for zp in &entry.zone_pairs {
+            if zp.floor_min > zp.walk_min {
+                return Err(format!(
+                    "transfer_times hub '{hub}' pair '{}->{}': floor_min > walk_min",
+                    zp.from_zone, zp.to_zone
+                ));
+            }
+        }
+    }
+    for twin in &cfg.cross_key_twins {
+        if twin.floor_min > twin.walk_min {
+            return Err(format!(
+                "transfer_times twin '{}<->{}': floor_min > walk_min",
+                twin.key_a, twin.key_b
+            ));
+        }
+    }
+    Ok(cfg)
+}
 
 /// Runtime configuration for [`crate::AppState`].
 #[derive(Debug, Clone)]
@@ -48,6 +197,18 @@ pub struct ServeConfig {
     pub static_config_hashes: Vec<(String, String)>,
     /// `FeedId` under which the polled RT frames are recorded.
     pub rt_feed_id: String,
+    /// Rolling service-date lookahead in `Europe/Berlin` when explicit
+    /// `service_dates` is empty (`2` => `[today, today+1, today+2]`, `0` => single-day).
+    pub service_days_ahead: u32,
+    /// Restrict static DB ingestion to rail modes when supported by the ingest layer.
+    pub db_rail_only: bool,
+    /// Optional explicit path to `transfer_times.json` (fallback auto-discovers
+    /// `<data_dir>/transfer_times.json` if it exists).
+    pub transfer_times_path: Option<PathBuf>,
+    /// Optional explicit path to `calendar_ferien_de.json`.
+    pub calendar_json_path: Option<PathBuf>,
+    /// Optional fallback GTFS-RT feed URL.
+    pub rt_fallback_url: Option<String>,
 }
 
 impl Default for ServeConfig {
@@ -65,6 +226,11 @@ impl Default for ServeConfig {
             audit_capacity: crate::audit::DEFAULT_AUDIT_CAPACITY,
             static_config_hashes: static_config_hashes_absent(),
             rt_feed_id: "gtfs_rt".to_string(),
+            service_days_ahead: DEFAULT_SERVICE_DAYS_AHEAD,
+            db_rail_only: false,
+            transfer_times_path: None,
+            calendar_json_path: None,
+            rt_fallback_url: None,
         }
     }
 }
@@ -92,4 +258,84 @@ pub fn load_static_config_hashes(data_dir: Option<&Path>) -> Vec<(String, String
             ((*name).to_string(), hash)
         })
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_config_defaults_are_backward_compatible() {
+        let cfg = ServeConfig::default();
+        assert_eq!(cfg.service_days_ahead, 2);
+        assert!(!cfg.db_rail_only);
+        assert!(cfg.transfer_times_path.is_none());
+        assert!(cfg.calendar_json_path.is_none());
+        assert!(cfg.rt_fallback_url.is_none());
+    }
+
+    #[test]
+    fn parse_transfer_times_json_reads_repo_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/transfer_times.json");
+        let cfg = parse_transfer_times_json(&path).expect("repo transfer_times.json must parse");
+        assert!(cfg.hub_count() >= 10);
+        assert_eq!(cfg.same_zone_override_sec("Stuttgart Hbf"), Some(420));
+        assert_eq!(cfg.same_zone_override_sec("nonexistent hbf"), None);
+    }
+
+    #[test]
+    fn parse_transfer_times_json_rejects_inverted_floors() {
+        let dir = std::env::temp_dir().join(format!(
+            "rtr-serve-tt-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_cases = [
+            r#"{"hubs":{"a":{"same_zone_min":3,"same_zone_floor_min":5}}}"#,
+            r#"{"hubs":{"a":{"same_zone_min":5,"same_zone_floor_min":3,"zone_same_min":{"tief":[2,4]}}}}"#,
+            r#"{"hubs":{"a":{"same_zone_min":5,"same_zone_floor_min":3,"zone_pairs":[{"from_zone":"a","to_zone":"b","walk_min":2,"floor_min":3}]}}}"#,
+            r#"{"cross_key_twins":[{"key_a":"a","key_b":"b","walk_min":4,"floor_min":5}]}"#,
+        ];
+        for (idx, body) in bad_cases.iter().enumerate() {
+            let p = dir.join(format!("bad_{idx}.json"));
+            std::fs::write(&p, body).unwrap();
+            assert!(
+                parse_transfer_times_json(&p).is_err(),
+                "expected error for case {idx}: {body}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_transfer_times_path_prefers_explicit_and_discovers_data_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "rtr-serve-tt-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let explicit = dir.join("custom.json");
+        assert_eq!(
+            resolve_transfer_times_path(Some(&explicit), Some(&dir)),
+            Some(explicit.clone())
+        );
+        assert_eq!(resolve_transfer_times_path(None, Some(&dir)), None);
+        let fallback = dir.join("transfer_times.json");
+        std::fs::write(&fallback, "{}").unwrap();
+        assert_eq!(
+            resolve_transfer_times_path(None, Some(&dir)),
+            Some(fallback)
+        );
+        assert_eq!(resolve_transfer_times_path(None, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

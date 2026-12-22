@@ -11,8 +11,8 @@
 //! protected by a small seqlock (`swap_epoch`) so a request can never observe a
 //! *new* timetable paired with an *old* overlay (their `TripIdx` spaces differ).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtr_core::EpochSec;
@@ -20,7 +20,95 @@ use rtr_ingest::HealthCounters;
 use rtr_timetable::{RtOverlay, Timetable};
 use serde::Serialize;
 
+use crate::config::TransferTimesConfig;
 use crate::forecast::ForecastSnapshot;
+
+fn load_opt_f64(slot: &AtomicU64) -> Option<f64> {
+    let v = f64::from_bits(slot.load(Ordering::Acquire));
+    v.is_finite().then_some(v)
+}
+
+fn store_opt_f64(slot: &AtomicU64, value: Option<f64>) {
+    let bits = value
+        .filter(|v| v.is_finite())
+        .unwrap_or(f64::NAN)
+        .to_bits();
+    slot.store(bits, Ordering::Release);
+}
+
+/// Lock-free / low-contention runtime freshness, calibration, drift, and
+/// live-accuracy metrics exposed via `/metrics` and `/admin/status`.
+#[derive(Debug)]
+pub struct RuntimeObservability {
+    static_gtfs_loaded_ts: AtomicI64,
+    static_gtfs_days_remaining: AtomicI64,
+    static_gtfs_min_date: RwLock<Option<String>>,
+    static_gtfs_max_date: RwLock<Option<String>>,
+    loaded_service_dates: RwLock<Vec<String>>,
+    transfer_times: RwLock<Option<Arc<TransferTimesConfig>>>,
+    transfer_times_loaded_hubs: AtomicU64,
+    rt_unmatched_ratio_bits: AtomicU64,
+    calib_offset_min_bits: AtomicU64,
+    calib_sample_count: AtomicU64,
+    calib_cancel_offset_logit_bits: AtomicU64,
+    live_mae_min_bits: AtomicU64,
+    live_brier_gt15_bits: AtomicU64,
+    live_brier_cancel_bits: AtomicU64,
+    live_q90_cov_bits: AtomicU64,
+    live_scored_n: AtomicU64,
+    feature_imputed_ratio_bits: AtomicU64,
+    owner_unk_ratio_bits: AtomicU64,
+}
+
+impl Default for RuntimeObservability {
+    fn default() -> Self {
+        let nan = f64::NAN.to_bits();
+        Self {
+            static_gtfs_loaded_ts: AtomicI64::new(0),
+            static_gtfs_days_remaining: AtomicI64::new(-1),
+            static_gtfs_min_date: RwLock::new(None),
+            static_gtfs_max_date: RwLock::new(None),
+            loaded_service_dates: RwLock::new(Vec::new()),
+            transfer_times: RwLock::new(None),
+            transfer_times_loaded_hubs: AtomicU64::new(0),
+            rt_unmatched_ratio_bits: AtomicU64::new(nan),
+            calib_offset_min_bits: AtomicU64::new(nan),
+            calib_sample_count: AtomicU64::new(0),
+            calib_cancel_offset_logit_bits: AtomicU64::new(nan),
+            live_mae_min_bits: AtomicU64::new(nan),
+            live_brier_gt15_bits: AtomicU64::new(nan),
+            live_brier_cancel_bits: AtomicU64::new(nan),
+            live_q90_cov_bits: AtomicU64::new(nan),
+            live_scored_n: AtomicU64::new(0),
+            feature_imputed_ratio_bits: AtomicU64::new(nan),
+            owner_unk_ratio_bits: AtomicU64::new(nan),
+        }
+    }
+}
+
+/// Point-in-time snapshot of [`RuntimeObservability`] plus `inference_failed`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RuntimeObservabilitySnapshot {
+    pub static_gtfs_loaded_ts: i64,
+    pub static_gtfs_age_sec: Option<i64>,
+    pub static_gtfs_days_remaining: i64,
+    pub static_gtfs_min_date: Option<String>,
+    pub static_gtfs_max_date: Option<String>,
+    pub loaded_service_dates: Vec<String>,
+    pub transfer_times_loaded_hubs: u64,
+    pub rt_unmatched_ratio: Option<f64>,
+    pub calib_offset_min: Option<f64>,
+    pub calib_sample_count: u64,
+    pub calib_cancel_offset_logit: Option<f64>,
+    pub live_mae_min: Option<f64>,
+    pub live_brier_gt15: Option<f64>,
+    pub live_brier_cancel: Option<f64>,
+    pub live_q90_cov: Option<f64>,
+    pub live_scored_n: u64,
+    pub feature_imputed_ratio: Option<f64>,
+    pub owner_unk_ratio: Option<f64>,
+    pub inference_failed: bool,
+}
 
 /// Generation ids of the three swapped inputs (stamped into `ReplayManifest`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -62,6 +150,8 @@ pub struct World {
     forecast_generation: AtomicU64,
     calib_wal_offset: AtomicU64,
     model_checksum_failed: AtomicBool,
+    inference_failed: AtomicBool,
+    observability: RuntimeObservability,
 }
 
 impl std::fmt::Debug for World {
@@ -89,6 +179,8 @@ impl World {
             forecast_generation: AtomicU64::new(0),
             calib_wal_offset: AtomicU64::new(0),
             model_checksum_failed: AtomicBool::new(false),
+            inference_failed: AtomicBool::new(false),
+            observability: RuntimeObservability::default(),
         }
     }
 
@@ -141,10 +233,221 @@ impl World {
         self.model_checksum_failed.store(failed, Ordering::Relaxed);
     }
 
+    pub fn inference_failed(&self) -> bool {
+        self.inference_failed.load(Ordering::Acquire)
+    }
+
+    pub fn set_inference_failed(&self, failed: bool) {
+        self.inference_failed.store(failed, Ordering::Release);
+    }
+
+    pub fn static_gtfs_loaded_ts(&self) -> i64 {
+        self.observability
+            .static_gtfs_loaded_ts
+            .load(Ordering::Acquire)
+    }
+
+    pub fn set_static_gtfs_loaded_ts(&self, ts: i64) {
+        self.observability
+            .static_gtfs_loaded_ts
+            .store(ts, Ordering::Release);
+    }
+
+    pub fn static_gtfs_days_remaining(&self) -> i64 {
+        self.observability
+            .static_gtfs_days_remaining
+            .load(Ordering::Acquire)
+    }
+
+    pub fn set_static_gtfs_days_remaining(&self, days: i64) {
+        self.observability
+            .static_gtfs_days_remaining
+            .store(days, Ordering::Release);
+    }
+
+    pub fn static_gtfs_date_bounds(&self) -> (Option<String>, Option<String>) {
+        let min_date = self
+            .observability
+            .static_gtfs_min_date
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let max_date = self
+            .observability
+            .static_gtfs_max_date
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (min_date, max_date)
+    }
+
+    pub fn set_static_gtfs_date_bounds(&self, min_date: Option<String>, max_date: Option<String>) {
+        *self
+            .observability
+            .static_gtfs_min_date
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = min_date;
+        *self
+            .observability
+            .static_gtfs_max_date
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = max_date;
+    }
+
+    pub fn loaded_service_dates(&self) -> Vec<String> {
+        self.observability
+            .loaded_service_dates
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_loaded_service_dates(&self, dates: Vec<String>) {
+        *self
+            .observability
+            .loaded_service_dates
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = dates;
+    }
+
+    /// Atomically updates static GTFS freshness metadata after a reload.
+    pub fn record_static_gtfs_loaded(
+        &self,
+        loaded_ts: i64,
+        dates: Vec<String>,
+        min_date: Option<String>,
+        max_date: Option<String>,
+        days_remaining: i64,
+    ) {
+        self.set_loaded_service_dates(dates);
+        self.set_static_gtfs_date_bounds(min_date, max_date);
+        self.set_static_gtfs_days_remaining(days_remaining);
+        self.set_static_gtfs_loaded_ts(loaded_ts);
+    }
+
+    pub fn set_transfer_times(&self, config: TransferTimesConfig) {
+        let hubs = config.hub_count() as u64;
+        *self
+            .observability
+            .transfer_times
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(config));
+        self.observability
+            .transfer_times_loaded_hubs
+            .store(hubs, Ordering::Release);
+    }
+
+    pub fn transfer_times(&self) -> Option<Arc<TransferTimesConfig>> {
+        self.observability
+            .transfer_times
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn transfer_times_hubs(&self) -> u64 {
+        self.observability
+            .transfer_times_loaded_hubs
+            .load(Ordering::Acquire)
+    }
+
+    pub fn set_rt_unmatched_ratio(&self, ratio: Option<f64>) {
+        store_opt_f64(&self.observability.rt_unmatched_ratio_bits, ratio);
+    }
+
+    pub fn rt_unmatched_ratio(&self) -> Option<f64> {
+        load_opt_f64(&self.observability.rt_unmatched_ratio_bits)
+    }
+
+    pub fn set_calibration_metrics(
+        &self,
+        offset_min: Option<f64>,
+        sample_count: u64,
+        cancel_offset_logit: Option<f64>,
+    ) {
+        store_opt_f64(&self.observability.calib_offset_min_bits, offset_min);
+        self.observability
+            .calib_sample_count
+            .store(sample_count, Ordering::Release);
+        store_opt_f64(
+            &self.observability.calib_cancel_offset_logit_bits,
+            cancel_offset_logit,
+        );
+    }
+
+    pub fn set_live_accuracy_metrics(
+        &self,
+        mae_min: Option<f64>,
+        brier_gt15: Option<f64>,
+        brier_cancel: Option<f64>,
+        q90_cov: Option<f64>,
+        scored_n: u64,
+    ) {
+        store_opt_f64(&self.observability.live_mae_min_bits, mae_min);
+        store_opt_f64(&self.observability.live_brier_gt15_bits, brier_gt15);
+        store_opt_f64(&self.observability.live_brier_cancel_bits, brier_cancel);
+        store_opt_f64(&self.observability.live_q90_cov_bits, q90_cov);
+        self.observability
+            .live_scored_n
+            .store(scored_n, Ordering::Release);
+    }
+
+    pub fn set_feature_drift_metrics(
+        &self,
+        imputed_ratio: Option<f64>,
+        owner_unk_ratio: Option<f64>,
+    ) {
+        store_opt_f64(
+            &self.observability.feature_imputed_ratio_bits,
+            imputed_ratio,
+        );
+        store_opt_f64(&self.observability.owner_unk_ratio_bits, owner_unk_ratio);
+    }
+
+    pub fn observability_snapshot(&self, now: EpochSec) -> RuntimeObservabilitySnapshot {
+        let loaded_ts = self.static_gtfs_loaded_ts();
+        let static_gtfs_age_sec = (loaded_ts > 0).then(|| now.get().saturating_sub(loaded_ts));
+        let (static_gtfs_min_date, static_gtfs_max_date) = self.static_gtfs_date_bounds();
+        RuntimeObservabilitySnapshot {
+            static_gtfs_loaded_ts: loaded_ts,
+            static_gtfs_age_sec,
+            static_gtfs_days_remaining: self.static_gtfs_days_remaining(),
+            static_gtfs_min_date,
+            static_gtfs_max_date,
+            loaded_service_dates: self.loaded_service_dates(),
+            transfer_times_loaded_hubs: self.transfer_times_hubs(),
+            rt_unmatched_ratio: self.rt_unmatched_ratio(),
+            calib_offset_min: load_opt_f64(&self.observability.calib_offset_min_bits),
+            calib_sample_count: self
+                .observability
+                .calib_sample_count
+                .load(Ordering::Acquire),
+            calib_cancel_offset_logit: load_opt_f64(
+                &self.observability.calib_cancel_offset_logit_bits,
+            ),
+            live_mae_min: load_opt_f64(&self.observability.live_mae_min_bits),
+            live_brier_gt15: load_opt_f64(&self.observability.live_brier_gt15_bits),
+            live_brier_cancel: load_opt_f64(&self.observability.live_brier_cancel_bits),
+            live_q90_cov: load_opt_f64(&self.observability.live_q90_cov_bits),
+            live_scored_n: self.observability.live_scored_n.load(Ordering::Acquire),
+            feature_imputed_ratio: load_opt_f64(&self.observability.feature_imputed_ratio_bits),
+            owner_unk_ratio: load_opt_f64(&self.observability.owner_unk_ratio_bits),
+            inference_failed: self.inference_failed(),
+        }
+    }
+
     /// Installs a champion forecast (bumping nothing: caller supplies the
     /// generation, normally from [`Self::next_forecast_generation`]).
     pub fn set_forecast(&self, snapshot: ForecastSnapshot) {
         self.forecast.store(Arc::new(snapshot));
+    }
+
+    /// Installs a successfully produced champion forecast and auto-clears
+    /// `inference_failed`. `model_checksum_failed` remains sticky until
+    /// explicitly cleared by a verified model reload.
+    pub fn publish_forecast(&self, snapshot: ForecastSnapshot) {
+        self.forecast.store(Arc::new(snapshot));
+        self.inference_failed.store(false, Ordering::Release);
     }
 
     /// Atomically (w.r.t. [`Self::snapshot`]) installs a new timetable together
