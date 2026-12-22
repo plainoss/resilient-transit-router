@@ -187,3 +187,45 @@
 5. **Gated Stage 6 stubs for `eu-xml` and `openboards`.**
    - *Rationale:* `openboards` uses `GatedPayload::new_commercial_gated` exclusively (no `OpenPayload` path); both features compile cleanly off by default.
 6. **Note on `Cargo.lock`:** `chrono` uses `features = ["std", "serde"]` (offline cached `0.4.46`); `chrono-tz` (`0.10.4`), `csv` (`1.4.0`), `zip` (`2.6.1`, `deflate` only), and `prost` (`0.13.5`) resolved strictly offline.
+## Stage 2 — routing
+
+**Branch:** `feat/s2-routing` (rebased onto `rtr-timetable` Step 0 API freeze `b58e682`)
+**Crate owned:** `crates/rtr-routing` (plus appended schema docs in `oracles/README.md`)
+
+### Deliverables
+
+| Item | Path(s) | Status |
+| :--- | :--- | :--- |
+| Dense-index `TimetableView` trait + `SyntheticTimetable` | `crates/rtr-routing/src/timetable_view.rs` | Done |
+| Zero-copy `TimetableRtView` adapter for `rtr_timetable::{Timetable, RtOverlay}` (incl. unmatched `ADDED`/`DUPLICATED` trips) | `crates/rtr-routing/src/rtr_timetable_adapter.rs` | Done |
+| Provably admissible backward corridor bound + brute-force baseline | `crates/rtr-routing/src/corridor.rs` | Done |
+| Stochastic-safe profile RAPTOR/McRAPTOR (unscaled `access_sec`, `[min_dep, max_dep]` on first transit leg, `block_id`/coupling stay-seated, `Vec<TransitRunKey>` dedup, K-sweep + RT/static fallback) | `crates/rtr-routing/src/raptor.rs` | Done |
+| Joint MEAT DP + antithetic Student-`t` copula MC (`FactorVec`, continuous `StudentNu`, zero placeholders) | `crates/rtr-routing/src/{copula,meat}.rs` | Done |
+| Typed `ForecastSource` trait (`NoForecastSource` / `InMemoryForecastSource`, explicit `Missing`/`Degraded`) | `crates/rtr-routing/src/forecast.rs` | Done |
+| Deterministic replayable `Xoshiro256**` PRNG + `RngSeedRecord` | `crates/rtr-routing/src/rng.rs` | Done |
+| `HolidayCalendar` (`calendar_ferien_de.json` semantics) | `crates/rtr-routing/src/calendar.rs` | Done |
+| Dedicated `RoutingPool` (`rayon::ThreadPool` isolation) | `crates/rtr-routing/src/pool.rs` | Done |
+| Recorded `nigiri` oracle superset-recall harness + synthetic fixture + schema docs | `crates/rtr-routing/src/oracle.rs`, `tests/fixtures/nigiri_synthetic_recorded.json`, `oracles/README.md` | Done |
+| All 6 plan §7 regression fixtures + placeholder ban guard + adapter E2E + `#[ignore]` real-data hook | `crates/rtr-routing/tests/regression_fixtures.rs` | Done |
+| Randomized brute-force recall proofs (40 seeded graphs, wide & 45m slack) + oracle recall test | `crates/rtr-routing/tests/recall_and_oracle.rs` | Done |
+
+### Engineering Decisions
+
+1. **Profile-aware dominance (`a.dep_sched >= b.dep_sched`) in RAPTOR and backward corridor pruning.**
+   - *Rationale:* In profile queries over `[min_dep, max_dep]` (e.g., `10:00–13:00`), comparing arrival time alone with `ε`-slack caused an earlier hourly train (`ICE 40 @ 10:57 -> 14:07`) to wrongly prune later departures (`ICE 41 @ 11:57 -> 15:07`, `ICE 11 @ 11:50 -> 15:16`). Restricting dominance and backward pruning to `d_dep >= cand_dep_sched` preserves both distinct takt departures and slower-but-safer direct options (`ICE 11`).
+   - *Alternative considered:* Arrival-only dominance with `risk_slack_sec` — rejected after our own `nigiri` oracle harness caught it dropping `ICE 41`/`ICE 11`.
+
+2. **Pure-Rust `Xoshiro256**` seeded via `SplitMix64` (zero extra RNG crate dep) + `RngSeedRecord`.**
+   - *Rationale:* Avoids version drift across cached `rand` 0.8/0.9/0.10 crates and guarantees exact cross-platform replay from `(algo, seed, trials)` recorded in `ReplayManifest`.
+
+3. **Generalized continuous Student-`t` CDF via regularized incomplete beta (`betai`/`betacf`) + Marsaglia-Tsang `chi^2(nu)`.**
+   - *Rationale:* Plan §5.3 promotes `StudentNu` to continuous `f32` (`>= 3.0`, or `0.0` Gaussian sentinel). The legacy integer-only recurrence in `engine/src/rtrp.rs` only handled integer `nu`.
+
+4. **Strict `Option<f64>` quantile fields on `ItineraryMetrics` with no placeholder offsets.**
+   - *Rationale:* Legacy `nigiri_gateway.rs` fabricated placeholder quantile offsets when forecasts were missing. Returning `ForecastAvailability::Missing` / `Degraded(ForecastStale)` with `None` fields eliminates silent degradation; verified by both runtime test and source-tree grep test.
+
+5. **Real-data structural regression and median latency benchmark deferred to `#[ignore]` hook pending `rtr-ingest` GTFS loader.**
+   - *Rationale:* `rtr-ingest` is being built concurrently by `@timetable`. Once merged, `real_data_structural_regression_and_latency_bench` can wire `rtr_ingest::load_gtfs_pair` over `RTR_GTFS_DIR` without changing any `rtr-routing` algorithms.
+
+6. **Zero-copy `TimetableRtView` adapter directly compiled against frozen `rtr_timetable` (`b58e682`).**
+   - *Rationale:* Rebased onto `@timetable`'s frozen API SHA so `rtr-routing` compiles and tests directly against the real `Timetable` and `RtOverlay` types (no feature-gated stub drift), including virtual route injection for unmatched `ADDED`/`DUPLICATED` overlay trips.

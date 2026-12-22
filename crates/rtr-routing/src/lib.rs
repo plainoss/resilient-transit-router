@@ -1,8 +1,58 @@
 #![forbid(unsafe_code)]
-//! RAPTOR/McRAPTOR, admissible backward corridor bounds, stochastic-safe
-//! dominance retention, joint MEAT DP, and Student-t copula Monte Carlo.
-//!
-//! Stage 1 scaffold — full implementation lands in Stage 4.
+//! RAPTOR/McRAPTOR, provably admissible backward corridor bounds,
+//! stochastic-safe dominance retention, joint MEAT DP, and Student-`t` copula
+//! Monte Carlo for Resilient Transit Router v2.
 
+pub mod calendar;
+pub mod copula;
+pub mod corridor;
+pub mod error;
+pub mod forecast;
+pub mod meat;
+pub mod oracle;
+pub mod pool;
+pub mod raptor;
+pub mod rng;
+pub mod rtr_timetable_adapter;
+pub mod timetable_view;
+
+pub use calendar::{CalendarFeatures, HolidayCalendar};
+pub use copula::{
+    credited_live_dep_delay_min, entropic_combine_slices, entropic_combine_two, factor_copula_u,
+    gram_schmidt_coupled_z_leg, norm_cdf, norm_inv_cdf, sample_chi2_nu, sample_delay_from_pmf15,
+    sample_triangular_with, student_t_cdf, walk_triangular_params_with_platform,
+};
+pub use corridor::{
+    BackwardCorridorBound, CorridorConfig, UNREACHABLE_SEC, brute_force_feasible_sequences,
+    compute_backward_corridor_bound,
+};
+pub use error::{Result, RoutingError};
+pub use forecast::{
+    DELAY_BIN_BOUNDS_MIN, DELAY_BIN_UPPER_MIN, ForecastAvailability, ForecastSnapshotMeta,
+    ForecastSource, InMemoryForecastSource, MAX_FORECAST_AGE_SEC, MOLN_MAX_RECOVERY_SEC,
+    MolnParams, NUM_DELAY_BINS, NoForecastSource, StopEventForecast,
+};
+pub use meat::{
+    ItineraryMetrics, LegSummary, ResilientItinerary, RouteResponse, RoutingConfig,
+    evaluate_joint_meat_dp, route_query, route_query_in_pool, score_candidates,
+};
+pub use oracle::{
+    NigiriOracleFixture, NigiriRecordedItinerary, NigiriRecordedLeg, NormalizedTransitLeg,
+    check_superset_recall, load_nigiri_fixture, normalize_nigiri_itinerary,
+    normalize_nigiri_rt_status, normalize_router_itineraries, parse_nigiri_fixture,
+};
+pub use pool::RoutingPool;
+pub use raptor::{
+    CandidateItinerary, CandidateTransitLeg, DEFAULT_K_SWEEP_SCALES, DEFAULT_RISK_SLACK_SEC,
+    RaptorConfig, deduplicate_candidates, discover_candidates, scale_intermediate_transfer_sec,
+};
+pub use rng::{
+    AntitheticTrialRng, DEFAULT_MC_TRIALS, DEFAULT_RNG_ALGO, DeterministicRng, RngSeedRecord,
+};
 pub use rtr_core;
 pub use rtr_timetable;
+pub use rtr_timetable_adapter::TimetableRtView;
+pub use timetable_view::{
+    ClusterAccess, SyntheticStop, SyntheticTimetable, TimetableView, ViewFootpath, ViewStopRt,
+    ViewStopTime, ViewTripMeta, mode_allows_service,
+};

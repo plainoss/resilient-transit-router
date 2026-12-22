@@ -1,0 +1,583 @@
+//! Joint MEAT risk evaluation and Student-`t` copula Monte Carlo rescoring
+//! (salvaged from `engine/src/{meat,montecarlo}.rs`).
+//!
+//! Strictly avoids fabricated placeholder offsets: whenever [`ForecastSource`]
+//! lacks data or reports staleness/degradation, quantile fields remain `None`
+//! and [`ForecastAvailability`] explicitly reports the reason.
+
+use rayon::prelude::*;
+use rtr_core::{
+    EpochSec, FactorVec, QueryRequest, RealtimeState, RiskProfile, RtEpoch, SchedEpoch, StudentNu,
+    TicketMode, TransitRunKey, WalkPace,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::copula::{
+    credited_live_dep_delay_min, entropic_combine_slices, entropic_combine_two, factor_copula_u,
+    sample_chi2_nu, sample_delay_from_pmf15, sample_triangular_with,
+    walk_triangular_params_with_platform,
+};
+use crate::error::Result;
+use crate::forecast::{ForecastAvailability, ForecastSource, StopEventForecast};
+use crate::pool::RoutingPool;
+use crate::raptor::{CandidateItinerary, RaptorConfig, discover_candidates};
+use crate::rng::{AntitheticTrialRng, DEFAULT_MC_TRIALS, DeterministicRng, RngSeedRecord};
+use crate::timetable_view::TimetableView;
+
+/// Configuration for end-to-end routing + MEAT/MC scoring.
+#[derive(Debug, Clone)]
+pub struct RoutingConfig {
+    pub raptor: RaptorConfig,
+    pub rng_seed: u64,
+    pub mc_trials: usize,
+    pub miss_penalty_min: Option<f64>,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            raptor: RaptorConfig::default(),
+            rng_seed: 0x5254_5232_2026_1222,
+            mc_trials: DEFAULT_MC_TRIALS,
+            miss_penalty_min: None,
+        }
+    }
+}
+
+/// Scored transit leg inside a [`ResilientItinerary`].
+///
+/// `sched_*` and `rt_*` remain strictly separate types.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LegSummary {
+    pub trip_idx: u32,
+    pub line_name: String,
+    pub service_class: String,
+    pub is_long_distance: bool,
+    pub from_stop: String,
+    pub from_name: String,
+    pub to_stop: String,
+    pub to_name: String,
+    pub sched_dep: SchedEpoch,
+    pub sched_arr: SchedEpoch,
+    pub rt_dep: Option<RtEpoch>,
+    pub rt_arr: Option<RtEpoch>,
+    pub dep_delay_sec: Option<i32>,
+    pub arr_delay_sec: Option<i32>,
+    pub rt_state: RealtimeState,
+    pub track_changed: bool,
+    pub is_stay_seated_from_prev: bool,
+    pub transfer_walk_before_sec: u32,
+    pub has_forecast: bool,
+    pub p_cancel: Option<f64>,
+    pub p_delay_gt5: Option<f64>,
+    pub p_delay_gt15: Option<f64>,
+    pub expected_delay_min: Option<f64>,
+}
+
+/// Scored Monte Carlo metrics. Every probabilistic quantile field is `Option`
+/// so missing forecasts never silently emit fabricated numbers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItineraryMetrics {
+    pub has_forecast: bool,
+    pub expected_arr_min: Option<f64>,
+    pub expected_duration_min: Option<f64>,
+    pub p10_duration_min: Option<f64>,
+    pub p50_duration_min: Option<f64>,
+    pub p80_duration_min: Option<f64>,
+    pub p90_duration_min: Option<f64>,
+    pub p95_duration_min: Option<f64>,
+    pub cvar90_duration_min: Option<f64>,
+    pub entropic_score_min: Option<f64>,
+    pub prob_no_missed_transfer: Option<f64>,
+    pub prob_origin_cancel: Option<f64>,
+    pub prob_on_time_10m: Option<f64>,
+    pub prob_on_time_15m: Option<f64>,
+    pub prob_zugbindung_lifted_20m: Option<f64>,
+    pub prob_fahrgastrechte_60m: Option<f64>,
+}
+
+/// Final scored itinerary exposing first/last NON-footpath leg timestamps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResilientItinerary {
+    pub id: String,
+    pub dep_sched: SchedEpoch,
+    pub arr_sched: SchedEpoch,
+    pub dep_rt: Option<RtEpoch>,
+    pub arr_rt: Option<RtEpoch>,
+    /// Scheduled departure in whole epoch minutes (first transit leg).
+    pub dep_min: i64,
+    /// Scheduled arrival in whole epoch minutes (last transit leg).
+    pub arr_min: i64,
+    /// Scheduled duration in minutes (`last.sched_arr - first.sched_dep`).
+    pub scheduled_duration_min: f64,
+    /// Unscaled origin/destination cluster access seconds (never mutates `dep_min`).
+    pub origin_access_sec: u32,
+    pub dest_access_sec: u32,
+    pub transfers: u8,
+    pub from_static_pass: bool,
+    pub transit_keys: Vec<TransitRunKey>,
+    pub legs: Vec<LegSummary>,
+    pub metrics: ItineraryMetrics,
+    pub risk_upper_bound: i64,
+}
+
+/// End-to-end routing response returned by `rtr-routing`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteResponse {
+    pub origin: String,
+    pub destination: String,
+    pub mode: TicketMode,
+    pub walk_pace: WalkPace,
+    pub risk_profile: RiskProfile,
+    pub theta: f32,
+    pub forecast_availability: ForecastAvailability,
+    pub rng_record: RngSeedRecord,
+    pub itineraries: Vec<ResilientItinerary>,
+    pub best_tradeoff_id: Option<String>,
+    pub best_reliable_id: Option<String>,
+    pub best_mean_id: Option<String>,
+    pub best_cvar90_id: Option<String>,
+    pub best_p90_id: Option<String>,
+}
+
+/// Deterministic itinerary ID derived from `Vec<TransitRunKey>` (independent
+/// of wall-clock or restart time).
+fn deterministic_itinerary_id(keys: &[TransitRunKey]) -> String {
+    let mut parts = String::new();
+    for k in keys {
+        parts.push_str(k.journey_uid().as_str());
+        parts.push(':');
+        parts.push_str(k.board_stop().as_str());
+        parts.push('>');
+        parts.push_str(k.alight_stop().as_str());
+        parts.push('@');
+        parts.push_str(&k.sched_dep().get().to_string());
+        parts.push('|');
+    }
+    let hex = rtr_core::sha256_hex(parts.as_bytes());
+    format!("it_{}", hex.get(0..12).unwrap_or("000000000000"))
+}
+
+#[inline]
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let clamped = p.clamp(0.0, 1.0);
+    let idx = ((sorted.len() - 1) as f64 * clamped).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Computes the exact joint MEAT backward entropic value across a chain of
+/// `(survival_prob, delay_min, miss_penalty_min)` segments (plan §5.2 item 6).
+pub fn evaluate_joint_meat_dp(
+    base_duration_min: f64,
+    leg_expected_delays_min: &[f64],
+    transfer_catch_probs: &[f64],
+    miss_penalty_min: f64,
+    theta: f64,
+) -> f64 {
+    let mut acc = base_duration_min;
+    let n = leg_expected_delays_min.len();
+    for i in (0..n).rev() {
+        let d = leg_expected_delays_min[i].max(0.0);
+        let stage_val = acc + d;
+        if i < transfer_catch_probs.len() {
+            let p_catch = transfer_catch_probs[i].clamp(0.0, 1.0);
+            let missed_val = stage_val + miss_penalty_min.max(0.0);
+            acc = entropic_combine_two(p_catch, stage_val, 1.0 - p_catch, missed_val, theta);
+        } else {
+            acc = stage_val;
+        }
+    }
+    acc
+}
+
+/// Derives a stable per-itinerary RNG seed from the global seed and itinerary
+/// ID so parallel scoring with `rayon` is 100% deterministic regardless of
+/// thread scheduling order.
+fn derive_itinerary_seed(global_seed: u64, itin_id: &str) -> u64 {
+    let digest = rtr_core::sha256_bytes(format!("{global_seed}:{itin_id}").as_bytes());
+    let mut bytes = [0u8; 8];
+    if let Some(src) = digest.get(0..8) {
+        bytes.copy_from_slice(src);
+    }
+    u64::from_le_bytes(bytes)
+}
+
+/// Runs antithetic Student-`t` copula Monte Carlo over one candidate itinerary.
+/// Returns `ItineraryMetrics::default()` (`has_forecast = false`, all quantiles
+/// `None`) when no forecast is attached to any leg.
+fn rescore_candidate(
+    cand: &CandidateItinerary,
+    leg_forecasts: &[Option<&StopEventForecast>],
+    copula_nu: StudentNu,
+    req: &QueryRequest,
+    miss_penalty_min: f64,
+    itin_seed: u64,
+    trials: usize,
+) -> ItineraryMetrics {
+    let any_forecast = leg_forecasts.iter().any(Option::is_some);
+    if !any_forecast {
+        return ItineraryMetrics::default();
+    }
+
+    let n_trials = trials.max(2);
+    let pairs = n_trials.div_ceil(2);
+    let mut rng = DeterministicRng::from_seed(itin_seed);
+    let mut normals = Vec::with_capacity(FactorVec::DIM + cand.legs.len() * 2);
+    let mut uniforms = Vec::with_capacity(cand.legs.len() * 2);
+
+    let theta = f64::from(req.theta.max(0.0));
+    let dep0_min = cand.dep_sched.get() as f64 / 60.0;
+    let sched_dur_min = ((cand.arr_sched.get() - cand.dep_sched.get()) as f64 / 60.0).max(0.0);
+
+    let mut dur_samples = Vec::with_capacity(pairs * 2);
+    let mut prob_samples = Vec::with_capacity(pairs * 2);
+    let mut origin_cancels = 0usize;
+    let mut missed_transfer_trials = 0usize;
+    let mut on_time_10 = 0usize;
+    let mut on_time_15 = 0usize;
+    let mut zug_lift_20 = 0usize;
+    let mut fgr_60 = 0usize;
+
+    let mut last_chi2_w = 1.0f64;
+
+    for pair_idx in 0..pairs {
+        for sub in 0..2 {
+            let is_anti = sub == 1;
+            let mut trng = AntitheticTrialRng::new(&mut rng, is_anti, &mut normals, &mut uniforms);
+
+            // Macro latent factors shared across all legs in this trial.
+            let mut z_macro = [0.0f64; FactorVec::DIM];
+            for zm in &mut z_macro {
+                *zm = trng.gen_std_normal();
+            }
+
+            // Shared Student-t scale factor (exact chi^2 draw for continuous nu >= 3.0).
+            let t_scale = if !copula_nu.is_gaussian() {
+                if !is_anti {
+                    last_chi2_w = sample_chi2_nu(trng.rng, copula_nu);
+                }
+                (f64::from(copula_nu.get()) / last_chi2_w.max(1e-12)).sqrt()
+            } else {
+                1.0
+            };
+
+            let mut cur_arr_min = dep0_min;
+            let mut trial_canceled = false;
+            let mut trial_missed = false;
+            let mut miss_extra_penalty = 0.0f64;
+
+            for (i, leg) in cand.legs.iter().enumerate() {
+                let leg_sched_dep_min = leg.sched_dep.get() as f64 / 60.0;
+                let leg_sched_arr_min = leg.sched_arr.get() as f64 / 60.0;
+                let live_dep_delay_min = leg
+                    .dep_delay_sec
+                    .map(|s| credited_live_dep_delay_min((s as f64 / 60.0).round() as i32))
+                    .unwrap_or(0.0);
+
+                // Check intermediate transfer feasibility against previous arrival.
+                if i > 0 && !leg.is_stay_seated_from_prev {
+                    let base_walk_min = f64::from(leg.transfer_walk_before_sec) / 60.0;
+                    let (w_min, w_mode, w_max) = walk_triangular_params_with_platform(
+                        base_walk_min.max(1.0),
+                        (base_walk_min * 0.7).max(1.5),
+                        false,
+                        req.walk_pace,
+                        false,
+                        false,
+                        None,
+                    );
+                    let walk = sample_triangular_with(|| trng.gen_u(), w_min, w_mode, w_max);
+                    let eff_dep_min = leg_sched_dep_min + live_dep_delay_min;
+                    if cur_arr_min + walk > eff_dep_min {
+                        trial_missed = true;
+                        miss_extra_penalty += miss_penalty_min.max(15.0);
+                    }
+                }
+
+                // Sample survival and arrival delay via 16-factor Student-t copula.
+                let eps_e = trng.gen_std_normal();
+                let delay_min = if let Some(fc) = leg_forecasts.get(i).copied().flatten() {
+                    let u = factor_copula_u(
+                        &fc.factor_vec,
+                        fc.idio_sd,
+                        &z_macro,
+                        eps_e,
+                        1.0,
+                        t_scale,
+                        copula_nu,
+                    );
+                    let surv = (1.0 - fc.p_cancel.clamp(0.0, 1.0)).max(1e-9);
+                    if u >= surv {
+                        if i == 0 {
+                            trial_canceled = true;
+                        } else {
+                            trial_missed = true;
+                        }
+                        miss_extra_penalty += miss_penalty_min.max(30.0);
+                        fc.p95_delay_min.max(30.0)
+                    } else {
+                        let u_cond = (u / surv).clamp(0.0, 1.0 - 1e-12);
+                        if let Some(moln) = fc.moln {
+                            moln.sample_from_u_cond(u_cond, -15.0)
+                        } else {
+                            sample_delay_from_pmf15(&fc.pmf15, u_cond)
+                        }
+                    }
+                } else {
+                    // No forecast on this specific leg: use observed RT delay if any, else 0.
+                    leg.arr_delay_sec
+                        .map(|s| f64::from(s) / 60.0)
+                        .unwrap_or(0.0)
+                };
+
+                let rt_floor_arr = leg
+                    .rt_arr
+                    .map(|r| r.get() as f64 / 60.0)
+                    .unwrap_or(leg_sched_arr_min);
+                cur_arr_min =
+                    (leg_sched_arr_min + delay_min).max(rt_floor_arr.min(leg_sched_arr_min - 15.0));
+            }
+
+            let total_dur = (cur_arr_min - dep0_min + miss_extra_penalty).max(0.0);
+            let sched_delay = total_dur - sched_dur_min;
+
+            if trial_canceled {
+                origin_cancels += 1;
+            }
+            if trial_missed {
+                missed_transfer_trials += 1;
+            }
+            if sched_delay <= 10.0 && !trial_canceled {
+                on_time_10 += 1;
+            }
+            if sched_delay <= 15.0 && !trial_canceled {
+                on_time_15 += 1;
+            }
+            if sched_delay >= 20.0 || (req.mode == TicketMode::Sparpreis && trial_missed) {
+                zug_lift_20 += 1;
+            }
+            if sched_delay >= 60.0 {
+                fgr_60 += 1;
+            }
+
+            let _ = pair_idx;
+            dur_samples.push(total_dur);
+            prob_samples.push(1.0);
+        }
+    }
+
+    let total_n = dur_samples.len().max(1) as f64;
+    let mean_dur: f64 = dur_samples.iter().sum::<f64>() / total_n;
+    let entropic = entropic_combine_slices(&prob_samples, &dur_samples, theta);
+    dur_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    let p10 = percentile_sorted(&dur_samples, 0.10);
+    let p50 = percentile_sorted(&dur_samples, 0.50);
+    let p80 = percentile_sorted(&dur_samples, 0.80);
+    let p90 = percentile_sorted(&dur_samples, 0.90);
+    let p95 = percentile_sorted(&dur_samples, 0.95);
+
+    let tail_start =
+        ((dur_samples.len() as f64 * 0.90).floor() as usize).min(dur_samples.len() - 1);
+    let tail = &dur_samples[tail_start..];
+    let cvar90 = if tail.is_empty() {
+        p90
+    } else {
+        tail.iter().sum::<f64>() / (tail.len() as f64)
+    };
+
+    ItineraryMetrics {
+        has_forecast: true,
+        expected_arr_min: Some(dep0_min + mean_dur),
+        expected_duration_min: Some(mean_dur),
+        p10_duration_min: Some(p10),
+        p50_duration_min: Some(p50),
+        p80_duration_min: Some(p80),
+        p90_duration_min: Some(p90),
+        p95_duration_min: Some(p95),
+        cvar90_duration_min: Some(cvar90),
+        entropic_score_min: Some(entropic),
+        prob_no_missed_transfer: Some(1.0 - (missed_transfer_trials as f64 / total_n)),
+        prob_origin_cancel: Some(origin_cancels as f64 / total_n),
+        prob_on_time_10m: Some(on_time_10 as f64 / total_n),
+        prob_on_time_15m: Some(on_time_15 as f64 / total_n),
+        prob_zugbindung_lifted_20m: Some(zug_lift_20 as f64 / total_n),
+        prob_fahrgastrechte_60m: Some(fgr_60 as f64 / total_n),
+    }
+}
+
+/// Scores already-discovered [`CandidateItinerary`] values with joint MEAT /
+/// Student-`t` copula Monte Carlo without mutating any global or clock state.
+pub fn score_candidates<F: ForecastSource>(
+    candidates: Vec<CandidateItinerary>,
+    forecast: &F,
+    req: &QueryRequest,
+    wall_clock_now: EpochSec,
+    config: &RoutingConfig,
+) -> RouteResponse {
+    let meta = forecast.meta();
+    let availability = meta.effective_availability(wall_clock_now);
+    let miss_pen = config
+        .miss_penalty_min
+        .unwrap_or_else(|| f64::from(req.risk.default_miss_penalty_min()));
+    let rng_record = RngSeedRecord::new(config.rng_seed, config.mc_trials);
+
+    let itineraries: Vec<ResilientItinerary> = candidates
+        .into_par_iter()
+        .map(|cand| {
+            let id = deterministic_itinerary_id(&cand.transit_keys);
+            let leg_forecasts: Vec<Option<&StopEventForecast>> = if availability.is_available() {
+                cand.legs
+                    .iter()
+                    .map(|l| forecast.event_forecast(l.run_key.journey_uid(), l.alight_seq))
+                    .collect()
+            } else {
+                vec![None; cand.legs.len()]
+            };
+
+            let metrics = if availability.is_available() {
+                let itin_seed = derive_itinerary_seed(config.rng_seed, &id);
+                rescore_candidate(
+                    &cand,
+                    &leg_forecasts,
+                    meta.copula_nu,
+                    req,
+                    miss_pen,
+                    itin_seed,
+                    config.mc_trials,
+                )
+            } else {
+                ItineraryMetrics::default()
+            };
+
+            let legs: Vec<LegSummary> = cand
+                .legs
+                .iter()
+                .zip(leg_forecasts.iter())
+                .map(|(l, fc)| LegSummary {
+                    trip_idx: l.trip_idx,
+                    line_name: l.line_name.clone(),
+                    service_class: l.service_class.clone(),
+                    is_long_distance: l.is_long_distance,
+                    from_stop: l.board_stop.to_string(),
+                    from_name: l.board_stop_name.clone(),
+                    to_stop: l.alight_stop.to_string(),
+                    to_name: l.alight_stop_name.clone(),
+                    sched_dep: l.sched_dep,
+                    sched_arr: l.sched_arr,
+                    rt_dep: l.rt_dep,
+                    rt_arr: l.rt_arr,
+                    dep_delay_sec: l.dep_delay_sec,
+                    arr_delay_sec: l.arr_delay_sec,
+                    rt_state: l.rt_state,
+                    track_changed: l.track_changed,
+                    is_stay_seated_from_prev: l.is_stay_seated_from_prev,
+                    transfer_walk_before_sec: l.transfer_walk_before_sec,
+                    has_forecast: fc.is_some(),
+                    p_cancel: fc.map(|f| f.p_cancel),
+                    p_delay_gt5: fc.map(|f| f.p_gt5),
+                    p_delay_gt15: fc.map(|f| f.p_gt15),
+                    expected_delay_min: fc.map(|f| f.expected_delay_min),
+                })
+                .collect();
+
+            let dep_min = cand.dep_min();
+            let arr_min = cand.arr_min();
+            let scheduled_duration_min =
+                ((cand.arr_sched.get() - cand.dep_sched.get()) as f64 / 60.0).max(0.0);
+
+            ResilientItinerary {
+                id,
+                dep_sched: cand.dep_sched,
+                arr_sched: cand.arr_sched,
+                dep_rt: cand.dep_rt,
+                arr_rt: cand.arr_rt,
+                dep_min,
+                arr_min,
+                scheduled_duration_min,
+                origin_access_sec: cand.origin_access_sec,
+                dest_access_sec: cand.dest_access_sec,
+                transfers: cand.transfers,
+                from_static_pass: cand.from_static_pass,
+                transit_keys: cand.transit_keys,
+                legs,
+                metrics,
+                risk_upper_bound: cand.risk_upper_bound,
+            }
+        })
+        .collect();
+
+    let best_tradeoff_id = pick_best(&itineraries, |it| it.metrics.entropic_score_min);
+    let best_mean_id = pick_best(&itineraries, |it| it.metrics.expected_duration_min);
+    let best_cvar90_id = pick_best(&itineraries, |it| it.metrics.cvar90_duration_min);
+    let best_p90_id = pick_best(&itineraries, |it| it.metrics.p90_duration_min);
+    let best_reliable_id = pick_best(&itineraries, |it| it.metrics.prob_on_time_15m.map(|p| -p));
+
+    RouteResponse {
+        origin: req.origin.to_string(),
+        destination: req.destination.to_string(),
+        mode: req.mode,
+        walk_pace: req.walk_pace,
+        risk_profile: req.risk,
+        theta: req.theta,
+        forecast_availability: availability,
+        rng_record,
+        itineraries,
+        best_tradeoff_id,
+        best_reliable_id,
+        best_mean_id,
+        best_cvar90_id,
+        best_p90_id,
+    }
+}
+
+fn pick_best<G: Fn(&ResilientItinerary) -> Option<f64>>(
+    itins: &[ResilientItinerary],
+    key: G,
+) -> Option<String> {
+    itins
+        .iter()
+        .filter_map(|it| key(it).map(|v| (v, it.id.as_str())))
+        .min_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(b.1))
+        })
+        .map(|(_, id)| id.to_string())
+}
+
+/// Executes an end-to-end routing query strictly on `view` + `forecast` + `req`.
+///
+/// Pure function of its inputs: completely invariant to ambient wall-clock or
+/// process restart time (plan §7 fixture 6).
+pub fn route_query<T: TimetableView, F: ForecastSource>(
+    view: &T,
+    forecast: &F,
+    req: &QueryRequest,
+    wall_clock_now: EpochSec,
+    config: &RoutingConfig,
+) -> Result<RouteResponse> {
+    let candidates = discover_candidates(view, forecast, req, &config.raptor)?;
+    Ok(score_candidates(
+        candidates,
+        forecast,
+        req,
+        wall_clock_now,
+        config,
+    ))
+}
+
+/// Executes [`route_query`] inside an isolated [`RoutingPool`].
+pub fn route_query_in_pool<T: TimetableView, F: ForecastSource>(
+    pool: &RoutingPool,
+    view: &T,
+    forecast: &F,
+    req: &QueryRequest,
+    wall_clock_now: EpochSec,
+    config: &RoutingConfig,
+) -> Result<RouteResponse> {
+    pool.install(|| route_query(view, forecast, req, wall_clock_now, config))
+}

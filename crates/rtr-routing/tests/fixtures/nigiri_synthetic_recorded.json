@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "oracle_commit": "6606beada78f4ab8d69c6987002aaa59da9566aa",
+  "origin_cluster": "e1:2or8",
+  "dest_cluster": "e1:11vv",
+  "min_dep_utc": 1766397600,
+  "max_dep_utc": 1766408400,
+  "mode": "flex",
+  "itineraries": [
+    {
+      "label": "ICE 40 direct with leading/trailing intra-station walk and NO_DATA",
+      "legs": [
+        {
+          "mode": "WALK",
+          "line": "",
+          "from_stop": "2or8",
+          "to_stop": "2or8_pl4",
+          "sched_dep_utc": 1766400720,
+          "sched_arr_utc": 1766401020
+        },
+        {
+          "mode": "TRANSIT",
+          "line": "ICE 40",
+          "from_stop": "2or8_pl4",
+          "to_stop": "11vv_pl18",
+          "sched_dep_utc": 1766401020,
+          "sched_arr_utc": 1766412420,
+          "rt_status": "NO_DATA",
+          "track_changed": false
+        },
+        {
+          "mode": "FOOTPATH",
+          "line": "",
+          "from_stop": "11vv_pl18",
+          "to_stop": "11vv",
+          "sched_dep_utc": 1766412420,
+          "sched_arr_utc": 1766412600
+        }
+      ]
+    },
+    {
+      "label": "ICE 41 fast direct with track_changed quirk",
+      "legs": [
+        {
+          "mode": "TRANSIT",
+          "line": "ICE 41",
+          "from_stop": "2or8_pl7",
+          "to_stop": "11vv_pl20",
+          "sched_dep_utc": 1766404620,
+          "sched_arr_utc": 1766416020,
+          "rt_status": "SCHEDULED",
+          "track_changed": true
+        }
+      ]
+    }
+  ]
+}

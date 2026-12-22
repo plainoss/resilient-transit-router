@@ -1,0 +1,556 @@
+//! Dense-index [`TimetableView`] trait decoupling `rtr-routing` algorithms from
+//! concrete timetable storage, plus an in-crate [`SyntheticTimetable`] builder
+//! for deterministic unit tests, regression fixtures, and recall proofs.
+
+use std::collections::HashMap;
+
+use rtr_core::{
+    ClusterEpoch, ClusterId, JourneyUidV2, LevelTag, OperatorUid, RealtimeState, RtEpoch,
+    SchedEpoch, StopId, TicketMode,
+};
+use serde::{Deserialize, Serialize};
+
+/// Origin/destination cluster member platform with UNSCALED `access_sec`.
+///
+/// Same-level platforms default to `0` s; explicit inter-level/elevator edges
+/// preserve their exact duration and are NEVER scaled by K-sweep
+/// `transfer_time_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ClusterAccess {
+    pub stop: u32,
+    pub access_sec: u32,
+    pub level: LevelTag,
+    pub step_free: bool,
+}
+
+/// Directed transitively-closed footpath edge (never carries RT data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ViewFootpath {
+    pub to_stop: u32,
+    pub walk_sec: u32,
+    pub is_inter_level: bool,
+    pub step_free: bool,
+}
+
+/// Immutable scheduled event metadata for one `(trip, stop_pos)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewStopTime {
+    pub stop: u32,
+    pub seq: u32,
+    pub sched_arr: SchedEpoch,
+    pub sched_dep: SchedEpoch,
+    pub pickup: bool,
+    pub drop_off: bool,
+}
+
+/// Separate realtime overlay view for one `(trip, stop_pos)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewStopRt {
+    pub state: RealtimeState,
+    pub arr_delay_sec: Option<i32>,
+    pub dep_delay_sec: Option<i32>,
+    pub track_changed: bool,
+}
+
+impl ViewStopRt {
+    pub const NO_DATA: Self = Self {
+        state: RealtimeState::NoData,
+        arr_delay_sec: None,
+        dep_delay_sec: None,
+        track_changed: false,
+    };
+
+    #[inline]
+    pub fn rt_arr(self, sched: SchedEpoch) -> Option<RtEpoch> {
+        let d = self.arr_delay_sec.or(self.dep_delay_sec)?;
+        sched.apply_delay_sec(d)
+    }
+
+    #[inline]
+    pub fn rt_dep(self, sched: SchedEpoch) -> Option<RtEpoch> {
+        let d = self.dep_delay_sec.or(self.arr_delay_sec)?;
+        sched.apply_delay_sec(d)
+    }
+
+    #[inline]
+    pub const fn is_unavailable(self) -> bool {
+        self.state.is_unavailable()
+    }
+}
+
+/// Static route/trip metadata required by RAPTOR, mode masking, and dedup.
+#[derive(Debug, Clone)]
+pub struct ViewTripMeta {
+    pub trip_idx: u32,
+    pub line_name: String,
+    pub service_class: String,
+    pub is_long_distance: bool,
+    pub operator_uid: OperatorUid,
+    pub journey_uid: JourneyUidV2,
+    pub is_added_or_duplicated: bool,
+    pub stay_seated_next: Option<u32>,
+    pub block_id: Option<String>,
+    pub coupling_peers: Vec<u32>,
+}
+
+/// Check whether a service matches [`TicketMode`]'s allowed class mask.
+#[inline]
+pub fn mode_allows_service(mode: TicketMode, is_long_distance: bool) -> bool {
+    match mode {
+        TicketMode::Regional => !is_long_distance,
+        TicketMode::Flex | TicketMode::Sparpreis => true,
+    }
+}
+
+/// Abstract dense-index timetable + realtime overlay view consumed by
+/// `rtr-routing`.
+pub trait TimetableView: Sync {
+    fn n_stops(&self) -> usize;
+    fn n_routes(&self) -> usize;
+    fn n_trips(&self) -> usize;
+
+    fn stop_id(&self, stop: u32) -> Option<&StopId>;
+    fn stop_name(&self, stop: u32) -> &str;
+    fn stop_level(&self, stop: u32) -> LevelTag;
+    fn cluster_of_stop(&self, stop: u32) -> Option<&ClusterId>;
+
+    /// Expands a cluster ID to ALL served child platform stops with UNSCALED
+    /// `access_sec` (`0` on same level; explicit inter-level/elevator seconds
+    /// when a platform sits on a different level from the cluster anchor).
+    fn cluster_access_stops(&self, cluster: &ClusterId) -> Vec<ClusterAccess>;
+
+    /// Returns `(route_idx, stop_pos)` pairs calling at `stop`.
+    fn routes_at_stop(&self, stop: u32) -> Vec<(u32, u32)>;
+
+    /// Ordered stop indices along `route`.
+    fn route_stops(&self, route: u32) -> Vec<u32>;
+
+    /// Ordered trip indices along `route`.
+    fn route_trips(&self, route: u32) -> Vec<u32>;
+
+    /// Scheduled stop-event sequence along `trip`.
+    fn trip_stop_times(&self, trip: u32) -> Vec<ViewStopTime>;
+
+    /// Realtime overlay state/delays for `(trip, pos)`.
+    fn trip_stop_rt(&self, trip: u32, pos: usize) -> ViewStopRt;
+
+    /// Trip-level realtime state (`Added`, `Duplicated`, `Cancelled`, ...).
+    fn trip_state(&self, trip: u32) -> RealtimeState;
+
+    /// Static + identity metadata for `trip`.
+    fn trip_meta(&self, trip: u32) -> Option<ViewTripMeta>;
+
+    /// Transitively closed directed footpaths leaving `stop`.
+    fn footpaths_from(&self, stop: u32) -> Vec<ViewFootpath>;
+
+    /// Base hub/cluster minimum change time (seconds) for an intermediate transfer
+    /// between `from_stop` and `to_stop` (before `WalkPace` / K-sweep scaling).
+    fn base_transfer_sec(&self, from_stop: u32, to_stop: u32) -> u32;
+
+    /// Global minimum possible transfer penalty (seconds) across all
+    /// `TransferPolicy` overrides (used by the admissible backward bound).
+    fn min_policy_transfer_sec(&self) -> u32;
+
+    /// Optional stay-seated continuation trip index (`block_id`).
+    fn stay_seated_next(&self, trip: u32) -> Option<u32>;
+
+    /// Optional wing-train split/join peer trip indices at `at_stop`.
+    fn coupling_peers_at(&self, trip: u32, at_stop: u32) -> Vec<u32>;
+
+    /// Optional track label at `(trip, pos)` for display / oracle normalization.
+    fn track_at(&self, _trip: u32, _pos: usize) -> Option<String> {
+        None
+    }
+}
+
+/// Deterministic in-crate synthetic timetable implementing [`TimetableView`].
+#[derive(Debug, Clone)]
+pub struct SyntheticTimetable {
+    stops: Vec<SyntheticStop>,
+    clusters: HashMap<ClusterId, Vec<ClusterAccess>>,
+    routes: Vec<SyntheticRoute>,
+    stop_routes: Vec<Vec<(u32, u32)>>,
+    trips: Vec<SyntheticTrip>,
+    footpaths: Vec<Vec<ViewFootpath>>,
+    couplings: HashMap<(u32, u32), Vec<u32>>,
+    same_stop_sec: u32,
+    same_cluster_sec: u32,
+    cluster_overrides: HashMap<ClusterId, u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyntheticStop {
+    pub id: StopId,
+    pub name: String,
+    pub cluster: ClusterId,
+    pub level: LevelTag,
+    pub access_sec: u32,
+    pub step_free: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyntheticRoute {
+    pub stops: Vec<u32>,
+    pub trips: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyntheticTrip {
+    pub meta: ViewTripMeta,
+    pub stop_times: Vec<ViewStopTime>,
+    pub stop_rt: Vec<ViewStopRt>,
+    pub state: RealtimeState,
+}
+
+impl Default for SyntheticTimetable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyntheticTimetable {
+    pub fn new() -> Self {
+        Self {
+            stops: Vec::new(),
+            clusters: HashMap::new(),
+            routes: Vec::new(),
+            stop_routes: Vec::new(),
+            trips: Vec::new(),
+            footpaths: Vec::new(),
+            couplings: HashMap::new(),
+            same_stop_sec: 120,
+            same_cluster_sec: 300,
+            cluster_overrides: HashMap::new(),
+        }
+    }
+
+    pub fn with_policy(mut self, same_stop_sec: u32, same_cluster_sec: u32) -> Self {
+        self.same_stop_sec = same_stop_sec;
+        self.same_cluster_sec = same_cluster_sec;
+        self
+    }
+
+    pub fn set_cluster_override(&mut self, cluster: ClusterId, sec: u32) {
+        self.cluster_overrides.insert(cluster, sec);
+    }
+
+    pub fn add_stop(
+        &mut self,
+        id: StopId,
+        name: impl Into<String>,
+        cluster: ClusterId,
+        level: LevelTag,
+        access_sec: u32,
+        step_free: bool,
+    ) -> u32 {
+        let idx = self.stops.len() as u32;
+        self.stops.push(SyntheticStop {
+            id,
+            name: name.into(),
+            cluster: cluster.clone(),
+            level,
+            access_sec,
+            step_free,
+        });
+        self.clusters
+            .entry(cluster)
+            .or_default()
+            .push(ClusterAccess {
+                stop: idx,
+                access_sec,
+                level,
+                step_free,
+            });
+        self.stop_routes.push(Vec::new());
+        self.footpaths.push(Vec::new());
+        idx
+    }
+
+    pub fn add_footpath(
+        &mut self,
+        from: u32,
+        to: u32,
+        walk_sec: u32,
+        is_inter_level: bool,
+        step_free: bool,
+    ) {
+        if let Some(list) = self.footpaths.get_mut(from as usize) {
+            list.push(ViewFootpath {
+                to_stop: to,
+                walk_sec,
+                is_inter_level,
+                step_free,
+            });
+        }
+    }
+
+    /// Computes Floyd-Warshall-like transitive footpath closure so per-hub
+    /// overrides breaking triangle inequality are fully resolved.
+    pub fn close_footpaths(&mut self) {
+        let n = self.stops.len();
+        let mut dist: Vec<Vec<Option<ViewFootpath>>> = vec![vec![None; n]; n];
+        for (u, edges) in self.footpaths.iter().enumerate() {
+            for &e in edges {
+                let v = e.to_stop as usize;
+                if u == v || v >= n {
+                    continue;
+                }
+                let replace = dist[u][v].is_none_or(|cur| e.walk_sec < cur.walk_sec);
+                if replace {
+                    dist[u][v] = Some(e);
+                }
+            }
+        }
+        for k in 0..n {
+            for i in 0..n {
+                let Some(ik) = dist[i][k] else {
+                    continue;
+                };
+                for j in 0..n {
+                    if i == j {
+                        continue;
+                    }
+                    let Some(kj) = dist[k][j] else {
+                        continue;
+                    };
+                    let cand_sec = ik.walk_sec.saturating_add(kj.walk_sec);
+                    let replace = dist[i][j].is_none_or(|cur| cand_sec < cur.walk_sec);
+                    if replace {
+                        dist[i][j] = Some(ViewFootpath {
+                            to_stop: j as u32,
+                            walk_sec: cand_sec,
+                            is_inter_level: ik.is_inter_level || kj.is_inter_level,
+                            step_free: ik.step_free && kj.step_free,
+                        });
+                    }
+                }
+            }
+        }
+        for (u, row) in dist.into_iter().enumerate() {
+            self.footpaths[u] = row.into_iter().flatten().collect();
+        }
+    }
+
+    pub fn add_route_with_trip(
+        &mut self,
+        meta_without_idx: ViewTripMeta,
+        stop_times: Vec<ViewStopTime>,
+        stop_rt: Vec<ViewStopRt>,
+        state: RealtimeState,
+    ) -> (u32, u32) {
+        let trip_idx = self.trips.len() as u32;
+        let route_stops: Vec<u32> = stop_times.iter().map(|st| st.stop).collect();
+        let route_idx = self.routes.len() as u32;
+        for (pos, &s) in route_stops.iter().enumerate() {
+            if let Some(sr) = self.stop_routes.get_mut(s as usize) {
+                sr.push((route_idx, pos as u32));
+            }
+        }
+        let mut meta = meta_without_idx;
+        meta.trip_idx = trip_idx;
+        self.routes.push(SyntheticRoute {
+            stops: route_stops,
+            trips: vec![trip_idx],
+        });
+        let padded_rt = if stop_rt.len() == stop_times.len() {
+            stop_rt
+        } else {
+            vec![ViewStopRt::NO_DATA; stop_times.len()]
+        };
+        self.trips.push(SyntheticTrip {
+            meta,
+            stop_times,
+            stop_rt: padded_rt,
+            state,
+        });
+        (route_idx, trip_idx)
+    }
+
+    pub fn set_stay_seated(&mut self, from_trip: u32, to_trip: u32) {
+        if let Some(t) = self.trips.get_mut(from_trip as usize) {
+            t.meta.stay_seated_next = Some(to_trip);
+        }
+    }
+
+    pub fn add_coupling(&mut self, at_stop: u32, trip_a: u32, trip_b: u32) {
+        self.couplings
+            .entry((trip_a, at_stop))
+            .or_default()
+            .push(trip_b);
+        self.couplings
+            .entry((trip_b, at_stop))
+            .or_default()
+            .push(trip_a);
+    }
+
+    pub fn make_trip_meta(
+        line_name: &str,
+        service_class: &str,
+        is_long_distance: bool,
+        operator_uid: OperatorUid,
+        journey_uid: JourneyUidV2,
+        is_added_or_duplicated: bool,
+    ) -> ViewTripMeta {
+        ViewTripMeta {
+            trip_idx: 0,
+            line_name: line_name.to_string(),
+            service_class: service_class.to_string(),
+            is_long_distance,
+            operator_uid,
+            journey_uid,
+            is_added_or_duplicated,
+            stay_seated_next: None,
+            block_id: None,
+            coupling_peers: Vec::new(),
+        }
+    }
+
+    /// Helper creating a deterministic synthetic `ClusterId` at epoch 1.
+    pub fn cluster(anchor: &str) -> crate::error::Result<ClusterId> {
+        let sid = StopId::new(anchor)?;
+        Ok(ClusterId::new(ClusterEpoch(1), sid))
+    }
+}
+
+impl TimetableView for SyntheticTimetable {
+    fn n_stops(&self) -> usize {
+        self.stops.len()
+    }
+
+    fn n_routes(&self) -> usize {
+        self.routes.len()
+    }
+
+    fn n_trips(&self) -> usize {
+        self.trips.len()
+    }
+
+    fn stop_id(&self, stop: u32) -> Option<&StopId> {
+        self.stops.get(stop as usize).map(|s| &s.id)
+    }
+
+    fn stop_name(&self, stop: u32) -> &str {
+        self.stops
+            .get(stop as usize)
+            .map(|s| s.name.as_str())
+            .unwrap_or("")
+    }
+
+    fn stop_level(&self, stop: u32) -> LevelTag {
+        self.stops
+            .get(stop as usize)
+            .map(|s| s.level)
+            .unwrap_or(LevelTag::Surface)
+    }
+
+    fn cluster_of_stop(&self, stop: u32) -> Option<&ClusterId> {
+        self.stops.get(stop as usize).map(|s| &s.cluster)
+    }
+
+    fn cluster_access_stops(&self, cluster: &ClusterId) -> Vec<ClusterAccess> {
+        self.clusters
+            .get(cluster)
+            .map(|members| {
+                members
+                    .iter()
+                    .copied()
+                    .filter(|m| {
+                        self.stop_routes
+                            .get(m.stop as usize)
+                            .is_some_and(|r| !r.is_empty())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn routes_at_stop(&self, stop: u32) -> Vec<(u32, u32)> {
+        self.stop_routes
+            .get(stop as usize)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn route_stops(&self, route: u32) -> Vec<u32> {
+        self.routes
+            .get(route as usize)
+            .map(|r| r.stops.clone())
+            .unwrap_or_default()
+    }
+
+    fn route_trips(&self, route: u32) -> Vec<u32> {
+        self.routes
+            .get(route as usize)
+            .map(|r| r.trips.clone())
+            .unwrap_or_default()
+    }
+
+    fn trip_stop_times(&self, trip: u32) -> Vec<ViewStopTime> {
+        self.trips
+            .get(trip as usize)
+            .map(|t| t.stop_times.clone())
+            .unwrap_or_default()
+    }
+
+    fn trip_stop_rt(&self, trip: u32, pos: usize) -> ViewStopRt {
+        self.trips
+            .get(trip as usize)
+            .and_then(|t| t.stop_rt.get(pos).copied())
+            .unwrap_or(ViewStopRt::NO_DATA)
+    }
+
+    fn trip_state(&self, trip: u32) -> RealtimeState {
+        self.trips
+            .get(trip as usize)
+            .map(|t| t.state)
+            .unwrap_or(RealtimeState::NoData)
+    }
+
+    fn trip_meta(&self, trip: u32) -> Option<ViewTripMeta> {
+        self.trips.get(trip as usize).map(|t| t.meta.clone())
+    }
+
+    fn footpaths_from(&self, stop: u32) -> Vec<ViewFootpath> {
+        self.footpaths
+            .get(stop as usize)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn base_transfer_sec(&self, from_stop: u32, to_stop: u32) -> u32 {
+        if from_stop == to_stop {
+            return self.same_stop_sec;
+        }
+        let Some(from) = self.stops.get(from_stop as usize) else {
+            return self.same_cluster_sec;
+        };
+        if let Some(to) = self.stops.get(to_stop as usize)
+            && from.cluster == to.cluster
+            && let Some(&ov) = self.cluster_overrides.get(&from.cluster)
+        {
+            return ov;
+        }
+        self.same_cluster_sec
+    }
+
+    fn min_policy_transfer_sec(&self) -> u32 {
+        let mut m = self.same_stop_sec.min(self.same_cluster_sec);
+        for &ov in self.cluster_overrides.values() {
+            m = m.min(ov);
+        }
+        m
+    }
+
+    fn stay_seated_next(&self, trip: u32) -> Option<u32> {
+        self.trips
+            .get(trip as usize)
+            .and_then(|t| t.meta.stay_seated_next)
+    }
+
+    fn coupling_peers_at(&self, trip: u32, at_stop: u32) -> Vec<u32> {
+        self.couplings
+            .get(&(trip, at_stop))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
