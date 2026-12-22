@@ -66,6 +66,8 @@ pub struct StatusBody {
     pub calib_wal_offset: u64,
     pub uptime_sec: i64,
     pub assessment: Assessment,
+    pub skipped_stop_events: u64,
+    pub trips_with_skipped_stops: u64,
     pub routes: RouteCountersSnapshot,
     pub refresh: RefreshStats,
     pub shadow: ShadowStats,
@@ -75,6 +77,7 @@ pub struct StatusBody {
 /// `GET /admin/status`.
 pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusBody> {
     let now = state.now();
+    let overlay = state.world.overlay();
     let spa_enabled = state
         .config
         .web_dist
@@ -94,6 +97,8 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusBody> {
         calib_wal_offset: state.world.calib_wal_offset(),
         uptime_sec: now.get().saturating_sub(state.started_at.get()),
         assessment: assess(&state, now),
+        skipped_stop_events: overlay.count_skipped_stop_events(),
+        trips_with_skipped_stops: overlay.count_trips_with_skipped_stops(),
         routes: state.route_counters(),
         refresh: state.refresh.stats(),
         shadow: state.shadow.stats(),
@@ -196,6 +201,7 @@ fn push_metric(
 /// Renders all serving metrics in Prometheus exposition format `0.0.4`.
 pub fn render_prometheus_metrics(state: &AppState) -> String {
     let now = state.now();
+    let overlay = state.world.overlay();
     let assessment = assess(state, now);
     let routes = state.route_counters();
     let route_requests_total = routes
@@ -262,6 +268,20 @@ pub fn render_prometheus_metrics(state: &AppState) -> String {
         "gauge",
         "Trips matched between GTFS-RT and the static timetable.",
         assessment.rt.matched_trips,
+    );
+    push_metric(
+        &mut out,
+        "rtr_skipped_stop_events",
+        "gauge",
+        "Stop-level GTFS-RT SKIPPED events across non-cancelled trips in the current overlay snapshot.",
+        overlay.count_skipped_stop_events(),
+    );
+    push_metric(
+        &mut out,
+        "rtr_trips_with_skipped_stops",
+        "gauge",
+        "Non-cancelled trips with at least one stop-level GTFS-RT SKIPPED event in the current overlay snapshot.",
+        overlay.count_trips_with_skipped_stops(),
     );
     push_metric(
         &mut out,

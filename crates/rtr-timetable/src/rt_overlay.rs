@@ -405,6 +405,39 @@ impl RtOverlay {
             .count() as u64
     }
 
+    /// Counts stop-level [`RealtimeState::Skipped`] events across non-cancelled
+    /// trips in the overlay.
+    ///
+    /// Trips that are already trip-level [`RealtimeState::Cancelled`] are
+    /// excluded so they are not double-counted alongside [`Self::count_cancelled`].
+    pub fn count_skipped_stop_events(&self) -> u64 {
+        self.trips
+            .values()
+            .filter(|t| t.state != RealtimeState::Cancelled)
+            .map(|t| {
+                t.stop_events
+                    .iter()
+                    .filter(|ev| ev.state == RealtimeState::Skipped)
+                    .count() as u64
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Counts trips with at least one stop-level [`RealtimeState::Skipped`]
+    /// event, excluding trips already counted as trip-level
+    /// [`RealtimeState::Cancelled`].
+    pub fn count_trips_with_skipped_stops(&self) -> u64 {
+        self.trips
+            .values()
+            .filter(|t| {
+                t.state != RealtimeState::Cancelled
+                    && t.stop_events
+                        .iter()
+                        .any(|ev| ev.state == RealtimeState::Skipped)
+            })
+            .count() as u64
+    }
+
     /// Finds an `ADDED` / `DUPLICATED` trip matching a dynamic signature.
     pub fn find_added_by_signature(&self, sig: &AddedTripSignature) -> Option<&AddedTrip> {
         let &idx = self.added_by_signature.get(sig)?;
@@ -537,5 +570,81 @@ mod tests {
         );
         assert_eq!(ov.arr_delay_sec(trip_only, 0), Some(240));
         assert_eq!(ov.dep_delay_sec(trip_only, 0), Some(240));
+    }
+
+    #[test]
+    fn counts_skipped_stop_events_and_excludes_cancelled_trips() {
+        let mut ov = RtOverlay::empty();
+        assert_eq!(ov.count_cancelled(), 0);
+        assert_eq!(ov.count_skipped_stop_events(), 0);
+        assert_eq!(ov.count_trips_with_skipped_stops(), 0);
+
+        let skipped = StopEventRt {
+            state: RealtimeState::Skipped,
+            arr_delay_sec: None,
+            dep_delay_sec: None,
+            track_changed: false,
+            uncertainty_sec: None,
+        };
+        let stop_cancelled = StopEventRt {
+            state: RealtimeState::Cancelled,
+            arr_delay_sec: None,
+            dep_delay_sec: None,
+            track_changed: false,
+            uncertainty_sec: None,
+        };
+
+        // Active delayed trip with 2 skipped stops and 1 normal stop.
+        ov.set_trip(
+            TripIdx(1),
+            TripRt {
+                state: RealtimeState::Delayed(120),
+                trip_delay_sec: Some(120),
+                stop_events: vec![
+                    skipped,
+                    StopEventRt::from_delays(Some(120), Some(120)),
+                    skipped,
+                ],
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        // Second non-cancelled trip with 1 skipped stop.
+        ov.set_trip(
+            TripIdx(2),
+            TripRt {
+                state: RealtimeState::NoData,
+                trip_delay_sec: None,
+                stop_events: vec![skipped, StopEventRt::NO_DATA],
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        // Non-cancelled trip without skipped stops (only stop-level Cancelled / NoData).
+        ov.set_trip(
+            TripIdx(3),
+            TripRt {
+                state: RealtimeState::Scheduled,
+                trip_delay_sec: None,
+                stop_events: vec![stop_cancelled, StopEventRt::NO_DATA],
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        // Trip-level Cancelled trip carrying Skipped stop events must NOT be double-counted.
+        ov.set_trip(
+            TripIdx(4),
+            TripRt {
+                state: RealtimeState::Cancelled,
+                trip_delay_sec: None,
+                stop_events: vec![skipped, skipped],
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+
+        assert_eq!(ov.count_cancelled(), 1);
+        assert_eq!(ov.count_skipped_stop_events(), 3);
+        assert_eq!(ov.count_trips_with_skipped_stops(), 2);
     }
 }

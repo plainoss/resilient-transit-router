@@ -200,6 +200,8 @@ struct RtRefreshBody {
     matched_trips: u64,
     delayed_trips: u64,
     canceled_trips: u64,
+    skipped_stop_events: u64,
+    trips_with_skipped_stops: u64,
     last_refresh_source: &'static str,
     simulated_trip_ids: Vec<String>,
     refresh: crate::refresh::RefreshStats,
@@ -211,7 +213,10 @@ pub async fn rt_refresh(State(state): Shared) -> Response {
     state.refresh.trigger();
     let now = state.now();
     let a = assess(&state, now);
-    let canceled_trips = state.world.overlay().count_cancelled();
+    let overlay = state.world.overlay();
+    let canceled_trips = overlay.count_cancelled();
+    let skipped_stop_events = overlay.count_skipped_stop_events();
+    let trips_with_skipped_stops = overlay.count_trips_with_skipped_stops();
     let body = RtRefreshBody {
         status: "accepted",
         triggered: true,
@@ -220,6 +225,8 @@ pub async fn rt_refresh(State(state): Shared) -> Response {
         matched_trips: a.rt.matched_trips,
         delayed_trips: a.health.active_delayed_trips,
         canceled_trips,
+        skipped_stop_events,
+        trips_with_skipped_stops,
         last_refresh_source: "rt_refresh_trigger",
         simulated_trip_ids: Vec::new(),
         refresh: state.refresh.stats(),

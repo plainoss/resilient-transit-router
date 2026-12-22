@@ -862,3 +862,17 @@
   - Preserved a clean fallback to all trips (still capped to `MAX_STOPS_PER_TRIP` and `MAX_LIVE_NODES`) when zero trips overlap `[now - 1800, now + 4 * 3600]` (for synthetic tests with fixed clocks outside trip timestamps).
   - Added `InferStats` and `tracing::info!(role, n_nodes, n_trips, trip_len, n_edges, elapsed_ms, gen, "forecast snapshot published")` plus `tracing::warn!` on `Ok(None)` and `Err` in `run_inference_worker`.
   - Added unit test `build_inputs_filters_window_caps_trip_len_and_keeps_delayed_trips` covering window exclusion, `MAX_STOPS_PER_TRIP` cap, RT-delayed trip inclusion, original-index delay alignment on partial overlap, priority ordering, and `max_live_nodes` soft cap.
+
+## Stage 6 — fix-skip-cancels
+
+- **Branch:** `feat/fix-skip-cancels` (from `origin/main` `d71f6e9`)
+- **Problem:** Live DELFI-RT `realtime-free.pb` had `0` trip-level `CANCELED (3)` across `112,202` trips while carrying `21,112` stop-level `SKIPPED (1)` events. `/api/bottlenecks` already counted stop-level `is_unavailable()` in `cancel_rate`, but `POST /api/rt/refresh` (`canceled_trips`) and Prometheus `/metrics` only reflected trip-level `count_cancelled()`.
+- **Changes:**
+  - `crates/rtr-timetable/src/rt_overlay.rs`: added `RtOverlay::count_skipped_stop_events(&self) -> u64` and `RtOverlay::count_trips_with_skipped_stops(&self) -> u64` (excluding trip-level `RealtimeState::Cancelled` trips so they are not double-counted alongside `count_cancelled()`), plus unit test `counts_skipped_stop_events_and_excludes_cancelled_trips`.
+  - `crates/rtr-serve/src/api.rs`: added `skipped_stop_events` and `trips_with_skipped_stops` to `POST /api/rt/refresh` JSON response from a single `state.world.overlay()` snapshot (keeping `canceled_trips` intact for backward compatibility).
+  - `crates/rtr-serve/src/admin.rs`: exposed `rtr_skipped_stop_events` and `rtr_trips_with_skipped_stops` Prometheus gauges on `/metrics` and `skipped_stop_events` / `trips_with_skipped_stops` on `/admin/status` (each computed from a single `state.world.overlay()` snapshot).
+  - `crates/rtr-serve/tests/http_api.rs`: added `rtr_skipped_stop_events` / `rtr_trips_with_skipped_stops` assertions in `prometheus_metrics_exposes_all_required_series` and added regression test `skipped_stops_surface_in_rt_refresh_metrics_status_and_bottlenecks` covering 2 `SKIPPED` stops on a non-cancelled trip, `/api/rt/refresh`, `/metrics`, `/admin/status`, `/api/bottlenecks` (`cancel_rate > 0.0`), and a trip-level `CANCELED (3)` trip confirming no double-counting.
+- **Decisions:**
+  - *Exclude `t.state == RealtimeState::Cancelled` in both `count_skipped_stop_events` and `count_trips_with_skipped_stops`:* matches `count_cancelled()` as a disjoint partition and matches `TripRt::event_at`, where trip-level `Cancelled` shadows per-stop events.
+  - *Keep `canceled_trips` unchanged and do not modify `readiness.rs`:* preserves backward compatibility and keeps edits strictly within assigned ownership.
+  - *Read `state.world.overlay()` once per handler:* prevents tearing between `canceled_trips`, `skipped_stop_events`, and `trips_with_skipped_stops` during concurrent RT swaps.

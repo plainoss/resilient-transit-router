@@ -891,6 +891,8 @@ async fn prometheus_metrics_exposes_all_required_series() {
         "rtr_cumulative_delayed_trips",
         "rtr_rt_entity_count",
         "rtr_rt_matched_trips",
+        "rtr_skipped_stop_events",
+        "rtr_trips_with_skipped_stops",
         "rtr_rt_last_entity_change_ts",
         "rtr_rt_failures_total",
         "rtr_forecast_generation",
@@ -1177,5 +1179,135 @@ async fn spa_compat_rt_refresh_trip_bottlenecks_and_aliases() {
     assert_eq!(leg.status, 200, "{}", leg.body);
     assert_eq!(leg.json()["alternatives_included"], false);
     assert_eq!(leg.json()["itineraries"].as_array().unwrap().len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn skipped_stops_surface_in_rt_refresh_metrics_status_and_bottlenecks() {
+    use prost::Message;
+    use rtr_ingest::{
+        FeedEntity, FeedHeader, FeedMessage, StopTimeUpdate, TripDescriptor, TripUpdate,
+    };
+
+    let build_msg = |entities: Vec<FeedEntity>, header_ts: i64| {
+        FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".to_string(),
+                incrementality: None,
+                timestamp: Some(u64::try_from(header_ts).unwrap()),
+            },
+            entity: entities,
+        }
+        .encode_to_vec()
+    };
+    let skipped_stu = |seq: u32| StopTimeUpdate {
+        stop_sequence: Some(seq),
+        arrival: None,
+        departure: None,
+        stop_id: None,
+        schedule_relationship: Some(1), // SKIPPED
+    };
+    let ice22_skipped = FeedEntity {
+        id: "e-t_ice22-skip".to_string(),
+        is_deleted: None,
+        trip_update: Some(TripUpdate {
+            trip: TripDescriptor {
+                trip_id: Some("t_ice22".to_string()),
+                start_time: None,
+                start_date: Some("20261222".to_string()),
+                schedule_relationship: None,
+                route_id: None,
+            },
+            stop_time_update: vec![skipped_stu(1), skipped_stu(2)],
+            timestamp: Some(u64::try_from(at(9, 0)).unwrap()),
+            delay: None,
+        }),
+    };
+
+    let h = Harness::default().await;
+    let (src, path) = rt_source(&h);
+    std::fs::write(&path, build_msg(vec![ice22_skipped.clone()], at(9, 0))).unwrap();
+    refresh_once(&h.state, &src).await.unwrap();
+
+    // 1. POST /api/rt/refresh exposes stop-level skipped counts alongside legacy canceled_trips.
+    let rr = http(h.public, "POST", "/api/rt/refresh", None, &[]).await;
+    assert_eq!(rr.status, 202, "{}", rr.body);
+    let rj = rr.json();
+    assert_eq!(rj["canceled_trips"], 0);
+    assert_eq!(rj["skipped_stop_events"], 2);
+    assert_eq!(rj["trips_with_skipped_stops"], 1);
+
+    // 2. Prometheus /metrics gauges match exactly.
+    let m = h.admin_get("/metrics").await;
+    assert_eq!(m.status, 200, "{}", m.body);
+    let lines: Vec<&str> = m.body.lines().collect();
+    assert!(
+        lines.contains(&"rtr_skipped_stop_events 2"),
+        "missing/wrong rtr_skipped_stop_events in:\n{}",
+        m.body
+    );
+    assert!(
+        lines.contains(&"rtr_trips_with_skipped_stops 1"),
+        "missing/wrong rtr_trips_with_skipped_stops in:\n{}",
+        m.body
+    );
+
+    // 3. /admin/status matches as well.
+    let st = h.admin_get("/admin/status").await;
+    assert_eq!(st.status, 200, "{}", st.body);
+    let sj = st.json();
+    assert_eq!(sj["skipped_stop_events"], 2);
+    assert_eq!(sj["trips_with_skipped_stops"], 1);
+
+    // 4. /api/bottlenecks reports cancel_rate > 0.0 at both skipped stops.
+    let bn = h.get("/api/bottlenecks?limit=10").await;
+    assert_eq!(bn.status, 200, "{}", bn.body);
+    let rows = bn.json();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for station_key in ["e1:2or8", "e1:11vv"] {
+        let row = rows
+            .iter()
+            .find(|r| r["station_key"] == station_key)
+            .unwrap_or_else(|| panic!("missing bottleneck row for {station_key}: {rows:?}"));
+        let rate = row["cancel_rate"].as_f64().unwrap();
+        assert!(
+            rate > 0.0,
+            "expected cancel_rate > 0.0 at {station_key}, got {rate}"
+        );
+    }
+
+    // 5. Adding a trip-level CANCELED (3) trip increments canceled_trips without
+    //    double-counting skipped_stop_events or trips_with_skipped_stops.
+    let ice11_canceled = FeedEntity {
+        id: "e-t_ice11-cancel".to_string(),
+        is_deleted: None,
+        trip_update: Some(TripUpdate {
+            trip: TripDescriptor {
+                trip_id: Some("t_ice11".to_string()),
+                start_time: None,
+                start_date: Some("20261222".to_string()),
+                schedule_relationship: Some(3), // CANCELED
+                route_id: None,
+            },
+            stop_time_update: vec![skipped_stu(1)],
+            timestamp: Some(u64::try_from(at(9, 1)).unwrap()),
+            delay: None,
+        }),
+    };
+    std::fs::write(
+        &path,
+        build_msg(vec![ice22_skipped, ice11_canceled], at(9, 1)),
+    )
+    .unwrap();
+    refresh_once(&h.state, &src).await.unwrap();
+
+    let rr2 = http(h.public, "POST", "/api/rt/refresh", None, &[])
+        .await
+        .json();
+    assert_eq!(rr2["canceled_trips"], 1);
+    assert_eq!(rr2["skipped_stop_events"], 2);
+    assert_eq!(rr2["trips_with_skipped_stops"], 1);
+
     h.stop().await;
 }
