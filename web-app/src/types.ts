@@ -223,6 +223,7 @@ export interface TransferNode {
 export interface ResilientItinerary {
   id: string;
   dep_min: number;
+  scheduled_dep_min?: number;
   scheduled_arr_min: number;
   scheduled_duration_min: number;
   scheduled_wait_min: number;

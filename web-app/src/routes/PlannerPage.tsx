@@ -458,6 +458,8 @@ export function PlannerPage() {
             const needEstRow = !isCanceled && !(depAgrees && arrAgrees);
 
             const effDep = itinEffDep(r);
+            const schedDepMin = Number.isFinite(r.dep_min) ? r.dep_min : (r.scheduled_dep_min ?? effDep);
+            const schedArrMin = r.scheduled_arr_min;
             const effDur = Math.round(itinEffDur(r));
             const hasExpDur = r.metrics?.expected_duration_min != null && Number.isFinite(r.metrics.expected_duration_min);
             const expDur = hasExpDur ? Math.round(r.metrics.expected_duration_min!) : effDur;
@@ -469,7 +471,11 @@ export function PlannerPage() {
 
             const dbDepEl =
               dbDepD != null ? (
-                <span className={`u4b-sub is-${delayTone(dbDepD)}`}>{fmtTime(r.dep_min + dbDepD)}</span>
+                <span className={`u4b-sub is-${delayTone(dbDepD)}`}>{fmtTime(schedDepMin + dbDepD)}</span>
+              ) : Number.isFinite(schedDepMin) ? (
+                <span className="u4b-sub is-muted" title="No live DB departure telemetry (showing scheduled)">
+                  {fmtTime(schedDepMin)}
+                </span>
               ) : (
                 <span className="u4b-sub is-muted" title="No live DB departure telemetry">
                   —
@@ -477,7 +483,11 @@ export function PlannerPage() {
               );
             const dbArrEl =
               dbArrD != null ? (
-                <span className={`u4b-sub is-${delayTone(dbArrD)}`}>{fmtTime(r.scheduled_arr_min + dbArrD)}</span>
+                <span className={`u4b-sub is-${delayTone(dbArrD)}`}>{fmtTime(schedArrMin + dbArrD)}</span>
+              ) : Number.isFinite(schedArrMin) ? (
+                <span className="u4b-sub is-muted" title="No live DB arrival telemetry (showing scheduled)">
+                  {fmtTime(schedArrMin)}
+                </span>
               ) : (
                 <span className="u4b-sub is-muted" title="No live DB arrival telemetry">
                   —
@@ -502,16 +512,16 @@ export function PlannerPage() {
                   <div className="u4b-head">
                     {isCanceled ? (
                       <span className="u4b-sched u-times-canceled">
-                        {fmtTime(r.dep_min)} – {fmtTime(r.scheduled_arr_min)}
+                        {fmtTime(schedDepMin)} – {fmtTime(schedArrMin)}
                       </span>
                     ) : needEstRow ? (
                       <div className="u4b-time-grid with-prefix">
                         <span className="u4b-prefix">
                           <span className="sr-only">Plan</span>
                         </span>
-                        <span className="u4b-sched">{fmtTime(r.dep_min)}</span>
+                        <span className="u4b-sched">{fmtTime(schedDepMin)}</span>
                         <span className="u4b-dash">–</span>
-                        <span className="u4b-sched">{fmtTime(r.scheduled_arr_min)}</span>
+                        <span className="u4b-sched">{fmtTime(schedArrMin)}</span>
 
                         {hasLive && (
                           <>
@@ -525,39 +535,42 @@ export function PlannerPage() {
                         <span className="u4b-prefix is-est">Est</span>
                         {depAgrees ? (
                           <span className="u4b-sub is-est is-muted" title={depDotLabel}>
-                            {fmtTime(r.dep_min + (dbDepD ?? 0))}
+                            {fmtTime(schedDepMin + (dbDepD ?? 0))}
                           </span>
                         ) : (
                           <span className={`u4b-sub is-est is-${delayTone(estDepD)}`}>
-                            ~{fmtTime(r.dep_min + estDepD)}
+                            ~{fmtTime(schedDepMin + estDepD)}
                           </span>
                         )}
                         <span className="u4b-sub is-dash">–</span>
                         {arrAgrees ? (
                           <span className="u4b-sub is-est is-muted" title={arrDotLabel}>
-                            {fmtTime(r.scheduled_arr_min + (dbArrD ?? 0))}
+                            {fmtTime(schedArrMin + (dbArrD ?? 0))}
                           </span>
                         ) : (
                           <span className={`u4b-sub is-est is-${delayTone(estArrD)}`}>
-                            ~{fmtTime(r.scheduled_arr_min + estArrD)}
+                            ~{fmtTime(schedArrMin + estArrD)}
                           </span>
                         )}
                       </div>
                     ) : (
-                      <div className="u4b-time-grid">
+                      <div className={`u4b-time-grid${hasLive && !bothHaveDb ? ' with-prefix' : ''}`}>
+                        {hasLive && !bothHaveDb && (
+                          <span className="u4b-prefix">
+                            <span className="sr-only">Plan</span>
+                          </span>
+                        )}
                         <span className="u4b-sched">
-                          {fmtTime(r.dep_min)}
+                          {fmtTime(schedDepMin)}
                           <span className="sr-only">. {summaryDotLabel}</span>
                         </span>
                         <span className="u4b-dash">–</span>
-                        <span className="u4b-sched">{fmtTime(r.scheduled_arr_min)}</span>
+                        <span className="u4b-sched">{fmtTime(schedArrMin)}</span>
 
                         {hasLive && (
                           <>
-                            <span style={{ display: 'inline' }}>
-                              <span className="sr-only">DB live </span>
-                              {dbDepEl}
-                            </span>
+                            {!bothHaveDb && <span className="u4b-prefix">DB</span>}
+                            {dbDepEl}
                             <span className="u4b-sub is-dash">–</span>
                             {dbArrEl}
                           </>

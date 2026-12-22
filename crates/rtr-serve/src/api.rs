@@ -370,6 +370,69 @@ struct TripTrajectoryResponse {
     stops: Vec<TripStopInfo>,
 }
 
+fn format_train_label(raw_short: &str, train_cat: &str) -> String {
+    let raw = raw_short.trim();
+    let cat = train_cat.trim();
+    if !raw.is_empty() && !cat.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let trimmed = raw.trim_start_matches('0');
+        let num = if trimmed.is_empty() { "0" } else { trimmed };
+        format!("{cat} {num}")
+    } else {
+        raw_short.to_string()
+    }
+}
+
+fn generic_hauptbahnhof_level_suffix(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("Hauptbahnhof") {
+        Some("")
+    } else if trimmed.eq_ignore_ascii_case("Hauptbahnhof (tief)") {
+        Some(" (tief)")
+    } else if trimmed.eq_ignore_ascii_case("Hauptbahnhof (oben)") {
+        Some(" (oben)")
+    } else {
+        None
+    }
+}
+
+fn is_bare_generic_stop_name(name: &str) -> bool {
+    generic_hauptbahnhof_level_suffix(name).is_some()
+}
+
+fn resolve_display_stop_name(
+    tt: &Timetable,
+    stop_idx: Option<rtr_timetable::StopIdx>,
+    raw_name: &str,
+) -> String {
+    let Some(suffix) = generic_hauptbahnhof_level_suffix(raw_name) else {
+        return raw_name.to_string();
+    };
+    let Some(cluster_name) = stop_idx
+        .and_then(|s| tt.cluster_of(s))
+        .and_then(|c| tt.cluster(c))
+        .map(|c| c.name.trim())
+        .filter(|cn| !cn.is_empty() && !is_bare_generic_stop_name(cn))
+    else {
+        return raw_name.to_string();
+    };
+    if suffix.is_empty() {
+        cluster_name.to_string()
+    } else {
+        let lower_cluster = cluster_name.to_ascii_lowercase();
+        let needle = suffix.trim().to_ascii_lowercase();
+        let word = needle.trim_matches(|c| c == '(' || c == ')');
+        if lower_cluster.contains(&needle)
+            || lower_cluster
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|tok| tok == word)
+        {
+            cluster_name.to_string()
+        } else {
+            format!("{cluster_name}{suffix}")
+        }
+    }
+}
+
 fn compute_trip_juid(tt: &Timetable, trip_idx: TripIdx) -> Option<JourneyUidV2> {
     let trip = tt.trip(trip_idx)?;
     let line = tt.line(trip.line)?;
@@ -602,7 +665,7 @@ pub async fn trip(
         stops_out.push(TripStopInfo {
             seq: st.seq,
             station_id: stop.id.to_string(),
-            station_name: stop.name.clone(),
+            station_name: resolve_display_stop_name(tt, Some(stop_idx), &stop.name),
             track,
             arr_min,
             dep_min,
@@ -630,12 +693,13 @@ pub async fn trip(
         .last()
         .map(|s| s.station_name.clone())
         .unwrap_or_else(|| trip.headsign.clone());
-    let route_short = if !trip.short_name.is_empty() {
+    let raw_route_short = if !trip.short_name.is_empty() {
         trip.short_name.clone()
     } else {
         line.map(|l| l.short_name.clone()).unwrap_or_default()
     };
     let train_cat = line.map(|l| l.service_class.clone()).unwrap_or_default();
+    let route_short = format_train_label(&raw_route_short, &train_cat);
     let total_stops = stops_out.len();
     let body = TripTrajectoryResponse {
         trip_id: trip.id.to_string(),
@@ -1061,13 +1125,20 @@ fn build_itinerary_views(
                 } else {
                     None
                 };
+                let prev_to_name =
+                    resolve_display_stop_name(tt, tt.stop_idx_str(&prev.to_stop), &prev.to_name);
+                let next_from_name = resolve_display_stop_name(
+                    tt,
+                    tt.stop_idx_str(&next.from_stop),
+                    &next.from_name,
+                );
                 transfer_nodes.push(TransferNodeApiView {
                     station_id: prev.to_stop.clone(),
-                    station_name: prev.to_name.clone(),
+                    station_name: prev_to_name.clone(),
                     from_station_id: prev.to_stop.clone(),
-                    from_station_name: prev.to_name.clone(),
+                    from_station_name: prev_to_name,
                     to_station_id: next.from_stop.clone(),
-                    to_station_name: next.from_name.clone(),
+                    to_station_name: next_from_name,
                     scheduled_buffer_min,
                     effective_buffer_min,
                     min_transfer_min,
@@ -1090,11 +1161,17 @@ fn build_itinerary_views(
                     let raw_trip_id = trip_meta
                         .map(|t| t.gtfs_id.to_string())
                         .unwrap_or_else(|| trip_id.clone());
+                    let from_name =
+                        resolve_display_stop_name(tt, tt.stop_idx_str(&l.from_stop), &l.from_name);
+                    let to_name =
+                        resolve_display_stop_name(tt, tt.stop_idx_str(&l.to_stop), &l.to_name);
                     let terminus_name = trip_meta.and_then(|t| {
                         tt.stops_of_trip(TripIdx(l.trip_idx))
                             .last()
-                            .and_then(|&s| tt.stop(s))
-                            .map(|s| s.name.clone())
+                            .and_then(|&s| {
+                                tt.stop(s)
+                                    .map(|st| resolve_display_stop_name(tt, Some(s), &st.name))
+                            })
                             .or_else(|| (!t.headsign.is_empty()).then(|| t.headsign.clone()))
                     });
                     let leg_dep_min = (l.sched_dep.get() - day_anchor).div_euclid(60);
@@ -1115,9 +1192,9 @@ fn build_itinerary_views(
                         service_class: l.service_class.clone(),
                         is_long_distance: l.is_long_distance,
                         from_stop: l.from_stop.clone(),
-                        from_name: l.from_name.clone(),
+                        from_name,
                         to_stop: l.to_stop.clone(),
-                        to_name: l.to_name.clone(),
+                        to_name,
                         sched_dep: l.sched_dep,
                         sched_arr: l.sched_arr,
                         rt_dep: l.rt_dep,
@@ -1151,7 +1228,7 @@ fn build_itinerary_views(
                         },
                         trip_id,
                         raw_trip_id,
-                        route_short: l.line_name.clone(),
+                        route_short: format_train_label(&l.line_name, &l.service_class),
                         train_cat: l.service_class.clone(),
                         from_id: l.from_stop.clone(),
                         to_id: l.to_stop.clone(),
@@ -1520,4 +1597,118 @@ pub async fn api_not_found() -> Response {
 /// Fallback when no SPA is configured.
 pub async fn no_spa() -> Response {
     ApiError::NotFound("not found (no web dist configured)".to_string()).into_response()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use rtr_core::{FeedId, LevelTag, OpenLicense, TzId};
+    use rtr_timetable::{LocationKind, RawStop, TimetableBuilder, TransferPolicy};
+
+    #[test]
+    fn format_train_label_handles_delfi_digits_and_named_routes() {
+        assert_eq!(format_train_label("000695", "ICE"), "ICE 695");
+        assert_eq!(format_train_label("038377", "S"), "S 38377");
+        assert_eq!(format_train_label("001080", "IC"), "IC 1080");
+        assert_eq!(format_train_label("0000", "RE"), "RE 0");
+        assert_eq!(format_train_label(" 00042 ", " RB "), "RB 42");
+        assert_eq!(format_train_label("FLX30", "FLX"), "FLX30");
+        assert_eq!(format_train_label("ICE 11", "ICE"), "ICE 11");
+        assert_eq!(format_train_label("000695", ""), "000695");
+        assert_eq!(format_train_label("", "ICE"), "");
+    }
+
+    #[test]
+    fn resolve_display_stop_name_qualifies_bare_hauptbahnhof() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk =
+            |b: &mut TimetableBuilder, id: &str, name: &str, parent: Option<&str>, lat: f64| {
+                b.add_stop(RawStop {
+                    feed,
+                    id: StopId::new(id).unwrap(),
+                    name: name.to_string(),
+                    lat,
+                    lon: 9.18,
+                    kind: if parent.is_none() {
+                        LocationKind::Station
+                    } else {
+                        LocationKind::Platform
+                    },
+                    parent_id: parent.map(|p| StopId::new(p).unwrap()),
+                    tz: tz.clone(),
+                    level: if name.contains("tief") {
+                        LevelTag::Tief
+                    } else {
+                        LevelTag::Surface
+                    },
+                    platform_code: None,
+                    global_ref: None,
+                })
+                .unwrap();
+            };
+        // Stuttgart cluster (de:08111:6115 triggers refine_generic_cluster_names -> "Stuttgart Hauptbahnhof")
+        mk(&mut b, "de:08111:6115", "Hauptbahnhof", None, 48.7847);
+        mk(
+            &mut b,
+            "de:08111:6118",
+            "Hauptbahnhof (tief)",
+            Some("de:08111:6115"),
+            48.7847,
+        );
+        mk(
+            &mut b,
+            "de:08111:6119",
+            "Hauptbahnhof (oben)",
+            Some("de:08111:6115"),
+            48.7847,
+        );
+        // Generic cluster with no city fallback stays bare
+        mk(&mut b, "gen_1", "Hauptbahnhof", None, 50.0);
+        // Normal named stop stays untouched
+        mk(&mut b, "koeln_1", "Köln Hbf", None, 50.9429);
+
+        let tt = b.build().unwrap();
+        let s_surf = tt.stop_idx_str("de:08111:6115").unwrap();
+        let s_tief = tt.stop_idx_str("de:08111:6118").unwrap();
+        let s_oben = tt.stop_idx_str("de:08111:6119").unwrap();
+        let generic_stop = tt.stop_idx_str("gen_1").unwrap();
+        let koeln = tt.stop_idx_str("koeln_1").unwrap();
+
+        let cluster_name = tt
+            .cluster_of(s_surf)
+            .and_then(|c| tt.cluster(c))
+            .unwrap()
+            .name
+            .clone();
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(s_surf), "Hauptbahnhof"),
+            cluster_name
+        );
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(s_tief), "Hauptbahnhof (tief)"),
+            format!("{cluster_name} (tief)")
+        );
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(s_oben), "Hauptbahnhof (oben)"),
+            format!("{cluster_name} (oben)")
+        );
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(generic_stop), "Hauptbahnhof"),
+            "Hauptbahnhof"
+        );
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(koeln), "Köln Hbf"),
+            "Köln Hbf"
+        );
+    }
 }

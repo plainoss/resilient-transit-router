@@ -198,8 +198,9 @@ export function shortHubName(name: string): string {
     .replace(/\s*\(Main\)\s*/g, ' ')
     .replace(/\s*\(b Herrenberg\)\s*/g, '')
     .replace(/\s*\(Breisgau\)\s*/g, '')
-    .replace(/\s+Hbf$/i, '')
-    .replace(/\s+Hauptbahnhof$/i, '')
+    .replace(/,?\s+Hbf$/i, '')
+    .replace(/,?\s+Hauptbahnhof$/i, '')
+    .replace(/,\s*$/, '')
     .trim();
 }
 
@@ -232,7 +233,7 @@ export function legEffArr(lg: LegInfo): number {
 }
 
 export function itinEffDep(it: ResilientItinerary): number {
-  return it.effective_dep_min ?? it.dep_min;
+  return it.effective_dep_min ?? it.dep_min ?? it.scheduled_dep_min;
 }
 
 export function itinEffArr(it: ResilientItinerary): number {

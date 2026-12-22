@@ -417,7 +417,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             let juid = self.compute_juid(
                 &op,
                 &line.service_class,
-                &line_name,
+                &line.short_name,
                 stops.first().copied(),
                 stops.last().copied(),
                 &service_date,
@@ -976,5 +976,207 @@ mod tests {
 
         // Non-InterLevel GTFS transfer neighbor must NOT be added.
         assert!(access.iter().all(|a| a.stop != c_surf_idx.0));
+    }
+
+    #[test]
+    fn trip_meta_and_route_query_use_line_short_name_for_juid() {
+        use crate::forecast::{
+            ForecastAvailability, ForecastSnapshotMeta, InMemoryForecastSource, NUM_DELAY_BINS,
+            StopEventForecast,
+        };
+        use crate::meat::{RoutingConfig, route_query};
+        use rtr_core::{
+            FactorVec, OpenLicense, QueryRequest, RiskProfile, RouteId, SchedEpoch, StudentNu,
+            TicketMode, TripId, TzId, WalkPace,
+        };
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                Some("v1".to_string()),
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+
+        let origin = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("berlin_hbf").unwrap(),
+                name: "Berlin Hbf".to_string(),
+                lat: 52.5251,
+                lon: 13.3694,
+                kind: LocationKind::Station,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let dest = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("koeln_hbf").unwrap(),
+                name: "Köln Hbf".to_string(),
+                lat: 50.9429,
+                lon: 6.9589,
+                kind: LocationKind::Station,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("delfi").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("r_ice11").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: Some(op.clone()),
+                agency_name: Some("DB Fernverkehr".to_string()),
+                short_name: "ICE 11".to_string(),
+                long_name: "ICE 11".to_string(),
+                route_type: 101,
+                service_class: "ICE".to_string(),
+                is_long_distance: true,
+            })
+            .unwrap();
+
+        let dep_epoch = SchedEpoch::from_utc(1_766_412_000);
+        let arr_epoch = SchedEpoch::from_utc(1_766_426_400);
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t_delfi_695").unwrap(),
+            service_date: date,
+            short_name: "000695".to_string(),
+            headsign: "Köln Hbf".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    origin,
+                    StopTime {
+                        arr: dep_epoch,
+                        dep: dep_epoch,
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    dest,
+                    StopTime {
+                        arr: arr_epoch,
+                        dep: arr_epoch,
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+
+        let tt = b.build().unwrap();
+        let rt = RtOverlay::empty();
+        let view = TimetableRtView::new(&tt, &rt);
+
+        let origin_idx = tt.stop_idx_str("berlin_hbf").unwrap();
+        let dest_idx = tt.stop_idx_str("koeln_hbf").unwrap();
+        let origin_cluster = tt.cluster_id_of(origin_idx).unwrap().clone();
+        let dest_cluster = tt.cluster_id_of(dest_idx).unwrap().clone();
+
+        let expected_juid = JourneyUidV2::compute(&JourneyUidKey {
+            operator_uid: op.clone(),
+            service_class: "ICE".to_string(),
+            line_token: "ICE 11".to_string(),
+            origin_cluster: origin_cluster.clone(),
+            dest_cluster: dest_cluster.clone(),
+            service_date: "2026-12-22".to_string(),
+            disambig: "t_delfi_695".to_string(),
+        })
+        .unwrap();
+        let wrong_juid = JourneyUidV2::compute(&JourneyUidKey {
+            operator_uid: op,
+            service_class: "ICE".to_string(),
+            line_token: "000695".to_string(),
+            origin_cluster: origin_cluster.clone(),
+            dest_cluster: dest_cluster.clone(),
+            service_date: "2026-12-22".to_string(),
+            disambig: "t_delfi_695".to_string(),
+        })
+        .unwrap();
+        assert_ne!(expected_juid, wrong_juid);
+
+        let meta = view.trip_meta(0).expect("trip 0 meta");
+        assert_eq!(meta.line_name, "000695");
+        assert_eq!(meta.journey_uid, expected_juid);
+
+        let mut fc_source = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: None,
+            bundle_sha256: Some("test-bundle".to_string()),
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let mut pmf15 = [0.0f32; NUM_DELAY_BINS];
+        pmf15[0] = 0.5;
+        pmf15[3] = 0.3;
+        pmf15[6] = 0.2;
+        let fc = StopEventForecast::from_factor_vec_with_stats(
+            0.02,
+            0.25,
+            0.08,
+            4.5,
+            2.0,
+            7.0,
+            12.0,
+            18.0,
+            16.0,
+            pmf15,
+            None,
+            FactorVec::zero(),
+        );
+        fc_source.insert(expected_juid.clone(), 1, fc.clone());
+        fc_source.insert(expected_juid, 2, fc);
+
+        let req = QueryRequest {
+            origin: origin_cluster,
+            destination: dest_cluster,
+            min_dep: SchedEpoch::from_utc(dep_epoch.get() - 300),
+            max_dep: SchedEpoch::from_utc(dep_epoch.get() + 300),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 3,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+        };
+        let resp = route_query(
+            &view,
+            &fc_source,
+            &req,
+            rtr_core::EpochSec::new(dep_epoch.get() - 600),
+            &RoutingConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(resp.itineraries.len(), 1);
+        let it = &resp.itineraries[0];
+        assert!(it.metrics.has_forecast, "expected forecast on itinerary");
+        assert!(it.legs[0].has_forecast, "expected forecast on leg 0");
+        assert!(it.metrics.expected_duration_min.is_some_and(f64::is_finite));
+        assert!(it.metrics.p50_duration_min.is_some_and(f64::is_finite));
+        assert!(it.metrics.p90_duration_min.is_some_and(f64::is_finite));
+        assert!(it.metrics.cvar90_duration_min.is_some_and(f64::is_finite));
     }
 }

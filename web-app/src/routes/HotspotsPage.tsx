@@ -10,16 +10,29 @@ export function HotspotsPage() {
   const [err, setErr] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<HotspotSortKey>('avg_added_delay');
+  const [isLiveFallback, setIsLiveFallback] = useState(false);
 
   const fetchRows = () => {
     setLoading(true);
     setErr(null);
+    setIsLiveFallback(false);
     fetch('/api/bottlenecks?limit=50&min_events=2000')
       .then(async (r) => {
         if (!r.ok) throw new Error('load_failed');
-        return r.json();
+        const d: BottleneckRow[] = await r.json();
+        if (Array.isArray(d) && d.length > 0) {
+          return { rows: d, liveFallback: false };
+        }
+        const fb = await fetch('/api/bottlenecks?limit=50&min_events=1');
+        if (!fb.ok) throw new Error('load_failed');
+        const fbRows: BottleneckRow[] = await fb.json();
+        const next = Array.isArray(fbRows) ? fbRows : [];
+        return { rows: next, liveFallback: next.length > 0 };
       })
-      .then((d: BottleneckRow[]) => setRows(Array.isArray(d) ? d : []))
+      .then(({ rows: nextRows, liveFallback }) => {
+        setRows(nextRows);
+        setIsLiveFallback(liveFallback);
+      })
       .catch(() => setErr("Couldn't load delay hotspots."))
       .finally(() => setLoading(false));
   };
@@ -42,8 +55,9 @@ export function HotspotsPage() {
         <div>
           <h2>German rail delay hotspots</h2>
           <p className="muted">
-            Stations ranked by incremental delay added per train (n ≥ 2,000 events, DB IRIS archive). Spillover (ρ)
-            measures multi-train delay propagation.
+            {isLiveFallback
+              ? 'Stations ranked by incremental delay added per train (live rolling window). Spillover (ρ) measures multi-train delay propagation.'
+              : 'Stations ranked by incremental delay added per train (n ≥ 2,000 events, DB IRIS archive). Spillover (ρ) measures multi-train delay propagation.'}
           </p>
         </div>
 
@@ -142,7 +156,9 @@ export function HotspotsPage() {
         </>
       ) : err ? null : filtered.length === 0 ? (
         <div className="empty-state">
-          <p className="muted">No stations match “{query}”.</p>
+          <p className="muted">
+            {query ? `No stations match “${query}”.` : 'No delay hotspot data available right now.'}
+          </p>
           {query && (
             <button type="button" className="btn btn-tonal btn-sm" onClick={() => setQuery('')}>
               Clear filter
@@ -179,7 +195,7 @@ export function HotspotsPage() {
                     <div>
                       <span className="muted">Spillover</span>
                       <strong>
-                        {r.rho.toFixed(2)} · {(r.n_events / 1000).toFixed(1)}k
+                        {r.rho.toFixed(2)} · {r.n_events >= 1000 ? `${(r.n_events / 1000).toFixed(1)}k` : r.n_events}
                       </strong>
                     </div>
                   </div>
