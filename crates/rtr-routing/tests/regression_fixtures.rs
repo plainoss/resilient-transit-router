@@ -975,15 +975,324 @@ fn rtr_timetable_adapter_routes_end_to_end() {
 #[test]
 #[ignore = "requires RTR_GTFS_DIR pointing at real DE fv_free.zip + rv_free.zip"]
 fn real_data_structural_regression_and_latency_bench() {
+    use rtr_ingest::{
+        HealthCounters, IngestOptions, decode_gtfs_rt_into_overlay, ingest_gtfs_pair_from_dir,
+        service_day_anchor_utc,
+    };
+    use rtr_routing::{
+        CorridorConfig, compute_backward_corridor_bound, discover_candidates, score_candidates,
+    };
+    use rtr_timetable::RtOverlay;
+    use rtr_timetable::station_search::resolve_query_stops;
+    use std::time::Instant;
+
     let Ok(dir) = std::env::var("RTR_GTFS_DIR") else {
         eprintln!("skipping real-data routing bench: RTR_GTFS_DIR not set");
         return;
     };
-    assert!(
-        Path::new(&dir).exists(),
-        "RTR_GTFS_DIR does not exist: {dir}"
-    );
+    let dir_path = Path::new(&dir);
+    assert!(dir_path.exists(), "RTR_GTFS_DIR does not exist: {dir}");
+    let date = std::env::var("RTR_SERVICE_DATE")
+        .ok()
+        .and_then(|s| chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
+        .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap());
+
+    let t0 = Instant::now();
+    let opts = IngestOptions::for_date(date);
+    let (tt, _report) = ingest_gtfs_pair_from_dir(dir_path, &opts).unwrap();
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let rt = if let Ok(rt_path) = std::env::var("RTR_RT_FILE") {
+        let bytes = std::fs::read(&rt_path).unwrap();
+        let mut health = HealthCounters::default();
+        let day_anchor = service_day_anchor_utc(date, chrono_tz::Europe::Berlin).unwrap();
+        let now = EpochSec::new(day_anchor + 10 * 3600);
+        let t_rt = Instant::now();
+        let ov = decode_gtfs_rt_into_overlay(
+            &bytes,
+            FeedId::new("delfi_rt").unwrap(),
+            now,
+            &tt,
+            &mut health,
+            1,
+        )
+        .unwrap();
+        eprintln!(
+            "RT decode: {:.1} ms | matched_trips={} added_trips={} cancelled={} feed_meta={:?}",
+            t_rt.elapsed().as_secs_f64() * 1e3,
+            ov.trips.len(),
+            ov.added_trips.len(),
+            ov.count_cancelled(),
+            ov.feed_meta
+        );
+        ov
+    } else {
+        RtOverlay::empty()
+    };
+
+    let mut total_fp = 0usize;
+    let mut max_fp = 0usize;
+    for s in 0..tt.n_stops() {
+        let n = tt
+            .footpaths_from(rtr_timetable::idx::StopIdx(s as u32))
+            .len();
+        total_fp += n;
+        max_fp = max_fp.max(n);
+    }
     eprintln!(
-        "real-data routing structural hook ready for {dir}; wire rtr_ingest::load_gtfs_pair once timetable finishes rtr-ingest"
+        "TT load: {load_ms:.1} ms | stops={} clusters={} lines={} routes={} trips={} couplings={} blocks={} fp_total={total_fp} fp_max={max_fp}",
+        tt.n_stops(),
+        tt.clusters().len(),
+        tt.lines().len(),
+        tt.n_routes(),
+        tt.n_trips(),
+        tt.couplings().len(),
+        tt.blocks().len(),
     );
+
+    let day_anchor = service_day_anchor_utc(date, chrono_tz::Europe::Berlin).unwrap();
+    let min_dep = SchedEpoch::from_utc(day_anchor + 10 * 3600);
+    let max_dep = SchedEpoch::from_utc(day_anchor + 13 * 3600);
+    let now = EpochSec::new(day_anchor + 10 * 3600);
+
+    let cluster_of = |q: &str| -> ClusterId {
+        if let Some(sidx) = tt.stop_idx_str(q) {
+            return tt.cluster_id_of(sidx).unwrap().clone();
+        }
+        if let Some(r) = resolve_query_stops(&tt, q) {
+            return tt.cluster(r.cluster).unwrap().id.clone();
+        }
+        let ql = q.to_ascii_lowercase();
+        let found = tt
+            .clusters()
+            .iter()
+            .find(|c| c.name.to_ascii_lowercase().contains(&ql))
+            .unwrap_or_else(|| panic!("station not found: {q}"));
+        found.id.clone()
+    };
+
+    let fra = cluster_of("2or8");
+    let muc = cluster_of("11vv");
+    let ham = cluster_of("d57m");
+    let bas = cluster_of("basel sbb");
+    let stu = {
+        let mut matches: Vec<_> = tt
+            .stops()
+            .iter()
+            .filter(|s| s.name.to_ascii_lowercase().contains("stuttgart"))
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    s.id.to_string(),
+                    tt.cluster(s.cluster).unwrap().id.clone(),
+                    tt.cluster(s.cluster).unwrap().name.clone(),
+                )
+            })
+            .collect();
+        matches.sort();
+        matches.dedup_by(|a, b| a.2 == b.2);
+        eprintln!(
+            "Stuttgart stop matches (top 10): {:?}",
+            matches.iter().take(10).collect::<Vec<_>>()
+        );
+        matches
+            .into_iter()
+            .find(|(n, _, _, _)| {
+                let nl = n.to_ascii_lowercase();
+                nl.contains("hbf") || nl.contains("hauptbahnhof")
+            })
+            .map(|(_, _, id, _)| id)
+            .unwrap_or_else(|| muc.clone())
+    };
+    eprintln!(
+        "Resolved clusters: FRA={fra} ({}) MUC={muc} ({}) HAM={ham} ({}) Basel={bas} ({}) Stuttgart={stu} ({})",
+        tt.cluster(tt.cluster_idx(&fra).unwrap()).unwrap().name,
+        tt.cluster(tt.cluster_idx(&muc).unwrap()).unwrap().name,
+        tt.cluster(tt.cluster_idx(&ham).unwrap()).unwrap().name,
+        tt.cluster(tt.cluster_idx(&bas).unwrap()).unwrap().name,
+        tt.cluster(tt.cluster_idx(&stu).unwrap()).unwrap().name,
+    );
+
+    let t_view = Instant::now();
+    let view = TimetableRtView::new(&tt, &rt);
+    let view_ms = t_view.elapsed().as_secs_f64() * 1e3;
+
+    let t_corr = Instant::now();
+    let corr =
+        compute_backward_corridor_bound(&view, &muc, TicketMode::Flex, CorridorConfig::default());
+    let corr_ms = t_corr.elapsed().as_secs_f64() * 1e3;
+    let reachable = (0..tt.n_stops() as u32)
+        .filter(|&s| corr.is_stop_reachable(s))
+        .count();
+    eprintln!(
+        "TimetableRtView::new: {view_ms:.2} ms | corridor(FRA->MUC flex): {corr_ms:.1} ms | reachable_stops={reachable}/{}",
+        tt.n_stops()
+    );
+
+    if std::env::var("RTR_SKIP_SLOW_BASE").is_ok() {
+        if std::env::var("RTR_BASE_PROBE").is_ok() {
+            let mut probe_cfg = RoutingConfig::default();
+            probe_cfg.raptor.k_sweep_scales = vec![1.0];
+            for max_tr in [0u8, 1u8] {
+                let req = QueryRequest {
+                    origin: fra.clone(),
+                    destination: muc.clone(),
+                    min_dep,
+                    max_dep,
+                    mode: TicketMode::Flex,
+                    walk_pace: WalkPace::Normal,
+                    max_transfers: max_tr,
+                    risk: RiskProfile::Balanced,
+                    theta: RiskProfile::Balanced.default_theta(),
+                    include_alternatives: true,
+                };
+                let tp = Instant::now();
+                let cands =
+                    discover_candidates(&view, &NoForecastSource, &req, &probe_cfg.raptor).unwrap();
+                eprintln!(
+                    "BASELINE probe FRA->MUC flex max_tr={max_tr} (1 k-scale, RT+static): {:.1} ms | cands={}",
+                    tp.elapsed().as_secs_f64() * 1e3,
+                    cands.len()
+                );
+            }
+        }
+        return;
+    }
+
+    let ods: [(&str, ClusterId, ClusterId, TicketMode); 5] = [
+        ("FRA->MUC flex", fra.clone(), muc.clone(), TicketMode::Flex),
+        ("HAM->MUC flex", ham, muc.clone(), TicketMode::Flex),
+        ("FRA->Basel flex", fra.clone(), bas, TicketMode::Flex),
+        ("FRA->Stuttgart flex", fra.clone(), stu, TicketMode::Flex),
+        ("FRA->MUC regional", fra, muc, TicketMode::Regional),
+    ];
+
+    let cfg = RoutingConfig::default();
+    for (label, orig, dest, mode) in ods {
+        let req = QueryRequest {
+            origin: orig,
+            destination: dest,
+            min_dep,
+            max_dep,
+            mode,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 2,
+            risk: RiskProfile::Balanced,
+            theta: RiskProfile::Balanced.default_theta(),
+            include_alternatives: true,
+        };
+        let mut samples = Vec::new();
+        let mut last_resp = None;
+        let runs = std::env::var("RTR_BENCH_RUNS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(5);
+        for run in 0..runs {
+            let tv = Instant::now();
+            let v = TimetableRtView::new(&tt, &rt);
+            let vm = tv.elapsed().as_secs_f64() * 1e3;
+            let tc = Instant::now();
+            let cands = discover_candidates(&v, &NoForecastSource, &req, &cfg.raptor).unwrap();
+            let cm = tc.elapsed().as_secs_f64() * 1e3;
+            let ts = Instant::now();
+            let resp = score_candidates(cands, &NoForecastSource, &req, now, &cfg);
+            let sm = ts.elapsed().as_secs_f64() * 1e3;
+            let total_ms = vm + cm + sm;
+            if run == 0 {
+                eprintln!(
+                    "[{label}] run0: total={total_ms:.1} ms (view={vm:.2} discover={cm:.1} score={sm:.2}) itineraries={}",
+                    resp.itineraries.len()
+                );
+            }
+            samples.push(total_ms);
+            last_resp = Some(resp);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = samples[samples.len() / 2];
+        let resp = last_resp.unwrap();
+        eprintln!(
+            "[{label}] median={med:.1} ms (min={:.1} max={:.1} n={runs}) count={}",
+            samples[0],
+            samples[samples.len() - 1],
+            resp.itineraries.len()
+        );
+        assert!(
+            !resp.itineraries.is_empty(),
+            "[{label}] expected non-empty itineraries"
+        );
+        if label == "FRA->MUC flex" {
+            assert!(
+                med < 1_000.0,
+                "FRA->MUC flex median {med:.1} ms exceeded 1000 ms budget"
+            );
+        }
+        if mode == TicketMode::Regional {
+            for it in &resp.itineraries {
+                for leg in &it.legs {
+                    assert!(
+                        !leg.is_long_distance,
+                        "ICE/IC leaked in regional mode: {} ({})",
+                        leg.line_name, leg.service_class
+                    );
+                }
+            }
+        }
+        let fmt_local = |sec: i64| -> String {
+            chrono::DateTime::from_timestamp(sec, 0)
+                .map(|dt| {
+                    dt.with_timezone(&chrono_tz::Europe::Berlin)
+                        .format("%H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default()
+        };
+        let fmt_it = |it: &rtr_routing::ResilientItinerary| {
+            let legs_desc: Vec<String> = it
+                .legs
+                .iter()
+                .map(|l| {
+                    let rt_s = l
+                        .dep_delay_sec
+                        .map(|d| format!("({:+}m)", d / 60))
+                        .unwrap_or_default();
+                    format!(
+                        "{}{} {}->{} {}",
+                        l.line_name,
+                        rt_s,
+                        fmt_local(l.sched_dep.get()),
+                        fmt_local(l.sched_arr.get()),
+                        l.service_class
+                    )
+                })
+                .collect();
+            format!(
+                "dep={} arr={} tr={} static={} dur={:.0}m acc=({}/{}) | {}",
+                fmt_local(it.dep_sched.get()),
+                fmt_local(it.arr_sched.get()),
+                it.transfers,
+                it.from_static_pass,
+                it.scheduled_duration_min,
+                it.origin_access_sec,
+                it.dest_access_sec,
+                legs_desc.join(" -> ")
+            )
+        };
+        let directs: Vec<_> = resp
+            .itineraries
+            .iter()
+            .filter(|it| it.transfers == 0)
+            .collect();
+        eprintln!("  directs ({}):", directs.len());
+        for it in directs {
+            eprintln!("    {}", fmt_it(it));
+        }
+        let fastest = resp
+            .itineraries
+            .iter()
+            .filter(|it| it.transfers > 0)
+            .take(3);
+        for it in fastest {
+            eprintln!("  {}", fmt_it(it));
+        }
+    }
 }

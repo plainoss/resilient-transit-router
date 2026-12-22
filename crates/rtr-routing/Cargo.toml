@@ -19,3 +19,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+rtr-ingest = { path = "../rtr-ingest" }

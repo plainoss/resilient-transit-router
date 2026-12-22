@@ -1831,8 +1831,10 @@ name = "rtr-routing"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "rayon",
  "rtr-core",
+ "rtr-ingest",
  "rtr-timetable",
  "serde",
  "serde_json",

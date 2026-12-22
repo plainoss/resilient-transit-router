@@ -330,3 +330,45 @@
 4. **Minimal dependency-free HTTP/1.1 test client in `tests/common/mod.rs`.**
    - *Rationale:* Avoids adding `reqwest`/`rustls`/`ring` into `rtr-serve` or the slim `edge` build lockfile.
 5. **Note on `Cargo.lock`:** Added only 5 cached pure-Rust crates (`lazy_static`, `nu-ansi-term`, `sharded-slab`, `thread_local`, `tracing-subscriber`). Regenerated strictly offline after rebasing onto `origin/main` `a59d419`.
+
+---
+
+## Stage 3.1 — routing-perf
+
+- **Branch:** `feat/s3-routing-perf` (from `origin/main` `5b73c39`)
+- **Ownership:** `crates/rtr-routing/`, `crates/rtr-timetable/src/rt_overlay.rs` (review nit #24), `crates/rtr-serve/tests/real_data.rs`, `Cargo.lock`, and this section of `safe_rust_port_status.md`.
+
+### Root Causes Profiled (Real DE `fv_free.zip + rv_free.zip + realtime-free.pb`, `2026-12-22`)
+- **Graph stats:** `stops=25512`, `clusters=8193`, `lines=1051`, `routes=13598`, `trips=43647`, `couplings=0`, `blocks=0`, `fp_total=51592`, `fp_max=56`, `matched_trips=9518`, `added_trips=0`, `cancelled=0`, `reachable_stops=16574/25512` (`FRA->MUC flex`).
+- **Bottleneck 1 — Per-call SHA-256 + `Vec` allocations in `TimetableRtView` / `corridor`:** `trip_meta()` ran SHA-256 `JourneyUidV2::compute` and allocated strings for all 43,647 trips inside `compute_backward_corridor_bound` (`77.3 ms`) and millions of times inside RAPTOR inner loops. `Timetable::couplings_of` was also an `O(couplings)` scan per call.
+- **Bottleneck 2 — Non-grouped per-label RAPTOR loop + full `CandidateTransitLeg` cloning:** `run_single_pass` cloned `Vec<CandidateTransitLeg>` (with `StopId`, `TransitRunKey`, stop names, and `Vec<u32>`) on every candidate edge before dominance checking, sorted bags on every insert past 64, and re-ran Round 1 identically across all 4 K-sweep profiles.
+- **Bottleneck 3 — `earliest_possible_arr_sec` time-travel clamping bug (`pruned_corr = 0.7%`):** Round 2+ clamped `earliest_arr = trip_min_arr.min(prev_label.earliest_possible_arr_sec)`, pinning long detours back to the first leg's arrival time so the admissible corridor bound pruned only `0.7%` (`36,538 / 4,726,128`) of Round 2 edges. Combined with per-hop `-30 min` subtraction collapsing multi-hop regional trips to `0 s`, Round 2 emitted `2.7M` labels and Round 3 exploded past `45 s`.
+- **Bottleneck 4 — Final-round wasted work:** Round 3 (`round + 1 == max_legs`) wrote `3.2M` unreachable non-destination labels into `next_bags` and scanned `~90k` route instances instead of only routes calling at the destination cluster.
+- **Bottleneck 5 — `retain_direct_and_one_transfer` skipped `dest_frontier` for `next_transfers <= 1`:** With `skip_frontier` active only on `next_transfers == 0` (direct trains), 1-transfer detours are still never pruned against 2-transfer routes because `best_arr_at_or_after(dep, max_t)` strictly bounds `tr <= max_t`.
+
+### Key Optimizations (Pure Safe Rust, `#![forbid(unsafe_code)]`, Zero Non-Test `unwrap`/`expect`/`panic`)
+1. **Zero-alloc defaulted fast hooks on `TimetableView` + `TimetableRtView`:** `trip_is_long_distance`, `trip_is_added_or_duplicated`, `has_trip_rt`, `has_any_couplings`, `route_trip_range`, `route_is_fifo_static`, `route_is_long_distance`, `trip_stop_at`, `trip_sched_dep_at`, `visit_*`, `fill_*`, FIFO binary search `first_route_trip_at_or_after`, and pre-indexed `couplings_by_trip_stop` + cached `min_policy_transfer_sec`. Also aligned `TimetableRtView::trip_stop_rt` with `trip_delay_sec` fallback (guarded by `!ev.is_unavailable()`).
+2. **`corridor.rs`:** Flat CSR reverse graph (2 allocs instead of 25,512 `Vec`s), route-hop min-edge collapsing, `trip_is_long_distance` + `has_trip_rt` + `has_any_couplings` short-circuits, and `can_beat_limit_with_legs(..., remaining_legs)` replacing per-hop `-30m` collapse with provably admissible per-remaining-leg recovery subtraction (`77.3 ms → 12.3 ms`).
+3. **`raptor.rs`:**
+   - Compact `Copy` arena `FastLabel` (zero heap allocs during search; `TransitRunKey`/`JourneyUidV2`/strings materialized only for surviving `dest_labels`).
+   - Exact suffix-min skyline `DestFrontier` per transfer bucket (`O(log F)` `best_arr_at_or_after`).
+   - Fixed `earliest_arr = trip_min_arr` (no backward clamping to leg 1).
+   - Round 1 shared across all 4 K-sweep profiles; deterministic `rayon` parallel execution across the `2 × 4` independent `(use_rt, k_sweep_scale)` passes with thread-local scratch buffers (sorted deterministically in `deduplicate_candidates`).
+   - Final-round `dest_route_max_pos` filter (`R3`: `2,101 ms → 14–21 ms`, `142×` faster) and hoisted per-`(trip, alight_stop)` corridor upper-bound check before `eligible_buf`.
+   - Inline leaf-first duplicate check + lazy bag trimming (trim on `2 × max_len` overflow and at round end).
+4. **`rtr-timetable/src/rt_overlay.rs` (nit #24):** Guarded `arr_delay_sec` and `dep_delay_sec` with `if ev.is_unavailable() { return None; }` so `Skipped`/`Cancelled` stop events never fall back to `tr.trip_delay_sec`, plus unit test `unavailable_stop_event_does_not_fall_back_to_trip_delay`.
+
+### Before / After Timings (`--release`, `RTR_GTFS_DIR` + `RTR_RT_FILE`, `10:00–13:00` local, `2026-12-22`, `n=5`)
+
+| OD / Mode | Before (`origin/main`) | After (median) | Min / Max | Itineraries | Directs Verified |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `FRA -> MUC` (`flex`) | `> 45,000 ms` (`max_tr=1` alone `> 10 s`) | **`297.4 ms`** (`> 150×`) | `293.1 / 315.8 ms` | `392` | `ICE 40 10:57->14:06`, **`ICE 11 11:50->15:16`**, **`ICE 41 11:57->15:07`**, `ICE 62 12:11->16:10`, `ICE 40 12:57->16:06` |
+| `HAM -> MUC` (`flex`) | `> 45,000 ms` | **`296.9 ms`** | `286.5 / 303.5 ms` | `348` | **`ICE 25(+4m) 10:01->15:42`**, `ICE 28 10:35->17:03`, `ICE 25 11:01->16:41`, `ICE 5 11:23->16:45`, `ICE 25 12:01->17:42`, `ICE 28 12:35->19:03` |
+| `FRA -> Basel` (`flex`) | `> 45,000 ms` | **`253.8 ms`** | `246.6 / 267.2 ms` | `345` | **`ECE 20 10:20->13:19`**, `ICE 12 10:50->13:47`, `ECE 20 12:21->15:23`, `ICE 12(+0m) 12:50->15:47` |
+| `FRA -> Stuttgart` (`flex`) | `> 45,000 ms` | **`221.1 ms`** | `217.0 / 238.9 ms` | `415` | `ICE 62(+3m) 10:10->11:53`, **`ICE 22 11:20->12:38`**, `ICE 11 11:50->13:11`, `ICE 62 12:11->13:52` |
+| `FRA -> MUC` (`regional`) | `> 45,000 ms` | **`401.7 ms`** | `397.4 / 402.4 ms` | `125` | `0` directs, `0` ICE/IC leaks (`S6/S3/S5 -> RE55 -> RE80`) |
+| `rtr-serve` `GET /api/route` `FRA->MUC` | `> 45,000 ms` | **`289.5 ms`** | HTTP `200`, `ReplayManifest` | `333` | No fabricated quantiles (`p90_duration_min: null`) |
+
+- Phase breakdown (`FRA->MUC flex`): `TimetableRtView::new = 0.01 ms`, `corridor = 12.3 ms` (was `77.3 ms`), `R1 = 0.5 ms`, `R3 = 14–21 ms` (was `2,101 ms`), `score_candidates (NoForecastSource) = 0.4 ms`.
+- Notes on live 2026-12-22 data (`feed_timestamp = 1797935086`): `ICE 25` shows live `+4m`, `ICE 62` shows `+3m`, `ICE 40`/`ICE 11`/`ICE 41`/`ICE 22`/`ECE 20` were on-time/scheduled in that snapshot; `RE70` was not a direct `FRA->Basel` or `FRA->Stuttgart` run in the 10:00–13:00 window (only appeared as intermediate leg in `FRA->Basel` / `FRA->Stuttgart` transfers), and `added_trips=0`/`cancelled=0` in `realtime-free.pb`.
+- Note on `Cargo.lock`: added `rtr-ingest` and `chrono-tz` strictly as `[dev-dependencies]` of `rtr-routing` (zero new external crates; resolved offline).

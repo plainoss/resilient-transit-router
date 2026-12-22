@@ -161,6 +161,138 @@ pub trait TimetableView: Sync {
     fn track_at(&self, _trip: u32, _pos: usize) -> Option<String> {
         None
     }
+
+    // ---- Fast zero-allocation / metadata-light hooks (defaulted for compat) ----
+
+    /// Lightweight check for `is_long_distance` without computing `JourneyUidV2`.
+    #[inline]
+    fn trip_is_long_distance(&self, trip: u32) -> Option<bool> {
+        self.trip_meta(trip).map(|m| m.is_long_distance)
+    }
+
+    /// Lightweight check for `is_added_or_duplicated` without computing `JourneyUidV2`.
+    #[inline]
+    fn trip_is_added_or_duplicated(&self, trip: u32) -> bool {
+        self.trip_meta(trip)
+            .is_some_and(|m| m.is_added_or_duplicated)
+    }
+
+    /// Returns `false` if `trip` is definitely absent from the realtime overlay.
+    #[inline]
+    fn has_trip_rt(&self, _trip: u32) -> bool {
+        true
+    }
+
+    /// Returns `false` if the timetable contains no split/join couplings at all.
+    #[inline]
+    fn has_any_couplings(&self) -> bool {
+        true
+    }
+
+    /// Returns contiguous `(first_trip, n_trips)` for `route` when available.
+    #[inline]
+    fn route_trip_range(&self, _route: u32) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// True if trips in `route` are sorted monotonically in FIFO static departure order.
+    #[inline]
+    fn route_is_fifo_static(&self, _route: u32) -> bool {
+        false
+    }
+
+    /// Lightweight `is_long_distance` check for all trips on `route`.
+    #[inline]
+    fn route_is_long_distance(&self, route: u32) -> Option<bool> {
+        self.route_trip_range(route)
+            .filter(|&(_, n)| n > 0)
+            .and_then(|(first, _)| self.trip_is_long_distance(first))
+    }
+
+    /// Number of stops on `route`.
+    #[inline]
+    fn route_n_stops(&self, route: u32) -> usize {
+        self.route_stops(route).len()
+    }
+
+    /// Scheduled departure at `(trip, pos)` without allocating the full trip vector.
+    #[inline]
+    fn trip_sched_dep_at(&self, trip: u32, pos: usize) -> Option<SchedEpoch> {
+        self.trip_stop_times(trip).get(pos).map(|st| st.sched_dep)
+    }
+
+    /// Single stop-time event at `(trip, pos)` without allocating the full trip vector.
+    #[inline]
+    fn trip_stop_at(&self, trip: u32, pos: usize) -> Option<ViewStopTime> {
+        self.trip_stop_times(trip).get(pos).copied()
+    }
+
+    /// Visits `(route_idx, stop_pos)` pairs calling at `stop` without allocating.
+    fn visit_routes_at_stop(&self, stop: u32, f: &mut dyn FnMut(u32, u32)) {
+        for (r, p) in self.routes_at_stop(stop) {
+            f(r, p);
+        }
+    }
+
+    /// Visits trip indices along `route` without allocating.
+    fn visit_route_trips(&self, route: u32, f: &mut dyn FnMut(u32)) {
+        for t in self.route_trips(route) {
+            f(t);
+        }
+    }
+
+    /// Visits transitively closed footpaths leaving `stop` without allocating.
+    fn visit_footpaths_from(&self, stop: u32, f: &mut dyn FnMut(ViewFootpath)) {
+        for fp in self.footpaths_from(stop) {
+            f(fp);
+        }
+    }
+
+    /// Appends scheduled stop-time events of `trip` into `out` (cleared first).
+    fn fill_trip_stop_times(&self, trip: u32, out: &mut Vec<ViewStopTime>) {
+        out.clear();
+        out.extend(self.trip_stop_times(trip));
+    }
+
+    /// Appends coupling peer trip indices at `(trip, at_stop)` into `out` (cleared first).
+    fn fill_coupling_peers_at(&self, trip: u32, at_stop: u32, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend(self.coupling_peers_at(trip, at_stop));
+    }
+
+    /// Binary-searches the first trip index offset on `route` whose scheduled
+    /// departure at `pos` is `>= min_dep` (only valid when `route_is_fifo_static`).
+    fn first_route_trip_at_or_after(
+        &self,
+        route: u32,
+        pos: usize,
+        min_dep: SchedEpoch,
+    ) -> Option<u32> {
+        let (first, n) = self.route_trip_range(route)?;
+        let (mut lo, mut hi) = (0u32, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let dep = self.trip_sched_dep_at(first.saturating_add(mid), pos)?;
+            if dep < min_dep {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(lo)
+    }
+
+    /// Appends footpaths leaving `stop` into `out` (cleared first).
+    fn fill_footpaths_from(&self, stop: u32, out: &mut Vec<ViewFootpath>) {
+        out.clear();
+        out.extend(self.footpaths_from(stop));
+    }
+
+    /// Appends `(route, pos)` pairs calling at `stop` into `out` (cleared first).
+    fn fill_routes_at_stop(&self, stop: u32, out: &mut Vec<(u32, u32)>) {
+        out.clear();
+        out.extend(self.routes_at_stop(stop));
+    }
 }
 
 /// Deterministic in-crate synthetic timetable implementing [`TimetableView`].
@@ -552,5 +684,90 @@ impl TimetableView for SyntheticTimetable {
             .get(&(trip, at_stop))
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn trip_is_long_distance(&self, trip: u32) -> Option<bool> {
+        self.trips
+            .get(trip as usize)
+            .map(|t| t.meta.is_long_distance)
+    }
+
+    fn trip_is_added_or_duplicated(&self, trip: u32) -> bool {
+        self.trips
+            .get(trip as usize)
+            .is_some_and(|t| t.meta.is_added_or_duplicated)
+    }
+
+    fn has_any_couplings(&self) -> bool {
+        !self.couplings.is_empty()
+    }
+
+    fn route_n_stops(&self, route: u32) -> usize {
+        self.routes.get(route as usize).map_or(0, |r| r.stops.len())
+    }
+
+    fn trip_sched_dep_at(&self, trip: u32, pos: usize) -> Option<SchedEpoch> {
+        self.trips
+            .get(trip as usize)
+            .and_then(|t| t.stop_times.get(pos))
+            .map(|st| st.sched_dep)
+    }
+
+    fn trip_stop_at(&self, trip: u32, pos: usize) -> Option<ViewStopTime> {
+        self.trips
+            .get(trip as usize)
+            .and_then(|t| t.stop_times.get(pos).copied())
+    }
+
+    fn visit_routes_at_stop(&self, stop: u32, f: &mut dyn FnMut(u32, u32)) {
+        if let Some(list) = self.stop_routes.get(stop as usize) {
+            for &(r, p) in list {
+                f(r, p);
+            }
+        }
+    }
+
+    fn visit_route_trips(&self, route: u32, f: &mut dyn FnMut(u32)) {
+        if let Some(r) = self.routes.get(route as usize) {
+            for &t in &r.trips {
+                f(t);
+            }
+        }
+    }
+
+    fn visit_footpaths_from(&self, stop: u32, f: &mut dyn FnMut(ViewFootpath)) {
+        if let Some(list) = self.footpaths.get(stop as usize) {
+            for &fp in list {
+                f(fp);
+            }
+        }
+    }
+
+    fn fill_trip_stop_times(&self, trip: u32, out: &mut Vec<ViewStopTime>) {
+        out.clear();
+        if let Some(t) = self.trips.get(trip as usize) {
+            out.extend_from_slice(&t.stop_times);
+        }
+    }
+
+    fn fill_coupling_peers_at(&self, trip: u32, at_stop: u32, out: &mut Vec<u32>) {
+        out.clear();
+        if let Some(list) = self.couplings.get(&(trip, at_stop)) {
+            out.extend_from_slice(list);
+        }
+    }
+
+    fn fill_footpaths_from(&self, stop: u32, out: &mut Vec<ViewFootpath>) {
+        out.clear();
+        if let Some(list) = self.footpaths.get(stop as usize) {
+            out.extend_from_slice(list);
+        }
+    }
+
+    fn fill_routes_at_stop(&self, stop: u32, out: &mut Vec<(u32, u32)>) {
+        out.clear();
+        if let Some(list) = self.stop_routes.get(stop as usize) {
+            out.extend_from_slice(list);
+        }
     }
 }

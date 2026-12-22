@@ -316,17 +316,27 @@ impl RtOverlay {
     }
 
     /// Returns the signed arrival delay in seconds at `(trip, pos)`.
+    /// Returns `None` if the stop event is skipped or cancelled.
     #[inline]
     pub fn arr_delay_sec(&self, trip: TripIdx, pos: usize) -> Option<i32> {
         let tr = self.trips.get(&trip)?;
-        tr.event_at(pos).arr_delay_sec.or(tr.trip_delay_sec)
+        let ev = tr.event_at(pos);
+        if ev.is_unavailable() {
+            return None;
+        }
+        ev.arr_delay_sec.or(tr.trip_delay_sec)
     }
 
     /// Returns the signed departure delay in seconds at `(trip, pos)`.
+    /// Returns `None` if the stop event is skipped or cancelled.
     #[inline]
     pub fn dep_delay_sec(&self, trip: TripIdx, pos: usize) -> Option<i32> {
         let tr = self.trips.get(&trip)?;
-        tr.event_at(pos).dep_delay_sec.or(tr.trip_delay_sec)
+        let ev = tr.event_at(pos);
+        if ev.is_unavailable() {
+            return None;
+        }
+        ev.dep_delay_sec.or(tr.trip_delay_sec)
     }
 
     /// Computes the realtime arrival epoch from the immutable timetable's
@@ -431,5 +441,49 @@ mod tests {
         let early = StopEventRt::from_delays(Some(-60), Some(-60));
         assert_eq!(early.state, RealtimeState::Early(-60));
         assert_eq!(early.rt_arr(sched), Some(RtEpoch::from_utc(1_766_398_740)));
+    }
+
+    #[test]
+    fn unavailable_stop_event_does_not_fall_back_to_trip_delay() {
+        let mut ov = RtOverlay::empty();
+        let trip = TripIdx(7);
+        ov.set_trip(
+            trip,
+            TripRt {
+                state: RealtimeState::Delayed(300),
+                trip_delay_sec: Some(300),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(120), Some(180)),
+                    StopEventRt {
+                        state: RealtimeState::Skipped,
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        uncertainty_sec: None,
+                        track_changed: false,
+                    },
+                    StopEventRt {
+                        state: RealtimeState::Cancelled,
+                        arr_delay_sec: Some(60),
+                        dep_delay_sec: Some(60),
+                        uncertainty_sec: None,
+                        track_changed: false,
+                    },
+                    StopEventRt::NO_DATA,
+                ],
+                track_overrides: Vec::new(),
+                update_ts: None,
+            },
+        );
+        // Normal event with explicit delays uses its own values.
+        assert_eq!(ov.arr_delay_sec(trip, 0), Some(120));
+        assert_eq!(ov.dep_delay_sec(trip, 0), Some(180));
+        // Skipped and Cancelled events MUST return None, never trip_delay_sec or stale delays.
+        assert_eq!(ov.arr_delay_sec(trip, 1), None);
+        assert_eq!(ov.dep_delay_sec(trip, 1), None);
+        assert_eq!(ov.arr_delay_sec(trip, 2), None);
+        assert_eq!(ov.dep_delay_sec(trip, 2), None);
+        // NO_DATA event still falls back to trip_delay_sec.
+        assert_eq!(ov.arr_delay_sec(trip, 3), Some(300));
+        assert_eq!(ov.dep_delay_sec(trip, 3), Some(300));
     }
 }

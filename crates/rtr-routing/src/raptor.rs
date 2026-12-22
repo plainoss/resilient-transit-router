@@ -8,18 +8,20 @@
 //! - Explicit retention of non-dominated direct & 1-transfer candidates up to `min_arr + slack`
 //! - `Vec<TransitRunKey>` transit-only dedup across K-sweep profiles & static-vs-RT passes
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rtr_core::{
-    LegKind, QueryRequest, RealtimeState, RtEpoch, SchedEpoch, StopId, TicketMode, TransitRunKey,
-    WalkPace,
+    JourneyUidV2, LegKind, QueryRequest, RealtimeState, RtEpoch, SchedEpoch, StopId, TicketMode,
+    TransitRunKey, WalkPace,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::corridor::{BackwardCorridorBound, CorridorConfig, compute_backward_corridor_bound};
 use crate::error::{Result, RoutingError};
 use crate::forecast::ForecastSource;
-use crate::timetable_view::{ClusterAccess, TimetableView, mode_allows_service};
+use crate::timetable_view::{
+    ClusterAccess, TimetableView, ViewFootpath, ViewStopTime, ViewTripMeta, mode_allows_service,
+};
 
 /// Default `ε`-slack (45 min) for stochastic-safe RAPTOR dominance.
 pub const DEFAULT_RISK_SLACK_SEC: i64 = 45 * 60;
@@ -198,18 +200,35 @@ pub fn scale_intermediate_transfer_sec(
     }
 }
 
-#[derive(Debug, Clone)]
-struct Label {
+const NO_PARENT: u32 = u32::MAX;
+
+/// Compact zero-allocation arena label used during RAPTOR discovery.
+/// Strings, `TransitRunKey`, and `JourneyUidV2` SHA-256 hashes are materialized
+/// ONLY for surviving destination itineraries after search completes.
+#[derive(Debug, Clone, Copy)]
+struct FastLabel {
     dep_sched_sec: i64,
     arr_sec: i64,
     earliest_possible_arr_sec: i64,
-    transfers: u8,
     risk_upper_bound: i64,
     stop: u32,
     origin_access_sec: u32,
-    legs: Vec<CandidateTransitLeg>,
-    last_trip: u32,
-    visited_trips: Vec<u32>,
+    trip: u32,
+    board_pos: u32,
+    alight_pos: u32,
+    parent: u32,
+    transfer_walk_before_sec: u32,
+    sched_dep_sec: i64,
+    sched_arr_sec: i64,
+    rt_dep_sec: Option<i64>,
+    rt_arr_sec: Option<i64>,
+    dep_delay_sec: Option<i32>,
+    arr_delay_sec: Option<i32>,
+    rt_state: RealtimeState,
+    transfers: u8,
+    leg_count: u8,
+    is_stay_seated: bool,
+    track_changed: bool,
 }
 
 /// Stochastic-safe profile Pareto dominance check: `a` strictly dominates `b`
@@ -217,147 +236,552 @@ struct Label {
 /// more than `slack_sec` on arrival, has `<=` transfers, AND has `<=` risk
 /// upper bound.
 #[inline]
-fn label_dominates(a: &Label, b: &Label, slack_sec: i64) -> bool {
+fn label_dominates(a: &FastLabel, b: &FastLabel, slack_sec: i64) -> bool {
     a.dep_sched_sec >= b.dep_sched_sec
         && a.transfers <= b.transfers
         && a.risk_upper_bound <= b.risk_upper_bound
         && a.arr_sec.saturating_add(slack_sec) < b.arr_sec
 }
 
-/// Inserts `cand` into a stop bag using risk-augmented Pareto dominance.
-/// Keeps distinct transit sequences so slower-but-safer direct options survive.
-fn insert_label(bag: &mut Vec<Label>, cand: Label, slack_sec: i64, max_len: usize) -> bool {
-    // Reject if identical transit sequence already exists with equal or better arrival.
-    if let Some(pos) = bag.iter().position(|existing| {
-        existing.legs.len() == cand.legs.len()
-            && existing
-                .legs
-                .iter()
-                .zip(cand.legs.iter())
-                .all(|(x, y)| x.run_key == y.run_key)
-    }) {
-        if cand.arr_sec < bag[pos].arr_sec {
-            bag[pos] = cand;
+/// True if `trip` was already boarded somewhere along `label_idx`'s ancestor chain.
+#[inline]
+fn visited_trip(nodes: &[FastLabel], mut label_idx: u32, trip: u32) -> bool {
+    while label_idx != NO_PARENT {
+        let Some(node) = nodes.get(label_idx as usize) else {
+            break;
+        };
+        if node.trip == trip {
+            return true;
+        }
+        label_idx = node.parent;
+    }
+    false
+}
+
+/// True if two labels share the exact same `(trip, board_pos, alight_pos)` chain.
+#[inline]
+fn same_transit_seq(nodes: &[FastLabel], a: &FastLabel, b: &FastLabel) -> bool {
+    if a.leg_count != b.leg_count {
+        return false;
+    }
+    if a.trip != b.trip || a.board_pos != b.board_pos || a.alight_pos != b.alight_pos {
+        return false;
+    }
+    let mut pa = a.parent;
+    let mut pb = b.parent;
+    while pa != NO_PARENT && pb != NO_PARENT {
+        let (Some(na), Some(nb)) = (nodes.get(pa as usize), nodes.get(pb as usize)) else {
+            return false;
+        };
+        if na.trip != nb.trip || na.board_pos != nb.board_pos || na.alight_pos != nb.alight_pos {
+            return false;
+        }
+        pa = na.parent;
+        pb = nb.parent;
+    }
+    pa == pb
+}
+
+/// Suffix-min skyline per transfer count: within each transfer bucket `t`,
+/// `(dep_sched_sec, arr_sec)` pairs are strictly increasing in BOTH `dep` and `arr`.
+/// Therefore `partition_point(|&(d, _)| d < dep_sec)` yields the exact minimum
+/// arrival across all destination labels with `d >= dep_sec` and `transfers == t`.
+#[derive(Debug, Clone)]
+struct DestFrontier {
+    by_transfers: Vec<Vec<(i64, i64)>>,
+}
+
+impl DestFrontier {
+    fn new(max_transfers: u8) -> Self {
+        Self {
+            by_transfers: vec![Vec::new(); usize::from(max_transfers) + 1],
+        }
+    }
+
+    fn clear(&mut self) {
+        for v in &mut self.by_transfers {
+            v.clear();
+        }
+    }
+
+    fn clone_from_other(&mut self, other: &Self) {
+        for (dst, src) in self.by_transfers.iter_mut().zip(other.by_transfers.iter()) {
+            dst.clear();
+            dst.extend_from_slice(src);
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, dep_sec: i64, arr_sec: i64, transfers: u8) {
+        let Some(sky) = self.by_transfers.get_mut(usize::from(transfers)) else {
+            return;
+        };
+        let pos = sky.partition_point(|&(d, _)| d < dep_sec);
+        // If any entry with d >= dep_sec already has arr <= arr_sec, `dep_sec, arr_sec` is redundant.
+        if let Some(&(_, a_right)) = sky.get(pos)
+            && a_right <= arr_sec
+        {
+            return;
+        }
+        // Remove entries on the left (d <= dep_sec) that are now dominated (a >= arr_sec).
+        let mut keep_left = pos;
+        while keep_left > 0 && sky[keep_left - 1].1 >= arr_sec {
+            keep_left -= 1;
+        }
+        if keep_left < pos {
+            sky.drain(keep_left..pos);
+        }
+        // If an entry with exact same dep_sec remains at `keep_left`, we already checked it was
+        // strictly better (a_right < arr_sec) so the early return above fired.
+        sky.insert(keep_left, (dep_sec, arr_sec));
+    }
+
+    #[inline]
+    fn best_arr_at_or_after(&self, dep_sec: i64, max_t: u8) -> Option<i64> {
+        let limit = usize::from(max_t).min(self.by_transfers.len().saturating_sub(1));
+        let mut best: Option<i64> = None;
+        for sky in &self.by_transfers[..=limit] {
+            let pos = sky.partition_point(|&(d, _)| d < dep_sec);
+            if let Some(&(_, a)) = sky.get(pos) {
+                best = Some(best.map_or(a, |b| b.min(a)));
+            }
+        }
+        best
+    }
+}
+
+/// Inserts `cand` into a stop bag of arena indices using risk-augmented Pareto
+/// dominance. Only pushes `cand` into `nodes` if accepted.
+///
+/// Uses a fast reject threshold when `bag.len() == max_len` and defers sorting
+/// until the bag reaches `max_len * 2`, avoiding an `O(max_len log max_len)`
+/// sort on every insertion during high-fanout hubs. Call [`trim_bag`] once at
+/// the end of a round to restore the exact `max_len` cap.
+#[inline]
+fn insert_fast_label(
+    nodes: &mut Vec<FastLabel>,
+    bag: &mut Vec<u32>,
+    cand: FastLabel,
+    slack_sec: i64,
+    max_len: usize,
+) -> bool {
+    let mut best_dup_pos: Option<usize> = None;
+    let mut dominated = false;
+    let mut has_dominated_existing = false;
+    let cand_trip = cand.trip;
+    let cand_bp = cand.board_pos;
+    let cand_ap = cand.alight_pos;
+    let cand_legs = cand.leg_count;
+    let cand_dep = cand.dep_sched_sec;
+    let cand_arr = cand.arr_sec;
+    let cand_tr = cand.transfers;
+    let cand_risk = cand.risk_upper_bound;
+
+    for (pos, &idx) in bag.iter().enumerate() {
+        let existing = &nodes[idx as usize];
+        // Fast inline duplicate check: only walk parent chain if leaf matches.
+        if existing.leg_count == cand_legs
+            && existing.trip == cand_trip
+            && existing.board_pos == cand_bp
+            && existing.alight_pos == cand_ap
+            && same_transit_seq(nodes, existing, &cand)
+        {
+            best_dup_pos = Some(pos);
+            break;
+        }
+        if existing.dep_sched_sec >= cand_dep
+            && existing.transfers <= cand_tr
+            && existing.risk_upper_bound <= cand_risk
+            && existing.arr_sec.saturating_add(slack_sec) < cand_arr
+        {
+            dominated = true;
+            break;
+        }
+        if cand_dep >= existing.dep_sched_sec
+            && cand_tr <= existing.transfers
+            && cand_risk <= existing.risk_upper_bound
+            && cand_arr.saturating_add(slack_sec) < existing.arr_sec
+        {
+            has_dominated_existing = true;
+        }
+    }
+
+    if let Some(pos) = best_dup_pos {
+        let existing_idx = bag[pos] as usize;
+        if cand_arr < nodes[existing_idx].arr_sec {
+            nodes[existing_idx] = cand;
             return true;
         }
         return false;
     }
 
-    if bag
-        .iter()
-        .any(|existing| label_dominates(existing, &cand, slack_sec))
-    {
+    if dominated {
         return false;
     }
 
-    // Remove labels strictly dominated by `cand`.
-    bag.retain(|existing| !label_dominates(&cand, existing, slack_sec));
-    bag.push(cand);
+    if has_dominated_existing {
+        bag.retain(|&idx| !label_dominates(&cand, &nodes[idx as usize], slack_sec));
+    }
 
-    if bag.len() > max_len {
-        // Prioritize fewer transfers, lower risk, then earlier arrival.
-        bag.sort_by_key(|l| (l.transfers, l.arr_sec, l.risk_upper_bound));
-        bag.truncate(max_len);
+    let new_idx = nodes.len() as u32;
+    nodes.push(cand);
+    bag.push(new_idx);
+
+    if bag.len() >= max_len.saturating_mul(2).max(16) {
+        trim_bag(nodes, bag, max_len);
     }
     true
 }
 
-/// Executes a single RAPTOR pass (either RT or static fallback) for one
-/// K-sweep intermediate transfer-time multiplier.
-#[allow(clippy::too_many_arguments)]
-fn run_single_pass<T: TimetableView, F: ForecastSource>(
+#[inline]
+fn trim_bag(nodes: &[FastLabel], bag: &mut Vec<u32>, max_len: usize) {
+    if bag.len() > max_len {
+        bag.sort_unstable_by_key(|&idx| {
+            let l = &nodes[idx as usize];
+            (l.transfers, l.arr_sec, l.risk_upper_bound)
+        });
+        bag.truncate(max_len);
+    }
+}
+
+/// Cached minimal forecast key for trips when a forecast snapshot is active.
+struct ForecastRiskCache<'a, F: ForecastSource> {
+    forecast: &'a F,
+    enabled: bool,
+    juid_by_trip: HashMap<u32, Option<JourneyUidV2>>,
+}
+
+impl<'a, F: ForecastSource> ForecastRiskCache<'a, F> {
+    fn new(forecast: &'a F) -> Self {
+        Self {
+            forecast,
+            enabled: forecast.meta().availability.is_available(),
+            juid_by_trip: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn risk_score<T: TimetableView>(&mut self, view: &T, trip: u32, alight_seq: u32) -> i64 {
+        if !self.enabled {
+            return 0;
+        }
+        let juid = self
+            .juid_by_trip
+            .entry(trip)
+            .or_insert_with(|| view.trip_meta(trip).map(|m| m.journey_uid));
+        let Some(uid) = juid.as_ref() else {
+            return 0;
+        };
+        self.forecast
+            .event_forecast(uid, alight_seq)
+            .map(|fc| fc.risk_upper_bound_score())
+            .unwrap_or(0)
+    }
+}
+
+/// Materializes an accepted arena destination label into a full [`CandidateItinerary`].
+fn materialize_itinerary<T: TimetableView>(
     view: &T,
-    forecast: &F,
+    nodes: &[FastLabel],
+    dest_label_idx: u32,
+    dest_access_map: &HashMap<u32, u32>,
+    use_rt: bool,
+    scale_bps: u32,
+    meta_cache: &mut HashMap<u32, ViewTripMeta>,
+) -> Option<CandidateItinerary> {
+    let dest_node = nodes.get(dest_label_idx as usize)?;
+    let mut chain: Vec<&FastLabel> = Vec::with_capacity(usize::from(dest_node.leg_count));
+    let mut cur = dest_label_idx;
+    while cur != NO_PARENT {
+        let node = nodes.get(cur as usize)?;
+        chain.push(node);
+        cur = node.parent;
+    }
+    chain.reverse();
+    let (Some(&first_n), Some(&last_n)) = (chain.first(), chain.last()) else {
+        return None;
+    };
+
+    let mut legs = Vec::with_capacity(chain.len());
+    let mut transit_keys = Vec::with_capacity(chain.len());
+    for n in chain {
+        if !meta_cache.contains_key(&n.trip)
+            && let Some(m) = view.trip_meta(n.trip)
+        {
+            meta_cache.insert(n.trip, m);
+        }
+        let meta = meta_cache.get(&n.trip)?;
+        let board_st = view.trip_stop_at(n.trip, n.board_pos as usize)?;
+        let alight_st = view.trip_stop_at(n.trip, n.alight_pos as usize)?;
+        let board_sid = view.stop_id(board_st.stop)?.clone();
+        let alight_sid = view.stop_id(alight_st.stop)?.clone();
+        let run_key = TransitRunKey::try_new(
+            LegKind::Transit,
+            meta.operator_uid.clone(),
+            meta.journey_uid.clone(),
+            board_sid.clone(),
+            alight_sid.clone(),
+            board_st.sched_dep,
+        )
+        .ok()?;
+        transit_keys.push(run_key.clone());
+        legs.push(CandidateTransitLeg {
+            trip_idx: n.trip,
+            line_name: meta.line_name.clone(),
+            service_class: meta.service_class.clone(),
+            is_long_distance: meta.is_long_distance,
+            board_stop_idx: board_st.stop,
+            alight_stop_idx: alight_st.stop,
+            board_stop: board_sid,
+            alight_stop: alight_sid,
+            board_stop_name: view.stop_name(board_st.stop).to_string(),
+            alight_stop_name: view.stop_name(alight_st.stop).to_string(),
+            board_seq: board_st.seq,
+            alight_seq: alight_st.seq,
+            sched_dep: board_st.sched_dep,
+            sched_arr: alight_st.sched_arr,
+            rt_dep: n.rt_dep_sec.map(RtEpoch::from_utc),
+            rt_arr: n.rt_arr_sec.map(RtEpoch::from_utc),
+            dep_delay_sec: n.dep_delay_sec,
+            arr_delay_sec: n.arr_delay_sec,
+            rt_state: n.rt_state,
+            track_changed: n.track_changed,
+            is_stay_seated_from_prev: n.is_stay_seated,
+            transfer_walk_before_sec: n.transfer_walk_before_sec,
+            run_key,
+        });
+    }
+
+    let dest_access_sec = dest_access_map.get(&last_n.stop).copied().unwrap_or(0);
+    Some(CandidateItinerary {
+        dep_sched: SchedEpoch::from_utc(first_n.sched_dep_sec),
+        arr_sched: SchedEpoch::from_utc(last_n.sched_arr_sec),
+        dep_rt: first_n.rt_dep_sec.map(RtEpoch::from_utc),
+        arr_rt: last_n.rt_arr_sec.map(RtEpoch::from_utc),
+        origin_access_sec: dest_node.origin_access_sec,
+        dest_access_sec,
+        transfers: dest_node.transfers,
+        transit_keys,
+        legs,
+        from_static_pass: !use_rt,
+        risk_upper_bound: dest_node.risk_upper_bound,
+        k_sweep_scale_bps: scale_bps,
+    })
+}
+
+/// Transfer arrival waiting at a boarding stop in rounds `r >= 1`.
+#[derive(Debug, Clone, Copy)]
+struct BoardArrival {
+    label_idx: u32,
+    ready_sec: i64,
+    dep_sched_sec: i64,
+    risk_upper_bound: i64,
+    origin_access_sec: u32,
+    walk_sec: u32,
+    next_transfers: u8,
+    prev_leg_count: u8,
+}
+
+/// Direct stay-seated or coupling continuation queued for a single trip.
+#[derive(Debug, Clone, Copy)]
+struct StaySeatedItem {
+    label_idx: u32,
+    from_stop: u32,
+    next_trip: u32,
+    arr_sec: i64,
+    dep_sched_sec: i64,
+    risk_upper_bound: i64,
+    origin_access_sec: u32,
+    transfers: u8,
+    prev_leg_count: u8,
+}
+
+/// Reusable scratch buffers shared across K-sweep profiles and RT/static passes.
+struct RaptorScratch {
+    nodes: Vec<FastLabel>,
+    cur_bags: Vec<Vec<u32>>,
+    cur_touched: Vec<u32>,
+    next_bags: Vec<Vec<u32>>,
+    next_touched: Vec<u32>,
+    next_gen: Vec<u32>,
+    board_bags: Vec<Vec<BoardArrival>>,
+    board_touched: Vec<u32>,
+    board_gen: Vec<u32>,
+    gen_counter: u32,
+    dest_labels: Vec<u32>,
+    dest_frontier: DestFrontier,
+    st_buf: Vec<ViewStopTime>,
+    fp_buf: Vec<ViewFootpath>,
+    route_buf: Vec<(u32, u32)>,
+    peer_buf: Vec<u32>,
+    stay_items: Vec<StaySeatedItem>,
+    eligible_buf: Vec<BoardArrival>,
+}
+
+impl RaptorScratch {
+    fn new(n_stops: usize, max_transfers: u8) -> Self {
+        Self {
+            nodes: Vec::new(),
+            cur_bags: vec![Vec::new(); n_stops],
+            cur_touched: Vec::new(),
+            next_bags: vec![Vec::new(); n_stops],
+            next_touched: Vec::new(),
+            next_gen: vec![0u32; n_stops],
+            board_bags: vec![Vec::new(); n_stops],
+            board_touched: Vec::new(),
+            board_gen: vec![0u32; n_stops],
+            gen_counter: 1,
+            dest_labels: Vec::new(),
+            dest_frontier: DestFrontier::new(max_transfers),
+            st_buf: Vec::new(),
+            fp_buf: Vec::new(),
+            route_buf: Vec::new(),
+            peer_buf: Vec::new(),
+            stay_items: Vec::new(),
+            eligible_buf: Vec::new(),
+        }
+    }
+
+    fn bump_gen(&mut self) -> u32 {
+        self.gen_counter = self.gen_counter.wrapping_add(1);
+        if self.gen_counter == 0 {
+            self.next_gen.fill(0);
+            self.board_gen.fill(0);
+            self.gen_counter = 1;
+        }
+        self.gen_counter
+    }
+
+    fn clear_all(&mut self) {
+        self.nodes.clear();
+        for &s in &self.cur_touched {
+            if let Some(b) = self.cur_bags.get_mut(s as usize) {
+                b.clear();
+            }
+        }
+        self.cur_touched.clear();
+        for &s in &self.next_touched {
+            if let Some(b) = self.next_bags.get_mut(s as usize) {
+                b.clear();
+            }
+        }
+        self.next_touched.clear();
+        for &s in &self.board_touched {
+            if let Some(b) = self.board_bags.get_mut(s as usize) {
+                b.clear();
+            }
+        }
+        self.board_touched.clear();
+        self.dest_labels.clear();
+        self.dest_frontier.clear();
+    }
+}
+
+/// Snapshot of Round 1 state (independent of `k_sweep_scale` and `walk_pace`).
+struct Round1Snapshot {
+    nodes_len: usize,
+    marked_bags: Vec<(u32, Vec<u32>)>,
+    dest_labels: Vec<u32>,
+    dest_frontier: DestFrontier,
+}
+
+/// Executes Round 1 (first transit leg from ALL origin cluster platforms).
+/// Origin `access_sec` is UNSCALED and NEVER shifts `sched_dep` or `[min_dep, max_dep]`.
+#[allow(clippy::too_many_arguments)]
+fn run_round_1<T: TimetableView, F: ForecastSource>(
+    view: &T,
+    fc_cache: &mut ForecastRiskCache<'_, F>,
+    scratch: &mut RaptorScratch,
     origin_access: &[ClusterAccess],
     dest_access_map: &HashMap<u32, u32>,
     min_dep: SchedEpoch,
     max_dep: SchedEpoch,
     mode: TicketMode,
-    walk_pace: WalkPace,
-    max_transfers: u8,
-    k_sweep_scale: f64,
     use_rt: bool,
     config: &RaptorConfig,
     corridor: Option<&BackwardCorridorBound>,
-) -> Vec<CandidateItinerary> {
+) -> Round1Snapshot {
     let n_stops = view.n_stops();
-    let max_legs = usize::from(max_transfers) + 1;
     let recovery_margin = config.corridor_config.max_recovery_margin_sec();
     let slack_sec = config.risk_slack_sec.max(0);
+    scratch.clear_all();
+    let mark_gen = scratch.bump_gen();
 
-    // Best arrival observed at destination cluster per departure epoch & transfers:
-    // `(dep_sched_sec, arr_sec, transfers)` used strictly for profile- and
-    // transfer-admissible corridor pruning (only prunes against a feasible trip
-    // departing >= `dep_sched_sec` with `<= cand_transfers`).
-    let mut dest_frontier: Vec<(i64, i64, u8)> = Vec::new();
-    let mut dest_labels: Vec<Label> = Vec::new();
-
-    let best_arr_at_or_after =
-        |frontier: &[(i64, i64, u8)], dep_sec: i64, max_t: u8| -> Option<i64> {
-            frontier
-                .iter()
-                .filter(|&&(d, _, tr)| d >= dep_sec && tr <= max_t)
-                .map(|&(_, a, _)| a)
-                .min()
-        };
-
-    // Per-round stop bags: `round_bags[r][stop]`.
-    // Round 0 is the virtual origin seed (no transit legs yet); we scan leg 0
-    // explicitly from origin_access stops enforcing `[min_dep, max_dep]` on the
-    // first transit leg's `sched_dep`.
-    let mut cur_bags: Vec<Vec<Label>> = vec![Vec::new(); n_stops];
-    let mut marked_stops: HashSet<u32> = HashSet::new();
-
-    // ---- Round 1: First transit leg from ALL origin cluster platforms ----
-    // Origin `access_sec` is UNSCALED and NEVER shifts `sched_dep` or `[min_dep, max_dep]`.
     for oa in origin_access {
-        for (route, board_pos) in view.routes_at_stop(oa.stop) {
-            for trip in view.route_trips(route) {
+        view.fill_routes_at_stop(oa.stop, &mut scratch.route_buf);
+        for r_idx in 0..scratch.route_buf.len() {
+            let (route, board_pos) = scratch.route_buf[r_idx];
+            if let Some(is_ld) = view.route_is_long_distance(route)
+                && !mode_allows_service(mode, is_ld)
+            {
+                continue;
+            }
+            let start_off = if view.route_is_fifo_static(route) {
+                view.first_route_trip_at_or_after(route, board_pos as usize, min_dep)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let range = view.route_trip_range(route);
+            let mut process_trip = |trip: u32| -> bool {
+                let Some(board_st) = view.trip_stop_at(trip, board_pos as usize) else {
+                    return true;
+                };
+                if board_st.sched_dep > max_dep {
+                    return !view.route_is_fifo_static(route);
+                }
+                if board_st.sched_dep < min_dep || !board_st.pickup {
+                    return true;
+                }
                 if use_rt && view.trip_state(trip) == RealtimeState::Cancelled {
-                    continue;
+                    return true;
                 }
-                let Some(meta) = view.trip_meta(trip) else {
-                    continue;
+                let Some(is_ld) = view.trip_is_long_distance(trip) else {
+                    return true;
                 };
-                if !mode_allows_service(mode, meta.is_long_distance) {
-                    continue;
+                if !mode_allows_service(mode, is_ld) {
+                    return true;
                 }
-                if !use_rt && meta.is_added_or_duplicated {
-                    continue;
+                if !use_rt && view.trip_is_added_or_duplicated(trip) {
+                    return true;
                 }
-                let sts = view.trip_stop_times(trip);
-                let Some(board_st) = sts.get(board_pos as usize) else {
-                    continue;
+                let trip_has_rt = use_rt && view.has_trip_rt(trip);
+                let board_rt = if trip_has_rt {
+                    let rt = view.trip_stop_rt(trip, board_pos as usize);
+                    if rt.is_unavailable() {
+                        return true;
+                    }
+                    rt
+                } else {
+                    crate::timetable_view::ViewStopRt::NO_DATA
                 };
-                if !board_st.pickup {
-                    continue;
-                }
-                // Window check strictly on FIRST TRANSIT leg's scheduled departure.
-                if board_st.sched_dep < min_dep || board_st.sched_dep > max_dep {
-                    continue;
-                }
-                let board_rt = view.trip_stop_rt(trip, board_pos as usize);
-                if use_rt && board_rt.is_unavailable() {
-                    continue;
-                }
-                let Some(board_sid) = view.stop_id(board_st.stop).cloned() else {
-                    continue;
-                };
-                let rt_dep = if use_rt {
+                let rt_dep = if trip_has_rt {
                     board_rt.rt_dep(board_st.sched_dep)
                 } else {
                     None
                 };
 
-                for (apos, alight_st) in sts.iter().enumerate().skip(board_pos as usize + 1) {
+                view.fill_trip_stop_times(trip, &mut scratch.st_buf);
+                for apos in (board_pos as usize + 1)..scratch.st_buf.len() {
+                    let alight_st = scratch.st_buf[apos];
                     if !alight_st.drop_off {
                         continue;
                     }
-                    let alight_rt = view.trip_stop_rt(trip, apos);
-                    if use_rt && alight_rt.is_unavailable() {
+                    if let Some(corr) = corridor
+                        && !corr.is_stop_reachable(alight_st.stop)
+                    {
                         continue;
                     }
-                    let rt_arr = if use_rt {
+                    let alight_rt = if trip_has_rt {
+                        let rt = view.trip_stop_rt(trip, apos);
+                        if rt.is_unavailable() {
+                            continue;
+                        }
+                        rt
+                    } else {
+                        crate::timetable_view::ViewStopRt::NO_DATA
+                    };
+                    let rt_arr = if trip_has_rt {
                         alight_rt.rt_arr(alight_st.sched_arr)
                     } else {
                         None
@@ -372,61 +796,43 @@ fn run_single_pass<T: TimetableView, F: ForecastSource>(
                         .saturating_sub(recovery_margin);
 
                     // Profile- and transfer-admissible backward corridor check.
-                    if let Some(corr) = corridor {
-                        if !corr.is_stop_reachable(alight_st.stop) {
-                            continue;
-                        }
-                        if !config.retain_direct_and_one_transfer
-                            && let Some(best_later_arr) =
-                                best_arr_at_or_after(&dest_frontier, board_st.sched_dep.get(), 0)
-                            && !corr.can_beat_limit(
-                                alight_st.stop,
-                                earliest_arr,
-                                best_later_arr.saturating_add(slack_sec),
-                            )
-                        {
-                            continue;
-                        }
+                    if let Some(corr) = corridor
+                        && !config.retain_direct_and_one_transfer
+                        && let Some(best_later_arr) = scratch
+                            .dest_frontier
+                            .best_arr_at_or_after(board_st.sched_dep.get(), 0)
+                        && !corr.can_beat_limit(
+                            alight_st.stop,
+                            earliest_arr,
+                            best_later_arr.saturating_add(slack_sec),
+                        )
+                    {
+                        continue;
                     }
 
-                    let Some(alight_sid) = view.stop_id(alight_st.stop).cloned() else {
-                        continue;
-                    };
-                    let Ok(run_key) = TransitRunKey::try_new(
-                        LegKind::Transit,
-                        meta.operator_uid.clone(),
-                        meta.journey_uid.clone(),
-                        board_sid.clone(),
-                        alight_sid.clone(),
-                        board_st.sched_dep,
-                    ) else {
-                        continue;
-                    };
-
-                    let risk_score = forecast
-                        .event_forecast(&meta.journey_uid, alight_st.seq)
-                        .map(|fc| fc.risk_upper_bound_score())
-                        .unwrap_or(0);
-
-                    let leg = CandidateTransitLeg {
-                        trip_idx: trip,
-                        line_name: meta.line_name.clone(),
-                        service_class: meta.service_class.clone(),
-                        is_long_distance: meta.is_long_distance,
-                        board_stop_idx: board_st.stop,
-                        alight_stop_idx: alight_st.stop,
-                        board_stop: board_sid.clone(),
-                        alight_stop: alight_sid,
-                        board_stop_name: view.stop_name(board_st.stop).to_string(),
-                        alight_stop_name: view.stop_name(alight_st.stop).to_string(),
-                        board_seq: board_st.seq,
-                        alight_seq: alight_st.seq,
-                        sched_dep: board_st.sched_dep,
-                        sched_arr: alight_st.sched_arr,
-                        rt_dep,
-                        rt_arr,
-                        dep_delay_sec: if use_rt { board_rt.dep_delay_sec } else { None },
-                        arr_delay_sec: if use_rt {
+                    let risk_score = fc_cache.risk_score(view, trip, alight_st.seq);
+                    let label = FastLabel {
+                        dep_sched_sec: board_st.sched_dep.get(),
+                        arr_sec: eff_arr,
+                        earliest_possible_arr_sec: earliest_arr,
+                        risk_upper_bound: risk_score,
+                        stop: alight_st.stop,
+                        origin_access_sec: oa.access_sec,
+                        trip,
+                        board_pos,
+                        alight_pos: apos as u32,
+                        parent: NO_PARENT,
+                        transfer_walk_before_sec: 0,
+                        sched_dep_sec: board_st.sched_dep.get(),
+                        sched_arr_sec: alight_st.sched_arr.get(),
+                        rt_dep_sec: rt_dep.map(|r| r.get()),
+                        rt_arr_sec: rt_arr.map(|r| r.get()),
+                        dep_delay_sec: if trip_has_rt {
+                            board_rt.dep_delay_sec
+                        } else {
+                            None
+                        },
+                        arr_delay_sec: if trip_has_rt {
                             alight_rt.arr_delay_sec
                         } else {
                             None
@@ -436,337 +842,802 @@ fn run_single_pass<T: TimetableView, F: ForecastSource>(
                         } else {
                             RealtimeState::Scheduled
                         },
-                        track_changed: use_rt
-                            && (board_rt.track_changed || alight_rt.track_changed),
-                        is_stay_seated_from_prev: false,
-                        transfer_walk_before_sec: 0,
-                        run_key,
-                    };
-
-                    let label = Label {
-                        dep_sched_sec: board_st.sched_dep.get(),
-                        arr_sec: eff_arr,
-                        earliest_possible_arr_sec: earliest_arr,
                         transfers: 0,
-                        risk_upper_bound: risk_score,
-                        stop: alight_st.stop,
-                        origin_access_sec: oa.access_sec,
-                        legs: vec![leg],
-                        last_trip: trip,
-                        visited_trips: vec![trip],
+                        leg_count: 1,
+                        is_stay_seated: false,
+                        track_changed: trip_has_rt
+                            && (board_rt.track_changed || alight_rt.track_changed),
                     };
 
                     if dest_access_map.contains_key(&alight_st.stop) {
-                        dest_frontier.push((label.dep_sched_sec, label.arr_sec, label.transfers));
-                        insert_label(
-                            &mut dest_labels,
+                        scratch
+                            .dest_frontier
+                            .push(label.dep_sched_sec, label.arr_sec, 0);
+                        insert_fast_label(
+                            &mut scratch.nodes,
+                            &mut scratch.dest_labels,
                             label,
                             slack_sec,
                             config.max_labels_per_bag * 4,
                         );
                     } else if (alight_st.stop as usize) < n_stops
-                        && insert_label(
-                            &mut cur_bags[alight_st.stop as usize],
+                        && insert_fast_label(
+                            &mut scratch.nodes,
+                            &mut scratch.cur_bags[alight_st.stop as usize],
                             label,
                             slack_sec,
                             config.max_labels_per_bag,
                         )
+                        && scratch.next_gen[alight_st.stop as usize] != mark_gen
                     {
-                        marked_stops.insert(alight_st.stop);
+                        scratch.next_gen[alight_st.stop as usize] = mark_gen;
+                        scratch.cur_touched.push(alight_st.stop);
+                    }
+                }
+                true
+            };
+
+            if let Some((first_trip, n_trips)) = range {
+                for k in start_off..n_trips {
+                    if !process_trip(first_trip.saturating_add(k)) {
+                        break;
+                    }
+                }
+            } else {
+                for trip in view.route_trips(route) {
+                    if !process_trip(trip) {
+                        break;
                     }
                 }
             }
         }
     }
 
-    // ---- Subsequent Rounds: Intermediate transfers + stay-seated continuations ----
-    for _round in 1..max_legs {
-        if marked_stops.is_empty() {
+    scratch.cur_touched.sort_unstable();
+    trim_bag(
+        &scratch.nodes,
+        &mut scratch.dest_labels,
+        config.max_labels_per_bag * 4,
+    );
+    for &s in &scratch.cur_touched {
+        trim_bag(
+            &scratch.nodes,
+            &mut scratch.cur_bags[s as usize],
+            config.max_labels_per_bag,
+        );
+    }
+    let marked_bags: Vec<(u32, Vec<u32>)> = scratch
+        .cur_touched
+        .iter()
+        .map(|&s| (s, scratch.cur_bags[s as usize].clone()))
+        .collect();
+    Round1Snapshot {
+        nodes_len: scratch.nodes.len(),
+        marked_bags,
+        dest_labels: scratch.dest_labels.clone(),
+        dest_frontier: scratch.dest_frontier.clone(),
+    }
+}
+
+/// Executes rounds `1..max_legs` starting from a reusable [`Round1Snapshot`]
+/// for one K-sweep intermediate transfer-time multiplier.
+#[allow(clippy::too_many_arguments)]
+fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
+    view: &T,
+    fc_cache: &mut ForecastRiskCache<'_, F>,
+    scratch: &mut RaptorScratch,
+    r1: &Round1Snapshot,
+    dest_access_map: &HashMap<u32, u32>,
+    dest_route_max_pos: &HashMap<u32, u32>,
+    mode: TicketMode,
+    walk_pace: WalkPace,
+    max_transfers: u8,
+    k_sweep_scale: f64,
+    use_rt: bool,
+    config: &RaptorConfig,
+    corridor: Option<&BackwardCorridorBound>,
+    meta_cache: &mut HashMap<u32, ViewTripMeta>,
+) -> Vec<CandidateItinerary> {
+    let n_stops = view.n_stops();
+    let max_legs = usize::from(max_transfers) + 1;
+    let recovery_margin = config.corridor_config.max_recovery_margin_sec();
+    let slack_sec = config.risk_slack_sec.max(0);
+    let has_couplings = view.has_any_couplings();
+
+    // Restore Round 1 state without reallocating full stop-bag arrays.
+    scratch.nodes.truncate(r1.nodes_len);
+    for &s in &scratch.cur_touched {
+        if let Some(b) = scratch.cur_bags.get_mut(s as usize) {
+            b.clear();
+        }
+    }
+    scratch.cur_touched.clear();
+    for (s, bag) in &r1.marked_bags {
+        scratch.cur_bags[*s as usize].extend_from_slice(bag);
+        scratch.cur_touched.push(*s);
+    }
+    scratch.dest_labels.clear();
+    scratch.dest_labels.extend_from_slice(&r1.dest_labels);
+    scratch.dest_frontier.clone_from_other(&r1.dest_frontier);
+
+    for round in 1..max_legs {
+        if scratch.cur_touched.is_empty() {
             break;
         }
-        let mut next_bags: Vec<Vec<Label>> = vec![Vec::new(); n_stops];
-        let mut next_marked: HashSet<u32> = HashSet::new();
+        let is_final_round = round + 1 == max_legs;
+        let b_gen = scratch.bump_gen();
+        let n_gen = b_gen;
+        scratch.board_touched.clear();
+        scratch.stay_items.clear();
 
-        // Collect marked stops in deterministic sorted order.
-        let mut sorted_marked: Vec<u32> = marked_stops.drain().collect();
-        sorted_marked.sort_unstable();
+        // Step 1: Relax footpaths from all marked stops, grouping boarding arrivals
+        // per `board_stop` so each `(route, board_pos)` is scanned at most once per round.
+        for ti in 0..scratch.cur_touched.len() {
+            let from_stop = scratch.cur_touched[ti];
+            if scratch.cur_bags[from_stop as usize].is_empty() {
+                continue;
+            }
+            let same_walk = view.base_transfer_sec(from_stop, from_stop);
+            let same_scaled = scale_intermediate_transfer_sec(same_walk, walk_pace, k_sweep_scale);
+            view.fill_footpaths_from(from_stop, &mut scratch.fp_buf);
 
-        for from_stop in sorted_marked {
-            let labels = cur_bags
-                .get(from_stop as usize)
-                .cloned()
-                .unwrap_or_default();
-            if labels.is_empty() {
+            for li in 0..scratch.cur_bags[from_stop as usize].len() {
+                let label_idx = scratch.cur_bags[from_stop as usize][li];
+                let label = scratch.nodes[label_idx as usize];
+
+                // Queue stay-seated (`block_id`) continuation (0 walk, same transfer count).
+                if let Some(next_tid) = view.stay_seated_next(label.trip) {
+                    scratch.stay_items.push(StaySeatedItem {
+                        label_idx,
+                        from_stop,
+                        next_trip: next_tid,
+                        arr_sec: label.arr_sec,
+                        dep_sched_sec: label.dep_sched_sec,
+                        risk_upper_bound: label.risk_upper_bound,
+                        origin_access_sec: label.origin_access_sec,
+                        transfers: label.transfers,
+                        prev_leg_count: label.leg_count,
+                    });
+                }
+                if has_couplings {
+                    view.fill_coupling_peers_at(label.trip, from_stop, &mut scratch.peer_buf);
+                    for &peer in &scratch.peer_buf {
+                        scratch.stay_items.push(StaySeatedItem {
+                            label_idx,
+                            from_stop,
+                            next_trip: peer,
+                            arr_sec: label.arr_sec,
+                            dep_sched_sec: label.dep_sched_sec,
+                            risk_upper_bound: label.risk_upper_bound,
+                            origin_access_sec: label.origin_access_sec,
+                            transfers: label.transfers,
+                            prev_leg_count: label.leg_count,
+                        });
+                    }
+                }
+
+                // Regular transfer requires `label.transfers + 1 <= max_transfers`.
+                let next_transfers = label.transfers.saturating_add(1);
+                if next_transfers > max_transfers {
+                    continue;
+                }
+
+                // Same-stop transfer target.
+                if (from_stop as usize) < n_stops {
+                    if scratch.board_gen[from_stop as usize] != b_gen {
+                        scratch.board_gen[from_stop as usize] = b_gen;
+                        scratch.board_touched.push(from_stop);
+                    }
+                    scratch.board_bags[from_stop as usize].push(BoardArrival {
+                        label_idx,
+                        ready_sec: label.arr_sec.saturating_add(i64::from(same_scaled)),
+                        dep_sched_sec: label.dep_sched_sec,
+                        risk_upper_bound: label.risk_upper_bound,
+                        origin_access_sec: label.origin_access_sec,
+                        walk_sec: same_scaled,
+                        next_transfers,
+                        prev_leg_count: label.leg_count,
+                    });
+                }
+
+                // Closed footpath targets.
+                for fp_i in 0..scratch.fp_buf.len() {
+                    let fp = scratch.fp_buf[fp_i];
+                    let bs = fp.to_stop as usize;
+                    if bs >= n_stops {
+                        continue;
+                    }
+                    if let Some(corr) = corridor
+                        && !corr.is_stop_reachable(fp.to_stop)
+                    {
+                        continue;
+                    }
+                    let scaled_walk =
+                        scale_intermediate_transfer_sec(fp.walk_sec, walk_pace, k_sweep_scale);
+                    if scratch.board_gen[bs] != b_gen {
+                        scratch.board_gen[bs] = b_gen;
+                        scratch.board_touched.push(fp.to_stop);
+                    }
+                    scratch.board_bags[bs].push(BoardArrival {
+                        label_idx,
+                        ready_sec: label.arr_sec.saturating_add(i64::from(scaled_walk)),
+                        dep_sched_sec: label.dep_sched_sec,
+                        risk_upper_bound: label.risk_upper_bound,
+                        origin_access_sec: label.origin_access_sec,
+                        walk_sec: scaled_walk,
+                        next_transfers,
+                        prev_leg_count: label.leg_count,
+                    });
+                }
+            }
+        }
+
+        // Step 2: Handle direct stay-seated / coupling continuations.
+        for si in 0..scratch.stay_items.len() {
+            let item = scratch.stay_items[si];
+            let trip = item.next_trip;
+            if visited_trip(&scratch.nodes, item.label_idx, trip) {
+                continue;
+            }
+            if use_rt && view.trip_state(trip) == RealtimeState::Cancelled {
+                continue;
+            }
+            let Some(is_ld) = view.trip_is_long_distance(trip) else {
+                continue;
+            };
+            if !mode_allows_service(mode, is_ld) {
+                continue;
+            }
+            if !use_rt && view.trip_is_added_or_duplicated(trip) {
+                continue;
+            }
+            view.fill_trip_stop_times(trip, &mut scratch.st_buf);
+            let Some(board_pos) = scratch
+                .st_buf
+                .iter()
+                .position(|st| st.stop == item.from_stop && st.pickup)
+            else {
+                continue;
+            };
+            let board_st = scratch.st_buf[board_pos];
+            let trip_has_rt = use_rt && view.has_trip_rt(trip);
+            let board_rt = if trip_has_rt {
+                let rt = view.trip_stop_rt(trip, board_pos);
+                if rt.is_unavailable() {
+                    continue;
+                }
+                rt
+            } else {
+                crate::timetable_view::ViewStopRt::NO_DATA
+            };
+            let rt_dep = if trip_has_rt {
+                board_rt.rt_dep(board_st.sched_dep)
+            } else {
+                None
+            };
+            let eff_dep = rt_dep
+                .map(|r| r.get())
+                .unwrap_or_else(|| board_st.sched_dep.get());
+            if eff_dep < item.arr_sec {
                 continue;
             }
 
-            // Reachable boarding stops: same stop (0 walk, policy transfer) + closed footpaths.
-            let mut transfer_targets: Vec<(u32, u32, bool)> = vec![(
-                from_stop,
-                view.base_transfer_sec(from_stop, from_stop),
-                false,
-            )];
-            for fp in view.footpaths_from(from_stop) {
-                transfer_targets.push((fp.to_stop, fp.walk_sec, fp.is_inter_level));
+            for apos in (board_pos + 1)..scratch.st_buf.len() {
+                let alight_st = scratch.st_buf[apos];
+                if !alight_st.drop_off {
+                    continue;
+                }
+                if let Some(corr) = corridor
+                    && !corr.is_stop_reachable(alight_st.stop)
+                {
+                    continue;
+                }
+                let alight_rt = if trip_has_rt {
+                    let rt = view.trip_stop_rt(trip, apos);
+                    if rt.is_unavailable() {
+                        continue;
+                    }
+                    rt
+                } else {
+                    crate::timetable_view::ViewStopRt::NO_DATA
+                };
+                let rt_arr = if trip_has_rt {
+                    alight_rt.rt_arr(alight_st.sched_arr)
+                } else {
+                    None
+                };
+                let eff_arr = rt_arr
+                    .map(|r| r.get())
+                    .unwrap_or_else(|| alight_st.sched_arr.get());
+                let earliest_arr = alight_st
+                    .sched_arr
+                    .get()
+                    .min(eff_arr)
+                    .saturating_sub(recovery_margin);
+
+                let is_dest = dest_access_map.contains_key(&alight_st.stop);
+                if is_final_round && !is_dest {
+                    continue;
+                }
+                // Stay-seated / coupling continuation uses `item.transfers` (0 extra transfers).
+                if let Some(corr) = corridor {
+                    let skip_frontier =
+                        config.retain_direct_and_one_transfer && item.transfers == 0;
+                    let rem_legs = max_transfers.saturating_sub(item.transfers);
+                    if !skip_frontier
+                        && let Some(best_later_arr) = scratch
+                            .dest_frontier
+                            .best_arr_at_or_after(item.dep_sched_sec, item.transfers)
+                        && !corr.can_beat_limit_with_legs(
+                            alight_st.stop,
+                            earliest_arr,
+                            best_later_arr.saturating_add(slack_sec),
+                            rem_legs,
+                        )
+                    {
+                        continue;
+                    }
+                }
+
+                let leg_risk = fc_cache.risk_score(view, trip, alight_st.seq);
+                let new_label = FastLabel {
+                    dep_sched_sec: item.dep_sched_sec,
+                    arr_sec: eff_arr,
+                    earliest_possible_arr_sec: earliest_arr,
+                    risk_upper_bound: item.risk_upper_bound.saturating_add(leg_risk),
+                    stop: alight_st.stop,
+                    origin_access_sec: item.origin_access_sec,
+                    trip,
+                    board_pos: board_pos as u32,
+                    alight_pos: apos as u32,
+                    parent: item.label_idx,
+                    transfer_walk_before_sec: 0,
+                    sched_dep_sec: board_st.sched_dep.get(),
+                    sched_arr_sec: alight_st.sched_arr.get(),
+                    rt_dep_sec: rt_dep.map(|r| r.get()),
+                    rt_arr_sec: rt_arr.map(|r| r.get()),
+                    dep_delay_sec: if trip_has_rt {
+                        board_rt.dep_delay_sec
+                    } else {
+                        None
+                    },
+                    arr_delay_sec: if trip_has_rt {
+                        alight_rt.arr_delay_sec
+                    } else {
+                        None
+                    },
+                    rt_state: if use_rt {
+                        alight_rt.state
+                    } else {
+                        RealtimeState::Scheduled
+                    },
+                    transfers: item.transfers,
+                    leg_count: item.prev_leg_count.saturating_add(1),
+                    is_stay_seated: true,
+                    track_changed: trip_has_rt
+                        && (board_rt.track_changed || alight_rt.track_changed),
+                };
+                if dest_access_map.contains_key(&alight_st.stop) {
+                    scratch.dest_frontier.push(
+                        new_label.dep_sched_sec,
+                        new_label.arr_sec,
+                        new_label.transfers,
+                    );
+                    insert_fast_label(
+                        &mut scratch.nodes,
+                        &mut scratch.dest_labels,
+                        new_label,
+                        slack_sec,
+                        config.max_labels_per_bag * 4,
+                    );
+                } else if (alight_st.stop as usize) < n_stops
+                    && insert_fast_label(
+                        &mut scratch.nodes,
+                        &mut scratch.next_bags[alight_st.stop as usize],
+                        new_label,
+                        slack_sec,
+                        config.max_labels_per_bag,
+                    )
+                    && scratch.next_gen[alight_st.stop as usize] != n_gen
+                {
+                    scratch.next_gen[alight_st.stop as usize] = n_gen;
+                    scratch.next_touched.push(alight_st.stop);
+                }
+            }
+        }
+
+        // Step 3: Route-grouped scan over each touched boarding stop (deterministic order).
+        scratch.board_touched.sort_unstable();
+        let n_board_stops = scratch.board_touched.len();
+        for bi in 0..n_board_stops {
+            let board_stop = scratch.board_touched[bi];
+            let arrivals = &mut scratch.board_bags[board_stop as usize];
+            if arrivals.is_empty() {
+                continue;
+            }
+            if let Some(corr) = corridor
+                && !corr.is_stop_reachable(board_stop)
+            {
+                arrivals.clear();
+                continue;
+            }
+            arrivals.sort_unstable_by_key(|a| {
+                (
+                    a.ready_sec,
+                    a.next_transfers,
+                    a.risk_upper_bound,
+                    a.dep_sched_sec,
+                )
+            });
+
+            // Stop-level frontier filter: only keep boarding arrivals that can
+            // still beat the best known arrival at or after `dep_sched_sec` with
+            // `<= next_transfers` transfers (never prunes `next_transfers == 0`).
+            if let Some(corr) = corridor {
+                let retain_flag = config.retain_direct_and_one_transfer;
+                arrivals.retain(|a| {
+                    if retain_flag && a.next_transfers == 0 {
+                        return true;
+                    }
+                    let Some(best_later) = scratch
+                        .dest_frontier
+                        .best_arr_at_or_after(a.dep_sched_sec, a.next_transfers)
+                    else {
+                        return true;
+                    };
+                    let rem_legs = max_transfers
+                        .saturating_sub(a.next_transfers)
+                        .saturating_add(1);
+                    let earliest_board =
+                        scratch.nodes[a.label_idx as usize].earliest_possible_arr_sec;
+                    corr.can_beat_limit_with_legs(
+                        board_stop,
+                        earliest_board,
+                        best_later.saturating_add(slack_sec),
+                        rem_legs,
+                    )
+                });
+                if arrivals.is_empty() {
+                    continue;
+                }
             }
 
-            for label in &labels {
-                let prev_trip = label.last_trip;
-                let stay_next = view.stay_seated_next(prev_trip);
-                let coupling_peers = view.coupling_peers_at(prev_trip, from_stop);
+            let min_ready = arrivals[0].ready_sec;
+            view.fill_routes_at_stop(board_stop, &mut scratch.route_buf);
 
-                for &(board_stop, base_walk_sec, _is_inter_level) in &transfer_targets {
-                    let scaled_walk =
-                        scale_intermediate_transfer_sec(base_walk_sec, walk_pace, k_sweep_scale);
-                    for (route, board_pos) in view.routes_at_stop(board_stop) {
-                        for trip in view.route_trips(route) {
-                            if label.visited_trips.contains(&trip) {
-                                continue;
-                            }
-                            if use_rt && view.trip_state(trip) == RealtimeState::Cancelled {
-                                continue;
-                            }
-                            let Some(meta) = view.trip_meta(trip) else {
-                                continue;
-                            };
-                            if !mode_allows_service(mode, meta.is_long_distance) {
-                                continue;
-                            }
-                            if !use_rt && meta.is_added_or_duplicated {
-                                continue;
-                            }
-                            let sts = view.trip_stop_times(trip);
-                            let Some(board_st) = sts.get(board_pos as usize) else {
-                                continue;
-                            };
-                            if !board_st.pickup {
-                                continue;
-                            }
-                            let board_rt = view.trip_stop_rt(trip, board_pos as usize);
-                            if use_rt && board_rt.is_unavailable() {
-                                continue;
-                            }
+            for ri in 0..scratch.route_buf.len() {
+                let (route, board_pos) = scratch.route_buf[ri];
+                if is_final_round {
+                    let Some(&max_dest_pos) = dest_route_max_pos.get(&route) else {
+                        continue;
+                    };
+                    if board_pos >= max_dest_pos {
+                        continue;
+                    }
+                }
+                if let Some(is_ld) = view.route_is_long_distance(route)
+                    && !mode_allows_service(mode, is_ld)
+                {
+                    continue;
+                }
+                let start_off = if !use_rt && view.route_is_fifo_static(route) {
+                    view.first_route_trip_at_or_after(
+                        route,
+                        board_pos as usize,
+                        SchedEpoch::from_utc(min_ready),
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                let range = view.route_trip_range(route);
 
-                            let is_stay_seated = board_stop == from_stop
-                                && (stay_next == Some(trip) || coupling_peers.contains(&trip));
-                            let req_walk = if is_stay_seated { 0 } else { scaled_walk };
-                            let next_transfers = if is_stay_seated {
-                                label.transfers
-                            } else {
-                                label.transfers.saturating_add(1)
-                            };
-                            if next_transfers > max_transfers {
-                                continue;
+                let mut scan_trip = |trip: u32| {
+                    if use_rt && view.trip_state(trip) == RealtimeState::Cancelled {
+                        return;
+                    }
+                    let Some(is_ld) = view.trip_is_long_distance(trip) else {
+                        return;
+                    };
+                    if !mode_allows_service(mode, is_ld) {
+                        return;
+                    }
+                    if !use_rt && view.trip_is_added_or_duplicated(trip) {
+                        return;
+                    }
+                    let Some(board_st) = view.trip_stop_at(trip, board_pos as usize) else {
+                        return;
+                    };
+                    if !board_st.pickup {
+                        return;
+                    }
+                    let trip_has_rt = use_rt && view.has_trip_rt(trip);
+                    let board_rt = if trip_has_rt {
+                        let rt = view.trip_stop_rt(trip, board_pos as usize);
+                        if rt.is_unavailable() {
+                            return;
+                        }
+                        rt
+                    } else {
+                        crate::timetable_view::ViewStopRt::NO_DATA
+                    };
+                    let rt_dep = if trip_has_rt {
+                        board_rt.rt_dep(board_st.sched_dep)
+                    } else {
+                        None
+                    };
+                    let eff_dep = rt_dep
+                        .map(|r| r.get())
+                        .unwrap_or_else(|| board_st.sched_dep.get());
+
+                    let arrivals_ref = &scratch.board_bags[board_stop as usize];
+                    let n_elig = arrivals_ref.partition_point(|a| a.ready_sec <= eff_dep);
+                    if n_elig == 0 {
+                        return;
+                    }
+
+                    // Collect eligible non-cyclic arrivals once per trip.
+                    scratch.eligible_buf.clear();
+                    for ba in &arrivals_ref[..n_elig] {
+                        if !visited_trip(&scratch.nodes, ba.label_idx, trip) {
+                            scratch.eligible_buf.push(*ba);
+                        }
+                    }
+                    if scratch.eligible_buf.is_empty() {
+                        return;
+                    }
+
+                    view.fill_trip_stop_times(trip, &mut scratch.st_buf);
+                    let board_dep_sec = board_st.sched_dep.get();
+                    let retain_flag = config.retain_direct_and_one_transfer;
+
+                    // Precompute conservative upper bound on destination frontier limit across
+                    // `eligible_buf` so we can skip an entire `(trip, alight_stop)` in O(1)
+                    // instead of checking every eligible arrival inside the inner loop.
+                    let mut trip_can_skip_frontier = corridor.is_some();
+                    let mut trip_max_limit = i64::MIN;
+                    let mut trip_max_rem_legs = 0u8;
+                    if trip_can_skip_frontier {
+                        let mut max_dep_by_tr: [i64; 8] = [i64::MIN; 8];
+                        let mut seen_tr: u8 = 0;
+                        for ba in &scratch.eligible_buf {
+                            if (retain_flag && ba.next_transfers == 0) || ba.next_transfers >= 8 {
+                                trip_can_skip_frontier = false;
+                                break;
                             }
-
-                            let rt_dep = if use_rt {
-                                board_rt.rt_dep(board_st.sched_dep)
-                            } else {
-                                None
-                            };
-                            let eff_dep = rt_dep
-                                .map(|r| r.get())
-                                .unwrap_or_else(|| board_st.sched_dep.get());
-                            if eff_dep < label.arr_sec.saturating_add(i64::from(req_walk)) {
-                                continue;
+                            let ti = ba.next_transfers as usize;
+                            seen_tr |= 1u8 << ti;
+                            if ba.dep_sched_sec > max_dep_by_tr[ti] {
+                                max_dep_by_tr[ti] = ba.dep_sched_sec;
                             }
-
-                            let Some(board_sid) = view.stop_id(board_st.stop).cloned() else {
-                                continue;
-                            };
-
-                            for (apos, alight_st) in
-                                sts.iter().enumerate().skip(board_pos as usize + 1)
-                            {
-                                if !alight_st.drop_off {
+                        }
+                        if trip_can_skip_frontier {
+                            for (ti, &max_dep) in max_dep_by_tr.iter().enumerate() {
+                                if seen_tr & (1u8 << ti) == 0 {
                                     continue;
                                 }
-                                let alight_rt = view.trip_stop_rt(trip, apos);
-                                if use_rt && alight_rt.is_unavailable() {
-                                    continue;
+                                let rem = max_transfers.saturating_sub(ti as u8);
+                                if rem > trip_max_rem_legs {
+                                    trip_max_rem_legs = rem;
                                 }
-                                let rt_arr = if use_rt {
-                                    alight_rt.rt_arr(alight_st.sched_arr)
-                                } else {
-                                    None
-                                };
-                                let eff_arr = rt_arr
-                                    .map(|r| r.get())
-                                    .unwrap_or_else(|| alight_st.sched_arr.get());
-                                let earliest_arr = alight_st
-                                    .sched_arr
-                                    .get()
-                                    .min(eff_arr)
-                                    .saturating_sub(recovery_margin)
-                                    .min(label.earliest_possible_arr_sec);
-
-                                // Profile- and transfer-admissible backward corridor check.
-                                // When retaining direct & 1-transfer candidates, never prune
-                                // `next_transfers <= 1` labels via the frontier bound.
-                                if let Some(corr) = corridor {
-                                    if !corr.is_stop_reachable(alight_st.stop) {
-                                        continue;
-                                    }
-                                    let skip_frontier = config.retain_direct_and_one_transfer
-                                        && next_transfers <= 1;
-                                    if !skip_frontier
-                                        && let Some(best_later_arr) = best_arr_at_or_after(
-                                            &dest_frontier,
-                                            label.dep_sched_sec,
-                                            next_transfers,
-                                        )
-                                        && !corr.can_beat_limit(
-                                            alight_st.stop,
-                                            earliest_arr,
-                                            best_later_arr.saturating_add(slack_sec),
-                                        )
-                                    {
-                                        continue;
-                                    }
-                                }
-
-                                let Some(alight_sid) = view.stop_id(alight_st.stop).cloned() else {
-                                    continue;
-                                };
-                                let Ok(run_key) = TransitRunKey::try_new(
-                                    LegKind::Transit,
-                                    meta.operator_uid.clone(),
-                                    meta.journey_uid.clone(),
-                                    board_sid.clone(),
-                                    alight_sid.clone(),
-                                    board_st.sched_dep,
-                                ) else {
-                                    continue;
-                                };
-
-                                let leg_risk = forecast
-                                    .event_forecast(&meta.journey_uid, alight_st.seq)
-                                    .map(|fc| fc.risk_upper_bound_score())
-                                    .unwrap_or(0);
-
-                                let leg = CandidateTransitLeg {
-                                    trip_idx: trip,
-                                    line_name: meta.line_name.clone(),
-                                    service_class: meta.service_class.clone(),
-                                    is_long_distance: meta.is_long_distance,
-                                    board_stop_idx: board_st.stop,
-                                    alight_stop_idx: alight_st.stop,
-                                    board_stop: board_sid.clone(),
-                                    alight_stop: alight_sid,
-                                    board_stop_name: view.stop_name(board_st.stop).to_string(),
-                                    alight_stop_name: view.stop_name(alight_st.stop).to_string(),
-                                    board_seq: board_st.seq,
-                                    alight_seq: alight_st.seq,
-                                    sched_dep: board_st.sched_dep,
-                                    sched_arr: alight_st.sched_arr,
-                                    rt_dep,
-                                    rt_arr,
-                                    dep_delay_sec: if use_rt {
-                                        board_rt.dep_delay_sec
-                                    } else {
-                                        None
-                                    },
-                                    arr_delay_sec: if use_rt {
-                                        alight_rt.arr_delay_sec
-                                    } else {
-                                        None
-                                    },
-                                    rt_state: if use_rt {
-                                        alight_rt.state
-                                    } else {
-                                        RealtimeState::Scheduled
-                                    },
-                                    track_changed: use_rt
-                                        && (board_rt.track_changed || alight_rt.track_changed),
-                                    is_stay_seated_from_prev: is_stay_seated,
-                                    transfer_walk_before_sec: req_walk,
-                                    run_key,
-                                };
-
-                                let mut new_legs = label.legs.clone();
-                                new_legs.push(leg);
-                                let mut new_visited = label.visited_trips.clone();
-                                new_visited.push(trip);
-
-                                let new_label = Label {
-                                    dep_sched_sec: label.dep_sched_sec,
-                                    arr_sec: eff_arr,
-                                    earliest_possible_arr_sec: earliest_arr,
-                                    transfers: next_transfers,
-                                    risk_upper_bound: label
-                                        .risk_upper_bound
-                                        .saturating_add(leg_risk),
-                                    stop: alight_st.stop,
-                                    origin_access_sec: label.origin_access_sec,
-                                    legs: new_legs,
-                                    last_trip: trip,
-                                    visited_trips: new_visited,
-                                };
-
-                                if dest_access_map.contains_key(&alight_st.stop) {
-                                    dest_frontier.push((
-                                        new_label.dep_sched_sec,
-                                        new_label.arr_sec,
-                                        new_label.transfers,
-                                    ));
-                                    insert_label(
-                                        &mut dest_labels,
-                                        new_label,
-                                        slack_sec,
-                                        config.max_labels_per_bag * 4,
-                                    );
-                                } else if (alight_st.stop as usize) < n_stops
-                                    && insert_label(
-                                        &mut next_bags[alight_st.stop as usize],
-                                        new_label,
-                                        slack_sec,
-                                        config.max_labels_per_bag,
-                                    )
+                                match scratch
+                                    .dest_frontier
+                                    .best_arr_at_or_after(max_dep, ti as u8)
                                 {
-                                    next_marked.insert(alight_st.stop);
+                                    Some(lim) => {
+                                        let lim_s = lim.saturating_add(slack_sec);
+                                        if lim_s > trip_max_limit {
+                                            trip_max_limit = lim_s;
+                                        }
+                                    }
+                                    None => {
+                                        trip_can_skip_frontier = false;
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+
+                    for apos in (board_pos as usize + 1)..scratch.st_buf.len() {
+                        let alight_st = scratch.st_buf[apos];
+                        if !alight_st.drop_off {
+                            continue;
+                        }
+                        let is_dest = dest_access_map.contains_key(&alight_st.stop);
+                        if is_final_round && !is_dest {
+                            continue;
+                        }
+                        if let Some(corr) = corridor
+                            && !corr.is_stop_reachable(alight_st.stop)
+                        {
+                            continue;
+                        }
+                        let alight_rt = if trip_has_rt {
+                            let rt = view.trip_stop_rt(trip, apos);
+                            if rt.is_unavailable() {
+                                continue;
+                            }
+                            rt
+                        } else {
+                            crate::timetable_view::ViewStopRt::NO_DATA
+                        };
+                        let rt_arr = if trip_has_rt {
+                            alight_rt.rt_arr(alight_st.sched_arr)
+                        } else {
+                            None
+                        };
+                        let eff_arr = rt_arr
+                            .map(|r| r.get())
+                            .unwrap_or_else(|| alight_st.sched_arr.get());
+                        let trip_min_arr = alight_st
+                            .sched_arr
+                            .get()
+                            .min(eff_arr)
+                            .saturating_sub(recovery_margin);
+                        if trip_can_skip_frontier
+                            && let Some(corr) = corridor
+                            && !corr.can_beat_limit_with_legs(
+                                alight_st.stop,
+                                trip_min_arr,
+                                trip_max_limit,
+                                trip_max_rem_legs,
+                            )
+                        {
+                            continue;
+                        }
+                        let leg_risk = fc_cache.risk_score(view, trip, alight_st.seq);
+
+                        for ei in 0..scratch.eligible_buf.len() {
+                            let ba = scratch.eligible_buf[ei];
+                            let earliest_arr = trip_min_arr;
+                            if let Some(corr) = corridor {
+                                let skip_frontier = retain_flag && ba.next_transfers == 0;
+                                let rem_legs = max_transfers.saturating_sub(ba.next_transfers);
+                                if !skip_frontier
+                                    && let Some(best_later_arr) = scratch
+                                        .dest_frontier
+                                        .best_arr_at_or_after(ba.dep_sched_sec, ba.next_transfers)
+                                    && !corr.can_beat_limit_with_legs(
+                                        alight_st.stop,
+                                        earliest_arr,
+                                        best_later_arr.saturating_add(slack_sec),
+                                        rem_legs,
+                                    )
+                                {
+                                    continue;
+                                }
+                            }
+
+                            let new_label = FastLabel {
+                                dep_sched_sec: ba.dep_sched_sec,
+                                arr_sec: eff_arr,
+                                earliest_possible_arr_sec: earliest_arr,
+                                risk_upper_bound: ba.risk_upper_bound.saturating_add(leg_risk),
+                                stop: alight_st.stop,
+                                origin_access_sec: ba.origin_access_sec,
+                                trip,
+                                board_pos,
+                                alight_pos: apos as u32,
+                                parent: ba.label_idx,
+                                transfer_walk_before_sec: ba.walk_sec,
+                                sched_dep_sec: board_dep_sec,
+                                sched_arr_sec: alight_st.sched_arr.get(),
+                                rt_dep_sec: rt_dep.map(|r| r.get()),
+                                rt_arr_sec: rt_arr.map(|r| r.get()),
+                                dep_delay_sec: if trip_has_rt {
+                                    board_rt.dep_delay_sec
+                                } else {
+                                    None
+                                },
+                                arr_delay_sec: if trip_has_rt {
+                                    alight_rt.arr_delay_sec
+                                } else {
+                                    None
+                                },
+                                rt_state: if use_rt {
+                                    alight_rt.state
+                                } else {
+                                    RealtimeState::Scheduled
+                                },
+                                transfers: ba.next_transfers,
+                                leg_count: ba.prev_leg_count.saturating_add(1),
+                                is_stay_seated: false,
+                                track_changed: trip_has_rt
+                                    && (board_rt.track_changed || alight_rt.track_changed),
+                            };
+
+                            if is_dest {
+                                scratch.dest_frontier.push(
+                                    new_label.dep_sched_sec,
+                                    new_label.arr_sec,
+                                    new_label.transfers,
+                                );
+                                insert_fast_label(
+                                    &mut scratch.nodes,
+                                    &mut scratch.dest_labels,
+                                    new_label,
+                                    slack_sec,
+                                    config.max_labels_per_bag * 4,
+                                );
+                            } else if (alight_st.stop as usize) < n_stops
+                                && insert_fast_label(
+                                    &mut scratch.nodes,
+                                    &mut scratch.next_bags[alight_st.stop as usize],
+                                    new_label,
+                                    slack_sec,
+                                    config.max_labels_per_bag,
+                                )
+                                && scratch.next_gen[alight_st.stop as usize] != n_gen
+                            {
+                                scratch.next_gen[alight_st.stop as usize] = n_gen;
+                                scratch.next_touched.push(alight_st.stop);
+                            }
+                        }
+                    }
+                };
+
+                if let Some((first_trip, n_trips)) = range {
+                    for k in start_off..n_trips {
+                        scan_trip(first_trip.saturating_add(k));
+                    }
+                } else {
+                    for trip in view.route_trips(route) {
+                        scan_trip(trip);
+                    }
                 }
             }
+            scratch.board_bags[board_stop as usize].clear();
         }
-        cur_bags = next_bags;
-        marked_stops = next_marked;
+        scratch.board_touched.clear();
+
+        // Swap `cur_bags` and `next_bags`, trimming deferred overflows back to `max_len`.
+        trim_bag(
+            &scratch.nodes,
+            &mut scratch.dest_labels,
+            config.max_labels_per_bag * 4,
+        );
+        for &s in &scratch.next_touched {
+            if let Some(b) = scratch.next_bags.get_mut(s as usize) {
+                trim_bag(&scratch.nodes, b, config.max_labels_per_bag);
+            }
+        }
+        for &s in &scratch.cur_touched {
+            if let Some(b) = scratch.cur_bags.get_mut(s as usize) {
+                b.clear();
+            }
+        }
+        scratch.cur_touched.clear();
+        std::mem::swap(&mut scratch.cur_bags, &mut scratch.next_bags);
+        std::mem::swap(&mut scratch.cur_touched, &mut scratch.next_touched);
+        scratch.cur_touched.sort_unstable();
     }
 
-    // Materialize CandidateItinerary records with first/last non-footpath leg timestamps.
+    // Materialize surviving destination labels with first/last non-footpath timestamps.
     let scale_bps = (k_sweep_scale * 10_000.0).round() as u32;
-    let mut out = Vec::with_capacity(dest_labels.len());
-    for l in dest_labels {
-        let (Some(first), Some(last)) = (l.legs.first(), l.legs.last()) else {
-            continue;
-        };
+    let mut out = Vec::with_capacity(scratch.dest_labels.len());
+    for &label_idx in &scratch.dest_labels {
+        let l = scratch.nodes[label_idx as usize];
         if config.retain_direct_and_one_transfer
             && l.transfers > 1
-            && let Some(best_later_arr) =
-                best_arr_at_or_after(&dest_frontier, l.dep_sched_sec, l.transfers)
+            && let Some(best_later_arr) = scratch
+                .dest_frontier
+                .best_arr_at_or_after(l.dep_sched_sec, l.transfers)
             && l.arr_sec > best_later_arr.saturating_add(slack_sec)
         {
             continue;
         }
-        let dest_access_sec = dest_access_map.get(&l.stop).copied().unwrap_or(0);
-        let transit_keys: Vec<TransitRunKey> =
-            l.legs.iter().map(|leg| leg.run_key.clone()).collect();
-        out.push(CandidateItinerary {
-            dep_sched: first.sched_dep,
-            arr_sched: last.sched_arr,
-            dep_rt: first.rt_dep,
-            arr_rt: last.rt_arr,
-            origin_access_sec: l.origin_access_sec,
-            dest_access_sec,
-            transfers: l.transfers,
-            transit_keys,
-            legs: l.legs,
-            from_static_pass: !use_rt,
-            risk_upper_bound: l.risk_upper_bound,
-            k_sweep_scale_bps: scale_bps,
-        });
+        if let Some(cand) = materialize_itinerary(
+            view,
+            &scratch.nodes,
+            label_idx,
+            dest_access_map,
+            use_rt,
+            scale_bps,
+            meta_cache,
+        ) {
+            out.push(cand);
+        }
     }
     out
 }
@@ -861,43 +1732,130 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
         &config.k_sweep_scales
     };
 
-    let mut all_candidates = Vec::new();
-    // RT passes across all K-sweep profiles.
-    for &scale in scales {
-        let found = run_single_pass(
+    let mut dest_route_max_pos: HashMap<u32, u32> = HashMap::new();
+    for da in &dest_access {
+        view.visit_routes_at_stop(da.stop, &mut |r, p| {
+            dest_route_max_pos
+                .entry(r)
+                .and_modify(|cur| {
+                    if p > *cur {
+                        *cur = p;
+                    }
+                })
+                .or_insert(p);
+        });
+    }
+
+    // Run RT and static fallback Round 1 (each shared across all K-sweep profiles),
+    // then run the `2 * scales.len()` independent K-sweep passes in parallel with rayon.
+    // Every pass writes to thread-local scratch buffers and `deduplicate_candidates`
+    // sorts deterministically, guaranteeing bit-for-bit identical results regardless
+    // of thread scheduling.
+    let mut r1_rt_scratch = RaptorScratch::new(view.n_stops(), req.max_transfers);
+    let mut r1_st_scratch = RaptorScratch::new(view.n_stops(), req.max_transfers);
+    let r1_rt = {
+        let mut fc_cache = ForecastRiskCache::new(forecast);
+        run_round_1(
             view,
-            forecast,
+            &mut fc_cache,
+            &mut r1_rt_scratch,
             &origin_access,
             &dest_access_map,
             req.min_dep,
             req.max_dep,
             req.mode,
-            req.walk_pace,
-            req.max_transfers,
-            scale,
             true,
             config,
             corridor.as_ref(),
-        );
-        all_candidates.extend(found);
-    }
-    // Static fallback passes (retained ONLY when no RT counterpart shares the transit sequence).
-    for &scale in scales {
-        let found = run_single_pass(
+        )
+    };
+    let r1_st = {
+        let mut fc_cache = ForecastRiskCache::new(forecast);
+        run_round_1(
             view,
-            forecast,
+            &mut fc_cache,
+            &mut r1_st_scratch,
             &origin_access,
             &dest_access_map,
             req.min_dep,
             req.max_dep,
             req.mode,
-            req.walk_pace,
-            req.max_transfers,
-            scale,
             false,
             config,
             corridor.as_ref(),
-        );
+        )
+    };
+    let jobs: Vec<(bool, f64)> = scales
+        .iter()
+        .map(|&s| (true, s))
+        .chain(scales.iter().map(|&s| (false, s)))
+        .collect();
+
+    use rayon::prelude::*;
+    let pass_results: Vec<Vec<CandidateItinerary>> = if jobs.len() <= 1 || req.max_transfers == 0 {
+        let mut fc_cache = ForecastRiskCache::new(forecast);
+        let mut meta_cache: HashMap<u32, ViewTripMeta> = HashMap::new();
+        jobs.iter()
+            .map(|&(use_rt, scale)| {
+                let (r1, sc) = if use_rt {
+                    (&r1_rt, &mut r1_rt_scratch)
+                } else {
+                    (&r1_st, &mut r1_st_scratch)
+                };
+                run_rounds_from_r1(
+                    view,
+                    &mut fc_cache,
+                    sc,
+                    r1,
+                    &dest_access_map,
+                    &dest_route_max_pos,
+                    req.mode,
+                    req.walk_pace,
+                    req.max_transfers,
+                    scale,
+                    use_rt,
+                    config,
+                    corridor.as_ref(),
+                    &mut meta_cache,
+                )
+            })
+            .collect()
+    } else {
+        let r1_rt_nodes = &r1_rt_scratch.nodes;
+        let r1_st_nodes = &r1_st_scratch.nodes;
+        jobs.par_iter()
+            .map(|&(use_rt, scale)| {
+                let mut sc = RaptorScratch::new(view.n_stops(), req.max_transfers);
+                let (r1, r1_nodes) = if use_rt {
+                    (&r1_rt, r1_rt_nodes)
+                } else {
+                    (&r1_st, r1_st_nodes)
+                };
+                sc.nodes.extend_from_slice(r1_nodes);
+                let mut fc_cache = ForecastRiskCache::new(forecast);
+                let mut meta_cache: HashMap<u32, ViewTripMeta> = HashMap::new();
+                run_rounds_from_r1(
+                    view,
+                    &mut fc_cache,
+                    &mut sc,
+                    r1,
+                    &dest_access_map,
+                    &dest_route_max_pos,
+                    req.mode,
+                    req.walk_pace,
+                    req.max_transfers,
+                    scale,
+                    use_rt,
+                    config,
+                    corridor.as_ref(),
+                    &mut meta_cache,
+                )
+            })
+            .collect()
+    };
+
+    let mut all_candidates = Vec::new();
+    for found in pass_results {
         all_candidates.extend(found);
     }
 

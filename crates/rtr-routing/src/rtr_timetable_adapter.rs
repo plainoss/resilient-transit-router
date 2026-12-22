@@ -24,6 +24,8 @@ pub struct TimetableRtView<'a> {
     rt: &'a RtOverlay,
     extra_trips: Vec<&'a AddedTrip>,
     extra_stop_routes: HashMap<u32, Vec<(u32, u32)>>,
+    couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>>,
+    min_policy_transfer_sec: u32,
 }
 
 impl<'a> TimetableRtView<'a> {
@@ -47,11 +49,31 @@ impl<'a> TimetableRtView<'a> {
             }
             extra_trips.push(added);
         }
+        let mut couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        for c in timetable.couplings() {
+            if matches!(c.kind, CouplingKind::Split | CouplingKind::Join) {
+                couplings_by_trip_stop
+                    .entry((c.a.0, c.at_stop.0))
+                    .or_default()
+                    .push(c.b.0);
+                couplings_by_trip_stop
+                    .entry((c.b.0, c.at_stop.0))
+                    .or_default()
+                    .push(c.a.0);
+            }
+        }
+        let p = timetable.transfer_policy();
+        let mut min_policy_transfer_sec = p.same_stop_sec.min(p.same_cluster_sec);
+        for &(_, s) in &p.cluster_overrides {
+            min_policy_transfer_sec = min_policy_transfer_sec.min(s);
+        }
         Self {
             timetable,
             rt,
             extra_trips,
             extra_stop_routes,
+            couplings_by_trip_stop,
+            min_policy_transfer_sec,
         }
     }
 
@@ -279,19 +301,32 @@ impl<'a> TimetableView for TimetableRtView<'a> {
 
     fn trip_stop_rt(&self, trip: u32, pos: usize) -> ViewStopRt {
         let base_t = self.timetable.n_trips() as u32;
-        let ev = if trip < base_t {
-            self.rt.stop_event(TripIdx(trip), pos)
+        let (ev, trip_delay_sec) = if trip < base_t {
+            match self.rt.trip_rt(TripIdx(trip)) {
+                Some(tr) => (tr.event_at(pos), tr.trip_delay_sec),
+                None => return ViewStopRt::NO_DATA,
+            }
         } else {
             let idx = (trip - base_t) as usize;
-            self.extra_trips
+            let ev = self
+                .extra_trips
                 .get(idx)
                 .and_then(|t| t.rt_events.get(pos).copied())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (ev, None)
+        };
+        let (arr_delay_sec, dep_delay_sec) = if ev.is_unavailable() {
+            (None, None)
+        } else {
+            (
+                ev.arr_delay_sec.or(trip_delay_sec),
+                ev.dep_delay_sec.or(trip_delay_sec),
+            )
         };
         ViewStopRt {
             state: ev.state,
-            arr_delay_sec: ev.arr_delay_sec,
-            dep_delay_sec: ev.dep_delay_sec,
+            arr_delay_sec,
+            dep_delay_sec,
             track_changed: ev.track_changed,
         }
     }
@@ -429,12 +464,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     }
 
     fn min_policy_transfer_sec(&self) -> u32 {
-        let p = self.timetable.transfer_policy();
-        let mut m = p.same_stop_sec.min(p.same_cluster_sec);
-        for &(_, s) in &p.cluster_overrides {
-            m = m.min(s);
-        }
-        m
+        self.min_policy_transfer_sec
     }
 
     fn stay_seated_next(&self, trip: u32) -> Option<u32> {
@@ -445,18 +475,10 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     }
 
     fn coupling_peers_at(&self, trip: u32, at_stop: u32) -> Vec<u32> {
-        if trip >= self.timetable.n_trips() as u32 {
-            return Vec::new();
-        }
-        let tidx = TripIdx(trip);
-        let sidx = StopIdx(at_stop);
-        self.timetable
-            .couplings_of(tidx)
-            .filter(|c| {
-                c.at_stop == sidx && matches!(c.kind, CouplingKind::Split | CouplingKind::Join)
-            })
-            .map(|c| if c.a == tidx { c.b.0 } else { c.a.0 })
-            .collect()
+        self.couplings_by_trip_stop
+            .get(&(trip, at_stop))
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn track_at(&self, trip: u32, pos: usize) -> Option<String> {
@@ -466,5 +488,244 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         self.rt
             .live_track_at(TripIdx(trip), pos as u32)
             .map(str::to_string)
+    }
+
+    fn trip_is_long_distance(&self, trip: u32) -> Option<bool> {
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t {
+            let t = self.timetable.trip(TripIdx(trip))?;
+            self.timetable.line(t.line).map(|l| l.is_long_distance)
+        } else {
+            let idx = (trip - base_t) as usize;
+            let added = self.extra_trips.get(idx)?;
+            Some(
+                added
+                    .line
+                    .as_ref()
+                    .map(|l| l.is_long_distance)
+                    .unwrap_or_else(|| {
+                        matches!(
+                            added.signature.service_class.to_ascii_uppercase().as_str(),
+                            "ICE"
+                                | "IC"
+                                | "EC"
+                                | "ECE"
+                                | "NJ"
+                                | "EN"
+                                | "TGV"
+                                | "FLX"
+                                | "RJ"
+                                | "RJX"
+                        )
+                    }),
+            )
+        }
+    }
+
+    fn trip_is_added_or_duplicated(&self, trip: u32) -> bool {
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t {
+            matches!(
+                self.rt.trip_state(TripIdx(trip)),
+                RealtimeState::Added | RealtimeState::Duplicated
+            )
+        } else {
+            true
+        }
+    }
+
+    fn has_trip_rt(&self, trip: u32) -> bool {
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t {
+            self.rt.trips.contains_key(&TripIdx(trip))
+        } else {
+            true
+        }
+    }
+
+    fn has_any_couplings(&self) -> bool {
+        !self.couplings_by_trip_stop.is_empty()
+    }
+
+    fn route_trip_range(&self, route: u32) -> Option<(u32, u32)> {
+        let base_r = self.timetable.n_routes() as u32;
+        if route < base_r {
+            let r = self.timetable.route(RouteIdx(route))?;
+            Some((r.first_trip.0, r.n_trips))
+        } else {
+            let idx = route - base_r;
+            if (idx as usize) < self.extra_trips.len() {
+                let base_t = self.timetable.n_trips() as u32;
+                Some((base_t.saturating_add(idx), 1))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn route_is_fifo_static(&self, route: u32) -> bool {
+        route < self.timetable.n_routes() as u32
+    }
+
+    fn route_is_long_distance(&self, route: u32) -> Option<bool> {
+        let base_r = self.timetable.n_routes() as u32;
+        if route < base_r {
+            let r = self.timetable.route(RouteIdx(route))?;
+            self.timetable.line(r.line).map(|l| l.is_long_distance)
+        } else {
+            let base_t = self.timetable.n_trips() as u32;
+            self.trip_is_long_distance(base_t.saturating_add(route - base_r))
+        }
+    }
+
+    fn route_n_stops(&self, route: u32) -> usize {
+        let base_r = self.timetable.n_routes() as u32;
+        if route < base_r {
+            self.timetable
+                .route(RouteIdx(route))
+                .map_or(0, |r| r.stops.len())
+        } else {
+            let idx = (route - base_r) as usize;
+            self.extra_trips.get(idx).map_or(0, |t| t.stops.len())
+        }
+    }
+
+    fn trip_sched_dep_at(&self, trip: u32, pos: usize) -> Option<rtr_core::SchedEpoch> {
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t {
+            self.timetable
+                .stop_time(TripIdx(trip), pos)
+                .map(|st| st.dep)
+        } else {
+            let idx = (trip - base_t) as usize;
+            self.extra_trips
+                .get(idx)
+                .and_then(|t| t.sched_times.get(pos))
+                .map(|st| st.dep)
+        }
+    }
+
+    fn trip_stop_at(&self, trip: u32, pos: usize) -> Option<ViewStopTime> {
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t {
+            let tidx = TripIdx(trip);
+            let s = *self.timetable.stops_of_trip(tidx).get(pos)?;
+            let st = self.timetable.stop_time(tidx, pos)?;
+            Some(ViewStopTime {
+                stop: s.0,
+                seq: st.seq,
+                sched_arr: st.arr,
+                sched_dep: st.dep,
+                pickup: st.pickup,
+                drop_off: st.drop_off,
+            })
+        } else {
+            let idx = (trip - base_t) as usize;
+            let added = self.extra_trips.get(idx)?;
+            let s = *added.stops.get(pos)?;
+            let st = added.sched_times.get(pos)?;
+            Some(ViewStopTime {
+                stop: s.0,
+                seq: st.seq,
+                sched_arr: st.arr,
+                sched_dep: st.dep,
+                pickup: st.pickup,
+                drop_off: st.drop_off,
+            })
+        }
+    }
+
+    fn visit_routes_at_stop(&self, stop: u32, f: &mut dyn FnMut(u32, u32)) {
+        for rs in self.timetable.routes_at_stop(StopIdx(stop)) {
+            f(rs.route.0, rs.pos);
+        }
+        if let Some(extra) = self.extra_stop_routes.get(&stop) {
+            for &(r, p) in extra {
+                f(r, p);
+            }
+        }
+    }
+
+    fn visit_route_trips(&self, route: u32, f: &mut dyn FnMut(u32)) {
+        if let Some((first, n)) = self.route_trip_range(route) {
+            for k in 0..n {
+                f(first.saturating_add(k));
+            }
+        }
+    }
+
+    fn visit_footpaths_from(&self, stop: u32, f: &mut dyn FnMut(ViewFootpath)) {
+        for fp in self.timetable.footpaths_from(StopIdx(stop)) {
+            f(ViewFootpath {
+                to_stop: fp.to.0,
+                walk_sec: fp.walk_sec,
+                is_inter_level: matches!(fp.kind, rtr_timetable::FootpathKind::InterLevel),
+                step_free: fp.step_free,
+            });
+        }
+    }
+
+    fn fill_trip_stop_times(&self, trip: u32, out: &mut Vec<ViewStopTime>) {
+        out.clear();
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t {
+            let tidx = TripIdx(trip);
+            let stops = self.timetable.stops_of_trip(tidx);
+            let sts = self.timetable.stop_times_of_trip(tidx);
+            out.reserve(stops.len().saturating_sub(out.capacity()));
+            for (&s, st) in stops.iter().zip(sts.iter()) {
+                out.push(ViewStopTime {
+                    stop: s.0,
+                    seq: st.seq,
+                    sched_arr: st.arr,
+                    sched_dep: st.dep,
+                    pickup: st.pickup,
+                    drop_off: st.drop_off,
+                });
+            }
+        } else {
+            let idx = (trip - base_t) as usize;
+            if let Some(added) = self.extra_trips.get(idx) {
+                for (&s, st) in added.stops.iter().zip(added.sched_times.iter()) {
+                    out.push(ViewStopTime {
+                        stop: s.0,
+                        seq: st.seq,
+                        sched_arr: st.arr,
+                        sched_dep: st.dep,
+                        pickup: st.pickup,
+                        drop_off: st.drop_off,
+                    });
+                }
+            }
+        }
+    }
+
+    fn fill_coupling_peers_at(&self, trip: u32, at_stop: u32, out: &mut Vec<u32>) {
+        out.clear();
+        if let Some(list) = self.couplings_by_trip_stop.get(&(trip, at_stop)) {
+            out.extend_from_slice(list);
+        }
+    }
+
+    fn fill_footpaths_from(&self, stop: u32, out: &mut Vec<ViewFootpath>) {
+        out.clear();
+        for fp in self.timetable.footpaths_from(StopIdx(stop)) {
+            out.push(ViewFootpath {
+                to_stop: fp.to.0,
+                walk_sec: fp.walk_sec,
+                is_inter_level: matches!(fp.kind, rtr_timetable::FootpathKind::InterLevel),
+                step_free: fp.step_free,
+            });
+        }
+    }
+
+    fn fill_routes_at_stop(&self, stop: u32, out: &mut Vec<(u32, u32)>) {
+        out.clear();
+        for rs in self.timetable.routes_at_stop(StopIdx(stop)) {
+            out.push((rs.route.0, rs.pos));
+        }
+        if let Some(extra) = self.extra_stop_routes.get(&stop) {
+            out.extend_from_slice(extra);
+        }
     }
 }

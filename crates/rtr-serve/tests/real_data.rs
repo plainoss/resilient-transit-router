@@ -85,25 +85,29 @@ async fn real_data_end_to_end_smoke() {
     // Frankfurt(Main)Hbf (2or8) -> München Hbf (11vv), 10:00-13:00 UTC window.
     let t1 = Instant::now();
     let r = h.get(&h.route_path("&mode=flex")).await;
-    eprintln!("route FRA->MUC: status={} in {:?}", r.status, t1.elapsed());
+    let route_elapsed = t1.elapsed();
+    eprintln!("route FRA->MUC: status={} in {:?}", r.status, route_elapsed);
     if r.status == 404 {
         eprintln!("skipping route assertions: stop ids 2or8/11vv absent in this feed set");
         h.stop().await;
         return;
     }
     assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        route_elapsed.as_secs_f64() < 5.0,
+        "FRA->MUC route query took too long: {route_elapsed:?}"
+    );
     let j = r.json();
     assert_eq!(j["forecast_availability"]["status"], "missing");
     assert!(r.headers.contains_key("x-rtr-replay-manifest"));
-    for it in j["itineraries"].as_array().unwrap() {
+    let itins = j["itineraries"].as_array().unwrap();
+    assert!(!itins.is_empty(), "expected non-empty FRA->MUC itineraries");
+    for it in itins {
         assert!(
             it["metrics"]["p90_duration_min"].is_null(),
             "no fabricated quantiles"
         );
     }
-    eprintln!(
-        "itineraries: {}",
-        j["itineraries"].as_array().unwrap().len()
-    );
+    eprintln!("itineraries: {}", itins.len());
     h.stop().await;
 }
