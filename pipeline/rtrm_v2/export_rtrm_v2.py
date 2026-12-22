@@ -169,6 +169,76 @@ def _tensor_keys(spec: dict[str, Any], use_prior: bool) -> list[str]:
     return keys
 
 
+def _to_f32_list(val: Any, *, positive_only: bool = False, fallback: float = 0.0) -> list[float]:
+    arr = val.detach().float().cpu().reshape(-1).numpy() if hasattr(val, "detach") else np.asarray(val, dtype=np.float32).reshape(-1)
+    out: list[float] = []
+    for raw in arr.tolist():
+        f = float(raw)
+        if not np.isfinite(f) or (positive_only and f <= 0.0):
+            f = fallback
+        # Round to 7 significant digits (full f32 precision, compact JSON).
+        out.append(float(f"{f:.7g}"))
+    return out
+
+
+def _resolve_scaler_path(scaler_path_raw: str, manifest_json: Path) -> Path | None:
+    p = Path(scaler_path_raw)
+    if p.is_absolute():
+        return p if p.is_file() else None
+    candidates = [
+        manifest_json.parent / p,
+        Path.cwd() / p,
+        Path(__file__).resolve().parents[2] / p,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _extract_embedded_scaler(
+    scaler: dict[str, Any],
+    *,
+    fallback_num_cols: list[str],
+    fallback_mask_cols: list[str],
+    spec: dict[str, Any],
+    x_mask_missing_is_one: bool,
+) -> dict[str, Any]:
+    s_num_cols = [str(c) for c in (scaler.get("num_cols") or fallback_num_cols)]
+    s_mask_cols = [str(c) for c in (scaler.get("nullable_cols") or scaler.get("mask_cols") or fallback_mask_cols)]
+    n_num = int(spec["n_num_features"])
+    n_mask = int(spec["n_mask_features"])
+    if len(s_num_cols) != n_num:
+        raise ValueError(f"scaler num_cols length {len(s_num_cols)} != spec n_num_features {n_num}")
+    if len(s_mask_cols) != n_mask:
+        raise ValueError(f"scaler mask_cols length {len(s_mask_cols)} != spec n_mask_features {n_mask}")
+    if "x_mask_missing_is_one" in scaler and bool(scaler["x_mask_missing_is_one"]) != x_mask_missing_is_one:
+        raise ValueError("x_mask_missing_is_one mismatch between manifest JSON and scaler_stats.pt")
+
+    means = _to_f32_list(scaler["mean"], positive_only=False, fallback=0.0)
+    stds = _to_f32_list(scaler["std"], positive_only=True, fallback=1.0)
+    if len(means) != n_num or len(stds) != n_num:
+        raise ValueError(f"scaler mean/std length ({len(means)}/{len(stds)}) != n_num_features {n_num}")
+
+    if "impute_vals" in scaler and scaler["impute_vals"] is not None:
+        impute_vals = _to_f32_list(scaler["impute_vals"], positive_only=False, fallback=0.0)
+        if len(impute_vals) != n_num:
+            raise ValueError(f"scaler impute_vals length {len(impute_vals)} != n_num_features {n_num}")
+    else:
+        impute_vals = list(means)
+
+    cat_vocab = [str(c) for c in (scaler.get("cat_vocab") or [])]
+    return {
+        "num_cols": s_num_cols,
+        "mask_cols": s_mask_cols,
+        "mean": means,
+        "std": stds,
+        "impute_vals": impute_vals,
+        "cat_vocab": cat_vocab,
+        "x_mask_missing_is_one": bool(x_mask_missing_is_one),
+    }
+
+
 def export_rtrm_v2(
     pt_path: Path,
     out_path: Path,
@@ -186,12 +256,31 @@ def export_rtrm_v2(
     raw_nu = float(sd["raw_nu"].detach().float().cpu().reshape(-1)[0].item())
     student_nu = float(3.0 + 27.0 / (1.0 + np.exp(-raw_nu)))
 
+    embedded_scaler: dict[str, Any] | None = None
     if manifest_json and manifest_json.is_file():
         meta = json.loads(manifest_json.read_text(encoding="utf-8"))
         num_cols = list(meta["expected_num_cols"])
         mask_cols = list(meta["expected_mask_cols"])
         cat_cols = list(meta["cat_cols"])
-        polarity = "one_is_missing_zero_is_present" if meta.get("x_mask_missing_is_one") else "one_is_present_zero_is_missing"
+        raw_pol = meta.get("x_mask_missing_is_one", False)
+        if not isinstance(raw_pol, bool):
+            raise ValueError(f"manifest x_mask_missing_is_one must be a boolean, got {type(raw_pol).__name__}")
+        x_mask_missing_is_one = raw_pol
+        polarity = "one_is_missing_zero_is_present" if x_mask_missing_is_one else "one_is_present_zero_is_missing"
+        scaler_path_raw = meta.get("scaler_path")
+        if isinstance(scaler_path_raw, str) and scaler_path_raw.strip():
+            scaler_file = _resolve_scaler_path(scaler_path_raw.strip(), manifest_json)
+            if scaler_file is not None:
+                scaler_obj = torch.load(str(scaler_file), map_location="cpu", weights_only=False)
+                if not isinstance(scaler_obj, dict):
+                    raise ValueError(f"scaler file {scaler_file.name} did not contain a dict")
+                embedded_scaler = _extract_embedded_scaler(
+                    scaler_obj,
+                    fallback_num_cols=num_cols,
+                    fallback_mask_cols=mask_cols,
+                    spec=spec,
+                    x_mask_missing_is_one=x_mask_missing_is_one,
+                )
     else:
         num_cols = [f"num_{i}" for i in range(int(spec["n_num_features"]))]
         mask_cols = num_cols[: int(spec["n_mask_features"])]
@@ -246,7 +335,14 @@ def export_rtrm_v2(
         },
         "feature_schema": schema,
     }
-    man_bytes = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if embedded_scaler is not None:
+        manifest["scaler"] = embedded_scaler
+    man_text = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if "/Users/" in man_text:
+        raise ValueError("manifest JSON must not contain local /Users/ paths")
+    man_bytes = man_text.encode("utf-8")
+    if len(man_bytes) > 1024 * 1024:
+        raise ValueError(f"manifest JSON exceeds 1 MiB cap ({len(man_bytes)} bytes)")
     man_bytes += b" " * ((RTRM_ALIGN - (len(man_bytes) % RTRM_ALIGN)) % RTRM_ALIGN)
 
     p_crc = crc32c(payload_bytes)

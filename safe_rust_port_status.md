@@ -876,3 +876,38 @@
   - *Exclude `t.state == RealtimeState::Cancelled` in both `count_skipped_stop_events` and `count_trips_with_skipped_stops`:* matches `count_cancelled()` as a disjoint partition and matches `TripRt::event_at`, where trip-level `Cancelled` shadows per-stop events.
   - *Keep `canceled_trips` unchanged and do not modify `readiness.rs`:* preserves backward compatibility and keeps edits strictly within assigned ownership.
   - *Read `state.world.overlay()` once per handler:* prevents tearing between `canceled_trips`, `skipped_stop_events`, and `trips_with_skipped_stops` during concurrent RT swaps.
+
+---
+
+## Stage 6 — fix-live-ml-features
+
+- **Branch:** `feat/fix-live-ml-features` (rebased onto latest `origin/main`)
+- **Ownership / Files Changed:** `pipeline/rtrm_v2/export_rtrm_v2.py`, `bins/rtr/src/control.rs`, `bins/rtr/src/main.rs`, and this section of `safe_rust_port_status.md`. Zero edits to `crates/rtr-{core,timetable,serve,ml,archive}`, `Cargo.toml`, `Cargo.lock`, or untracked files.
+
+### Changes Implemented
+1. **Fix #1 — Embedded `scaler_stats` + Real Live Features + Exact Standardization:**
+   - `pipeline/rtrm_v2/export_rtrm_v2.py`: loads `scaler_path` read-only (`torch.load(..., weights_only=False)`) when present in `--manifest`, cross-checks `x_mask_missing_is_one` polarity and tensor/col lengths, rounds floats to 7 significant digits (exact `f32` precision, compact JSON, non-finite mean/impute → `0.0`, non-finite/non-positive std → `1.0`), embeds `"scaler"` (`num_cols`, `mask_cols`, `mean`, `std`, `impute_vals`, `cat_vocab`, `x_mask_missing_is_one`) inside manifest JSON (64B space-padded, `allow_nan=False`, `<= 1 MiB` cap, zero `/Users/` paths).
+   - `bins/rtr/src/control.rs`: parses optional `"scaler"` directly from the verified bundle's `header[128] || manifest_json` prefix via a strict zero-dependency JSON parser (`#![forbid(unsafe_code)]`, `#![deny(clippy::indexing_slicing)]`, zero `Cargo.toml`/`Cargo.lock` edits, zero `rtr-core`/`rtr-ml` edits). Populates real live `(Timetable, RtOverlay, now)` features by exact column name from `num_cols`: RT (`d_ris`, `asinh_d_ris`, `d_obs_upstream`, `d_obs_arr_last`, `d_obs_dep_last`, `d_obs_origin`, `d_obs_max_so_far`, `d_obs_min_so_far`, `d_obs_delta_3stops`, `v_delay`, `dwell_recovery_min`, `has_ris_snapshot`, `has_obs_upstream`, `is_platform_changed`, `is_canceled_ris` including stop-level `Skipped`, `n_stops_gained_delay`, `frac_stops_late`, `n_upstream_stops_canceled`, `skipped_stops_ahead`, `bypassed_sched_min`, `platform_changed_upstream`) and schedule/geometry/calendar/network (`h_arr_min`, `log1p_h_arr_min`, `h_arr_log1p`, `sqrt_h_arr_min`, `h_arr_clamped_210`, `h_over_210`, `elapsed_stops`, `stops_remaining`, `stops_to_terminus`, `is_terminus_stop`, `stop_seq`, `frac_done`, `tod_sin`, `tod_cos`, `dow_sin`, `dow_cos`, `is_weekend`, `is_friday_pm`, `is_sunday_pm`, `lat`, `lon`, `dist_km`, `bearing`, `dwell_sched_min`, `is_regional`, `hub_n_platforms`, `hub_late_rate_at_tnow`, `hub_late_15m`, `hub_late_60m`, `hub_cancel_rate_60m`, `line_cancel_rate_60m`, `corridor_late_60m`). Respects `x_mask_missing_is_one` polarity explicitly, fills unavailable slots with `impute_vals[i]` (standardized, or `0.0` if missing/non-finite), clamps `(val - mean[i]) / std[i].max(1e-6)` to finite `[-20.0, 20.0]`, and maps `cat_idx` via embedded `cat_vocab`. Preserves legacy fallback when no `"scaler"` is embedded.
+2. **Fix #2 — Multi-Batch Chunked Inference:**
+   - Replaced single-batch cap with `MAX_BATCH_NODES = 131_072` and `MAX_LIVE_BATCHES = 3` (`~393k` nodes across 3 sequential batches merged into a single `InMemoryForecastSource` without increasing peak single-batch RAM).
+   - Updated candidate sort priority to `!is_long_distance` → `!has_delay` → `!has_skip` → `earliest_eff_dep` → `tidx`.
+3. **Fix #3 — CPU Isolation (`--ml-threads`):**
+   - Added `--ml-threads` (`env = "RTR_ML_THREADS"`, default `0` = auto `(available_parallelism / 2).clamp(2, 4)`, yielding `4` threads on M1 Max).
+   - Passed resolved count directly to `RtrmEngine::new(bundle, ml_threads)`, which executes `forward_budgeted` inside its dedicated `rtr-ml-{i}` `rayon::ThreadPool` (zero new deps, `edge` build unaffected).
+4. **Fix #5 — Causal `SettlementTracker` → `HourlyWal` + Bronze Archive Retention:**
+   - Added bounded `SettlementTracker` wired into `run_inference_worker`: records `>= 20m`-ahead champion forecasts and settles matured RT observations strictly via `SettledAt` (`hr <= cur_hour_epoch - 1`, `settle_lag >= 120s`, `lead >= 1200s`, skipping canceled/skipped stops), deduplicating `(juid, seq)`, updating `World::calib_wal_offset`, and logging errors without panicking.
+   - Added `--archive-max-mb` (`RTR_ARCHIVE_MAX_MB`, default `2048`) and `--archive-retention-hours` (`RTR_ARCHIVE_RETENTION_HOURS`, default `48`) pruning oldest `.pb.zst` files strictly under `archive_dir/bronze` (skipping symlinks and verifying `starts_with(&bronze_root)`).
+
+### Decisions
+- **Zero-dependency strict JSON parser in `control.rs` instead of adding `serde_json` to `bins/rtr/Cargo.toml`:** preserves `Cargo.toml`/`Cargo.lock` untouched and stays inside owned files while verifying bounds and polarity strictly.
+- **Pass `ml_threads` to `RtrmEngine::new` instead of wrapping a second `rayon::ThreadPool`:** `RtrmEngine` already isolates every `forward_budgeted` call inside its own named `rtr-ml-{i}` `rayon::ThreadPool`, avoiding nested pool overhead and keeping `Cargo.lock` untouched.
+- **Settle residuals in `run_inference_worker` on world updates:** keeps RT ingest / HTTP refresh completely non-blocking and works whenever `--wal-dir` is enabled (even without `--archive-dir`).
+- **Keep legacy fallback in `control.rs` when manifest omits `"scaler"`:** preserves backward compatibility with synthetic test bundles created by `pack_rtrm_v2`.
+
+### Verification
+- `cargo +stable fmt --all --check` — **PASS**
+- `cargo +stable clippy -p rtr --all-targets --locked --ignore-rust-version -- -D warnings` — **PASS** (`0` warnings)
+- `cargo test -p rtr --locked` — **PASS** (`10` passed, `0` failed, `0` ignored)
+- `cargo check -p rtr --no-default-features --features edge --locked` — **PASS**
+- `python3 -m py_compile pipeline/rtrm_v2/export_rtrm_v2.py` — **PASS**
+- `pipeline/.venv/bin/python pipeline/rtrm_v2/self_check.py` + embedded scaler export check — **PASS** (`sections=57, nu=16.5000`; embedded scaler `bytes=35940`)

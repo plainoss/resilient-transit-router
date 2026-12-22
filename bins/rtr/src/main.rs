@@ -161,10 +161,25 @@ struct Args {
     #[arg(long, env = "RTR_WAL_RETENTION_HOURS", default_value_t = 48)]
     wal_retention_hours: usize,
 
+    /// ML inference worker thread cap (`0` = auto `(available_parallelism / 2).clamp(2, 4)`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_ML_THREADS", default_value_t = 0)]
+    ml_threads: usize,
+
     /// Root directory for immutable `zstd` Bronze GTFS-RT archives.
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_ARCHIVE_DIR")]
     archive_dir: Option<PathBuf>,
+
+    /// Max disk budget in MiB for Bronze `.pb.zst` archives (`0` = disable size pruning).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_ARCHIVE_MAX_MB", default_value_t = 2048)]
+    archive_max_mb: u64,
+
+    /// Retention window in hours for Bronze `.pb.zst` archives (`0` = disable age pruning).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_ARCHIVE_RETENTION_HOURS", default_value_t = 48)]
+    archive_retention_hours: u64,
 }
 
 fn init_tracing() {
@@ -304,6 +319,9 @@ async fn run(args: Args) -> Result<(), String> {
             wal_dir: args.wal_dir.clone(),
             wal_retention_hours: args.wal_retention_hours,
             archive_dir: args.archive_dir.clone(),
+            archive_max_mb: args.archive_max_mb,
+            archive_retention_hours: args.archive_retention_hours,
+            ml_threads: args.ml_threads,
         },
     )?;
 
