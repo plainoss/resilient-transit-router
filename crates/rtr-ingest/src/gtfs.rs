@@ -11,15 +11,16 @@
 //!   rows) are counted in [`ParseReport`] and skipped safely — never panicking.
 //! - `#![deny(clippy::indexing_slicing)]` is active across the entire crate.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Cursor, Read, Write};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike, NaiveDate, Weekday};
-use csv::{ReaderBuilder, StringRecord};
+use csv::{ByteRecord, ReaderBuilder, StringRecord};
 use rtr_core::{
     AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId, StopId, TripId,
     TzId,
@@ -35,10 +36,16 @@ use rtr_timetable::{
 use crate::error::IngestError;
 use crate::time::{parse_gtfs_time_sec, parse_tz, parse_yyyymmdd, resolve_gtfs_offset};
 
-/// Upper bound on any single uncompressed GTFS entry or directory file (1 GiB).
+/// Upper bound on any single buffered uncompressed GTFS entry or directory file (1 GiB).
 const MAX_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
-/// Upper bound on a compressed `.zip` archive file read from disk (1 GiB).
-const MAX_ZIP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Upper bound on any single streamed uncompressed GTFS entry or directory file (8 GiB).
+const MAX_STREAM_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Upper bound on a compressed `.zip` archive file read from disk (4 GiB).
+const MAX_ZIP_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Streaming buffer capacity for disk/zip sequential reads (256 KiB).
+const STREAM_BUF_BYTES: usize = 256 * 1024;
+/// Internal CSV parser buffer capacity for large streamed tables (64 KiB).
+const CSV_BUF_BYTES: usize = 64 * 1024;
 
 static EPOCH_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -795,32 +802,91 @@ pub fn ingest_gtfs_feeds(
 
 // ---- Feed reader abstraction (zip or directory) --------------------------
 
-fn read_bounded<R: Read>(
-    reader: R,
+/// Wraps a [`Read`] source and fails with [`std::io::ErrorKind::InvalidData`]
+/// as soon as more than `max_bytes` uncompressed bytes are read.
+struct LimitedReader<'a, R> {
+    inner: R,
+    max_bytes: u64,
+    bytes_read: u64,
+    exceeded: &'a Cell<bool>,
+}
+
+impl<'a, R: Read> LimitedReader<'a, R> {
+    fn new(inner: R, max_bytes: u64, exceeded: &'a Cell<bool>) -> Self {
+        Self {
+            inner,
+            max_bytes,
+            bytes_read: 0,
+            exceeded,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.exceeded.get() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("size exceeds {} bytes limit", self.max_bytes),
+            ));
+        }
+        let remaining = self.max_bytes.saturating_sub(self.bytes_read);
+        let allowed = remaining
+            .saturating_add(1)
+            .min(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        let allowed_usize = usize::try_from(allowed).unwrap_or(buf.len());
+        let Some(slice) = buf.get_mut(..allowed_usize) else {
+            return Ok(0);
+        };
+        let n = self.inner.read(slice)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.max_bytes {
+            self.exceeded.set(true);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("size exceeds {} bytes limit", self.max_bytes),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn hash_file_stream(
+    reader: &mut BufReader<File>,
     max_bytes: u64,
     feed: &str,
     file: &str,
-) -> Result<Vec<u8>, IngestError> {
-    let mut buf = Vec::new();
-    reader
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| IngestError::InvalidZip {
-            feed: feed.to_string(),
-            reason: format!("{file}: {e}"),
-        })?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(IngestError::InvalidZip {
-            feed: feed.to_string(),
-            reason: format!("{file}: size exceeds {max_bytes} bytes limit"),
-        });
+) -> Result<String, IngestError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(IngestError::InvalidZip {
+                feed: feed.to_string(),
+                reason: format!("{file}: size exceeds {max_bytes} bytes limit"),
+            });
+        }
+        if let Some(chunk) = buf.get(..n) {
+            hasher.update(chunk);
+        }
     }
-    Ok(buf)
+    Ok(hex::encode(hasher.finalize()))
+}
+
+enum ZipReadSource {
+    File(ZipArchive<BufReader<File>>),
+    Memory(ZipArchive<Cursor<Vec<u8>>>),
 }
 
 enum FeedBackend {
     Dir(PathBuf),
-    Zip(ZipArchive<Cursor<Vec<u8>>>),
+    Zip(ZipReadSource),
 }
 
 struct FeedReader {
@@ -863,8 +929,26 @@ impl FeedReader {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("archive.zip");
-                let bytes = read_bounded(f, MAX_ZIP_FILE_BYTES, id.as_str(), name)?;
-                Self::from_zip_bytes(id, bytes)
+                let file_len = f.metadata()?.len();
+                if file_len > MAX_ZIP_FILE_BYTES {
+                    return Err(IngestError::InvalidZip {
+                        feed: id.as_str().to_string(),
+                        reason: format!("{name}: size exceeds {MAX_ZIP_FILE_BYTES} bytes limit"),
+                    });
+                }
+                let mut buf_reader = BufReader::with_capacity(STREAM_BUF_BYTES, f);
+                let content_sha256 =
+                    hash_file_stream(&mut buf_reader, MAX_ZIP_FILE_BYTES, id.as_str(), name)?;
+                buf_reader.seek(SeekFrom::Start(0))?;
+                let archive = ZipArchive::new(buf_reader).map_err(|e| IngestError::InvalidZip {
+                    feed: id.as_str().to_string(),
+                    reason: e.to_string(),
+                })?;
+                Ok(Self {
+                    feed_id: id.as_str().to_string(),
+                    backend: FeedBackend::Zip(ZipReadSource::File(archive)),
+                    content_sha256,
+                })
             }
             FeedSource::ZipBytes(bytes) => Self::from_zip_bytes(id, bytes.clone()),
         }
@@ -882,9 +966,98 @@ impl FeedReader {
         })?;
         Ok(Self {
             feed_id: id.as_str().to_string(),
-            backend: FeedBackend::Zip(archive),
+            backend: FeedBackend::Zip(ZipReadSource::Memory(archive)),
             content_sha256,
         })
+    }
+
+    fn with_entry_reader<T, F>(&mut self, file: &str, f: F) -> Result<Option<T>, IngestError>
+    where
+        F: FnOnce(&mut dyn Read) -> Result<T, IngestError>,
+    {
+        self.with_entry_reader_with_limit(file, MAX_STREAM_ENTRY_BYTES, f)
+    }
+
+    fn with_required_entry_reader<T, F>(&mut self, file: &str, f: F) -> Result<T, IngestError>
+    where
+        F: FnOnce(&mut dyn Read) -> Result<T, IngestError>,
+    {
+        self.with_entry_reader(file, f)?
+            .ok_or_else(|| IngestError::MissingFile {
+                feed: self.feed_id.clone(),
+                file: file.to_string(),
+            })
+    }
+
+    fn with_entry_reader_with_limit<T, F>(
+        &mut self,
+        file: &str,
+        max_bytes: u64,
+        f: F,
+    ) -> Result<Option<T>, IngestError>
+    where
+        F: FnOnce(&mut dyn Read) -> Result<T, IngestError>,
+    {
+        let exceeded = Cell::new(false);
+        let feed_id = self.feed_id.clone();
+        let res = match &mut self.backend {
+            FeedBackend::Dir(dir) => {
+                let path = dir.join(file);
+                if !path.is_file() {
+                    return Ok(None);
+                }
+                let file_handle = File::open(&path)?;
+                let mut limited = BufReader::with_capacity(
+                    STREAM_BUF_BYTES,
+                    LimitedReader::new(file_handle, max_bytes, &exceeded),
+                );
+                Some(f(&mut limited))
+            }
+            FeedBackend::Zip(zip_src) => match zip_src {
+                ZipReadSource::File(archive) => match archive.by_name(file) {
+                    Ok(entry) => {
+                        let mut limited = BufReader::with_capacity(
+                            STREAM_BUF_BYTES,
+                            LimitedReader::new(entry, max_bytes, &exceeded),
+                        );
+                        Some(f(&mut limited))
+                    }
+                    Err(zip::result::ZipError::FileNotFound) => None,
+                    Err(e) => {
+                        return Err(IngestError::InvalidZip {
+                            feed: feed_id,
+                            reason: format!("{file}: {e}"),
+                        });
+                    }
+                },
+                ZipReadSource::Memory(archive) => match archive.by_name(file) {
+                    Ok(entry) => {
+                        let mut limited = BufReader::with_capacity(
+                            STREAM_BUF_BYTES,
+                            LimitedReader::new(entry, max_bytes, &exceeded),
+                        );
+                        Some(f(&mut limited))
+                    }
+                    Err(zip::result::ZipError::FileNotFound) => None,
+                    Err(e) => {
+                        return Err(IngestError::InvalidZip {
+                            feed: feed_id,
+                            reason: format!("{file}: {e}"),
+                        });
+                    }
+                },
+            },
+        };
+        let Some(inner_res) = res else {
+            return Ok(None);
+        };
+        if exceeded.get() {
+            return Err(IngestError::InvalidZip {
+                feed: feed_id,
+                reason: format!("{file}: size exceeds {max_bytes} bytes limit"),
+            });
+        }
+        inner_res.map(Some)
     }
 
     fn read_optional(&mut self, file: &str) -> Result<Option<Vec<u8>>, IngestError> {
@@ -896,31 +1069,16 @@ impl FeedReader {
         file: &str,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, IngestError> {
-        match &mut self.backend {
-            FeedBackend::Dir(dir) => {
-                let path = dir.join(file);
-                if !path.is_file() {
-                    return Ok(None);
-                }
-                let f = File::open(&path)?;
-                let buf = read_bounded(f, max_bytes, &self.feed_id, file)?;
-                Ok(Some(buf))
-            }
-            FeedBackend::Zip(archive) => {
-                let entry = match archive.by_name(file) {
-                    Ok(e) => e,
-                    Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-                    Err(e) => {
-                        return Err(IngestError::InvalidZip {
-                            feed: self.feed_id.clone(),
-                            reason: format!("{file}: {e}"),
-                        });
-                    }
-                };
-                let buf = read_bounded(entry, max_bytes, &self.feed_id, file)?;
-                Ok(Some(buf))
-            }
-        }
+        let feed_id = self.feed_id.clone();
+        self.with_entry_reader_with_limit(file, max_bytes, |r| {
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf)
+                .map_err(|e| IngestError::InvalidZip {
+                    feed: feed_id,
+                    reason: format!("{file}: {e}"),
+                })?;
+            Ok(buf)
+        })
     }
 
     fn read_required(&mut self, file: &str) -> Result<Vec<u8>, IngestError> {
@@ -942,11 +1100,41 @@ fn header_index(headers: &StringRecord) -> HashMap<String, usize> {
         .collect()
 }
 
+fn header_index_bytes(headers: &ByteRecord) -> HashMap<String, usize> {
+    headers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let s = std::str::from_utf8(h).ok()?;
+            Some((s.trim().trim_start_matches('\u{feff}').to_string(), i))
+        })
+        .collect()
+}
+
 fn col<'a>(rec: &'a StringRecord, hmap: &HashMap<String, usize>, name: &str) -> &'a str {
     hmap.get(name)
         .and_then(|&i| rec.get(i))
         .unwrap_or("")
         .trim()
+}
+
+fn col_bytes(rec: &ByteRecord, idx: Option<usize>) -> &[u8] {
+    idx.and_then(|i| rec.get(i)).unwrap_or(b"")
+}
+
+fn trim_gtfs_bytes(raw: &[u8]) -> &[u8] {
+    if raw.is_ascii() {
+        raw.trim_ascii()
+    } else {
+        std::str::from_utf8(raw)
+            .map(|s| s.trim().as_bytes())
+            .unwrap_or(raw)
+    }
+}
+
+fn col_bytes_str(rec: &ByteRecord, idx: Option<usize>) -> Option<&str> {
+    let raw = col_bytes(rec, idx);
+    std::str::from_utf8(raw).ok().map(str::trim)
 }
 
 #[allow(clippy::type_complexity)]
@@ -1289,90 +1477,104 @@ fn read_stops(
     feed_idx: rtr_timetable::FeedIdx,
     default_tz: &TzId,
 ) -> Result<(Vec<(RawStop, Option<TzId>)>, HashMap<String, u32>, u64), IngestError> {
-    let bytes = reader.read_required("stops.txt")?;
-    let mut rdr = ReaderBuilder::new()
-        .has_headers(true)
-        .flexible(true)
-        .from_reader(bytes.as_slice());
-    let headers = rdr
-        .headers()
-        .map_err(|e| IngestError::Csv {
-            feed: feed_id.as_str().to_string(),
-            file: "stops.txt".to_string(),
-            reason: e.to_string(),
-        })?
-        .clone();
-    let hmap = header_index(&headers);
-    let mut staged: Vec<(RawStop, Option<TzId>)> = Vec::new();
-    let mut keys: HashMap<String, u32> = HashMap::new();
-    let mut bad = 0u64;
+    reader.with_required_entry_reader("stops.txt", |r| {
+        let mut rdr = ReaderBuilder::new()
+            .has_headers(true)
+            .flexible(true)
+            .buffer_capacity(CSV_BUF_BYTES)
+            .from_reader(r);
+        let headers = rdr
+            .headers()
+            .map_err(|e| IngestError::Csv {
+                feed: feed_id.as_str().to_string(),
+                file: "stops.txt".to_string(),
+                reason: e.to_string(),
+            })?
+            .clone();
+        let hmap = header_index(&headers);
+        let mut staged: Vec<(RawStop, Option<TzId>)> = Vec::new();
+        let mut keys: HashMap<String, u32> = HashMap::new();
+        let mut bad = 0u64;
+        let mut rec = StringRecord::new();
 
-    for rec in rdr.records() {
-        let Ok(rec) = rec else {
-            bad = bad.saturating_add(1);
-            continue;
-        };
-        let Ok(sid) = StopId::new(col(&rec, &hmap, "stop_id")) else {
-            bad = bad.saturating_add(1);
-            continue;
-        };
-        let lat = match col(&rec, &hmap, "stop_lat").parse::<f64>() {
-            Ok(v) if v.is_finite() && (-90.0..=90.0).contains(&v) => v,
-            _ => {
+        loop {
+            match rdr.read_record(&mut rec) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) if matches!(e.kind(), csv::ErrorKind::Io(_)) => {
+                    return Err(IngestError::Csv {
+                        feed: feed_id.as_str().to_string(),
+                        file: "stops.txt".to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+                Err(_) => {
+                    bad = bad.saturating_add(1);
+                    continue;
+                }
+            }
+            let Ok(sid) = StopId::new(col(&rec, &hmap, "stop_id")) else {
                 bad = bad.saturating_add(1);
                 continue;
-            }
-        };
-        let lon = match col(&rec, &hmap, "stop_lon").parse::<f64>() {
-            Ok(v) if v.is_finite() && (-180.0..=180.0).contains(&v) => v,
-            _ => {
+            };
+            let lat = match col(&rec, &hmap, "stop_lat").parse::<f64>() {
+                Ok(v) if v.is_finite() && (-90.0..=90.0).contains(&v) => v,
+                _ => {
+                    bad = bad.saturating_add(1);
+                    continue;
+                }
+            };
+            let lon = match col(&rec, &hmap, "stop_lon").parse::<f64>() {
+                Ok(v) if v.is_finite() && (-180.0..=180.0).contains(&v) => v,
+                _ => {
+                    bad = bad.saturating_add(1);
+                    continue;
+                }
+            };
+            let name = col(&rec, &hmap, "stop_name").to_string();
+            let kind = LocationKind::from_gtfs(col(&rec, &hmap, "location_type"))
+                .unwrap_or(LocationKind::Platform);
+            let parent_id = StopId::new(col(&rec, &hmap, "parent_station")).ok();
+            let explicit_tz = TzId::new(col(&rec, &hmap, "stop_timezone"))
+                .ok()
+                .filter(|t| parse_tz(t).is_ok());
+            let tz_for_stop = explicit_tz.clone().unwrap_or_else(|| default_tz.clone());
+            let level_col = col(&rec, &hmap, "level_id");
+            let level = LevelTag::parse(Some(&name), (!level_col.is_empty()).then_some(level_col));
+            let platform_code = {
+                let p = col(&rec, &hmap, "platform_code");
+                (!p.is_empty()).then(|| p.to_string())
+            };
+            let global_ref = {
+                let c = col(&rec, &hmap, "stop_code");
+                (!c.is_empty() && (c.contains(':') || c.bytes().all(|b| b.is_ascii_digit())))
+                    .then(|| c.to_string())
+            };
+
+            let Ok(idx) = u32::try_from(staged.len()) else {
                 bad = bad.saturating_add(1);
                 continue;
-            }
-        };
-        let name = col(&rec, &hmap, "stop_name").to_string();
-        let kind = LocationKind::from_gtfs(col(&rec, &hmap, "location_type"))
-            .unwrap_or(LocationKind::Platform);
-        let parent_id = StopId::new(col(&rec, &hmap, "parent_station")).ok();
-        let explicit_tz = TzId::new(col(&rec, &hmap, "stop_timezone"))
-            .ok()
-            .filter(|t| parse_tz(t).is_ok());
-        let tz_for_stop = explicit_tz.clone().unwrap_or_else(|| default_tz.clone());
-        let level_col = col(&rec, &hmap, "level_id");
-        let level = LevelTag::parse(Some(&name), (!level_col.is_empty()).then_some(level_col));
-        let platform_code = {
-            let p = col(&rec, &hmap, "platform_code");
-            (!p.is_empty()).then(|| p.to_string())
-        };
-        let global_ref = {
-            let c = col(&rec, &hmap, "stop_code");
-            (!c.is_empty() && (c.contains(':') || c.bytes().all(|b| b.is_ascii_digit())))
-                .then(|| c.to_string())
-        };
-
-        let Ok(idx) = u32::try_from(staged.len()) else {
-            bad = bad.saturating_add(1);
-            continue;
-        };
-        keys.insert(sid.as_str().to_string(), idx);
-        staged.push((
-            RawStop {
-                feed: feed_idx,
-                id: sid,
-                name,
-                lat,
-                lon,
-                kind,
-                parent_id,
-                tz: tz_for_stop,
-                level,
-                platform_code,
-                global_ref,
-            },
-            explicit_tz,
-        ));
-    }
-    Ok((staged, keys, bad))
+            };
+            keys.insert(sid.as_str().to_string(), idx);
+            staged.push((
+                RawStop {
+                    feed: feed_idx,
+                    id: sid,
+                    name,
+                    lat,
+                    lon,
+                    kind,
+                    parent_id,
+                    tz: tz_for_stop,
+                    level,
+                    platform_code,
+                    global_ref,
+                },
+                explicit_tz,
+            ));
+        }
+        Ok((staged, keys, bad))
+    })
 }
 
 #[allow(clippy::type_complexity)]
@@ -1404,41 +1606,63 @@ type RawStopTimeMap = HashMap<usize, Vec<RawStopTimeRow>>;
 type RawTransferRow = (StopId, StopId, u32);
 
 fn parse_transfers(reader: &mut FeedReader) -> Result<(Vec<RawTransferRow>, u64), IngestError> {
-    let Some(bytes) = reader.read_optional("transfers.txt")? else {
-        return Ok((Vec::new(), 0));
-    };
-    let mut rdr = ReaderBuilder::new()
-        .has_headers(true)
-        .flexible(true)
-        .from_reader(bytes.as_slice());
-    let Ok(headers) = rdr.headers().cloned() else {
-        return Ok((Vec::new(), 0));
-    };
-    let hmap = header_index(&headers);
-    let mut out = Vec::new();
-    let mut bad = 0u64;
-    for rec in rdr.records() {
-        let Ok(rec) = rec else {
-            bad = bad.saturating_add(1);
-            continue;
+    let feed_id = reader.feed_id.clone();
+    let res = reader.with_entry_reader("transfers.txt", |r| {
+        let mut rdr = ReaderBuilder::new()
+            .has_headers(true)
+            .flexible(true)
+            .buffer_capacity(CSV_BUF_BYTES)
+            .from_reader(r);
+        let headers = match rdr.headers() {
+            Ok(h) => h.clone(),
+            Err(e) if matches!(e.kind(), csv::ErrorKind::Io(_)) => {
+                return Err(IngestError::Csv {
+                    feed: feed_id.clone(),
+                    file: "transfers.txt".to_string(),
+                    reason: e.to_string(),
+                });
+            }
+            Err(_) => return Ok((Vec::new(), 0)),
         };
-        // Per GTFS spec, blank/empty transfer_type defaults to 0 (recommended), not 2.
-        let tt_raw = col(&rec, &hmap, "transfer_type");
-        let tt = if tt_raw.is_empty() { "0" } else { tt_raw };
-        if tt != "2" {
-            continue;
+        let hmap = header_index(&headers);
+        let mut out = Vec::new();
+        let mut bad = 0u64;
+        let mut rec = StringRecord::new();
+        loop {
+            match rdr.read_record(&mut rec) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) if matches!(e.kind(), csv::ErrorKind::Io(_)) => {
+                    return Err(IngestError::Csv {
+                        feed: feed_id.clone(),
+                        file: "transfers.txt".to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+                Err(_) => {
+                    bad = bad.saturating_add(1);
+                    continue;
+                }
+            }
+            // Per GTFS spec, blank/empty transfer_type defaults to 0 (recommended), not 2.
+            let tt_raw = col(&rec, &hmap, "transfer_type");
+            let tt = if tt_raw.is_empty() { "0" } else { tt_raw };
+            if tt != "2" {
+                continue;
+            }
+            let (Ok(from), Ok(to), Ok(sec)) = (
+                StopId::new(col(&rec, &hmap, "from_stop_id")),
+                StopId::new(col(&rec, &hmap, "to_stop_id")),
+                col(&rec, &hmap, "min_transfer_time").parse::<u32>(),
+            ) else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+            out.push((from, to, sec));
         }
-        let (Ok(from), Ok(to), Ok(sec)) = (
-            StopId::new(col(&rec, &hmap, "from_stop_id")),
-            StopId::new(col(&rec, &hmap, "to_stop_id")),
-            col(&rec, &hmap, "min_transfer_time").parse::<u32>(),
-        ) else {
-            bad = bad.saturating_add(1);
-            continue;
-        };
-        out.push((from, to, sec));
-    }
-    Ok((out, bad))
+        Ok((out, bad))
+    })?;
+    Ok(res.unwrap_or_else(|| (Vec::new(), 0)))
 }
 
 struct ActiveTrip {
@@ -1458,66 +1682,80 @@ fn parse_trips(
     filtered_routes: &HashSet<String>,
     active_services: &HashMap<String, Vec<NaiveDate>>,
 ) -> Result<(Vec<ActiveTrip>, u64), IngestError> {
-    let bytes = reader.read_required("trips.txt")?;
-    let mut rdr = ReaderBuilder::new()
-        .has_headers(true)
-        .flexible(true)
-        .from_reader(bytes.as_slice());
-    let headers = rdr
-        .headers()
-        .map_err(|e| IngestError::Csv {
-            feed: feed_id.as_str().to_string(),
-            file: "trips.txt".to_string(),
-            reason: e.to_string(),
-        })?
-        .clone();
-    let hmap = header_index(&headers);
-    let mut out = Vec::new();
-    let mut bad = 0u64;
+    reader.with_required_entry_reader("trips.txt", |r| {
+        let mut rdr = ReaderBuilder::new()
+            .has_headers(true)
+            .flexible(true)
+            .buffer_capacity(CSV_BUF_BYTES)
+            .from_reader(r);
+        let headers = rdr
+            .headers()
+            .map_err(|e| IngestError::Csv {
+                feed: feed_id.as_str().to_string(),
+                file: "trips.txt".to_string(),
+                reason: e.to_string(),
+            })?
+            .clone();
+        let hmap = header_index(&headers);
+        let mut out = Vec::new();
+        let mut bad = 0u64;
+        let mut rec = StringRecord::new();
 
-    for rec in rdr.records() {
-        let Ok(rec) = rec else {
-            bad = bad.saturating_add(1);
-            continue;
-        };
-        let route_id = col(&rec, &hmap, "route_id");
-        let service_id = col(&rec, &hmap, "service_id");
-        let Ok(trip_id) = TripId::new(col(&rec, &hmap, "trip_id")) else {
-            bad = bad.saturating_add(1);
-            continue;
-        };
-        let Some(rm) = route_meta.get(route_id) else {
-            if !filtered_routes.contains(route_id) {
-                bad = bad.saturating_add(1);
+        loop {
+            match rdr.read_record(&mut rec) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) if matches!(e.kind(), csv::ErrorKind::Io(_)) => {
+                    return Err(IngestError::Csv {
+                        feed: feed_id.as_str().to_string(),
+                        file: "trips.txt".to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+                Err(_) => {
+                    bad = bad.saturating_add(1);
+                    continue;
+                }
             }
-            continue;
-        };
-        if !active_services.contains_key(service_id) {
-            continue;
+            let route_id = col(&rec, &hmap, "route_id");
+            let service_id = col(&rec, &hmap, "service_id");
+            let Ok(trip_id) = TripId::new(col(&rec, &hmap, "trip_id")) else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+            let Some(rm) = route_meta.get(route_id) else {
+                if !filtered_routes.contains(route_id) {
+                    bad = bad.saturating_add(1);
+                }
+                continue;
+            };
+            if !active_services.contains_key(service_id) {
+                continue;
+            }
+            let tsn = col(&rec, &hmap, "trip_short_name");
+            let short_name = if !tsn.is_empty() {
+                tsn.to_string()
+            } else {
+                rm.short_name.clone()
+            };
+            let headsign = col(&rec, &hmap, "trip_headsign").to_string();
+            let direction_id = col(&rec, &hmap, "direction_id").parse::<u8>().ok();
+            let block_id = {
+                let b = col(&rec, &hmap, "block_id");
+                (!b.is_empty()).then(|| b.to_string())
+            };
+            out.push(ActiveTrip {
+                trip_id,
+                route_id: route_id.to_string(),
+                service_id: service_id.to_string(),
+                short_name,
+                headsign,
+                direction_id,
+                block_id,
+            });
         }
-        let tsn = col(&rec, &hmap, "trip_short_name");
-        let short_name = if !tsn.is_empty() {
-            tsn.to_string()
-        } else {
-            rm.short_name.clone()
-        };
-        let headsign = col(&rec, &hmap, "trip_headsign").to_string();
-        let direction_id = col(&rec, &hmap, "direction_id").parse::<u8>().ok();
-        let block_id = {
-            let b = col(&rec, &hmap, "block_id");
-            (!b.is_empty()).then(|| b.to_string())
-        };
-        out.push(ActiveTrip {
-            trip_id,
-            route_id: route_id.to_string(),
-            service_id: service_id.to_string(),
-            short_name,
-            headsign,
-            direction_id,
-            block_id,
-        });
-    }
-    Ok((out, bad))
+        Ok((out, bad))
+    })
 }
 
 fn parse_stop_times(
@@ -1527,67 +1765,97 @@ fn parse_stop_times(
     stop_keys: &HashMap<String, u32>,
     out: &mut RawStopTimeMap,
 ) -> Result<u64, IngestError> {
-    let mut trip_idx_map: HashMap<&str, usize> = HashMap::with_capacity(active_trips.len());
+    let mut trip_idx_map: HashMap<&[u8], usize> = HashMap::with_capacity(active_trips.len());
     for (i, at) in active_trips.iter().enumerate() {
-        trip_idx_map.insert(at.trip_id.as_str(), i);
+        trip_idx_map.insert(at.trip_id.as_str().as_bytes(), i);
     }
 
-    let bytes = reader.read_required("stop_times.txt")?;
-    let mut rdr = ReaderBuilder::new()
-        .has_headers(true)
-        .flexible(true)
-        .from_reader(bytes.as_slice());
-    let headers = rdr
-        .headers()
-        .map_err(|e| IngestError::Csv {
-            feed: feed_id.as_str().to_string(),
-            file: "stop_times.txt".to_string(),
-            reason: e.to_string(),
-        })?
-        .clone();
-    let hmap = header_index(&headers);
-    let mut bad = 0u64;
-
-    for rec in rdr.records() {
-        let Ok(rec) = rec else {
-            bad = bad.saturating_add(1);
-            continue;
-        };
-        let tid = col(&rec, &hmap, "trip_id");
-        let Some(&at_idx) = trip_idx_map.get(tid) else {
-            continue;
-        };
-        let Some(&skey) = stop_keys.get(col(&rec, &hmap, "stop_id")) else {
-            bad = bad.saturating_add(1);
-            continue;
-        };
-        let Ok(seq) = col(&rec, &hmap, "stop_sequence").parse::<u32>() else {
-            bad = bad.saturating_add(1);
-            continue;
-        };
-        let arr_raw = col(&rec, &hmap, "arrival_time");
-        let dep_raw = col(&rec, &hmap, "departure_time");
-        if arr_raw.is_empty() && dep_raw.is_empty() {
-            bad = bad.saturating_add(1);
-            continue;
+    reader.with_required_entry_reader("stop_times.txt", |r| {
+        let mut rdr = ReaderBuilder::new()
+            .has_headers(true)
+            .flexible(true)
+            .buffer_capacity(CSV_BUF_BYTES)
+            .from_reader(r);
+        let headers = rdr
+            .byte_headers()
+            .map_err(|e| IngestError::Csv {
+                feed: feed_id.as_str().to_string(),
+                file: "stop_times.txt".to_string(),
+                reason: e.to_string(),
+            })?
+            .clone();
+        if trip_idx_map.is_empty() {
+            return Ok(0);
         }
-        let arr_off = if arr_raw.is_empty() {
-            parse_gtfs_time_sec(dep_raw)
-        } else {
-            parse_gtfs_time_sec(arr_raw)
-        };
-        let dep_off = if dep_raw.is_empty() {
-            parse_gtfs_time_sec(arr_raw)
-        } else {
-            parse_gtfs_time_sec(dep_raw)
-        };
-        let pickup = col(&rec, &hmap, "pickup_type") != "1";
-        let drop_off = col(&rec, &hmap, "drop_off_type") != "1";
-        out.entry(at_idx)
-            .or_default()
-            .push((skey, arr_off, dep_off, seq, pickup, drop_off));
-    }
-    Ok(bad)
+        let hmap = header_index_bytes(&headers);
+        let col_trip_id = hmap.get("trip_id").copied();
+        let col_stop_id = hmap.get("stop_id").copied();
+        let col_seq = hmap.get("stop_sequence").copied();
+        let col_arr = hmap.get("arrival_time").copied();
+        let col_dep = hmap.get("departure_time").copied();
+        let col_pickup = hmap.get("pickup_type").copied();
+        let col_drop_off = hmap.get("drop_off_type").copied();
+
+        let mut bad = 0u64;
+        let mut rec = ByteRecord::new();
+
+        loop {
+            match rdr.read_byte_record(&mut rec) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) if matches!(e.kind(), csv::ErrorKind::Io(_)) => {
+                    return Err(IngestError::Csv {
+                        feed: feed_id.as_str().to_string(),
+                        file: "stop_times.txt".to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+                Err(_) => {
+                    bad = bad.saturating_add(1);
+                    continue;
+                }
+            }
+            // Fast reject before touching or UTF-8 validating any other column.
+            let tid = trim_gtfs_bytes(col_bytes(&rec, col_trip_id));
+            let Some(&at_idx) = trip_idx_map.get(tid) else {
+                continue;
+            };
+            let Some(stop_id_str) = col_bytes_str(&rec, col_stop_id) else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+            let Some(&skey) = stop_keys.get(stop_id_str) else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+            let Some(Ok(seq)) = col_bytes_str(&rec, col_seq).map(str::parse::<u32>) else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+            let arr_raw = col_bytes_str(&rec, col_arr).unwrap_or("");
+            let dep_raw = col_bytes_str(&rec, col_dep).unwrap_or("");
+            if arr_raw.is_empty() && dep_raw.is_empty() {
+                bad = bad.saturating_add(1);
+                continue;
+            }
+            let arr_off = if arr_raw.is_empty() {
+                parse_gtfs_time_sec(dep_raw)
+            } else {
+                parse_gtfs_time_sec(arr_raw)
+            };
+            let dep_off = if dep_raw.is_empty() {
+                parse_gtfs_time_sec(arr_raw)
+            } else {
+                parse_gtfs_time_sec(dep_raw)
+            };
+            let pickup = trim_gtfs_bytes(col_bytes(&rec, col_pickup)) != b"1";
+            let drop_off = trim_gtfs_bytes(col_bytes(&rec, col_drop_off)) != b"1";
+            out.entry(at_idx)
+                .or_default()
+                .push((skey, arr_off, dep_off, seq, pickup, drop_off));
+        }
+        Ok(bad)
+    })
 }
 
 #[cfg(test)]
@@ -1621,6 +1889,64 @@ mod tests {
             .read_optional_with_limit("stops.txt", 1024)
             .unwrap_err();
         assert!(matches!(err, IngestError::InvalidZip { .. }));
+    }
+
+    #[test]
+    fn with_entry_reader_rejects_oversized_zip_and_dir_stream() {
+        let csv_payload = {
+            let mut s = String::from("trip_id,stop_id,stop_sequence,arrival_time,departure_time\n");
+            for i in 0..200 {
+                s.push_str(&format!("T{i},S1,{i},08:00:00,08:00:00\n"));
+            }
+            s
+        };
+        let payload_len = csv_payload.len() as u64;
+        assert!(payload_len > 1024);
+
+        let dir = std::env::temp_dir().join(format!("rtr_gtfs_stream_lim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("feed.zip");
+        write_zip(&zip_path, &[("stop_times.txt", &csv_payload)]);
+        std::fs::write(dir.join("stop_times.txt"), &csv_payload).unwrap();
+
+        let fid = FeedId::new("stream_lim").unwrap();
+        for source in [
+            FeedSource::ZipPath(zip_path),
+            FeedSource::Directory(dir.clone()),
+        ] {
+            let mut reader = FeedReader::open(&fid, &source).unwrap();
+            // Exact limit succeeds cleanly.
+            let rows = reader
+                .with_entry_reader_with_limit("stop_times.txt", payload_len, |r| {
+                    let mut rdr = ReaderBuilder::new().has_headers(true).from_reader(r);
+                    let mut rec = ByteRecord::new();
+                    let mut count = 0usize;
+                    while rdr.read_byte_record(&mut rec).unwrap() {
+                        count += 1;
+                    }
+                    Ok(count)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(rows, 200);
+
+            // Even if the inner CSV closure ignores read errors and returns Ok,
+            // `with_entry_reader_with_limit` must still return InvalidZip.
+            let err = reader
+                .with_entry_reader_with_limit("stop_times.txt", 1024, |r| {
+                    let mut rdr = ReaderBuilder::new().has_headers(true).from_reader(r);
+                    let mut rec = ByteRecord::new();
+                    while let Ok(true) = rdr.read_byte_record(&mut rec) {}
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, IngestError::InvalidZip { .. }),
+                "expected InvalidZip for oversize stream, got {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
