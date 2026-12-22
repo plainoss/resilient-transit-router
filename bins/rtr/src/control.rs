@@ -2074,6 +2074,11 @@ fn run_inference_worker(
                 rt_frozen,
             );
             last_refit_hour = Some(now.floor_hour_epoch());
+            state.world.set_calibration_metrics(
+                Some(cm.delay_offset_min),
+                u64::try_from(cm.settled_n).unwrap_or(u64::MAX),
+                Some(cm.cancel_delta_logit),
+            );
             metrics.lock().unwrap_or_else(PoisonError::into_inner).calib = cm;
         }
     }
@@ -2140,6 +2145,11 @@ fn run_inference_worker(
                                 false,
                             );
                             last_refit_hour = Some(cur_hour);
+                            state.world.set_calibration_metrics(
+                                Some(cm.delay_offset_min),
+                                u64::try_from(cm.settled_n).unwrap_or(u64::MAX),
+                                Some(cm.cancel_delta_logit),
+                            );
                             metrics.lock().unwrap_or_else(PoisonError::into_inner).calib = cm;
                         } else if rt_frozen {
                             metrics
@@ -2151,6 +2161,13 @@ fn run_inference_worker(
                     }
                 }
                 let score_summary = tracker.score_summary(now.get());
+                state.world.set_live_accuracy_metrics(
+                    score_summary.mae_min,
+                    score_summary.brier_gt15,
+                    score_summary.cancel_brier,
+                    score_summary.q90_coverage,
+                    u64::try_from(score_summary.n).unwrap_or(u64::MAX),
+                );
                 metrics
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -2175,13 +2192,17 @@ fn run_inference_worker(
                     ) {
                         Ok(Some((source, stats, candidates))) => {
                             let gen_id = state.world.next_forecast_generation();
-                            state.world.set_forecast(ForecastSnapshot::new(
+                            state.world.publish_forecast(ForecastSnapshot::new(
                                 gen_id,
                                 now,
                                 "champion",
                                 Arc::new(source),
                             ));
                             tracker.record_forecasts(tt_epoch, candidates);
+                            state.world.set_feature_drift_metrics(
+                                Some(stats.imputation_ratio),
+                                Some(stats.owner_unk_ratio),
+                            );
                             metrics
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
@@ -2221,7 +2242,7 @@ fn run_inference_worker(
                                 error = %err,
                                 "champion inference failed; keeping N-1"
                             );
-                            state.world.set_model_checksum_failed(true);
+                            state.world.set_inference_failed(true);
                         }
                     }
                 }

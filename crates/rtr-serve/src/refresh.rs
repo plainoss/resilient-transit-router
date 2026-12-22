@@ -207,6 +207,9 @@ fn refresh_blocking(
     let overlay =
         decode_gtfs_rt_into_overlay(&bytes, feed_id.clone(), now, &tt, &mut health, generation)
             .map_err(|e| e.to_string())?;
+    if let Some(today) = crate::reload::berlin_date(now) {
+        health.reset_daily_counters_if_new_day(&today.format("%Y-%m-%d").to_string());
+    }
     health.update_from_overlay(&tt, &overlay, now);
     // Reuse the SHA-256 digest already computed by decode_gtfs_rt_into_overlay
     // instead of hashing the raw protobuf bytes a second time.

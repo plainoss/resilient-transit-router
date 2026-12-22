@@ -96,6 +96,27 @@ struct Args {
     #[arg(long, env = "RTR_RT_ETAG_FILE")]
     rt_etag_file: Option<PathBuf>,
 
+    /// Optional fallback GTFS-RT URL(s) tried when `--rt-url` fails after retries.
+    #[cfg(feature = "control")]
+    #[arg(
+        long = "rt-fallback-url",
+        env = "RTR_RT_FALLBACK_URL",
+        value_delimiter = ','
+    )]
+    rt_fallback_urls: Vec<String>,
+
+    /// Restrict static GTFS ingestion to DB-rail agencies only (default: all German rail FV+RV).
+    #[arg(long, env = "RTR_DB_RAIL_ONLY", default_value_t = false)]
+    db_rail_only: bool,
+
+    /// Inclusive future service days loaded when `--service-date` is unset (`2` = today..today+2).
+    #[arg(long, env = "RTR_SERVICE_DAYS_AHEAD", default_value_t = 2)]
+    service_days_ahead: u32,
+
+    /// Optional path to curated `transfer_times.json` (defaults to `<data-dir>/transfer_times.json`).
+    #[arg(long, env = "RTR_TRANSFER_TIMES")]
+    transfer_times: Option<PathBuf>,
+
     /// Directory holding static JSON configs (`transfer_times`,
     /// `systemanschluss_holds`, `hub_platforms`, `calendar_ferien_de`); hashed
     /// into every `ReplayManifest`.
@@ -304,6 +325,34 @@ async fn run(args: Args) -> Result<(), String> {
     let service_dates = parse_dates(&args.service_dates)?;
 
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    #[cfg(feature = "control")]
+    let rt_fallback_urls: Vec<String> = args
+        .rt_fallback_urls
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    #[cfg(feature = "control")]
+    let rt_fallback_first = rt_fallback_urls.first().cloned();
+    #[cfg(not(feature = "control"))]
+    let rt_fallback_first: Option<String> = None;
+
+    let transfer_times_path = args.transfer_times.clone().or_else(|| {
+        args.data_dir
+            .as_ref()
+            .map(|d| d.join("transfer_times.json"))
+            .filter(|p| p.is_file())
+    });
+    #[cfg(feature = "control")]
+    let calendar_json_for_config = args.calendar_json.clone().or_else(|| {
+        args.data_dir
+            .as_ref()
+            .map(|d| d.join("calendar_ferien_de.json"))
+            .filter(|p| p.is_file())
+    });
+    #[cfg(not(feature = "control"))]
+    let calendar_json_for_config: Option<PathBuf> = None;
+
     let config = ServeConfig {
         role: args.role.as_str().to_string(),
         allow_no_forecast: args.allow_no_forecast,
@@ -316,13 +365,19 @@ async fn run(args: Args) -> Result<(), String> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         static_config_hashes: load_static_config_hashes(args.data_dir.as_deref()),
+        service_days_ahead: args.service_days_ahead,
+        db_rail_only: args.db_rail_only,
+        transfer_times_path,
+        calendar_json_path: calendar_json_for_config.clone(),
+        rt_fallback_url: rt_fallback_first,
         ..ServeConfig::default()
     };
     #[cfg(feature = "control")]
     let http_rt_source = match rt_url {
-        Some(url) => Some(Arc::new(http_rt::HttpRtSource::new(
+        Some(url) => Some(Arc::new(http_rt::HttpRtSource::new_with_fallbacks(
             config.rt_feed_id.clone(),
             url,
+            rt_fallback_urls,
             args.rt_etag_file.clone(),
         )?)),
         None => None,
@@ -339,12 +394,7 @@ async fn run(args: Args) -> Result<(), String> {
     let state = AppState::new(config, clock, audit, reload_source).map_err(|e| e.to_string())?;
 
     #[cfg(feature = "control")]
-    let calendar_json = args.calendar_json.clone().or_else(|| {
-        args.data_dir
-            .as_ref()
-            .map(|d| d.join("calendar_ferien_de.json"))
-            .filter(|p| p.is_file())
-    });
+    let calendar_json = calendar_json_for_config;
     #[cfg(feature = "control")]
     let control_plane = control::ControlPlane::start(
         Arc::clone(&state),
@@ -424,6 +474,38 @@ async fn run(args: Args) -> Result<(), String> {
         ))
     });
 
+    let rollover_task = if state
+        .reload_source
+        .as_ref()
+        .is_some_and(|src| src.service_dates.is_empty())
+    {
+        let st = Arc::clone(&state);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(today) = rtr_serve::berlin_date(st.now()) else {
+                    continue;
+                };
+                let today_str = today.format("%Y-%m-%d").to_string();
+                let loaded = st.world.loaded_service_dates();
+                if rtr_serve::needs_midnight_rollover(&loaded, &today_str) {
+                    tracing::info!(
+                        today = %today_str,
+                        prev_first = ?loaded.first(),
+                        "Europe/Berlin midnight rollover detected; reloading timetable"
+                    );
+                    if let Err(err) = reload_timetable(&st).await {
+                        tracing::error!(%err, "midnight rollover timetable reload failed");
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     let handle = spawn_servers(Arc::clone(&state), args.bind, Some(args.admin_bind))
         .await
         .map_err(|e| format!("failed to bind listeners: {e}"))?;
@@ -435,6 +517,10 @@ async fn run(args: Args) -> Result<(), String> {
     );
     handle.shutdown_on(shutdown_signal());
     handle.wait().await;
+    if let Some(task) = rollover_task {
+        task.abort();
+        let _ = task.await;
+    }
     if let Some(task) = refresh_task {
         task.abort();
         let _ = task.await;

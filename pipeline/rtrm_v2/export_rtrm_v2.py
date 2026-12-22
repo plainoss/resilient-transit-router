@@ -228,6 +228,7 @@ def _extract_embedded_scaler(
         impute_vals = list(means)
 
     cat_vocab = [str(c) for c in (scaler.get("cat_vocab") or [])]
+    owner_vocab = [str(o) for o in (scaler.get("owner_vocab") or [])]
     return {
         "num_cols": s_num_cols,
         "mask_cols": s_mask_cols,
@@ -235,6 +236,7 @@ def _extract_embedded_scaler(
         "std": stds,
         "impute_vals": impute_vals,
         "cat_vocab": cat_vocab,
+        "owner_vocab": owner_vocab,
         "x_mask_missing_is_one": bool(x_mask_missing_is_one),
     }
 

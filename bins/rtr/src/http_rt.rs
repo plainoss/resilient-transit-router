@@ -76,12 +76,26 @@ impl HttpRtSource {
     /// Builds a source with production defaults (HTTPS enforced for all
     /// non-loopback URLs including redirects; plaintext HTTP allowed only for
     /// loopback hosts; 64 MiB cap; retry/backoff on `429`/`5xx`).
+    #[cfg(test)]
     pub fn new(
         feed_id: impl Into<String>,
         url: impl Into<String>,
         etag_file: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let config = HttpFeedConfig::new(url, DEFAULT_USER_AGENT);
+        Self::new_with_fallbacks(feed_id, url, Vec::new(), etag_file)
+    }
+
+    /// Builds a source with primary URL and ordered failover fallback URLs.
+    pub fn new_with_fallbacks(
+        feed_id: impl Into<String>,
+        url: impl Into<String>,
+        fallback_urls: Vec<String>,
+        etag_file: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let mut config = HttpFeedConfig::new(url, DEFAULT_USER_AGENT);
+        if !fallback_urls.is_empty() {
+            config = config.with_fallback_urls(fallback_urls);
+        }
         Self::with_config(feed_id, config, etag_file)
     }
 
