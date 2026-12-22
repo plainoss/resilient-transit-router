@@ -608,3 +608,34 @@
 - `cargo +stable fmt --all --check` — **PASS**
 - `cargo +stable clippy -p rtr-timetable --all-targets --locked --ignore-rust-version -- -D warnings` — **PASS** (`0` warnings)
 - `cargo test --workspace --locked` — **PASS** (`185` passed + `2` doc-tests = `187` total, `0` failed, `4` ignored: `rtr_archive: 4`, `rtr_cli: 32`, `rtr_core: 29`, `rtr_ingest: 10+6`, `rtr_ml: 16+3`, `rtr_routing: 20+5+9`, `rtr_serve: 1+12+22+0`, `rtr_timetable: 16`, doc-tests: `2`)
+
+---
+
+## Stage 3.5 — tief-edge-fix
+
+- **Branch:** `feat/s3-tief-edge` (from `origin/main` `1891af6`)
+- **Ownership:** `crates/rtr-timetable/src/builder.rs` and this section of `safe_rust_port_status.md`. `rtr-core`, `rtr-routing`, `rtr-ingest`, `rtr-serve`, and `station_search.rs` untouched.
+
+### Root Cause Fixed (Live 26-Hub QA Tick 9/20)
+- `Stuttgart Hbf` (`1rk4`, `48.78473, 9.183172`, `level_id=""`) and `Stuttgart Hbf (tief)` (`1uod`, `48.783386, 9.180225`, `level_id=""`) are **`262.6 m`** apart (beyond the `150.0 m` horizontal parent-station clique!).
+- Without an explicit `InterLevelEdge` / `Footpath` connecting `1uod (tief)` ↔ `1rk4 (surface/oben)`, transfers at `Stuttgart Hbf (tief)` could not walk upstairs to `Stuttgart Hbf`.
+
+### Changes (`crates/rtr-timetable/src/builder.rs`)
+1. **Fallback `LevelTag::Tief` inference in Step 1 (`name_has_tief`):**
+   - When `rs.level == LevelTag::Surface` (empty `level_id` / default) and `rs.name` contains `"tief"` as a standalone Unicode-alphanumeric word (e.g. `"(tief)"`, `" tief"`), infer `LevelTag::Tief`. Explicit non-default levels (`Oben`, `Other(_)`, `Tief`) and non-standalone substrings (e.g. `"Tiefenbach"`) remain untouched.
+2. **Inferred bidirectional `tief <-> base` inter-level edges in Step 7 (`infer_tief_inter_level_edges`):**
+   - Keeps horizontal cliques strictly `<= 150.0 m` and immutable `(epoch, anchor_id)` `ClusterId`s unchanged.
+   - Identifies `Tief` clusters (anchor is `Tief`, cluster name has standalone `"tief"`, or all boardable members are `Tief`) and matches them against non-`Tief` clusters within `400.0 m` (`INTER_LEVEL_TIEF_MAX_DIST_M`, with a `0.005°` lat bounding box pre-filter) when their normalized base names intersect (`norm_station` folding `hauptbahnhof`↔`hbf`, `bahnhof`↔`bf`, `strasse`↔`str`, stripping standalone `"tief"`, optional `"oben"` on base clusters, and leading standalone `"s"`/`"u"` prefix tokens).
+   - Connects `Tief` boardable stops directly to non-`Tief` boardable stops (falling back to all boardable members or cluster anchor when needed, e.g. `Tief` parent with blank-level children or `Station`-only clusters) with unscaled `walk_sec = max(180, ceil(dist_m / 1.2) + 60)` (`279 s` at `262.6 m`) and `step_free: true`.
+   - Tracks existing `(from, to)` pairs so explicit `levels.csv` edges are never overwritten or duplicated, then sorts and dedups `inter_level` before Step 8 (`build_footpaths`), which emits `FootpathKind::InterLevel` edges and runs transitive Dijkstra closure.
+3. **Unit tests added:**
+   - `stuttgart_tief_and_surface_clusters_get_bidirectional_inter_level_edge`: exact `1rk4`/`1uod` coordinates (`262.6 m`), asserts distinct clusters (`e1:1rk4` != `e1:1uod`), `LevelTag::Tief` inference, bidirectional `InterLevelEdge` and `FootpathKind::InterLevel` with `walk_sec == 279` and `step_free == true`.
+   - `stuttgart_parent_child_tief_edges_respect_bounds_names_and_explicit_overrides`: parent+child platforms get direct `InterLevel` edges without bloated `300 s` closure hops; explicit edge (`195 s`, `step_free: false`) preserved without overwrite; `> 400 m` (`far_tief`), mismatched name (`"Hauptbahnhof Nord"`), and `"Tiefenbach"` (stays `Surface`) receive no inferred inter-level edges.
+
+### Autonomous Engineering Decisions (`tief-edge-fix`)
+1. **Connected boardable stops directly rather than a single anchor-to-anchor bridge edge.**
+   - *Rationale:* `build_footpaths` only emits same-cluster edges between boardable stops, and a single bridge pair would bloat transitive closure walks to `279 + 300 = 579 s` (or `879 s`) for sibling platforms. Direct edges keep the CSR closure size identical while keeping every `tief <-> oben` edge at `~279 s`.
+2. **Filtered `tief_stops`/`tief_names` to `LevelTag::Tief` members when the cluster has at least one `Tief` boardable stop (symmetric with `base_stops`/`base_names`).**
+   - *Rationale:* Prevents an unrelated surface bus stop merged into a `Tief` cluster within `150 m` from receiving bogus inter-level edges or causing false name matches, while falling back cleanly when a `Tief` parent has blank-level children.
+3. **Kept `rtr-routing` untouched and noted origin-side follow-up:**
+   - *Observation (outside ownership):* `rtr-routing/src/rtr_timetable_adapter.rs::cluster_access_stops` only yields stops in `cl.members`, and `rtr-routing/src/raptor.rs::run_round_1` does not expand cross-cluster footpaths from `origin_access` before boarding Round 1. Transfers *arriving* at `1uod` walk `1uod -> 1rk4` immediately via the new `FootpathKind::InterLevel` edge, whereas queries whose *origin* is directly `e1:1uod` would need a small `rtr-routing` follow-up (origin footpath expansion) to walk upstairs to `1rk4` before Round 1.

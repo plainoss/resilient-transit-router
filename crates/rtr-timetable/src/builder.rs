@@ -270,6 +270,11 @@ impl TimetableBuilder {
                 .parent_id
                 .as_ref()
                 .and_then(|pid| stop_by_id.get(pid).copied());
+            let level = if rs.level == LevelTag::Surface && name_has_tief(&rs.name) {
+                LevelTag::Tief
+            } else {
+                rs.level
+            };
             stops.push(Stop {
                 id: rs.id,
                 name: rs.name,
@@ -279,7 +284,7 @@ impl TimetableBuilder {
                 parent,
                 feed: rs.feed,
                 tz,
-                level: rs.level,
+                level,
                 cluster: ClusterIdx(0),
                 platform_code: rs.platform_code,
                 global_ref: rs.global_ref,
@@ -601,7 +606,7 @@ impl TimetableBuilder {
             });
         }
 
-        // 7. Build explicit inter-level edge table.
+        // 7. Build explicit inter-level edge table (plus inferred tief <-> base links).
         let mut inter_level: Vec<InterLevelEdge> = self
             .inter_level
             .into_iter()
@@ -618,6 +623,7 @@ impl TimetableBuilder {
                 })
             })
             .collect();
+        infer_tief_inter_level_edges(&stops, &clusters, &mut inter_level);
         inter_level.sort_by_key(|e| (e.from, e.to));
         inter_level.dedup();
 
@@ -1105,6 +1111,262 @@ fn pick_cluster_anchor(stops: &[Stop], members: &[usize]) -> usize {
         .map_or(0, |(_, i)| i)
 }
 
+/// Maximum anchor-to-anchor distance (metres) for inferring bidirectional
+/// `tief <-> surface/oben` inter-level edges between split clusters sharing
+/// the same normalized base station name (e.g. Stuttgart Hbf / Stuttgart Hbf (tief)).
+const INTER_LEVEL_TIEF_MAX_DIST_M: f64 = 400.0;
+
+/// Coarse latitude delta pre-filter corresponding to > 400 m (`400 / 111_000 ≈ 0.0036°`).
+const INTER_LEVEL_TIEF_LAT_BOX_DEG: f64 = 0.005;
+
+/// Returns `true` when `name` contains `"tief"` as a standalone word
+/// (e.g. `"Stuttgart Hbf (tief)"`, `"Hauptbahnhof tief"`), ignoring words
+/// like `"Tiefenbach"`.
+fn name_has_tief(name: &str) -> bool {
+    name.split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok.eq_ignore_ascii_case("tief"))
+}
+
+/// Normalizes a station name via [`crate::station_search::norm_station`],
+/// strips standalone `"tief"` (and optionally `"oben"` for surface/base
+/// matching), and strips leading standalone `"s"`/`"u"` transit-mode prefixes
+/// when non-prefix tokens remain.
+fn normalized_base_name(raw: &str, strip_oben: bool) -> String {
+    let norm = crate::station_search::norm_station(raw);
+    let mut out = String::with_capacity(norm.len());
+    for tok in norm.split_whitespace() {
+        if tok == "tief" || (strip_oben && tok == "oben") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    let mut rest = out.as_str();
+    while let Some(after) = rest.strip_prefix("s ").or_else(|| rest.strip_prefix("u ")) {
+        rest = after;
+    }
+    if rest.is_empty() || rest == "s" || rest == "u" {
+        out
+    } else {
+        rest.to_string()
+    }
+}
+
+/// Unscaled inter-level walking seconds between a `tief` cluster and its
+/// matching surface/base cluster: `max(180, ceil(dist_m / 1.2) + 60)`.
+fn inter_level_tief_walk_sec(dist_m: f64) -> u32 {
+    if !dist_m.is_finite() || dist_m <= 0.0 {
+        return 180;
+    }
+    let raw = (dist_m / 1.2).ceil() + 60.0;
+    if !raw.is_finite() || raw <= 180.0 {
+        180
+    } else {
+        raw.min(f64::from(u32::MAX)) as u32
+    }
+}
+
+/// Adds bidirectional inferred [`InterLevelEdge`]s between split `Tief`
+/// clusters and matching surface/base clusters within
+/// [`INTER_LEVEL_TIEF_MAX_DIST_M`] when their normalized base names match.
+///
+/// Horizontal cliques (`<= 150 m`) and immutable `(epoch, anchor_id)`
+/// `ClusterId`s are untouched. Existing explicit edges in `inter_level` are
+/// never overwritten or duplicated.
+fn infer_tief_inter_level_edges(
+    stops: &[Stop],
+    clusters: &[Cluster],
+    inter_level: &mut Vec<InterLevelEdge>,
+) {
+    let mut tief_indices: Vec<usize> = Vec::new();
+    let mut is_tief_flag: Vec<bool> = Vec::with_capacity(clusters.len());
+    for (ci, cl) in clusters.iter().enumerate() {
+        let anchor_is_tief = stops
+            .get(cl.anchor.idx())
+            .is_some_and(|s| s.level == LevelTag::Tief);
+        let name_is_tief = name_has_tief(&cl.name);
+        let mut boardable_total = 0usize;
+        let mut boardable_tief = 0usize;
+        for &m in &cl.members {
+            if let Some(s) = stops.get(m.idx())
+                && s.kind.is_boardable()
+            {
+                boardable_total += 1;
+                if s.level == LevelTag::Tief {
+                    boardable_tief += 1;
+                }
+            }
+        }
+        let is_tief = anchor_is_tief
+            || name_is_tief
+            || (boardable_total > 0 && boardable_tief == boardable_total);
+        is_tief_flag.push(is_tief);
+        if is_tief {
+            tief_indices.push(ci);
+        }
+    }
+    if tief_indices.is_empty() {
+        return;
+    }
+
+    let mut existing_pairs: HashSet<(StopIdx, StopIdx)> =
+        inter_level.iter().map(|e| (e.from, e.to)).collect();
+
+    let mut tief_names: HashSet<String> = HashSet::new();
+    let mut base_names: HashSet<String> = HashSet::new();
+    let mut tief_stops: Vec<StopIdx> = Vec::new();
+    let mut base_stops: Vec<StopIdx> = Vec::new();
+
+    for tci in tief_indices {
+        let Some(t_cl) = clusters.get(tci) else {
+            continue;
+        };
+        if !t_cl.lat.is_finite() || !t_cl.lon.is_finite() {
+            continue;
+        }
+        tief_names.clear();
+        let cl_base = normalized_base_name(&t_cl.name, false);
+        if !cl_base.is_empty() {
+            tief_names.insert(cl_base);
+        }
+        if let Some(anchor) = stops.get(t_cl.anchor.idx()) {
+            let a_base = normalized_base_name(&anchor.name, false);
+            if !a_base.is_empty() {
+                tief_names.insert(a_base);
+            }
+        }
+        tief_stops.clear();
+        let has_tief_boardable = t_cl.members.iter().any(|&m| {
+            stops
+                .get(m.idx())
+                .is_some_and(|s| s.kind.is_boardable() && s.level == LevelTag::Tief)
+        });
+        for &m in &t_cl.members {
+            let Some(s) = stops.get(m.idx()) else {
+                continue;
+            };
+            if !has_tief_boardable || s.level == LevelTag::Tief {
+                let m_base = normalized_base_name(&s.name, false);
+                if !m_base.is_empty() {
+                    tief_names.insert(m_base);
+                }
+            }
+            if s.kind.is_boardable() && (!has_tief_boardable || s.level == LevelTag::Tief) {
+                tief_stops.push(m);
+            }
+        }
+        if tief_names.is_empty() {
+            continue;
+        }
+        if tief_stops.is_empty() {
+            tief_stops.push(t_cl.anchor);
+        }
+
+        for (bci, b_cl) in clusters.iter().enumerate() {
+            if bci == tci || is_tief_flag.get(bci).copied().unwrap_or(false) {
+                continue;
+            }
+            if !b_cl.lat.is_finite() || !b_cl.lon.is_finite() {
+                continue;
+            }
+            if (b_cl.lat - t_cl.lat).abs() > INTER_LEVEL_TIEF_LAT_BOX_DEG {
+                continue;
+            }
+            let anchor_dist = haversine_m(t_cl.lat, t_cl.lon, b_cl.lat, b_cl.lon);
+            if anchor_dist > INTER_LEVEL_TIEF_MAX_DIST_M {
+                continue;
+            }
+
+            base_names.clear();
+            let b_cl_base = normalized_base_name(&b_cl.name, true);
+            if !b_cl_base.is_empty() {
+                base_names.insert(b_cl_base);
+            }
+            if let Some(anchor) = stops.get(b_cl.anchor.idx()) {
+                let a_base = normalized_base_name(&anchor.name, true);
+                if !a_base.is_empty() {
+                    base_names.insert(a_base);
+                }
+            }
+            base_stops.clear();
+            for &m in &b_cl.members {
+                let Some(s) = stops.get(m.idx()) else {
+                    continue;
+                };
+                if s.level != LevelTag::Tief {
+                    let m_base = normalized_base_name(&s.name, true);
+                    if !m_base.is_empty() {
+                        base_names.insert(m_base);
+                    }
+                    if s.kind.is_boardable() {
+                        base_stops.push(m);
+                    }
+                }
+            }
+            if !tief_names.iter().any(|n| base_names.contains(n)) {
+                continue;
+            }
+            if base_stops.is_empty() {
+                // Fallback to any boardable member, else anchor (handles Station-only clusters).
+                for &m in &b_cl.members {
+                    if stops.get(m.idx()).is_some_and(|s| s.kind.is_boardable()) {
+                        base_stops.push(m);
+                    }
+                }
+                if base_stops.is_empty() {
+                    base_stops.push(b_cl.anchor);
+                }
+            }
+
+            for &a in &tief_stops {
+                let Some(sa) = stops.get(a.idx()) else {
+                    continue;
+                };
+                for &b in &base_stops {
+                    if a == b {
+                        continue;
+                    }
+                    let Some(sb) = stops.get(b.idx()) else {
+                        continue;
+                    };
+                    let d = if sa.lat.is_finite()
+                        && sa.lon.is_finite()
+                        && sb.lat.is_finite()
+                        && sb.lon.is_finite()
+                    {
+                        haversine_m(sa.lat, sa.lon, sb.lat, sb.lon)
+                    } else {
+                        anchor_dist
+                    };
+                    let walk_sec = inter_level_tief_walk_sec(d);
+                    if existing_pairs.insert((a, b)) {
+                        inter_level.push(InterLevelEdge {
+                            from: a,
+                            to: b,
+                            from_level: sa.level,
+                            to_level: sb.level,
+                            walk_sec,
+                            step_free: true,
+                        });
+                    }
+                    if existing_pairs.insert((b, a)) {
+                        inter_level.push(InterLevelEdge {
+                            from: b,
+                            to: a,
+                            from_level: sb.level,
+                            to_level: sa.level,
+                            walk_sec,
+                            step_free: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Builds base footpaths (same-cluster same-level, inter-level, transfers.txt,
 /// optional proximity) and runs per-source Dijkstra to produce the transitive
 /// closure over all reachable pairs.
@@ -1461,5 +1723,283 @@ mod tests {
         assert_eq!(trip_ids, vec!["T1", "fv:T1", "fv:T1#2"]);
         assert_eq!(tt.build_report().lines_namespaced_on_conflict, 2);
         assert_eq!(tt.build_report().trips_namespaced_on_conflict, 2);
+    }
+
+    #[test]
+    fn stuttgart_tief_and_surface_clusters_get_bidirectional_inter_level_edge() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let dist = haversine_m(48.78473, 9.183172, 48.783386, 9.180225);
+        assert!(
+            dist > 150.0 && dist < 400.0,
+            "expected ~262.6 m separation, got {dist:.2} m"
+        );
+        b.add_stop(RawStop {
+            feed: fv,
+            id: StopId::new("1rk4").unwrap(),
+            name: "Hauptbahnhof".into(),
+            lat: 48.78473,
+            lon: 9.183172,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap();
+        b.add_stop(RawStop {
+            feed: fv,
+            id: StopId::new("1uod").unwrap(),
+            name: "Hauptbahnhof (tief)".into(),
+            lat: 48.783386,
+            lon: 9.180225,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz,
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap();
+
+        let tt = b.build().unwrap();
+        let oben = tt.stop_idx_str("1rk4").unwrap();
+        let tief = tt.stop_idx_str("1uod").unwrap();
+
+        // Horizontal clique <= 150 m invariant preserved; ClusterIds unchanged.
+        let c_oben = tt.stop(oben).unwrap().cluster;
+        let c_tief = tt.stop(tief).unwrap().cluster;
+        assert_ne!(c_oben, c_tief);
+        assert_eq!(tt.cluster(c_oben).unwrap().id.to_string(), "e1:1rk4");
+        assert_eq!(tt.cluster(c_tief).unwrap().id.to_string(), "e1:1uod");
+
+        // Empty level_id with "(tief)" in name inferred as LevelTag::Tief.
+        assert_eq!(tt.stop(oben).unwrap().level, LevelTag::Surface);
+        assert_eq!(tt.stop(tief).unwrap().level, LevelTag::Tief);
+
+        // Bidirectional InterLevelEdge connecting 1uod <-> 1rk4 (~279 s).
+        let e_up = tt
+            .inter_level_from(tief)
+            .iter()
+            .find(|e| e.to == oben)
+            .expect("missing 1uod -> 1rk4 InterLevelEdge");
+        let e_dn = tt
+            .inter_level_from(oben)
+            .iter()
+            .find(|e| e.to == tief)
+            .expect("missing 1rk4 -> 1uod InterLevelEdge");
+        assert_eq!(e_up.from_level, LevelTag::Tief);
+        assert_eq!(e_up.to_level, LevelTag::Surface);
+        assert_eq!(e_dn.from_level, LevelTag::Surface);
+        assert_eq!(e_dn.to_level, LevelTag::Tief);
+        assert!(e_up.step_free && e_dn.step_free);
+        assert_eq!(e_up.walk_sec, 279);
+        assert_eq!(e_dn.walk_sec, 279);
+
+        // Bidirectional Footpath (InterLevel) visible to RAPTOR.
+        let fp_up = tt
+            .footpaths_from(tief)
+            .iter()
+            .find(|f| f.to == oben)
+            .expect("missing 1uod -> 1rk4 Footpath");
+        let fp_dn = tt
+            .footpaths_from(oben)
+            .iter()
+            .find(|f| f.to == tief)
+            .expect("missing 1rk4 -> 1uod Footpath");
+        assert_eq!(fp_up.kind, FootpathKind::InterLevel);
+        assert_eq!(fp_dn.kind, FootpathKind::InterLevel);
+        assert_eq!(fp_up.walk_sec, 279);
+        assert_eq!(fp_dn.walk_sec, 279);
+        assert!(fp_up.step_free && fp_dn.step_free);
+    }
+
+    #[test]
+    fn stuttgart_parent_child_tief_edges_respect_bounds_names_and_explicit_overrides() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let add = |b: &mut TimetableBuilder,
+                   id: &str,
+                   name: &str,
+                   lat: f64,
+                   lon: f64,
+                   kind: LocationKind,
+                   parent: Option<&str>| {
+            b.add_stop(RawStop {
+                feed: fv,
+                id: StopId::new(id).unwrap(),
+                name: name.into(),
+                lat,
+                lon,
+                kind,
+                parent_id: parent.map(|p| StopId::new(p).unwrap()),
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap()
+        };
+
+        // Stuttgart Hbf parent + 2 surface platforms.
+        add(
+            &mut b,
+            "1rk4",
+            "Hauptbahnhof",
+            48.78473,
+            9.183172,
+            LocationKind::Station,
+            None,
+        );
+        let p1 = add(
+            &mut b,
+            "1rk4_p1",
+            "Stuttgart Hbf",
+            48.78473,
+            9.183172,
+            LocationKind::Platform,
+            Some("1rk4"),
+        );
+        let _p2 = add(
+            &mut b,
+            "1rk4_p2",
+            "Stuttgart Hbf",
+            48.78473,
+            9.183172,
+            LocationKind::Platform,
+            Some("1rk4"),
+        );
+
+        // Stuttgart Hbf (tief) parent + platform (empty level_id in input).
+        add(
+            &mut b,
+            "1uod",
+            "Hauptbahnhof (tief)",
+            48.783386,
+            9.180225,
+            LocationKind::Station,
+            None,
+        );
+        let ptief = add(
+            &mut b,
+            "1uod_p101",
+            "Stuttgart Hbf (tief)",
+            48.783386,
+            9.180225,
+            LocationKind::Platform,
+            Some("1uod"),
+        );
+
+        // Beyond 400 m: must NOT link to 1rk4.
+        add(
+            &mut b,
+            "far_tief",
+            "Hauptbahnhof (tief)",
+            48.7800,
+            9.1760,
+            LocationKind::Platform,
+            None,
+        );
+        // Within 400 m (> 150 m from both 1rk4 and 1uod) but different base name: must NOT link.
+        add(
+            &mut b,
+            "hbf_nord",
+            "Hauptbahnhof Nord",
+            48.7850,
+            9.1790,
+            LocationKind::Platform,
+            None,
+        );
+        // Standalone word check: "Tiefenbach" (> 150 m from both, < 400 m) must stay Surface.
+        add(
+            &mut b,
+            "tiefenbach",
+            "Tiefenbach",
+            48.7855,
+            9.1790,
+            LocationKind::Platform,
+            None,
+        );
+
+        // Explicit edge on ptief -> p1 must be preserved without overwrite.
+        b.add_inter_level_edge(RawInterLevelEdge {
+            from: ptief,
+            to: p1,
+            walk_sec: 195,
+            step_free: false,
+        });
+
+        let tt = b.build().unwrap();
+        let s_p1 = tt.stop_idx_str("1rk4_p1").unwrap();
+        let s_p2 = tt.stop_idx_str("1rk4_p2").unwrap();
+        let s_tief = tt.stop_idx_str("1uod_p101").unwrap();
+        let s_far = tt.stop_idx_str("far_tief").unwrap();
+        let s_nord = tt.stop_idx_str("hbf_nord").unwrap();
+        let s_tb = tt.stop_idx_str("tiefenbach").unwrap();
+
+        assert_ne!(
+            tt.stop(s_p1).unwrap().cluster,
+            tt.stop(s_tief).unwrap().cluster
+        );
+        assert_ne!(
+            tt.stop(s_nord).unwrap().cluster,
+            tt.stop(s_tief).unwrap().cluster
+        );
+        assert_ne!(
+            tt.stop(s_nord).unwrap().cluster,
+            tt.stop(s_p1).unwrap().cluster
+        );
+        assert_eq!(tt.stop(s_tief).unwrap().level, LevelTag::Tief);
+        assert_eq!(tt.stop(s_tb).unwrap().level, LevelTag::Surface);
+
+        // Explicit edge preserved (not duplicated or overwritten).
+        let explicit: Vec<_> = tt
+            .inter_level_from(s_tief)
+            .iter()
+            .filter(|e| e.to == s_p1)
+            .collect();
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].walk_sec, 195);
+        assert!(!explicit[0].step_free);
+
+        // Inferred direct edge on second platform avoids bloated closure penalty (~279s, not 579s).
+        let fp_p2 = tt
+            .footpaths_from(s_tief)
+            .iter()
+            .find(|f| f.to == s_p2)
+            .expect("missing 1uod_p101 -> 1rk4_p2 footpath");
+        assert_eq!(fp_p2.kind, FootpathKind::InterLevel);
+        assert_eq!(fp_p2.walk_sec, 279);
+        assert!(fp_p2.step_free);
+
+        let fp_rev = tt
+            .footpaths_from(s_p2)
+            .iter()
+            .find(|f| f.to == s_tief)
+            .expect("missing 1rk4_p2 -> 1uod_p101 footpath");
+        assert_eq!(fp_rev.kind, FootpathKind::InterLevel);
+        assert_eq!(fp_rev.walk_sec, 279);
+
+        // Negative checks: > 400 m and mismatched base names have zero inter-level edges.
+        assert!(tt.inter_level_from(s_far).is_empty());
+        assert!(tt.inter_level_from(s_nord).is_empty());
+        assert!(tt.inter_level_from(s_tb).is_empty());
     }
 }
