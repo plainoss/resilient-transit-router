@@ -529,7 +529,8 @@ export function UnifiedHistograms({
                   >
                     {idx === hi && <IconCheck size={15} />}
                     <span>
-                      {shortHubName(n.station_name)} {pct(n.catch_prob)}
+                      {shortHubName(n.station_name)}
+                      {n.catch_prob != null ? ` ${pct(n.catch_prob)}` : ''}
                     </span>
                   </button>
                 ))}
@@ -837,7 +838,7 @@ export function UnifiedHistograms({
                   <span className="muted">Plan A · if ≤+{maxCatch}m</span>
                 </div>
                 <div className="outcome-right">
-                  <strong style={{ color: 'var(--good)' }}>{pct(tn.catch_prob)}</strong>
+                  <strong style={{ color: 'var(--good)' }}>{tn.catch_prob != null ? pct(tn.catch_prob) : '—'}</strong>
                   <span className="muted">→ {fmtTime(effArr)}</span>
                 </div>
               </button>

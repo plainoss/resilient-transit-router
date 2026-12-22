@@ -1607,3 +1607,127 @@ async fn refresh_once_updates_rt_unmatched_ratio_and_detects_hash_changes() {
     assert_eq!(h.state.world.rt_unmatched_ratio(), Some(1.0));
     h.stop().await;
 }
+
+#[tokio::test]
+async fn spa_api_contract_fields_present_with_and_without_forecast() {
+    let h = Harness::default().await;
+    let (src, path) = rt_source(&h);
+    std::fs::write(&path, rt_frame("t_ice22", 600, at(9, 0))).unwrap();
+    refresh_once(&h.state, &src).await.unwrap();
+
+    // 1. /api/health exposes HealthResponse SPA fields alongside v2 fields.
+    let hj = h.get("/api/health").await.json();
+    assert!(hj["status"].is_string());
+    assert!(hj["default_date"].is_string());
+    assert!(hj["stations"].as_u64().unwrap() >= 1);
+    assert!(hj["trips"].as_u64().unwrap() >= 1);
+    assert!(hj["connections"].is_number());
+    assert!(hj["model_events"].is_number());
+    assert!(hj["live"].is_object());
+    assert_eq!(hj["live"]["matched_trips"], 1);
+    assert!(hj["live"]["simulated_trip_ids"].is_array());
+
+    // 2. /api/route without forecast: all SPA-required structural fields exist with
+    //    proper types, and NO forecast quantile is fabricated.
+    let r_nofc = h.get(&h.route_path("")).await;
+    assert_eq!(r_nofc.status, 200, "{}", r_nofc.body);
+    let j = r_nofc.json();
+    assert!(j["origin_name"].is_string());
+    assert!(j["dest_name"].is_string());
+    assert_eq!(j["date"], "2026-12-22");
+    assert!(j["miss_penalty_min"].is_number());
+    assert!(j["walk_offset_min"].is_number());
+    assert!(j["fastest_expected_duration_min"].is_null());
+    assert!(j["delay_bin_upper"].as_array().unwrap().len() == 15);
+    assert!(j["delay_bin_labels"].as_array().unwrap().len() == 15);
+    assert!(j["live"].is_object());
+    assert!(j["live"]["simulated_trip_ids"].is_array());
+
+    let its = j["itineraries"].as_array().unwrap();
+    assert!(!its.is_empty());
+    let mut saw_rt_delay = false;
+    for it in its {
+        // Local service-day minutes (Europe/Berlin, UTC+1 on 2026-12-22): 10:00..15:00 -> 600..900.
+        let dep_min = it["dep_min"].as_i64().unwrap();
+        let arr_min = it["arr_min"].as_i64().unwrap();
+        assert!(
+            (0..=1800).contains(&dep_min),
+            "expected local service-day dep_min, got {dep_min}"
+        );
+        assert_eq!(it["scheduled_dep_min"], dep_min);
+        assert_eq!(it["scheduled_arr_min"], arr_min);
+        assert!(it["scheduled_wait_min"].is_number());
+        assert!(it["transfer_nodes"].is_array());
+        assert!(it["origin_cancel_fallbacks"].is_array());
+        assert!(it["bottleneck_warnings"].is_array());
+        assert!(it["is_canceled"].is_boolean());
+        assert!(it.get("cvar90_arr_min").is_none());
+
+        let m = &it["metrics"];
+        assert_eq!(m["has_forecast"], false);
+        assert!(m.get("p90_arr_min").unwrap().is_null());
+        assert!(m.get("cvar90_arr_min").unwrap().is_null());
+        assert!(m.get("expected_arr_min").unwrap().is_null());
+        assert!(m.get("delta_vs_fastest_min").unwrap().is_null());
+        assert!(m["arrival_peaks"].is_array());
+        assert!(m["is_pareto_optimal"].is_boolean());
+        assert!(m["is_fsd_dominated"].is_boolean());
+
+        let legs = it["legs"].as_array().unwrap();
+        assert_eq!(
+            it["transfer_nodes"].as_array().unwrap().len(),
+            legs.len().saturating_sub(1)
+        );
+        for lg in legs {
+            assert!(lg["trip_id"].is_string());
+            assert!(lg["raw_trip_id"].is_string());
+            assert!(lg["route_short"].is_string());
+            assert!(lg["train_cat"].is_string());
+            assert!(lg["from_id"].is_string());
+            assert!(lg["to_id"].is_string());
+            assert!(lg["scheduled_dep_min"].is_number());
+            assert!(lg["scheduled_arr_min"].is_number());
+            assert!(lg["live_canceled"].is_boolean());
+            assert!(lg["arr_delay_pmf"].is_array());
+            if lg["line_name"] == "ICE 22" {
+                assert_eq!(lg["trip_id"], "t_ice22");
+                assert_eq!(lg["live_delay_min"], 10.0);
+                assert_eq!(lg["live_dep_delay_min"], 10.0);
+                assert_eq!(lg["live_arr_delay_min"], 10.0);
+                saw_rt_delay = true;
+            }
+            // Returned trip_id must resolve directly against /api/trip.
+            let tid = lg["trip_id"].as_str().unwrap();
+            let tr = h
+                .get(&format!("/api/trip?trip_id={tid}&date=2026-12-22"))
+                .await;
+            assert_eq!(
+                tr.status, 200,
+                "trip_id={tid} failed /api/trip: {}",
+                tr.body
+            );
+        }
+    }
+    assert!(saw_rt_delay, "expected ICE 22 with live_delay_min == 10.0");
+
+    // 3. /api/route with forecast: p90_arr_min / cvar90_arr_min / expected_arr_min are finite local minutes.
+    fresh_forecast(&h);
+    let j_fc = h.get(&h.route_path("")).await.json();
+    assert!(j_fc["fastest_expected_duration_min"].is_number());
+    assert!(j_fc["target_duration_bound_min"].is_number());
+    for it in j_fc["itineraries"].as_array().unwrap() {
+        let dep_min_local = it["scheduled_dep_min"].as_f64().unwrap();
+        let m = &it["metrics"];
+        assert_eq!(m["has_forecast"], true);
+        let p90_dur = m["p90_duration_min"].as_f64().unwrap();
+        let cvar_dur = m["cvar90_duration_min"].as_f64().unwrap();
+        let p90_arr = m["p90_arr_min"].as_f64().unwrap();
+        let cvar_arr = m["cvar90_arr_min"].as_f64().unwrap();
+        let exp_arr = m["expected_arr_min"].as_f64().unwrap();
+        assert!(p90_arr.is_finite() && (p90_arr - (dep_min_local + p90_dur)).abs() < 1.0);
+        assert!(cvar_arr.is_finite() && (cvar_arr - (dep_min_local + cvar_dur)).abs() < 1.0);
+        assert!(exp_arr.is_finite() && (0.0..=1800.0).contains(&exp_arr));
+        assert!(m["delta_vs_fastest_min"].as_f64().unwrap() >= 0.0);
+    }
+    h.stop().await;
+}

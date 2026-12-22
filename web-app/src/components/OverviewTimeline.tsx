@@ -181,13 +181,13 @@ export function OverviewTimeline({
   const whClr = isHotRisk ? 'var(--bad)' : 'var(--muted)';
 
   // Bold 26px DB product-colored SVG pills; keep all delay badges either inline OR above consistently per row
-  const legGeom = it.legs.map((lg, i) => {
+  const legGeom = (it.legs || []).map((lg, i) => {
     const x1 = activeXFn(legEffDep(lg));
     const x2 = activeXFn(legEffArr(lg));
     const rawW = x2 - x1;
-    const nextStart = i < it.legs.length - 1 ? activeXFn(legEffDep(it.legs[i + 1])) - (compact ? 1.5 : 2) : vbW;
-    const maxAvail = i < it.legs.length - 1 ? Math.max(8, nextStart - x1) : vbW - x1;
-    const compactRoute = lg.route_short.replace(/\s+/g, '');
+    const nextStart = i < (it.legs || []).length - 1 ? activeXFn(legEffDep(it.legs[i + 1])) - (compact ? 1.5 : 2) : vbW;
+    const maxAvail = i < (it.legs || []).length - 1 ? Math.max(8, nextStart - x1) : vbW - x1;
+    const compactRoute = (lg.route_short || '').replace(/\s+/g, '');
     const minLabelW = estTextWidth(compactRoute, 8.5) + 5;
     const drawW = compact
       ? Math.max(Math.min(20, maxAvail), Math.min(rawW, maxAvail))
@@ -361,6 +361,7 @@ export function OverviewTimeline({
     <div className="overview-tl-wrap">
       <svg className="overview-svg" viewBox={`0 0 ${vbW} ${svgH}`} aria-hidden="true">
         {(it.transfer_nodes || []).map((tn, i) => {
+          if (!legGeom[i] || !legGeom[i + 1] || !it.legs?.[i] || !it.legs?.[i + 1]) return null;
           const a = compact ? legGeom[i].x1 + legGeom[i].drawW : activeXFn(legEffArr(it.legs[i]));
           const b = compact ? legGeom[i + 1].x1 : activeXFn(legEffDep(it.legs[i + 1]));
           if (compact && b - a < 1) return null;

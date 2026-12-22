@@ -214,7 +214,7 @@ export function ConnectionDetailRoute() {
     let worstIdx = 0;
     let worstProb = 2;
     it.transfer_nodes.forEach((tn, idx) => {
-      if (tn.catch_prob < worstProb) {
+      if (tn.catch_prob != null && tn.catch_prob < worstProb) {
         worstProb = tn.catch_prob;
         worstIdx = idx;
       }
@@ -601,7 +601,9 @@ export function ConnectionDetailRoute() {
                           ? 'Canceled'
                           : it.transfers === 0
                           ? 'Direct train'
-                          : `${pct(it.metrics.prob_no_missed_transfer)} on plan`}
+                          : it.metrics?.prob_no_missed_transfer != null
+                          ? `${pct(it.metrics.prob_no_missed_transfer)} on plan`
+                          : 'No forecast'}
                       </span>
                     </div>
                   )}
@@ -611,10 +613,13 @@ export function ConnectionDetailRoute() {
                       <strong className={`hero-times ${it.is_canceled ? 'u-times-canceled' : ''}`}>
                         {it.is_canceled
                           ? `${fmtTime(it.dep_min)} → ${fmtTime(it.scheduled_arr_min)}`
-                          : `${fmtTime(itinEstDepMin(it))} → ~${fmtTime(it.metrics.expected_arr_min)}`}
+                          : it.metrics?.expected_arr_min != null
+                          ? `${fmtTime(itinEstDepMin(it))} → ~${fmtTime(it.metrics.expected_arr_min)}`
+                          : `${fmtTime(itinEstDepMin(it))} → ${fmtTime(it.scheduled_arr_min)}`}
                       </strong>
                       <div className="hero-plan-dur">
                         {!it.is_canceled &&
+                        it.metrics?.expected_arr_min != null &&
                         (itinEstDepMin(it) !== it.dep_min ||
                           Math.round(it.metrics.expected_arr_min) !== it.scheduled_arr_min)
                           ? `sched ${fmtTime(it.dep_min)}–${fmtTime(it.scheduled_arr_min)} · ${fmtDur(
@@ -633,7 +638,9 @@ export function ConnectionDetailRoute() {
                             ? 'Canceled'
                             : it.transfers === 0
                             ? 'Direct train'
-                            : `${pct(it.metrics.prob_no_missed_transfer)} on plan`}
+                            : it.metrics?.prob_no_missed_transfer != null
+                            ? `${pct(it.metrics.prob_no_missed_transfer)} on plan`
+                            : 'No forecast'}
                         </span>
                       </div>
                     )}
@@ -643,23 +650,46 @@ export function ConnectionDetailRoute() {
                     <div className="hero-kpis">
                       <div className="hero-kpi">
                         <span className="hero-kpi-lbl">Expected</span>
-                        <strong className="hero-kpi-val">{fmtDur(it.metrics.expected_duration_min)}</strong>
-                        <span className="hero-kpi-sub">arr ~{fmtTime(it.metrics.expected_arr_min)}</span>
+                        <strong className="hero-kpi-val">
+                          {it.metrics?.expected_duration_min != null
+                            ? fmtDur(it.metrics.expected_duration_min)
+                            : fmtDur(it.scheduled_duration_min ?? itinEffDur(it))}
+                        </strong>
+                        <span className="hero-kpi-sub">
+                          {it.metrics?.expected_arr_min != null
+                            ? `arr ~${fmtTime(it.metrics.expected_arr_min)}`
+                            : `sched ${fmtTime(it.scheduled_arr_min)}`}
+                        </span>
                       </div>
                       <div className="hero-kpi">
                         <span className="hero-kpi-lbl">Worst 10%</span>
-                        <strong className="hero-kpi-val">{fmtDur(it.metrics.cvar90_duration_min)}</strong>
-                        <span className="hero-kpi-sub">arr ~{fmtTime(it.metrics.cvar90_arr_min)}</span>
+                        <strong className="hero-kpi-val">
+                          {it.metrics?.cvar90_duration_min != null
+                            ? fmtDur(it.metrics.cvar90_duration_min)
+                            : '—'}
+                        </strong>
+                        <span className="hero-kpi-sub">
+                          {it.metrics?.cvar90_arr_min != null
+                            ? `arr ~${fmtTime(it.metrics.cvar90_arr_min)}`
+                            : 'No forecast'}
+                        </span>
                       </div>
                       <div className="hero-kpi">
                         <span className="hero-kpi-lbl">{dlMode ? `By ${dlStr}` : 'On time (≤15m)'}</span>
                         <strong className="hero-kpi-val">
-                          {dlMode ? pct1(targetProb(it, routeData)) : pct(it.metrics.prob_on_time_15m)}
+                          {dlMode
+                            ? pct1(targetProb(it, routeData))
+                            : it.metrics?.prob_on_time_15m != null
+                            ? pct(it.metrics.prob_on_time_15m)
+                            : '—'}
                         </strong>
                         <span className="hero-kpi-sub">
-                          {it.metrics.prob_fahrgastrechte_60m >= 0.01
+                          {it.metrics?.prob_fahrgastrechte_60m != null &&
+                          it.metrics.prob_fahrgastrechte_60m >= 0.01
                             ? `≥60m ${pct(it.metrics.prob_fahrgastrechte_60m)}`
-                            : fmtDelta(it.metrics.delta_vs_fastest_min)}
+                            : it.metrics?.delta_vs_fastest_min != null
+                            ? fmtDelta(it.metrics.delta_vs_fastest_min)
+                            : '—'}
                         </span>
                       </div>
                     </div>
@@ -719,14 +749,14 @@ export function ConnectionDetailRoute() {
                         risk?.level === 'bad' ? 'badge-bad' : risk?.level === 'mid' ? 'tone-mid' : 'tone-good';
 
                       const riddenStops = inlineEntry?.data
-                        ? inlineEntry.data.stops.filter((s) => s.segment === 'ridden')
+                        ? (inlineEntry.data.stops || []).filter((s) => s.segment === 'ridden')
                         : [];
                       const midStops = riddenStops.length > 2 ? riddenStops.slice(1, -1) : [];
                       const upstreamCount = inlineEntry?.data
-                        ? inlineEntry.data.stops.filter((s) => s.segment === 'upstream').length
+                        ? (inlineEntry.data.stops || []).filter((s) => s.segment === 'upstream').length
                         : 0;
                       const onwardCount = inlineEntry?.data
-                        ? inlineEntry.data.stops.filter((s) => s.segment === 'onward').length
+                        ? (inlineEntry.data.stops || []).filter((s) => s.segment === 'onward').length
                         : 0;
 
                       return (
@@ -1075,9 +1105,9 @@ export function ConnectionDetailRoute() {
                                         type="button"
                                         className={`itin-catch-pill ${trTone} itin-catch-btn`}
                                         onClick={selectTransfer}
-                                        aria-label={`Select ${hubShort} transfer risk (${pct(tn.catch_prob)} catch)`}
+                                        aria-label={`Select ${hubShort} transfer risk (${tn.catch_prob != null ? `${pct(tn.catch_prob)} catch` : 'no forecast'})`}
                                       >
-                                        {pct(tn.catch_prob)} catch
+                                        {tn.catch_prob != null ? `${pct(tn.catch_prob)} catch` : 'No forecast'}
                                       </button>
                                     </div>
                                     <button

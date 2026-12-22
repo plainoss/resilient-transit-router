@@ -139,7 +139,7 @@ export function CascadeSection({
   const vbW = compact ? 320 : 640;
   const padX = 8;
 
-  const legMarks = it.legs.map((lg) => legEffDep(lg));
+  const legMarks = (it.legs || []).map((lg) => legEffDep(lg));
   const { xFn, warpZones, maxT } = buildWarpMapper(visible, vbW, padX, [
     effDep,
     ...legMarks,
@@ -391,7 +391,7 @@ export function CascadeSection({
                   const prod = productColors(classifyTransitProduct(s.t));
                   const hl =
                     isTrunk && trunkPrefix >= 0 ? (idx < trunkPrefix ? 1 : 0.35) : s.dim ? 0.35 : 1;
-                  const compactTxt = s.t.replace(/\s+/g, '');
+                  const compactTxt = (s.t || '').replace(/\s+/g, '');
                   const lbl = s.sw >= 44 ? s.t : compactTxt;
                   const showLbl = s.sw >= (lbl.length <= 2 ? 18 : 24);
                   const ov = isTrunk && showDelayShadows ? s.overrun || 0 : 0;

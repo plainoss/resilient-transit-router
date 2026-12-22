@@ -157,6 +157,7 @@ export function parseHHMM(s?: string): number | null {
 }
 
 export function fmtTime(mins: number): string {
+  if (!Number.isFinite(mins)) return '—';
   const m = Math.round(mins);
   const dayPlus = m >= 1440 ? '+1d ' : '';
   const mm = ((m % 1440) + 1440) % 1440;
@@ -164,26 +165,31 @@ export function fmtTime(mins: number): string {
 }
 
 export function fmtShortTime(mins: number): string {
+  if (!Number.isFinite(mins)) return '—';
   const m = Math.round(mins);
   const mm = ((m % 1440) + 1440) % 1440;
   return `${String(Math.floor(mm / 60)).padStart(2, '0')}:${String(mm % 60).padStart(2, '0')}`;
 }
 
 export function fmtDur(mins: number): string {
+  if (!Number.isFinite(mins)) return '—';
   const m = Math.max(0, Math.round(mins));
   return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
 }
 
-export function fmtDelta(deltaMin: number): string {
+export function fmtDelta(deltaMin: number | null | undefined): string {
+  if (deltaMin == null || !Number.isFinite(deltaMin)) return '—';
   const m = Math.round(deltaMin);
   return m <= 0 ? 'Fastest' : `+${m}m`;
 }
 
-export function pct(x: number): string {
+export function pct(x: number | null | undefined): string {
+  if (x == null || !Number.isFinite(x)) return '—';
   return `${(x * 100).toFixed(0)}%`;
 }
 
-export function pct1(x: number): string {
+export function pct1(x: number | null | undefined): string {
+  if (x == null || !Number.isFinite(x)) return '—';
   return `${(x * 100).toFixed(1)}%`;
 }
 
@@ -198,10 +204,10 @@ export function shortHubName(name: string): string {
 }
 
 export function targetProb(it: ResilientItinerary, data: RouteApiResponse | null): number {
-  if (data && data.deadline_min != null && it.metrics.prob_arrive_by_deadline != null) {
+  if (data && data.deadline_min != null && it.metrics?.prob_arrive_by_deadline != null) {
     return it.metrics.prob_arrive_by_deadline;
   }
-  return it.metrics.prob_within_fastest_20m;
+  return it.metrics?.prob_within_fastest_20m ?? 0;
 }
 
 export function targetColor(p: number): string {
@@ -212,7 +218,7 @@ export function targetColor(p: number): string {
 }
 
 export function isTopTier(it: ResilientItinerary): boolean {
-  return Boolean(it.metrics.is_pareto_optimal && !it.metrics.is_fsd_dominated);
+  return Boolean(it.metrics?.is_pareto_optimal && !it.metrics?.is_fsd_dominated);
 }
 
 export function legEffDep(lg: LegInfo): number {
@@ -317,18 +323,20 @@ export function fmtFeedFreshness(
 }
 
 export function itinEstDepMin(it: ResilientItinerary): number {
-  return it.legs.length ? legEstDepMin(it.legs[0]) : itinEffDep(it);
+  const legs = it.legs || [];
+  return legs.length ? legEstDepMin(legs[0]) : itinEffDep(it);
 }
 
 export function itinEstArrMin(it: ResilientItinerary): number {
-  return it.legs.length ? legEstArrMin(it.legs[it.legs.length - 1]) : itinEffArr(it);
+  const legs = it.legs || [];
+  return legs.length ? legEstArrMin(legs[legs.length - 1]) : itinEffArr(it);
 }
 
 export function itinTopDbDivergence(
   it: ResilientItinerary
 ): { route: string; dbArrD: number; estArrD: number } | null {
   let best: { route: string; dbArrD: number; estArrD: number; gap: number } | null = null;
-  for (const lg of it.legs) {
+  for (const lg of it.legs || []) {
     const dbArrD = legDbArrDelay(lg);
     if (dbArrD == null) continue;
     const estArrD = legEstArrDelay(lg);
@@ -347,8 +355,8 @@ export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
   let best: TopFallback | null = null;
   let bestMass = 0.03;
   (it.transfer_nodes || []).forEach((tn, idx) => {
-    const leg = it.legs[idx];
-    const fb = tn.fallbacks?.[0];
+    const leg = it.legs?.[idx];
+    const fb = tn?.fallbacks?.[0];
     if (!fb || !leg) return;
     const mass = fb.joint_prob ?? fb.trigger_prob ?? 0;
     if (mass > bestMass) {
@@ -360,7 +368,8 @@ export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
 }
 
 export function legExpectedOverrun(lg: LegInfo): number {
-  const raw = lg.live_delay_min != null ? Math.max(lg.live_delay_min, lg.expected_arr_delay_min) : lg.expected_arr_delay_min;
+  const exp = lg.expected_arr_delay_min ?? 0;
+  const raw = lg.live_delay_min != null ? Math.max(lg.live_delay_min, exp) : exp;
   return Math.max(0, Math.round(raw || 0));
 }
 
@@ -378,10 +387,11 @@ export function legShadowOverrun(lg: LegInfo): number {
 }
 
 export function hasUnabsorbedChronicTrain(it: ResilientItinerary): boolean {
+  const tns = it.transfer_nodes || [];
   return (it.legs || []).some((lg, i) => {
-    if (i >= (it.transfer_nodes?.length || 0)) return false;
-    const tn = it.transfer_nodes[i];
-    if (tn.is_delayed_earlier_catch) return false;
+    if (i >= tns.length) return false;
+    const tn = tns[i];
+    if (!tn || tn.is_delayed_earlier_catch) return false;
     const expDelay = legResidualOverrun(lg);
     const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
     const puf = buf - tn.min_transfer_min;
@@ -390,12 +400,12 @@ export function hasUnabsorbedChronicTrain(it: ResilientItinerary): boolean {
 }
 
 export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode, idx: number) {
-  const leg = it.legs[idx];
-  const nextLeg = it.legs[idx + 1];
+  const leg = it.legs?.[idx];
+  const nextLeg = it.legs?.[idx + 1];
   const cp = tn.catch_prob;
   const fb0 = tn.fallbacks?.[0];
   const fbPenalty = fb0
-    ? Math.max(fb0.wait_added_min, Math.round(fb0.expected_added_delay_min))
+    ? Math.max(fb0.wait_added_min ?? 0, Math.round(fb0.expected_added_delay_min ?? 0))
     : null;
   const withFallback = (base: string) =>
     fbPenalty != null && fbPenalty >= 20 ? `${base} · +${fbPenalty}m fallback` : base;
@@ -404,17 +414,17 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
     const recMiss = tn.recovery_miss_prob ?? 0;
     if (recMiss >= 0.15) {
       return {
-        level: cp < 0.7 ? ('bad' as const) : ('mid' as const),
+        level: cp != null && cp < 0.7 ? ('bad' as const) : ('mid' as const),
         reason: `${pct(recMiss)} miss risk if ${nextLeg?.route_short || 'train'} recovers early`,
       };
     }
-    if (cp < 0.35) {
+    if (cp != null && cp < 0.35) {
       return { level: 'bad' as const, reason: withFallback('likely miss') };
     }
-    if (cp < 0.5) {
+    if (cp != null && cp < 0.5) {
       return { level: 'bad' as const, reason: withFallback('high miss risk') };
     }
-    if (cp < 0.72) {
+    if (cp != null && cp < 0.72) {
       return { level: 'mid' as const, reason: 'delayed earlier catch' };
     }
     return {
@@ -455,6 +465,9 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
       reason: `${leg?.route_short || 'train'} ${delayTag} +${expDelay}m breaks ${buf}m gap`,
     };
   }
+  if (cp == null) {
+    return { level: 'good' as const, reason: '' };
+  }
   if (cp < 0.35) {
     return { level: 'bad' as const, reason: withFallback('likely miss') };
   }
@@ -489,10 +502,10 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
 }
 
 export function connectionOkColor(it: ResilientItinerary): string {
-  const ok = it.transfers === 0 ? 1 : it.metrics.prob_no_missed_transfer;
+  const ok = it.transfers === 0 ? 1 : it.metrics?.prob_no_missed_transfer;
   const worstRisk = (it.transfer_nodes || []).some((tn, i) => transferRiskAssessment(it, tn, i).level === 'bad');
-  if (worstRisk || ok < 0.5) return 'var(--bad)';
-  if (ok < 0.8) return 'var(--mid)';
+  if (worstRisk || (ok != null && ok < 0.5)) return 'var(--bad)';
+  if (ok != null && ok < 0.8) return 'var(--mid)';
   return 'var(--good)';
 }
 
@@ -505,10 +518,14 @@ export function computeWindowRanking(shown: ResilientItinerary[], wActive: boole
       bestInWinId: null as string | null,
     };
   }
-  const winMinExp = Math.min(...active.map((x) => x.metrics.expected_duration_min));
+  const expDurOf = (x: ResilientItinerary) => x.metrics?.expected_duration_min ?? itinEffDur(x);
+  const cvarDurOf = (x: ResilientItinerary) => x.metrics?.cvar90_duration_min ?? expDurOf(x);
+  const expArrOf = (x: ResilientItinerary) => x.metrics?.expected_arr_min ?? itinEffArr(x);
+  const cvarArrOf = (x: ResilientItinerary) => x.metrics?.cvar90_arr_min ?? expArrOf(x);
+  const winMinExp = Math.min(...active.map((x) => expDurOf(x)));
   const winScore = (r: ResilientItinerary) => {
-    const exp = r.metrics.expected_duration_min;
-    const cvar = r.metrics.cvar90_duration_min;
+    const exp = expDurOf(r);
+    const cvar = cvarDurOf(r);
     const speedExcess = Math.max(0, exp - (winMinExp + 18));
     return exp + 0.16 * (cvar - exp) + 0.8 * speedExcess;
   };
@@ -519,9 +536,9 @@ export function computeWindowRanking(shown: ResilientItinerary[], wActive: boole
       for (const a of active) {
         if (
           a.dep_min < r.dep_min &&
-          a.metrics.expected_arr_min <= r.metrics.expected_arr_min &&
-          a.metrics.cvar90_arr_min <= r.metrics.cvar90_arr_min + 5 &&
-          a.metrics.expected_duration_min <= r.metrics.expected_duration_min + 30
+          expArrOf(a) <= expArrOf(r) &&
+          cvarArrOf(a) <= cvarArrOf(r) + 5 &&
+          expDurOf(a) <= expDurOf(r) + 30
         ) {
           if (!bestDom || a.dep_min < bestDom.dep_min) bestDom = a;
         }
@@ -620,43 +637,47 @@ export interface CascadeScenario {
 }
 
 export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[] {
+  const legs = it.legs || [];
+  const tns = it.transfer_nodes || [];
   const planEffDep = itinEffDep(it);
   const planEffArr = itinEffArr(it);
   const planSchedArr = it.has_delayed_earlier_catch ? planEffArr : it.scheduled_arr_min;
-  const planExpArr = Math.round(it.metrics.expected_arr_min);
+  const planExpArr = Math.round(it.metrics?.expected_arr_min ?? planSchedArr);
   const planEffDur = itinEffDur(it);
+  const probNoMiss = it.transfers === 0 ? 1.0 : it.metrics?.prob_no_missed_transfer;
   const scens: CascadeScenario[] = [
     {
       id: 'A',
       title: 'Plan A',
       sub: it.has_delayed_earlier_catch ? 'Live catch' : 'On schedule',
-      probVal: it.transfers === 0 ? 1.0 : it.metrics.prob_no_missed_transfer,
-      prob: it.transfers === 0 ? '100%' : pct(it.metrics.prob_no_missed_transfer),
+      probVal: probNoMiss ?? 0,
+      prob: probNoMiss != null ? pct(probNoMiss) : '—',
       arrMin: planSchedArr,
       expArrMin: Math.abs(planExpArr - planSchedArr) >= 2 ? planExpArr : undefined,
       totalDurMin: Math.max(1, planEffDur),
       delta: it.has_delayed_earlier_catch ? 'Live plan' : 'On plan',
       isRare: false,
       impact: it.transfers
-        ? `Holds if ${(it.transfer_nodes || []).map((t) => shortHubName(t.station_name)).join(' and ')} catch`
+        ? `Holds if ${tns.map((t) => shortHubName(t.station_name)).join(' and ')} catch`
         : 'Direct train to destination',
-      keepPrefix: it.legs.length,
-      segs: it.legs.map((lg, i) => ({
+      keepPrefix: legs.length,
+      segs: legs.map((lg, i) => ({
         a: legEffDep(lg),
         b: legEffArr(lg),
         l: i,
         t: lg.route_short,
         overrun: legShadowOverrun(lg),
       })),
-      waits: (it.transfer_nodes || []).map((tn, i) => {
+      waits: tns.flatMap((tn, i) => {
+        if (!legs[i] || !legs[i + 1]) return [];
         const risk = transferRiskAssessment(it, tn, i);
         const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
-        return {
-          a: legEffArr(it.legs[i]),
-          b: legEffDep(it.legs[i + 1]),
+        return [{
+          a: legEffArr(legs[i]),
+          b: legEffDep(legs[i + 1]),
           txt: `${buf}m`,
           err: risk.level === 'bad',
-        };
+        }];
       }),
     },
   ];
@@ -702,8 +723,9 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
   }
 
   (it.transfer_nodes || []).forEach((tn, ti) => {
-    const incLeg = it.legs[ti];
-    const missedLeg = it.legs[ti + 1];
+    const incLeg = legs[ti];
+    const missedLeg = legs[ti + 1];
+    if (!incLeg) return;
     const sortedFbs = (tn.fallbacks || [])
       .map((fb, origFi) => ({ fb, origFi }))
       .sort(
@@ -876,19 +898,22 @@ export function pruneSlowerConnections(
   }
 
   const dlActive =
-    opts.deadlineMin != null && activeItins.some((x) => (x.metrics.prob_arrive_by_deadline ?? 0) >= 0.05);
+    opts.deadlineMin != null && activeItins.some((x) => (x.metrics?.prob_arrive_by_deadline ?? 0) >= 0.05);
 
-  const okProb = (x: ResilientItinerary) => (x.transfers === 0 ? 1.0 : x.metrics.prob_no_missed_transfer);
+  const okProb = (x: ResilientItinerary) => (x.transfers === 0 ? 1.0 : (x.metrics?.prob_no_missed_transfer ?? 0));
+  const expArrOf = (x: ResilientItinerary) => x.metrics?.expected_arr_min ?? itinEffArr(x);
+  const cvarArrOf = (x: ResilientItinerary) => x.metrics?.cvar90_arr_min ?? expArrOf(x);
+  const expDurOf = (x: ResilientItinerary) => x.metrics?.expected_duration_min ?? itinEffDur(x);
 
   // Reverse chronological order guarantees every pruned candidate has an already-kept witness departing at or after it
   const desc = [...activeItins].sort(
     (a, b) =>
       b.dep_min - a.dep_min ||
-      a.metrics.expected_arr_min - b.metrics.expected_arr_min ||
+      expArrOf(a) - expArrOf(b) ||
       a.scheduled_arr_min - b.scheduled_arr_min ||
-      a.metrics.cvar90_arr_min - b.metrics.cvar90_arr_min ||
+      cvarArrOf(a) - cvarArrOf(b) ||
       a.transfers - b.transfers ||
-      a.id.localeCompare(b.id)
+      String(a.id || '').localeCompare(String(b.id || ''))
   );
 
   const keptDesc: ResilientItinerary[] = [];
@@ -896,13 +921,15 @@ export function pruneSlowerConnections(
   for (const a of desc) {
     let pruned: PruneWitness | null = null;
     const pOkA = okProb(a);
-    const pDlA = a.metrics.prob_arrive_by_deadline ?? 0;
+    const pDlA = a.metrics?.prob_arrive_by_deadline ?? 0;
+    const aTns = a.transfer_nodes || [];
+    const aLegs = a.legs || [];
     const aCatchable =
       pOkA >= 0.05 ||
-      (a.transfer_nodes.length > 0 &&
-        !a.legs.some((l) => l.live_canceled || l.p_cancel >= 0.95) &&
-        a.transfer_nodes.every((tn, idx) => {
-          const leg = a.legs[idx];
+      (aTns.length > 0 &&
+        !aLegs.some((l) => l.live_canceled || (l.p_cancel ?? 0) >= 0.95) &&
+        aTns.every((tn, idx) => {
+          const leg = aLegs[idx];
           const effBuf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
           const floorWalk = tn.floor_walk_min ?? tn.min_transfer_min;
           const liveD = Math.max(0, leg?.live_delay_min ?? 0);
@@ -915,14 +942,14 @@ export function pruneSlowerConnections(
       if (depDiff < 0) continue;
 
       const arrSchedDiff = itinEffArr(b) - itinEffArr(a);
-      const arrExpDiff = b.metrics.expected_arr_min - a.metrics.expected_arr_min;
-      const arrCvarDiff = b.metrics.cvar90_arr_min - a.metrics.cvar90_arr_min;
+      const arrExpDiff = expArrOf(b) - expArrOf(a);
+      const arrCvarDiff = cvarArrOf(b) - cvarArrOf(a);
       const pOkB = okProb(b);
       const okGain = pOkA - pOkB;
       const durSchedExtra = itinEffDur(a) - itinEffDur(b);
 
       // Guard 0: Arrive-by deadline protection
-      if (dlActive && pDlA >= 0.1 && pDlA - (b.metrics.prob_arrive_by_deadline ?? 0) >= 0.05) {
+      if (dlActive && pDlA >= 0.1 && pDlA - (b.metrics?.prob_arrive_by_deadline ?? 0) >= 0.05) {
         continue;
       }
 
@@ -946,7 +973,7 @@ export function pruneSlowerConnections(
       // Protect global best trade-off from heuristic cutoffs
       if (a.id === opts.bestTradeoffId) continue;
 
-      const maxBackupLead = Math.min(45, Math.max(30, 0.25 * b.metrics.expected_duration_min));
+      const maxBackupLead = Math.min(45, Math.max(30, 0.25 * expDurOf(b)));
       const isDirectAdvantage = a.transfers === 0 && b.transfers >= 1 && depDiff <= 20;
       const isResilientBackup =
         depDiff <= maxBackupLead &&

@@ -189,9 +189,15 @@ export function PlannerPage() {
     !globalBestInPast &&
     winBest &&
     !ordered.some((x) => x.id === globalBest.id) &&
-    (globalBest.metrics.expected_duration_min <= winBest.metrics.expected_duration_min - 10 ||
-      globalBest.metrics.cvar90_duration_min <= winBest.metrics.cvar90_duration_min - 15 ||
-      globalBest.metrics.prob_no_missed_transfer >= winBest.metrics.prob_no_missed_transfer + 0.15);
+    ((globalBest.metrics?.expected_duration_min != null &&
+      winBest.metrics?.expected_duration_min != null &&
+      globalBest.metrics.expected_duration_min <= winBest.metrics.expected_duration_min - 10) ||
+      (globalBest.metrics?.cvar90_duration_min != null &&
+        winBest.metrics?.cvar90_duration_min != null &&
+        globalBest.metrics.cvar90_duration_min <= winBest.metrics.cvar90_duration_min - 15) ||
+      (globalBest.metrics?.prob_no_missed_transfer != null &&
+        winBest.metrics?.prob_no_missed_transfer != null &&
+        globalBest.metrics.prob_no_missed_transfer >= winBest.metrics.prob_no_missed_transfer + 0.15));
 
   const canEarlier = baseStart > 300;
   const lastShownDep = ordered.length ? Math.max(...ordered.map((r) => r.dep_min)) : winMax;
@@ -345,8 +351,12 @@ export function PlannerPage() {
               <IconSparkle size={15} />
               <span>
                 <strong>Stronger trade-off at {fmtTime(globalBest.dep_min)}</strong> —{' '}
-                {fmtDur(globalBest.metrics.expected_duration_min)} exp.,{' '}
-                {globalBest.transfers === 0 ? 'Direct' : `${pct(globalBest.metrics.prob_no_missed_transfer)} on plan`}
+                {fmtDur(globalBest.metrics?.expected_duration_min ?? itinEffDur(globalBest))} exp.,{' '}
+                {globalBest.transfers === 0
+                  ? 'Direct'
+                  : globalBest.metrics?.prob_no_missed_transfer != null
+                  ? `${pct(globalBest.metrics.prob_no_missed_transfer)} on plan`
+                  : 'No forecast'}
               </span>
             </span>
             <button type="button" className="btn btn-tonal btn-sm" onClick={() => openConnection(globalBest.id)}>
@@ -433,8 +443,8 @@ export function PlannerPage() {
             const okTone =
               okClr === 'var(--bad)' ? 'tone-bad' : okClr === 'var(--mid)' ? 'tone-mid' : 'tone-good';
 
-            const firstLeg = r.legs[0];
-            const lastLeg = r.legs[r.legs.length - 1];
+            const firstLeg = (r.legs || [])[0];
+            const lastLeg = (r.legs || [])[(r.legs || []).length - 1];
             const dbDepD = !isCanceled && firstLeg ? legDbDepDelay(firstLeg) : null;
             const dbArrD = !isCanceled && lastLeg ? legDbArrDelay(lastLeg) : null;
             const estDepD = !isCanceled && firstLeg ? legEstDepDelay(firstLeg) : 0;
@@ -449,9 +459,10 @@ export function PlannerPage() {
 
             const effDep = itinEffDep(r);
             const effDur = Math.round(itinEffDur(r));
-            const expDur = Math.round(r.metrics.expected_duration_min);
-            const durExcess = !isCanceled ? expDur - effDur : 0;
-            const showDualDur = !isCanceled && Math.abs(durExcess) >= 1;
+            const hasExpDur = r.metrics?.expected_duration_min != null && Number.isFinite(r.metrics.expected_duration_min);
+            const expDur = hasExpDur ? Math.round(r.metrics.expected_duration_min!) : effDur;
+            const durExcess = !isCanceled && hasExpDur ? expDur - effDur : 0;
+            const showDualDur = !isCanceled && hasExpDur && Math.abs(durExcess) >= 1;
             const durTone = durExcess >= 30 ? 'is-bad' : durExcess >= 4 ? 'is-mid' : '';
             const depTrack = !isCanceled ? firstLeg?.dep_track : null;
             const ovX = (m: number) => relX(m - effDep);
@@ -576,12 +587,22 @@ export function PlannerPage() {
                               title={
                                 r.transfers === 0
                                   ? 'Direct train'
-                                  : `${pct(r.metrics.prob_no_missed_transfer)} on plan`
+                                  : r.metrics?.prob_no_missed_transfer != null
+                                  ? `${pct(r.metrics.prob_no_missed_transfer)} on plan`
+                                  : 'No forecast'
                               }
                             >
-                              {r.transfers === 0 ? 'Direct' : pct(r.metrics.prob_no_missed_transfer)}
+                              {r.transfers === 0
+                                ? 'Direct'
+                                : r.metrics?.prob_no_missed_transfer != null
+                                ? pct(r.metrics.prob_no_missed_transfer)
+                                : `${r.transfers} chg`}
                               <span className="sr-only">
-                                {r.transfers === 0 ? ' train' : ' on plan'}
+                                {r.transfers === 0
+                                  ? ' train'
+                                  : r.metrics?.prob_no_missed_transfer != null
+                                  ? ' on plan'
+                                  : ' transfers'}
                               </span>
                             </span>
                           </>
@@ -635,7 +656,8 @@ export function PlannerPage() {
                                 style={color ? { color, fontWeight: 600 } : undefined}
                               >
                                 {shortHubName(tn.station_name)}{' '}
-                                {tn.is_delayed_earlier_catch ? `~${buf}m*` : `${buf}m`} ({pct(tn.catch_prob)})
+                                {tn.is_delayed_earlier_catch ? `~${buf}m*` : `${buf}m`}
+                                {tn.catch_prob != null ? ` (${pct(tn.catch_prob)})` : ''}
                               </span>
                             );
                           })

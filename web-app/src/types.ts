@@ -84,25 +84,26 @@ export interface ArrivalPeak {
 }
 
 export interface McMetrics {
-  expected_arr_min: number;
-  expected_duration_min: number;
-  p10_duration_min: number;
-  p50_duration_min: number;
-  p80_duration_min: number;
-  p90_duration_min: number;
-  p95_duration_min: number;
-  p90_arr_min: number;
-  cvar90_duration_min: number;
-  cvar90_arr_min: number;
-  entropic_score_min: number;
-  delta_vs_fastest_min: number;
-  prob_within_fastest_20m: number;
-  prob_on_time_10m: number;
-  prob_on_time_15m: number;
+  has_forecast?: boolean;
+  expected_arr_min: number | null;
+  expected_duration_min: number | null;
+  p10_duration_min: number | null;
+  p50_duration_min: number | null;
+  p80_duration_min: number | null;
+  p90_duration_min: number | null;
+  p95_duration_min: number | null;
+  p90_arr_min: number | null;
+  cvar90_duration_min: number | null;
+  cvar90_arr_min: number | null;
+  entropic_score_min: number | null;
+  delta_vs_fastest_min: number | null;
+  prob_within_fastest_20m: number | null;
+  prob_on_time_10m: number | null;
+  prob_on_time_15m: number | null;
   prob_arrive_by_deadline: number | null;
-  prob_no_missed_transfer: number;
-  prob_zugbindung_lifted_20m: number;
-  prob_fahrgastrechte_60m: number;
+  prob_no_missed_transfer: number | null;
+  prob_zugbindung_lifted_20m: number | null;
+  prob_fahrgastrechte_60m: number | null;
   is_pareto_optimal: boolean;
   is_fsd_dominated: boolean;
   fsd_dominated_by: string | null;
@@ -136,11 +137,11 @@ export interface LegInfo {
   is_telemetry_missing?: boolean;
   live_canceled: boolean;
   is_delayed_earlier_catch?: boolean;
-  expected_dep_delay_min?: number;
-  expected_arr_delay_min: number;
-  p_delay_gt5: number;
-  p_delay_gt15: number;
-  p_cancel: number;
+  expected_dep_delay_min?: number | null;
+  expected_arr_delay_min: number | null;
+  p_delay_gt5: number | null;
+  p_delay_gt15: number | null;
+  p_cancel: number | null;
   arr_delay_pmf: number[];
   to_bottleneck_added_delay: number;
   to_station_rho: number;
@@ -210,7 +211,7 @@ export interface TransferNode {
   recovery_miss_prob?: number;
   walk_note?: string | null;
   max_catch_delay_min: number;
-  catch_prob: number;
+  catch_prob: number | null;
   platform_match_kind?: string | null;
   platform_walk_label?: string | null;
   hold_policy_label?: string | null;
@@ -238,7 +239,7 @@ export interface ResilientItinerary {
   is_canceled?: boolean;
   canceled_reason?: string | null;
   metrics: McMetrics;
-  score: number;
+  score: number | null;
 }
 
 export interface RouteApiResponse {
@@ -253,8 +254,8 @@ export interface RouteApiResponse {
   walk_pace?: WalkPace;
   active_hub_walks?: Record<string, number>;
   deadline_min: number | null;
-  fastest_expected_duration_min: number;
-  target_duration_bound_min: number;
+  fastest_expected_duration_min: number | null;
+  target_duration_bound_min: number | null;
   subgraph_trips: number;
   subgraph_connections: number;
   query_ms: number;

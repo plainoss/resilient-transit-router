@@ -17,15 +17,16 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
 use rtr_core::{
-    AgencyId, ClusterEpoch, ClusterId, DegradedReason, FeedHealth, JourneyUidKey, JourneyUidV2,
-    OperatorUid, QueryRequest, StopId, TripId,
+    AgencyId, ClusterEpoch, ClusterId, DegradedReason, EpochSec, FeedHealth, JourneyUidKey,
+    JourneyUidV2, OperatorUid, QueryRequest, RealtimeState, RiskProfile, RtEpoch, SchedEpoch,
+    StopId, TicketMode, TransitRunKey, TripId, WalkPace,
 };
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_routing::{
     ForecastAvailability, ForecastSource, RouteResponse, TimetableRtView, route_query_in_pool,
 };
 use rtr_timetable::station_search::{StationSuggestion, search_hubs};
-use rtr_timetable::{Timetable, TripIdx};
+use rtr_timetable::{RtOverlay, Timetable, TripIdx};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -33,7 +34,8 @@ use crate::audit::AuditEvent;
 use crate::error::ApiError;
 use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request};
-use crate::readiness::{ForecastStatus, RtStatus, assess, assess_for_snapshot};
+use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess, assess_for_snapshot};
+use crate::reload::berlin_date;
 use crate::shadow::ShadowJob;
 use crate::state::AppState;
 use crate::world::{Generations, SnapshotError, WorldSnapshot};
@@ -94,6 +96,36 @@ pub async fn readyz(State(state): Shared) -> Response {
 }
 
 #[derive(Serialize)]
+struct LiveOverlayBody {
+    date_str: String,
+    feed_timestamp: i64,
+    total_entities: u64,
+    matched_trips: u64,
+    delayed_trips: u64,
+    canceled_trips: u64,
+    last_refresh_source: &'static str,
+    simulated_trip_ids: Vec<String>,
+}
+
+fn build_live_overlay(
+    a: &Assessment,
+    overlay: &RtOverlay,
+    date_str: String,
+    source: &'static str,
+) -> LiveOverlayBody {
+    LiveOverlayBody {
+        date_str,
+        feed_timestamp: a.rt.snapshot_ts.map_or(0, EpochSec::get),
+        total_entities: a.rt.entity_count,
+        matched_trips: a.rt.matched_trips,
+        delayed_trips: a.health.active_delayed_trips,
+        canceled_trips: overlay.count_cancelled(),
+        last_refresh_source: source,
+        simulated_trip_ids: Vec::new(),
+    }
+}
+
+#[derive(Serialize)]
 struct TimetableInfo {
     loaded: bool,
     stops: usize,
@@ -116,6 +148,14 @@ struct HealthBody {
     forecast: ForecastStatus,
     rt: RtStatus,
     timetable: TimetableInfo,
+    /// Legacy SPA fields (`HealthResponse`).
+    status: &'static str,
+    default_date: String,
+    stations: usize,
+    trips: usize,
+    connections: usize,
+    model_events: usize,
+    live: LiveOverlayBody,
 }
 
 /// `GET /api/health` — [`rtr_core::HealthSnapshot`] plus generation ids and flags.
@@ -124,6 +164,10 @@ pub async fn health(State(state): Shared) -> Response {
     let a = assess(&state, now);
     state.note_readiness(a.ready, a.degraded_reason);
     let degraded_reason = a.degraded_reason_str();
+    let overlay = state.world.overlay();
+    let default_date = berlin_date(now)
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
     let timetable = match state.world.timetable() {
         Some(tt) => TimetableInfo {
             loaded: true,
@@ -144,6 +188,15 @@ pub async fn health(State(state): Shared) -> Response {
             feeds: Vec::new(),
         },
     };
+    let status = if a.ready { "ok" } else { "degraded" };
+    let stations = timetable.clusters;
+    let trips = timetable.trips;
+    let live_source = if a.rt.matched_trips > 0 {
+        "live:gtfs-rt"
+    } else {
+        "none"
+    };
+    let live = build_live_overlay(&a, &overlay, default_date.clone(), live_source);
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(HealthBody {
@@ -159,6 +212,13 @@ pub async fn health(State(state): Shared) -> Response {
             forecast: a.forecast,
             rt: a.rt,
             timetable,
+            status,
+            default_date,
+            stations,
+            trips,
+            connections: 0,
+            model_events: 0,
+            live,
         }),
     )
         .into_response()
@@ -705,16 +765,446 @@ pub async fn bottlenecks(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(rows)).into_response())
 }
 
+const DELAY_BIN_UPPER: [i32; 15] = [0, 1, 2, 4, 6, 9, 13, 18, 25, 35, 50, 70, 95, 130, 10_000];
+const DELAY_BIN_LABELS: [&str; 15] = [
+    "≤0m", "1m", "2m", "3-4m", "5-6m", "7-9m", "10-13m", "14-18m", "19-25m", "26-35m", "36-50m",
+    "51-70m", "71-95m", "96-130m", ">130m",
+];
+
+fn finite_opt(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite())
+}
+
+fn origin_date_and_anchor(tt: &Timetable, origin: &ClusterId, ref_epoch_sec: i64) -> (String, i64) {
+    use chrono::TimeZone;
+    let tz = tt
+        .cluster_idx(origin)
+        .and_then(|c| tt.cluster(c))
+        .and_then(|c| tt.stop_tz(c.anchor))
+        .and_then(|id| parse_tz(id).ok())
+        .unwrap_or(chrono_tz::UTC);
+    let date = chrono::DateTime::from_timestamp(ref_epoch_sec, 0)
+        .map(|dt| tz.from_utc_datetime(&dt.naive_utc()).date_naive())
+        .or_else(|| berlin_date(EpochSec::new(ref_epoch_sec)));
+    match date {
+        Some(d) => (
+            d.format("%Y-%m-%d").to_string(),
+            service_day_anchor_utc(d, tz).unwrap_or(0),
+        ),
+        None => (String::new(), 0),
+    }
+}
+
+#[derive(Serialize)]
+struct LegApiView {
+    // Existing v2 LegSummary fields.
+    trip_idx: u32,
+    line_name: String,
+    service_class: String,
+    is_long_distance: bool,
+    from_stop: String,
+    from_name: String,
+    to_stop: String,
+    to_name: String,
+    sched_dep: SchedEpoch,
+    sched_arr: SchedEpoch,
+    rt_dep: Option<RtEpoch>,
+    rt_arr: Option<RtEpoch>,
+    dep_delay_sec: Option<i32>,
+    arr_delay_sec: Option<i32>,
+    rt_state: RealtimeState,
+    track_changed: bool,
+    is_stay_seated_from_prev: bool,
+    transfer_walk_before_sec: u32,
+    has_forecast: bool,
+    p_cancel: Option<f64>,
+    p_delay_gt5: Option<f64>,
+    p_delay_gt15: Option<f64>,
+    expected_delay_min: Option<f64>,
+    // Additive SPA-compat fields.
+    trip_id: String,
+    raw_trip_id: String,
+    route_short: String,
+    train_cat: String,
+    from_id: String,
+    to_id: String,
+    terminus_name: Option<String>,
+    dep_track: Option<String>,
+    arr_track: Option<String>,
+    dep_min: i64,
+    arr_min: i64,
+    scheduled_dep_min: i64,
+    scheduled_arr_min: i64,
+    live_delay_min: Option<f64>,
+    live_dep_delay_min: Option<f64>,
+    live_arr_delay_min: Option<f64>,
+    live_canceled: bool,
+    is_ml_forecast: bool,
+    is_telemetry_missing: bool,
+    expected_dep_delay_min: Option<f64>,
+    expected_arr_delay_min: Option<f64>,
+    arr_delay_pmf: Vec<f32>,
+    to_bottleneck_added_delay: f64,
+    to_station_rho: f64,
+    is_bottleneck_hub: bool,
+}
+
+#[derive(Serialize)]
+struct MetricsApiView {
+    // Existing v2 ItineraryMetrics fields.
+    has_forecast: bool,
+    expected_arr_min: Option<f64>,
+    expected_duration_min: Option<f64>,
+    p10_duration_min: Option<f64>,
+    p50_duration_min: Option<f64>,
+    p80_duration_min: Option<f64>,
+    p90_duration_min: Option<f64>,
+    p95_duration_min: Option<f64>,
+    cvar90_duration_min: Option<f64>,
+    entropic_score_min: Option<f64>,
+    prob_no_missed_transfer: Option<f64>,
+    prob_origin_cancel: Option<f64>,
+    prob_on_time_10m: Option<f64>,
+    prob_on_time_15m: Option<f64>,
+    prob_zugbindung_lifted_20m: Option<f64>,
+    prob_fahrgastrechte_60m: Option<f64>,
+    // Additive SPA-compat fields (honestly null/empty when has_forecast == false).
+    p90_arr_min: Option<f64>,
+    cvar90_arr_min: Option<f64>,
+    delta_vs_fastest_min: Option<f64>,
+    prob_within_fastest_20m: Option<f64>,
+    prob_arrive_by_deadline: Option<f64>,
+    is_pareto_optimal: bool,
+    is_fsd_dominated: bool,
+    fsd_dominated_by: Option<String>,
+    arrival_peaks: Vec<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct TransferNodeApiView {
+    station_id: String,
+    station_name: String,
+    from_station_id: String,
+    from_station_name: String,
+    to_station_id: String,
+    to_station_name: String,
+    scheduled_buffer_min: i64,
+    effective_buffer_min: Option<i64>,
+    min_transfer_min: i64,
+    max_catch_delay_min: i64,
+    catch_prob: Option<f64>,
+    fallbacks: Vec<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct ItineraryApiView {
+    // Existing v2 ResilientItinerary fields.
+    id: String,
+    dep_sched: SchedEpoch,
+    arr_sched: SchedEpoch,
+    dep_rt: Option<RtEpoch>,
+    arr_rt: Option<RtEpoch>,
+    dep_min: i64,
+    arr_min: i64,
+    scheduled_duration_min: f64,
+    origin_access_sec: u32,
+    dest_access_sec: u32,
+    transfers: u8,
+    from_static_pass: bool,
+    transit_keys: Vec<TransitRunKey>,
+    legs: Vec<LegApiView>,
+    metrics: MetricsApiView,
+    risk_upper_bound: i64,
+    // Additive SPA-compat fields.
+    scheduled_dep_min: i64,
+    scheduled_arr_min: i64,
+    scheduled_wait_min: f64,
+    has_delayed_earlier_catch: bool,
+    effective_dep_min: Option<f64>,
+    effective_arr_min: Option<f64>,
+    effective_duration_min: Option<f64>,
+    transfer_nodes: Vec<TransferNodeApiView>,
+    origin_cancel_fallbacks: Vec<serde_json::Value>,
+    bottleneck_warnings: Vec<String>,
+    is_canceled: bool,
+    canceled_reason: Option<&'static str>,
+    score: Option<f64>,
+}
+
 #[derive(Serialize)]
 struct RouteApiResponse<'a> {
-    #[serde(flatten)]
-    route: &'a RouteResponse,
+    // Existing v2 RouteResponse fields.
+    origin: &'a str,
+    destination: &'a str,
+    mode: TicketMode,
+    walk_pace: WalkPace,
+    risk_profile: RiskProfile,
+    theta: f32,
+    forecast_availability: &'a ForecastAvailability,
+    rng_record: &'a rtr_routing::RngSeedRecord,
+    itineraries: Vec<ItineraryApiView>,
+    best_tradeoff_id: &'a Option<String>,
+    best_reliable_id: &'a Option<String>,
+    best_mean_id: &'a Option<String>,
+    best_cvar90_id: &'a Option<String>,
+    best_p90_id: &'a Option<String>,
+    // Existing v2 envelope fields.
     degraded: bool,
     degraded_reason: DegradedReason,
     degraded_flags: Vec<&'static str>,
     alternatives_included: bool,
     generations: Generations,
     replay_manifest: &'a StampedManifest,
+    // Additive SPA-compat fields.
+    origin_name: String,
+    dest_name: String,
+    date: String,
+    miss_penalty_min: f64,
+    walk_offset_min: f64,
+    deadline_min: Option<i64>,
+    fastest_expected_duration_min: Option<f64>,
+    target_duration_bound_min: Option<f64>,
+    subgraph_trips: usize,
+    subgraph_connections: usize,
+    query_ms: u64,
+    delay_bin_upper: &'static [i32],
+    delay_bin_labels: &'static [&'static str],
+    live: LiveOverlayBody,
+}
+
+fn build_itinerary_views(
+    tt: &Timetable,
+    route: &RouteResponse,
+    day_anchor: i64,
+    fastest_exp_dur: Option<f64>,
+) -> Vec<ItineraryApiView> {
+    route
+        .itineraries
+        .iter()
+        .map(|it| {
+            let dep_min_local = (it.dep_sched.get() - day_anchor).div_euclid(60);
+            let arr_min_local = (it.arr_sched.get() - day_anchor).div_euclid(60);
+            let dep_min_local_f64 = (it.dep_sched.get() - day_anchor) as f64 / 60.0;
+            let effective_dep_min = it.dep_rt.map(|rt| (rt.get() - day_anchor) as f64 / 60.0);
+            let effective_arr_min = it.arr_rt.map(|rt| (rt.get() - day_anchor) as f64 / 60.0);
+            let effective_duration_min = match (effective_dep_min, effective_arr_min) {
+                (Some(d), Some(a)) => Some((a - d).max(0.0)),
+                _ => None,
+            };
+
+            let mut scheduled_wait_min = 0.0f64;
+            let mut transfer_nodes = Vec::with_capacity(it.legs.len().saturating_sub(1));
+            for pair in it.legs.windows(2) {
+                let (Some(prev), Some(next)) = (pair.first(), pair.get(1)) else {
+                    continue;
+                };
+                let wait_min =
+                    ((next.sched_dep.get() - prev.sched_arr.get()) as f64 / 60.0).max(0.0);
+                scheduled_wait_min += wait_min;
+                let scheduled_buffer_min = wait_min.round() as i64;
+                let effective_buffer_min = if prev.rt_arr.is_some() || next.rt_dep.is_some() {
+                    let arr_eff = prev.rt_arr.map_or(prev.sched_arr.get(), RtEpoch::get);
+                    let dep_eff = next.rt_dep.map_or(next.sched_dep.get(), RtEpoch::get);
+                    Some(((dep_eff - arr_eff) as f64 / 60.0).round() as i64)
+                } else {
+                    None
+                };
+                let min_transfer_min =
+                    (f64::from(next.transfer_walk_before_sec) / 60.0).round() as i64;
+                let max_catch_delay_min = (effective_buffer_min.unwrap_or(scheduled_buffer_min)
+                    - min_transfer_min)
+                    .max(0);
+                let catch_prob = if it.metrics.has_forecast && it.transfers == 1 {
+                    finite_opt(it.metrics.prob_no_missed_transfer)
+                } else {
+                    None
+                };
+                transfer_nodes.push(TransferNodeApiView {
+                    station_id: prev.to_stop.clone(),
+                    station_name: prev.to_name.clone(),
+                    from_station_id: prev.to_stop.clone(),
+                    from_station_name: prev.to_name.clone(),
+                    to_station_id: next.from_stop.clone(),
+                    to_station_name: next.from_name.clone(),
+                    scheduled_buffer_min,
+                    effective_buffer_min,
+                    min_transfer_min,
+                    max_catch_delay_min,
+                    catch_prob,
+                    fallbacks: Vec::new(),
+                });
+            }
+
+            let legs = it
+                .legs
+                .iter()
+                .enumerate()
+                .map(|(li, l)| {
+                    let trip_meta = tt.trip(TripIdx(l.trip_idx));
+                    let trip_id = trip_meta
+                        .map(|t| t.id.to_string())
+                        .or_else(|| it.transit_keys.get(li).map(|k| k.journey_uid().to_string()))
+                        .unwrap_or_else(|| l.trip_idx.to_string());
+                    let raw_trip_id = trip_meta
+                        .map(|t| t.gtfs_id.to_string())
+                        .unwrap_or_else(|| trip_id.clone());
+                    let terminus_name = trip_meta.and_then(|t| {
+                        tt.stops_of_trip(TripIdx(l.trip_idx))
+                            .last()
+                            .and_then(|&s| tt.stop(s))
+                            .map(|s| s.name.clone())
+                            .or_else(|| (!t.headsign.is_empty()).then(|| t.headsign.clone()))
+                    });
+                    let leg_dep_min = (l.sched_dep.get() - day_anchor).div_euclid(60);
+                    let leg_arr_min = (l.sched_arr.get() - day_anchor).div_euclid(60);
+                    let live_dep_delay_min = l.dep_delay_sec.map(|s| f64::from(s) / 60.0);
+                    let live_arr_delay_min = l.arr_delay_sec.map(|s| f64::from(s) / 60.0);
+                    let live_delay_min = live_arr_delay_min.or(live_dep_delay_min);
+                    let live_canceled = l.rt_state.is_unavailable();
+                    let is_telemetry_missing = matches!(l.rt_state, RealtimeState::NoData)
+                        || (l.dep_delay_sec.is_none()
+                            && l.arr_delay_sec.is_none()
+                            && !live_canceled);
+                    let expected_arr_delay_min =
+                        finite_opt(l.expected_delay_min).or(live_arr_delay_min);
+                    LegApiView {
+                        trip_idx: l.trip_idx,
+                        line_name: l.line_name.clone(),
+                        service_class: l.service_class.clone(),
+                        is_long_distance: l.is_long_distance,
+                        from_stop: l.from_stop.clone(),
+                        from_name: l.from_name.clone(),
+                        to_stop: l.to_stop.clone(),
+                        to_name: l.to_name.clone(),
+                        sched_dep: l.sched_dep,
+                        sched_arr: l.sched_arr,
+                        rt_dep: l.rt_dep,
+                        rt_arr: l.rt_arr,
+                        dep_delay_sec: l.dep_delay_sec,
+                        arr_delay_sec: l.arr_delay_sec,
+                        rt_state: l.rt_state,
+                        track_changed: l.track_changed,
+                        is_stay_seated_from_prev: l.is_stay_seated_from_prev,
+                        transfer_walk_before_sec: l.transfer_walk_before_sec,
+                        has_forecast: l.has_forecast,
+                        p_cancel: l.p_cancel,
+                        p_delay_gt5: l.p_delay_gt5,
+                        p_delay_gt15: l.p_delay_gt15,
+                        expected_delay_min: l.expected_delay_min,
+                        trip_id,
+                        raw_trip_id,
+                        route_short: l.line_name.clone(),
+                        train_cat: l.service_class.clone(),
+                        from_id: l.from_stop.clone(),
+                        to_id: l.to_stop.clone(),
+                        terminus_name,
+                        dep_track: None,
+                        arr_track: None,
+                        dep_min: leg_dep_min,
+                        arr_min: leg_arr_min,
+                        scheduled_dep_min: leg_dep_min,
+                        scheduled_arr_min: leg_arr_min,
+                        live_delay_min,
+                        live_dep_delay_min,
+                        live_arr_delay_min,
+                        live_canceled,
+                        is_ml_forecast: l.has_forecast,
+                        is_telemetry_missing,
+                        expected_dep_delay_min: live_dep_delay_min,
+                        expected_arr_delay_min,
+                        arr_delay_pmf: Vec::new(),
+                        to_bottleneck_added_delay: 0.0,
+                        to_station_rho: 0.0,
+                        is_bottleneck_hub: false,
+                    }
+                })
+                .collect();
+
+            let has_fc = it.metrics.has_forecast;
+            let expected_duration_min = if has_fc {
+                finite_opt(it.metrics.expected_duration_min)
+            } else {
+                None
+            };
+            let p90_duration_min = if has_fc {
+                finite_opt(it.metrics.p90_duration_min)
+            } else {
+                None
+            };
+            let cvar90_duration_min = if has_fc {
+                finite_opt(it.metrics.cvar90_duration_min)
+            } else {
+                None
+            };
+            let expected_arr_min = expected_duration_min.map(|d| dep_min_local_f64 + d);
+            let p90_arr_min = p90_duration_min.map(|d| dep_min_local_f64 + d);
+            let cvar90_arr_min = cvar90_duration_min.map(|d| dep_min_local_f64 + d);
+            let delta_vs_fastest_min = expected_duration_min
+                .zip(fastest_exp_dur)
+                .map(|(d, f)| (d - f).max(0.0));
+            let metrics = MetricsApiView {
+                has_forecast: has_fc,
+                expected_arr_min,
+                expected_duration_min,
+                p10_duration_min: it.metrics.p10_duration_min,
+                p50_duration_min: it.metrics.p50_duration_min,
+                p80_duration_min: it.metrics.p80_duration_min,
+                p90_duration_min,
+                p95_duration_min: it.metrics.p95_duration_min,
+                cvar90_duration_min,
+                entropic_score_min: it.metrics.entropic_score_min,
+                prob_no_missed_transfer: it.metrics.prob_no_missed_transfer,
+                prob_origin_cancel: it.metrics.prob_origin_cancel,
+                prob_on_time_10m: it.metrics.prob_on_time_10m,
+                prob_on_time_15m: it.metrics.prob_on_time_15m,
+                prob_zugbindung_lifted_20m: it.metrics.prob_zugbindung_lifted_20m,
+                prob_fahrgastrechte_60m: it.metrics.prob_fahrgastrechte_60m,
+                p90_arr_min,
+                cvar90_arr_min,
+                delta_vs_fastest_min,
+                prob_within_fastest_20m: None,
+                prob_arrive_by_deadline: None,
+                is_pareto_optimal: false,
+                is_fsd_dominated: false,
+                fsd_dominated_by: None,
+                arrival_peaks: Vec::new(),
+            };
+
+            let is_canceled = it.legs.iter().any(|l| l.rt_state.is_unavailable());
+            let canceled_reason = is_canceled.then_some("Canceled or skipped in live feed");
+            ItineraryApiView {
+                id: it.id.clone(),
+                dep_sched: it.dep_sched,
+                arr_sched: it.arr_sched,
+                dep_rt: it.dep_rt,
+                arr_rt: it.arr_rt,
+                dep_min: dep_min_local,
+                arr_min: arr_min_local,
+                scheduled_duration_min: it.scheduled_duration_min,
+                origin_access_sec: it.origin_access_sec,
+                dest_access_sec: it.dest_access_sec,
+                transfers: it.transfers,
+                from_static_pass: it.from_static_pass,
+                transit_keys: it.transit_keys.clone(),
+                legs,
+                metrics,
+                risk_upper_bound: it.risk_upper_bound,
+                scheduled_dep_min: dep_min_local,
+                scheduled_arr_min: arr_min_local,
+                scheduled_wait_min,
+                has_delayed_earlier_catch: false,
+                effective_dep_min,
+                effective_arr_min,
+                effective_duration_min,
+                transfer_nodes,
+                origin_cancel_fallbacks: Vec::new(),
+                bottleneck_warnings: Vec::new(),
+                is_canceled,
+                canceled_reason,
+                score: finite_opt(it.metrics.entropic_score_min),
+            }
+        })
+        .collect()
 }
 
 fn snapshot_or_err(state: &AppState) -> Result<WorldSnapshot, ApiError> {
@@ -849,20 +1339,91 @@ async fn execute_route(
     let manifest = stamp(state, &snapshot, now, route.rng_record.replay_stamp())?;
     let a = assess_for_snapshot(state, Some(&snapshot), now);
     let route_degraded = !route.forecast_availability.is_available();
+    let (date, day_anchor) =
+        origin_date_and_anchor(&snapshot.timetable, &req.origin, req.min_dep.get());
+    let live_source = if a.rt.matched_trips > 0 {
+        "live:gtfs-rt"
+    } else {
+        "none"
+    };
+    let live = build_live_overlay(&a, &snapshot.overlay, date.clone(), live_source);
     let mut flags = a.degraded_flags;
     if matches!(route.forecast_availability, ForecastAvailability::Missing)
         && !flags.contains(&"no_forecast_allowed")
     {
         flags.push("forecast_missing");
     }
+    let origin_name = snapshot
+        .timetable
+        .cluster_idx(&req.origin)
+        .and_then(|c| snapshot.timetable.cluster(c))
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| route.origin.clone());
+    let dest_name = snapshot
+        .timetable
+        .cluster_idx(&req.destination)
+        .and_then(|c| snapshot.timetable.cluster(c))
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| route.destination.clone());
+    let fastest_expected_duration_min = route
+        .itineraries
+        .iter()
+        .filter(|it| it.metrics.has_forecast)
+        .filter_map(|it| finite_opt(it.metrics.expected_duration_min))
+        .min_by(f64::total_cmp);
+    let target_duration_bound_min = fastest_expected_duration_min.map(|d| d + 20.0);
+    let itineraries = build_itinerary_views(
+        &snapshot.timetable,
+        &route,
+        day_anchor,
+        fastest_expected_duration_min,
+    );
+    let miss_penalty_min = state
+        .routing_config
+        .miss_penalty_min
+        .unwrap_or_else(|| f64::from(route.risk_profile.default_miss_penalty_min()));
+    let walk_offset_min = match route.walk_pace {
+        WalkPace::Fast => -2.0,
+        WalkPace::Normal => 0.0,
+        WalkPace::Relaxed3 => 3.0,
+        WalkPace::Relaxed5 => 5.0,
+    };
+    let query_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let body = RouteApiResponse {
-        route: &route,
+        origin: &route.origin,
+        destination: &route.destination,
+        mode: route.mode,
+        walk_pace: route.walk_pace,
+        risk_profile: route.risk_profile,
+        theta: route.theta,
+        forecast_availability: &route.forecast_availability,
+        rng_record: &route.rng_record,
+        itineraries,
+        best_tradeoff_id: &route.best_tradeoff_id,
+        best_reliable_id: &route.best_reliable_id,
+        best_mean_id: &route.best_mean_id,
+        best_cvar90_id: &route.best_cvar90_id,
+        best_p90_id: &route.best_p90_id,
         degraded: route_degraded || a.degraded,
         degraded_reason: a.degraded_reason,
         degraded_flags: flags,
         alternatives_included: req.include_alternatives,
         generations: snapshot.generations,
         replay_manifest: &manifest,
+        origin_name,
+        dest_name,
+        date,
+        miss_penalty_min,
+        walk_offset_min,
+        deadline_min: None,
+        fastest_expected_duration_min,
+        target_duration_bound_min,
+        subgraph_trips: snapshot.timetable.n_trips(),
+        subgraph_connections: 0,
+        query_ms,
+        delay_bin_upper: &DELAY_BIN_UPPER,
+        delay_bin_labels: &DELAY_BIN_LABELS,
+        live,
     };
     let header_value = HeaderValue::from_str(&manifest.stamp_sha256)
         .map_err(|e| ApiError::Internal(e.to_string()))?;

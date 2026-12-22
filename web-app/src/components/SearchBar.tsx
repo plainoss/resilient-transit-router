@@ -44,7 +44,10 @@ function useStationAutocomplete() {
     timerRef.current = window.setTimeout(async () => {
       try {
         const res = await fetch(`/api/stations?q=${encodeURIComponent(trimmed)}&limit=8`);
-        if (res.ok) setItems(await res.json());
+        if (res.ok) {
+          const data = await res.json();
+          setItems(Array.isArray(data) ? data : []);
+        }
       } catch {
         setItems([]);
       }

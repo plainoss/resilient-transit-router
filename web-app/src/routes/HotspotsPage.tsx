@@ -19,7 +19,7 @@ export function HotspotsPage() {
         if (!r.ok) throw new Error('load_failed');
         return r.json();
       })
-      .then((d: BottleneckRow[]) => setRows(d))
+      .then((d: BottleneckRow[]) => setRows(Array.isArray(d) ? d : []))
       .catch(() => setErr("Couldn't load delay hotspots."))
       .finally(() => setLoading(false));
   };

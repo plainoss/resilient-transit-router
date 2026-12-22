@@ -36,7 +36,7 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
     0,
     Math.min(...itins.map((i) => itinEffDur(i)), data.fastest_expected_duration_min || 9999) - 10
   );
-  const sortedCvars = itins.map((i) => i.metrics.cvar90_duration_min).sort((a, b) => a - b);
+  const sortedCvars = itins.map((i) => i.metrics?.cvar90_duration_min ?? itinEffDur(i)).sort((a, b) => a - b);
   const p85Cvar = sortedCvars[Math.min(sortedCvars.length - 1, Math.floor(sortedCvars.length * 0.85))];
   const rawMax = sortedCvars[sortedCvars.length - 1];
   const smartCap = Math.max((data.fastest_expected_duration_min || rawMin) + 135, p85Cvar + 20);
@@ -87,7 +87,9 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
           <p className="muted">
             {dlMode
               ? `Deadline ≤ ${dlStr}`
-              : `Fast target ≤ ${fmtDur(data.fastest_expected_duration_min + 20)}`}{' '}
+              : data.fastest_expected_duration_min != null
+              ? `Fast target ≤ ${fmtDur(data.fastest_expected_duration_min + 20)}`
+              : 'Scheduled duration'}{' '}
             · {paretoCount}/{itins.length} frontier
           </p>
         </div>
@@ -120,7 +122,7 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
             }
           }}
         >
-          {!dlMode && data.fastest_expected_duration_min > 0 && (() => {
+          {!dlMode && data.fastest_expected_duration_min != null && data.fastest_expected_duration_min > 0 && (() => {
             const yTop = yOf(Math.min(maxDur, data.fastest_expected_duration_min + 20));
             const yBot = yOf(Math.max(minDur, data.fastest_expected_duration_min));
             return (
@@ -173,10 +175,11 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
             const isSel = it.id === activeIt?.id;
             const showW = allWhiskers || isBest || isTop || isSel;
             const x = xOf(it.dep_min);
-            const yExp = yOf(Math.min(maxDur, Math.max(minDur, it.metrics.expected_duration_min)));
-            const y10 = yOf(Math.min(maxDur, Math.max(minDur, it.metrics.p10_duration_min)));
-            const yCvar = yOf(Math.min(maxDur, it.metrics.cvar90_duration_min));
-            const ySched = yOf(Math.min(maxDur, Math.max(minDur, itinEffDur(it))));
+            const effDur = itinEffDur(it);
+            const yExp = yOf(Math.min(maxDur, Math.max(minDur, it.metrics?.expected_duration_min ?? effDur)));
+            const y10 = yOf(Math.min(maxDur, Math.max(minDur, it.metrics?.p10_duration_min ?? effDur)));
+            const yCvar = yOf(Math.min(maxDur, it.metrics?.cvar90_duration_min ?? effDur));
+            const ySched = yOf(Math.min(maxDur, Math.max(minDur, effDur)));
             const col = targetColor(targetProb(it, data));
             return (
               <g
@@ -223,14 +226,20 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
           <div className="chart-inspector">
             <div className="chart-inspector-meta">
               <strong>
-                {fmtTime(activeIt.dep_min)} → {fmtTime(activeIt.metrics.expected_arr_min)}
+                {fmtTime(activeIt.dep_min)} →{' '}
+                {fmtTime(activeIt.metrics?.expected_arr_min ?? activeIt.scheduled_arr_min)}
               </strong>
               <span className="muted">
-                {fmtDur(activeIt.metrics.expected_duration_min)} exp. · Worst 10%{' '}
-                {fmtDur(activeIt.metrics.cvar90_duration_min)} ·{' '}
+                {fmtDur(activeIt.metrics?.expected_duration_min ?? itinEffDur(activeIt))} exp. · Worst 10%{' '}
+                {activeIt.metrics?.cvar90_duration_min != null
+                  ? fmtDur(activeIt.metrics.cvar90_duration_min)
+                  : '—'}{' '}
+                ·{' '}
                 {activeIt.transfers === 0
                   ? 'Direct'
-                  : `${Math.round(activeIt.metrics.prob_no_missed_transfer * 100)}% on plan`}
+                  : activeIt.metrics?.prob_no_missed_transfer != null
+                  ? `${Math.round(activeIt.metrics.prob_no_missed_transfer * 100)}% on plan`
+                  : 'No forecast'}
               </span>
             </div>
             <button type="button" className="btn btn-tonal btn-sm" onClick={() => onSelectDep(activeIt.id)}>

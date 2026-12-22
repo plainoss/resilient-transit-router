@@ -175,7 +175,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       .then((h: HealthResponse | null) => {
         if (h) {
           setHealth(h);
-          setLive(h.live);
+          setLive(h.live ?? null);
         }
       })
       .catch(() => {});
@@ -271,7 +271,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
           itineraries: deduplicateItineraries(data.itineraries || []),
         };
         setRouteData(dedupedData);
-        setLive(dedupedData.live);
+        setLive(dedupedData.live ?? null);
         loadedMinDepMinRef.current = minDepMin;
         setLoadedMinDepMin(minDepMin);
       } catch {
