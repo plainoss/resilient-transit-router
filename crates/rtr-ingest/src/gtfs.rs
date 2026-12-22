@@ -861,7 +861,11 @@ fn hash_file_stream(
     let mut buf = vec![0u8; STREAM_BUF_BYTES];
     let mut total = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             break;
         }
@@ -1832,8 +1836,14 @@ fn parse_stop_times(
                 bad = bad.saturating_add(1);
                 continue;
             };
-            let arr_raw = col_bytes_str(&rec, col_arr).unwrap_or("");
-            let dep_raw = col_bytes_str(&rec, col_dep).unwrap_or("");
+            let Some(arr_raw) = col_bytes_str(&rec, col_arr) else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+            let Some(dep_raw) = col_bytes_str(&rec, col_dep) else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
             if arr_raw.is_empty() && dep_raw.is_empty() {
                 bad = bad.saturating_add(1);
                 continue;
