@@ -990,7 +990,9 @@ impl Drop for ScratchGuard {
 }
 
 fn acquire_scratch(n_stops: usize, max_transfers: u8) -> ScratchGuard {
-    let max_pooled = (2 * rayon::current_num_threads()).clamp(2, 16);
+    // Cap at 1 scratch per rayon thread (clamped to 1..=8) to halve warm idle
+    // RSS while preserving full concurrency on typical t=8 M1 Max / VPS hosts.
+    let max_pooled = rayon::current_num_threads().clamp(1, 8);
     let pooled = scratch_pool()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2772,6 +2774,6 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len();
-        assert!(pooled_len >= 1 && pooled_len <= (2 * rayon::current_num_threads()).clamp(2, 16));
+        assert!(pooled_len >= 1 && pooled_len <= rayon::current_num_threads().clamp(1, 8));
     }
 }

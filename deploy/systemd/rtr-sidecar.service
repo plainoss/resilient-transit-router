@@ -1,5 +1,22 @@
+# DEPRECATED — DO NOT ENABLE FOR v2.
+#
+# The Python ML sidecar (`pipeline/rt_inference_daemon.py` / legacy RTRP v2) and
+# C++23 sidecars (`nigiri-gateway`, `rtrm-cpu`) are retired; see
+# docs/LEGACY_APPROACHES.md. Pure safe-Rust `bins/rtr --role monolith` replaces
+# them with in-process `rtr-ml` (.rtrm v2), `rtr-archive`, and `rtr-ingest`.
+#
+# Disable if previously enabled:
+#   sudo systemctl disable --now rtr-sidecar.service
+#
+# Scale-out split note: when separating control and serving tiers later, run one
+# control instance (`--role control`, default features) and stateless slim edge
+# workers built with:
+#   cargo build --release -p rtr --no-default-features --features edge --locked
+#   ./target-v2/release/rtr --role edge
+# (excludes rtr-ml, rtr-archive, arrow, parquet, and zstd-sys).
+
 [Unit]
-Description=Resilient Transit Router Live ML Inference Sidecar (RTRP v2)
+Description=[DEPRECATED] Legacy Python ML Inference Sidecar (retired by rtr v2 monolith)
 After=network-online.target rtr-engine.service
 Wants=network-online.target
 
@@ -8,7 +25,6 @@ Type=simple
 User=rtr
 Group=rtr
 WorkingDirectory=/opt/resilient-transit-router
-# Default for Linux; EnvironmentFile overrides this per systemd.exec(5)
 Environment=DISABLE_TL2CGEN=1
 EnvironmentFile=/opt/resilient-transit-router/.env
 ExecStart=/opt/resilient-transit-router/pipeline/.venv/bin/python -u pipeline/rt_inference_daemon.py \
@@ -27,7 +43,8 @@ RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/resilient-transit-router/data/live /tmp
+ProtectHome=true
+ReadWritePaths=/opt/resilient-transit-router/data/live
 
 [Install]
 WantedBy=multi-user.target

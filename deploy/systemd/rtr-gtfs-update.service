@@ -1,5 +1,5 @@
 [Unit]
-Description=Fetch, validate, and hot-reload Germany static GTFS feeds
+Description=Fetch, validate, and hot-reload Germany static GTFS feeds (rtr v2)
 After=network-online.target rtr-engine.service
 Wants=network-online.target
 
@@ -9,10 +9,12 @@ User=rtr
 Group=rtr
 WorkingDirectory=/opt/resilient-transit-router
 EnvironmentFile=/opt/resilient-transit-router/.env
-ExecStart=/usr/bin/python3 /opt/resilient-transit-router/scripts/update_gtfs.py \
-    --raw-dir /opt/resilient-transit-router/data/raw \
-    --reload-url http://127.0.0.1:8081/api/admin/reload_feeds
+# Reload trigger: POST http://127.0.0.1:8081/admin/reload with Authorization: Bearer $RTR_ADMIN_TOKEN.
+# Passes RTR_ADMIN_TOKEN via env (never argv) to scripts/update_gtfs.py, which still reads ADMIN_TOKEN
+# and rolls back swapped zips automatically if /admin/reload returns non-2xx.
+ExecStart=/usr/bin/env sh -c 'ADMIN_TOKEN="${RTR_ADMIN_TOKEN:-}" exec /usr/bin/python3 /opt/resilient-transit-router/scripts/update_gtfs.py --raw-dir /opt/resilient-transit-router/data/raw --reload-url http://127.0.0.1:8081/admin/reload'
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+ProtectHome=true
 ReadWritePaths=/opt/resilient-transit-router/data/raw

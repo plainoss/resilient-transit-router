@@ -1,15 +1,15 @@
 [Unit]
-Description=Check Resilient Transit Router /api/health and RTRP/GTFS freshness
+Description=Check Resilient Transit Router v2 /readyz (fail loudly on non-200)
 After=rtr-engine.service
 
 [Service]
 Type=oneshot
 User=rtr
 Group=rtr
-ExecStart=/usr/bin/python3 /opt/resilient-transit-router/scripts/check_health.py \
-    --url http://127.0.0.1:8080/api/health \
-    --require-rtrp \
-    --max-rtrp-age 600 \
-    --min-gtfs-days 7 \
-    --min-matched-trips 100
+# Fails non-zero and prints response body to journald on connection errors or any HTTP status != 200.
+# Double %% escapes literal % for systemd specifier expansion.
+ExecStart=/bin/sh -ec 'body=$(/usr/bin/curl -sS --noproxy 127.0.0.1 --max-time 5 -w "\n%%{http_code}" http://127.0.0.1:8080/readyz); code=$(printf "%%s\n" "$body" | tail -n1); if [ "$code" != "200" ]; then printf "rtr-healthcheck: /readyz returned HTTP %%s\n%%s\n" "$code" "$body" >&2; exit 1; fi'
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

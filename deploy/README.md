@@ -1,74 +1,93 @@
-# Production Deployment (GCP `europe-west1` + Cloudflare Edge & Tunnel)
+# Production Deployment — Resilient Transit Router v2
 
-## Phase 1 (Recommended): Single EU VM Behind Cloudflare Tunnel
+Pure safe-Rust v2 (`bins/rtr`, `#![forbid(unsafe_code)]`) replaces the retired legacy `engine/`, Python ML sidecar, and C++23 services (`docs/LEGACY_APPROACHES.md`). Run on a single EU VM (e.g., GCP `europe-west1` `e2-standard-2`/`e2-standard-4` or equivalent `x86_64`/`aarch64` host, ≥ 4 GB RAM for `MemoryMax=3G`) behind Cloudflare Tunnel (`cloudflared`) or Caddy with zero exposed admin ports.
 
-Co-locates the Rust routing engine and the live ML sidecar on one **GCP `europe-west1` (Belgium, `amd64`)** VM — **`e2-standard-2`** (2 non-burstable vCPU / 8 GB RAM / 30 GB `pd-balanced`, ~$57/mo on-demand / ~$37/mo 1-yr CUD; step up to `e2-standard-4` for extra headroom during concurrent queries + inference bursts). **Cloudflare Tunnel (`cloudflared`)** keeps zero inbound ports open, serves static/cached traffic at the edge, and keeps RTRP hot-reloads over `127.0.0.1` in `<10 ms`.
-
-- **Alternatives (same Docker/systemd layout):** Hetzner `CPX32`/`CPX42` (cost-optimized `CX*`/`CAX*` tiers are currently `nicht verfügbar`) or Fly.io `fra`.
-
-## Phase 2 Scale-Out (Future Architecture)
-
-When public read traffic warrants horizontal scaling, keep **1× GCP Writer VM** (`MIG size=1`, periodic `ring_buffer.sqlite` backup to GCS) publishing `live_snapshot.rtrp` (~10 MB) to **GCS (`europe-west1`)** or **Cloudflare R2**, and serve stateless **Cloud Run `europe-west1`** Rust read replicas pulling RTRP snapshots (not yet wired into the engine — Phase 1 runs both on the single VM).
-
-## What to Copy (Exclude Secrets, macOS Binaries & Training Artifacts)
-
-Upload only runtime files (never copy `.env`, `eval_audit.sqlite`, `*/preds`, `snapshots_*`, or **`data/processed/tl2cgen_cache_v5/`**):
-
-> **Important (Linux / `amd64`):** Do **not** copy `data/processed/tl2cgen_cache_v5/` — it contains macOS ARM64 `.dylib` files and machine-local absolute paths in `tl2cgen_manifest.json`. Omit it on Linux and keep **`DISABLE_TL2CGEN=1`** (uses native LightGBM C++ fallback). If you want compiled predictors on Linux later, rebuild `.so` libraries directly on the VM via `pipeline/compile_tl2cgen.py`.
-
-- Code: `Cargo.toml`, `Cargo.lock`, `crates/`, `bins/`, `web-app/dist/` (built with `npm run build`), `pipeline/` (runtime files + `.venv`), `scripts/update_gtfs.py`, `scripts/check_health.py` (legacy `engine/` retired; see [`../docs/LEGACY_APPROACHES.md`](../docs/LEGACY_APPROACHES.md))
-- Static engine data (~21 MB): `data/*.json` (required — 4 `gtfs.rs` loaders silently fall back to empty defaults if missing), `data/processed/delay_model.json`, `data/raw/{fv_free.zip,rv_free.zip}` (do **not** copy `data/raw/realtime-free.pb`; both services share `data/live/realtime-free.pb` via `RT_CACHE_DIR` and `--gtfs-rt`)
-- Minimal `models_v5` runtime bundle (~244 MiB excl. `preds/` and live SQLite):
-  - `data/processed/models_v5/` (excluding `*/preds`)
-  - `data/processed/gnn_cache_v5/scaler_stats.pt`
-  - `data/processed/features_v5/feature_manifest_v5.json`
-  - `data/processed/benchmarks/poc_eb_causal_v5.json`
-  - `data/processed/benchmarks/causal_owner_line.parquet`
-  - `data/processed/benchmarks_v5/seq_gnn_results.json`
-  - `data/processed/corridor_topology.parquet`
-  - `data/processed/db_stations_2026_11.parquet`
-
-## Security & Concurrency Setup
-
-1. Create `/opt/resilient-transit-router/.env` from [`deploy/.env.example`](.env.example), `chmod 0600`, `chown rtr:rtr`.
-2. Set `ADMIN_BIND=127.0.0.1:8081` and a strong `ADMIN_TOKEN=$(openssl rand -hex 32)`.
-   - Public `PORT=8080` does **not** mount `/api/rt/reload_snapshot`, `/api/admin/reload_feeds`, or `/api/rt/load_frame` when `ADMIN_BIND` is set.
-   - `cloudflared` forwards **only** `http://127.0.0.1:8080` (see [`cloudflared-config.yml.example`](cloudflared-config.yml.example)).
-   - Even if `ADMIN_TOKEN` is omitted, admin endpoints reject non-loopback IPs and any request bearing proxy headers (`CF-Connecting-IP`, `CF-Ray`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `True-Client-IP`).
-3. Set `ALLOWED_ORIGINS` explicitly if calling cross-origin.
-4. Keep `DISABLE_TL2CGEN=1` on Linux, and tune `RAYON_NUM_THREADS`, `MAX_CONCURRENT_ROUTES` (default `4`, returns `503` + `Retry-After: 1` when saturated), and sidecar `--threads` to match your VM vCPU count (`2` for `e2-standard-2`, `4` for `e2-standard-4`).
-
-## systemd Installation
+## 1. Build Binaries & Web Assets
 
 ```bash
-sudo cp deploy/systemd/rtr-*.service deploy/systemd/rtr-*.timer /etc/systemd/system/
+# Default monolith build (includes rtr-ml, rtr-archive, rtr-ingest, rtr-routing, rtr-serve)
+CARGO_TARGET_DIR=target-v2 cargo build --release -p rtr --locked
+
+# Companion ops / signing / verification CLI
+CARGO_TARGET_DIR=target-v2 cargo build --release -p rtr-cli --locked
+
+# Slim edge worker (excludes rtr-ml, rtr-archive, arrow, parquet, zstd-sys, eu-xml, openboards)
+CARGO_TARGET_DIR=target-v2 cargo build --release -p rtr --no-default-features --features edge --locked
+
+# Frontend SPA bundle
+(cd web-app && npm ci && npm run build)
+```
+
+For container deployments, [`Dockerfile.rtr`](Dockerfile.rtr) builds static musl `distroless` images for both monolith (default) and slim edge (`--build-arg RTR_FEATURES=edge --build-arg RTR_DEFAULT_FEATURES=false`).
+
+## 2. Configuration & Security
+
+1. Copy [`deploy/.env.example`](.env.example) to `/opt/resilient-transit-router/.env`, `chown rtr:rtr`, `chmod 0600`.
+2. Generate `RTR_ADMIN_TOKEN` with `openssl rand -hex 32`. Keep `ADMIN_BIND=127.0.0.1:8081`; `rtr` **refuses to start** if `ADMIN_BIND` is non-loopback without `RTR_ADMIN_TOKEN`.
+3. Forward **only** `http://127.0.0.1:8080` through `cloudflared` (see [`cloudflared-config.yml.example`](cloudflared-config.yml.example)) or Caddy.
+4. Runtime directories (writable by user `rtr`):
+   - `data/raw/` — `fv_free.zip`, `rv_free.zip`
+   - `data/live/` — `realtime-free.pb`, `audit.jsonl`, `wal/`
+   - `data/archive/` — immutable `zstd` Bronze GTFS-RT archives
+   - `data/models/` — signed `.rtrm` v2 bundle + Ed25519 `.pub` key (**never** deploy secret signing keys to prod)
+   - `data/*.json` — static config JSONs hashed into every `ReplayManifest`
+   - `web-app/dist/` — built SPA bundle
+
+## 3. systemd Installation
+
+```bash
+sudo cp deploy/systemd/rtr-engine.service deploy/systemd/rtr-gtfs-update.service \
+        deploy/systemd/rtr-gtfs-update.timer deploy/systemd/rtr-healthcheck.service \
+        deploy/systemd/rtr-healthcheck.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now rtr-engine.service rtr-sidecar.service rtr-gtfs-update.timer rtr-healthcheck.timer
+sudo systemctl enable --now rtr-engine.service rtr-gtfs-update.timer rtr-healthcheck.timer
 ```
 
-Note: `rtr-sidecar.service` passes `--no-shadow-ab --no-openboards-archive` so production keeps `ring_buffer.sqlite` compact and avoids writing `ob40_*.json.zlib` audit snapshots.
+- `rtr-sidecar.service` is **deprecated** — leave it disabled (`sudo systemctl disable --now rtr-sidecar.service`).
+- `rtr-healthcheck.service` probes `http://127.0.0.1:8080/readyz` every 5 min and fails loudly on any non-200 status.
+- `rtr-gtfs-update.service` conditionally fetches/validates `fv_free.zip` + `rv_free.zip` and triggers `POST http://127.0.0.1:8081/admin/reload` with `Authorization: Bearer $RTR_ADMIN_TOKEN` (rolling back swapped zips on non-2xx).
 
-## Automatic Data Updates
-
-- **Live GTFS-RT (`realtime-free.pb`)**: Engine polls every 120s; sidecar reads the shared `data/live/realtime-free.pb` every cycle.
-- **Live ML RTRP (`live_snapshot.rtrp`)**: Sidecar writes atomically every 180s and calls `POST http://127.0.0.1:8081/api/rt/reload_snapshot` with `Authorization: Bearer $ADMIN_TOKEN`.
-- **Static GTFS (`fv_free.zip`, `rv_free.zip`)**: `rtr-gtfs-update.timer` runs `scripts/update_gtfs.py` every 6h + daily 03:30 Europe/Berlin with conditional GET (`ETag`/`Last-Modified`), `zf.testzip()` CRC/calendar/trip validation, `.prev` rollback, atomic rename, and `POST http://127.0.0.1:8081/api/admin/reload_feeds`. Both Rust (`ArcSwap<StaticFeeds>` + `feeds_generation`) and Python (`GtfsDayCache` inode/size/mtime_ns fingerprint) stay in lockstep automatically.
-
-## Docker Notes
-
-[`Dockerfile.rtr`](Dockerfile.rtr) builds the safe-Rust v2 binary (`bins/rtr`) as either the default `monolith` image or the slim `--build-arg RTR_FEATURES=edge --build-arg RTR_DEFAULT_FEATURES=false` worker. The legacy `deploy/Dockerfile.engine` has been retired — see [`../docs/LEGACY_APPROACHES.md`](../docs/LEGACY_APPROACHES.md) for recovery instructions. (Existing `deploy/systemd/` units remain in place during cutover.)
-
-## One-Time Cleanup for Existing 1.1 GB `ring_buffer.sqlite`
-
-When upgrading an existing DB that accumulated `shadow_openboards_ab` rows (stop the sidecar first):
+## 4. `rtr-cli` Ops Commands
 
 ```bash
-sqlite3 data/live/ring_buffer.sqlite \
-  "DELETE FROM shadow_openboards_ab;
-   DELETE FROM seen_events WHERE hour_epoch < (strftime('%s','now')/3600 - 48);
-   DELETE FROM seen_calib_events WHERE hour_epoch < (strftime('%s','now')/3600 - 48);
-   DELETE FROM seen_eva_tn_events WHERE day_epoch < (strftime('%s','now')/86400 - 3);
-   DELETE FROM pending_calib_preds WHERE created_ts < (strftime('%s','now') - 172800);
-   DELETE FROM ris_rev_history WHERE last_ris_ts < (strftime('%s','now') - 172800);
-   VACUUM;"
+RTR_CLI=./target-v2/release/rtr-cli
+
+# Verify .rtrm v2 integrity (CRC32C, SHA-256, 64B alignment) & Ed25519 signature
+$RTR_CLI rtrm verify --input data/models/model.rtrm --pubkey-file data/models/model.pub
+
+# Scan manifest & attribution strings for leaks and verify CC BY-SA 4.0 / ODbL
+$RTR_CLI rtrm leak-check --input data/models/model.rtrm
+
+# Inspect a saved /api/health snapshot for rt_frozen / forecast_stale
+$RTR_CLI ops feeds-health --snapshot /tmp/health.json
+
+# Validate a ReplayManifest against local feeds, static configs, and .rtrm bundle
+$RTR_CLI replay --manifest /tmp/manifest.json --data-dir data --rtrm-bundle data/models/model.rtrm
+
+# Dump SILVER_SCHEMA & FeatureSchema contract
+$RTR_CLI ops print-schema
 ```
+
+## 5. Prometheus `/metrics` Scrape
+
+Metrics are exposed on the loopback-only `ADMIN_BIND` (`http://127.0.0.1:8081/metrics`, Prometheus text exposition `0.0.4`, bearer-protected when `RTR_ADMIN_TOKEN` is set):
+
+```yaml
+scrape_configs:
+  - job_name: rtr
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8081"]
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/rtr_admin_token
+```
+
+Key gauges/counters: `rtr_ready`, `rtr_route_requests_total`, `rtr_route_rejected_total`, `rtr_route_overloaded_total`, `rtr_active_delayed_trips`, `rtr_rt_last_entity_change_ts`, `rtr_rt_failures_total`, `rtr_forecast_generation`, `rtr_forecast_age_sec`, `rtr_calib_wal_offset`, `rtr_audit_dropped_total`, `rtr_audit_written_total`.
+
+## 6. Hot-Reload, Scale-Out & Rollback
+
+- **Manual static GTFS reload:** `curl -fsS -X POST -H "Authorization: Bearer $RTR_ADMIN_TOKEN" http://127.0.0.1:8081/admin/reload`
+- **Model reload / shadow promote / rollback:** `POST /admin/reload-model`, `POST /admin/shadow-promote`, `POST /admin/shadow-rollback` (loopback `ADMIN_BIND` + Bearer token).
+- **Scale-out split:** run one `--role control` node and stateless `--role edge` workers built with `--no-default-features --features edge`.
+- **Instant rollback:** point `cloudflared`/Caddy back to the previous listener or swap back the previous binary/bundle, restart `rtr-engine.service`, and verify `curl -fsS http://127.0.0.1:8080/readyz`. For full zero-downtime cutover steps and 72h soak gates, see [`../docs/PROD_CUTOVER_RUNBOOK.md`](../docs/PROD_CUTOVER_RUNBOOK.md).

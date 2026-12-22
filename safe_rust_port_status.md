@@ -699,3 +699,29 @@
 - `cargo +stable fmt --all --check` — **PASS**
 - `cargo +stable clippy -p rtr-routing --all-targets --locked --ignore-rust-version -- -D warnings` — **PASS** (`0` warnings)
 - `cargo test -p rtr-routing --locked` — **PASS** (`21` unit + `5` `recall_and_oracle` + `10` `regression_fixtures` = `36` passed, `0` failed, `1` ignored)
+
+---
+
+## Stage 5 — prod-ops-deploy
+
+- **Branch:** `feat/prod-ops-deploy` (from `origin/main` `f3109b4`)
+- **Ownership:** `deploy/`, `crates/rtr-routing/src/raptor.rs` (`SCRATCH_POOL` cap trim only), `docs/PROD_CUTOVER_RUNBOOK.md`, and this section of `safe_rust_port_status.md`. `crates/rtr-serve`, `crates/rtr-ingest`, `bins/rtr`, `Cargo.lock`, and untracked files untouched.
+
+### Changes
+1. **`deploy/systemd/` updated for pure safe-Rust v2 (`bins/rtr`):**
+   - `rtr-engine.service`: switched `ExecStart` to `/opt/resilient-transit-router/target-v2/release/rtr --role monolith` with hardening (`NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, `ProtectHome=true`, `ReadWritePaths=/opt/resilient-transit-router/data/live /opt/resilient-transit-router/data/archive`, `MemoryMax=3G`, `TimeoutStopSec=30`, `Restart=always`, `RestartSec=3`), non-secret defaults for `RTR_BIND`, `ADMIN_BIND`, `RTR_GTFS_DIR`, `RTR_RT_FILE`, `RTR_DATA_DIR`, `RTR_WEB_DIST`, `RTR_AUDIT_JSONL`, `RTR_WAL_DIR`, `RTR_ARCHIVE_DIR`, and `.env` documentation for `RTR_ADMIN_TOKEN`, `RTR_RTRM_BUNDLE`, `RTR_RTRM_PUBKEY`.
+   - `rtr-healthcheck.service`: probes `http://127.0.0.1:8080/readyz` directly via `curl --noproxy 127.0.0.1` and fails non-zero (printing status + response body to stderr) on connection errors or any HTTP status `!= 200` (with systemd `%%` escaping).
+   - `rtr-gtfs-update.service`: updated reload trigger to `POST http://127.0.0.1:8081/admin/reload`, forwarding `RTR_ADMIN_TOKEN` via env as `ADMIN_TOKEN` (never argv) so `scripts/update_gtfs.py` sends `Authorization: Bearer $RTR_ADMIN_TOKEN` and preserves automatic zip rollback on non-2xx.
+   - `rtr-sidecar.service`: marked `# DEPRECATED — DO NOT ENABLE FOR v2` (retired in favor of pure safe-Rust monolith) while documenting the `--role control` / slim `--no-default-features --features edge` split.
+2. **`deploy/.env.example` & `deploy/README.md`:** complete secret-free v2 env template (noting `RTR_ADMIN_TOKEN` required on non-loopback `ADMIN_BIND`), build commands (monolith, `rtr-cli`, slim `edge`), `rtr-cli` ops commands, Prometheus `/metrics` scrape config, systemd install, and rollback.
+3. **`docs/PROD_CUTOVER_RUNBOOK.md`:** concise zero-downtime `:8080` cutover checklist (build, `.rtrm` v2 verify + leak-check, `:8084`/`:8085` side-by-side without `--allow-no-forecast`, `web-app/dist` + `/readyz` + `/metrics`, atomic `cloudflared`/Caddy swap, 72h soak gates, instant rollback, post-cutover cleanup) plus explicit external/operator items (online GH Actions `1.95.0` run, digest-pinned GHCR oracle images, optional Linux `x86_64` AVX-512 `rtr-ml` benchmark).
+4. **`crates/rtr-routing/src/raptor.rs` (`SCRATCH_POOL` cap trim):** changed `max_pooled` from `(2 * rayon::current_num_threads()).clamp(2, 16)` to `rayon::current_num_threads().clamp(1, 8)` (plus matching assertion in `stay_seated_chain_keeps_round_budget_recovery_margin_and_reuses_scratch_pool`), halving warm idle scratch RSS while retaining full 1-scratch-per-thread concurrency for `t=8`.
+
+### Autonomous Engineering Decisions (`prod-ops-deploy`)
+1. **Forwarded `RTR_ADMIN_TOKEN` into `ADMIN_TOKEN` via `env sh -c` in `rtr-gtfs-update.service`.**
+   - *Rationale:* `scripts/update_gtfs.py` (outside ownership) reads `ADMIN_TOKEN` and rolls back swapped GTFS zips if reload returns non-2xx. Passing via environment keeps the token out of `/proc/PID/cmdline` and preserves rollback safety.
+   - *Alternative considered:* Calling `curl -H "Authorization: Bearer ${RTR_ADMIN_TOKEN}"` in `ExecStartPost` — rejected because it leaks the token in process argv and bypasses `update_gtfs.py` zip rollback.
+2. **Kept `deploy/systemd/rtr-sidecar.service` with prominent deprecation header rather than deleting.**
+   - *Rationale:* Preserves clean disable/rollback visibility while documenting the pure safe-Rust monolith replacement and `rtr-edge` split.
+3. **Probed `/readyz` via `curl --noproxy 127.0.0.1` + exact `"200"` check with `%%` systemd escaping.**
+   - *Rationale:* Zero temp files, avoids proxy interception, catches `3xx`/`4xx`/`5xx`, and prints the full `/readyz` JSON payload to `journald` on failure.

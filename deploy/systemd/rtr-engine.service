@@ -1,5 +1,5 @@
 [Unit]
-Description=Resilient Transit Router Rust Engine
+Description=Resilient Transit Router v2 (pure safe-Rust monolith)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,17 +8,29 @@ Type=simple
 User=rtr
 Group=rtr
 WorkingDirectory=/opt/resilient-transit-router
-# Defaults; EnvironmentFile overrides these per systemd.exec(5)
-Environment=RAYON_NUM_THREADS=2
-Environment=MAX_CONCURRENT_ROUTES=4
+# Non-secret defaults; /opt/resilient-transit-router/.env overrides these per systemd.exec(5).
+# Set RTR_ADMIN_TOKEN (required when ADMIN_BIND is non-loopback) and optional model keys
+# (RTR_RTRM_BUNDLE, RTR_RTRM_PUBKEY, RTR_WAL_DIR, RTR_ARCHIVE_DIR) in .env — never inline secrets.
+Environment=RTR_BIND=127.0.0.1:8080
+Environment=ADMIN_BIND=127.0.0.1:8081
+Environment=RTR_GTFS_DIR=/opt/resilient-transit-router/data/raw
+Environment=RTR_RT_FILE=/opt/resilient-transit-router/data/live/realtime-free.pb
+Environment=RTR_DATA_DIR=/opt/resilient-transit-router/data
+Environment=RTR_WEB_DIST=/opt/resilient-transit-router/web-app/dist
+Environment=RTR_AUDIT_JSONL=/opt/resilient-transit-router/data/live/audit.jsonl
+Environment=RTR_WAL_DIR=/opt/resilient-transit-router/data/live/wal
+Environment=RTR_ARCHIVE_DIR=/opt/resilient-transit-router/data/archive
 EnvironmentFile=/opt/resilient-transit-router/.env
-ExecStart=/opt/resilient-transit-router/engine/target/release/resilient-transit-router
+ExecStart=/opt/resilient-transit-router/target-v2/release/rtr --role monolith
 Restart=always
 RestartSec=3
+TimeoutStopSec=30
+MemoryMax=3G
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/resilient-transit-router/data/live /tmp
+ProtectHome=true
+ReadWritePaths=/opt/resilient-transit-router/data/live /opt/resilient-transit-router/data/archive
 
 [Install]
 WantedBy=multi-user.target
