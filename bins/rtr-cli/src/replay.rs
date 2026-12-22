@@ -162,7 +162,7 @@ pub fn build_replay_plan(
         });
     }
 
-    let all_files_verified = file_checks.iter().all(|c| c.ok);
+    let all_files_verified = !file_checks.is_empty() && file_checks.iter().all(|c| c.ok);
 
     Ok(ReplayPlan {
         stamp_sha256,
@@ -372,6 +372,14 @@ mod tests {
         let exec = PlanOnlyExecutor.execute(&p1).unwrap();
         assert!(!exec.executed);
         assert_eq!(exec.stamp_sha256, p1.stamp_sha256);
+    }
+
+    #[test]
+    fn replay_plan_with_no_paths_is_not_vacuously_verified() {
+        let m = fixture_manifest(sha256_hex(b"fv"), sha256_hex(b"tt"));
+        let p = build_replay_plan(&m, None, None, None).unwrap();
+        assert!(p.file_checks.is_empty());
+        assert!(!p.all_files_verified);
     }
 
     #[test]

@@ -34,7 +34,8 @@ jobs:
         run: cargo check -p rtr --no-default-features --features edge --locked
       - name: Ensure zstd-sys is excluded from edge dependency tree
         run: |
-          if cargo tree -p rtr --no-default-features --features edge -i zstd-sys 2>/dev/null | grep -q "zstd-sys"; then
+          tree_out="$(cargo tree -p rtr --no-default-features --features edge --locked -e normal --prefix none)"
+          if printf '%s\n' "$tree_out" | awk '{print $1}' | grep -qx 'zstd-sys'; then
             echo "ERROR: zstd-sys leaked into edge build!"
             exit 1
           fi

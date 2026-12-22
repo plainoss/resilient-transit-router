@@ -117,12 +117,23 @@ pub fn check_health_snapshot(
     }
 
     let mut any_frozen = matches!(input.core.degraded_reason, DegradedReason::RtFrozen);
+    let mut any_future_skew = false;
+    let no_feeds = input.core.feeds.is_empty();
+    if no_feeds {
+        flags.push("no_feeds".into());
+    }
     let mut feed_reports = Vec::with_capacity(input.core.feeds.len());
     for f in &input.core.feeds {
+        let future_skew = f.last_fetched_ts.get() > ref_now;
+        if future_skew {
+            any_future_skew = true;
+            flags.push(format!("future_skew:{}", f.feed_id.as_str()));
+        }
         let fetch_age = ref_now.saturating_sub(f.last_fetched_ts.get());
         let change_age = ref_now.saturating_sub(f.last_entity_change_ts.get());
-        let rt_frozen =
-            fetch_age <= thresholds.fetch_fresh_sec && change_age > thresholds.rt_freeze_sec;
+        let rt_frozen = !future_skew
+            && fetch_age <= thresholds.fetch_fresh_sec
+            && change_age > thresholds.rt_freeze_sec;
         if rt_frozen {
             any_frozen = true;
             flags.push(format!("rt_frozen:{}", f.feed_id.as_str()));
@@ -139,7 +150,8 @@ pub fn check_health_snapshot(
         flags.push("rt_frozen".into());
     }
 
-    let healthy = input.core.is_ready() && !forecast_stale && !any_frozen;
+    let healthy =
+        input.core.is_ready() && !no_feeds && !any_future_skew && !forecast_stale && !any_frozen;
 
     HealthReport {
         healthy,
@@ -286,6 +298,45 @@ mod tests {
         let rep_ok = check_health_snapshot(&ok_snap, HealthThresholds::default());
         assert!(rep_ok.healthy);
         assert!(!rep_ok.forecast_stale);
+    }
+
+    #[test]
+    fn flags_empty_feeds_and_future_skewed_fetch_ts() {
+        let now = 1_766_000_000i64;
+        let empty = HealthSnapshotInput {
+            core: HealthSnapshot {
+                active_delayed_trips: 0,
+                cumulative_delayed_today: 0,
+                degraded_reason: DegradedReason::None,
+                feeds: vec![],
+            },
+            now_ts: Some(now),
+            forecast_ts: Some(now),
+            forecast_age_sec: None,
+        };
+        let rep_empty = check_health_snapshot(&empty, HealthThresholds::default());
+        assert!(!rep_empty.healthy);
+        assert!(rep_empty.flags.contains(&"no_feeds".to_string()));
+
+        let skewed = HealthSnapshotInput {
+            core: HealthSnapshot {
+                active_delayed_trips: 0,
+                cumulative_delayed_today: 0,
+                degraded_reason: DegradedReason::None,
+                feeds: vec![FeedHealth {
+                    feed_id: FeedId::new("de_fv").unwrap(),
+                    last_fetched_ts: EpochSec::new(now + 300),
+                    last_entity_change_ts: EpochSec::new(now + 300),
+                    entity_count: 10,
+                }],
+            },
+            now_ts: Some(now),
+            forecast_ts: Some(now),
+            forecast_age_sec: None,
+        };
+        let rep_skew = check_health_snapshot(&skewed, HealthThresholds::default());
+        assert!(!rep_skew.healthy);
+        assert!(rep_skew.flags.contains(&"future_skew:de_fv".to_string()));
     }
 
     #[test]

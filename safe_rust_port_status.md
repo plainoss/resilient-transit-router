@@ -487,3 +487,43 @@
 - `cargo test --workspace --locked` — `151` passed + `2` doc-tests (`153` total), `0` failed, `4` ignored (`rtr_archive: 2`, `rtr_cli: 24`, `rtr_core: 29`, `rtr_ingest: 10+6`, `rtr_ml: 11+3`, `rtr_routing: 11+5+9`, `rtr_serve: 0+9+20`, `rtr_timetable: 12`, doc-tests: `2`)
 - `cargo check -p rtr --no-default-features --features edge --locked` — passed
 - `cargo tree -p rtr --no-default-features --features edge -i zstd-sys --locked` — empty (`did not match any packages`)
+
+## Stage 3.3 — audit-fix-ml-cli-infra
+
+- **Branch:** `feat/audit-fix-ml-cli-infra` (from `origin/main` `86c7e04`)
+- **Ownership:** `crates/rtr-ml/`, `crates/rtr-archive/`, `bins/rtr-cli/`, `.github/workflows/ci.yml`, `scripts/rtr_shadow_verify.py`, `pipeline/rtrm_v2/verify_parity.py`, and this section of `safe_rust_port_status.md`. `rtr-core`, `rtr-timetable`, `rtr-ingest`, `rtr-routing`, `rtr-serve`, `bins/rtr`, `rust-toolchain.toml`, `engine/`, and `services/` untouched.
+
+### Audit Subagent 3 Fixes Landed (18/18)
+**HIGH**
+1. `bins/rtr-cli/src/sqlite.rs`: `assemble_overflow_payload` rejects `total_len > self.header.file_len` and caps initial `Vec::with_capacity` to `local.len().saturating_add(max_chunk.saturating_mul(4)).min(total_len)` (stops untrusted 64 MiB prealloc OOM).
+2. `crates/rtr-archive/src/lib.rs`: `ZstdNdjsonCodec::decode` caps `Vec::with_capacity` to `hdr.row_count.min(raw.len() / 64 + 1)`.
+3. `bins/rtr-cli/src/rtrm.rs`: `leak_check_bytes` parses manifest JSON as `serde_json::Value` and recursively scans every decoded object key and string value (closing JSON-escape bypasses like `\/Users\/`, `\u002fhome`, `commercial\u005fgated`) while redacting leaked keys from nested `location` strings.
+4. `bins/rtr-cli/src/util.rs` + `rtrm.rs`: Added `write_secret_file` using `OpenOptionsExt::mode(0o600)` + `create_new(true)` on a PID/nonce sibling temp path before writing any secret bytes; removed post-rename `let _ = set_permissions`.
+
+**MEDIUM**
+5. `crates/rtr-ml/src/engine.rs`: Upgraded `LatestWinsTrigger` `requested_gen` and `in_flight` ops in `request`/`complete` to `Ordering::SeqCst` (fixes Dekker Store-Load lost-wakeup race); added 4-thread stress test.
+6. `.github/workflows/ci.yml`: Removed `2>/dev/null` from edge `zstd-sys` guard, captured `cargo tree -p rtr --no-default-features --features edge --locked -e normal --prefix none`, and matched exact crate name via `awk '{print $1}' | grep -qx 'zstd-sys'` (so `cargo tree` failures abort CI and `zstd-sys vX.Y.Z` lines match accurately).
+7. `crates/rtr-ml/src/engine.rs`: Switched `validate_inputs` to `checked_mul`, validated `prior_vec` length whenever `is_some()` (even when `!s.use_prior`), and validated `edge_src`/`edge_dst`/`trip_node_idx` bounds before tiled execution.
+8. `crates/rtr-ml/src/engine.rs`: Preserved `NaN` in `moln_mean_f64`, `moln_cdf_f64`, and `moln_quantile_f64` (avoiding `NaN.max(1e-6)` / `NaN.clamp(0.0, 1.0)` swallowing).
+9. `bins/rtr-cli/src/rtrm.rs`: Enforced `manifest_len % RTRM_ALIGNMENT == 0` in `parse_bundle`/`sign_bundle_bytes` and duplicate-name + sorted-span overlap checks in `validate_sections`.
+10. `crates/rtr-ml/src/wal.rs`: Rejected out-of-order old hours before opening/writing any segment when `buckets.len() >= retention_hours && hr < buckets[0].hour_epoch` (no write-then-unlink).
+
+**LOW**
+11. `bins/rtr-cli/src/sqlite.rs`: Added `strip_sql_comments_and_literals` and identifier-token matching for `WITHOUT ROWID`, `PRIMARY KEY`, and `DESC`.
+12. `crates/rtr-ml/src/simd.rs` + `engine.rs`: Handled `-inf`/`+inf` in `fast_silu`, initialized attention `mx` to `f32::NEG_INFINITY`, and guarded non-finite `n2` in factor norm clamping (max-abs rescaling on finite `f32` overflow, `NaN` preserved, `0.0` on literal `±inf`).
+13. `crates/rtr-ml/src/container.rs`: Enforced `payload_len % RTRM_ALIGNMENT == 0` in `load_rtrm_v2_timed` (verified `export_rtrm_v2.py` and `pack_rtrm_v2` always pad payloads to 64 B).
+14. `crates/rtr-archive/src/lib.rs` + `bins/rtr-cli/src/util.rs`: Allowlisted `fmt` chars in `write_bronze_inner` (`[A-Za-z0-9_-]{1,16}` after stripping leading `.`) and switched temp paths to PID/nonce-qualified `create_new(true)` with cleanup on error.
+15. `bins/rtr-cli/src/ops.rs` + `replay.rs`: Flagged `no_feeds` and `future_skew:<feed_id>` (`last_fetched_ts > ref_now`) as unhealthy in `ops.rs`; required `!file_checks.is_empty()` for `all_files_verified` in `replay.rs`.
+16. `bins/rtr-cli/src/eval.rs`: Guarded `!crps.is_finite()` in `crps_student_t` instead of clamping via `.max(0.0)`.
+17. `scripts/rtr_shadow_verify.py`: Added `_NoRedirectHandler` to disable HTTP 3xx redirects (preventing redirects to `:8080`/`:8082`/`:8090`) and normalized `None`/numeric/string tuple elements before sorting.
+18. `pipeline/rtrm_v2/verify_parity.py`: Created `ephemeral.seed` via `os.open(..., os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)`.
+
+### Autonomous Engineering Decisions (`audit-fix-ml-cli-infra`)
+1. **`HourlyWal::append` returns `Err(MlError::Wal(_))` on out-of-order expired hours instead of silently skipping.**
+   - *Rationale:* Explicit failure prevents callers from receiving a misleading offset for a discarded record while still guaranteeing no segment file is created or unlinked.
+2. **`cargo tree --prefix none` matched via `awk '{print $1}' | grep -qx 'zstd-sys'`.**
+   - *Rationale:* `cargo tree --prefix none` prints `<crate> v<version>`, so bare `grep -qx 'zstd-sys'` would miss `zstd-sys v2.x`; matching the first whitespace field is exact and avoids substring false positives.
+3. **Max-abs rescaling fallback for `f32` overflow in factor norm clamping (`engine.rs`).**
+   - *Rationale:* Preserves exact unit-ball direction for large finite factor outputs while preserving `NaN` and returning finite `0.0` on literal `±inf`.
+4. **Enforced `payload_len % RTRM_ALIGNMENT == 0` in `rtr-ml::container::load_rtrm_v2_timed`.**
+   - *Rationale:* Both `pipeline/rtrm_v2/export_rtrm_v2.py` and `rtr-ml::container::pack_rtrm_v2` always pad payloads to 64 B; left `rtr-cli::rtrm::pack_bundle` unpadded to preserve its existing arbitrary-payload API.

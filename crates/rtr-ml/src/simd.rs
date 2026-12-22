@@ -45,7 +45,11 @@ pub fn fast_expf(x: f32) -> f32 {
 
 #[inline]
 pub fn fast_silu(x: f32) -> f32 {
-    x / (1.0 + fast_expf(-x))
+    if x.is_infinite() {
+        if x.is_sign_negative() { 0.0 } else { x }
+    } else {
+        x / (1.0 + fast_expf(-x))
+    }
 }
 
 #[inline]
@@ -204,6 +208,8 @@ mod tests {
         assert_eq!(clamp_nan_safe(-5.0, -2.0, 3.0), -2.0);
         assert_eq!(clamp_nan_safe(5.0, -2.0, 3.0), 3.0);
         assert_eq!(clamp_nan_safe(1.5, -2.0, 3.0), 1.5);
+        assert_eq!(fast_silu(f32::NEG_INFINITY), 0.0);
+        assert_eq!(fast_silu(f32::INFINITY), f32::INFINITY);
     }
 
     #[test]

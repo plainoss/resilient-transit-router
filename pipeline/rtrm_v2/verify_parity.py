@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
 import struct
 import sys
@@ -90,7 +91,9 @@ def main(argv: list[str] | None = None) -> int:
     pub_path = args.out_dir / "ephemeral.pub"
     if not key_path.exists():
         seed = secrets.token_bytes(32)
-        key_path.write_text(seed.hex(), encoding="utf-8")
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as kf:
+            kf.write(seed.hex())
         pub_path.write_text(ed25519_pubkey(seed).hex(), encoding="utf-8")
 
     tag_dir = args.stage2_dir / args.tag

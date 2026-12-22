@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -31,9 +32,21 @@ def _check_non_live_url(base_url: str) -> None:
         )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"REFUSED redirect ({code}) to {newurl}",
+            headers,
+            fp,
+        )
+
+
 def _fetch_json(url: str, timeout_sec: float) -> Any:
+    opener = urllib.request.build_opener(_NoRedirectHandler)
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+    with opener.open(req, timeout=timeout_sec) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -42,9 +55,16 @@ def _compare_response(recorded: dict[str, Any], candidate: dict[str, Any], tol: 
     rec_itins = recorded.get("itineraries", [])
     cand_itins = candidate.get("itineraries", [])
 
+    def _norm(val: Any) -> tuple[int, float, str]:
+        if val is None:
+            return (0, 0.0, "")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return (1, float(val), "")
+        return (2, 0.0, str(val))
+
     def key_fn(it: dict[str, Any]) -> tuple[Any, ...]:
         legs = [
-            (lg.get("trip_id"), lg.get("mode"), lg.get("dep_min"))
+            (_norm(lg.get("trip_id")), _norm(lg.get("mode")), _norm(lg.get("dep_min")))
             for lg in it.get("legs", [])
             if lg.get("mode") not in {"WALK", "FOOTPATH"}
         ]

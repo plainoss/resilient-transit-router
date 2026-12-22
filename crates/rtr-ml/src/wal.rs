@@ -174,6 +174,18 @@ impl HourlyWal {
         let _witness = record.verify_causal(clock)?;
         let hr = record.hour_epoch;
 
+        let is_new_hour = !self.buckets.iter().any(|b| b.hour_epoch == hr);
+        if is_new_hour
+            && self.buckets.len() >= self.retention_hours
+            && let Some(oldest) = self.buckets.front()
+            && hr < oldest.hour_epoch
+        {
+            return Err(MlError::Wal(format!(
+                "out-of-order WAL hour {hr} is older than retained minimum {}",
+                oldest.hour_epoch
+            )));
+        }
+
         let need_open = self.active_hour != Some(hr) || self.active_file.is_none();
         if need_open {
             let path = segment_path(&self.dir, hr);
@@ -506,6 +518,24 @@ mod tests {
         assert_eq!(wal.bucket_count(), 3);
         assert!(!wal.segment_path_for_hour(190).exists());
         assert!(!wal.segment_path_for_hour(191).exists());
+        assert!(wal.segment_path_for_hour(192).exists());
+        assert!(wal.segment_path_for_hour(193).exists());
+        assert!(wal.segment_path_for_hour(194).exists());
+    }
+
+    #[test]
+    fn wal_rejects_out_of_order_old_hour_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FixedClock::new(EpochSec::new(200 * 3600 + 2000));
+        let (mut wal, _) = HourlyWal::open(dir.path(), 3).unwrap();
+        for hr in [192, 193, 194] {
+            wal.append(&make_record(hr, 0, 1.0, &clock), &clock)
+                .unwrap();
+        }
+        let old = make_record(190, 0, 9.0, &clock);
+        assert!(wal.append(&old, &clock).is_err());
+        assert!(!wal.segment_path_for_hour(190).exists());
+        assert_eq!(wal.bucket_count(), 3);
         assert!(wal.segment_path_for_hour(192).exists());
         assert!(wal.segment_path_for_hour(193).exists());
         assert!(wal.segment_path_for_hour(194).exists());

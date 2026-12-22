@@ -1,29 +1,73 @@
 //! Small shared helpers: file IO with path-tagged errors, hashing, hex checks.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{CliError, CliResult};
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Reads a whole file, tagging errors with the path.
 pub fn read_file(path: &Path) -> CliResult<Vec<u8>> {
     std::fs::read(path).map_err(|e| CliError::io(path, e))
 }
 
-/// Writes a whole file atomically-ish (write to `<path>.tmp`, then rename).
-pub fn write_file(path: &Path, data: &[u8]) -> CliResult<()> {
+fn temp_sibling_path(path: &Path, nonce: u64) -> PathBuf {
     let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp_name);
-    {
-        let mut f = File::create(&tmp).map_err(|e| CliError::io(&tmp, e))?;
-        f.write_all(data).map_err(|e| CliError::io(&tmp, e))?;
-        f.sync_all().map_err(|e| CliError::io(&tmp, e))?;
+    tmp_name.push(format!(".tmp.{}.{nonce}", std::process::id()));
+    PathBuf::from(tmp_name)
+}
+
+fn write_file_inner(path: &Path, data: &[u8], secret_mode: bool) -> CliResult<()> {
+    let (tmp, mut f) = {
+        let mut attempt = 0u32;
+        loop {
+            let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let candidate = temp_sibling_path(path, nonce);
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if secret_mode {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(CliError::io(&candidate, e)),
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let _ = secret_mode;
+
+    if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CliError::io(&tmp, e));
     }
-    std::fs::rename(&tmp, path).map_err(|e| CliError::io(path, e))
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CliError::io(path, e));
+    }
+    Ok(())
+}
+
+/// Writes a whole file atomically via a unique PID/nonce sibling temp file, then renames.
+pub fn write_file(path: &Path, data: &[u8]) -> CliResult<()> {
+    write_file_inner(path, data, false)
+}
+
+/// Writes a secret file atomically with mode `0o600` set on creation before any bytes are written.
+pub fn write_secret_file(path: &Path, data: &[u8]) -> CliResult<()> {
+    write_file_inner(path, data, true)
 }
 
 /// Streams a file through SHA-256 and returns the lowercase hex digest.
@@ -107,5 +151,17 @@ mod tests {
             sha256_file_hex(&p).unwrap(),
             rtr_core::sha256_hex(b"hello world")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_file_sets_mode_0600_on_create() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = testutil::TempDir::new("secret-mode");
+        let p = dir.path().join("secret.key");
+        write_secret_file(&p, b"top-secret-seed-bytes").unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600, got {mode:#o}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"top-secret-seed-bytes");
     }
 }
