@@ -183,6 +183,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         let anchor_level = self.stop_level(anchor.0);
         let anchor_edges = self.timetable.inter_level_from(anchor);
         let mut out = Vec::new();
+        let mut idx_by_stop: HashMap<u32, usize> = HashMap::new();
         for s in self.timetable.cluster_served_stops(cidx) {
             let level = self.stop_level(s.0);
             let step_free = true;
@@ -203,12 +204,51 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                     (0u32, step_free)
                 }
             };
+            idx_by_stop.insert(s.0, out.len());
             out.push(ClusterAccess {
                 stop: s.0,
                 access_sec,
                 level,
                 step_free: sf,
             });
+        }
+        // Include direct InterLevel neighbor stops (e.g. Stuttgart Hbf (tief) 1uod <-> 1rk4)
+        // with their exact unscaled walk_sec, taking min if already present so existing
+        // same-cluster / same-level access_sec = 0 invariants stay unchanged.
+        let mut upsert = |to: StopIdx, walk_sec: u32, step_free: bool| {
+            let has_routes = !self.timetable.routes_at_stop(to).is_empty()
+                || self.extra_stop_routes.contains_key(&to.0);
+            if !has_routes {
+                return;
+            }
+            if let Some(&pos) = idx_by_stop.get(&to.0) {
+                if let Some(existing) = out.get_mut(pos) {
+                    if walk_sec < existing.access_sec {
+                        existing.access_sec = walk_sec;
+                        existing.step_free = step_free;
+                    } else if walk_sec == existing.access_sec {
+                        existing.step_free = existing.step_free || step_free;
+                    }
+                }
+            } else {
+                idx_by_stop.insert(to.0, out.len());
+                out.push(ClusterAccess {
+                    stop: to.0,
+                    access_sec: walk_sec,
+                    level: self.stop_level(to.0),
+                    step_free,
+                });
+            }
+        };
+        for &src in &cl.members {
+            for edge in self.timetable.inter_level_from(src) {
+                upsert(edge.to, edge.walk_sec, edge.step_free);
+            }
+            for fp in self.timetable.footpaths_from(src) {
+                if matches!(fp.kind, rtr_timetable::FootpathKind::InterLevel) {
+                    upsert(fp.to, fp.walk_sec, fp.step_free);
+                }
+            }
         }
         out
     }
@@ -734,5 +774,206 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         if let Some(extra) = self.extra_stop_routes.get(&stop) {
             out.extend_from_slice(extra);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use rtr_core::{OpenLicense, RouteId, SchedEpoch, TripId, TzId};
+    use rtr_timetable::{
+        LocationKind, RawInterLevelEdge, RawLine, RawStop, RawTransfer, RawTrip, StopTime,
+        TimetableBuilder, TransferPolicy,
+    };
+
+    #[test]
+    fn cluster_access_keeps_same_level_zero_and_takes_min_inter_level() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBySa4,
+                Some("v1".to_string()),
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+
+        // Cluster A: anchor (Surface, unserved Station) + plat_a (Surface, served) + plat_tief (Tief, served)
+        let a_parent = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("a_parent").unwrap(),
+                name: "Hub A".to_string(),
+                lat: 48.7834,
+                lon: 9.1802,
+                kind: LocationKind::Station,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let a_surf = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("a_surf").unwrap(),
+                name: "Hub A Gl.1".to_string(),
+                lat: 48.7834,
+                lon: 9.1802,
+                kind: LocationKind::Platform,
+                parent_id: Some(StopId::new("a_parent").unwrap()),
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("1".to_string()),
+                global_ref: None,
+            })
+            .unwrap();
+        let a_tief = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("a_tief").unwrap(),
+                name: "Hub A (tief) Gl.101".to_string(),
+                lat: 48.7834,
+                lon: 9.1802,
+                kind: LocationKind::Platform,
+                parent_id: Some(StopId::new("a_parent").unwrap()),
+                tz: tz.clone(),
+                level: LevelTag::Tief,
+                platform_code: Some("101".to_string()),
+                global_ref: None,
+            })
+            .unwrap();
+        // Separate cluster B connected via two explicit InterLevel edges (280s from parent, 195s from a_tief).
+        let b_surf = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("b_surf").unwrap(),
+                name: "Hub B".to_string(),
+                lat: 48.7900,
+                lon: 9.1900,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("10".to_string()),
+                global_ref: None,
+            })
+            .unwrap();
+        // Separate cluster C connected ONLY via a GTFS transfer (NOT InterLevel) — must NOT be added.
+        let c_surf = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("c_surf").unwrap(),
+                name: "Hub C".to_string(),
+                lat: 48.7950,
+                lon: 9.1950,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("2".to_string()),
+                global_ref: None,
+            })
+            .unwrap();
+
+        b.add_inter_level_edge(RawInterLevelEdge {
+            from: a_parent,
+            to: a_tief,
+            walk_sec: 360,
+            step_free: false,
+        });
+        b.add_inter_level_edge(RawInterLevelEdge {
+            from: a_surf,
+            to: a_tief,
+            walk_sec: 210,
+            step_free: true,
+        });
+        b.add_inter_level_edge(RawInterLevelEdge {
+            from: a_parent,
+            to: b_surf,
+            walk_sec: 280,
+            step_free: false,
+        });
+        b.add_inter_level_edge(RawInterLevelEdge {
+            from: a_tief,
+            to: b_surf,
+            walk_sec: 195,
+            step_free: true,
+        });
+        b.add_transfer(RawTransfer {
+            from: a_surf,
+            to: c_surf,
+            min_transfer_sec: 150,
+        });
+
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("l1").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: None,
+                short_name: "RE1".to_string(),
+                long_name: "RE1".to_string(),
+                route_type: 106,
+                service_class: "RE".to_string(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let st = |s: i64, seq: u32| StopTime {
+            arr: SchedEpoch::from_utc(1_766_397_600 + s),
+            dep: SchedEpoch::from_utc(1_766_397_600 + s),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t1").unwrap(),
+            service_date: date,
+            short_name: "RE1".to_string(),
+            headsign: "Hub C".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (a_surf, st(0, 1)),
+                (a_tief, st(300, 2)),
+                (b_surf, st(600, 3)),
+                (c_surf, st(900, 4)),
+            ],
+        });
+
+        let tt = b.build().unwrap();
+        let rt = RtOverlay::empty();
+        let view = TimetableRtView::new(&tt, &rt);
+
+        let a_surf_idx = tt.stop_idx_str("a_surf").unwrap();
+        let a_tief_idx = tt.stop_idx_str("a_tief").unwrap();
+        let b_surf_idx = tt.stop_idx_str("b_surf").unwrap();
+        let c_surf_idx = tt.stop_idx_str("c_surf").unwrap();
+        let cluster_a = tt.cluster_id_of(a_surf_idx).unwrap();
+        let access = view.cluster_access_stops(cluster_a);
+
+        // Same-level member stays 0 s.
+        let ea_surf = access.iter().find(|a| a.stop == a_surf_idx.0).unwrap();
+        assert_eq!(ea_surf.access_sec, 0);
+
+        // Different-level member takes min(360, 210) = 210 s and step_free = true.
+        let ea_tief = access.iter().find(|a| a.stop == a_tief_idx.0).unwrap();
+        assert_eq!(ea_tief.access_sec, 210);
+        assert!(ea_tief.step_free);
+
+        // Direct InterLevel cross-cluster neighbor takes min(280, 195) = 195 s and step_free = true.
+        let eb = access.iter().find(|a| a.stop == b_surf_idx.0).unwrap();
+        assert_eq!(eb.access_sec, 195);
+        assert!(eb.step_free);
+
+        // Non-InterLevel GTFS transfer neighbor must NOT be added.
+        assert!(access.iter().all(|a| a.stop != c_surf_idx.0));
     }
 }

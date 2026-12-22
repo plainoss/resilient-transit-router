@@ -252,6 +252,7 @@ impl FastLabel {
 fn build_stop_cluster_map<T: TimetableView>(
     view: &T,
     origin_cluster_id: &rtr_core::ClusterId,
+    origin_access: &[ClusterAccess],
 ) -> (Vec<u32>, u32) {
     let n_stops = view.n_stops();
     let mut map: HashMap<&rtr_core::ClusterId, u32> = HashMap::new();
@@ -263,6 +264,14 @@ fn build_stop_cluster_map<T: TimetableView>(
         next_id = next_id.saturating_add(1);
         id
     };
+    // Alias clusters of direct origin-access stops (e.g. Stuttgart Hbf (tief) 1uod <-> 1rk4
+    // via InterLevel) to `origin_id` so Round 2+ cannot emit U-turns back into a stop
+    // already reachable before Round 1 (e.g. S1 -> Bad Cannstatt -> MEX 12 -> 1rk4 -> ICE 11).
+    for oa in origin_access {
+        if let Some(cid) = view.cluster_of_stop(oa.stop) {
+            map.insert(cid, origin_id);
+        }
+    }
     for (s, slot) in out.iter_mut().enumerate() {
         if let Some(cid) = view.cluster_of_stop(s as u32) {
             let id = *map.entry(cid).or_insert_with(|| {
@@ -2155,7 +2164,7 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
     }
 
     // Run with `max_transfers == 0` check: origin_cluster == dest_cluster safety.
-    let (stop_clusters, origin_cluster) = build_stop_cluster_map(view, &req.origin);
+    let (stop_clusters, origin_cluster) = build_stop_cluster_map(view, &req.origin, &origin_access);
 
     // Run RT and static fallback Round 1 (each shared across all K-sweep profiles),
     // then run the `2 * scales.len()` independent K-sweep passes in parallel with rayon.
@@ -2507,7 +2516,7 @@ mod tests {
         );
         let _ = (t3_loop, t3_ok);
 
-        let (stop_clusters, origin_cluster) = build_stop_cluster_map(&tt, &c_o);
+        let (stop_clusters, origin_cluster) = build_stop_cluster_map(&tt, &c_o, &[]);
         let cluster_b = stop_cluster_of(&stop_clusters, s_b);
         let cluster_c = stop_cluster_of(&stop_clusters, s_c);
         let cluster_d = stop_cluster_of(&stop_clusters, s_d);

@@ -673,3 +673,29 @@
 - `cargo tree -p rtr --no-default-features --features edge --locked -e normal --prefix none` exact `zstd-sys` guard — **PASS** (`OK: zstd-sys absent from edge tree`)
 - `yaml.safe_load('.github/workflows/ci.yml')` — **PASS** (`['rust-v2', 'web-app', 'python']`)
 - Hygiene: `0` `/Users/` paths added; untracked runtime/report files confirmed intact on disk.
+
+---
+
+## Stage 3.5b — tief-origin
+
+- **Branch:** `feat/s3-tief-origin` (rebased onto `origin/main` `2f90d17`)
+- **Ownership / Files Changed:** `crates/rtr-routing/src/rtr_timetable_adapter.rs`, `crates/rtr-routing/src/raptor.rs` (minimal `origin_access` cluster aliasing in `build_stop_cluster_map`), `crates/rtr-routing/tests/regression_fixtures.rs`, and this section of `safe_rust_port_status.md`.
+
+### Changes
+1. **`crates/rtr-routing/src/rtr_timetable_adapter.rs::cluster_access_stops`:**
+   - Preserves existing `cluster_served_stops(cidx)` output and `SameCluster` / same-level `access_sec = 0` invariant unchanged.
+   - Scans every cluster member (`cl.members`, including unserved parent stations) for direct `inter_level_from(src)` edges and `footpaths_from(src)` edges with `FootpathKind::InterLevel` (ignoring non-`InterLevel` transfers/closures/proximity edges).
+   - Filters targets to served stops (`!routes_at_stop(to).is_empty() || extra_stop_routes.contains_key(&to.0)`), inserts them with their exact unscaled `walk_sec` (and `step_free`), and takes `min` (tie-breaking `step_free |= edge.step_free`) if a stop is already present.
+   - Enables both *originating* and *terminating* queries at `Stuttgart Hbf (tief)` (`e1:1uod`) to step upstairs to `Stuttgart Hbf` (`1rk4`, unscaled `279 s`) before Round 1 / after the final leg without shifting `dep_min`/`arr_min` or scaling `access_sec` under `WalkPace`.
+2. **`crates/rtr-routing/src/raptor.rs::build_stop_cluster_map`:**
+   - Aliases clusters of direct `origin_access` stops (e.g. `e1:1rk4` when originating at `e1:1uod`) to `origin_id` (`+5` lines + call site update + 1 unit-test arg).
+   - *Rationale:* Without this alias, `fixture9` confirmed `route_query` still emitted `["S1", "MEX 12", "ICE 11"]` alongside direct `["ICE 11"]` because `e1:1rk4 != e1:1uod` and profile dominance (`slack_sec = 45 min`) does not prune equal-arrival higher-transfer detours.
+   - Keeps `e1:1uod` and `e1:1rk4` distinct for all queries where neither is the origin (preserving intermediate inter-level transfers as in `fixture8`) and keeps `!is_dest` guards intact so direct trips `1uod -> 1rk4` still work.
+3. **Tests added:**
+   - `rtr_timetable_adapter::tests::cluster_access_keeps_same_level_zero_and_takes_min_inter_level`: verifies same-level `access_sec = 0` invariant, `min` selection across `inter_level_from` edges (`210 < 360`, `195 < 280`), `step_free` tie-breaking, and exclusion of non-`InterLevel` `GtfsTransfer` neighbors.
+   - `regression_fixtures::fixture9_stuttgart_tief_origin_steps_up_inter_level_to_ice11_without_uturn`: exact `1rk4`/`1uod` coords (`262.6 m`), asserts distinct clusters, `cluster_access_stops(e1:1uod)` yields `1uod` (`0 s`, `Tief`) and `1rk4` (`279 s`, `Surface`, `step_free`), `WalkPace::Relaxed5` query from `e1:1uod` -> `aug1` boards `ICE 11` directly at `1rk4` (`origin_access_sec == 279`, `dep_min == 10:50`, `arr_min == 12:25`, `transfers == 0`) with zero `S1 -> MEX 12 -> ICE 11` U-turn; reverse query `aug1` -> `e1:1uod` arrives at `1rk4` with unscaled `dest_access_sec == 279` and exact `dep_min`/`arr_min`.
+
+### Verification (`CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2`)
+- `cargo +stable fmt --all --check` — **PASS**
+- `cargo +stable clippy -p rtr-routing --all-targets --locked --ignore-rust-version -- -D warnings` — **PASS** (`0` warnings)
+- `cargo test -p rtr-routing --locked` — **PASS** (`21` unit + `5` `recall_and_oracle` + `10` `regression_fixtures` = `36` passed, `0` failed, `1` ignored)

@@ -1650,3 +1650,395 @@ fn fixture8_no_hub_uturn_loop_preserves_inter_level_and_stay_seated() {
         "stay-seated block_id continuation at WUE must be preserved"
     );
 }
+
+#[test]
+fn fixture9_stuttgart_tief_origin_steps_up_inter_level_to_ice11_without_uturn() {
+    use chrono::NaiveDate;
+    use rtr_core::{OpenLicense, RouteId, TripId, TzId};
+    use rtr_routing::TimetableView;
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, RtOverlay, StopTime, TimetableBuilder,
+        TransferPolicy,
+    };
+
+    // Exact Stuttgart Hbf (1rk4) and Stuttgart Hbf (tief) (1uod) coordinates (262.6 m apart):
+    // TimetableBuilder keeps them in distinct clusters (<= 150 m clique) and infers
+    // bidirectional InterLevel edges with walk_sec = max(180, ceil(262.6 / 1.2) + 60) = 279 s.
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let fv = b
+        .add_feed(
+            FeedId::new("fv_free").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "fv".to_string(),
+        )
+        .unwrap();
+    let rv = b
+        .add_feed(
+            FeedId::new("rv_free").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "rv".to_string(),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+
+    let s_oben = b
+        .add_stop(RawStop {
+            feed: fv,
+            id: StopId::new("1rk4").unwrap(),
+            name: "Stuttgart Hbf".to_string(),
+            lat: 48.78473,
+            lon: 9.183172,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: Some("10".to_string()),
+            global_ref: None,
+        })
+        .unwrap();
+    let s_tief = b
+        .add_stop(RawStop {
+            feed: rv,
+            id: StopId::new("1uod").unwrap(),
+            name: "Stuttgart Hbf (tief)".to_string(),
+            lat: 48.783386,
+            lon: 9.180225,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface, // empty level_id; builder infers LevelTag::Tief
+            platform_code: Some("101".to_string()),
+            global_ref: None,
+        })
+        .unwrap();
+    let s_bc = b
+        .add_stop(RawStop {
+            feed: rv,
+            id: StopId::new("bc01").unwrap(),
+            name: "Stuttgart-Bad Cannstatt".to_string(),
+            lat: 48.8013,
+            lon: 9.2175,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: Some("2".to_string()),
+            global_ref: None,
+        })
+        .unwrap();
+    let s_aug = b
+        .add_stop(RawStop {
+            feed: fv,
+            id: StopId::new("aug1").unwrap(),
+            name: "Augsburg Hbf".to_string(),
+            lat: 48.3654,
+            lon: 10.8856,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz,
+            level: LevelTag::Surface,
+            platform_code: Some("4".to_string()),
+            global_ref: None,
+        })
+        .unwrap();
+
+    let l_s1 = b
+        .add_line(RawLine {
+            feed: rv,
+            id: RouteId::new("s1").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op_uid("rv_free", "DB")),
+            short_name: "S1".to_string(),
+            long_name: "S1".to_string(),
+            route_type: 109,
+            service_class: "S".to_string(),
+            is_long_distance: false,
+        })
+        .unwrap();
+    let l_mex = b
+        .add_line(RawLine {
+            feed: rv,
+            id: RouteId::new("mex12").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op_uid("rv_free", "DB")),
+            short_name: "MEX 12".to_string(),
+            long_name: "MEX 12".to_string(),
+            route_type: 106,
+            service_class: "MEX".to_string(),
+            is_long_distance: false,
+        })
+        .unwrap();
+    let l_ice11 = b
+        .add_line(RawLine {
+            feed: fv,
+            id: RouteId::new("ice11").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op_uid("fv_free", "DB")),
+            short_name: "ICE 11".to_string(),
+            long_name: "ICE 11".to_string(),
+            route_type: 101,
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+        })
+        .unwrap();
+
+    let st_ev = |h: i64, m: i64, seq: u32, pickup: bool, drop_off: bool| StopTime {
+        arr: hhmm(h, m),
+        dep: hhmm(h, m),
+        seq,
+        pickup,
+        drop_off,
+    };
+
+    // S-Bahn U-turn detour: S1 (1uod 10:15 -> Bad Cannstatt 10:21) -> MEX 12 (10:26 -> 1rk4 10:33)
+    b.add_trip(RawTrip {
+        feed: rv,
+        line_key: l_s1,
+        id: TripId::new("t_s1").unwrap(),
+        service_date: date,
+        short_name: "S1".to_string(),
+        headsign: "Kirchheim".to_string(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (s_tief, st_ev(10, 15, 1, true, false)),
+            (s_bc, st_ev(10, 21, 2, false, true)),
+        ],
+    });
+    b.add_trip(RawTrip {
+        feed: rv,
+        line_key: l_mex,
+        id: TripId::new("t_mex12").unwrap(),
+        service_date: date,
+        short_name: "MEX 12".to_string(),
+        headsign: "Stuttgart Hbf".to_string(),
+        direction_id: Some(1),
+        block_id: None,
+        stop_times: vec![
+            (s_bc, st_ev(10, 26, 1, true, false)),
+            (s_oben, st_ev(10, 33, 2, false, true)),
+        ],
+    });
+    // Direct ICE 11 departing Stuttgart Hbf (1rk4) @ 10:50 -> Augsburg Hbf @ 12:25
+    b.add_trip(RawTrip {
+        feed: fv,
+        line_key: l_ice11,
+        id: TripId::new("t_ice11").unwrap(),
+        service_date: date,
+        short_name: "ICE 11".to_string(),
+        headsign: "München Hbf".to_string(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (s_oben, st_ev(10, 50, 1, true, false)),
+            (s_aug, st_ev(12, 25, 2, false, true)),
+        ],
+    });
+
+    let tt = b.build().unwrap();
+    let rt = RtOverlay::empty();
+    let view = TimetableRtView::new(&tt, &rt);
+
+    let tief_idx = tt.stop_idx_str("1uod").unwrap();
+    let oben_idx = tt.stop_idx_str("1rk4").unwrap();
+    let aug_idx = tt.stop_idx_str("aug1").unwrap();
+    let tief_c = tt.cluster_id_of(tief_idx).unwrap().clone();
+    let oben_c = tt.cluster_id_of(oben_idx).unwrap().clone();
+    let aug_c = tt.cluster_id_of(aug_idx).unwrap().clone();
+    assert_ne!(tief_c, oben_c, "horizontal <= 150 m clusters stay distinct");
+
+    // cluster_access_stops(e1:1uod) keeps 1uod at 0 s and includes direct InterLevel 1rk4 at 279 s.
+    let access = view.cluster_access_stops(&tief_c);
+    let a_tief = access.iter().find(|a| a.stop == tief_idx.0).unwrap();
+    let a_oben = access.iter().find(|a| a.stop == oben_idx.0).unwrap();
+    assert_eq!(a_tief.access_sec, 0);
+    assert_eq!(a_tief.level, LevelTag::Tief);
+    assert_eq!(a_oben.access_sec, 279);
+    assert_eq!(a_oben.level, LevelTag::Surface);
+    assert!(a_oben.step_free);
+
+    // Reverse direction (terminating at e1:1uod) also expands 1rk4 at unscaled 279 s.
+    let req_up = QueryRequest {
+        origin: tief_c.clone(),
+        destination: aug_c.clone(),
+        min_dep: hhmm(10, 0),
+        max_dep: hhmm(11, 30),
+        mode: TicketMode::Flex,
+        walk_pace: WalkPace::Relaxed5, // must NEVER scale origin_access_sec = 279!
+        max_transfers: 3,
+        risk: RiskProfile::Balanced,
+        theta: RiskProfile::Balanced.default_theta(),
+        include_alternatives: true,
+    };
+    let resp = route_query(
+        &view,
+        &NoForecastSource,
+        &req_up,
+        EpochSec::new(BASE_DAY_UTC + 9 * 3600),
+        &RoutingConfig::default(),
+    )
+    .unwrap();
+
+    // Direct ICE 11 from 1rk4 with unscaled access_sec = 279 and exact dep_min/arr_min.
+    let ice11 = resp
+        .itineraries
+        .iter()
+        .find(|it| it.legs.len() == 1 && it.legs[0].line_name == "ICE 11")
+        .expect("origin at 1uod must step upstairs via InterLevel edge to board ICE 11 at 1rk4");
+    assert_eq!(ice11.transfers, 0);
+    assert_eq!(ice11.origin_access_sec, 279);
+    assert_eq!(ice11.dest_access_sec, 0);
+    assert_eq!(ice11.dep_min, hhmm(10, 50).get().div_euclid(60));
+    assert_eq!(ice11.arr_min, hhmm(12, 25).get().div_euclid(60));
+    assert_eq!(ice11.legs[0].from_stop, "1rk4");
+    assert_eq!(ice11.legs[0].to_stop, "aug1");
+
+    // Zero S-Bahn U-turn detour (S1 -> MEX 12 -> ICE 11).
+    let has_uturn = resp.itineraries.iter().any(|it| {
+        it.legs.iter().any(|l| l.line_name == "S1")
+            && it.legs.iter().any(|l| l.line_name == "MEX 12")
+    });
+    assert!(
+        !has_uturn,
+        "unexpected S-Bahn U-turn itineraries returned: {:?}",
+        resp.itineraries
+            .iter()
+            .map(|it| it.legs.iter().map(|l| &l.line_name).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    );
+
+    // Reverse check: a query terminating at e1:1uod can arrive at 1rk4 with unscaled dest_access_sec = 279.
+    let mut b_rev = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let fv_r = b_rev
+        .add_feed(
+            FeedId::new("fv_free").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "fv".to_string(),
+        )
+        .unwrap();
+    let rv_r = b_rev
+        .add_feed(
+            FeedId::new("rv_free").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "rv".to_string(),
+        )
+        .unwrap();
+    let tz_r = TzId::new("Europe/Berlin").unwrap();
+    let r_oben = b_rev
+        .add_stop(RawStop {
+            feed: fv_r,
+            id: StopId::new("1rk4").unwrap(),
+            name: "Stuttgart Hbf".to_string(),
+            lat: 48.78473,
+            lon: 9.183172,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz_r.clone(),
+            level: LevelTag::Surface,
+            platform_code: Some("10".to_string()),
+            global_ref: None,
+        })
+        .unwrap();
+    let _r_tief = b_rev
+        .add_stop(RawStop {
+            feed: rv_r,
+            id: StopId::new("1uod").unwrap(),
+            name: "Stuttgart Hbf (tief)".to_string(),
+            lat: 48.783386,
+            lon: 9.180225,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz_r.clone(),
+            level: LevelTag::Surface,
+            platform_code: Some("101".to_string()),
+            global_ref: None,
+        })
+        .unwrap();
+    let r_aug = b_rev
+        .add_stop(RawStop {
+            feed: fv_r,
+            id: StopId::new("aug1").unwrap(),
+            name: "Augsburg Hbf".to_string(),
+            lat: 48.3654,
+            lon: 10.8856,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz_r,
+            level: LevelTag::Surface,
+            platform_code: Some("4".to_string()),
+            global_ref: None,
+        })
+        .unwrap();
+    let rl_ice = b_rev
+        .add_line(RawLine {
+            feed: fv_r,
+            id: RouteId::new("ice12").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op_uid("fv_free", "DB")),
+            short_name: "ICE 12".to_string(),
+            long_name: "ICE 12".to_string(),
+            route_type: 101,
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+        })
+        .unwrap();
+    b_rev.add_trip(RawTrip {
+        feed: fv_r,
+        line_key: rl_ice,
+        id: TripId::new("t_ice12").unwrap(),
+        service_date: date,
+        short_name: "ICE 12".to_string(),
+        headsign: "Stuttgart Hbf".to_string(),
+        direction_id: Some(1),
+        block_id: None,
+        stop_times: vec![
+            (r_aug, st_ev(13, 0, 1, true, false)),
+            (r_oben, st_ev(14, 35, 2, false, true)),
+        ],
+    });
+    let tt_rev = b_rev.build().unwrap();
+    let rt_rev = RtOverlay::empty();
+    let view_rev = TimetableRtView::new(&tt_rev, &rt_rev);
+    let rev_tief_c = tt_rev
+        .cluster_id_of(tt_rev.stop_idx_str("1uod").unwrap())
+        .unwrap()
+        .clone();
+    let rev_aug_c = tt_rev
+        .cluster_id_of(tt_rev.stop_idx_str("aug1").unwrap())
+        .unwrap()
+        .clone();
+    let req_dn = QueryRequest {
+        origin: rev_aug_c,
+        destination: rev_tief_c,
+        min_dep: hhmm(12, 30),
+        max_dep: hhmm(14, 0),
+        mode: TicketMode::Flex,
+        walk_pace: WalkPace::Relaxed5,
+        max_transfers: 2,
+        risk: RiskProfile::Balanced,
+        theta: RiskProfile::Balanced.default_theta(),
+        include_alternatives: true,
+    };
+    let resp_dn = route_query(
+        &view_rev,
+        &NoForecastSource,
+        &req_dn,
+        EpochSec::new(BASE_DAY_UTC + 11 * 3600),
+        &RoutingConfig::default(),
+    )
+    .unwrap();
+    let ice12 = resp_dn
+        .itineraries
+        .iter()
+        .find(|it| it.legs.len() == 1 && it.legs[0].line_name == "ICE 12")
+        .expect("query terminating at 1uod must accept arrival at 1rk4 via InterLevel edge");
+    assert_eq!(ice12.origin_access_sec, 0);
+    assert_eq!(ice12.dest_access_sec, 279);
+    assert_eq!(ice12.dep_min, hhmm(13, 0).get().div_euclid(60));
+    assert_eq!(ice12.arr_min, hhmm(14, 35).get().div_euclid(60));
+}
