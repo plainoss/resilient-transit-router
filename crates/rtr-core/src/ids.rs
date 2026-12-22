@@ -147,7 +147,8 @@ impl OperatorUid {
         Ok(Self(format!("{feed_norm}:{agency_norm}")))
     }
 
-    /// Parses an existing namespaced `<feed>:<agency_id>` string.
+    /// Parses an existing namespaced `<feed>:<agency_id>` string, normalizing
+    /// `feed` to lowercase to match [`Self::from_parts`] and `schema.py`.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         let Some((feed, agency)) = trimmed.split_once(':') else {
@@ -156,13 +157,15 @@ impl OperatorUid {
                 reason: format!("expected 'feed:agency_id', got {raw:?}"),
             });
         };
-        if feed.trim().is_empty() || agency.trim().is_empty() {
+        let feed_norm = feed.trim().to_ascii_lowercase();
+        let agency_norm = agency.trim();
+        if feed_norm.is_empty() || agency_norm.is_empty() {
             return Err(RtrError::InvalidId {
                 kind: "OperatorUid",
                 reason: format!("feed and agency_id must be non-empty, got {raw:?}"),
             });
         }
-        Ok(Self(format!("{}:{}", feed.trim(), agency.trim())))
+        Ok(Self(format!("{feed_norm}:{agency_norm}")))
     }
 
     pub fn as_str(&self) -> &str {
@@ -413,6 +416,9 @@ mod tests {
         assert_eq!(op.as_str(), "de_fv:DB");
         assert_eq!(op.feed(), "de_fv");
         assert_eq!(op.agency(), "DB");
+        let parsed = OperatorUid::parse("  DE_FV : DB ").unwrap();
+        assert_eq!(parsed, op);
+        assert_eq!(parsed.as_str(), "de_fv:DB");
         assert!(OperatorUid::parse("missing_colon").is_err());
         assert!(OperatorUid::parse(":DB").is_err());
         assert!(OperatorUid::parse("fv:").is_err());

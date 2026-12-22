@@ -352,8 +352,37 @@ impl RtrmManifest {
                 reason: "feature_schema_hash must be 64 hex chars (SHA-256)".to_string(),
             });
         }
+        let mut names = std::collections::HashSet::with_capacity(self.sections.len());
+        let mut ranges: Vec<(u64, u64, &str)> = Vec::with_capacity(self.sections.len());
         for section in &self.sections {
             section.validate()?;
+            if !names.insert(section.name.as_str()) {
+                return Err(RtrError::InvalidRtrm {
+                    reason: format!("duplicate section name {:?}", section.name),
+                });
+            }
+            let end = section
+                .byte_offset
+                .checked_add(section.byte_len)
+                .ok_or_else(|| RtrError::InvalidRtrm {
+                    reason: format!("section {:?} offset+len overflows u64", section.name),
+                })?;
+            if section.byte_len > 0 {
+                ranges.push((section.byte_offset, end, section.name.as_str()));
+            }
+        }
+        ranges.sort_by_key(|&(start, end, _)| (start, end));
+        for pair in ranges.windows(2) {
+            if let (Some(prev), Some(curr)) = (pair.first(), pair.get(1))
+                && prev.1 > curr.0
+            {
+                return Err(RtrError::InvalidRtrm {
+                    reason: format!(
+                        "sections {:?} ({}..{}) and {:?} ({}..{}) overlap",
+                        prev.2, prev.0, prev.1, curr.2, curr.0, curr.1
+                    ),
+                });
+            }
         }
         Ok(())
     }
@@ -514,6 +543,22 @@ impl RtrmHeader {
                     manifest.student_nu.get()
                 ),
             });
+        }
+        for section in &manifest.sections {
+            let end = section
+                .byte_offset
+                .checked_add(section.byte_len)
+                .ok_or_else(|| RtrError::InvalidRtrm {
+                    reason: format!("section {:?} offset+len overflows u64", section.name),
+                })?;
+            if end > self.payload_len {
+                return Err(RtrError::InvalidRtrm {
+                    reason: format!(
+                        "section {:?} range {}..{} exceeds payload_len {}",
+                        section.name, section.byte_offset, end, self.payload_len
+                    ),
+                });
+            }
         }
         Ok(())
     }
@@ -789,9 +834,9 @@ mod tests {
             sections: vec![RtrmSection {
                 name: "stem_w".to_string(),
                 dtype: FieldDtype::F32,
-                shape: vec![128, 64],
-                byte_offset: 64,
-                byte_len: 32_768,
+                shape: vec![7],
+                byte_offset: 0,
+                byte_len: payload.len() as u64,
             }],
         };
         assert!(manifest.validate().is_ok());
@@ -801,6 +846,52 @@ mod tests {
                 .verify_manifest_consistency(&manifest, &manifest_bytes)
                 .is_ok()
         );
+        let mut oob = manifest.clone();
+        oob.sections[0].byte_len = payload.len() as u64 + 1;
+        assert!(
+            decoded
+                .verify_manifest_consistency(&oob, &manifest_bytes)
+                .is_err()
+        );
+        let mut overflow = manifest.clone();
+        overflow.sections[0].byte_offset = u64::MAX - 63;
+        overflow.sections[0].byte_len = 128;
+        assert!(overflow.validate().is_err());
+
+        let mut dup_name = manifest.clone();
+        dup_name.sections.push(RtrmSection {
+            name: "stem_w".to_string(),
+            dtype: FieldDtype::F32,
+            shape: vec![1],
+            byte_offset: 64,
+            byte_len: 4,
+        });
+        assert!(dup_name.validate().is_err());
+
+        let mut overlap = manifest.clone();
+        overlap.sections[0].byte_offset = 0;
+        overlap.sections[0].byte_len = 128;
+        overlap.sections.push(RtrmSection {
+            name: "head_w".to_string(),
+            dtype: FieldDtype::F32,
+            shape: vec![1],
+            byte_offset: 64,
+            byte_len: 64,
+        });
+        assert!(overlap.validate().is_err());
+
+        let mut adjacent = manifest.clone();
+        adjacent.sections[0].byte_offset = 0;
+        adjacent.sections[0].byte_len = 64;
+        adjacent.sections.push(RtrmSection {
+            name: "head_w".to_string(),
+            dtype: FieldDtype::F32,
+            shape: vec![1],
+            byte_offset: 64,
+            byte_len: 64,
+        });
+        assert!(adjacent.validate().is_ok());
+
         let mut wrong_nu = manifest.clone();
         wrong_nu.student_nu = StudentNu::new(0.0).unwrap();
         assert!(

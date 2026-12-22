@@ -133,7 +133,7 @@ impl fmt::Display for RtEpoch {
 /// Sign convention:
 /// - `Delayed(sec)`: late arrival/departure (`sec >= 0` in seconds; enforced by [`Self::delayed_sec`]).
 /// - `Early(sec)`: early arrival/departure (`sec <= 0` in seconds; enforced by [`Self::early_sec`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "state", content = "delta_sec", rename_all = "snake_case")]
 pub enum RealtimeState {
     Scheduled,
@@ -145,6 +145,45 @@ pub enum RealtimeState {
     Duplicated,
     Skipped,
     TrackChanged,
+}
+
+impl<'de> Deserialize<'de> for RealtimeState {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "state", content = "delta_sec", rename_all = "snake_case")]
+        enum RawRealtimeState {
+            Scheduled,
+            Delayed(i32),
+            Early(i32),
+            NoData,
+            Cancelled,
+            Added,
+            Duplicated,
+            Skipped,
+            TrackChanged,
+        }
+
+        match RawRealtimeState::deserialize(deserializer)? {
+            RawRealtimeState::Scheduled => Ok(Self::Scheduled),
+            RawRealtimeState::Delayed(d) if d >= 0 => Ok(Self::Delayed(d)),
+            RawRealtimeState::Delayed(d) => Err(serde::de::Error::custom(format!(
+                "RealtimeState::Delayed requires delta_sec >= 0, got {d}"
+            ))),
+            RawRealtimeState::Early(d) if d <= 0 => Ok(Self::Early(d)),
+            RawRealtimeState::Early(d) => Err(serde::de::Error::custom(format!(
+                "RealtimeState::Early requires delta_sec <= 0, got {d}"
+            ))),
+            RawRealtimeState::NoData => Ok(Self::NoData),
+            RawRealtimeState::Cancelled => Ok(Self::Cancelled),
+            RawRealtimeState::Added => Ok(Self::Added),
+            RawRealtimeState::Duplicated => Ok(Self::Duplicated),
+            RawRealtimeState::Skipped => Ok(Self::Skipped),
+            RawRealtimeState::TrackChanged => Ok(Self::TrackChanged),
+        }
+    }
 }
 
 impl RealtimeState {
@@ -289,6 +328,37 @@ mod tests {
         assert!(RealtimeState::Cancelled.is_unavailable());
         assert!(RealtimeState::Skipped.is_unavailable());
         assert!(!RealtimeState::Delayed(30).is_unavailable());
+    }
+
+    #[test]
+    fn realtime_state_serde_validates_delay_signs() {
+        let delayed = RealtimeState::Delayed(120);
+        let j = serde_json::to_string(&delayed).unwrap();
+        assert_eq!(j, r#"{"state":"delayed","delta_sec":120}"#);
+        assert_eq!(serde_json::from_str::<RealtimeState>(&j).unwrap(), delayed);
+        assert_eq!(
+            serde_json::from_str::<RealtimeState>(r#"{"state":"delayed","delta_sec":0}"#).unwrap(),
+            RealtimeState::Delayed(0)
+        );
+        assert!(
+            serde_json::from_str::<RealtimeState>(r#"{"state":"delayed","delta_sec":-1}"#).is_err()
+        );
+
+        let early = RealtimeState::Early(-60);
+        let je = serde_json::to_string(&early).unwrap();
+        assert_eq!(je, r#"{"state":"early","delta_sec":-60}"#);
+        assert_eq!(serde_json::from_str::<RealtimeState>(&je).unwrap(), early);
+        assert_eq!(
+            serde_json::from_str::<RealtimeState>(r#"{"state":"early","delta_sec":0}"#).unwrap(),
+            RealtimeState::Early(0)
+        );
+        assert!(
+            serde_json::from_str::<RealtimeState>(r#"{"state":"early","delta_sec":1}"#).is_err()
+        );
+        assert_eq!(
+            serde_json::from_str::<RealtimeState>(r#"{"state":"scheduled"}"#).unwrap(),
+            RealtimeState::Scheduled
+        );
     }
 
     #[test]

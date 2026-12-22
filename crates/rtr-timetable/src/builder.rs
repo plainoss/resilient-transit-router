@@ -319,10 +319,18 @@ impl TimetableBuilder {
                     .get(rl.feed.idx())
                     .map(|f| f.id.as_str())
                     .unwrap_or("feed");
-                let ns = RouteId::new(format!("{feed_name}:{}", rl.id))
-                    .unwrap_or_else(|_| rl.id.clone());
-                seen_line_ids.insert(ns.clone());
-                ns
+                let base = format!("{feed_name}:{}", rl.id);
+                let mut candidate = RouteId::new(&base).unwrap_or_else(|_| rl.id.clone());
+                let mut suffix = 2u32;
+                while !seen_line_ids.insert(candidate.clone()) {
+                    let next = format!("{base}#{suffix}");
+                    candidate = match RouteId::new(&next) {
+                        Ok(id) => id,
+                        Err(_) => break,
+                    };
+                    suffix = suffix.saturating_add(1);
+                }
+                candidate
             };
             line_by_id.insert(unique_id.clone(), lidx);
             lines.push(Line {
@@ -461,10 +469,18 @@ impl TimetableBuilder {
                             .get(rt.feed.idx())
                             .map(|f| f.id.as_str())
                             .unwrap_or("feed");
-                        let ns = TripId::new(format!("{feed_name}:{}", rt.id))
-                            .unwrap_or_else(|_| rt.id.clone());
-                        seen_trip_id_date.insert((ns.clone(), rt.service_date));
-                        ns
+                        let base = format!("{feed_name}:{}", rt.id);
+                        let mut candidate = TripId::new(&base).unwrap_or_else(|_| rt.id.clone());
+                        let mut suffix = 2u32;
+                        while !seen_trip_id_date.insert((candidate.clone(), rt.service_date)) {
+                            let next = format!("{base}#{suffix}");
+                            candidate = match TripId::new(&next) {
+                                Ok(id) => id,
+                                Err(_) => break,
+                            };
+                            suffix = suffix.saturating_add(1);
+                        }
+                        candidate
                     };
 
                     if let Some(ref bid) = rt.block_id
@@ -780,7 +796,15 @@ fn lon_cell_for_row(cell_lat: f64, gy: i64) -> f64 {
 }
 
 /// Spatial grid bucketing co-located parent/standalone stops into cliques
-/// of diameter `<= radius_m` (haversine). Children always join their parent.
+/// of diameter `<= radius_m` (haversine).
+///
+/// Parent-child star exception: per GTFS semantics, child stops with an
+/// explicit `parent_station` always attach to their parent's cluster (forming
+/// a star centered on the parent) even if two sibling platforms lie slightly
+/// farther than `radius_m` apart. The all-pairs clique diameter guard
+/// therefore runs over `top_level` stops (parent stations + standalone stops),
+/// preventing transitive chaining across unrelated stations while preserving
+/// real multi-feed station merges (e.g. `2or8`/`1ok1`, `d57m`/`88lx`).
 fn build_clusters(
     stops: &mut [Stop],
     epoch: ClusterEpoch,
@@ -789,7 +813,9 @@ fn build_clusters(
     let n = stops.len();
     let mut uf = UnionFind::new(n);
 
-    // First union every child stop with its parent station.
+    // First union every child stop with its parent station (parent-child star
+    // exception: children follow their declared GTFS parent regardless of
+    // sibling-to-sibling haversine distance).
     for i in 0..n {
         if let Some(p) = stops.get(i).and_then(|s| s.parent)
             && p.idx() < n
@@ -853,7 +879,8 @@ fn build_clusters(
             (id_a, id_b)
         });
         // Merge only if every top-level pair across the two groups is <= radius_m
-        // (true clique constraint prevents transitive chaining across a city).
+        // (true clique constraint over top-level stops prevents transitive
+        // chaining across a city while honoring parent-child star membership).
         let mut top_members: HashMap<usize, Vec<usize>> = HashMap::new();
         for &i in &top_level {
             let root = uf.find(i);
@@ -906,7 +933,19 @@ fn build_clusters(
             continue;
         };
         let cid = ClusterId::new(epoch, anchor_stop.id.clone());
-        let name = anchor_stop.name.clone();
+        // Display name prefers a Station member (lowest StopId) when the stable
+        // anchor happens to be a platform (e.g. a platform carrying a global_ref),
+        // without changing ClusterId identity.
+        let name = if anchor_stop.kind == LocationKind::Station {
+            anchor_stop.name.clone()
+        } else {
+            members_usize
+                .iter()
+                .copied()
+                .filter_map(|i| stops.get(i).filter(|s| s.kind == LocationKind::Station))
+                .next()
+                .map_or_else(|| anchor_stop.name.clone(), |s| s.name.clone())
+        };
         let lat = anchor_stop.lat;
         let lon = anchor_stop.lon;
         let members: Vec<StopIdx> = members_usize
@@ -1024,7 +1063,7 @@ fn build_footpaths(
         }
     };
 
-    // 1. Same-cluster, same-level footpaths (capped to avoid O(m^2) blow-up on huge clusters).
+    // 1. Same-cluster, same-level footpaths (all boardable pairs within each cluster level).
     for (ci, cl) in clusters.iter().enumerate() {
         let change_sec = policy.cluster_change_sec(ClusterIdx(ci as u32));
         for &a in &cl.members {
@@ -1237,4 +1276,114 @@ fn build_footpaths(
         .push(u32::try_from(flat.len()).map_err(|_| TimetableError::IndexOverflow("footpaths"))?);
 
     Ok((offsets, flat, base_count, closed_added))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn third_line_and_trip_collision_gets_deterministic_hash_suffix() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let f = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed: f,
+                id: StopId::new("S1").unwrap(),
+                name: "Start".into(),
+                lat: 50.0,
+                lon: 8.0,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed: f,
+                id: StopId::new("S2").unwrap(),
+                name: "End".into(),
+                lat: 51.0,
+                lon: 9.0,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let mut line_keys = Vec::new();
+        for i in 0..3 {
+            line_keys.push(
+                b.add_line(RawLine {
+                    feed: f,
+                    id: RouteId::new("R1").unwrap(),
+                    agency: None,
+                    operator_uid: None,
+                    short_name: format!("ICE {i}"),
+                    long_name: String::new(),
+                    route_type: 101,
+                    service_class: "ICE".into(),
+                    is_long_distance: true,
+                })
+                .unwrap(),
+            );
+        }
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        for (i, &lk) in line_keys.iter().enumerate() {
+            let t0 = 1_000 + (i as i64) * 100;
+            b.add_trip(RawTrip {
+                feed: f,
+                line_key: lk,
+                id: TripId::new("T1").unwrap(),
+                service_date: d,
+                short_name: format!("ICE {i}"),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        s1,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t0),
+                            dep: SchedEpoch::from_utc(t0),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        s2,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t0 + 600),
+                            dep: SchedEpoch::from_utc(t0 + 600),
+                            seq: 2,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        let line_ids: Vec<&str> = tt.lines().iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(line_ids, vec!["R1", "fv:R1", "fv:R1#2"]);
+        let trip_ids: Vec<&str> = tt.trips().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(trip_ids, vec!["T1", "fv:T1", "fv:T1#2"]);
+        assert_eq!(tt.build_report().lines_namespaced_on_conflict, 2);
+        assert_eq!(tt.build_report().trips_namespaced_on_conflict, 2);
+    }
 }

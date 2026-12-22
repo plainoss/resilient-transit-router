@@ -31,7 +31,12 @@ use rtr_timetable::{
 };
 
 use crate::error::IngestError;
-use crate::time::{parse_tz, parse_yyyymmdd, resolve_gtfs_timestamp};
+use crate::time::{parse_gtfs_time_sec, parse_tz, parse_yyyymmdd, resolve_gtfs_offset};
+
+/// Upper bound on any single uncompressed GTFS entry or directory file (1 GiB).
+const MAX_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
+/// Upper bound on a compressed `.zip` archive file read from disk (1 GiB).
+const MAX_ZIP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Raw source of a single GTFS static feed.
 #[derive(Debug, Clone)]
@@ -352,12 +357,17 @@ pub fn ingest_gtfs_feeds(
         pending_transfers.append(&mut feed_transfers);
 
         // 7. Optional levels.csv inside the feed archive (non-standard extension).
-        if let Some(level_bytes) = reader.read_optional("levels.csv")?
-            && let Ok(text) = std::str::from_utf8(&level_bytes)
-        {
-            let (mut extra, bad_lv) = parse_levels_csv(text);
-            report.bad_level_rows = report.bad_level_rows.saturating_add(bad_lv);
-            pending_levels.append(&mut extra);
+        if let Some(level_bytes) = reader.read_optional("levels.csv")? {
+            match std::str::from_utf8(&level_bytes) {
+                Ok(text) => {
+                    let (mut extra, bad_lv) = parse_levels_csv(text);
+                    report.bad_level_rows = report.bad_level_rows.saturating_add(bad_lv);
+                    pending_levels.append(&mut extra);
+                }
+                Err(_) => {
+                    report.bad_level_rows = report.bad_level_rows.saturating_add(1);
+                }
+            }
         }
 
         // 8. trips.txt -> active trips only.
@@ -394,7 +404,11 @@ pub fn ingest_gtfs_feeds(
             for &service_date in dates {
                 let mut resolved: Vec<(u32, StopTime)> = Vec::with_capacity(raw_rows.len());
                 let mut ok = true;
-                for (skey, arr_s, dep_s, seq, pickup, drop_off) in &raw_rows {
+                for (skey, arr_off, dep_off, seq, pickup, drop_off) in &raw_rows {
+                    let (Some(arr_sec), Some(dep_sec)) = (*arr_off, *dep_off) else {
+                        ok = false;
+                        break;
+                    };
                     let st_tz_id = stop_tzs.get(skey).unwrap_or(&rm.tz);
                     let tz = match tz_cache.get(st_tz_id) {
                         Some(&cached) => cached,
@@ -406,11 +420,11 @@ pub fn ingest_gtfs_feeds(
                             Err(_) => default_chrono_tz,
                         },
                     };
-                    let Some(arr) = resolve_gtfs_timestamp(service_date, tz, arr_s) else {
+                    let Some(arr) = resolve_gtfs_offset(service_date, tz, arr_sec) else {
                         ok = false;
                         break;
                     };
-                    let Some(dep) = resolve_gtfs_timestamp(service_date, tz, dep_s) else {
+                    let Some(dep) = resolve_gtfs_offset(service_date, tz, dep_sec) else {
                         ok = false;
                         break;
                     };
@@ -484,9 +498,32 @@ pub fn ingest_gtfs_feeds(
 
 // ---- Feed reader abstraction (zip or directory) --------------------------
 
+fn read_bounded<R: Read>(
+    reader: R,
+    max_bytes: u64,
+    feed: &str,
+    file: &str,
+) -> Result<Vec<u8>, IngestError> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| IngestError::InvalidZip {
+            feed: feed.to_string(),
+            reason: format!("{file}: {e}"),
+        })?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(IngestError::InvalidZip {
+            feed: feed.to_string(),
+            reason: format!("{file}: size exceeds {max_bytes} bytes limit"),
+        });
+    }
+    Ok(buf)
+}
+
 enum FeedBackend {
     Dir(PathBuf),
-    Zip(Vec<u8>),
+    Zip(ZipArchive<Cursor<Vec<u8>>>),
 }
 
 struct FeedReader {
@@ -512,8 +549,8 @@ impl FeedReader {
                             hasher.update(name.as_bytes());
                             hasher.update(b"\0");
                         }
-                        if let Ok(bytes) = std::fs::read(&p) {
-                            hasher.update(&bytes);
+                        if let Ok(mut f) = File::open(&p) {
+                            let _ = std::io::copy(&mut f, &mut hasher);
                         }
                     }
                 }
@@ -524,7 +561,12 @@ impl FeedReader {
                 })
             }
             FeedSource::ZipPath(path) => {
-                let bytes = std::fs::read(path)?;
+                let f = File::open(path)?;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("archive.zip");
+                let bytes = read_bounded(f, MAX_ZIP_FILE_BYTES, id.as_str(), name)?;
                 Self::from_zip_bytes(id, bytes)
             }
             FeedSource::ZipBytes(bytes) => Self::from_zip_bytes(id, bytes.clone()),
@@ -532,40 +574,43 @@ impl FeedReader {
     }
 
     fn from_zip_bytes(id: &FeedId, bytes: Vec<u8>) -> Result<Self, IngestError> {
-        // Validate zip directory immediately so truncated archives fail cleanly.
-        let cursor = Cursor::new(bytes.as_slice());
-        ZipArchive::new(cursor).map_err(|e| IngestError::InvalidZip {
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let content_sha256 = hex::encode(hasher.finalize());
+        // Parse the zip central directory once and keep the archive handle open.
+        let cursor = Cursor::new(bytes);
+        let archive = ZipArchive::new(cursor).map_err(|e| IngestError::InvalidZip {
             feed: id.as_str().to_string(),
             reason: e.to_string(),
         })?;
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
         Ok(Self {
             feed_id: id.as_str().to_string(),
-            backend: FeedBackend::Zip(bytes),
-            content_sha256: hex::encode(hasher.finalize()),
+            backend: FeedBackend::Zip(archive),
+            content_sha256,
         })
     }
 
     fn read_optional(&mut self, file: &str) -> Result<Option<Vec<u8>>, IngestError> {
-        match &self.backend {
+        self.read_optional_with_limit(file, MAX_ENTRY_BYTES)
+    }
+
+    fn read_optional_with_limit(
+        &mut self,
+        file: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, IngestError> {
+        match &mut self.backend {
             FeedBackend::Dir(dir) => {
                 let path = dir.join(file);
                 if !path.is_file() {
                     return Ok(None);
                 }
-                let mut f = File::open(&path)?;
-                let mut buf = Vec::new();
-                f.read_to_end(&mut buf)?;
+                let f = File::open(&path)?;
+                let buf = read_bounded(f, max_bytes, &self.feed_id, file)?;
                 Ok(Some(buf))
             }
-            FeedBackend::Zip(bytes) => {
-                let cursor = Cursor::new(bytes.as_slice());
-                let mut archive = ZipArchive::new(cursor).map_err(|e| IngestError::InvalidZip {
-                    feed: self.feed_id.clone(),
-                    reason: e.to_string(),
-                })?;
-                let mut entry = match archive.by_name(file) {
+            FeedBackend::Zip(archive) => {
+                let entry = match archive.by_name(file) {
                     Ok(e) => e,
                     Err(zip::result::ZipError::FileNotFound) => return Ok(None),
                     Err(e) => {
@@ -575,13 +620,7 @@ impl FeedReader {
                         });
                     }
                 };
-                let mut buf = Vec::new();
-                entry
-                    .read_to_end(&mut buf)
-                    .map_err(|e| IngestError::InvalidZip {
-                        feed: self.feed_id.clone(),
-                        reason: format!("{file}: {e}"),
-                    })?;
+                let buf = read_bounded(entry, max_bytes, &self.feed_id, file)?;
                 Ok(Some(buf))
             }
         }
@@ -633,7 +672,12 @@ fn parse_agencies(
             })?
             .clone();
         let hmap = header_index(&headers);
-        for rec in rdr.records().flatten() {
+        for rec in rdr.records() {
+            let rec = rec.map_err(|e| IngestError::Csv {
+                feed: feed_id.as_str().to_string(),
+                file: "agency.txt".to_string(),
+                reason: e.to_string(),
+            })?;
             let tz_raw = col(&rec, &hmap, "agency_timezone");
             let Ok(tz_id) = TzId::new(tz_raw) else {
                 continue;
@@ -780,17 +824,15 @@ struct RouteMeta {
     short_name: String,
 }
 
-fn classify_service_class(
-    feed_kind: FeedKind,
-    route_short: &str,
-    route_type: u16,
-) -> (String, bool) {
+/// Shared short-name classifier used by both static GTFS ingestion and
+/// GTFS-RT `ADDED`/`DUPLICATED` signature inference.
+pub(crate) fn classify_service_class_from_short_name(route_short: &str) -> Option<(String, bool)> {
     let up = route_short.trim().to_ascii_uppercase();
     for prefix in [
         "ICE", "ECE", "IC", "EC", "NJ", "EN", "TGV", "THY", "EST", "FLX", "RJX", "RJ", "WB", "IRX",
     ] {
         if up.starts_with(prefix) {
-            return (prefix.to_string(), true);
+            return Some((prefix.to_string(), true));
         }
     }
     for prefix in ["IRE", "RE", "RB", "MEX", "FEX", "SX", "TER", "R"] {
@@ -800,11 +842,22 @@ fn classify_service_class(
                 .get(prefix.len())
                 .is_none_or(|b| !b.is_ascii_alphabetic())
         {
-            return (prefix.to_string(), false);
+            return Some((prefix.to_string(), false));
         }
     }
     if up.starts_with('S') && up.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()) {
-        return ("S".to_string(), false);
+        return Some(("S".to_string(), false));
+    }
+    None
+}
+
+fn classify_service_class(
+    feed_kind: FeedKind,
+    route_short: &str,
+    route_type: u16,
+) -> (String, bool) {
+    if let Some(res) = classify_service_class_from_short_name(route_short) {
+        return res;
     }
     match route_type {
         101 | 102 => ("ICE".to_string(), true),
@@ -942,10 +995,10 @@ fn parse_stops(
         let kind = LocationKind::from_gtfs(col(&rec, &hmap, "location_type"))
             .unwrap_or(LocationKind::Platform);
         let parent_id = StopId::new(col(&rec, &hmap, "parent_station")).ok();
-        let tz = TzId::new(col(&rec, &hmap, "stop_timezone"))
+        let explicit_tz = TzId::new(col(&rec, &hmap, "stop_timezone"))
             .ok()
-            .filter(|t| parse_tz(t).is_ok())
-            .unwrap_or_else(|| default_tz.clone());
+            .filter(|t| parse_tz(t).is_ok());
+        let tz_for_stop = explicit_tz.clone().unwrap_or_else(|| default_tz.clone());
         let level_col = col(&rec, &hmap, "level_id");
         let level = LevelTag::parse(Some(&name), (!level_col.is_empty()).then_some(level_col));
         let platform_code = {
@@ -966,18 +1019,22 @@ fn parse_stops(
             lon,
             kind,
             parent_id,
-            tz: tz.clone(),
+            tz: tz_for_stop,
             level,
             platform_code,
             global_ref,
         })?;
         keys.insert(sid.as_str().to_string(), key);
-        tzs.insert(key, tz);
+        // Only record explicit stop_timezone so blank values fall back to the
+        // serving route's agency_timezone (`rm.tz`) rather than the first agency.
+        if let Some(t) = explicit_tz {
+            tzs.insert(key, t);
+        }
     }
     Ok((keys, tzs, bad))
 }
 
-type RawStopTimeRow = (u32, String, String, u32, bool, bool);
+type RawStopTimeRow = (u32, Option<i64>, Option<i64>, u32, bool, bool);
 type RawStopTimeMap = HashMap<usize, Vec<RawStopTimeRow>>;
 type RawTransferRow = (StopId, StopId, u32);
 
@@ -1000,8 +1057,10 @@ fn parse_transfers(reader: &mut FeedReader) -> Result<(Vec<RawTransferRow>, u64)
             bad = bad.saturating_add(1);
             continue;
         };
-        let tt = col(&rec, &hmap, "transfer_type");
-        if tt != "2" && !tt.is_empty() {
+        // Per GTFS spec, blank/empty transfer_type defaults to 0 (recommended), not 2.
+        let tt_raw = col(&rec, &hmap, "transfer_type");
+        let tt = if tt_raw.is_empty() { "0" } else { tt_raw };
+        if tt != "2" {
             continue;
         }
         let (Ok(from), Ok(to), Ok(sec)) = (
@@ -1093,13 +1152,12 @@ fn parse_trips(
     Ok((out, bad))
 }
 
-#[allow(clippy::type_complexity)]
 fn parse_stop_times(
     reader: &mut FeedReader,
     feed_id: &FeedId,
     active_trips: &[ActiveTrip],
     stop_keys: &HashMap<String, u32>,
-    out: &mut HashMap<usize, Vec<(u32, String, String, u32, bool, bool)>>,
+    out: &mut RawStopTimeMap,
 ) -> Result<u64, IngestError> {
     let mut trip_idx_map: HashMap<&str, usize> = HashMap::with_capacity(active_trips.len());
     for (i, at) in active_trips.iter().enumerate() {
@@ -1145,18 +1203,135 @@ fn parse_stop_times(
             bad = bad.saturating_add(1);
             continue;
         }
-        let arr_s = if arr_raw.is_empty() { dep_raw } else { arr_raw };
-        let dep_s = if dep_raw.is_empty() { arr_raw } else { dep_raw };
+        let arr_off = if arr_raw.is_empty() {
+            parse_gtfs_time_sec(dep_raw)
+        } else {
+            parse_gtfs_time_sec(arr_raw)
+        };
+        let dep_off = if dep_raw.is_empty() {
+            parse_gtfs_time_sec(arr_raw)
+        } else {
+            parse_gtfs_time_sec(dep_raw)
+        };
         let pickup = col(&rec, &hmap, "pickup_type") != "1";
         let drop_off = col(&rec, &hmap, "drop_off_type") != "1";
-        out.entry(at_idx).or_default().push((
-            skey,
-            arr_s.to_string(),
-            dep_s.to_string(),
-            seq,
-            pickup,
-            drop_off,
-        ));
+        out.entry(at_idx)
+            .or_default()
+            .push((skey, arr_off, dep_off, seq, pickup, drop_off));
     }
     Ok(bad)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn read_bounded_rejects_oversized_zip_entry() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("stops.txt", opts).unwrap();
+            zw.write_all(&vec![b'A'; 4096]).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let fid = FeedId::new("bomb").unwrap();
+        let mut reader = FeedReader::from_zip_bytes(&fid, zip_bytes).unwrap();
+        // Succeeds under generous cap.
+        let ok = reader
+            .read_optional_with_limit("stops.txt", 4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.len(), 4096);
+        // Fails cleanly with InvalidZip when uncompressed payload exceeds cap.
+        let err = reader
+            .read_optional_with_limit("stops.txt", 1024)
+            .unwrap_err();
+        assert!(matches!(err, IngestError::InvalidZip { .. }));
+    }
+
+    #[test]
+    fn blank_stop_tz_uses_route_agency_tz_and_empty_transfer_type_is_zero() {
+        let tmp = std::env::temp_dir().join(format!("rtr_gtfs_tz_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("agency.txt"),
+            "agency_id,agency_timezone\nA_DE,Europe/Berlin\nA_UK,Europe/London\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("calendar.txt"),
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nD,1,1,1,1,1,1,1,20260101,20261231\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("stops.txt"),
+            "stop_id,stop_name,stop_lat,stop_lon,location_type,stop_timezone\nS1,Start,51.5,-0.1,0,\nS2,End,51.6,-0.1,0,\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("routes.txt"),
+            "route_id,agency_id,route_short_name,route_type\nR_UK,A_UK,RE1,106\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("trips.txt"),
+            "route_id,service_id,trip_id\nR_UK,D,T_UK\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("stop_times.txt"),
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT_UK,10:00:00,10:00:00,S1,1\nT_UK,11:00:00,11:00:00,S2,2\n",
+        )
+        .unwrap();
+        // Empty transfer_type defaults to 0 (NOT type 2 min_transfer_time).
+        std::fs::write(
+            tmp.join("transfers.txt"),
+            "from_stop_id,to_stop_id,transfer_type,min_transfer_time\nS1,S2,,999\n",
+        )
+        .unwrap();
+        // Invalid UTF-8 in levels.csv must be counted in bad_level_rows.
+        std::fs::write(tmp.join("levels.csv"), [0xFFu8, 0xFE, 0xFD]).unwrap();
+
+        let date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(); // BST = UTC+1, CEST = UTC+2
+        let mut opts = IngestOptions::for_date(date);
+        opts.allow_single_feed_override = true;
+        let feed = FeedInput::from_dir(FeedId::new("rv_test").unwrap(), OpenLicense::CcBy4, &tmp);
+        let (tt, report) = ingest_gtfs_feeds(&[feed], &opts).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let tidx = tt.trip_idx(&TripId::new("T_UK").unwrap(), date).unwrap();
+        let dep = tt.stop_time(tidx, 0).unwrap().dep;
+        // 10:00:00 Europe/London on 2026-06-15 (BST, UTC+1) == 09:00:00Z (NOT 08:00:00Z Berlin).
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-06-15T09:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(dep.get(), expected);
+        assert_eq!(report.bad_level_rows, 1);
+        // Blank transfer_type treated as 0, so no 999s GTFS transfer was added.
+        let s1 = tt.stop_idx_str("S1").unwrap();
+        assert!(tt.footpaths_from(s1).iter().all(|fp| fp.walk_sec != 999));
+    }
+
+    #[test]
+    fn parse_agencies_propagates_csv_error() {
+        let tmp = std::env::temp_dir().join(format!("rtr_gtfs_agency_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Invalid UTF-8 record in agency.txt triggers csv error instead of silent flatten.
+        let mut bytes = b"agency_id,agency_timezone\n".to_vec();
+        bytes.extend_from_slice(&[0xFF, 0xFE, b',', b'U', b'T', b'C', b'\n']);
+        std::fs::write(tmp.join("agency.txt"), bytes).unwrap();
+        let fid = FeedId::new("bad_agency").unwrap();
+        let mut reader = FeedReader::open(&fid, &FeedSource::Directory(tmp.clone())).unwrap();
+        let err = parse_agencies(&mut reader, &fid).unwrap_err();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(matches!(err, IngestError::Csv { .. }));
+    }
 }

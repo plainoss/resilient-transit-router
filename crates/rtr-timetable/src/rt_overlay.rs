@@ -76,15 +76,23 @@ impl StopEventRt {
     }
 
     /// Computes the realtime arrival epoch from the immutable scheduled epoch.
+    /// Returns `None` if this stop event is skipped or cancelled.
     #[inline]
     pub fn rt_arr(self, sched: SchedEpoch) -> Option<RtEpoch> {
+        if self.is_unavailable() {
+            return None;
+        }
         let delay = self.arr_delay_sec.or(self.dep_delay_sec)?;
         sched.apply_delay_sec(delay)
     }
 
     /// Computes the realtime departure epoch from the immutable scheduled epoch.
+    /// Returns `None` if this stop event is skipped or cancelled.
     #[inline]
     pub fn rt_dep(self, sched: SchedEpoch) -> Option<RtEpoch> {
+        if self.is_unavailable() {
+            return None;
+        }
         let delay = self.dep_delay_sec.or(self.arr_delay_sec)?;
         sched.apply_delay_sec(delay)
     }
@@ -131,13 +139,7 @@ impl TripRt {
     /// Looks up the stop event at `pos`, synthesizing from trip-level state
     /// when per-stop events are absent.
     pub fn event_at(&self, pos: usize) -> StopEventRt {
-        if let Some(&ev) = self.stop_events.get(pos) {
-            return ev;
-        }
-        if matches!(
-            self.state,
-            RealtimeState::Cancelled | RealtimeState::Skipped
-        ) {
+        if self.state.is_unavailable() {
             return StopEventRt {
                 arr_delay_sec: None,
                 dep_delay_sec: None,
@@ -145,6 +147,9 @@ impl TripRt {
                 track_changed: false,
                 uncertainty_sec: None,
             };
+        }
+        if let Some(&ev) = self.stop_events.get(pos) {
+            return ev;
         }
         match self.trip_delay_sec {
             Some(d) => StopEventRt {
@@ -167,16 +172,13 @@ impl TripRt {
     /// True if any unpassed stop (or trip-level delay) has a positive delay
     /// strictly greater than zero at observation time `now`.
     pub fn has_active_delay(&self, sched_stops: &[StopTime], now: EpochSec) -> bool {
-        if matches!(
-            self.state,
-            RealtimeState::Cancelled | RealtimeState::Skipped
-        ) {
+        if self.state.is_unavailable() {
             return false;
         }
         if !self.stop_events.is_empty() {
             for (pos, sched) in sched_stops.iter().enumerate() {
                 let ev = self.event_at(pos);
-                if ev.is_unavailable() {
+                if ev.is_unavailable() || ev.state == RealtimeState::NoData {
                     continue;
                 }
                 let delay = ev
@@ -316,24 +318,32 @@ impl RtOverlay {
     }
 
     /// Returns the signed arrival delay in seconds at `(trip, pos)`.
-    /// Returns `None` if the stop event is skipped or cancelled.
+    /// Returns `None` if the trip or stop event is skipped, cancelled, or
+    /// explicitly marked `NoData`.
     #[inline]
     pub fn arr_delay_sec(&self, trip: TripIdx, pos: usize) -> Option<i32> {
         let tr = self.trips.get(&trip)?;
+        if tr.state.is_unavailable() {
+            return None;
+        }
         let ev = tr.event_at(pos);
-        if ev.is_unavailable() {
+        if ev.is_unavailable() || ev.state == RealtimeState::NoData {
             return None;
         }
         ev.arr_delay_sec.or(tr.trip_delay_sec)
     }
 
     /// Returns the signed departure delay in seconds at `(trip, pos)`.
-    /// Returns `None` if the stop event is skipped or cancelled.
+    /// Returns `None` if the trip or stop event is skipped, cancelled, or
+    /// explicitly marked `NoData`.
     #[inline]
     pub fn dep_delay_sec(&self, trip: TripIdx, pos: usize) -> Option<i32> {
         let tr = self.trips.get(&trip)?;
+        if tr.state.is_unavailable() {
+            return None;
+        }
         let ev = tr.event_at(pos);
-        if ev.is_unavailable() {
+        if ev.is_unavailable() || ev.state == RealtimeState::NoData {
             return None;
         }
         ev.dep_delay_sec.or(tr.trip_delay_sec)
@@ -482,8 +492,50 @@ mod tests {
         assert_eq!(ov.dep_delay_sec(trip, 1), None);
         assert_eq!(ov.arr_delay_sec(trip, 2), None);
         assert_eq!(ov.dep_delay_sec(trip, 2), None);
-        // NO_DATA event still falls back to trip_delay_sec.
-        assert_eq!(ov.arr_delay_sec(trip, 3), Some(300));
-        assert_eq!(ov.dep_delay_sec(trip, 3), Some(300));
+        // Explicit NO_DATA event MUST return None rather than masking with trip_delay_sec.
+        assert_eq!(ov.arr_delay_sec(trip, 3), None);
+        assert_eq!(ov.dep_delay_sec(trip, 3), None);
+
+        // Unavailable StopEventRt::rt_arr/rt_dep MUST return None even if delays are populated.
+        let sched = SchedEpoch::from_utc(1_766_398_800);
+        let skipped = StopEventRt {
+            state: RealtimeState::Skipped,
+            arr_delay_sec: Some(60),
+            dep_delay_sec: Some(60),
+            uncertainty_sec: None,
+            track_changed: false,
+        };
+        assert_eq!(skipped.rt_arr(sched), None);
+        assert_eq!(skipped.rt_dep(sched), None);
+
+        // Cancelled trip with non-empty stop_events and trip_delay_sec returns None everywhere.
+        let cancelled = TripIdx(8);
+        ov.set_trip(
+            cancelled,
+            TripRt {
+                state: RealtimeState::Cancelled,
+                trip_delay_sec: Some(600),
+                stop_events: vec![StopEventRt::from_delays(Some(120), Some(180))],
+                track_overrides: Vec::new(),
+                update_ts: None,
+            },
+        );
+        assert_eq!(ov.arr_delay_sec(cancelled, 0), None);
+        assert_eq!(ov.dep_delay_sec(cancelled, 0), None);
+
+        // Trip with empty stop_events (unreported stops) falls back to trip_delay_sec.
+        let trip_only = TripIdx(9);
+        ov.set_trip(
+            trip_only,
+            TripRt {
+                state: RealtimeState::Delayed(240),
+                trip_delay_sec: Some(240),
+                stop_events: Vec::new(),
+                track_overrides: Vec::new(),
+                update_ts: None,
+            },
+        );
+        assert_eq!(ov.arr_delay_sec(trip_only, 0), Some(240));
+        assert_eq!(ov.dep_delay_sec(trip_only, 0), Some(240));
     }
 }

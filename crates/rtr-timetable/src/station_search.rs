@@ -6,7 +6,7 @@
 //! `Frankfurt(Main)Hbf` + `Frankfurt Hbf (tief)`) appear as a single clean hub
 //! entry while explicit level/zone queries still target the right child stop.
 
-use rtr_core::{ClusterId, LevelTag, StopId};
+use rtr_core::{ClusterEpoch, ClusterId, LevelTag, StopId};
 use serde::{Deserialize, Serialize};
 
 use crate::idx::{ClusterIdx, StopIdx};
@@ -173,7 +173,15 @@ pub fn search_hubs(tt: &Timetable, query: &str, limit: usize) -> Vec<StationSugg
         } else {
             0
         };
-        scored.push((match_score + hbf_bonus, deps, served, cidx));
+        // Factor log10(deps + 1) into primary ranking so a major hub (e.g. 615-dep
+        // `e1:100h`) beats a tiny <10-dep exact-name duplicate (e.g. 4-dep `e1:asjv`).
+        let dep_bonus = ((f64::from(deps) + 1.0).log10() * 700.0).round() as i32;
+        scored.push((
+            (match_score + hbf_bonus) * 10 + dep_bonus,
+            deps,
+            served,
+            cidx,
+        ));
     }
 
     scored.sort_unstable_by(|a, b| {
@@ -219,6 +227,26 @@ pub fn resolve_query_stops(tt: &Timetable, query: &str) -> Option<ResolvedQuery>
             name: st.name.clone(),
             level_filtered: false,
         });
+    }
+
+    // 1b. Canonical cluster id match: "e<N>:<anchor>".
+    if let Some((epoch_str, anchor_str)) = trimmed.split_once(':')
+        && let Some(num_str) = epoch_str.strip_prefix('e')
+        && !num_str.is_empty()
+        && let Ok(epoch_val) = num_str.parse::<u32>()
+        && let Ok(anchor_id) = StopId::new(anchor_str)
+    {
+        let cid = ClusterId::new(ClusterEpoch(epoch_val), anchor_id);
+        if let Some(cidx) = tt.cluster_idx(&cid) {
+            let cl = tt.cluster(cidx)?;
+            let stops: Vec<StopIdx> = tt.cluster_served_stops(cidx).collect();
+            return Some(ResolvedQuery {
+                cluster: cidx,
+                stops,
+                name: cl.name.clone(),
+                level_filtered: false,
+            });
+        }
     }
 
     // 2. Detect explicit vertical level qualifier.
@@ -456,6 +484,147 @@ mod tests {
         assert_eq!(
             tt.stop(only_tief.stops[0]).unwrap().id.as_str(),
             "1ok1_tief"
+        );
+
+        // Canonical cluster id resolution ("e<N>:<anchor>").
+        let cid_str = all.cluster;
+        let cid_key = tt.cluster(cid_str).unwrap().id.canonical_key();
+        let by_cluster_id = resolve_query_stops(&tt, &cid_key).unwrap();
+        assert_eq!(by_cluster_id.cluster, all.cluster);
+        assert_eq!(by_cluster_id.stops.len(), 2);
+        assert!(!by_cluster_id.level_filtered);
+    }
+
+    #[test]
+    fn bremen_hbf_prefers_high_dep_hub_over_tiny_exact_match() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let hub = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("100h").unwrap(),
+                name: "Bremen Hbf ZOB".into(),
+                lat: 53.083,
+                lon: 8.813,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let tiny = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("asjv").unwrap(),
+                name: "Bremen Hbf".into(),
+                lat: 53.183,
+                lon: 8.913,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let dest = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("ham").unwrap(),
+                name: "Hamburg Hbf".into(),
+                lat: 53.553,
+                lon: 10.007,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("RE1").unwrap(),
+                agency: None,
+                operator_uid: None,
+                short_name: "RE 1".into(),
+                long_name: String::new(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let add_dep = |b: &mut TimetableBuilder, from: u32, id: &str, t: i64| {
+            b.add_trip(RawTrip {
+                feed: fv,
+                line_key: line,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: "RE 1".into(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        from,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t),
+                            dep: SchedEpoch::from_utc(t),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        dest,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t + 3600),
+                            dep: SchedEpoch::from_utc(t + 3600),
+                            seq: 2,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        };
+        for i in 0..615i64 {
+            add_dep(&mut b, hub, &format!("HUB_{i}"), 1_000 + i * 60);
+        }
+        for i in 0..4i64 {
+            add_dep(&mut b, tiny, &format!("TINY_{i}"), 1_000 + i * 60);
+        }
+        let tt = b.build().unwrap();
+
+        let hits = search_hubs(&tt, "Bremen Hbf", 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].anchor_stop_id.as_str(), "100h");
+        assert_eq!(hits[0].departure_count, 615);
+        assert_eq!(hits[1].anchor_stop_id.as_str(), "asjv");
+        assert_eq!(hits[1].departure_count, 4);
+
+        let resolved = resolve_query_stops(&tt, "Bremen Hbf").unwrap();
+        assert_eq!(
+            tt.cluster(resolved.cluster).unwrap().id.canonical_key(),
+            "e1:100h"
+        );
+
+        let by_id = resolve_query_stops(&tt, "e1:asjv").unwrap();
+        assert_eq!(
+            tt.cluster(by_id.cluster).unwrap().id.canonical_key(),
+            "e1:asjv"
         );
     }
 }

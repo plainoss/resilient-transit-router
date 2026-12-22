@@ -79,6 +79,18 @@ impl HealthCounters {
         entity_count: u64,
     ) -> bool {
         let digest = Self::payload_hash(raw_bytes);
+        self.record_feed_payload_with_hash(feed_id, digest, fetched_ts, entity_count)
+    }
+
+    /// Same as [`Self::record_feed_payload`], accepting a precomputed SHA-256
+    /// hex digest so callers avoid hashing raw protobuf bytes twice.
+    pub fn record_feed_payload_with_hash(
+        &mut self,
+        feed_id: FeedId,
+        digest: String,
+        fetched_ts: EpochSec,
+        entity_count: u64,
+    ) -> bool {
         match self.feeds.get_mut(&feed_id) {
             Some(state) => {
                 state.last_fetched_ts = fetched_ts;
@@ -112,10 +124,14 @@ impl HealthCounters {
     pub fn update_from_overlay(&mut self, tt: &Timetable, overlay: &RtOverlay, now: EpochSec) {
         self.active_delayed_trips = overlay.count_active_delayed(tt, now);
         for (&tidx, tr) in &overlay.trips {
+            if tr.state.is_unavailable() {
+                continue;
+            }
             let has_pos_delay = tr.trip_delay_sec.is_some_and(|d| d > 0)
                 || tr.stop_events.iter().any(|ev| {
-                    ev.dep_delay_sec.is_some_and(|d| d > 0)
-                        || ev.arr_delay_sec.is_some_and(|d| d > 0)
+                    !ev.is_unavailable()
+                        && (ev.dep_delay_sec.is_some_and(|d| d > 0)
+                            || ev.arr_delay_sec.is_some_and(|d| d > 0))
                 });
             if has_pos_delay {
                 self.cumulative_delayed_ids.insert(tidx);
@@ -202,5 +218,143 @@ mod tests {
         let snap2 = hc.snapshot(EpochSec::new(2010));
         assert_eq!(snap2.degraded_reason, DegradedReason::None);
         assert!(snap2.is_ready());
+    }
+
+    #[test]
+    fn unavailable_trips_and_stops_excluded_from_cumulative_delayed() {
+        use chrono::NaiveDate;
+        use rtr_core::{
+            ClusterEpoch, LevelTag, OpenLicense, RealtimeState, RouteId, SchedEpoch, StopId,
+            TripId, TzId,
+        };
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, StopEventRt, StopTime, TimetableBuilder,
+            TransferPolicy, TripRt,
+        };
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("S1").unwrap(),
+                name: "S1".into(),
+                lat: 50.0,
+                lon: 8.0,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("S2").unwrap(),
+                name: "S2".into(),
+                lat: 50.1,
+                lon: 8.1,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("R1").unwrap(),
+                agency: None,
+                operator_uid: None,
+                short_name: "ICE 1".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        for tid in ["T1", "T2"] {
+            b.add_trip(RawTrip {
+                feed: fv,
+                line_key: line,
+                id: TripId::new(tid).unwrap(),
+                service_date: d,
+                short_name: "ICE 1".into(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        s1,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(1_000),
+                            dep: SchedEpoch::from_utc(1_000),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        s2,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(2_000),
+                            dep: SchedEpoch::from_utc(2_000),
+                            seq: 2,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        let t1 = tt.trip_idx(&TripId::new("T1").unwrap(), d).unwrap();
+        let t2 = tt.trip_idx(&TripId::new("T2").unwrap(), d).unwrap();
+        let mut ov = RtOverlay::empty();
+        // Cancelled trip with stale positive delay must NOT count.
+        ov.set_trip(
+            t1,
+            TripRt {
+                trip_delay_sec: Some(600),
+                state: RealtimeState::Cancelled,
+                stop_events: vec![StopEventRt::from_delays(Some(600), Some(600))],
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        // Active trip whose only positive delay is on a Skipped stop must NOT count.
+        ov.set_trip(
+            t2,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Scheduled,
+                stop_events: vec![StopEventRt {
+                    arr_delay_sec: Some(300),
+                    dep_delay_sec: Some(300),
+                    state: RealtimeState::Skipped,
+                    track_changed: false,
+                    uncertainty_sec: None,
+                }],
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut hc = HealthCounters::with_defaults();
+        hc.update_from_overlay(&tt, &ov, EpochSec::new(900));
+        assert_eq!(hc.active_delayed_trips(), 0);
+        assert_eq!(hc.cumulative_delayed_today(), 0);
     }
 }

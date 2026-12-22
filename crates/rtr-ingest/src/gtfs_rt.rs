@@ -19,6 +19,7 @@ use rtr_timetable::{
 };
 
 use crate::error::IngestError;
+use crate::gtfs::classify_service_class_from_short_name;
 use crate::health::HealthCounters;
 use crate::time::parse_yyyymmdd;
 
@@ -113,6 +114,8 @@ const TRIP_REL_DUPLICATED: i32 = 5;
 const STU_REL_SKIPPED: i32 = 1;
 const STU_REL_NO_DATA: i32 = 2;
 
+type SignatureIndex = HashMap<AddedTripSignature, Option<TripIdx>>;
+
 /// Decodes GTFS-RT protobuf bytes into a fresh [`RtOverlay`] and updates
 /// [`HealthCounters`] (content-hash freshness + active vs cumulative counts).
 pub fn decode_gtfs_rt_into_overlay(
@@ -123,10 +126,35 @@ pub fn decode_gtfs_rt_into_overlay(
     health: &mut HealthCounters,
     generation: u64,
 ) -> Result<RtOverlay, IngestError> {
+    decode_gtfs_rt_inner(
+        bytes,
+        feed_id,
+        fetched_ts,
+        tt,
+        health,
+        generation,
+        build_signature_index,
+    )
+}
+
+fn decode_gtfs_rt_inner(
+    bytes: &[u8],
+    feed_id: FeedId,
+    fetched_ts: EpochSec,
+    tt: &Timetable,
+    health: &mut HealthCounters,
+    generation: u64,
+    mut sig_builder: impl FnMut(&Timetable) -> SignatureIndex,
+) -> Result<RtOverlay, IngestError> {
     let msg = FeedMessage::decode(bytes).map_err(|e| IngestError::Protobuf(e.to_string()))?;
     let payload_sha256 = HealthCounters::payload_hash(bytes);
     let entity_count = msg.entity.len() as u64;
-    let _changed = health.record_feed_payload(feed_id.clone(), bytes, fetched_ts, entity_count);
+    let _changed = health.record_feed_payload_with_hash(
+        feed_id.clone(),
+        payload_sha256.clone(),
+        fetched_ts,
+        entity_count,
+    );
     let last_entity_change_ts = health
         .feed_state(&feed_id)
         .map_or(fetched_ts, |s| s.last_entity_change_ts);
@@ -151,8 +179,8 @@ pub fn decode_gtfs_rt_into_overlay(
     let mut added_count = 0u64;
     let mut cancelled_count = 0u64;
 
-    // Precompute dynamic trip signature -> TripIdx for ADDED/DUPLICATED matching.
-    let sig_index = build_signature_index(tt);
+    // Built lazily only when an ADDED/DUPLICATED entity is encountered.
+    let mut sig_index: Option<SignatureIndex> = None;
 
     for ent in msg.entity {
         if ent.is_deleted.unwrap_or(false) {
@@ -200,11 +228,18 @@ pub fn decode_gtfs_rt_into_overlay(
                 unmatched_entities = unmatched_entities.saturating_add(1);
                 continue;
             };
-            let first_dep_epoch = first_stu
+            let Some(first_dep_epoch) = first_stu
                 .and_then(|s| s.departure.as_ref().or(s.arrival.as_ref()))
-                .and_then(|e| e.time)
+                .and_then(|e| {
+                    let t = e.time?;
+                    let delay = i64::from(e.delay.unwrap_or(0));
+                    t.checked_sub(delay)
+                })
                 .map(SchedEpoch::from_utc)
-                .unwrap_or_else(|| SchedEpoch::from_utc(fetched_ts.get()));
+            else {
+                unmatched_entities = unmatched_entities.saturating_add(1);
+                continue;
+            };
             let line_token = tu.trip.route_id.clone().unwrap_or_default();
             let sig = AddedTripSignature {
                 service_date: sdate,
@@ -214,9 +249,10 @@ pub fn decode_gtfs_rt_into_overlay(
                 dest_stop,
                 first_dep: first_dep_epoch,
             };
-            let matched_static = sig_index.get(&sig).copied();
+            let index = sig_index.get_or_insert_with(|| sig_builder(tt));
+            let matched_static = index.get(&sig).copied().flatten();
             let idx = overlay.added_trips.len();
-            overlay.added_by_signature.insert(sig.clone(), idx);
+            overlay.added_by_signature.entry(sig.clone()).or_insert(idx);
             overlay.added_trips.push(AddedTrip {
                 rt_trip_id,
                 feed: feed_id.clone(),
@@ -289,7 +325,19 @@ pub fn decode_gtfs_rt_into_overlay(
             continue;
         }
 
-        let mut stop_events = vec![StopEventRt::NO_DATA; sched_stops.len()];
+        // Initialize unreported stops from trip-level delay (if any) so that an
+        // explicit STU_REL_NO_DATA stop event can remain distinct (NoData) and
+        // never get masked by trip_delay_sec. Leave stop_events empty when there
+        // are no stop_time_updates.
+        let mut stop_events = if tu.stop_time_update.is_empty() {
+            Vec::new()
+        } else {
+            let default_ev = match tu.delay {
+                Some(d) => StopEventRt::from_delays(Some(d), Some(d)),
+                None => StopEventRt::NO_DATA,
+            };
+            vec![default_ev; sched_stops.len()]
+        };
         let mut track_overrides: Vec<(u32, String)> = Vec::new();
         let mut max_pos_delay: Option<i32> = tu.delay.filter(|&d| d > 0);
         let mut min_neg_delay: Option<i32> = tu.delay.filter(|&d| d < 0);
@@ -435,17 +483,25 @@ pub fn decode_gtfs_rt_into_overlay(
 }
 
 fn infer_class_from_token(token: &str) -> String {
-    let up = token.trim().to_ascii_uppercase();
-    for p in ["ICE", "ECE", "IC", "EC", "RE", "RB", "S"] {
-        if up.starts_with(p) {
-            return p.to_string();
-        }
+    if let Some((cls, _)) = classify_service_class_from_short_name(token) {
+        cls
+    } else {
+        token.trim().to_ascii_uppercase()
     }
-    up
 }
 
-fn build_signature_index(tt: &Timetable) -> HashMap<AddedTripSignature, TripIdx> {
-    let mut map = HashMap::with_capacity(tt.n_trips());
+fn insert_unique_sig(map: &mut SignatureIndex, sig: AddedTripSignature, tidx: TripIdx) {
+    map.entry(sig)
+        .and_modify(|existing| {
+            if *existing != Some(tidx) {
+                *existing = None;
+            }
+        })
+        .or_insert(Some(tidx));
+}
+
+fn build_signature_index(tt: &Timetable) -> SignatureIndex {
+    let mut map: SignatureIndex = HashMap::with_capacity(tt.n_trips());
     for (i, tr) in tt.trips().iter().enumerate() {
         let tidx = TripIdx(i as u32);
         let stops = tt.stops_of_trip(tidx);
@@ -462,17 +518,312 @@ fn build_signature_index(tt: &Timetable) -> HashMap<AddedTripSignature, TripIdx>
         ) else {
             continue;
         };
-        map.insert(
-            AddedTripSignature {
+        let base_sig = AddedTripSignature {
+            service_date: tr.service_date,
+            service_class: line.service_class.clone(),
+            line_token: line.short_name.clone(),
+            origin_stop: origin.clone(),
+            dest_stop: dest.clone(),
+            first_dep: first_t.dep,
+        };
+        insert_unique_sig(&mut map, base_sig, tidx);
+        if line.gtfs_id.as_str() != line.short_name && !line.gtfs_id.as_str().is_empty() {
+            let rid_sig = AddedTripSignature {
                 service_date: tr.service_date,
-                service_class: line.service_class.clone(),
-                line_token: line.short_name.clone(),
+                service_class: infer_class_from_token(line.gtfs_id.as_str()),
+                line_token: line.gtfs_id.as_str().to_string(),
                 origin_stop: origin,
                 dest_stop: dest,
                 first_dep: first_t.dep,
-            },
-            tidx,
-        );
+            };
+            insert_unique_sig(&mut map, rid_sig, tidx);
+        }
     }
     map
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use rtr_core::{ClusterEpoch, LevelTag, OpenLicense, RouteId, TzId};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+
+    fn mini_tt(duplicate_trip: bool) -> (Timetable, NaiveDate, TripId, TripId) {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("A").unwrap(),
+                name: "A".into(),
+                lat: 50.0,
+                lon: 8.0,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("B").unwrap(),
+                name: "B".into(),
+                lat: 51.0,
+                lon: 9.0,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("S1_ROUTE").unwrap(),
+                agency: None,
+                operator_uid: None,
+                short_name: "S1".into(),
+                long_name: String::new(),
+                route_type: 109,
+                service_class: "S".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let t1_id = TripId::new("T1").unwrap();
+        let t2_id = TripId::new("T2").unwrap();
+        for tid in if duplicate_trip {
+            vec![t1_id.clone(), t2_id.clone()]
+        } else {
+            vec![t1_id.clone()]
+        } {
+            b.add_trip(RawTrip {
+                feed: fv,
+                line_key: line,
+                id: tid,
+                service_date: d,
+                short_name: "S1".into(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        s1,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(1_000),
+                            dep: SchedEpoch::from_utc(1_000),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        s2,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(2_000),
+                            dep: SchedEpoch::from_utc(2_000),
+                            seq: 2,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        (b.build().unwrap(), d, t1_id, t2_id)
+    }
+
+    #[test]
+    fn infer_class_matches_gtfs_rules() {
+        assert_eq!(infer_class_from_token("S1"), "S");
+        assert_eq!(infer_class_from_token("s12"), "S");
+        assert_eq!(infer_class_from_token("STUTT"), "STUTT");
+        assert_eq!(infer_class_from_token("REX 1"), "REX 1");
+        assert_eq!(infer_class_from_token("RE 70"), "RE");
+        assert_eq!(infer_class_from_token("ICE 22"), "ICE");
+        assert_eq!(infer_class_from_token("IRE 1"), "IRE");
+    }
+
+    #[test]
+    fn normal_feed_skips_signature_index_lazily() {
+        let (tt, _d, t1_id, _t2_id) = mini_tt(false);
+        let msg = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(1_000),
+            },
+            entity: vec![FeedEntity {
+                id: "e1".into(),
+                is_deleted: None,
+                trip_update: Some(TripUpdate {
+                    trip: TripDescriptor {
+                        trip_id: Some(t1_id.as_str().into()),
+                        start_time: None,
+                        start_date: Some("20261222".into()),
+                        schedule_relationship: Some(TRIP_REL_SCHEDULED),
+                        route_id: Some("S1_ROUTE".into()),
+                    },
+                    stop_time_update: vec![StopTimeUpdate {
+                        stop_sequence: Some(2),
+                        arrival: None,
+                        departure: None,
+                        stop_id: Some("B".into()),
+                        schedule_relationship: Some(STU_REL_NO_DATA),
+                    }],
+                    timestamp: None,
+                    delay: Some(300),
+                }),
+            }],
+        };
+        let pb = msg.encode_to_vec();
+        let mut hc = HealthCounters::new(900);
+        let mut calls = 0usize;
+        let ov = decode_gtfs_rt_inner(
+            &pb,
+            FeedId::new("rt").unwrap(),
+            EpochSec::new(1_000),
+            &tt,
+            &mut hc,
+            1,
+            |t| {
+                calls += 1;
+                build_signature_index(t)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls, 0,
+            "signature index must not be built without ADDED/DUPLICATED"
+        );
+        let t1 = *tt.trip_instances(&t1_id).first().unwrap();
+        // Stop 0 unreported -> inherits tu.delay (300); Stop 1 explicit NO_DATA -> None!
+        assert_eq!(ov.dep_delay_sec(t1, 0), Some(300));
+        assert_eq!(ov.dep_delay_sec(t1, 1), None);
+    }
+
+    #[test]
+    fn added_trip_uses_sched_dep_matches_route_id_and_skips_collisions() {
+        let (tt, _d, t1_id, _t2_id) = mini_tt(false);
+        let t1 = *tt.trip_instances(&t1_id).first().unwrap();
+        let added_msg = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(9_999),
+            },
+            entity: vec![
+                // Valid ADDED with rt time=1120, delay=120 => sched dep = 1000, matching route_id S1_ROUTE.
+                FeedEntity {
+                    id: "a1".into(),
+                    is_deleted: None,
+                    trip_update: Some(TripUpdate {
+                        trip: TripDescriptor {
+                            trip_id: Some("ADD1".into()),
+                            start_time: None,
+                            start_date: Some("20261222".into()),
+                            schedule_relationship: Some(TRIP_REL_ADDED),
+                            route_id: Some("S1_ROUTE".into()),
+                        },
+                        stop_time_update: vec![
+                            StopTimeUpdate {
+                                stop_sequence: Some(1),
+                                arrival: None,
+                                departure: Some(StopTimeEvent {
+                                    delay: Some(120),
+                                    time: Some(1_120),
+                                    uncertainty: None,
+                                }),
+                                stop_id: Some("A".into()),
+                                schedule_relationship: Some(0),
+                            },
+                            StopTimeUpdate {
+                                stop_sequence: Some(2),
+                                arrival: Some(StopTimeEvent {
+                                    delay: None,
+                                    time: Some(2_120),
+                                    uncertainty: None,
+                                }),
+                                departure: None,
+                                stop_id: Some("B".into()),
+                                schedule_relationship: Some(0),
+                            },
+                        ],
+                        timestamp: None,
+                        delay: None,
+                    }),
+                },
+                // Missing origin time -> left unmatched instead of using fetched_ts.
+                FeedEntity {
+                    id: "a2".into(),
+                    is_deleted: None,
+                    trip_update: Some(TripUpdate {
+                        trip: TripDescriptor {
+                            trip_id: Some("ADD2".into()),
+                            start_time: None,
+                            start_date: Some("20261222".into()),
+                            schedule_relationship: Some(TRIP_REL_ADDED),
+                            route_id: Some("S1_ROUTE".into()),
+                        },
+                        stop_time_update: vec![StopTimeUpdate {
+                            stop_sequence: Some(1),
+                            arrival: None,
+                            departure: None,
+                            stop_id: Some("A".into()),
+                            schedule_relationship: Some(0),
+                        }],
+                        timestamp: None,
+                        delay: None,
+                    }),
+                },
+            ],
+        };
+        let pb = added_msg.encode_to_vec();
+        let mut hc = HealthCounters::new(900);
+        let ov = decode_gtfs_rt_into_overlay(
+            &pb,
+            FeedId::new("rt").unwrap(),
+            EpochSec::new(1_000),
+            &tt,
+            &mut hc,
+            1,
+        )
+        .unwrap();
+        assert_eq!(ov.added_trips.len(), 1);
+        let added0 = ov.added_trips.first().unwrap();
+        assert_eq!(added0.signature.first_dep, SchedEpoch::from_utc(1_000));
+        assert_eq!(added0.matched_static, Some(t1));
+        assert_eq!(ov.feed_meta.first().unwrap().unmatched_entities, 1);
+
+        // Collision: two distinct static trips share the exact same signature -> None (ambiguous).
+        let (tt_dup, _, _, _) = mini_tt(true);
+        let ov_dup = decode_gtfs_rt_into_overlay(
+            &pb,
+            FeedId::new("rt").unwrap(),
+            EpochSec::new(1_000),
+            &tt_dup,
+            &mut hc,
+            2,
+        )
+        .unwrap();
+        assert_eq!(ov_dup.added_trips.len(), 1);
+        assert_eq!(ov_dup.added_trips.first().unwrap().matched_static, None);
+    }
 }

@@ -87,12 +87,18 @@ pub fn service_day_anchor_utc(date: NaiveDate, tz: Tz) -> Option<i64> {
     local_noon.timestamp().checked_sub(12 * 3600)
 }
 
+/// Resolves a pre-parsed GTFS time offset (seconds since local noon minus 12h)
+/// on `service_date` in timezone `tz` into an absolute UTC [`SchedEpoch`].
+pub fn resolve_gtfs_offset(date: NaiveDate, tz: Tz, offset_sec: i64) -> Option<SchedEpoch> {
+    let anchor = service_day_anchor_utc(date, tz)?;
+    anchor.checked_add(offset_sec).map(SchedEpoch::from_utc)
+}
+
 /// Resolves a GTFS time string (`HH:MM:SS`, including `>= 24:00:00`) on
 /// `service_date` in timezone `tz` into an absolute UTC [`SchedEpoch`].
 pub fn resolve_gtfs_timestamp(date: NaiveDate, tz: Tz, gtfs_time: &str) -> Option<SchedEpoch> {
     let offset_sec = parse_gtfs_time_sec(gtfs_time)?;
-    let anchor = service_day_anchor_utc(date, tz)?;
-    anchor.checked_add(offset_sec).map(SchedEpoch::from_utc)
+    resolve_gtfs_offset(date, tz, offset_sec)
 }
 
 #[cfg(test)]

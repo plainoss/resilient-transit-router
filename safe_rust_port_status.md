@@ -426,3 +426,64 @@
    - *Alternative considered:* Copying live bags into a fresh arena after each round — rejected due to extra allocation/copying and parent-index remapping complexity.
 3. **Dense cluster-index cycle check (`visited_cluster` + `visited_ancestor_cluster`) rather than tightening `risk_slack_sec`.**
    - *Rationale:* Eliminates 100% of hub U-turn loops (including `FRA->Basel` 71.8%) while keeping full `45 min` `ε`-slack safety margin for slower-but-safer direct options like `ICE 11`.
+
+---
+
+## Stage 3.3 — audit-fix-core-data
+
+- **Branch:** `feat/audit-fix-core-data` (from `origin/main` `86c7e04`)
+- **Ownership:** `crates/rtr-core/`, `crates/rtr-timetable/`, `crates/rtr-ingest/`, and this section of `safe_rust_port_status.md`. No changes to `rtr-routing`, `rtr-serve`, `rtr-ml`, `rtr-archive`, `bins/`, `engine/`, `services/`, or `Cargo.lock`.
+
+### Audit 1 Findings Fixed (14/14)
+
+#### HIGH
+1. **`crates/rtr-ingest/src/gtfs.rs` + `time.rs` — bounded reads, streaming dir hash, single `ZipArchive`, zero-String `stop_times`:**
+   - Added `read_bounded` using `take(max_bytes + 1)` returning `IngestError::InvalidZip` on oversize/zip-bomb entries (`MAX_ENTRY_BYTES = 1 GiB`, `MAX_ZIP_FILE_BYTES = 1 GiB`) across `ZipPath`, `Dir`, and `Zip` reads.
+   - Stream-hashed directory files with `std::io::copy(&mut f, &mut hasher)` instead of buffering whole files into RAM.
+   - Stored a single `ZipArchive<Cursor<Vec<u8>>>` in `FeedBackend::Zip` so the central directory is parsed once per archive rather than once per file.
+   - Parsed `arrival_time`/`departure_time` directly into `Option<i64>` offsets via `parse_gtfs_time_sec` (reusing shared `resolve_gtfs_offset` in `time.rs`), eliminating two heap `String` allocations per stop-time row while preserving per-trip rejection on invalid timestamps.
+   - Unit test: `read_bounded_rejects_oversized_zip_entry`.
+2. **`crates/rtr-ingest/src/gtfs_rt.rs` — lazy `signature_index`:**
+   - Changed `build_signature_index(tt)` to run lazily via `sig_index.get_or_insert_with(...)` only when an `ADDED`/`DUPLICATED` entity is encountered, eliminating the ~147–190 MB transient allocation on normal RT polls.
+   - Unit test: `normal_feed_skips_signature_index_lazily` (asserts `0` builder invocations on a normal feed).
+3. **`crates/rtr-timetable/src/station_search.rs` + `builder.rs` — `Bremen Hbf` ranking fix:**
+   - Factored `((f64::from(deps) + 1.0).log10() * 700.0).round() as i32` into primary ranking score (`(match_score + hbf_bonus) * 10 + dep_bonus`) so a major hub (`e1:100h`, 615 deps, prefix match) outranks a tiny `<10`-dep exact-name duplicate (`e1:asjv`, 4 deps) without adding arbitrary cliffs (`exact` 100-dep still beats `starts` 1000-dep; `exact` 4-dep rural still beats `starts` 100-dep).
+   - Preferred a `LocationKind::Station` member's display name in `builder.rs` when a stable anchor is a platform (without altering `ClusterId` identity or `pick_cluster_anchor`).
+   - Unit test: `bremen_hbf_prefers_high_dep_hub_over_tiny_exact_match`.
+4. **`crates/rtr-ingest/src/gtfs_rt.rs` — `ADDED`/`DUPLICATED` matching correctness:**
+   - Derived scheduled origin departure as `e.time - i64::from(e.delay.unwrap_or(0))` and skipped/counted as `unmatched_entities` when absent instead of fabricating `fetched_ts`.
+   - Shared `gtfs::classify_service_class_from_short_name` (`S` + ASCII digit, non-alphabetic boundary for `RE`/`RB`/`IRE`/`R`/etc.) so `infer_class_from_token` matches `gtfs.rs::classify_service_class`.
+   - Indexed both `line.short_name` and `line.gtfs_id` (`route_id`) in `build_signature_index`.
+   - Stored `Option<TripIdx>` in `SignatureIndex` so distinct-trip signature collisions become ambiguous (`None`) instead of silently overwriting; used `entry(...).or_insert(idx)` on `overlay.added_by_signature`.
+   - Unit tests: `infer_class_matches_gtfs_rules`, `added_trip_uses_sched_dep_matches_route_id_and_skips_collisions`.
+
+#### MEDIUM
+5. **`crates/rtr-timetable/src/rt_overlay.rs` + `crates/rtr-ingest/src/health.rs` + `gtfs_rt.rs` — unavailable & explicit `NO_DATA` guards:**
+   - Guarded `StopEventRt::rt_arr`/`rt_dep` with `if self.is_unavailable() { return None; }`.
+   - Guarded `TripRt::event_at`, `TripRt::has_active_delay`, and `RtOverlay::arr_delay_sec`/`dep_delay_sec` with `tr.state.is_unavailable()`.
+   - Distinguished explicit `STU_REL_NO_DATA` from unreported stops: `gtfs_rt.rs` seeds unreported stops from `tu.delay` (leaving `stop_events` empty when `tu.stop_time_update` is empty) while writing explicit `StopEventRt::NO_DATA` for `STU_REL_NO_DATA`; `rt_overlay.rs` returns `None` / skips `ev.state == RealtimeState::NoData` instead of masking it with `trip_delay_sec`. Updated `unavailable_stop_event_does_not_fall_back_to_trip_delay` (old masking check at line 485) and verified unreported stops in `gtfs_rt.rs` and empty-`stop_events` `TripRt`.
+   - Guarded `health.rs::update_from_overlay` with `if tr.state.is_unavailable() { continue; }` and `!ev.is_unavailable()`.
+   - Follow-up note (outside ownership): `rtr-routing/src/rtr_timetable_adapter.rs:318` currently checks only `ev.is_unavailable()` when falling back to `trip_delay_sec`; it should also check `ev.state == RealtimeState::NoData` if explicit `STU_REL_NO_DATA` needs to suppress trip-level fallback on the routing adapter path.
+6. **`crates/rtr-ingest/src/gtfs.rs` — blank `stop_timezone` fallback:**
+   - Recorded only explicit valid `stop_timezone` entries in `stop_tzs` so blank values fall back to the serving route's `agency_timezone` (`rm.tz`) instead of the first agency in `agency.txt`.
+   - Unit test: `blank_stop_tz_uses_route_agency_tz_and_empty_transfer_type_is_zero`.
+7. **`crates/rtr-timetable/src/builder.rs` — parent-child star clustering docs:**
+   - Documented the GTFS parent-child star membership exception clearly on `build_clusters`, union-find loop, and clique-diameter guard (preserving `2or8`/`1ok1` and `d57m`/`88lx` merges).
+8. **`crates/rtr-timetable/src/builder.rs` — deterministic `#2`/`#3` collision suffixes:**
+   - Looped `while !seen_*.insert(candidate)` appending `#2`, `#3`, ... on 3rd+ collisions for both `lines` (`seen_line_ids`) and `trips` (`seen_trip_id_date`).
+   - Unit test: `third_line_and_trip_collision_gets_deterministic_hash_suffix`.
+
+#### LOW
+9. **`crates/rtr-core/src/ids.rs`:** Lowercased `feed` in `OperatorUid::parse` to match `from_parts` and `schema.py` (tested in `operator_uid_validates_namespace`).
+10. **`crates/rtr-core/src/time.rs`:** Implemented custom `Deserialize` for `RealtimeState` via a mirror enum preserving the exact tagged JSON format while validating `Delayed(d >= 0)` and `Early(d <= 0)` (tested in `realtime_state_serde_validates_delay_signs`).
+11. **`crates/rtr-timetable/src/station_search.rs`:** Added `"e<N>:<anchor>"` cluster ID lookup in `resolve_query_stops` (tested in `search_and_resolve_cluster_and_level` and `bremen_hbf_prefers_high_dep_hub_over_tiny_exact_match`).
+12. **`crates/rtr-timetable/src/builder.rs`:** Updated stale comment on same-cluster same-level footpaths (no cap is enforced).
+13. **`crates/rtr-ingest/src/gtfs.rs` + `health.rs` + `gtfs_rt.rs`:** Counted invalid UTF-8 `levels.csv` in `bad_level_rows`; propagated CSV errors in `parse_agencies` instead of `.flatten()`; treated blank `transfer_type` as `0` per GTFS spec (not `2`); added `HealthCounters::record_feed_payload_with_hash` so `gtfs_rt.rs` hashes raw protobuf bytes once (tested in `gtfs.rs`).
+14. **`crates/rtr-core/src/schema.rs`:** Added duplicate-name, `checked_add` overflow, and non-overlap checks for non-empty sections in `RtrmManifest::validate`, plus `byte_offset + byte_len <= payload_len` bounds check in `RtrmHeader::verify_manifest_consistency` (updated existing fixture test + added negative/adjacent tests).
+
+### Verification (`CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2`)
+- `cargo +stable fmt --all --check` — passed
+- `cargo +stable clippy --workspace --all-targets --locked --ignore-rust-version -- -D warnings` — passed
+- `cargo test --workspace --locked` — `151` passed + `2` doc-tests (`153` total), `0` failed, `4` ignored (`rtr_archive: 2`, `rtr_cli: 24`, `rtr_core: 29`, `rtr_ingest: 10+6`, `rtr_ml: 11+3`, `rtr_routing: 11+5+9`, `rtr_serve: 0+9+20`, `rtr_timetable: 12`, doc-tests: `2`)
+- `cargo check -p rtr --no-default-features --features edge --locked` — passed
+- `cargo tree -p rtr --no-default-features --features edge -i zstd-sys --locked` — empty (`did not match any packages`)
