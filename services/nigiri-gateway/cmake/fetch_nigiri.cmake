@@ -82,6 +82,11 @@ function(fetch_and_link_nigiri)
 
   # Because nigiri's CMakeLists.txt skips include(cmake/pkg.cmake) when
   # PROJECT_IS_TOP_LEVEL is FALSE, add deps/ explicitly before nigiri itself.
+  # Pre-create generated output dirs required by CMake 4.x Makefiles generators.
+  file(MAKE_DIRECTORY
+    "${CMAKE_BINARY_DIR}/nigiri-deps/date/ianatzdb/obj"
+    "${CMAKE_BINARY_DIR}/nigiri-build/generated/gtfsrt"
+  )
   if (IS_DIRECTORY "${_nigiri_deps}" AND NOT TARGET cista)
     add_subdirectory("${_nigiri_deps}" "${CMAKE_BINARY_DIR}/nigiri-deps" EXCLUDE_FROM_ALL)
   endif ()

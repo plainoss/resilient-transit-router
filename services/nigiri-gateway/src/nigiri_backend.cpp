@@ -7,6 +7,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,7 @@
 // Real motis-project/nigiri headers (pinned commit 6606beada78f4ab8d69c6987002aaa59da9566aa).
 // ZERO LOC modified in nigiri.
 #include "date/date.h"
+#include "nigiri/loader/load.h"
 #include "nigiri/routing/journey.h"
 #include "nigiri/routing/query.h"
 #include "nigiri/routing/raptor/raptor_state.h"
@@ -33,6 +35,7 @@
 #include "nigiri/rt/gtfsrt_update.h"
 #include "nigiri/rt/rt_timetable.h"
 #include "nigiri/timetable.h"
+#include "utl/progress_tracker.h"
 
 namespace rtr::gateway {
 
@@ -322,21 +325,43 @@ class NigiriBackend final : public RoutingBackend {
                       std::string const& gtfsrt_path) override {
     ReloadResult res;
     try {
-      auto new_tt = std::make_shared<cista::wrapped<nigiri::timetable>>(
-          nigiri::timetable::read(std::filesystem::path(timetable_path)));
+      auto holder = std::make_shared<TimetableHolder>();
+      std::filesystem::path const p(timetable_path);
+      if (std::filesystem::is_directory(p) || p.extension() == ".zip") {
+        auto const today = date::floor<date::days>(system_clock::now());
+        // Wide service window covering active & upcoming GTFS feeds.
+        nigiri::interval<date::sys_days> const range{
+            today - date::days{14}, today + date::days{45}};
+        nigiri::loader::timetable_source src{
+            .tag_ = cfg_.feed_ns,
+            .path_ = timetable_path,
+            .loader_config_ = {},
+        };
+        nigiri::loader::finalize_options opts{};
+        auto const pt_guard = utl::activate_progress_tracker("nigiri-gateway");
+        holder->loaded.emplace(nigiri::loader::load({src}, opts, range));
+      } else {
+        holder->mapped.emplace(nigiri::timetable::read(p));
+      }
+      auto const& loaded_tt = holder->get();
+      auto rt_day = date::floor<date::days>(system_clock::now());
+      auto const tt_iv = loaded_tt.internal_interval_days();
+      if (rt_day < tt_iv.from_ || rt_day >= tt_iv.to_) {
+        rt_day = tt_iv.from_;
+      }
       auto new_rtt = std::make_shared<nigiri::rt_timetable>(
-          nigiri::rt::create_rt_timetable(**new_tt, date::floor<date::days>(system_clock::now())));
+          nigiri::rt::create_rt_timetable(loaded_tt, rt_day));
       std::int64_t feed_ts = 0;
 
       if (!gtfsrt_path.empty() && std::filesystem::exists(gtfsrt_path)) {
         auto const pb = read_binary_file(gtfsrt_path);
         auto const stats = nigiri::rt::gtfsrt_update_buf(
-            **new_tt, *new_rtt, nigiri::source_idx_t{0}, cfg_.feed_ns, pb, false);
+            loaded_tt, *new_rtt, nigiri::source_idx_t{0}, cfg_.feed_ns, pb, false);
         feed_ts = duration_cast<seconds>(stats.feed_timestamp_.time_since_epoch()).count();
       }
 
       std::lock_guard lock(mu_);
-      tt_ = std::move(new_tt);
+      tt_ = std::move(holder);
       rtt_ = std::move(new_rtt);
       rt_feed_ts_ = feed_ts;
       ++generation_;
@@ -361,7 +386,7 @@ class NigiriBackend final : public RoutingBackend {
     resp.from = req.from;
     resp.to = req.to;
 
-    std::shared_ptr<cista::wrapped<nigiri::timetable>> tt_snap;
+    std::shared_ptr<TimetableHolder> tt_snap;
     std::shared_ptr<nigiri::rt_timetable> rtt_snap;
     meat::TransferOverrideTable overrides_snap;
     meat::SubMinuteDelayOverlay overlay_snap;
@@ -378,7 +403,7 @@ class NigiriBackend final : public RoutingBackend {
       return resp;
     }
 
-    auto const& tt = **tt_snap;
+    auto const& tt = tt_snap->get();
     auto const from_loc =
         tt.find(nigiri::location_id{req.from, nigiri::source_idx_t{0}});
     auto const to_loc =
@@ -541,9 +566,17 @@ class NigiriBackend final : public RoutingBackend {
   }
 
  private:
+  struct TimetableHolder {
+    std::optional<cista::wrapped<nigiri::timetable>> mapped;
+    std::optional<nigiri::timetable> loaded;
+    nigiri::timetable const& get() const {
+      return loaded.has_value() ? *loaded : **mapped;
+    }
+  };
+
   GatewayConfig cfg_;
   mutable std::mutex mu_;
-  std::shared_ptr<cista::wrapped<nigiri::timetable>> tt_;
+  std::shared_ptr<TimetableHolder> tt_;
   std::shared_ptr<nigiri::rt_timetable> rtt_;
   meat::TransferOverrideTable overrides_;
   meat::SubMinuteDelayOverlay delay_overlay_;

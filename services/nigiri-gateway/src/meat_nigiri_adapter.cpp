@@ -74,7 +74,7 @@ CorridorEnvelope build_corridor_envelope_from_nigiri(
       nigiri::routing::one_to_all<nigiri::direction::kBackward>(tt, rtt, std::move(q));
 
   for (auto loc_idx = nigiri::location_idx_t{0};
-       nigiri::to_idx(loc_idx) < tt.n_locations(); ++loc_idx) {
+       cista::to_idx(loc_idx) < tt.n_locations(); ++loc_idx) {
     auto const fastest = nigiri::routing::get_fastest_one_to_all_offsets(
         tt, state, nigiri::direction::kBackward, loc_idx, deadline_tp, max_transfers);
     if (fastest.k_ != std::numeric_limits<std::uint8_t>::max()) {
