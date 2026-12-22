@@ -128,3 +128,62 @@
    - *Alternative considered:* Stubbing routing inside `rtr-cli` — rejected (out of scope and violates crate boundaries).
 6. **`ops feeds-health` accepts a superset JSON (`HealthSnapshotInput`).**
    - *Choice:* Flattens `rtr_core::HealthSnapshot` and adds optional `now_ts`, `forecast_ts`, `forecast_age_sec` without modifying frozen `rtr-core`.
+
+---
+
+## Stage 2 — `timetable` (`rtr-timetable` + `rtr-ingest`)
+
+> **Branch:** `feat/s2-timetable` (rebased onto `origin/main` `7771b64`)
+> **Step 0 API Freeze SHA:** `e4ca945` (pre-rebase `b58e682`, posted to `@routing` in board `#19`)
+
+### Deliverables
+
+| Area | Path(s) | Status |
+| :--- | :--- | :--- |
+| Dense `u32` indices | `crates/rtr-timetable/src/idx.rs` | Done |
+| Domain model (`Stop`, `Cluster`, `Line`, `Route`, `Trip`, `StopTime`, `Footpath`, `InterLevelEdge`, `Block`, `Coupling`, `TransferPolicy`) | `crates/rtr-timetable/src/model.rs` | Done |
+| Immutable owned `Timetable` (`Send + Sync`, no `memmap2`) + CSR lookups | `crates/rtr-timetable/src/timetable.rs` | Done |
+| `RtOverlay` (`StopEventRt`, `TripRt`, `AddedTrip`/`AddedTripSignature`, `FeedRtMeta`, `NoData` default) | `crates/rtr-timetable/src/rt_overlay.rs` | Done |
+| `TimetableBuilder`: cross-feed `<= 150 m` clique clustering, `(epoch, anchor_id)` stability, stay-seated `block_id`, split/join couplings, transitive footpath closure | `crates/rtr-timetable/src/builder.rs` | Done |
+| Hub autocomplete & cluster/level query resolution (`station_search.rs` salvage) | `crates/rtr-timetable/src/station_search.rs` | Done |
+| Optional `feature = "wire"` compact delta codec (`RTRD` v1) + legacy `RTRP` v1/v2 read-only decoder (`clippy::indexing_slicing = "deny"`) | `crates/rtr-timetable/src/wire.rs` | Done |
+| DST-correct `chrono-tz` local-noon-minus-12h parser (no hardcoded Berlin TZ) | `crates/rtr-ingest/src/time.rs` | Done |
+| `HealthCounters` (restart-invariant `active_delayed_trips` vs `cumulative_delayed_today`, SHA-256 `last_entity_change_ts`) | `crates/rtr-ingest/src/health.rs` | Done |
+| Fuzz-hardened GTFS static zip/dir parser (refuses FV-only unless overridden, `clippy::indexing_slicing = "deny"`) | `crates/rtr-ingest/src/gtfs.rs` | Done |
+| Hand-written `prost` GTFS-RT v2 decoder into `RtOverlay` (never overwrites `SchedEpoch`, `ADDED` signature matching, track-change detection) | `crates/rtr-ingest/src/gtfs_rt.rs` | Done |
+| Gated Stage 6 stubs (`eu-xml`, `openboards` emitting `GatedPayload` only) | `crates/rtr-ingest/src/{eu_xml,openboards}.rs` | Done |
+| Synthetic + fuzz + health-restart + `#[ignore]` real-data integration tests | `crates/rtr-ingest/tests/integration.rs` | Done |
+
+### Real-Data DE GTFS Load Benchmark (`#[ignore]`)
+
+- **Command:** `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 RTR_GTFS_DIR=<data/raw> cargo test -p rtr-ingest --test integration real_de_gtfs_loads_and_merges_known_pairs --release --locked -- --ignored --nocapture`
+- **Inputs:** real DE `fv_free.zip` + `rv_free.zip` (service date `2026-12-22`, gitignored, not committed)
+- **Result:** **PASS** — loaded in **`0.78s`**, peak RSS **`173.5 MB`**
+- **Graph stats:** `stops=25512`, `clusters=8193`, `lines=1051`, `routes=13598`, `trips=43647`, `bad_stops=0`, `bad_st=0`
+- **Real cross-feed merges verified:** `2or8 <-> 1ok1` (Frankfurt Hbf / tief) and `d57m <-> 88lx` (Hamburg Hbf) share identical `ClusterId`.
+
+### Verification Results
+
+- `cargo +stable fmt --all --check` — **PASS**
+- `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 cargo +stable clippy -p rtr-timetable --all-targets --features wire --locked --ignore-rust-version -- -D warnings` — **PASS** (0 warnings)
+- `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 cargo +stable clippy -p rtr-ingest --all-targets --features eu-xml,openboards --locked --ignore-rust-version -- -D warnings` — **PASS** (0 warnings)
+- `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 cargo test -p rtr-timetable --features wire --locked` — **PASS** (`9 passed, 0 failed`)
+- `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 cargo test -p rtr-ingest --features eu-xml,openboards --locked` — **PASS** (`3 unit + 6 integration passed, 1 ignored, 0 failed`)
+
+### Autonomous Engineering Decisions
+
+1. **Owned safe-Rust `Timetable` (no `memmap2`).**
+   - *Rationale:* Real DE `fv_free + rv_free` loads in `0.78s` at `173.5 MB` RSS into fully owned `Vec`s with `#![forbid(unsafe_code)]`, eliminating mmap truncation UB while leaving per-tick swaps on `Arc<RtOverlay>`.
+   - *Alternative considered:* `memmap2` snapshot loader — deferred unless EU-scale (`> 1M` stops) exceeds budgeted RAM.
+2. **True clique constraint (`<= 150 m` between all top-level pairs across merged groups) using latitude-row-consistent spatial hashing.**
+   - *Rationale:* Prevents transitive chaining across cities while keeping clustering deterministic regardless of `HashMap` order; fixed two real bugs caught by the synthetic test (per-stop `cos_lat` bucket drift and pre-existing parent-child union-find root keying in `top_members`).
+   - *Alternative considered:* Single-linkage union-find — rejected because dense urban stop graphs chain beyond `150 m`.
+3. **Pure-Rust IEEE CRC32 in `rtr-timetable::wire` (`feature = "wire"`).**
+   - *Rationale:* Keeps `rtr-timetable` free of extra dependencies while matching `crc32fast` (`0xCBF4_3926` vector) for both `RTRD` v1 deltas and legacy `RTRP` v1/v2 snapshots.
+   - *Alternative considered:* Adding `crc32fast` dependency to `rtr-timetable` — unnecessary for delta-sized frames.
+4. **Separate `StopEventRt` / `TripRt` in `RtOverlay` with `chrono-tz` local-noon-minus-12h parsing.**
+   - *Rationale:* Enforces `SchedEpoch` vs `RtEpoch` separation at the type level and handles 23h/25h DST days plus non-Berlin timezones (`Europe/London`) without hardcoded defaults.
+   - *Alternative considered:* Mutating stop times in-place on RT updates — rejected (breaks `ECE 20 @ 10:20 +2m` regression).
+5. **Gated Stage 6 stubs for `eu-xml` and `openboards`.**
+   - *Rationale:* `openboards` uses `GatedPayload::new_commercial_gated` exclusively (no `OpenPayload` path); both features compile cleanly off by default.
+6. **Note on `Cargo.lock`:** `chrono` uses `features = ["std", "serde"]` (offline cached `0.4.46`); `chrono-tz` (`0.10.4`), `csv` (`1.4.0`), `zip` (`2.6.1`, `deflate` only), and `prost` (`0.13.5`) resolved strictly offline.

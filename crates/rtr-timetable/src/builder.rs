@@ -773,6 +773,12 @@ impl UnionFind {
     }
 }
 
+fn lon_cell_for_row(cell_lat: f64, gy: i64) -> f64 {
+    let row_lat = ((gy as f64) + 0.5) * cell_lat;
+    let cos_lat = row_lat.to_radians().cos().abs().max(0.05);
+    (cell_lat / cos_lat).max(1e-6)
+}
+
 /// Spatial grid bucketing co-located parent/standalone stops into cliques
 /// of diameter `<= radius_m` (haversine). Children always join their parent.
 fn build_clusters(
@@ -794,7 +800,7 @@ fn build_clusters(
 
     // Spatial hash over top-level stops (parent stations + parentless stops).
     if radius_m > 0.0 {
-        let cell_lat = (radius_m / 111_320.0).max(1e-6);
+        let cell_lat = (radius_m / 111_000.0).max(1e-6);
         let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
         let mut top_level: Vec<usize> = Vec::new();
         for (i, s) in stops.iter().enumerate() {
@@ -804,10 +810,8 @@ fn build_clusters(
             if !s.lat.is_finite() || !s.lon.is_finite() {
                 continue;
             }
-            // Scale longitude cell by cos(lat) so cells stay roughly square.
-            let cos_lat = s.lat.to_radians().cos().abs().max(0.1);
-            let cell_lon = (cell_lat / cos_lat).max(1e-6);
             let gy = (s.lat / cell_lat).floor() as i64;
+            let cell_lon = lon_cell_for_row(cell_lat, gy);
             let gx = (s.lon / cell_lon).floor() as i64;
             grid.entry((gy, gx)).or_default().push(i);
             top_level.push(i);
@@ -819,13 +823,13 @@ fn build_clusters(
             let Some(si) = stops.get(i) else {
                 continue;
             };
-            let cos_lat = si.lat.to_radians().cos().abs().max(0.1);
-            let cell_lon = (cell_lat / cos_lat).max(1e-6);
             let gy = (si.lat / cell_lat).floor() as i64;
-            let gx = (si.lon / cell_lon).floor() as i64;
             for dy in -1..=1 {
+                let ny = gy + dy;
+                let ncell_lon = lon_cell_for_row(cell_lat, ny);
+                let ngx = (si.lon / ncell_lon).floor() as i64;
                 for dx in -1..=1 {
-                    let Some(bucket) = grid.get(&(gy + dy, gx + dx)) else {
+                    let Some(bucket) = grid.get(&(ny, ngx + dx)) else {
                         continue;
                     };
                     for &j in bucket {
@@ -852,7 +856,8 @@ fn build_clusters(
         // (true clique constraint prevents transitive chaining across a city).
         let mut top_members: HashMap<usize, Vec<usize>> = HashMap::new();
         for &i in &top_level {
-            top_members.insert(i, vec![i]);
+            let root = uf.find(i);
+            top_members.entry(root).or_default().push(i);
         }
         for (a, b) in edges {
             let ra = uf.find(a);
@@ -1086,32 +1091,29 @@ fn build_footpaths(
     // 4. Optional cross-cluster proximity edges.
     if policy.proximity_radius_m > 0.0 {
         let r = policy.proximity_radius_m;
-        let cell_lat = (r / 111_320.0).max(1e-6);
+        let cell_lat = (r / 111_000.0).max(1e-6);
         let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
         for (i, s) in stops.iter().enumerate() {
             if !s.kind.is_boardable() || !s.lat.is_finite() || !s.lon.is_finite() {
                 continue;
             }
-            let cos_lat = s.lat.to_radians().cos().abs().max(0.1);
-            let cell_lon = (cell_lat / cos_lat).max(1e-6);
-            grid.entry((
-                (s.lat / cell_lat).floor() as i64,
-                (s.lon / cell_lon).floor() as i64,
-            ))
-            .or_default()
-            .push(i);
+            let gy = (s.lat / cell_lat).floor() as i64;
+            let cell_lon = lon_cell_for_row(cell_lat, gy);
+            grid.entry((gy, (s.lon / cell_lon).floor() as i64))
+                .or_default()
+                .push(i);
         }
         for (i, si) in stops.iter().enumerate() {
             if !si.kind.is_boardable() || !si.lat.is_finite() || !si.lon.is_finite() {
                 continue;
             }
-            let cos_lat = si.lat.to_radians().cos().abs().max(0.1);
-            let cell_lon = (cell_lat / cos_lat).max(1e-6);
             let gy = (si.lat / cell_lat).floor() as i64;
-            let gx = (si.lon / cell_lon).floor() as i64;
             for dy in -1..=1 {
+                let ny = gy + dy;
+                let ncell_lon = lon_cell_for_row(cell_lat, ny);
+                let ngx = (si.lon / ncell_lon).floor() as i64;
                 for dx in -1..=1 {
-                    let Some(bucket) = grid.get(&(gy + dy, gx + dx)) else {
+                    let Some(bucket) = grid.get(&(ny, ngx + dx)) else {
                         continue;
                     };
                     for &j in bucket {

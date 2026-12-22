@@ -1,7 +1,43 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
-//! Fuzz-hardened external feed parsers and pre-parse wire tap.
+//! Fuzz-hardened external feed parsers and pre-parse health tracking.
 //!
-//! Stage 1 scaffold — full implementation lands in Stage 2 (`gtfs`) and Stage 6 (`eu-xml`).
+//! - `gtfs` (default): GTFS static zip/dir ingestion + GTFS-RT v2 protobuf
+//!   decoding into [`rtr_timetable::Timetable`] and [`rtr_timetable::RtOverlay`].
+//! - `eu-xml`: compiling stub module (**deferred to Stage 6**).
+//! - `openboards`: compiling stub module emitting [`rtr_core::GatedPayload`]
+//!   only (**deferred to Stage 6**).
+
+pub mod error;
+pub mod health;
+pub mod time;
+
+#[cfg(feature = "gtfs")]
+pub mod gtfs;
+#[cfg(feature = "gtfs")]
+pub mod gtfs_rt;
+
+#[cfg(feature = "eu-xml")]
+pub mod eu_xml;
+#[cfg(feature = "openboards")]
+pub mod openboards;
 
 pub use rtr_core;
+pub use rtr_timetable;
+
+pub use error::IngestError;
+pub use health::{DEFAULT_RT_FREEZE_THRESHOLD_SEC, FeedChangeState, HealthCounters};
+pub use time::{
+    parse_gtfs_time_sec, parse_tz, parse_yyyymmdd, resolve_gtfs_timestamp, service_day_anchor_utc,
+};
+
+#[cfg(feature = "gtfs")]
+pub use gtfs::{
+    FeedInput, FeedKind, FeedSource, IngestOptions, InterLevelCsvRow, ParseReport,
+    ingest_gtfs_feeds, ingest_gtfs_pair_from_dir, parse_levels_csv,
+};
+#[cfg(feature = "gtfs")]
+pub use gtfs_rt::{
+    FeedEntity, FeedHeader, FeedMessage, StopTimeEvent, StopTimeUpdate, TripDescriptor, TripUpdate,
+    decode_gtfs_rt_into_overlay,
+};

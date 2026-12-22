@@ -16,7 +16,10 @@ pub mod builder;
 pub mod idx;
 pub mod model;
 pub mod rt_overlay;
+pub mod station_search;
 pub mod timetable;
+#[cfg(feature = "wire")]
+pub mod wire;
 
 pub use rtr_core;
 
