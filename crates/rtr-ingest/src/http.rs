@@ -474,7 +474,7 @@ impl HttpConditionalFetcher {
                     }
                     return Err(HttpFetchError::Request {
                         url: redacted_url.to_string(),
-                        reason: err.to_string(),
+                        reason: err.without_url().to_string(),
                     });
                 }
             };
@@ -895,7 +895,7 @@ async fn read_body_capped(
 
     while let Some(chunk) = resp.chunk().await.map_err(|e| HttpFetchError::Request {
         url: url.to_string(),
-        reason: e.to_string(),
+        reason: e.without_url().to_string(),
     })? {
         let next_len = out.len().saturating_add(chunk.len());
         if next_len >= hard_cap {

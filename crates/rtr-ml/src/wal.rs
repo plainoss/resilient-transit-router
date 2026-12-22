@@ -459,6 +459,21 @@ impl HourlyWal {
                 removed += 1;
             }
         }
+        while self.cancel_buckets.len() > self.retention_hours {
+            if let Some(old) = self.cancel_buckets.pop_front() {
+                if self.active_cancel_hour == Some(old.hour_epoch) {
+                    self.active_cancel_file = None;
+                    self.active_cancel_hour = None;
+                }
+                let p = cancel_segment_path(&self.dir, old.hour_epoch);
+                match fs::remove_file(p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(MlError::Io(e)),
+                }
+                removed += 1;
+            }
+        }
         Ok(removed)
     }
 

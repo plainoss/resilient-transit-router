@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use clap::{Parser, ValueEnum};
-use rtr_core::{Clock, SystemClock};
+use rtr_core::{Clock, EpochSec, SystemClock};
 use rtr_serve::{
     AppState, AuditBus, FileRtSource, ReloadSource, RtFrameSource, ServeConfig,
     load_static_config_hashes, reload_timetable, run_refresh_loop_with_observer, spawn_servers,
@@ -483,12 +483,23 @@ async fn run(args: Args) -> Result<(), String> {
         Some(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
             ticker.tick().await;
+            let mut last_success_berlin =
+                rtr_serve::berlin_date(st.now()).map(|d| d.format("%Y-%m-%d").to_string());
+            let mut next_retry_at: Option<EpochSec> = None;
+            let mut consecutive_failures: u32 = 0;
             loop {
                 ticker.tick().await;
-                let Some(today) = rtr_serve::berlin_date(st.now()) else {
+                let now = st.now();
+                let Some(today) = rtr_serve::berlin_date(now) else {
                     continue;
                 };
                 let today_str = today.format("%Y-%m-%d").to_string();
+                if last_success_berlin.as_deref() == Some(today_str.as_str()) {
+                    continue;
+                }
+                if next_retry_at.is_some_and(|t| now.get() < t.get()) {
+                    continue;
+                }
                 let loaded = st.world.loaded_service_dates();
                 if rtr_serve::needs_midnight_rollover(&loaded, &today_str) {
                     tracing::info!(
@@ -496,9 +507,30 @@ async fn run(args: Args) -> Result<(), String> {
                         prev_first = ?loaded.first(),
                         "Europe/Berlin midnight rollover detected; reloading timetable"
                     );
-                    if let Err(err) = reload_timetable(&st).await {
-                        tracing::error!(%err, "midnight rollover timetable reload failed");
+                    match reload_timetable(&st).await {
+                        Ok(_) => {
+                            last_success_berlin = Some(today_str);
+                            consecutive_failures = 0;
+                            next_retry_at = None;
+                        }
+                        Err(err) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            let shift = consecutive_failures.saturating_sub(1).min(6);
+                            let backoff_secs = (60_i64.saturating_mul(1_i64 << shift)).min(3600);
+                            next_retry_at =
+                                Some(EpochSec::new(now.get().saturating_add(backoff_secs)));
+                            tracing::error!(
+                                %err,
+                                consecutive_failures,
+                                backoff_secs,
+                                "midnight rollover timetable reload failed"
+                            );
+                        }
                     }
+                } else if !loaded.is_empty() {
+                    last_success_berlin = Some(today_str);
+                    consecutive_failures = 0;
+                    next_retry_at = None;
                 }
             }
         }))

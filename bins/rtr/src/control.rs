@@ -1295,9 +1295,18 @@ struct SettlementTracker {
 }
 
 impl SettlementTracker {
+    /// Compacts stale keys removed by settlement or TTL sweeps so `pending_fifo`
+    /// stays strictly bounded in memory.
+    fn compact_pending_fifo(&mut self) {
+        if self.pending_fifo.len() > self.pending.len().saturating_mul(2).max(1024) {
+            self.pending_fifo.retain(|k| self.pending.contains_key(k));
+        }
+    }
+
     /// Evicts expired pending entries (TTL 48h), and if still at capacity evicts the oldest entries.
     fn evict_for_capacity(&mut self, now_s: i64, ttl_sec: i64) {
         if self.pending.len() < MAX_PENDING_FORECASTS {
+            self.compact_pending_fifo();
             return;
         }
         // First pass: drop TTL-expired entries.
@@ -1313,6 +1322,7 @@ impl SettlementTracker {
         for k in expired {
             self.pending.remove(&k);
         }
+        self.compact_pending_fifo();
         // Second pass: bound strictly by oldest FIFO insertions.
         while self.pending.len() >= MAX_PENDING_FORECASTS {
             let Some(oldest) = self.pending_fifo.pop_front() else {
@@ -1583,6 +1593,7 @@ impl SettlementTracker {
             self.pending.remove(&key);
             self.mark_settled(key);
         }
+        self.compact_pending_fifo();
         (emitted_delay, emitted_cancel, latest_offset)
     }
 
@@ -2173,11 +2184,10 @@ fn run_inference_worker(
                     .unwrap_or_else(PoisonError::into_inner)
                     .scores = score_summary;
 
-                let active_recal = if params.enable_recalibrator && !rt_frozen {
-                    Some((&delay_recal, &cancel_recal))
-                } else {
-                    None
-                };
+                // Keep last fitted offsets active while frozen instead of dropping to 0.0.
+                let active_recal = params
+                    .enable_recalibrator
+                    .then_some((&delay_recal, &cancel_recal));
 
                 if let Some(ref c) = champ {
                     match infer_snapshot_with_context(
@@ -2491,7 +2501,7 @@ impl RtHistoryState {
                 if let Some(prev) = self.stops.get_mut(&key) {
                     prev.last_seen_gen = cur_gen;
                     if (d_min - prev.last_d_ris_min).abs() > 1e-3 {
-                        let dt_sec = now_s.saturating_sub(prev.last_change_ts);
+                        let dt_sec = obs_ts.saturating_sub(prev.last_change_ts);
                         if dt_sec >= 10 {
                             let dt_h = (dt_sec as f64) / 3600.0;
                             prev.vel_per_h =
