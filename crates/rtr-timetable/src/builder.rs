@@ -1059,7 +1059,20 @@ fn refine_generic_cluster_names(
         });
         if let Some((name, _)) = best {
             cl.name = name.to_string();
+        } else if let Some(city) = ifopt_generic_hub_city(cl.id.anchor_id().as_str()) {
+            cl.name = format!("{city} {}", cl.name.trim());
         }
+    }
+}
+
+/// Official German AGS/ARS city prefix fallback for DELFI clusters whose every
+/// member stop carries a bare generic name (e.g. VVS names Stuttgart Hbf
+/// `de:08111:6115` / `de:08111:6118` simply `"Hauptbahnhof"` / `"Hauptbahnhof (tief)"`).
+fn ifopt_generic_hub_city(stop_id: &str) -> Option<&'static str> {
+    if stop_id.starts_with("de:08111:") {
+        Some("Stuttgart")
+    } else {
+        None
     }
 }
 

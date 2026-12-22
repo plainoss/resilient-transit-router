@@ -289,11 +289,47 @@ pub fn search_hubs(tt: &Timetable, query: &str, limit: usize) -> Vec<StationSugg
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.3.cmp(&b.3))
     });
+    if scored.is_empty()
+        && let Some(stripped) = strip_parenthetical_qualifiers(query)
+    {
+        return search_hubs(tt, &stripped, limit);
+    }
     scored
         .into_iter()
         .take(limit)
         .filter_map(|(_, deps, served, cidx)| to_suggestion(tt, cidx, deps, served))
         .collect()
+}
+
+/// Removes balanced parenthetical qualifiers (e.g. DB/HAFAS `"(b Herrenberg)"`,
+/// `"(Breisgau)"`, `"(Westf)"`) when a full query misses in feeds such as DELFI
+/// that omit them. Returns `None` if nothing was stripped or `< 3` chars remain.
+pub(crate) fn strip_parenthetical_qualifiers(raw: &str) -> Option<String> {
+    if !raw.contains('(') || !raw.contains(')') {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    let mut removed = false;
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                depth = depth.saturating_add(1);
+                removed = true;
+            }
+            ')' if depth > 0 => {
+                depth = depth.saturating_sub(1);
+                out.push(' ');
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    if !removed || depth != 0 {
+        return None;
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    (collapsed.chars().count() >= 3 && collapsed != raw.trim()).then_some(collapsed)
 }
 
 /// Resolves a user query (cluster id, stop id, or hub name with optional
@@ -1293,6 +1329,114 @@ mod tests {
         assert_eq!(
             tt.cluster(by_id.cluster).unwrap().id.canonical_key(),
             "e1:asjv"
+        );
+    }
+
+    #[test]
+    fn parenthetical_qualifiers_and_bare_stuttgart_delfi_resolve_cleanly() {
+        assert_eq!(
+            strip_parenthetical_qualifiers("Bondorf (b Herrenberg)").as_deref(),
+            Some("Bondorf")
+        );
+        assert_eq!(
+            strip_parenthetical_qualifiers("Freiburg (Breisgau) Hbf").as_deref(),
+            Some("Freiburg Hbf")
+        );
+        assert_eq!(strip_parenthetical_qualifiers("Stuttgart Hbf"), None);
+        assert_eq!(strip_parenthetical_qualifiers("A (unclosed"), None);
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let f = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop = |b: &mut TimetableBuilder, id: &str, name: &str, lat: f64, lon: f64| {
+            b.add_stop(RawStop {
+                feed: f,
+                id: StopId::new(id).unwrap(),
+                name: name.into(),
+                lat,
+                lon,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap()
+        };
+        let stu = mk_stop(&mut b, "de:08111:6115", "Hauptbahnhof", 48.7847, 9.1832);
+        let bon = mk_stop(&mut b, "de:08115:4510", "Bondorf", 48.5236, 8.8318);
+        let line = b
+            .add_line(RawLine {
+                feed: f,
+                id: RouteId::new("RE1").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "RE 1".into(),
+                long_name: "RE 1".into(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed: f,
+            line_key: line,
+            id: TripId::new("T1").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+            short_name: "RE1".into(),
+            headsign: String::new(),
+            block_id: None,
+            direction_id: Some(0),
+            stop_times: vec![
+                (
+                    stu,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(1_000),
+                        dep: SchedEpoch::from_utc(1_000),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    bon,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(3_600),
+                        dep: SchedEpoch::from_utc(3_600),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        assert_eq!(
+            resolve_query_stops(&tt, "Bondorf (b Herrenberg)")
+                .unwrap()
+                .name,
+            "Bondorf"
+        );
+        assert_eq!(
+            search_hubs(&tt, "Bondorf (b Herrenberg)", 1)[0].name,
+            "Bondorf"
+        );
+        assert_eq!(
+            resolve_query_stops(&tt, "Stuttgart Hbf").unwrap().name,
+            "Stuttgart Hauptbahnhof"
+        );
+        assert_eq!(
+            search_hubs(&tt, "Stuttgart", 1)[0].name,
+            "Stuttgart Hauptbahnhof"
         );
     }
 }
