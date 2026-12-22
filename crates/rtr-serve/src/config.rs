@@ -202,6 +202,11 @@ pub struct ServeConfig {
     pub service_days_ahead: u32,
     /// Restrict static DB ingestion to rail modes when supported by the ingest layer.
     pub db_rail_only: bool,
+    /// Restrict static GTFS ingestion to rail route types (`2` and `100..=117`).
+    pub rail_only: bool,
+    /// Allow discovering and ingesting a single unified GTFS zip when
+    /// `fv_free.zip` and `rv_free.zip` are absent.
+    pub single_gtfs_feed: bool,
     /// Optional explicit path to `transfer_times.json` (fallback auto-discovers
     /// `<data_dir>/transfer_times.json` if it exists).
     pub transfer_times_path: Option<PathBuf>,
@@ -228,6 +233,8 @@ impl Default for ServeConfig {
             rt_feed_id: "gtfs_rt".to_string(),
             service_days_ahead: DEFAULT_SERVICE_DAYS_AHEAD,
             db_rail_only: false,
+            rail_only: false,
+            single_gtfs_feed: false,
             transfer_times_path: None,
             calendar_json_path: None,
             rt_fallback_url: None,
@@ -270,6 +277,8 @@ mod tests {
         let cfg = ServeConfig::default();
         assert_eq!(cfg.service_days_ahead, 2);
         assert!(!cfg.db_rail_only);
+        assert!(!cfg.rail_only);
+        assert!(!cfg.single_gtfs_feed);
         assert!(cfg.transfer_times_path.is_none());
         assert!(cfg.calendar_json_path.is_none());
         assert!(cfg.rt_fallback_url.is_none());

@@ -123,6 +123,15 @@ struct Args {
     #[arg(long, env = "RTR_DB_RAIL_ONLY", default_value_t = false)]
     db_rail_only: bool,
 
+    /// Restrict static GTFS ingestion to rail route types (`2` and `100..=117`).
+    #[arg(long, env = "RTR_RAIL_ONLY", default_value_t = false)]
+    rail_only: bool,
+
+    /// Allow ingesting a single unified GTFS feed zip (e.g. `delfi_static.zip`) when
+    /// `fv_free.zip` and `rv_free.zip` are absent.
+    #[arg(long, env = "RTR_SINGLE_GTFS_FEED", default_value_t = false)]
+    single_gtfs_feed: bool,
+
     /// Inclusive future service days loaded when `--service-date` is unset (`2` = today..today+2).
     #[arg(long, env = "RTR_SERVICE_DAYS_AHEAD", default_value_t = 2)]
     service_days_ahead: u32,
@@ -457,6 +466,8 @@ async fn run(args: Args) -> Result<(), String> {
         static_config_hashes: load_static_config_hashes(args.data_dir.as_deref()),
         service_days_ahead: args.service_days_ahead,
         db_rail_only: args.db_rail_only,
+        rail_only: args.rail_only,
+        single_gtfs_feed: args.single_gtfs_feed,
         transfer_times_path,
         calendar_json_path: calendar_json_for_config.clone(),
         rt_fallback_url: rt_fallback_first,

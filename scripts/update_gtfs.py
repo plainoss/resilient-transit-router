@@ -16,6 +16,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -31,6 +32,8 @@ DEFAULT_FEEDS: dict[str, tuple[str, int]] = {
     "fv_free.zip": ("https://download.gtfs.de/germany/fv_free/latest.zip", 100),
     "rv_free.zip": ("https://download.gtfs.de/germany/rv_free/latest.zip", 1_000),
 }
+DEFAULT_SINGLE_NAME = "delfi_static.zip"
+DEFAULT_SINGLE_MIN_TRIPS = 1_000
 REQUIRED_GTFS_FILES = ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt")
 CALENDAR_EXPIRY_WARN_DAYS = 7
 RELOAD_STATE_KEY = "_reload_state"
@@ -182,6 +185,39 @@ def _save_meta(meta_path: Path, meta: dict[str, dict[str, str]]) -> None:
     os.replace(tmp, meta_path)
 
 
+def _validate_single_name(raw: str) -> str:
+    name = raw.strip()
+    if (
+        not name
+        or name != Path(name).name
+        or "/" in name
+        or "\\" in name
+        or name.startswith(".")
+        or ".." in name
+        or not name.lower().endswith(".zip")
+    ):
+        raise ValueError(f"invalid --single-name {raw!r}: expected a plain *.zip filename")
+    return name
+
+
+def _build_ssl_context(client_cert: Path | None, client_key: Path | None) -> ssl.SSLContext | None:
+    if client_cert is None and client_key is None:
+        return None
+    if client_cert is None or client_key is None:
+        raise ValueError("--client-cert and --client-key must be provided together")
+    if not client_cert.is_file():
+        raise ValueError(f"client certificate file not found: {client_cert}")
+    if not client_key.is_file():
+        raise ValueError(f"client key file not found: {client_key}")
+    ctx = ssl.create_default_context()
+    try:
+        ctx.load_cert_chain(certfile=str(client_cert), keyfile=str(client_key))
+    except (ssl.SSLError, OSError) as exc:
+        # Never echo key contents or passphrases into logs/errors.
+        raise ValueError(f"failed to load mTLS client cert/key ({type(exc).__name__})") from None
+    return ctx
+
+
 def _fetch_conditional(
     url: str,
     dest_part: Path,
@@ -189,7 +225,11 @@ def _fetch_conditional(
     last_modified: str | None,
     timeout_sec: float,
     force: bool,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[bool, dict[str, str]]:
+    parsed = urllib.parse.urlparse(url)
+    if ssl_context is not None and parsed.scheme.lower() != "https":
+        raise ValueError("mTLS client certificate requires an https:// URL")
     headers = {"User-Agent": "resilient-transit-router-gtfs-updater/1.0"}
     if not force:
         if etag:
@@ -199,7 +239,7 @@ def _fetch_conditional(
 
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_sec, context=ssl_context) as resp:
             tmp_dir = dest_part.parent
             tmp_dir.mkdir(parents=True, exist_ok=True)
             with dest_part.open("wb") as out:
@@ -245,7 +285,11 @@ def _post_reload(reload_url: str, admin_token: str | None, timeout_sec: float) -
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--raw-dir", type=Path, default=REPO_ROOT / "data" / "raw", help="Directory containing fv_free.zip & rv_free.zip")
+    parser.add_argument("--raw-dir", type=Path, default=REPO_ROOT / "data" / "raw", help="Directory containing fv_free.zip & rv_free.zip (or single unified zip)")
+    parser.add_argument("--single-url", type=str, default=None, help="Optional single unified GTFS zip URL (e.g. Mobilithek DELFI static) instead of fv_free/rv_free")
+    parser.add_argument("--single-name", type=str, default=DEFAULT_SINGLE_NAME, help=f"Destination filename inside --raw-dir for --single-url (default: {DEFAULT_SINGLE_NAME})")
+    parser.add_argument("--client-cert", type=Path, default=None, help="Optional PEM client certificate path for mTLS --single-url fetches")
+    parser.add_argument("--client-key", type=Path, default=None, help="Optional PEM client private key path for mTLS --single-url fetches")
     parser.add_argument("--reload-url", type=str, default=None, help="Optional engine reload URL (e.g. http://127.0.0.1:8081/api/admin/reload_feeds)")
     parser.add_argument("--reload-timeout", type=float, default=60.0, help="HTTP reload timeout in seconds")
     parser.add_argument("--fetch-timeout", type=float, default=120.0, help="HTTP download timeout in seconds")
@@ -256,6 +300,25 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     _load_dotenv_if_present(REPO_ROOT / ".env")
     admin_token = os.environ.get("ADMIN_TOKEN", "").strip() or None
+
+    single_url = args.single_url.strip() if args.single_url else None
+    if single_url == "":
+        single_url = None
+    if (args.client_cert is not None or args.client_key is not None) and single_url is None:
+        log.error("--client-cert and --client-key require --single-url")
+        return 1
+    try:
+        ssl_context = _build_ssl_context(args.client_cert, args.client_key)
+        if single_url is not None:
+            single_name = _validate_single_name(args.single_name)
+            feeds: dict[str, tuple[str, int]] = {
+                single_name: (single_url, DEFAULT_SINGLE_MIN_TRIPS)
+            }
+        else:
+            feeds = DEFAULT_FEEDS
+    except ValueError as exc:
+        log.error("Invalid arguments: %s", exc)
+        return 1
 
     raw_dir: Path = args.raw_dir
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -270,7 +333,7 @@ def main() -> int:
     def _emit_summary(*, reloaded: bool, reload_reason: str) -> None:
         days_list = [int(i["days_remaining"]) for i in validated_infos if "days_remaining" in i]
         # Also include persisted max_date from unchanged/304 feeds for visibility.
-        for fname in DEFAULT_FEEDS:
+        for fname in feeds:
             if any(i.get("file") == fname for i in validated_infos):
                 continue
             saved_max = _parse_yyyymmdd(str(meta.get(fname, {}).get("max_date") or "").replace("-", ""))
@@ -318,7 +381,7 @@ def main() -> int:
                 log.warning("[rollback] removed newly created %s", dest)
 
     try:
-        for fname, (url, min_trips) in DEFAULT_FEEDS.items():
+        for fname, (url, min_trips) in feeds.items():
             dest = raw_dir / fname
             part = raw_dir / f".{fname}.part.{os.getpid()}"
             prev_meta = meta.get(fname, {})
@@ -329,6 +392,7 @@ def main() -> int:
                 prev_meta.get("last_modified") if dest.exists() else None,
                 timeout_sec=args.fetch_timeout,
                 force=args.force or not dest.exists(),
+                ssl_context=ssl_context,
             )
             if not updated:
                 log.info("[304] %s unchanged", fname)

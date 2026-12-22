@@ -120,9 +120,14 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
     let dir = source.gtfs_dir.clone();
     let requested_dates = dates.clone();
     let db_rail_only = state.config.db_rail_only;
+    let rail_only = state.config.rail_only;
+    let single_gtfs_feed = state.config.single_gtfs_feed;
     let loaded = tokio::task::spawn_blocking(move || {
         let first = dates.first().copied().unwrap_or(NaiveDate::MIN);
-        let mut opts = IngestOptions::for_date(first).with_db_rail_only(db_rail_only);
+        let mut opts = IngestOptions::for_date(first)
+            .with_db_rail_only(db_rail_only)
+            .with_rail_only(rail_only);
+        opts.allow_single_feed_override = single_gtfs_feed;
         opts.service_dates = dates;
         ingest_gtfs_pair_from_dir(&dir, &opts)
     })

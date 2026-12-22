@@ -141,6 +141,10 @@ pub struct IngestOptions {
     /// When `true`, retain only agencies matching the conservative
     /// [`is_db_rail_agency`] heuristic (defaults to `false`).
     pub db_rail_only: bool,
+    /// When `true`, retain only rail routes matching [`is_rail_route_type`]
+    /// (`2` and `100..=117`), dropping non-rail routes, trips, stop_times, and
+    /// unreferenced stops cleanly (defaults to `false`).
+    pub rail_only: bool,
 }
 
 impl IngestOptions {
@@ -155,6 +159,7 @@ impl IngestOptions {
             cluster_overrides: Vec::new(),
             agency_allowlist: None,
             db_rail_only: false,
+            rail_only: false,
         }
     }
 
@@ -168,10 +173,22 @@ impl IngestOptions {
         self
     }
 
+    pub fn with_rail_only(mut self, enabled: bool) -> Self {
+        self.rail_only = enabled;
+        self
+    }
+
     pub fn with_agency_allowlist(mut self, allowlist: HashSet<String>) -> Self {
         self.agency_allowlist = Some(allowlist);
         self
     }
+}
+
+/// Returns `true` for standard GTFS rail (`2`) and GTFS extended rail
+/// (`100..=117`) route types, and `false` for bus, tram, metro/subway, ferry,
+/// cable car, gondola, funicular, etc.
+pub fn is_rail_route_type(route_type: u16) -> bool {
+    matches!(route_type, 2 | 100..=117)
 }
 
 /// Conservative heuristic matching Deutsche Bahn (DB) and known DB regional
@@ -354,6 +371,11 @@ pub fn parse_levels_csv(csv_text: &str) -> (Vec<InterLevelCsvRow>, u64) {
 
 /// Loads `fv_free` + `rv_free` from a directory containing `fv_free.zip` +
 /// `rv_free.zip` (or `fv_free/` + `rv_free/` subdirectories).
+///
+/// When `opts.allow_single_feed_override` is `true` and neither `fv_free` nor
+/// `rv_free` is present, falls back to discovering a single unified feed zip
+/// (`delfi_static.zip`, `gtfs_delfi.zip`, or the sole non-hidden `*.zip` in
+/// `dir`).
 pub fn ingest_gtfs_pair_from_dir(
     dir: &Path,
     opts: &IngestOptions,
@@ -362,6 +384,39 @@ pub fn ingest_gtfs_pair_from_dir(
     let rv_zip = dir.join("rv_free.zip");
     let fv_dir = dir.join("fv_free");
     let rv_dir = dir.join("rv_free");
+
+    let has_fv = fv_zip.is_file() || fv_dir.is_dir();
+    let has_rv = rv_zip.is_file() || rv_dir.is_dir();
+
+    if !has_fv && !has_rv && opts.allow_single_feed_override {
+        let single_path = discover_single_unified_zip(dir)?;
+        let stem = single_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unified");
+        let sanitized: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let feed_id = FeedId::new(sanitized.as_str())
+            .or_else(|_| FeedId::new("unified"))
+            .map_err(|e| IngestError::InvalidDate {
+                value: e.to_string(),
+            })?;
+        let inputs = vec![FeedInput {
+            id: feed_id,
+            license: OpenLicense::CcBy4,
+            kind: FeedKind::Other,
+            source: FeedSource::ZipPath(single_path),
+        }];
+        return ingest_gtfs_feeds(&inputs, opts);
+    }
 
     let fv_id = FeedId::new("fv_free").map_err(|e| IngestError::InvalidDate {
         value: e.to_string(),
@@ -407,6 +462,39 @@ pub fn ingest_gtfs_pair_from_dir(
         },
     ];
     ingest_gtfs_feeds(&inputs, opts)
+}
+
+fn discover_single_unified_zip(dir: &Path) -> Result<PathBuf, IngestError> {
+    for candidate in ["delfi_static.zip", "gtfs_delfi.zip"] {
+        let p = dir.join(candidate);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let mut zips: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        })
+        .collect();
+    zips.sort();
+    if zips.len() == 1
+        && let Some(only) = zips.pop()
+    {
+        return Ok(only);
+    }
+    Err(IngestError::MissingFile {
+        feed: "delfi_static".to_string(),
+        file: "fv_free.zip+rv_free.zip or single unified *.zip (delfi_static.zip / gtfs_delfi.zip)"
+            .to_string(),
+    })
 }
 
 /// Ingests one or more GTFS feeds into an immutable [`Timetable`].
@@ -476,26 +564,17 @@ pub fn ingest_gtfs_feeds(
             &default_feed_tz,
             opts.agency_allowlist.as_ref(),
             opts.db_rail_only,
+            opts.rail_only,
             &mut builder,
         )?;
         report.bad_route_rows = report.bad_route_rows.saturating_add(bad_routes);
 
-        // 5. stops.txt -> stop_id -> (builder_key, tz_id).
-        let (stop_keys, stop_tzs, bad_stops) = parse_stops(
-            &mut reader,
-            &feed_in.id,
-            feed_idx,
-            &default_feed_tz,
-            &mut builder,
-        )?;
-        report.bad_stop_rows = report.bad_stop_rows.saturating_add(bad_stops);
-
-        // 6. Optional transfers.txt (type 2 with min_transfer_time).
+        // 5. Optional transfers.txt (type 2 with min_transfer_time).
         let (mut feed_transfers, bad_tr) = parse_transfers(&mut reader)?;
         report.bad_transfer_rows = report.bad_transfer_rows.saturating_add(bad_tr);
         pending_transfers.append(&mut feed_transfers);
 
-        // 7. Optional levels.csv inside the feed archive (non-standard extension).
+        // 6. Optional levels.csv inside the feed archive (non-standard extension).
         if let Some(level_bytes) = reader.read_optional("levels.csv")? {
             match std::str::from_utf8(&level_bytes) {
                 Ok(text) => {
@@ -509,7 +588,7 @@ pub fn ingest_gtfs_feeds(
             }
         }
 
-        // 8. trips.txt -> active trips only.
+        // 7. trips.txt -> active trips only.
         let (active_trips, bad_trips) = parse_trips(
             &mut reader,
             &feed_in.id,
@@ -519,16 +598,90 @@ pub fn ingest_gtfs_feeds(
         )?;
         report.bad_trip_rows = report.bad_trip_rows.saturating_add(bad_trips);
 
-        // 9. stop_times.txt -> stream rows into active trips, resolving DST per stop TzId.
+        // 8. stops.txt + stop_times.txt.
+        // When `rail_only` is enabled, stage stops first so unreferenced non-rail
+        // stops (e.g. ~490k bus stops in unified DELFI feeds) are never added to
+        // the TimetableBuilder. Parent stations of referenced stops are preserved.
         let mut trip_stop_times: RawStopTimeMap = HashMap::new();
-        let bad_st = parse_stop_times(
-            &mut reader,
-            &feed_in.id,
-            &active_trips,
-            &stop_keys,
-            &mut trip_stop_times,
-        )?;
-        report.bad_stop_time_rows = report.bad_stop_time_rows.saturating_add(bad_st);
+        let stop_tzs: HashMap<u32, TzId>;
+        if opts.rail_only {
+            let (staged_stops, staged_keys, bad_stops) =
+                read_stops(&mut reader, &feed_in.id, feed_idx, &default_feed_tz)?;
+            report.bad_stop_rows = report.bad_stop_rows.saturating_add(bad_stops);
+
+            let bad_st = parse_stop_times(
+                &mut reader,
+                &feed_in.id,
+                &active_trips,
+                &staged_keys,
+                &mut trip_stop_times,
+            )?;
+            report.bad_stop_time_rows = report.bad_stop_time_rows.saturating_add(bad_st);
+
+            let mut used_staged: HashSet<u32> = HashSet::new();
+            for rows in trip_stop_times.values() {
+                for &(staged_idx, ..) in rows {
+                    used_staged.insert(staged_idx);
+                }
+            }
+            // Transitively retain parent_station entries for all referenced stops.
+            let mut stack: Vec<u32> = used_staged.iter().copied().collect();
+            while let Some(idx) = stack.pop() {
+                let Some((raw, _)) = staged_stops.get(idx as usize) else {
+                    continue;
+                };
+                if let Some(ref pid) = raw.parent_id
+                    && let Some(&pidx) = staged_keys.get(pid.as_str())
+                    && used_staged.insert(pidx)
+                {
+                    stack.push(pidx);
+                }
+            }
+
+            let mut staged_to_builder: HashMap<u32, u32> =
+                HashMap::with_capacity(used_staged.len());
+            let mut tzs: HashMap<u32, TzId> = HashMap::new();
+            for (idx, (raw_stop, explicit_tz)) in staged_stops.into_iter().enumerate() {
+                let Ok(staged_idx) = u32::try_from(idx) else {
+                    continue;
+                };
+                if !used_staged.contains(&staged_idx) {
+                    continue;
+                }
+                let key = builder.add_stop(raw_stop)?;
+                staged_to_builder.insert(staged_idx, key);
+                if let Some(t) = explicit_tz {
+                    tzs.insert(key, t);
+                }
+            }
+            for rows in trip_stop_times.values_mut() {
+                for row in rows.iter_mut() {
+                    if let Some(&mapped) = staged_to_builder.get(&row.0) {
+                        row.0 = mapped;
+                    }
+                }
+            }
+            stop_tzs = tzs;
+        } else {
+            let (stop_keys, tzs, bad_stops) = parse_stops(
+                &mut reader,
+                &feed_in.id,
+                feed_idx,
+                &default_feed_tz,
+                &mut builder,
+            )?;
+            report.bad_stop_rows = report.bad_stop_rows.saturating_add(bad_stops);
+            stop_tzs = tzs;
+
+            let bad_st = parse_stop_times(
+                &mut reader,
+                &feed_in.id,
+                &active_trips,
+                &stop_keys,
+                &mut trip_stop_times,
+            )?;
+            report.bad_stop_time_rows = report.bad_stop_time_rows.saturating_add(bad_st);
+        }
 
         // Cache parsed chrono_tz::Tz values so resolution is fast on 1M+ rows.
         let mut tz_cache: HashMap<TzId, chrono_tz::Tz> = HashMap::new();
@@ -979,13 +1132,21 @@ struct RouteMeta {
 pub(crate) fn classify_service_class_from_short_name(route_short: &str) -> Option<(String, bool)> {
     let up = route_short.trim().to_ascii_uppercase();
     for prefix in [
-        "ICE", "ECE", "IC", "EC", "NJ", "EN", "TGV", "THY", "EST", "FLX", "RJX", "RJ", "WB", "IRX",
+        "ICE", "ECE", "IC", "EC", "NJ", "EN", "TGV", "THY", "EST", "ES", "FLX", "RJX", "RJ", "WB",
+        "IRX",
     ] {
-        if up.starts_with(prefix) {
+        if up.starts_with(prefix)
+            && up
+                .as_bytes()
+                .get(prefix.len())
+                .is_none_or(|b| !b.is_ascii_alphabetic())
+        {
             return Some((prefix.to_string(), true));
         }
     }
-    for prefix in ["IRE", "RE", "RB", "MEX", "FEX", "SX", "TER", "R"] {
+    for prefix in [
+        "IRE", "RE", "RB", "MEX", "FEX", "STB", "ERX", "SX", "TER", "R",
+    ] {
         if up.starts_with(prefix)
             && up
                 .as_bytes()
@@ -995,7 +1156,11 @@ pub(crate) fn classify_service_class_from_short_name(route_short: &str) -> Optio
             return Some((prefix.to_string(), false));
         }
     }
-    if up.starts_with('S') && up.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()) {
+    if up.starts_with('S')
+        && (up.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+            || (up.as_bytes().get(1) == Some(&b' ')
+                && up.as_bytes().get(2).is_some_and(|b| b.is_ascii_digit())))
+    {
         return Some(("S".to_string(), false));
     }
     None
@@ -1011,6 +1176,7 @@ fn classify_service_class(
     }
     match route_type {
         101 | 102 => ("ICE".to_string(), true),
+        103 => ("IC".to_string(), true),
         106 => ("RE".to_string(), false),
         109 => ("S".to_string(), false),
         3 | 700..=716 => ("BUS".to_string(), false),
@@ -1030,6 +1196,7 @@ fn parse_routes(
     default_tz: &TzId,
     agency_allowlist: Option<&HashSet<String>>,
     db_rail_only: bool,
+    rail_only: bool,
     builder: &mut TimetableBuilder,
 ) -> Result<(HashMap<String, RouteMeta>, HashSet<String>, u64), IngestError> {
     let bytes = reader.read_required("routes.txt")?;
@@ -1074,6 +1241,11 @@ fn parse_routes(
             filtered_routes.insert(rid.as_str().to_string());
             continue;
         }
+        let route_type = col(&rec, &hmap, "route_type").parse::<u16>().unwrap_or(2);
+        if rail_only && !is_rail_route_type(route_type) {
+            filtered_routes.insert(rid.as_str().to_string());
+            continue;
+        }
         let agency = AgencyId::new(agency_raw).ok();
         let operator_uid = agency
             .as_ref()
@@ -1084,7 +1256,6 @@ fn parse_routes(
             .unwrap_or_else(|| default_tz.clone());
         let short_name = col(&rec, &hmap, "route_short_name").to_string();
         let long_name = col(&rec, &hmap, "route_long_name").to_string();
-        let route_type = col(&rec, &hmap, "route_type").parse::<u16>().unwrap_or(2);
         let (service_class, is_long_distance) =
             classify_service_class(feed_kind, &short_name, route_type);
         let line_key = builder.add_line(RawLine {
@@ -1112,13 +1283,12 @@ fn parse_routes(
 }
 
 #[allow(clippy::type_complexity)]
-fn parse_stops(
+fn read_stops(
     reader: &mut FeedReader,
     feed_id: &FeedId,
     feed_idx: rtr_timetable::FeedIdx,
     default_tz: &TzId,
-    builder: &mut TimetableBuilder,
-) -> Result<(HashMap<String, u32>, HashMap<u32, TzId>, u64), IngestError> {
+) -> Result<(Vec<(RawStop, Option<TzId>)>, HashMap<String, u32>, u64), IngestError> {
     let bytes = reader.read_required("stops.txt")?;
     let mut rdr = ReaderBuilder::new()
         .has_headers(true)
@@ -1133,8 +1303,8 @@ fn parse_stops(
         })?
         .clone();
     let hmap = header_index(&headers);
+    let mut staged: Vec<(RawStop, Option<TzId>)> = Vec::new();
     let mut keys: HashMap<String, u32> = HashMap::new();
-    let mut tzs: HashMap<u32, TzId> = HashMap::new();
     let mut bad = 0u64;
 
     for rec in rdr.records() {
@@ -1180,20 +1350,46 @@ fn parse_stops(
                 .then(|| c.to_string())
         };
 
-        let key = builder.add_stop(RawStop {
-            feed: feed_idx,
-            id: sid.clone(),
-            name,
-            lat,
-            lon,
-            kind,
-            parent_id,
-            tz: tz_for_stop,
-            level,
-            platform_code,
-            global_ref,
-        })?;
-        keys.insert(sid.as_str().to_string(), key);
+        let Ok(idx) = u32::try_from(staged.len()) else {
+            bad = bad.saturating_add(1);
+            continue;
+        };
+        keys.insert(sid.as_str().to_string(), idx);
+        staged.push((
+            RawStop {
+                feed: feed_idx,
+                id: sid,
+                name,
+                lat,
+                lon,
+                kind,
+                parent_id,
+                tz: tz_for_stop,
+                level,
+                platform_code,
+                global_ref,
+            },
+            explicit_tz,
+        ));
+    }
+    Ok((staged, keys, bad))
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_stops(
+    reader: &mut FeedReader,
+    feed_id: &FeedId,
+    feed_idx: rtr_timetable::FeedIdx,
+    default_tz: &TzId,
+    builder: &mut TimetableBuilder,
+) -> Result<(HashMap<String, u32>, HashMap<u32, TzId>, u64), IngestError> {
+    let (staged, _staged_keys, bad) = read_stops(reader, feed_id, feed_idx, default_tz)?;
+    let mut keys: HashMap<String, u32> = HashMap::with_capacity(staged.len());
+    let mut tzs: HashMap<u32, TzId> = HashMap::new();
+    for (raw_stop, explicit_tz) in staged {
+        let sid_str = raw_stop.id.as_str().to_string();
+        let key = builder.add_stop(raw_stop)?;
+        keys.insert(sid_str, key);
         // Only record explicit stop_timezone so blank values fall back to the
         // serving route's agency_timezone (`rm.tz`) rather than the first agency.
         if let Some(t) = explicit_tz {
@@ -1626,6 +1822,252 @@ mod tests {
         std::fs::write(&path, "0\n").unwrap();
         assert_eq!(load_cluster_epoch(&path), ClusterEpoch(1));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rail_route_type_filter_matches_gtfs_spec() {
+        // Standard rail and GTFS extended rail 100..=117.
+        assert!(is_rail_route_type(2));
+        for rt in 100..=117 {
+            assert!(is_rail_route_type(rt), "expected rail for route_type {rt}");
+        }
+        // Non-rail modes: tram, metro/subway, bus, ferry, cable/gondola/funicular/etc.
+        for rt in [
+            0, 1, 3, 4, 5, 6, 7, 11, 12, 99, 118, 400, 401, 405, 700, 701, 716, 900, 906, 1000,
+            1021, 1300,
+        ] {
+            assert!(
+                !is_rail_route_type(rt),
+                "expected non-rail for route_type {rt}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_service_class_distinguishes_fv_and_rv_in_unified_feed() {
+        for (short_name, rt, want_cls, want_ld) in [
+            ("ICE 22", 101, "ICE", true),
+            ("IC 2010", 102, "IC", true),
+            ("EC 8", 2, "EC", true),
+            ("ECE 52", 2, "ECE", true),
+            ("FLX 10", 102, "FLX", true),
+            ("NJ 470", 105, "NJ", true),
+            ("EN 420", 105, "EN", true),
+            ("TGV 9570", 101, "TGV", true),
+            ("RJ 62", 101, "RJ", true),
+            ("RJX 63", 101, "RJX", true),
+            ("EST 9400", 101, "EST", true),
+            ("ES 12", 102, "ES", true),
+            ("RE 1", 106, "RE", false),
+            ("RB 42", 106, "RB", false),
+            ("S1", 109, "S", false),
+            ("S 41", 109, "S", false),
+            ("IRE 1", 106, "IRE", false),
+            ("MEX 12", 106, "MEX", false),
+            ("FEX", 106, "FEX", false),
+            ("STB 1", 106, "STB", false),
+            ("ERX 4", 106, "ERX", false),
+            ("X99", 101, "ICE", true),
+            ("X98", 102, "ICE", true),
+            ("X97", 103, "IC", true),
+            ("X96", 106, "RE", false),
+            ("X95", 109, "S", false),
+            ("ESP 5", 106, "RE", false),
+            ("ESP 5", 2, "REG", false),
+        ] {
+            let got = classify_service_class(FeedKind::Other, short_name, rt);
+            assert_eq!(
+                got,
+                (want_cls.to_string(), want_ld),
+                "unexpected classification for {short_name} (route_type={rt})"
+            );
+        }
+    }
+
+    fn write_zip(path: &Path, files: &[(&str, &str)]) {
+        let f = File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, body) in files {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(body.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn unified_single_zip_all_mode_rail_only_keeps_only_ice_fv_and_re_rv() {
+        let dir =
+            std::env::temp_dir().join(format!("rtr_gtfs_unified_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("delfi_static.zip");
+
+        let files = [
+            (
+                "agency.txt",
+                "agency_id,agency_name,agency_timezone\nA_FV,DB Fernverkehr,Europe/Berlin\nA_RV,DB Regio,Europe/Berlin\nA_CITY,City Transit,Europe/Berlin\n",
+            ),
+            (
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nD,1,1,1,1,1,1,1,20260101,20261231\n",
+            ),
+            (
+                "stops.txt",
+                concat!(
+                    "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n",
+                    "ST_PARENT,Hauptbahnhof,50.107,8.663,1,\n",
+                    "S_RAIL1,Hbf Gleis 1,50.1071,8.6631,0,ST_PARENT\n",
+                    "S_RAIL2,Zielbahnhof,50.200,8.700,0,\n",
+                    "S_BUS,Bus Stop,50.300,8.800,0,\n",
+                    "S_TRAM,Tram Stop,50.310,8.810,0,\n",
+                    "S_METRO,U-Bahn Stop,50.320,8.820,0,\n",
+                    "S_FERRY,Ferry Pier,50.330,8.830,0,\n",
+                ),
+            ),
+            (
+                "routes.txt",
+                concat!(
+                    "route_id,agency_id,route_short_name,route_type\n",
+                    "R_ICE,A_FV,ICE 22,101\n",
+                    "R_RE,A_RV,RE 1,106\n",
+                    "R_BUS,A_CITY,Bus 42,700\n",
+                    "R_TRAM,A_CITY,Tram 11,900\n",
+                    "R_METRO,A_CITY,U1,400\n",
+                    "R_FERRY,A_CITY,F1,1000\n",
+                ),
+            ),
+            (
+                "trips.txt",
+                concat!(
+                    "route_id,service_id,trip_id\n",
+                    "R_ICE,D,T_ICE\n",
+                    "R_RE,D,T_RE\n",
+                    "R_BUS,D,T_BUS\n",
+                    "R_TRAM,D,T_TRAM\n",
+                    "R_METRO,D,T_METRO\n",
+                    "R_FERRY,D,T_FERRY\n",
+                ),
+            ),
+            (
+                "stop_times.txt",
+                concat!(
+                    "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n",
+                    "T_ICE,10:00:00,10:00:00,S_RAIL1,1\n",
+                    "T_ICE,10:45:00,10:45:00,S_RAIL2,2\n",
+                    "T_RE,10:15:00,10:15:00,S_RAIL1,1\n",
+                    "T_RE,11:15:00,11:15:00,S_RAIL2,2\n",
+                    "T_BUS,09:00:00,09:00:00,S_BUS,1\n",
+                    "T_BUS,09:20:00,09:20:00,S_RAIL1,2\n",
+                    "T_TRAM,09:05:00,09:05:00,S_TRAM,1\n",
+                    "T_TRAM,09:25:00,09:25:00,S_RAIL1,2\n",
+                    "T_METRO,09:10:00,09:10:00,S_METRO,1\n",
+                    "T_METRO,09:30:00,09:30:00,S_RAIL1,2\n",
+                    "T_FERRY,09:15:00,09:15:00,S_FERRY,1\n",
+                    "T_FERRY,09:35:00,09:35:00,S_RAIL2,2\n",
+                ),
+            ),
+        ];
+        write_zip(&zip_path, &files);
+
+        let date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+
+        // Default (single-feed override off) rejects missing fv_free.zip / rv_free.zip.
+        let default_opts = IngestOptions::for_date(date).with_rail_only(true);
+        assert!(matches!(
+            ingest_gtfs_pair_from_dir(&dir, &default_opts),
+            Err(IngestError::MissingFile { .. })
+        ));
+
+        // With allow_single_feed_override + rail_only, discovers delfi_static.zip,
+        // keeps only ICE (FV) and RE (RV), drops unreferenced non-rail stops, and
+        // reports zero bad rows.
+        let mut opts = IngestOptions::for_date(date).with_rail_only(true);
+        opts.allow_single_feed_override = true;
+        let (tt, report) = ingest_gtfs_pair_from_dir(&dir, &opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(report.bad_trip_rows, 0);
+        assert_eq!(report.bad_stop_rows, 0);
+        assert_eq!(report.bad_stop_time_rows, 0);
+        assert_eq!(report.bad_route_rows, 0);
+        assert_eq!(tt.n_trips(), 2);
+
+        let ice_idx = tt.trip_idx(&TripId::new("T_ICE").unwrap(), date).unwrap();
+        let re_idx = tt.trip_idx(&TripId::new("T_RE").unwrap(), date).unwrap();
+        let ice_line = tt.line(tt.trip(ice_idx).unwrap().line).unwrap();
+        let re_line = tt.line(tt.trip(re_idx).unwrap().line).unwrap();
+        assert_eq!(ice_line.service_class, "ICE");
+        assert!(ice_line.is_long_distance);
+        assert_eq!(re_line.service_class, "RE");
+        assert!(!re_line.is_long_distance);
+
+        assert!(tt.trip_idx(&TripId::new("T_BUS").unwrap(), date).is_none());
+        assert!(tt.trip_idx(&TripId::new("T_TRAM").unwrap(), date).is_none());
+        assert!(
+            tt.trip_idx(&TripId::new("T_METRO").unwrap(), date)
+                .is_none()
+        );
+        assert!(
+            tt.trip_idx(&TripId::new("T_FERRY").unwrap(), date)
+                .is_none()
+        );
+
+        // Rail stops + parent station retained; unreferenced non-rail stops skipped.
+        assert!(tt.stop_idx_str("S_RAIL1").is_some());
+        assert!(tt.stop_idx_str("S_RAIL2").is_some());
+        assert!(tt.stop_idx_str("ST_PARENT").is_some());
+        assert!(tt.stop_idx_str("S_BUS").is_none());
+        assert!(tt.stop_idx_str("S_TRAM").is_none());
+        assert!(tt.stop_idx_str("S_METRO").is_none());
+        assert!(tt.stop_idx_str("S_FERRY").is_none());
+    }
+
+    #[test]
+    fn single_unified_zip_discovers_arbitrary_sole_zip() {
+        let dir =
+            std::env::temp_dir().join(format!("rtr_gtfs_sole_zip_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_zip(
+            &dir.join("20261222_fahrplaene.zip"),
+            &[
+                ("agency.txt", "agency_id,agency_timezone\nA,Europe/Berlin\n"),
+                (
+                    "calendar.txt",
+                    "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nD,1,1,1,1,1,1,1,20260101,20261231\n",
+                ),
+                (
+                    "stops.txt",
+                    "stop_id,stop_name,stop_lat,stop_lon\nS1,A,50.0,8.0\nS2,B,50.1,8.1\n",
+                ),
+                (
+                    "routes.txt",
+                    "route_id,agency_id,route_short_name,route_type\nR1,A,RE 5,106\n",
+                ),
+                ("trips.txt", "route_id,service_id,trip_id\nR1,D,T1\n"),
+                (
+                    "stop_times.txt",
+                    "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:30:00,08:30:00,S2,2\n",
+                ),
+            ],
+        );
+
+        let date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let mut opts = IngestOptions::for_date(date).with_rail_only(true);
+        opts.allow_single_feed_override = true;
+        let (tt, report) = ingest_gtfs_pair_from_dir(&dir, &opts).unwrap();
+        assert_eq!(tt.n_trips(), 1);
+        assert_eq!(report.bad_trip_rows, 0);
+
+        // Two unrelated zips in the dir should fail cleanly instead of guessing.
+        write_zip(&dir.join("other.zip"), &[]);
+        assert!(matches!(
+            ingest_gtfs_pair_from_dir(&dir, &opts),
+            Err(IngestError::MissingFile { .. })
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
