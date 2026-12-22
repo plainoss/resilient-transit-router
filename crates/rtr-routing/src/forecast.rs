@@ -91,10 +91,10 @@ impl ForecastSnapshotMeta {
         match self.availability {
             ForecastAvailability::Available => match self.generated_at {
                 Some(ts) => match wall_clock_now.checked_sub(ts) {
-                    Some(age) if age > MAX_FORECAST_AGE_SEC => {
-                        ForecastAvailability::Degraded(DegradedReason::ForecastStale)
+                    Some(age) if (0..=MAX_FORECAST_AGE_SEC).contains(&age) => {
+                        ForecastAvailability::Available
                     }
-                    _ => ForecastAvailability::Available,
+                    _ => ForecastAvailability::Degraded(DegradedReason::ForecastStale),
                 },
                 None => ForecastAvailability::Available,
             },
@@ -290,5 +290,43 @@ impl ForecastSource for InMemoryForecastSource {
         stop_seq: u32,
     ) -> Option<&StopEventForecast> {
         self.events.get(&(journey_uid.clone(), stop_seq))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_availability_rejects_future_and_stale_generated_at() {
+        let now = EpochSec::new(10_000);
+        let meta = |gen_ts: i64| ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(gen_ts)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        };
+        assert_eq!(
+            meta(10_000).effective_availability(now),
+            ForecastAvailability::Available
+        );
+        assert_eq!(
+            meta(10_000 - MAX_FORECAST_AGE_SEC).effective_availability(now),
+            ForecastAvailability::Available
+        );
+        assert_eq!(
+            meta(10_000 - MAX_FORECAST_AGE_SEC - 1).effective_availability(now),
+            ForecastAvailability::Degraded(DegradedReason::ForecastStale)
+        );
+        // Future-dated generated_at (negative age) must be marked degraded.
+        assert_eq!(
+            meta(10_001).effective_availability(now),
+            ForecastAvailability::Degraded(DegradedReason::ForecastStale)
+        );
+        assert_eq!(
+            meta(i64::MIN).effective_availability(now),
+            ForecastAvailability::Degraded(DegradedReason::ForecastStale)
+        );
     }
 }

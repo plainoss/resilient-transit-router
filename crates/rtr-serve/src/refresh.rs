@@ -9,6 +9,7 @@
 //! health counters are swapped, and only if no timetable reload raced the
 //! decode ([`crate::World::publish_overlay`]).
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,9 +41,72 @@ impl FileRtSource {
     }
 }
 
+/// Hard upper bound on a single GTFS-RT `.pb` file read (64 MiB).
+pub const MAX_RT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const FILE_READ_MAX_ATTEMPTS: usize = 3;
+const FILE_READ_RETRY_DELAY: Duration = Duration::from_millis(25);
+
 impl RtFrameSource for FileRtSource {
     fn fetch(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.path).map_err(|e| format!("rt file unreadable: {}", e.kind()))
+        let mut last_err = String::new();
+        for attempt in 0..FILE_READ_MAX_ATTEMPTS {
+            let file = match std::fs::File::open(&self.path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("rt file unreadable: {}", e.kind()));
+                }
+                Err(e) => {
+                    last_err = format!("rt file unreadable: {}", e.kind());
+                    if attempt + 1 < FILE_READ_MAX_ATTEMPTS {
+                        std::thread::sleep(FILE_READ_RETRY_DELAY);
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+            let len_before = file
+                .metadata()
+                .map_err(|e| format!("rt file metadata unreadable: {}", e.kind()))?
+                .len();
+            if len_before > MAX_RT_FILE_BYTES {
+                return Err(format!(
+                    "rt file exceeds max size cap ({len_before} > {MAX_RT_FILE_BYTES} bytes)"
+                ));
+            }
+            let mut buf = Vec::with_capacity(usize::try_from(len_before).unwrap_or(0));
+            let read_res = file
+                .try_clone()
+                .map_err(|e| format!("rt file clone failed: {}", e.kind()))?
+                .take(MAX_RT_FILE_BYTES + 1)
+                .read_to_end(&mut buf);
+            if let Err(e) = read_res {
+                last_err = format!("rt file unreadable: {}", e.kind());
+                if attempt + 1 < FILE_READ_MAX_ATTEMPTS {
+                    std::thread::sleep(FILE_READ_RETRY_DELAY);
+                    continue;
+                }
+                return Err(last_err);
+            }
+            if (buf.len() as u64) > MAX_RT_FILE_BYTES {
+                return Err(format!(
+                    "rt file exceeds max size cap (> {MAX_RT_FILE_BYTES} bytes)"
+                ));
+            }
+            let len_after = file
+                .metadata()
+                .map_err(|e| format!("rt file metadata unreadable: {}", e.kind()))?
+                .len();
+            if buf.is_empty() || len_before != len_after || (buf.len() as u64) != len_before {
+                last_err = "rt file changed or empty during read (possible torn write)".to_string();
+                if attempt + 1 < FILE_READ_MAX_ATTEMPTS {
+                    std::thread::sleep(FILE_READ_RETRY_DELAY);
+                    continue;
+                }
+                return Err(last_err);
+            }
+            return Ok(buf);
+        }
+        Err(last_err)
     }
 }
 

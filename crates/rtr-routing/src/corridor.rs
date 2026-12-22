@@ -138,7 +138,9 @@ pub fn compute_backward_corridor_bound<T: TimetableView>(
     };
 
     // 1. Reverse footpath edges (inter-level edges relaxed to 0 penalty;
-    //    horizontal footpaths clamped to min(walk_sec * 0.70, min_policy_walk)).
+    //    horizontal footpaths clamped to min(walk_sec * 0.70 * 0.50, min_policy_walk)
+    //    to remain strictly admissible under WalkPace::Fast (0.70) and the minimum
+    //    k_sweep_scale floor (0.50) in scale_intermediate_transfer_sec).
     for u in 0..n_stops {
         view.visit_footpaths_from(u as u32, &mut |fp| {
             let v = fp.to_stop as usize;
@@ -148,7 +150,7 @@ pub fn compute_backward_corridor_bound<T: TimetableView>(
             let relaxed = if fp.is_inter_level {
                 0
             } else {
-                let fast_scaled = (f64::from(fp.walk_sec) * 0.70).floor() as i64;
+                let fast_scaled = (f64::from(fp.walk_sec) * 0.35).floor() as i64;
                 fast_scaled.max(0).min(min_policy_walk)
             };
             push_edge(v, u as u32, relaxed);
@@ -582,4 +584,175 @@ pub fn brute_force_feasible_sequences<T: TimetableView>(
         );
     }
     results
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::forecast::NoForecastSource;
+    use crate::raptor::{RaptorConfig, discover_candidates, scale_intermediate_transfer_sec};
+    use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+    use rtr_core::{
+        AgencyId, FeedId, JourneyUidKey, JourneyUidV2, LevelTag, OperatorUid, QueryRequest,
+        RiskProfile, StopId, WalkPace,
+    };
+
+    fn vst(stop: u32, seq: u32, arr: i64, dep: i64) -> ViewStopTime {
+        ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        }
+    }
+
+    fn make_uid(op: &OperatorUid, line: &str, o: &ClusterId, d: &ClusterId) -> JourneyUidV2 {
+        JourneyUidV2::compute(&JourneyUidKey {
+            operator_uid: op.clone(),
+            service_class: "ICE".to_string(),
+            line_token: line.to_string(),
+            origin_cluster: o.clone(),
+            dest_cluster: d.clone(),
+            service_date: "2026-12-22".to_string(),
+            disambig: line.to_string(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn corridor_horizontal_footpath_relaxation_is_admissible_for_fast_and_k_sweep() {
+        let paces = [
+            WalkPace::Fast,
+            WalkPace::Normal,
+            WalkPace::Relaxed3,
+            WalkPace::Relaxed5,
+        ];
+        let scales = [0.1, 0.5, 0.7, 0.85, 1.0, 1.25];
+        for walk_sec in 0..=2000u32 {
+            let relaxed = (f64::from(walk_sec) * 0.35).floor() as i64;
+            for pace in paces {
+                for &k in &scales {
+                    let actual = i64::from(scale_intermediate_transfer_sec(walk_sec, pace, k));
+                    assert!(
+                        relaxed <= actual,
+                        "inadmissible relaxation for walk_sec={walk_sec}, pace={pace:?}, k={k}: relaxed={relaxed} > actual={actual}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corridor_bound_retains_fast_k_sweep_horizontal_footpath_route() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let c_o = SyntheticTimetable::cluster("o").unwrap();
+        let c_a = SyntheticTimetable::cluster("a").unwrap();
+        let c_b = SyntheticTimetable::cluster("b").unwrap();
+        let c_d = SyntheticTimetable::cluster("d").unwrap();
+        // High min_policy_walk so the horizontal footpath relaxation factor (0.35 vs 0.70) governs.
+        let mut tt = SyntheticTimetable::new().with_policy(1000, 1000);
+        let s_o = tt.add_stop(
+            StopId::new("o").unwrap(),
+            "O",
+            c_o.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_a = tt.add_stop(
+            StopId::new("a").unwrap(),
+            "A",
+            c_a.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_b = tt.add_stop(
+            StopId::new("b").unwrap(),
+            "B",
+            c_b.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("d").unwrap(),
+            "D",
+            c_d.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        // Horizontal 600s footpath between A and B:
+        // - old 0.70 factor -> 420s
+        // - new 0.35 factor -> 210s (matches Fast + min k=0.50: 600*0.70*0.50 = 210s)
+        tt.add_footpath(s_a, s_b, 600, false, true);
+
+        // Trip 1: O(10:00) -> A(10:10)
+        let t1 = SyntheticTimetable::make_trip_meta(
+            "ICE 1",
+            "ICE",
+            true,
+            op.clone(),
+            make_uid(&op, "ICE 1", &c_o, &c_a),
+            false,
+        );
+        tt.add_route_with_trip(
+            t1,
+            vec![vst(s_o, 1, 36_000, 36_000), vst(s_a, 2, 36_600, 36_600)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // Trip 2: B(10:13:30 = 36810, reachable ONLY under Fast+k=0.50 walk=210s) -> D(10:20)
+        let t2 = SyntheticTimetable::make_trip_meta(
+            "ICE 2",
+            "ICE",
+            true,
+            op.clone(),
+            make_uid(&op, "ICE 2", &c_b, &c_d),
+            false,
+        );
+        tt.add_route_with_trip(
+            t2,
+            vec![vst(s_b, 1, 36_810, 36_810), vst(s_d, 2, 37_200, 37_200)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+
+        let corr =
+            compute_backward_corridor_bound(&tt, &c_d, TicketMode::Flex, CorridorConfig::default());
+        // B -> D = 390s; A -> B relaxed = 210s; total A -> D = 600s (old 0.70 would have been 810s!).
+        assert_eq!(corr.lower_bound_from(s_b), 390);
+        assert_eq!(corr.lower_bound_from(s_a), 600);
+
+        let req = QueryRequest {
+            origin: c_o,
+            destination: c_d,
+            min_dep: SchedEpoch::from_utc(35_000),
+            max_dep: SchedEpoch::from_utc(37_000),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Fast,
+            max_transfers: 2,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+        };
+        let cfg = RaptorConfig {
+            k_sweep_scales: vec![0.5],
+            enable_corridor_pruning: true,
+            ..RaptorConfig::default()
+        };
+        let cands = discover_candidates(&tt, &NoForecastSource, &req, &cfg).unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].legs.len(), 2);
+        assert_eq!(cands[0].legs[1].base_transfer_walk_before_sec, 600);
+        assert_eq!(cands[0].legs[1].transfer_walk_before_sec, 210);
+    }
 }

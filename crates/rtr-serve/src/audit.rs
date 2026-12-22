@@ -157,9 +157,6 @@ impl AuditBus {
         jsonl_path: Option<PathBuf>,
     ) -> (Self, JoinHandle<()>) {
         let (bus, rx) = Self::new(capacity, clock);
-        if jsonl_path.is_some() {
-            bus.0.jsonl_sink.store(true, Ordering::Relaxed);
-        }
         let consumer = bus.clone();
         let handle = tokio::spawn(async move { drain(rx, consumer, jsonl_path).await });
         (bus, handle)
@@ -226,7 +223,10 @@ pub async fn drain(mut rx: AuditReceiver, bus: AuditBus, jsonl_path: Option<Path
                 .open(&path)
                 .await
             {
-                Ok(f) => Some(f),
+                Ok(f) => {
+                    bus.0.jsonl_sink.store(true, Ordering::Relaxed);
+                    Some(f)
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "audit JSONL sink unavailable; events will only be counted");
                     bus.0.write_errors.fetch_add(1, Ordering::Relaxed);

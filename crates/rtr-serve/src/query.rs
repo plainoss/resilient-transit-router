@@ -184,8 +184,13 @@ pub fn build_query_request(
     let day_anchor = service_day_anchor_utc(anchor_date, tz)
         .ok_or_else(|| ApiError::BadRequest("date has no valid local midnight".to_string()))?;
 
-    let min_dep = match params.min_dep.as_deref().map(str::trim) {
-        None | Some("") => {
+    let min_dep_raw = params
+        .min_dep
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let min_dep = match min_dep_raw {
+        None => {
             if date.is_some() {
                 day_anchor
             } else {
@@ -194,9 +199,14 @@ pub fn build_query_request(
         }
         Some(raw) => parse_instant(raw, day_anchor)?,
     };
-    let max_dep = match params.max_dep.as_deref().map(str::trim) {
-        None | Some("") => {
-            let span = if date.is_some() && params.min_dep.is_none() {
+    let max_dep = match params
+        .max_dep
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => {
+            let span = if date.is_some() && min_dep_raw.is_none() {
                 24 * 3600
             } else {
                 3 * 3600

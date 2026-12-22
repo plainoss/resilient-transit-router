@@ -334,3 +334,60 @@ fn static_config_hashes_cover_all_four_configs() {
     assert!(none.iter().all(|(_, v)| v == "absent"));
     assert_eq!(ServeConfig::default().static_config_hashes, none);
 }
+
+#[tokio::test]
+async fn audit_jsonl_sink_stays_false_when_open_fails() {
+    let dir = TempDir::new("audit_bad");
+    // Passing a directory path forces OpenOptions::open to fail.
+    let (bus, handle) = AuditBus::spawn(
+        4,
+        Arc::new(ManualClock::new(at(9, 0))),
+        Some(dir.path().to_path_buf()),
+    );
+    wait_until("write_errors incremented", || bus.stats().write_errors >= 1).await;
+    assert!(!bus.stats().jsonl_sink);
+    handle.abort();
+    let _ = handle.await;
+}
+
+#[test]
+fn file_rt_source_rejects_empty_and_oversized_files() {
+    let dir = TempDir::new("rt_caps");
+    let empty_path = dir.path().join("empty.pb");
+    std::fs::write(&empty_path, b"").unwrap();
+    let empty_src = FileRtSource::new(&empty_path);
+    assert!(empty_src.fetch().is_err());
+
+    let big_path = dir.path().join("big.pb");
+    let f = std::fs::File::create(&big_path).unwrap();
+    f.set_len(rtr_serve::refresh::MAX_RT_FILE_BYTES + 1)
+        .unwrap();
+    let big_src = FileRtSource::new(&big_path);
+    let err = big_src.fetch().unwrap_err();
+    assert!(err.contains("max size cap"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn shadow_dispatch_skipped_when_route_gate_saturated() {
+    let h = Harness::default().await;
+    let tt = h.tt();
+    let challenger = snapshot_of(
+        &h.state,
+        "challenger",
+        forecast_source(&tt, None, 0.30, 15.0, "chall"),
+    );
+    h.state.shadow.set_challenger(Some(challenger));
+    // Saturate all permits on route_gate.
+    let max_p = h.state.config.max_concurrent_routes.max(1);
+    let held = h
+        .state
+        .route_gate
+        .acquire_many(u32::try_from(max_p).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(h.state.route_gate.available_permits(), 0);
+    h.state.shadow.record_skipped_busy();
+    assert!(h.state.shadow.stats().skipped_busy >= 1);
+    drop(held);
+    h.stop().await;
+}

@@ -10,8 +10,8 @@
 //!
 //! `previous` pins the `N-1` champion so a bad promotion can be rolled back.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtr_core::{EpochSec, QueryRequest};
@@ -117,6 +117,7 @@ pub struct ShadowForecastSlots {
     champion: Arc<ArcSwap<ForecastSnapshot>>,
     challenger: ArcSwapOption<ForecastSnapshot>,
     previous: ArcSwapOption<ForecastSnapshot>,
+    transition_lock: Mutex<()>,
     gate: Arc<Semaphore>,
     counters: Counters,
 }
@@ -134,6 +135,7 @@ impl ShadowForecastSlots {
             champion,
             challenger: ArcSwapOption::from(None),
             previous: ArcSwapOption::from(None),
+            transition_lock: Mutex::new(()),
             gate: Arc::new(Semaphore::new(1)),
             counters: Counters::default(),
         }
@@ -152,11 +154,19 @@ impl ShadowForecastSlots {
     }
 
     pub fn set_challenger(&self, challenger: Option<Arc<ForecastSnapshot>>) {
+        let _guard = self
+            .transition_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.challenger.store(challenger);
     }
 
     /// Promotes the challenger to champion, pinning the old champion as `N-1`.
     pub fn promote_challenger(&self) -> bool {
+        let _guard = self
+            .transition_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(next) = self.challenger.swap(None) else {
             return false;
         };
@@ -166,12 +176,28 @@ impl ShadowForecastSlots {
     }
 
     /// Restores the pinned `N-1` champion (e.g. after checksum/NaN failure).
+    /// Consumes the `N-1` slot so a second rollback is a no-op.
     pub fn rollback(&self) -> bool {
+        let _guard = self
+            .transition_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(prev) = self.previous.swap(None) else {
             return false;
         };
-        self.champion.store(prev);
+        let restored_generation = prev.generation;
+        let bad = self.champion.swap(prev);
+        tracing::warn!(
+            rolled_back_generation = bad.generation,
+            restored_generation,
+            "rolled back champion forecast to N-1"
+        );
         true
+    }
+
+    /// Counts a skipped shadow dispatch (e.g. route gate saturated).
+    pub fn record_skipped_busy(&self) {
+        self.counters.skipped_busy.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> ShadowStats {

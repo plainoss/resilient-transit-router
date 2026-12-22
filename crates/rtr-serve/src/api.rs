@@ -24,7 +24,7 @@ use crate::audit::AuditEvent;
 use crate::error::ApiError;
 use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request};
-use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess};
+use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess, assess_for_snapshot};
 use crate::shadow::ShadowJob;
 use crate::state::AppState;
 use crate::world::{Generations, SnapshotError, WorldSnapshot};
@@ -270,17 +270,23 @@ async fn execute_route(
     .await
     .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
 
-    // Shadow challenger sees the *full* champion result and the same snapshot.
+    // Shadow challenger sees the *full* champion result and the same snapshot,
+    // and is skipped when the route gate is saturated so it never contends with
+    // live traffic.
     let champion_response = Arc::new(route);
-    state.shadow.spawn_comparison(ShadowJob {
-        snapshot: snapshot.clone(),
-        request: req.clone(),
-        now,
-        champion_response: Arc::clone(&champion_response),
-        pool: Arc::clone(&state.pool),
-        routing: Arc::clone(&state.routing_config),
-        audit: state.audit.clone(),
-    });
+    if state.route_gate.available_permits() > 0 {
+        state.shadow.spawn_comparison(ShadowJob {
+            snapshot: snapshot.clone(),
+            request: req.clone(),
+            now,
+            champion_response: Arc::clone(&champion_response),
+            pool: Arc::clone(&state.pool),
+            routing: Arc::clone(&state.routing_config),
+            audit: state.audit.clone(),
+        });
+    } else {
+        state.shadow.record_skipped_busy();
+    }
 
     let mut route = (*champion_response).clone();
     if !req.include_alternatives {
@@ -288,7 +294,7 @@ async fn execute_route(
     }
 
     let manifest = stamp(state, &snapshot, now, route.rng_record.replay_stamp())?;
-    let a = assess(state, now);
+    let a = assess_for_snapshot(state, Some(&snapshot), now);
     let route_degraded = !route.forecast_availability.is_available();
     let mut flags = a.degraded_flags;
     if matches!(route.forecast_availability, ForecastAvailability::Missing)

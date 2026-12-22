@@ -278,8 +278,10 @@ fn rescore_candidate(
                     .unwrap_or(0.0);
 
                 // Check intermediate transfer feasibility against previous arrival.
+                // Use unscaled `base_transfer_walk_before_sec` so `walk_pace` is applied
+                // exactly once and `k_sweep_scale` never distorts MC scoring.
                 if i > 0 && !leg.is_stay_seated_from_prev {
-                    let base_walk_min = f64::from(leg.transfer_walk_before_sec) / 60.0;
+                    let base_walk_min = f64::from(leg.base_transfer_walk_before_sec) / 60.0;
                     let (w_min, w_mode, w_max) = walk_triangular_params_with_platform(
                         base_walk_min.max(1.0),
                         (base_walk_min * 0.7).max(1.5),
@@ -317,7 +319,8 @@ fn rescore_candidate(
                             trial_missed = true;
                         }
                         miss_extra_penalty += miss_penalty_min.max(30.0);
-                        fc.p95_delay_min.max(30.0)
+                        cur_arr_min = cur_arr_min.max(cand.arr_sched.get() as f64 / 60.0);
+                        break;
                     } else {
                         let u_cond = (u / surv).clamp(0.0, 1.0 - 1e-12);
                         if let Some(moln) = fc.moln {
@@ -333,12 +336,13 @@ fn rescore_candidate(
                         .unwrap_or(0.0)
                 };
 
-                let rt_floor_arr = leg
+                let min_arr_floor = leg
                     .rt_arr
                     .map(|r| r.get() as f64 / 60.0)
-                    .unwrap_or(leg_sched_arr_min);
-                cur_arr_min =
-                    (leg_sched_arr_min + delay_min).max(rt_floor_arr.min(leg_sched_arr_min - 15.0));
+                    .map_or(leg_sched_arr_min - 15.0, |rt| {
+                        rt.max(leg_sched_arr_min - 15.0)
+                    });
+                cur_arr_min = (leg_sched_arr_min + delay_min).max(min_arr_floor);
             }
 
             let total_dur = (cur_arr_min - dep0_min + miss_extra_penalty).max(0.0);
@@ -580,4 +584,318 @@ pub fn route_query_in_pool<T: TimetableView, F: ForecastSource>(
     config: &RoutingConfig,
 ) -> Result<RouteResponse> {
     pool.install(|| route_query(view, forecast, req, wall_clock_now, config))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::forecast::{ForecastSnapshotMeta, InMemoryForecastSource, MolnParams};
+    use crate::raptor::CandidateTransitLeg;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, ClusterId, FeedId, JourneyUidKey, JourneyUidV2, LegKind,
+        OperatorUid, StopId,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_leg(
+        op: &OperatorUid,
+        uid: &JourneyUidV2,
+        from: &str,
+        to: &str,
+        dep: i64,
+        arr: i64,
+        rt_arr: Option<i64>,
+        base_walk_sec: u32,
+        scaled_walk_sec: u32,
+    ) -> CandidateTransitLeg {
+        let from_sid = StopId::new(from).unwrap();
+        let to_sid = StopId::new(to).unwrap();
+        let key = TransitRunKey::try_new(
+            LegKind::Transit,
+            op.clone(),
+            uid.clone(),
+            from_sid.clone(),
+            to_sid.clone(),
+            SchedEpoch::from_utc(dep),
+        )
+        .unwrap();
+        CandidateTransitLeg {
+            trip_idx: 0,
+            line_name: "ICE 1".to_string(),
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+            board_stop_idx: 0,
+            alight_stop_idx: 1,
+            board_stop: from_sid,
+            alight_stop: to_sid,
+            board_stop_name: from.to_string(),
+            alight_stop_name: to.to_string(),
+            board_seq: 1,
+            alight_seq: 2,
+            sched_dep: SchedEpoch::from_utc(dep),
+            sched_arr: SchedEpoch::from_utc(arr),
+            rt_dep: None,
+            rt_arr: rt_arr.map(RtEpoch::from_utc),
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::Scheduled,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: scaled_walk_sec,
+            base_transfer_walk_before_sec: base_walk_sec,
+            run_key: key,
+        }
+    }
+
+    fn make_uid(op: &OperatorUid, line: &str) -> JourneyUidV2 {
+        let o = ClusterId::new(ClusterEpoch(1), StopId::new("a").unwrap());
+        let d = ClusterId::new(ClusterEpoch(1), StopId::new("c").unwrap());
+        JourneyUidV2::compute(&JourneyUidKey {
+            operator_uid: op.clone(),
+            service_class: "ICE".to_string(),
+            line_token: line.to_string(),
+            origin_cluster: o,
+            dest_cluster: d,
+            service_date: "2026-12-22".to_string(),
+            disambig: line.to_string(),
+        })
+        .unwrap()
+    }
+
+    fn make_req() -> QueryRequest {
+        QueryRequest {
+            origin: ClusterId::new(ClusterEpoch(1), StopId::new("a").unwrap()),
+            destination: ClusterId::new(ClusterEpoch(1), StopId::new("c").unwrap()),
+            min_dep: SchedEpoch::from_utc(0),
+            max_dep: SchedEpoch::from_utc(3600),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 2,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+        }
+    }
+
+    #[test]
+    fn cancellation_breaks_without_double_penalizing_p95() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "ICE 1");
+        let u2 = make_uid(&op, "ICE 2");
+        let leg1 = test_leg(&op, &u1, "a", "b", 0, 3600, None, 0, 0);
+        let leg2 = test_leg(&op, &u2, "b", "c", 3900, 7200, None, 300, 300);
+        let cand = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(7200),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![leg1.run_key.clone(), leg2.run_key.clone()],
+            legs: vec![leg1, leg2],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let cancel_fc = StopEventForecast::from_factor_vec_with_stats(
+            1.0, // guaranteed cancel
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            120.0, // huge p95 must NOT be stacked on top of miss_penalty_min
+            120.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_src.insert(u1, 2, cancel_fc.clone());
+        fc_src.insert(u2, 2, cancel_fc);
+
+        let cfg = RoutingConfig {
+            mc_trials: 16,
+            miss_penalty_min: Some(45.0),
+            ..RoutingConfig::default()
+        };
+        let resp = score_candidates(vec![cand], &fc_src, &make_req(), EpochSec::new(1000), &cfg);
+        let m = &resp.itineraries[0].metrics;
+        // Exact scheduled duration (120 min) + single cancellation penalty (45 min) = 165 min.
+        // Double penalty or continuing to leg2 would yield >= 285 min.
+        assert!((m.expected_duration_min.unwrap() - 165.0).abs() < 1e-6);
+        assert_eq!(m.prob_origin_cancel, Some(1.0));
+    }
+
+    #[test]
+    fn rt_floor_applies_and_early_moln_preserved_without_rt() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "ICE 10");
+        let early_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            Some(MolnParams {
+                p_zero: 0.999,
+                mu: 0.0,
+                sigma: 0.1,
+                shift_min: -10.0,
+            }),
+            FactorVec::zero(),
+        );
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        fc_src.insert(u1.clone(), 2, early_fc);
+
+        let leg_no_rt = test_leg(&op, &u1, "a", "c", 0, 3600, None, 0, 0);
+        let leg_late_rt = test_leg(&op, &u1, "a", "c", 0, 3600, Some(3600 + 25 * 60), 0, 0);
+        let cand_no_rt = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(3600),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            transit_keys: vec![leg_no_rt.run_key.clone()],
+            legs: vec![leg_no_rt],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let cand_late_rt = CandidateItinerary {
+            arr_rt: Some(RtEpoch::from_utc(3600 + 25 * 60)),
+            legs: vec![leg_late_rt],
+            ..cand_no_rt.clone()
+        };
+
+        let cfg = RoutingConfig {
+            mc_trials: 16,
+            ..RoutingConfig::default()
+        };
+        let r_no_rt = score_candidates(
+            vec![cand_no_rt],
+            &fc_src,
+            &make_req(),
+            EpochSec::new(1000),
+            &cfg,
+        );
+        let r_late_rt = score_candidates(
+            vec![cand_late_rt],
+            &fc_src,
+            &make_req(),
+            EpochSec::new(1000),
+            &cfg,
+        );
+        // Without RT, MoLN shift -10m yields ~50 min (<= 55).
+        assert!(
+            r_no_rt.itineraries[0]
+                .metrics
+                .expected_duration_min
+                .unwrap()
+                <= 55.0
+        );
+        // With RT arrival +25m, dead `.min(sched - 15)` would have ignored RT and yielded ~50m;
+        // fixed floor enforces >= 85 min.
+        assert!(
+            r_late_rt.itineraries[0]
+                .metrics
+                .expected_duration_min
+                .unwrap()
+                >= 85.0
+        );
+    }
+
+    #[test]
+    fn mc_uses_unscaled_base_transfer_walk_not_k_sweep_scaled() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "ICE 20");
+        let u2 = make_uid(&op, "ICE 21");
+        let leg1 = test_leg(&op, &u1, "a", "b", 0, 3600, None, 0, 0);
+        // Base walk is 600s (10 min); transfer gap is only 360s (6 min) so MUST miss!
+        // Fake k_sweep scaled walk is 60s (1 min) — if MC erroneously used it, it would catch.
+        let leg2_bad_scaled = test_leg(&op, &u2, "b", "c", 3960, 7200, None, 600, 60);
+        let cand = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(7200),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![leg1.run_key.clone(), leg2_bad_scaled.run_key.clone()],
+            legs: vec![leg1, leg2_bad_scaled],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 7_000,
+        };
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let zero_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_src.insert(u1, 2, zero_fc.clone());
+        fc_src.insert(u2, 2, zero_fc);
+        let cfg = RoutingConfig {
+            mc_trials: 16,
+            ..RoutingConfig::default()
+        };
+        let resp = score_candidates(vec![cand], &fc_src, &make_req(), EpochSec::new(1000), &cfg);
+        assert_eq!(
+            resp.itineraries[0].metrics.prob_no_missed_transfer,
+            Some(0.0)
+        );
+    }
 }

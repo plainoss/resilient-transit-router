@@ -32,6 +32,7 @@ pub fn public_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(api::health))
         .route("/api/stations", get(api::stations))
         .route("/api/route", get(api::route_get).post(api::route_post))
+        .route("/api", any(api::api_not_found))
         .route("/api/*rest", any(api::api_not_found))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);

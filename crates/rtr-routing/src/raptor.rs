@@ -9,6 +9,7 @@
 //! - `Vec<TransitRunKey>` transit-only dedup across K-sweep profiles & static-vs-RT passes
 
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use rtr_core::{
     JourneyUidV2, LegKind, QueryRequest, RealtimeState, RtEpoch, SchedEpoch, StopId, TicketMode,
@@ -88,8 +89,14 @@ pub struct CandidateTransitLeg {
     pub rt_state: RealtimeState,
     pub track_changed: bool,
     pub is_stay_seated_from_prev: bool,
-    /// Intermediate transfer walk seconds BEFORE this leg (`0` for leg 0 or stay-seated).
+    /// Intermediate transfer walk seconds BEFORE this leg (`0` for leg 0 or stay-seated),
+    /// scaled by `walk_pace` and `k_sweep_scale`.
     pub transfer_walk_before_sec: u32,
+    /// Unscaled base intermediate transfer walk seconds BEFORE this leg (`0` for leg 0
+    /// or stay-seated), used by MC scoring so `walk_pace` is applied once and never
+    /// multiplied by `k_sweep_scale`.
+    #[serde(default)]
+    pub base_transfer_walk_before_sec: u32,
     pub run_key: TransitRunKey,
 }
 
@@ -216,7 +223,7 @@ struct FastLabel {
     trip: u32,
     parent: u32,
     origin_access_sec: u32,
-    transfer_walk_before_sec: u32,
+    base_transfer_walk_before_sec: u32,
     /// Non-negative offset `arr_sec - earliest_possible_arr_sec` (saturated).
     earliest_delta_sec: u32,
     board_pos: u16,
@@ -280,11 +287,12 @@ fn stop_cluster_of(stop_clusters: &[u32], stop: u32) -> u32 {
 
 /// True if alighting at `target_cluster` would form a hub U-turn or cluster
 /// cycle (re-entering the origin cluster, hopping intra-cluster via transit,
-/// or revisiting any ancestor leg's cluster). Inter-level / stay-seated
-/// transfers at the *current* transfer cluster remain fully allowed because
-/// the next leg leaves that cluster to a distinct `target_cluster`.
+/// or revisiting any ancestor leg's boarding or alighting cluster). Inter-level
+/// / stay-seated transfers at the *current* transfer cluster remain fully
+/// allowed because the next leg leaves that cluster to a distinct `target_cluster`.
 #[inline]
-fn visited_cluster(
+fn visited_cluster<T: TimetableView>(
+    view: &T,
     nodes: &[FastLabel],
     stop_clusters: &[u32],
     origin_cluster: u32,
@@ -305,16 +313,23 @@ fn visited_cluster(
         if stop_cluster_of(stop_clusters, node.stop) == target_cluster {
             return true;
         }
+        if let Some(bs) = view.trip_stop_at(node.trip, usize::from(node.board_pos))
+            && stop_cluster_of(stop_clusters, bs.stop) == target_cluster
+        {
+            return true;
+        }
         label_idx = node.parent;
     }
     false
 }
 
-/// True if `label_idx`'s ancestor chain (excluding its own current stop)
+/// True if `label_idx`'s ancestor chain (excluding its own current stop, but
+/// including its own boarding stop and all ancestor boarding/alighting stops)
 /// already visited `target_cluster` (used to block footpath walk-backs into
 /// origin or earlier hubs).
 #[inline]
-fn visited_ancestor_cluster(
+fn visited_ancestor_cluster<T: TimetableView>(
+    view: &T,
     nodes: &[FastLabel],
     stop_clusters: &[u32],
     origin_cluster: u32,
@@ -331,12 +346,22 @@ fn visited_ancestor_cluster(
     let Some(first) = nodes.get(label_idx as usize) else {
         return false;
     };
+    if let Some(bs) = view.trip_stop_at(first.trip, usize::from(first.board_pos))
+        && stop_cluster_of(stop_clusters, bs.stop) == target_cluster
+    {
+        return true;
+    }
     label_idx = first.parent;
     while label_idx != NO_PARENT {
         let Some(node) = nodes.get(label_idx as usize) else {
             break;
         };
         if stop_cluster_of(stop_clusters, node.stop) == target_cluster {
+            return true;
+        }
+        if let Some(bs) = view.trip_stop_at(node.trip, usize::from(node.board_pos))
+            && stop_cluster_of(stop_clusters, bs.stop) == target_cluster
+        {
             return true;
         }
         label_idx = node.parent;
@@ -415,6 +440,14 @@ impl DestFrontier {
         for v in &mut self.by_transfers {
             v.clear();
         }
+    }
+
+    fn ensure_transfers(&mut self, max_transfers: u8) {
+        let need = usize::from(max_transfers) + 1;
+        if self.by_transfers.len() < need {
+            self.by_transfers.resize_with(need, Vec::new);
+        }
+        self.clear();
     }
 
     fn clone_from_other(&mut self, other: &Self) {
@@ -629,11 +662,14 @@ impl<'a, F: ForecastSource> ForecastRiskCache<'a, F> {
 }
 
 /// Materializes an accepted arena destination label into a full [`CandidateItinerary`].
+#[allow(clippy::too_many_arguments)]
 fn materialize_itinerary<T: TimetableView>(
     view: &T,
     nodes: &[FastLabel],
     dest_label_idx: u32,
     dest_access_map: &HashMap<u32, u32>,
+    walk_pace: WalkPace,
+    k_sweep_scale: f64,
     use_rt: bool,
     scale_bps: u32,
     meta_cache: &mut HashMap<u32, ViewTripMeta>,
@@ -743,7 +779,16 @@ fn materialize_itinerary<T: TimetableView>(
             },
             track_changed: trip_has_rt && (board_rt.track_changed || alight_rt.track_changed),
             is_stay_seated_from_prev: n.is_stay_seated,
-            transfer_walk_before_sec: n.transfer_walk_before_sec,
+            transfer_walk_before_sec: if n.is_stay_seated || ci == 0 {
+                0
+            } else {
+                scale_intermediate_transfer_sec(
+                    n.base_transfer_walk_before_sec,
+                    walk_pace,
+                    k_sweep_scale,
+                )
+            },
+            base_transfer_walk_before_sec: n.base_transfer_walk_before_sec,
             run_key,
         });
     }
@@ -774,6 +819,7 @@ struct BoardArrival {
     risk_upper_bound: i64,
     origin_access_sec: u32,
     walk_sec: u32,
+    base_walk_sec: u32,
     next_transfers: u8,
     prev_leg_count: u8,
 }
@@ -873,6 +919,83 @@ impl RaptorScratch {
         self.board_touched.clear();
         self.dest_labels.clear();
         self.dest_frontier.clear();
+    }
+
+    fn reset_for(&mut self, n_stops: usize, max_transfers: u8) {
+        self.clear_all();
+        if self.cur_bags.len() < n_stops {
+            self.cur_bags.resize_with(n_stops, Vec::new);
+            self.next_bags.resize_with(n_stops, Vec::new);
+            self.next_gen.resize(n_stops, 0);
+            self.board_bags.resize_with(n_stops, Vec::new);
+            self.board_gen.resize(n_stops, 0);
+        }
+        self.dest_frontier.ensure_transfers(max_transfers);
+    }
+}
+
+fn scratch_pool() -> &'static Mutex<Vec<RaptorScratch>> {
+    static POOL: OnceLock<Mutex<Vec<RaptorScratch>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+struct ScratchGuard {
+    scratch: Option<RaptorScratch>,
+    max_pooled: usize,
+}
+
+impl std::ops::Deref for ScratchGuard {
+    type Target = RaptorScratch;
+    fn deref(&self) -> &Self::Target {
+        // SAFETY invariant: `scratch` is `Some` until `Drop`.
+        #[allow(clippy::unreachable)]
+        match self.scratch.as_ref() {
+            Some(s) => s,
+            None => unreachable!(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for ScratchGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        #[allow(clippy::unreachable)]
+        match self.scratch.as_mut() {
+            Some(s) => s,
+            None => unreachable!(),
+        }
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut sc) = self.scratch.take() {
+            sc.clear_all();
+            let mut guard = scratch_pool()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.len() < self.max_pooled {
+                guard.push(sc);
+            }
+        }
+    }
+}
+
+fn acquire_scratch(n_stops: usize, max_transfers: u8) -> ScratchGuard {
+    let max_pooled = (2 * rayon::current_num_threads()).clamp(2, 16);
+    let pooled = scratch_pool()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop();
+    let sc = match pooled {
+        Some(mut existing) => {
+            existing.reset_for(n_stops, max_transfers);
+            existing
+        }
+        None => RaptorScratch::new(n_stops, max_transfers),
+    };
+    ScratchGuard {
+        scratch: Some(sc),
+        max_pooled,
     }
 }
 
@@ -1018,7 +1141,7 @@ fn run_round_1<T: TimetableView, F: ForecastSource>(
                         trip,
                         parent: NO_PARENT,
                         origin_access_sec: oa.access_sec,
-                        transfer_walk_before_sec: 0,
+                        base_transfer_walk_before_sec: 0,
                         earliest_delta_sec: FastLabel::make_earliest_delta(eff_arr, earliest_arr),
                         board_pos: bp16,
                         alight_pos: ap16,
@@ -1229,6 +1352,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                         risk_upper_bound: label.risk_upper_bound,
                         origin_access_sec: label.origin_access_sec,
                         walk_sec: same_scaled,
+                        base_walk_sec: same_walk,
                         next_transfers,
                         prev_leg_count: label.leg_count,
                     });
@@ -1250,6 +1374,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                     // Block footpath walk-backs into origin or previously visited ancestor clusters
                     // (while keeping intra-cluster / inter-level transfers at `from_cluster`).
                     if visited_ancestor_cluster(
+                        view,
                         &scratch.nodes,
                         stop_clusters,
                         origin_cluster,
@@ -1277,6 +1402,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                         risk_upper_bound: label.risk_upper_bound,
                         origin_access_sec: label.origin_access_sec,
                         walk_sec: scaled_walk,
+                        base_walk_sec: fp.walk_sec,
                         next_transfers,
                         prev_leg_count: label.leg_count,
                     });
@@ -1348,6 +1474,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                 let target_cluster = stop_cluster_of(stop_clusters, alight_st.stop);
                 if !is_dest
                     && visited_cluster(
+                        view,
                         &scratch.nodes,
                         stop_clusters,
                         origin_cluster,
@@ -1385,7 +1512,8 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                 if let Some(corr) = corridor {
                     let skip_frontier =
                         config.retain_direct_and_one_transfer && item.transfers == 0;
-                    let rem_legs = max_transfers.saturating_sub(item.transfers);
+                    let rem_legs =
+                        u8::try_from(max_legs.saturating_sub(round + 1)).unwrap_or(u8::MAX);
                     if !skip_frontier
                         && let Some(best_later_arr) = scratch
                             .dest_frontier
@@ -1410,7 +1538,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                     trip,
                     parent: item.label_idx,
                     origin_access_sec: item.origin_access_sec,
-                    transfer_walk_before_sec: 0,
+                    base_transfer_walk_before_sec: 0,
                     earliest_delta_sec: FastLabel::make_earliest_delta(eff_arr, earliest_arr),
                     board_pos: bp16,
                     alight_pos: ap16,
@@ -1497,9 +1625,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                     else {
                         return true;
                     };
-                    let rem_legs = max_transfers
-                        .saturating_sub(a.next_transfers)
-                        .saturating_add(1);
+                    let rem_legs = u8::try_from(max_legs.saturating_sub(round)).unwrap_or(u8::MAX);
                     let earliest_board =
                         scratch.nodes[a.label_idx as usize].earliest_possible_arr_sec();
                     corr.can_beat_limit_with_legs(
@@ -1654,7 +1780,8 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                                 if seen_tr & (1u8 << ti) == 0 {
                                     continue;
                                 }
-                                let rem = max_transfers.saturating_sub(ti as u8);
+                                let rem = u8::try_from(max_legs.saturating_sub(round + 1))
+                                    .unwrap_or(u8::MAX);
                                 if rem > trip_max_rem_legs {
                                     trip_max_rem_legs = rem;
                                 }
@@ -1736,6 +1863,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                             let ba = scratch.eligible_buf[ei];
                             if !is_dest
                                 && visited_cluster(
+                                    view,
                                     &scratch.nodes,
                                     stop_clusters,
                                     origin_cluster,
@@ -1749,7 +1877,8 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                             let earliest_arr = trip_min_arr;
                             if let Some(corr) = corridor {
                                 let skip_frontier = retain_flag && ba.next_transfers == 0;
-                                let rem_legs = max_transfers.saturating_sub(ba.next_transfers);
+                                let rem_legs = u8::try_from(max_legs.saturating_sub(round + 1))
+                                    .unwrap_or(u8::MAX);
                                 if !skip_frontier
                                     && let Some(best_later_arr) = scratch
                                         .dest_frontier
@@ -1773,7 +1902,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                                 trip,
                                 parent: ba.label_idx,
                                 origin_access_sec: ba.origin_access_sec,
-                                transfer_walk_before_sec: ba.walk_sec,
+                                base_transfer_walk_before_sec: ba.base_walk_sec,
                                 earliest_delta_sec: FastLabel::make_earliest_delta(
                                     eff_arr,
                                     earliest_arr,
@@ -1882,6 +2011,8 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
             &scratch.nodes,
             label_idx,
             dest_access_map,
+            walk_pace,
+            k_sweep_scale,
             use_rt,
             scale_bps,
             meta_cache,
@@ -1890,6 +2021,26 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
         }
     }
     out
+}
+
+fn cmp_transit_key(a: &TransitRunKey, b: &TransitRunKey) -> std::cmp::Ordering {
+    a.operator_uid()
+        .as_str()
+        .cmp(b.operator_uid().as_str())
+        .then_with(|| a.journey_uid().as_str().cmp(b.journey_uid().as_str()))
+        .then_with(|| a.board_stop().as_str().cmp(b.board_stop().as_str()))
+        .then_with(|| a.alight_stop().as_str().cmp(b.alight_stop().as_str()))
+        .then_with(|| a.sched_dep().get().cmp(&b.sched_dep().get()))
+}
+
+fn cmp_transit_keys(a: &[TransitRunKey], b: &[TransitRunKey]) -> std::cmp::Ordering {
+    for (ka, kb) in a.iter().zip(b.iter()) {
+        let ord = cmp_transit_key(ka, kb);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// Deduplicates candidate itineraries across K-sweep profiles and static-vs-RT
@@ -1933,13 +2084,20 @@ pub fn deduplicate_candidates(candidates: Vec<CandidateItinerary>) -> Vec<Candid
         }
     }
     let mut out: Vec<CandidateItinerary> = by_key.into_values().collect();
-    out.sort_by_key(|c| {
+    out.sort_by(|a, b| {
         (
-            c.dep_sched.get(),
-            c.arr_sched.get(),
-            c.transfers,
-            c.risk_upper_bound,
+            a.dep_sched.get(),
+            a.arr_sched.get(),
+            a.transfers,
+            a.risk_upper_bound,
         )
+            .cmp(&(
+                b.dep_sched.get(),
+                b.arr_sched.get(),
+                b.transfers,
+                b.risk_upper_bound,
+            ))
+            .then_with(|| cmp_transit_keys(&a.transit_keys, &b.transit_keys))
     });
     out
 }
@@ -2004,8 +2162,8 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
     // Every pass writes to thread-local scratch buffers and `deduplicate_candidates`
     // sorts deterministically, guaranteeing bit-for-bit identical results regardless
     // of thread scheduling.
-    let mut r1_rt_scratch = RaptorScratch::new(view.n_stops(), req.max_transfers);
-    let mut r1_st_scratch = RaptorScratch::new(view.n_stops(), req.max_transfers);
+    let mut r1_rt_scratch = acquire_scratch(view.n_stops(), req.max_transfers);
+    let mut r1_st_scratch = acquire_scratch(view.n_stops(), req.max_transfers);
     let r1_rt = {
         let mut fc_cache = ForecastRiskCache::new(forecast);
         run_round_1(
@@ -2084,7 +2242,7 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
         let r1_st_nodes = &r1_st_scratch.nodes;
         jobs.par_iter()
             .map(|&(use_rt, scale)| {
-                let mut sc = RaptorScratch::new(view.n_stops(), req.max_transfers);
+                let mut sc = acquire_scratch(view.n_stops(), req.max_transfers);
                 let (r1, r1_nodes) = if use_rt {
                     (&r1_rt, r1_rt_nodes)
                 } else {
@@ -2220,5 +2378,391 @@ mod tests {
             scale_intermediate_transfer_sec(300, WalkPace::Normal, 1.25),
             375
         );
+    }
+
+    #[test]
+    fn dedup_sort_tie_breaks_deterministically_on_transit_keys() {
+        let a = mk_cand("ICE 10", false, 1000, 5000, None, 10_000);
+        let b = mk_cand("ICE 20", false, 1000, 5000, None, 10_000);
+        let d1 = deduplicate_candidates(vec![a.clone(), b.clone()]);
+        let d2 = deduplicate_candidates(vec![b, a]);
+        assert_eq!(d1.len(), 2);
+        assert_eq!(d1[0].transit_keys, d2[0].transit_keys);
+        assert_eq!(d1[1].transit_keys, d2[1].transit_keys);
+    }
+
+    #[test]
+    fn visited_cluster_blocks_inter_cluster_footpath_board_loop() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let c_o = SyntheticTimetable::cluster("o").unwrap();
+        let c_a = SyntheticTimetable::cluster("a").unwrap();
+        let c_b = SyntheticTimetable::cluster("b").unwrap();
+        let c_c = SyntheticTimetable::cluster("c").unwrap();
+        let c_d = SyntheticTimetable::cluster("d").unwrap();
+
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "ICE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: c_o.clone(),
+                dest_cluster: c_d.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        let mut tt = SyntheticTimetable::new().with_policy(60, 60);
+        let s_o = tt.add_stop(
+            StopId::new("o").unwrap(),
+            "O",
+            c_o.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_a = tt.add_stop(
+            StopId::new("a").unwrap(),
+            "A",
+            c_a.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_b = tt.add_stop(
+            StopId::new("b").unwrap(),
+            "B",
+            c_b.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_c = tt.add_stop(
+            StopId::new("c").unwrap(),
+            "C",
+            c_c.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("d").unwrap(),
+            "D",
+            c_d.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+
+        // Inter-cluster footpath A -> B so leg2 boards at cluster B (not A).
+        tt.add_footpath(s_a, s_b, 60, false, true);
+        // Also an inter-cluster footpath C -> B to test walk-back blocking.
+        tt.add_footpath(s_c, s_b, 60, false, true);
+
+        // Leg 1: O -> A
+        let (_, t1) = tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("T1", "ICE", true, op.clone(), mk_uid("T1"), false),
+            vec![vst(s_o, 1, 10_000, 10_000), vst(s_a, 2, 10_600, 10_600)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // Leg 2: B -> C (after walking A -> B)
+        let (_, t2) = tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("T2", "ICE", true, op.clone(), mk_uid("T2"), false),
+            vec![vst(s_b, 1, 10_800, 10_800), vst(s_c, 2, 11_400, 11_400)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // Leg 3: C -> B (loops back into cluster B!)
+        let (_, t3_loop) = tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("T3", "ICE", true, op.clone(), mk_uid("T3"), false),
+            vec![vst(s_c, 1, 11_600, 11_600), vst(s_b, 2, 12_000, 12_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // Leg 3 good: C -> D
+        let (_, t3_ok) = tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("T4", "ICE", true, op.clone(), mk_uid("T4"), false),
+            vec![vst(s_c, 1, 11_600, 11_600), vst(s_d, 2, 12_600, 12_600)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        let _ = (t3_loop, t3_ok);
+
+        let (stop_clusters, origin_cluster) = build_stop_cluster_map(&tt, &c_o);
+        let cluster_b = stop_cluster_of(&stop_clusters, s_b);
+        let cluster_c = stop_cluster_of(&stop_clusters, s_c);
+        let cluster_d = stop_cluster_of(&stop_clusters, s_d);
+
+        let nodes = vec![
+            FastLabel {
+                dep_sched_sec: 10_000,
+                arr_sec: 10_600,
+                risk_upper_bound: 0,
+                stop: s_a,
+                trip: t1,
+                parent: NO_PARENT,
+                origin_access_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                earliest_delta_sec: 0,
+                board_pos: 0,
+                alight_pos: 1,
+                transfers: 0,
+                leg_count: 1,
+                is_stay_seated: false,
+            },
+            FastLabel {
+                dep_sched_sec: 10_000,
+                arr_sec: 11_400,
+                risk_upper_bound: 0,
+                stop: s_c,
+                trip: t2,
+                parent: 0,
+                origin_access_sec: 0,
+                base_transfer_walk_before_sec: 60,
+                earliest_delta_sec: 0,
+                board_pos: 0,
+                alight_pos: 1,
+                transfers: 1,
+                leg_count: 2,
+                is_stay_seated: false,
+            },
+        ];
+
+        // Visiting B after O -> A (walk) -> B -> C must be blocked by BOTH checks.
+        assert!(visited_cluster(
+            &tt,
+            &nodes,
+            &stop_clusters,
+            origin_cluster,
+            cluster_c,
+            1,
+            cluster_b
+        ));
+        assert!(visited_ancestor_cluster(
+            &tt,
+            &nodes,
+            &stop_clusters,
+            origin_cluster,
+            cluster_c,
+            1,
+            cluster_b
+        ));
+        // Continuing to fresh cluster D remains allowed.
+        assert!(!visited_cluster(
+            &tt,
+            &nodes,
+            &stop_clusters,
+            origin_cluster,
+            cluster_c,
+            1,
+            cluster_d
+        ));
+
+        // End-to-end discovery finds O -> A (walk) -> B -> C -> D and never loops via B.
+        let req = QueryRequest {
+            origin: c_o,
+            destination: c_d,
+            min_dep: SchedEpoch::from_utc(9_000),
+            max_dep: SchedEpoch::from_utc(11_000),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 3,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+        };
+        let cands =
+            discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].legs.len(), 3);
+        assert_eq!(cands[0].legs[2].line_name, "T4");
+    }
+
+    #[test]
+    fn stay_seated_chain_keeps_round_budget_recovery_margin_and_reuses_scratch_pool() {
+        use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let c_o = SyntheticTimetable::cluster("o").unwrap();
+        let c_a = SyntheticTimetable::cluster("a").unwrap();
+        let c_b = SyntheticTimetable::cluster("b").unwrap();
+        let c_d = SyntheticTimetable::cluster("d").unwrap();
+
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "ICE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: c_o.clone(),
+                dest_cluster: c_d.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        let mut tt = SyntheticTimetable::new().with_policy(60, 60);
+        let s_o = tt.add_stop(
+            StopId::new("o").unwrap(),
+            "O",
+            c_o.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_a = tt.add_stop(
+            StopId::new("a").unwrap(),
+            "A",
+            c_a.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_b = tt.add_stop(
+            StopId::new("b").unwrap(),
+            "B",
+            c_b.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("d").unwrap(),
+            "D",
+            c_d.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+
+        // Chained stay-seated 3-leg trip: O -> A -> B -> D (0 transfers, 3 rounds).
+        let (_, t1) = tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("S1", "ICE", true, op.clone(), mk_uid("S1"), false),
+            vec![vst(s_o, 1, 10_000, 10_000), vst(s_a, 2, 11_000, 11_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        let (_, t2) = tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("S2", "ICE", true, op.clone(), mk_uid("S2"), false),
+            vec![vst(s_a, 1, 11_000, 11_000), vst(s_b, 2, 12_000, 12_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        let (_, t3) = tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("S3", "ICE", true, op.clone(), mk_uid("S3"), false),
+            vec![vst(s_b, 1, 12_000, 12_000), vst(s_d, 2, 13_000, 13_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.set_stay_seated(t1, t2);
+        tt.set_stay_seated(t2, t3);
+
+        // Also add a fast 0-transfer alternative with higher risk so dest_frontier
+        // is populated at 11_500 without dominating the safer stay-seated 3-leg chain.
+        let f1_uid = mk_uid("F1");
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "F1",
+                "ICE",
+                true,
+                op.clone(),
+                f1_uid.clone(),
+                false,
+            ),
+            vec![vst(s_o, 1, 10_000, 10_000), vst(s_d, 2, 11_500, 11_500)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        let mut fc_src =
+            crate::forecast::InMemoryForecastSource::new(crate::forecast::ForecastSnapshotMeta {
+                availability: crate::forecast::ForecastAvailability::Available,
+                generated_at: Some(rtr_core::EpochSec::new(10_000)),
+                bundle_sha256: None,
+                copula_nu: rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+            });
+        fc_src.insert(
+            f1_uid,
+            2,
+            crate::forecast::StopEventForecast::from_factor_vec_with_stats(
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+                None,
+                rtr_core::FactorVec::zero(),
+            ),
+        );
+
+        let req = QueryRequest {
+            origin: c_o,
+            destination: c_d,
+            min_dep: SchedEpoch::from_utc(9_000),
+            max_dep: SchedEpoch::from_utc(11_000),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 2,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+        };
+        let cfg = RaptorConfig {
+            retain_direct_and_one_transfer: false,
+            risk_slack_sec: 0,
+            ..RaptorConfig::default()
+        };
+        let cands = discover_candidates(&tt, &fc_src, &req, &cfg).unwrap();
+        assert!(
+            cands.iter().any(|c| c.legs.len() == 3),
+            "expected stay-seated 3-leg chain to survive round-budget corridor pruning, got {cands:?}"
+        );
+        // Repeated query reuses pooled scratch without exceeding cap.
+        let cands2 = discover_candidates(&tt, &fc_src, &req, &cfg).unwrap();
+        assert_eq!(cands, cands2);
+        let pooled_len = scratch_pool()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert!(pooled_len >= 1 && pooled_len <= (2 * rayon::current_num_threads()).clamp(2, 16));
     }
 }

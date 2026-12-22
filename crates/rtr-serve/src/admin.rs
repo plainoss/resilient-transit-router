@@ -42,10 +42,12 @@ pub async fn require_admin(
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let da = rtr_core::sha256_bytes(a);
+    let db = rtr_core::sha256_bytes(b);
+    da.iter()
+        .zip(db.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 #[derive(Serialize)]
@@ -102,4 +104,18 @@ pub async fn reload(State(state): State<Arc<AppState>>) -> Result<Json<ReloadRep
 /// `GET /admin/audit-stats`.
 pub async fn audit_stats(State(state): State<Arc<AppState>>) -> Json<AuditStats> {
     Json(state.audit.stats())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_compares_sha256_digests() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"short", b"much-longer-secret-token"));
+        assert!(constant_time_eq(b"", b""));
+    }
 }

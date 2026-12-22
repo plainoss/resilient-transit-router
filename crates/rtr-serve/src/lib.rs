@@ -48,7 +48,7 @@ pub use config::{
 pub use error::{ApiError, ServeError};
 pub use forecast::ForecastSnapshot;
 pub use manifest::{REPLAY_MANIFEST_HEADER, StampedManifest};
-pub use readiness::{Assessment, assess};
+pub use readiness::{Assessment, assess, assess_for_snapshot};
 pub use refresh::{
     FileRtSource, RefreshOutcome, RefreshStats, RefreshTrigger, RtFrameSource, refresh_once,
     run_refresh_loop,

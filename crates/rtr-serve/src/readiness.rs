@@ -18,7 +18,7 @@ use rtr_routing::{ForecastAvailability, ForecastSource};
 use serde::Serialize;
 
 use crate::state::AppState;
-use crate::world::Generations;
+use crate::world::{Generations, WorldSnapshot};
 
 /// Forecast section of readiness/health payloads.
 #[derive(Debug, Clone, Serialize)]
@@ -56,10 +56,23 @@ pub struct Assessment {
     pub health: HealthSnapshot,
 }
 
-/// Classifies serving health at `now`. Cheap; safe on the hot path.
-pub fn assess(state: &AppState, now: EpochSec) -> Assessment {
+/// Classifies serving health at `now` against an already-captured
+/// [`WorldSnapshot`] (reusing the cached `health.active_delayed_trips` computed
+/// during refresh — never linearly scanning `overlay.trips` on the hot path).
+pub fn assess_for_snapshot(
+    state: &AppState,
+    snapshot: Option<&WorldSnapshot>,
+    now: EpochSec,
+) -> Assessment {
     let world = &state.world;
-    let forecast = world.forecast_slot().load_full();
+    let owned_forecast;
+    let forecast = match snapshot {
+        Some(s) => s.forecast.as_ref(),
+        None => {
+            owned_forecast = world.forecast_slot().load_full();
+            owned_forecast.as_ref()
+        }
+    };
     let meta = forecast.meta();
     let availability = meta.effective_availability(now);
     let age_sec = meta.generated_at.and_then(|ts| now.checked_sub(ts));
@@ -72,21 +85,11 @@ pub fn assess(state: &AppState, now: EpochSec) -> Assessment {
         bundle_sha256: meta.bundle_sha256.clone(),
     };
 
-    let (snapshot, active_live) = match world.snapshot() {
-        Ok(s) => {
-            let active = s.overlay.count_active_delayed(&s.timetable, now);
-            (Some(s), Some(active))
-        }
-        Err(_) => (None, None),
-    };
-    let timetable_loaded = world.is_loaded();
+    let timetable_loaded = snapshot.is_some() || world.is_loaded();
     let counters = world.health();
     let mut health = counters.snapshot(now);
-    if let Some(active) = active_live {
-        health.active_delayed_trips = active;
-    }
 
-    let (rt_feeds, rt_ts, rt_entities, rt_matched) = match &snapshot {
+    let (rt_feeds, rt_ts, rt_entities, rt_matched) = match snapshot {
         Some(s) => (
             s.overlay.feed_meta.len(),
             s.overlay.snapshot_ts,
@@ -98,12 +101,12 @@ pub fn assess(state: &AppState, now: EpochSec) -> Assessment {
 
     let mut flags: Vec<&'static str> = Vec::new();
     let mut reason = DegradedReason::None;
-    if !timetable_loaded {
+    // Precedence (matches module docs):
+    // 1. missing_feed -> 2. model_checksum_failed -> 3. rt_frozen -> 4. forecast_stale
+    if !timetable_loaded || (state.config.require_rt && health.feeds.is_empty()) {
         reason = DegradedReason::MissingFeed;
     } else if world.model_checksum_failed() {
         reason = DegradedReason::ModelChecksumFailed;
-    } else if state.config.require_rt && health.feeds.is_empty() {
-        reason = DegradedReason::MissingFeed;
     } else if health.degraded_reason == DegradedReason::RtFrozen {
         reason = DegradedReason::RtFrozen;
     } else {
@@ -129,7 +132,7 @@ pub fn assess(state: &AppState, now: EpochSec) -> Assessment {
     health.degraded_reason = reason;
     let ready = reason.is_healthy();
     let degraded = !reason.is_healthy() || flags.contains(&"no_forecast_allowed");
-    let generations = snapshot.as_ref().map_or_else(
+    let generations = snapshot.map_or_else(
         || Generations {
             timetable: 0,
             overlay: 0,
@@ -154,4 +157,10 @@ pub fn assess(state: &AppState, now: EpochSec) -> Assessment {
         generations,
         health,
     }
+}
+
+/// Classifies serving health at `now`. Cheap; safe on the hot path.
+pub fn assess(state: &AppState, now: EpochSec) -> Assessment {
+    let snapshot = state.world.snapshot().ok();
+    assess_for_snapshot(state, snapshot.as_ref(), now)
 }

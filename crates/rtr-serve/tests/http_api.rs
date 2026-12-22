@@ -225,8 +225,10 @@ async fn health_separates_active_from_cumulative_delayed_trips() {
     assert_eq!(j["timetable"]["loaded"], true);
 
     // After ICE 22 (arr 14:40 +5 min) has completed it is no longer *active*,
-    // but it stays in the cumulative count: the two counters diverge.
+    // but it stays in the cumulative count: the two counters diverge once the
+    // next RT refresh updates the cached health counters.
     h.clock.set(at(16, 0));
+    refresh_once(&h.state, &src).await.unwrap();
     let j = h.get("/api/health").await.json();
     assert_eq!(j["active_delayed_trips"], 0);
     assert_eq!(j["cumulative_delayed_today"], 1);
@@ -792,6 +794,8 @@ async fn spa_is_served_when_dist_exists_and_absent_dist_never_fails_startup() {
     assert!(h.get("/trip/deep/link").await.body.contains("rtr-spa"));
     // API + health still win over the SPA fallback; admin is not on this listener.
     assert_eq!(h.get("/livez").await.json()["status"], "alive");
+    assert_eq!(h.get("/api").await.status, 404);
+    assert_eq!(h.get("/api").await.json()["error"], "not_found");
     assert_eq!(h.get("/api/nope").await.status, 404);
     assert!(!h.get("/admin/status").await.body.contains("assessment"));
     h.stop().await;
@@ -816,4 +820,53 @@ async fn spa_is_served_when_dist_exists_and_absent_dist_never_fails_startup() {
         assert_eq!(r.json()["error"], "not_found");
         h.stop().await;
     }
+}
+
+#[tokio::test]
+async fn degraded_reason_precedence_matches_contract() {
+    let h = Harness::start(HarnessOpts {
+        config: ServeConfig {
+            require_rt: true,
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    fresh_forecast(&h);
+    // Both missing RT feed and model_checksum_failed -> missing_feed wins per doc precedence.
+    h.state.world.set_model_checksum_failed(true);
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json()["degraded_reason"], "missing_feed");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn trimmed_empty_min_dep_uses_full_day_span_with_date() {
+    let h = Harness::default().await;
+    let tt = h.tt();
+    let base = rtr_serve::query::RouteParams {
+        from: Some("2or8".to_string()),
+        to: Some("8000261".to_string()),
+        date: Some("2026-12-22".to_string()),
+        min_dep: None,
+        max_dep: None,
+        ..Default::default()
+    };
+    let empty_min = rtr_serve::query::RouteParams {
+        min_dep: Some("   ".to_string()),
+        ..rtr_serve::query::RouteParams {
+            from: base.from.clone(),
+            to: base.to.clone(),
+            date: base.date.clone(),
+            ..Default::default()
+        }
+    };
+    let now = h.state.now();
+    let req_none = rtr_serve::query::build_query_request(&tt, &base, now).unwrap();
+    let req_empty = rtr_serve::query::build_query_request(&tt, &empty_min, now).unwrap();
+    assert_eq!(req_none.min_dep, req_empty.min_dep);
+    assert_eq!(req_none.max_dep, req_empty.max_dep);
+    assert_eq!(req_empty.max_dep.get() - req_empty.min_dep.get(), 24 * 3600);
+    h.stop().await;
 }
