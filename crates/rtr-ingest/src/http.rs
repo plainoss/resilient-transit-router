@@ -1,0 +1,1272 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+//! Production conditional-GET HTTP fetcher for GTFS static `.zip` archives and
+//! GTFS-RT protobuf feeds.
+//!
+//! Security and reliability guarantees:
+//! - Uses `reqwest` with `rustls-tls` only (zero OpenSSL / native-tls).
+//! - Enforces HTTPS for all non-loopback targets (including every redirect hop).
+//! - Streams response bodies with a hard `max_bytes + 1` cap to prevent OOM.
+//! - Retries `429`, `5xx`, and transient network errors with exponential backoff
+//!   + bounded jitter, respecting numeric `Retry-After` headers (capped at 60s).
+//! - Always computes SHA-256 hex on `200` bodies so callers can pin
+//!   `last_entity_change_ts` to payload content hashes (catching frozen HTTP 200 feeds).
+//! - Persists cache metadata (`ETag`, `Last-Modified`, last SHA-256) and writes
+//!   static GTFS `.zip` refreshes atomically (`PID/nonce .tmp -> sync_all -> rename`).
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use reqwest::header::{
+    ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
+    USER_AGENT,
+};
+use reqwest::redirect::Policy as RedirectPolicy;
+use reqwest::{Client, StatusCode};
+use rtr_core::EpochSec;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::{Host, Url};
+
+use crate::health::HealthCounters;
+
+/// Default TCP/TLS connect timeout.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default overall per-attempt request timeout.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default hard maximum response body size (`64 MiB`).
+pub const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Default number of retries after the initial attempt.
+pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// Default exponential backoff base duration.
+pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(250);
+/// Hard upper bound for `Retry-After` and exponential backoff sleeps.
+pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+
+const MAX_REDIRECT_HOPS: usize = 10;
+const ZIP_LOCAL_FILE_MAGIC: &[u8; 4] = b"PK\x03\x04";
+const INITIAL_RESERVE_CAP: usize = 1024 * 1024;
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Errors returned by conditional HTTP GTFS / GTFS-RT ingestion.
+#[derive(Debug, Error)]
+pub enum HttpFetchError {
+    #[error("invalid feed URL {url:?}: {reason}")]
+    InvalidUrl { url: String, reason: String },
+
+    #[error("insecure non-loopback HTTP URL rejected: {url}")]
+    InsecureUrl { url: String },
+
+    #[error("invalid HTTP feed configuration: {reason}")]
+    InvalidConfig { reason: String },
+
+    #[error("failed to build HTTP client: {0}")]
+    ClientBuild(String),
+
+    #[error("HTTP request failed for {url}: {reason}")]
+    Request { url: String, reason: String },
+
+    #[error("unexpected HTTP status {status} from {url}")]
+    HttpStatus { url: String, status: u16 },
+
+    #[error("response body from {url} exceeded hard limit of {max_bytes} bytes")]
+    TooLarge { url: String, max_bytes: usize },
+
+    #[error("invalid GTFS zip payload from {url}: {reason}")]
+    InvalidZip { url: String, reason: String },
+
+    #[error("cache state file error at {path}: {reason}")]
+    StateFile { path: String, reason: String },
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("background file task failed: {0}")]
+    TaskJoin(String),
+}
+
+/// Configuration for a conditional-GET HTTP feed source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpFeedConfig {
+    pub url: String,
+    pub user_agent: String,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub max_bytes: usize,
+    pub max_retries: u32,
+    pub base_backoff: Duration,
+    /// Allows plaintext `http://` only for loopback hosts (`localhost`,
+    /// `127.0.0.0/8`, `::1`). Non-loopback plaintext HTTP is always rejected.
+    pub allow_http_loopback: bool,
+}
+
+impl HttpFeedConfig {
+    /// Creates a config with production defaults for `url` and `user_agent`.
+    pub fn new(url: impl Into<String>, user_agent: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            user_agent: user_agent.into(),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_bytes: DEFAULT_MAX_BYTES,
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_backoff: DEFAULT_BASE_BACKOFF,
+            allow_http_loopback: true,
+        }
+    }
+}
+
+/// Persisted conditional-GET cache metadata for a single feed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpCacheState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sha256_hex: Option<String>,
+}
+
+/// Outcome of a single conditional HTTP fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpFetchOutcome {
+    NotModified {
+        status: u16,
+        fetched_ts: EpochSec,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    Body {
+        bytes: Vec<u8>,
+        sha256_hex: String,
+        status: u16,
+        fetched_ts: EpochSec,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+}
+
+/// Outcome of a static GTFS `.zip` conditional refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GtfsRefreshOutcome {
+    /// Server returned `304 Not Modified`.
+    NotModified {
+        fetched_ts: EpochSec,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    /// Server returned `200 OK`, but SHA-256 matched the already-saved zip.
+    Unchanged {
+        fetched_ts: EpochSec,
+        sha256_hex: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    /// Server returned a new valid zip which was atomically written to `path`.
+    Updated {
+        path: PathBuf,
+        bytes_len: usize,
+        sha256_hex: String,
+        fetched_ts: EpochSec,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+}
+
+/// Production conditional-GET HTTP client for a single feed endpoint.
+#[derive(Debug)]
+pub struct HttpConditionalFetcher {
+    client: Client,
+    config: HttpFeedConfig,
+    parsed_url: Url,
+    user_agent_header: HeaderValue,
+    state: HttpCacheState,
+    state_path: Option<PathBuf>,
+    jitter_counter: u64,
+}
+
+impl HttpConditionalFetcher {
+    /// Validates `config`, enforces HTTPS/loopback policy, and builds a
+    /// rustls-backed `reqwest::Client`.
+    pub fn new(config: HttpFeedConfig) -> Result<Self, HttpFetchError> {
+        let parsed_url = validate_feed_url(&config.url, config.allow_http_loopback)?;
+        if config.max_bytes == 0 {
+            return Err(HttpFetchError::InvalidConfig {
+                reason: "max_bytes must be > 0".to_string(),
+            });
+        }
+        if config.connect_timeout.is_zero() {
+            return Err(HttpFetchError::InvalidConfig {
+                reason: "connect_timeout must be > 0".to_string(),
+            });
+        }
+        if config.request_timeout.is_zero() {
+            return Err(HttpFetchError::InvalidConfig {
+                reason: "request_timeout must be > 0".to_string(),
+            });
+        }
+        if config.user_agent.trim().is_empty() {
+            return Err(HttpFetchError::InvalidConfig {
+                reason: "user_agent must not be empty".to_string(),
+            });
+        }
+        let user_agent_header = HeaderValue::from_str(&config.user_agent).map_err(|e| {
+            HttpFetchError::InvalidConfig {
+                reason: format!("invalid user_agent header value: {e}"),
+            }
+        })?;
+
+        let allow_http_loopback = config.allow_http_loopback;
+        let redirect_policy = RedirectPolicy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+                return attempt.error("too many redirects");
+            }
+            if !is_url_allowed(attempt.url(), allow_http_loopback) {
+                return attempt.error("redirect to insecure non-loopback HTTP URL rejected");
+            }
+            attempt.follow()
+        });
+
+        let client = Client::builder()
+            .connect_timeout(config.connect_timeout)
+            .timeout(config.request_timeout)
+            .redirect(redirect_policy)
+            .build()
+            .map_err(|e| HttpFetchError::ClientBuild(e.to_string()))?;
+
+        Ok(Self {
+            client,
+            config,
+            parsed_url,
+            user_agent_header,
+            state: HttpCacheState::default(),
+            state_path: None,
+            jitter_counter: 0,
+        })
+    }
+
+    /// Attaches a persistent JSON cache-state file and loads existing state if
+    /// the file already exists.
+    pub fn with_state_path(mut self, path: impl Into<PathBuf>) -> Result<Self, HttpFetchError> {
+        let path = path.into();
+        if path.exists() {
+            self.state = load_cache_state(&path)?;
+        }
+        self.state_path = Some(path);
+        Ok(self)
+    }
+
+    /// Returns the fetcher configuration.
+    pub fn config(&self) -> &HttpFeedConfig {
+        &self.config
+    }
+
+    /// Returns the cached `ETag`, if any.
+    pub fn etag(&self) -> Option<&str> {
+        self.state.etag.as_deref()
+    }
+
+    /// Returns the cached `Last-Modified`, if any.
+    pub fn last_modified(&self) -> Option<&str> {
+        self.state.last_modified.as_deref()
+    }
+
+    /// Returns the SHA-256 hex digest of the last accepted `200` body, if any.
+    pub fn last_sha256_hex(&self) -> Option<&str> {
+        self.state.last_sha256_hex.as_deref()
+    }
+
+    /// Persists current cache metadata atomically when a `state_path` is set.
+    pub fn persist_state(&self) -> Result<(), HttpFetchError> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        save_cache_state(path, &self.state)
+    }
+
+    /// Performs a conditional `GET` request with retries, backoff, hard size
+    /// capping, and SHA-256 hashing.
+    pub async fn fetch(&mut self) -> Result<HttpFetchOutcome, HttpFetchError> {
+        let (outcome, pending) = self.fetch_checked(|_| Ok(())).await?;
+        if let Some(commit) = pending {
+            self.commit_body_state(commit)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Commits cache metadata from a validated `200` body and persists state.
+    fn commit_body_state(&mut self, pending: PendingStateCommit) -> Result<(), HttpFetchError> {
+        if let Some(e) = pending.etag {
+            self.state.etag = Some(e);
+        }
+        if let Some(lm) = pending.last_modified {
+            self.state.last_modified = Some(lm);
+        }
+        self.state.last_sha256_hex = Some(pending.sha256_hex);
+        self.persist_state()
+    }
+
+    /// Performs a conditional `GET` and runs `validate_body` without committing
+    /// cache headers or persisting state for a `200` response; callers commit
+    /// via [`Self::commit_body_state`] once downstream processing succeeds.
+    async fn fetch_checked<F>(
+        &mut self,
+        validate_body: F,
+    ) -> Result<(HttpFetchOutcome, Option<PendingStateCommit>), HttpFetchError>
+    where
+        F: FnOnce(&[u8]) -> Result<(), HttpFetchError>,
+    {
+        let mut attempt: u32 = 0;
+        let max_retries = self.config.max_retries;
+
+        loop {
+            let mut req = self
+                .client
+                .get(self.parsed_url.clone())
+                .header(USER_AGENT, self.user_agent_header.clone());
+
+            if let Some(etag) = self.state.etag.as_deref() {
+                req = req.header(IF_NONE_MATCH, etag);
+            }
+            if let Some(last_mod) = self.state.last_modified.as_deref() {
+                req = req.header(IF_MODIFIED_SINCE, last_mod);
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    if attempt < max_retries && is_retryable_reqwest_error(&err) {
+                        let delay = self.compute_backoff(attempt, None);
+                        tokio::time::sleep(delay).await;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(HttpFetchError::Request {
+                        url: self.config.url.clone(),
+                        reason: err.to_string(),
+                    });
+                }
+            };
+
+            let status = resp.status();
+            let fetched_ts = now_epoch_sec();
+
+            if status == StatusCode::NOT_MODIFIED {
+                let mut changed = false;
+                if let Some(new_etag) = header_string(resp.headers(), ETAG)
+                    && self.state.etag.as_deref() != Some(new_etag.as_str())
+                {
+                    self.state.etag = Some(new_etag);
+                    changed = true;
+                }
+                if let Some(new_lm) = header_string(resp.headers(), LAST_MODIFIED)
+                    && self.state.last_modified.as_deref() != Some(new_lm.as_str())
+                {
+                    self.state.last_modified = Some(new_lm);
+                    changed = true;
+                }
+                if changed {
+                    self.persist_state()?;
+                }
+                return Ok((
+                    HttpFetchOutcome::NotModified {
+                        status: status.as_u16(),
+                        fetched_ts,
+                        etag: self.state.etag.clone(),
+                        last_modified: self.state.last_modified.clone(),
+                    },
+                    None,
+                ));
+            }
+
+            if is_retryable_status(status) {
+                if attempt < max_retries {
+                    let retry_after = parse_retry_after_seconds(resp.headers());
+                    let delay = self.compute_backoff(attempt, retry_after);
+                    drop(resp);
+                    tokio::time::sleep(delay).await;
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+                return Err(HttpFetchError::HttpStatus {
+                    url: self.config.url.clone(),
+                    status: status.as_u16(),
+                });
+            }
+
+            if status != StatusCode::OK {
+                return Err(HttpFetchError::HttpStatus {
+                    url: self.config.url.clone(),
+                    status: status.as_u16(),
+                });
+            }
+
+            let resp_etag = header_string(resp.headers(), ETAG);
+            let resp_last_modified = header_string(resp.headers(), LAST_MODIFIED);
+
+            let bytes = match read_body_capped(resp, self.config.max_bytes, &self.config.url).await
+            {
+                Ok(b) => b,
+                Err(HttpFetchError::TooLarge { url, max_bytes }) => {
+                    return Err(HttpFetchError::TooLarge { url, max_bytes });
+                }
+                Err(HttpFetchError::Request { url, reason }) => {
+                    if attempt < max_retries {
+                        let delay = self.compute_backoff(attempt, None);
+                        tokio::time::sleep(delay).await;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(HttpFetchError::Request { url, reason });
+                }
+                Err(other) => return Err(other),
+            };
+
+            validate_body(&bytes)?;
+
+            let sha256_hex = HealthCounters::payload_hash(&bytes);
+            let pending = PendingStateCommit {
+                etag: resp_etag.clone(),
+                last_modified: resp_last_modified.clone(),
+                sha256_hex: sha256_hex.clone(),
+            };
+
+            return Ok((
+                HttpFetchOutcome::Body {
+                    bytes,
+                    sha256_hex,
+                    status: status.as_u16(),
+                    fetched_ts,
+                    etag: resp_etag,
+                    last_modified: resp_last_modified,
+                },
+                Some(pending),
+            ));
+        }
+    }
+
+    fn compute_backoff(&mut self, attempt: u32, retry_after_sec: Option<u64>) -> Duration {
+        if let Some(secs) = retry_after_sec {
+            return Duration::from_secs(secs.min(MAX_RETRY_BACKOFF.as_secs()));
+        }
+
+        let shift = attempt.min(16);
+        let factor = 1u32 << shift;
+        let base = self
+            .config
+            .base_backoff
+            .saturating_mul(factor)
+            .min(MAX_RETRY_BACKOFF);
+
+        let jitter_range_nanos = base.as_nanos() / 4;
+        if jitter_range_nanos == 0 {
+            return base;
+        }
+        let sample = u128::from(self.next_jitter_u64());
+        let jitter_nanos = (sample % jitter_range_nanos.saturating_add(1)) as u64;
+        base.saturating_add(Duration::from_nanos(jitter_nanos))
+            .min(MAX_RETRY_BACKOFF)
+    }
+
+    fn next_jitter_u64(&mut self) -> u64 {
+        self.jitter_counter = self.jitter_counter.wrapping_add(1);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        let mut x = self
+            .jitter_counter
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(nanos)
+            .wrapping_add(u64::from(std::process::id()));
+        // SplitMix64 finalizer for well-spread jitter without extra crates.
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingStateCommit {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    sha256_hex: String,
+}
+
+/// Conditional-GET refresher for static GTFS `.zip` feeds.
+///
+/// Validates the ZIP local-file header magic (`PK\x03\x04`) before committing
+/// cache headers, compares SHA-256 against the last written archive, and writes
+/// updated payloads atomically (`PID/nonce .tmp -> sync_all -> rename`).
+#[derive(Debug)]
+pub struct HttpGtfsFetcher {
+    inner: HttpConditionalFetcher,
+    output_path: PathBuf,
+}
+
+impl HttpGtfsFetcher {
+    /// Creates a static GTFS zip refresher writing to `output_path`.
+    pub fn new(inner: HttpConditionalFetcher, output_path: impl Into<PathBuf>) -> Self {
+        Self {
+            inner,
+            output_path: output_path.into(),
+        }
+    }
+
+    /// Returns the destination `.zip` path.
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
+    /// Returns a reference to the underlying conditional fetcher.
+    pub fn fetcher(&self) -> &HttpConditionalFetcher {
+        &self.inner
+    }
+
+    /// Performs a conditional refresh of the GTFS `.zip` file.
+    pub async fn refresh(&mut self) -> Result<GtfsRefreshOutcome, HttpFetchError> {
+        let prev_sha = self.inner.last_sha256_hex().map(str::to_owned);
+        let url_for_err = self.inner.config().url.clone();
+
+        let (outcome, pending) = self
+            .inner
+            .fetch_checked(|bytes| validate_zip_magic(bytes, &url_for_err))
+            .await?;
+
+        match outcome {
+            HttpFetchOutcome::NotModified {
+                fetched_ts,
+                etag,
+                last_modified,
+                ..
+            } => Ok(GtfsRefreshOutcome::NotModified {
+                fetched_ts,
+                etag,
+                last_modified,
+            }),
+            HttpFetchOutcome::Body {
+                bytes,
+                sha256_hex,
+                fetched_ts,
+                etag,
+                last_modified,
+                ..
+            } => {
+                if prev_sha.as_deref() == Some(sha256_hex.as_str()) && self.output_path.exists() {
+                    if let Some(commit) = pending {
+                        self.inner.commit_body_state(commit)?;
+                    }
+                    return Ok(GtfsRefreshOutcome::Unchanged {
+                        fetched_ts,
+                        sha256_hex,
+                        etag,
+                        last_modified,
+                    });
+                }
+
+                let bytes_len = bytes.len();
+                let dest = self.output_path.clone();
+                let dest_for_task = dest.clone();
+                tokio::task::spawn_blocking(move || atomic_write_file(&dest_for_task, &bytes))
+                    .await
+                    .map_err(|e| HttpFetchError::TaskJoin(e.to_string()))??;
+
+                if let Some(commit) = pending {
+                    self.inner.commit_body_state(commit)?;
+                }
+
+                Ok(GtfsRefreshOutcome::Updated {
+                    path: dest,
+                    bytes_len,
+                    sha256_hex,
+                    fetched_ts,
+                    etag,
+                    last_modified,
+                })
+            }
+        }
+    }
+}
+
+fn validate_feed_url(raw_url: &str, allow_http_loopback: bool) -> Result<Url, HttpFetchError> {
+    let parsed = Url::parse(raw_url).map_err(|e| HttpFetchError::InvalidUrl {
+        url: raw_url.to_string(),
+        reason: e.to_string(),
+    })?;
+    if !is_url_allowed(&parsed, allow_http_loopback) {
+        return Err(HttpFetchError::InsecureUrl {
+            url: raw_url.to_string(),
+        });
+    }
+    Ok(parsed)
+}
+
+fn is_url_allowed(url: &Url, allow_http_loopback: bool) -> bool {
+    match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" if allow_http_loopback => is_loopback_host(url.host()),
+        _ => false,
+    }
+}
+
+fn is_loopback_host(host: Option<Host<&str>>) -> bool {
+    match host {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
+    }
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
+    !err.is_redirect()
+        && !err.is_builder()
+        && (err.is_timeout() || err.is_connect() || err.is_request() || err.is_body())
+}
+
+fn header_string(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_retry_after_seconds(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = raw.parse::<u64>().ok()?;
+    Some(secs.min(MAX_RETRY_BACKOFF.as_secs()))
+}
+
+async fn read_body_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    url: &str,
+) -> Result<Vec<u8>, HttpFetchError> {
+    let hard_cap = max_bytes.saturating_add(1);
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(HttpFetchError::TooLarge {
+            url: url.to_string(),
+            max_bytes,
+        });
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(INITIAL_RESERVE_CAP);
+    let mut out = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| HttpFetchError::Request {
+        url: url.to_string(),
+        reason: e.to_string(),
+    })? {
+        let next_len = out.len().saturating_add(chunk.len());
+        if next_len >= hard_cap {
+            return Err(HttpFetchError::TooLarge {
+                url: url.to_string(),
+                max_bytes,
+            });
+        }
+        out.extend_from_slice(&chunk);
+    }
+
+    Ok(out)
+}
+
+fn validate_zip_magic(bytes: &[u8], url: &str) -> Result<(), HttpFetchError> {
+    if !bytes.starts_with(ZIP_LOCAL_FILE_MAGIC) {
+        return Err(HttpFetchError::InvalidZip {
+            url: url.to_string(),
+            reason: "missing PK\\x03\\x04 local file header magic".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn load_cache_state(path: &Path) -> Result<HttpCacheState, HttpFetchError> {
+    let raw = fs::read_to_string(path).map_err(|e| HttpFetchError::StateFile {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    serde_json::from_str(&raw).map_err(|e| HttpFetchError::StateFile {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })
+}
+
+fn save_cache_state(path: &Path, state: &HttpCacheState) -> Result<(), HttpFetchError> {
+    let json = serde_json::to_vec_pretty(state).map_err(|e| HttpFetchError::StateFile {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    atomic_write_file(path, &json).map_err(|e| HttpFetchError::StateFile {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })
+}
+
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("payload");
+    let pid = std::process::id();
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let ts_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.{pid}.{ts_nanos}.{nonce}.tmp"));
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, dest)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn now_epoch_sec() -> EpochSec {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    EpochSec::new(secs)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::Instant;
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        raw_head: String,
+    }
+
+    impl RecordedRequest {
+        fn header(&self, name: &str) -> Option<String> {
+            let needle = format!("{}:", name.to_ascii_lowercase());
+            for line in self.raw_head.lines().skip(1) {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with(&needle) {
+                    return Some(line[needle.len()..].trim().to_string());
+                }
+            }
+            None
+        }
+    }
+
+    struct ScriptedResponse {
+        status_line: &'static str,
+        headers: Vec<(&'static str, &'static str)>,
+        body: Vec<u8>,
+    }
+
+    async fn spawn_test_server(
+        responses: Vec<ScriptedResponse>,
+    ) -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let raw_head = String::from_utf8_lossy(&buf).to_string();
+                recorded_bg
+                    .lock()
+                    .unwrap()
+                    .push(RecordedRequest { raw_head });
+
+                let Some(resp) = queue.lock().unwrap().pop_front() else {
+                    break;
+                };
+                let mut head = format!(
+                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    resp.status_line,
+                    resp.body.len()
+                );
+                for (k, v) in resp.headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = sock.write_all(head.as_bytes()).await;
+                if !resp.body.is_empty() {
+                    let _ = sock.write_all(&resp.body).await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        (format!("http://127.0.0.1:{}/feed", addr.port()), recorded)
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rtr-ingest-http-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn fetch_200_saves_etag_and_304_sends_if_none_match() {
+        let body = b"gtfs-rt-bytes-v1".to_vec();
+        let expected_sha = HealthCounters::payload_hash(&body);
+        let (url, recorded) = spawn_test_server(vec![
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![
+                    ("ETag", "\"etag-v1\""),
+                    ("Last-Modified", "Tue, 22 Dec 2026 12:00:00 GMT"),
+                ],
+                body: body.clone(),
+            },
+            ScriptedResponse {
+                status_line: "304 Not Modified",
+                headers: vec![("ETag", "\"etag-v1\"")],
+                body: Vec::new(),
+            },
+        ])
+        .await;
+
+        let dir = temp_test_dir("cond-get");
+        let state_path = dir.join("state.json");
+        let mut cfg = HttpFeedConfig::new(url.clone(), "rtr-test-agent/1.0");
+        cfg.base_backoff = Duration::from_millis(10);
+        let mut fetcher = HttpConditionalFetcher::new(cfg.clone())
+            .unwrap()
+            .with_state_path(&state_path)
+            .unwrap();
+
+        let first = fetcher.fetch().await.unwrap();
+        match first {
+            HttpFetchOutcome::Body {
+                bytes,
+                sha256_hex,
+                status,
+                etag,
+                last_modified,
+                ..
+            } => {
+                assert_eq!(status, 200);
+                assert_eq!(bytes, body);
+                assert_eq!(sha256_hex, expected_sha);
+                assert_eq!(etag.as_deref(), Some("\"etag-v1\""));
+                assert_eq!(
+                    last_modified.as_deref(),
+                    Some("Tue, 22 Dec 2026 12:00:00 GMT")
+                );
+            }
+            other => panic!("expected Body, got {other:?}"),
+        }
+
+        // Reload state from disk into a fresh fetcher to prove atomic persistence.
+        let mut reloaded = HttpConditionalFetcher::new(cfg)
+            .unwrap()
+            .with_state_path(&state_path)
+            .unwrap();
+        assert_eq!(reloaded.etag(), Some("\"etag-v1\""));
+
+        let second = reloaded.fetch().await.unwrap();
+        match second {
+            HttpFetchOutcome::NotModified {
+                status,
+                etag,
+                last_modified,
+                ..
+            } => {
+                assert_eq!(status, 304);
+                assert_eq!(etag.as_deref(), Some("\"etag-v1\""));
+                assert_eq!(
+                    last_modified.as_deref(),
+                    Some("Tue, 22 Dec 2026 12:00:00 GMT")
+                );
+            }
+            other => panic!("expected NotModified, got {other:?}"),
+        }
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].header("user-agent").as_deref(),
+            Some("rtr-test-agent/1.0")
+        );
+        assert_eq!(reqs[0].header("if-none-match"), None);
+        assert_eq!(
+            reqs[1].header("if-none-match").as_deref(),
+            Some("\"etag-v1\"")
+        );
+        assert_eq!(
+            reqs[1].header("if-modified-since").as_deref(),
+            Some("Tue, 22 Dec 2026 12:00:00 GMT")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retries_on_500_with_backoff_then_succeeds() {
+        let (url, recorded) = spawn_test_server(vec![
+            ScriptedResponse {
+                status_line: "500 Internal Server Error",
+                headers: vec![],
+                body: b"oops".to_vec(),
+            },
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![],
+                body: b"recovered".to_vec(),
+            },
+        ])
+        .await;
+
+        let mut cfg = HttpFeedConfig::new(url, "rtr-test/1.0");
+        cfg.base_backoff = Duration::from_millis(20);
+        cfg.max_retries = 2;
+        let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
+
+        let started = Instant::now();
+        let outcome = fetcher.fetch().await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(18));
+
+        match outcome {
+            HttpFetchOutcome::Body { bytes, status, .. } => {
+                assert_eq!(status, 200);
+                assert_eq!(bytes, b"recovered");
+            }
+            other => panic!("expected Body, got {other:?}"),
+        }
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn retries_on_429_respecting_retry_after_seconds() {
+        let (url, recorded) = spawn_test_server(vec![
+            ScriptedResponse {
+                status_line: "429 Too Many Requests",
+                headers: vec![("Retry-After", "1")],
+                body: b"slow down".to_vec(),
+            },
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![],
+                body: b"ok-after-429".to_vec(),
+            },
+        ])
+        .await;
+
+        let mut cfg = HttpFeedConfig::new(url, "rtr-test/1.0");
+        cfg.base_backoff = Duration::from_millis(10);
+        cfg.max_retries = 2;
+        let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
+
+        let started = Instant::now();
+        let outcome = fetcher.fetch().await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "expected ~1s Retry-After sleep, got {:?}",
+            started.elapsed()
+        );
+        match outcome {
+            HttpFetchOutcome::Body { bytes, .. } => assert_eq!(bytes, b"ok-after-429"),
+            other => panic!("expected Body, got {other:?}"),
+        }
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversize_body_without_oom() {
+        let payload = vec![b'A'; 128];
+        let (url, _) = spawn_test_server(vec![ScriptedResponse {
+            status_line: "200 OK",
+            headers: vec![],
+            body: payload,
+        }])
+        .await;
+
+        let mut cfg = HttpFeedConfig::new(url, "rtr-test/1.0");
+        cfg.max_bytes = 64;
+        let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
+
+        let err = fetcher.fetch().await.unwrap_err();
+        assert!(matches!(
+            err,
+            HttpFetchError::TooLarge { max_bytes: 64, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_chunked_oversize_body_without_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    .await;
+                // Two 40-byte chunks = 80 bytes > 64 cap.
+                let _ = sock.write_all(b"28\r\n").await;
+                let _ = sock.write_all(&[b'B'; 40]).await;
+                let _ = sock.write_all(b"\r\n28\r\n").await;
+                let _ = sock.write_all(&[b'C'; 40]).await;
+                let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut cfg = HttpFeedConfig::new(
+            format!("http://127.0.0.1:{}/chunked", addr.port()),
+            "rtr-test/1.0",
+        );
+        cfg.max_bytes = 64;
+        let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
+
+        let err = fetcher.fetch().await.unwrap_err();
+        assert!(matches!(
+            err,
+            HttpFetchError::TooLarge { max_bytes: 64, .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_non_https_non_loopback_url_even_when_loopback_allowed() {
+        let cfg = HttpFeedConfig::new("http://example.com/gtfs.zip", "rtr-test/1.0");
+        assert!(cfg.allow_http_loopback);
+        let err = HttpConditionalFetcher::new(cfg).unwrap_err();
+        assert!(matches!(err, HttpFetchError::InsecureUrl { .. }));
+
+        // HTTPS non-loopback is accepted.
+        let https_cfg = HttpFeedConfig::new("https://example.com/gtfs.zip", "rtr-test/1.0");
+        assert!(HttpConditionalFetcher::new(https_cfg).is_ok());
+
+        // Plain HTTP loopback is rejected when allow_http_loopback = false.
+        let mut strict = HttpFeedConfig::new("http://127.0.0.1:8080/feed", "rtr-test/1.0");
+        strict.allow_http_loopback = false;
+        assert!(matches!(
+            HttpConditionalFetcher::new(strict).unwrap_err(),
+            HttpFetchError::InsecureUrl { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn identical_200_body_yields_identical_sha256_for_rt_frozen_detection() {
+        let body = b"frozen-protobuf-payload".to_vec();
+        let (url, _) = spawn_test_server(vec![
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![],
+                body: body.clone(),
+            },
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![],
+                body,
+            },
+        ])
+        .await;
+
+        let mut fetcher =
+            HttpConditionalFetcher::new(HttpFeedConfig::new(url, "rtr-test/1.0")).unwrap();
+        let first = fetcher.fetch().await.unwrap();
+        let second = fetcher.fetch().await.unwrap();
+
+        let (sha1, sha2) = match (first, second) {
+            (
+                HttpFetchOutcome::Body { sha256_hex: s1, .. },
+                HttpFetchOutcome::Body { sha256_hex: s2, .. },
+            ) => (s1, s2),
+            other => panic!("expected two Body outcomes, got {other:?}"),
+        };
+        assert_eq!(sha1, sha2);
+
+        let mut hc = HealthCounters::new(900);
+        let fid = rtr_core::FeedId::new("delfi_rt").unwrap();
+        assert!(hc.record_feed_payload_with_hash(fid.clone(), sha1, EpochSec::new(1000), 5));
+        assert!(!hc.record_feed_payload_with_hash(fid.clone(), sha2, EpochSec::new(2000), 5));
+        assert_eq!(
+            hc.snapshot(EpochSec::new(2000)).degraded_reason,
+            rtr_core::DegradedReason::RtFrozen
+        );
+    }
+
+    #[tokio::test]
+    async fn gtfs_fetcher_rejects_non_zip_and_atomically_writes_valid_zip() {
+        let valid_zip = b"PK\x03\x04\x14\x00\x00\x00\x00\x00synthetic-gtfs".to_vec();
+        let (url, _) = spawn_test_server(vec![
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("ETag", "\"bad-html\"")],
+                body: b"<html>error page</html>".to_vec(),
+            },
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("ETag", "\"good-zip-1\"")],
+                body: valid_zip.clone(),
+            },
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("ETag", "\"good-zip-1\"")],
+                body: valid_zip.clone(),
+            },
+        ])
+        .await;
+
+        let dir = temp_test_dir("gtfs-zip");
+        let zip_path = dir.join("fv_free.zip");
+        let state_path = dir.join("fv_free.state.json");
+        let inner = HttpConditionalFetcher::new(HttpFeedConfig::new(url, "rtr-test/1.0"))
+            .unwrap()
+            .with_state_path(&state_path)
+            .unwrap();
+        let mut gtfs = HttpGtfsFetcher::new(inner, &zip_path);
+
+        // Non-zip payload must be rejected WITHOUT writing the file or saving ETag.
+        let err = gtfs.refresh().await.unwrap_err();
+        assert!(matches!(err, HttpFetchError::InvalidZip { .. }));
+        assert!(!zip_path.exists());
+        assert_eq!(gtfs.fetcher().etag(), None);
+
+        // Valid zip is written atomically and ETag is saved.
+        let updated = gtfs.refresh().await.unwrap();
+        match updated {
+            GtfsRefreshOutcome::Updated {
+                path,
+                bytes_len,
+                etag,
+                ..
+            } => {
+                assert_eq!(path, zip_path);
+                assert_eq!(bytes_len, valid_zip.len());
+                assert_eq!(etag.as_deref(), Some("\"good-zip-1\""));
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+        assert_eq!(fs::read(&zip_path).unwrap(), valid_zip);
+
+        // Identical SHA-256 on HTTP 200 reports Unchanged (no needless rewrite).
+        let unchanged = gtfs.refresh().await.unwrap();
+        assert!(matches!(unchanged, GtfsRefreshOutcome::Unchanged { .. }));
+
+        // No leftover .tmp files in destination directory.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gtfs_fetcher_does_not_commit_etag_when_disk_write_fails() {
+        let valid_zip = b"PK\x03\x04\x14\x00\x00\x00\x00\x00synthetic-gtfs".to_vec();
+        let (url, _) = spawn_test_server(vec![ScriptedResponse {
+            status_line: "200 OK",
+            headers: vec![("ETag", "\"must-not-persist\"")],
+            body: valid_zip,
+        }])
+        .await;
+
+        let dir = temp_test_dir("gtfs-write-fail");
+        // Point destination at an existing directory so atomic rename fails.
+        let dest_dir = dir.join("is-a-directory");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let state_path = dir.join("state.json");
+
+        let inner = HttpConditionalFetcher::new(HttpFeedConfig::new(url, "rtr-test/1.0"))
+            .unwrap()
+            .with_state_path(&state_path)
+            .unwrap();
+        let mut gtfs = HttpGtfsFetcher::new(inner, &dest_dir);
+
+        assert!(gtfs.refresh().await.is_err());
+        assert_eq!(gtfs.fetcher().etag(), None);
+        assert!(!state_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_after_parser_caps_at_60_and_ignores_non_numeric() {
+        let mut h = HeaderMap::new();
+        h.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(parse_retry_after_seconds(&h), Some(60));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("7"));
+        assert_eq!(parse_retry_after_seconds(&h), Some(7));
+
+        h.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_seconds(&h), None);
+    }
+}

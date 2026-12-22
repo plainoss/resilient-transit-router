@@ -725,3 +725,51 @@
    - *Rationale:* Preserves clean disable/rollback visibility while documenting the pure safe-Rust monolith replacement and `rtr-edge` split.
 3. **Probed `/readyz` via `curl --noproxy 127.0.0.1` + exact `"200"` check with `%%` systemd escaping.**
    - *Rationale:* Zero temp files, avoids proxy interception, catches `3xx`/`4xx`/`5xx`, and prints the full `/readyz` JSON payload to `journald` on failure.
+
+---
+
+## Stage 5 — prod-http-ingest
+
+- **Branch:** `feat/prod-http-ingest` (rebased onto `origin/main` `838dcc5`)
+- **Ownership / Files Changed:** `crates/rtr-ingest/Cargo.toml`, `crates/rtr-ingest/src/lib.rs`, `crates/rtr-ingest/src/http.rs`, `Cargo.lock`, and this section of `safe_rust_port_status.md`.
+
+### Changes
+1. **Feature-gated `http` module (`crates/rtr-ingest/Cargo.toml`, `src/lib.rs`):**
+   - Added optional `http = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio", "dep:url"]` feature (NOT in `default`), keeping `--no-default-features --features edge` slim and free of `reqwest`/`rustls`.
+   - Uses `reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }` (`rustls` + `ring` + `webpki-roots` only).
+   - Crate- and module-level `#![forbid(unsafe_code)]`, `#![deny(clippy::indexing_slicing)]`, zero non-test `unwrap`/`expect`/`panic`.
+2. **`HttpFeedConfig`, `HttpFetchOutcome`, `HttpCacheState`, `HttpFetchError`, `HttpConditionalFetcher` (`src/http.rs`):**
+   - Production defaults: `connect_timeout = 10s`, `request_timeout = 30s`, `max_bytes = 64 MiB`, `max_retries = 3`, `base_backoff = 250ms`, `allow_http_loopback = true`.
+   - Enforces HTTPS for all non-loopback targets (including every redirect hop via custom `RedirectPolicy`, max 10 hops). Allows plaintext `http://` only for loopback (`localhost`, IPv4 loopback, `::1`) when `allow_http_loopback = true`.
+   - Sends `User-Agent`, `If-None-Match`, and `If-Modified-Since`; optionally persists `HttpCacheState` (`etag`, `last_modified`, `last_sha256_hex`) atomically (`create_new` PID/ts/nonce `.tmp -> sync_all -> rename`, removing `.tmp` on error).
+   - Streams response bodies via `Response::chunk()` with hard `Content-Length` fast-fail and `max_bytes + 1` cap to reject oversize payloads (including chunked responses without `Content-Length`) before OOM.
+   - Exponential backoff with SplitMix64-mixed jitter (no extra RNG crate) on `429`/`5xx` and transient network errors (`!is_redirect && !is_builder`), honoring numeric `Retry-After` seconds capped at `60s`.
+   - Computes SHA-256 hex via `HealthCounters::payload_hash` on every `200` body so callers can pin `last_entity_change_ts` and detect frozen HTTP `200` feeds.
+3. **`HttpGtfsFetcher` & `GtfsRefreshOutcome` (`src/http.rs`):**
+   - Validates ZIP local-file header magic (`PK\x03\x04`) and completes `atomic_write_file` **before** committing cache headers or saving state (`fetch_checked` + `commit_body_state`), so neither corrupted `200` responses nor failed disk writes can poison `ETag` into a `304` loop.
+   - Compares SHA-256 (and checks `output_path.exists()`) to return `Unchanged` without needless rewrite; writes new archives atomically via `tokio::task::spawn_blocking`.
+4. **Tests (`src/http.rs`, ephemeral `127.0.0.1:0` `tokio` TCP HTTP server, zero external network):**
+   - `200` body + SHA-256 + persisted ETag reload + `304 Not Modified` with `If-None-Match` and `If-Modified-Since`.
+   - `500` retry/backoff -> `200`.
+   - `429` with `Retry-After: 1` honored.
+   - Oversize body rejected (both `Content-Length` and chunked transfer encoding without `Content-Length`).
+   - Non-HTTPS non-loopback URL rejected even with `allow_http_loopback = true`; loopback HTTP rejected when `false`.
+   - Identical HTTP `200` body produces identical SHA-256 and triggers `DegradedReason::RtFrozen` with `HealthCounters`.
+   - `HttpGtfsFetcher` rejects non-zip payload without saving file/ETag, keeps ETag uncommitted when atomic disk write fails, atomically writes valid zip with zero leftover `.tmp` files, and returns `Unchanged` on identical SHA-256.
+   - `Retry-After` parser caps numeric seconds at `60` and ignores HTTP-date values.
+
+### Decisions & Alternatives
+- **Standalone `HttpFetchError`:** Defined in `http.rs` rather than extending `IngestError` so default (non-`http`) builds keep their error enum unchanged.
+- **`Response::chunk()` over `bytes_stream()`:** Avoids adding `reqwest/stream`, `futures-util`, and `tokio-util` features while giving exact chunk-by-chunk `max_bytes + 1` enforcement.
+- **No `rand` dependency for jitter:** Used a SplitMix64 mixer over counter + subsec nanos + PID to avoid extra crate surface.
+- **`PendingStateCommit` / `commit_body_state`:** Validates ZIP magic **and** waits for `atomic_write_file` to succeed before committing `ETag`/`Last-Modified`/`last_sha256_hex` to memory and disk.
+- **Note on `Cargo.lock`:** `cargo` offline resolution added `reqwest 0.12.28` + `rustls`/`ring`/`webpki-roots` deps; zero `openssl`, `native-tls`, `libsqlite3-sys`, or `zstd-sys`.
+
+### Verification (`CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2`)
+- `cargo +stable fmt --all --check` — **PASS**
+- `cargo +stable clippy -p rtr-ingest --all-targets --features http --locked --ignore-rust-version -- -D warnings` — **PASS** (`0` warnings)
+- `cargo test -p rtr-ingest --features http --locked` — **PASS** (`20` unit + `6` integration = `26` passed, `0` failed, `1` ignored)
+- `cargo test -p rtr-ingest --locked` — **PASS** (`10` unit + `6` integration = `16` passed, `0` failed, `1` ignored)
+- `cargo check -p rtr --no-default-features --features edge --locked` — **PASS**
+- `cargo tree -p rtr-ingest --features http --locked -e normal | grep -E "openssl|native-tls|libsqlite3-sys|zstd-sys"` — **PASS** (empty)
+- `cargo tree -p rtr --no-default-features --features edge --locked -e normal | grep -E "openssl|native-tls|libsqlite3-sys|zstd-sys|reqwest"` — **PASS** (empty)

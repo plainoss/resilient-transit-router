@@ -4,6 +4,7 @@
 //!
 //! - `gtfs` (default): GTFS static zip/dir ingestion + GTFS-RT v2 protobuf
 //!   decoding into [`rtr_timetable::Timetable`] and [`rtr_timetable::RtOverlay`].
+//! - `http`: conditional-GET HTTP GTFS / GTFS-RT fetcher (rustls only, off by default).
 //! - `eu-xml`: compiling stub module (**deferred to Stage 6**).
 //! - `openboards`: compiling stub module emitting [`rtr_core::GatedPayload`]
 //!   only (**deferred to Stage 6**).
@@ -16,6 +17,9 @@ pub mod time;
 pub mod gtfs;
 #[cfg(feature = "gtfs")]
 pub mod gtfs_rt;
+
+#[cfg(feature = "http")]
+pub mod http;
 
 #[cfg(feature = "eu-xml")]
 pub mod eu_xml;
@@ -40,4 +44,10 @@ pub use gtfs::{
 pub use gtfs_rt::{
     FeedEntity, FeedHeader, FeedMessage, StopTimeEvent, StopTimeUpdate, TripDescriptor, TripUpdate,
     decode_gtfs_rt_into_overlay,
+};
+#[cfg(feature = "http")]
+pub use http::{
+    DEFAULT_BASE_BACKOFF, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_BYTES, DEFAULT_MAX_RETRIES,
+    DEFAULT_REQUEST_TIMEOUT, GtfsRefreshOutcome, HttpCacheState, HttpConditionalFetcher,
+    HttpFeedConfig, HttpFetchError, HttpFetchOutcome, HttpGtfsFetcher,
 };
