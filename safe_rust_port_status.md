@@ -42,10 +42,21 @@
 | Command | Result |
 | :--- | :--- |
 | `rustc --version && cargo --version` | `rustc 1.95.0 (59807616e 2026-04-14)` / `cargo 1.95.0 (f2d3ce0bd 2026-03-21)` |
-| `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 cargo test --workspace` | **PASS** — `0` warnings, `0` errors; `26 passed, 0 failed` in `rtr-core` (`0` in scaffolds) |
-| `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 cargo check -p rtr --no-default-features --features edge` | **PASS** — `rtr-archive` and `rtr-ml` completely excluded from edge graph |
-| `cargo +1.95 fmt --all --check` | **Deferred (CI-enforced)** — `rustfmt` component is not installed locally on `1.95` and `rustup` sync is blocked by TLS proxy (`UnknownIssuer`). Configured as required step in `.github/workflows/ci.yml`. |
-| `cargo +1.95 clippy --workspace --all-targets -- -D warnings` | **Deferred (CI-enforced)** — `clippy` component is not installed locally on `1.95` and `rustup` sync is blocked by TLS proxy (`UnknownIssuer`). Configured as required step in `.github/workflows/ci.yml`. |
+| `cargo +stable fmt --all --check` | **PASS** (local `stable` 1.90.0 proxy used since `1.95` lacks `rustfmt` offline) |
+| `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 cargo +stable clippy --workspace --all-targets --locked --ignore-rust-version -- -D warnings` | **PASS** (`0` warnings/errors; local `stable` 1.90.0 proxy used since `1.95` lacks `clippy` offline) |
+| `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 cargo test --workspace --locked` | **PASS** — `0` warnings, `0` errors; `28 passed, 0 failed` unit tests + `1` `compile_fail` doctest in `rtr-core` |
+| `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2 cargo check -p rtr --no-default-features --features edge --locked` | **PASS** — `rtr-archive` and `rtr-ml` completely excluded from edge graph |
+| `cargo tree -p rtr --no-default-features --features edge -i zstd-sys` | **PASS** — zero `zstd-sys` in edge dependency graph (also asserted in CI) |
+
+### Review Fixes Applied (Post-`aaf4fab`)
+- **B1/B2:** Formatted entire workspace with `cargo +stable fmt --all`; fixed `manual_range_contains` (`causal.rs`), `useless_vec` (`ids.rs`), and `if_same_then_else` (`bins/rtr/src/main.rs`).
+- **B3:** Pinned `RUSTUP_TOOLCHAIN: "1.95.0"` in both `.github/workflows/ci.yml` jobs and `ENV RUSTUP_TOOLCHAIN=1.95.0` in `deploy/Dockerfile.rtr` so `rust-toolchain.toml` (`"1.95"`) never splits rustup toolchains in CI/Docker.
+- **H1:** Removed `Deserialize` from `BucketedAt` and `SettledAt`; switched `string_id!`, `OperatorUid`, `TzId`, `JourneyUidV2`, and `StudentNu` to `#[serde(try_from = ..., into = ...)]` so untrusted JSON cannot bypass constructors.
+- **H2:** Enforced `event_ts.floor_hour_epoch() == hour_epoch` in `SettledAt::new`.
+- **M1:** Removed `into_inner()` and `map()` from `GatedPayload<T>` and added a `compile_fail` doctest proving `OpenPayload::new(CcBy4, g.into_inner())` cannot compile.
+- **M2:** `RtrmHeader::decode` rejects nonzero `flags` and nonzero reserved bytes `[72..128]`; added `verify_manifest_consistency`; documented Ed25519 signature scope (`header[0..128] || manifest_bytes || payload_bytes`); implemented `RtrmTrailer::{encode,decode}` (100B) and re-exported it.
+- **M3:** `FeatureSchema::validate` now checks `cat_fields` (non-empty, unique) and `mask_fields ⊆ num_fields`; documented canonical JSON serialization order for Python exporter parity.
+- **Nits:** Switched `norm_line_token` / `service_class` to Unicode `.to_uppercase()`; documented `Delayed`/`Early` sign conventions + added `delayed_sec`/`early_sec` helpers; added CI assertion excluding `zstd-sys` from edge builds.
 
 ---
 

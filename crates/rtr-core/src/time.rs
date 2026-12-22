@@ -79,7 +79,9 @@ impl SchedEpoch {
 
     /// Derives an [`RtEpoch`] strictly by applying an explicit delay delta.
     pub fn apply_delay_sec(self, delay_sec: i32) -> Option<RtEpoch> {
-        self.0.checked_add(i64::from(delay_sec)).map(RtEpoch::from_utc)
+        self.0
+            .checked_add(i64::from(delay_sec))
+            .map(RtEpoch::from_utc)
     }
 }
 
@@ -127,6 +129,10 @@ impl fmt::Display for RtEpoch {
 }
 
 /// Explicit real-time status for a stop event or trip leg.
+///
+/// Sign convention:
+/// - `Delayed(sec)`: late arrival/departure (`sec >= 0` in seconds; enforced by [`Self::delayed_sec`]).
+/// - `Early(sec)`: early arrival/departure (`sec <= 0` in seconds; enforced by [`Self::early_sec`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "state", content = "delta_sec", rename_all = "snake_case")]
 pub enum RealtimeState {
@@ -142,6 +148,23 @@ pub enum RealtimeState {
 }
 
 impl RealtimeState {
+    /// Constructs a validated non-negative delay state.
+    pub const fn delayed_sec(sec: u32) -> Option<Self> {
+        if sec <= i32::MAX as u32 {
+            Some(Self::Delayed(sec as i32))
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a validated non-positive early state (`sec` is negated).
+    pub const fn early_sec(sec: u32) -> Option<Self> {
+        if sec <= i32::MAX as u32 {
+            Some(Self::Early(-(sec as i32)))
+        } else {
+            None
+        }
+    }
     /// Returns true if the trip or stop is unavailable for normal boarding.
     pub const fn is_unavailable(self) -> bool {
         matches!(self, Self::Cancelled | Self::Skipped)
@@ -310,15 +333,7 @@ mod tests {
             sched,
         )
         .unwrap();
-        let k2 = TransitRunKey::try_new(
-            LegKind::Transit,
-            op,
-            juid,
-            board,
-            alight,
-            sched,
-        )
-        .unwrap();
+        let k2 = TransitRunKey::try_new(LegKind::Transit, op, juid, board, alight, sched).unwrap();
         assert_eq!(k1, k2);
     }
 }

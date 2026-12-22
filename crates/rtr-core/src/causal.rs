@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::error::{Result, RtrError};
 use crate::time::EpochSec;
@@ -54,7 +54,10 @@ impl Clock for FixedClock {
 
 /// Witness proving an hourly calibration bucket is strictly closed
 /// (`hour_epoch <= current_hour_epoch - 1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Intentionally does **not** derive `Deserialize` so untrusted input cannot
+/// fabricate a witness without passing `&dyn Clock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct BucketedAt {
     hour_epoch: i64,
 }
@@ -81,7 +84,10 @@ impl BucketedAt {
 
 /// Witness proving a calibration observation satisfies all causal anti-leakage
 /// invariants relative to an explicit `&dyn Clock`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+///
+/// Intentionally does **not** derive `Deserialize` so untrusted input cannot
+/// fabricate a witness without passing `&dyn Clock`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct SettledAt {
     bucket: BucketedAt,
     event_ts: EpochSec,
@@ -103,18 +109,27 @@ impl SettledAt {
         clock: &dyn Clock,
     ) -> Result<Self> {
         let bucket = BucketedAt::new(hour_epoch, clock)?;
-        let now = clock.now_epoch_sec();
-
-        let elapsed = now.checked_sub(event_ts).ok_or_else(|| RtrError::CausalViolation {
-            gate: "SettledAt",
-            reason: "timestamp subtraction overflow".to_string(),
-        })?;
-        if elapsed < SETTLE_LAG_SEC {
+        let event_hour = event_ts.floor_hour_epoch();
+        if event_hour != hour_epoch {
             return Err(RtrError::CausalViolation {
                 gate: "SettledAt",
                 reason: format!(
-                    "settle lag {elapsed}s < minimum {SETTLE_LAG_SEC}s"
+                    "event_ts hour {event_hour} does not match bucket hour_epoch {hour_epoch}"
                 ),
+            });
+        }
+        let now = clock.now_epoch_sec();
+
+        let elapsed = now
+            .checked_sub(event_ts)
+            .ok_or_else(|| RtrError::CausalViolation {
+                gate: "SettledAt",
+                reason: "timestamp subtraction overflow".to_string(),
+            })?;
+        if elapsed < SETTLE_LAG_SEC {
+            return Err(RtrError::CausalViolation {
+                gate: "SettledAt",
+                reason: format!("settle lag {elapsed}s < minimum {SETTLE_LAG_SEC}s"),
             });
         }
 
@@ -128,16 +143,11 @@ impl SettledAt {
         if lead_sec < MIN_LEAD_SEC {
             return Err(RtrError::CausalViolation {
                 gate: "SettledAt",
-                reason: format!(
-                    "h_lead {lead_sec}s < minimum {MIN_LEAD_SEC}s (20m)"
-                ),
+                reason: format!("h_lead {lead_sec}s < minimum {MIN_LEAD_SEC}s (20m)"),
             });
         }
 
-        if !obs_upstream_weight.is_finite()
-            || obs_upstream_weight < 0.0
-            || obs_upstream_weight >= MAX_OBS_UPSTREAM_WEIGHT
-        {
+        if !(0.0..MAX_OBS_UPSTREAM_WEIGHT).contains(&obs_upstream_weight) {
             return Err(RtrError::CausalViolation {
                 gate: "SettledAt",
                 reason: format!(
@@ -146,10 +156,7 @@ impl SettledAt {
             });
         }
 
-        if !is_canceled_ris.is_finite()
-            || is_canceled_ris < 0.0
-            || is_canceled_ris >= MAX_CANCEL_RIS_PROB
-        {
+        if !(0.0..MAX_CANCEL_RIS_PROB).contains(&is_canceled_ris) {
             return Err(RtrError::CausalViolation {
                 gate: "SettledAt",
                 reason: format!(
@@ -189,9 +196,7 @@ impl SettledAt {
             let elapsed = clock.now_epoch_sec().checked_sub(event_ts).unwrap_or(0);
             return Err(RtrError::CausalViolation {
                 gate: "SettledAt::final_lock",
-                reason: format!(
-                    "elapsed {elapsed}s < final lock window {FINAL_LOCK_SEC}s"
-                ),
+                reason: format!("elapsed {elapsed}s < final lock window {FINAL_LOCK_SEC}s"),
             });
         }
         Ok(settled)
@@ -241,22 +246,30 @@ mod tests {
     fn settled_at_enforces_all_causal_gates() {
         let now = EpochSec::new(10 * 3600 + 2000);
         let clock = FixedClock::new(now);
-        let event_locked = EpochSec::new(now.get() - 1800);
+        let event_locked = EpochSec::new(9 * 3600 + 3500); // hour 9, elapsed = 2100s >= 1800s
         let event_unsettled = EpochSec::new(now.get() - 119);
         let event_settled_not_final = EpochSec::new(now.get() - 500);
         let forecast_ok = EpochSec::new(event_locked.get() - 1200);
         let forecast_short = EpochSec::new(event_locked.get() - 1199);
 
         // Valid final-locked observation
-        let s = SettledAt::new_final_locked(9, event_locked, forecast_ok, 10.0, 0.1, &clock)
-            .unwrap();
+        let s =
+            SettledAt::new_final_locked(9, event_locked, forecast_ok, 10.0, 0.1, &clock).unwrap();
         assert!(s.is_final_locked());
 
-        // Settled (>= 120s) but not yet final-locked (< 1800s)
-        let fc_mid = EpochSec::new(event_settled_not_final.get() - 1200);
-        let s_mid = SettledAt::new(9, event_settled_not_final, fc_mid, 0.0, 0.0, &clock).unwrap();
+        // Settled (>= 120s) but not yet final-locked (< 1800s) using closed bucket 9 at 10:08:20Z
+        let mid_clock = FixedClock::new(EpochSec::new(10 * 3600 + 500));
+        let event_mid = EpochSec::new(9 * 3600 + 3500); // elapsed = 600s in [120, 1800)
+        let fc_mid = EpochSec::new(event_mid.get() - 1200);
+        let s_mid = SettledAt::new(9, event_mid, fc_mid, 0.0, 0.0, &mid_clock).unwrap();
         assert!(!s_mid.is_final_locked());
-        assert!(SettledAt::new_final_locked(9, event_settled_not_final, fc_mid, 0.0, 0.0, &clock).is_err());
+        assert!(SettledAt::new_final_locked(9, event_mid, fc_mid, 0.0, 0.0, &mid_clock).is_err());
+        let _ = event_settled_not_final;
+
+        // Reject filing an event from the still-open current hour under closed bucket 9.
+        let open_hour_event = EpochSec::new(10 * 3600 + 100);
+        let open_hour_fc = EpochSec::new(open_hour_event.get() - 1200);
+        assert!(SettledAt::new(9, open_hour_event, open_hour_fc, 0.0, 0.0, &clock).is_err());
 
         // Reject future hour leak
         assert!(SettledAt::new(10, event_locked, forecast_ok, 1.0, 0.0, &clock).is_err());

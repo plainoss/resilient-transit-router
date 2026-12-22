@@ -17,6 +17,8 @@ FROM rust:1.95.0-bookworm AS rust-builder
 ARG TARGET_ARCH=x86_64
 ARG RTR_FEATURES=monolith
 ARG RTR_DEFAULT_FEATURES=true
+# Pin rustup to 1.95.0 so copied rust-toolchain.toml ("1.95") never selects a separate toolchain.
+ENV RUSTUP_TOOLCHAIN=1.95.0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends musl-tools pkg-config \

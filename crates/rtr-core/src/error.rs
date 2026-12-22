@@ -4,10 +4,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum RtrError {
     #[error("invalid identifier for {kind}: {reason}")]
-    InvalidId {
-        kind: &'static str,
-        reason: String,
-    },
+    InvalidId { kind: &'static str, reason: String },
 
     #[error("invalid service date {value:?}: expected YYYY-MM-DD")]
     InvalidServiceDate { value: String },

@@ -13,6 +13,8 @@ jobs:
   rust-v2:
     name: Rust v2 Workspace (fmt, clippy, test, edge)
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -30,10 +32,18 @@ jobs:
         run: cargo test --workspace --locked
       - name: Verify slim edge feature build
         run: cargo check -p rtr --no-default-features --features edge --locked
+      - name: Ensure zstd-sys is excluded from edge dependency tree
+        run: |
+          if cargo tree -p rtr --no-default-features --features edge -i zstd-sys 2>/dev/null | grep -q "zstd-sys"; then
+            echo "ERROR: zstd-sys leaked into edge build!"
+            exit 1
+          fi
 
   rust-engine-legacy:
     name: Legacy Rust Engine (check only)
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable

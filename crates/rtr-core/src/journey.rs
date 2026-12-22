@@ -11,21 +11,17 @@ use crate::time::EpochSec;
 /// No `round_to_2min` bucketing is ever performed inside the hash.
 pub const DEFAULT_TIME_TOL_SEC: u32 = 120;
 
-/// Normalizes a line token matching `pipeline/archiver/schema.py::norm_line_token`.
+/// Normalizes a line token matching `pipeline/archiver/schema.py::norm_line_token`
+/// (uses Unicode `.to_uppercase()` to match Python `.upper()`).
 pub fn norm_line_token(raw: &str) -> String {
-    raw.split_whitespace()
-        .collect::<String>()
-        .to_ascii_uppercase()
+    raw.split_whitespace().collect::<String>().to_uppercase()
 }
 
 /// Validates a strict `YYYY-MM-DD` service date without silent normalization.
 fn validate_service_date(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
-    if bytes.len() != 10
-        || bytes.get(4) != Some(&b'-')
-        || bytes.get(7) != Some(&b'-')
-    {
+    if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
         return Err(RtrError::InvalidServiceDate {
             value: raw.to_string(),
         });
@@ -88,7 +84,7 @@ pub struct JourneyUidKey {
 /// Canonical `jv2_<sha256[:16]>` journey identifier matching
 /// `pipeline/archiver/schema.py::compute_journey_uid_base`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct JourneyUidV2(String);
 
 impl JourneyUidV2 {
@@ -96,7 +92,7 @@ impl JourneyUidV2 {
     /// `service_class`, normalized `line_token`, cluster IDs, and `disambig`.
     pub fn compute(key: &JourneyUidKey) -> Result<Self> {
         let service_date = validate_service_date(&key.service_date)?;
-        let service_class = key.service_class.trim().to_ascii_uppercase();
+        let service_class = key.service_class.trim().to_uppercase();
         let line_token = norm_line_token(&key.line_token);
         let origin_cluster = key.origin_cluster.canonical_key();
         let dest_cluster = key.dest_cluster.canonical_key();
@@ -115,10 +111,12 @@ impl JourneyUidV2 {
         .join("|");
 
         let digest = Sha256::digest(payload.as_bytes());
-        let first_8 = digest.get(0..8).ok_or_else(|| RtrError::InvalidJourneyUid {
-            value: payload,
-            reason: "sha256 output truncated".to_string(),
-        })?;
+        let first_8 = digest
+            .get(0..8)
+            .ok_or_else(|| RtrError::InvalidJourneyUid {
+                value: payload,
+                reason: "sha256 output truncated".to_string(),
+            })?;
         Ok(Self(format!("jv2_{}", hex::encode(first_8))))
     }
 
@@ -146,7 +144,7 @@ impl JourneyUidV2 {
         let payload = [
             "jv2",
             operator_uid.as_str(),
-            &service_class.trim().to_ascii_uppercase(),
+            &service_class.trim().to_uppercase(),
             &norm_line_token(line_token),
             origin_cluster_id,
             dest_cluster_id,
@@ -156,10 +154,12 @@ impl JourneyUidV2 {
         .join("|");
 
         let digest = Sha256::digest(payload.as_bytes());
-        let first_8 = digest.get(0..8).ok_or_else(|| RtrError::InvalidJourneyUid {
-            value: payload,
-            reason: "sha256 output truncated".to_string(),
-        })?;
+        let first_8 = digest
+            .get(0..8)
+            .ok_or_else(|| RtrError::InvalidJourneyUid {
+                value: payload,
+                reason: "sha256 output truncated".to_string(),
+            })?;
         Ok(Self(format!("jv2_{}", hex::encode(first_8))))
     }
 
@@ -186,6 +186,20 @@ impl JourneyUidV2 {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for JourneyUidV2 {
+    type Error = RtrError;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::parse(&value)
+    }
+}
+
+impl From<JourneyUidV2> for String {
+    fn from(value: JourneyUidV2) -> Self {
+        value.0
     }
 }
 
@@ -265,16 +279,9 @@ mod tests {
             &AgencyId::new("DB").unwrap(),
         )
         .unwrap();
-        let uid = JourneyUidV2::compute_raw(
-            &op,
-            "ice",
-            "ICE 22",
-            "sc_fra",
-            "sc_muc",
-            "2026-12-22",
-            "",
-        )
-        .unwrap();
+        let uid =
+            JourneyUidV2::compute_raw(&op, "ice", "ICE 22", "sc_fra", "sc_muc", "2026-12-22", "")
+                .unwrap();
 
         let expected_payload = "jv2|de_delfi:DB|ICE|ICE22|sc_fra|sc_muc|2026-12-22|";
         let expected_hash = hex::encode(&Sha256::digest(expected_payload.as_bytes())[..8]);
@@ -352,8 +359,33 @@ mod tests {
 
     #[test]
     fn tolerance_check_is_overflow_safe() {
-        assert!(within_tolerance_sec(EpochSec::new(1000), EpochSec::new(1120), 120));
-        assert!(!within_tolerance_sec(EpochSec::new(1000), EpochSec::new(1121), 120));
-        assert!(!within_tolerance_sec(EpochSec::new(i64::MIN), EpochSec::new(i64::MAX), 120));
+        assert!(within_tolerance_sec(
+            EpochSec::new(1000),
+            EpochSec::new(1120),
+            120
+        ));
+        assert!(!within_tolerance_sec(
+            EpochSec::new(1000),
+            EpochSec::new(1121),
+            120
+        ));
+        assert!(!within_tolerance_sec(
+            EpochSec::new(i64::MIN),
+            EpochSec::new(i64::MAX),
+            120
+        ));
+    }
+
+    #[test]
+    fn serde_deserialization_validates_journey_uid_v2() {
+        assert!(serde_json::from_str::<JourneyUidV2>(r#""x""#).is_err());
+        assert!(serde_json::from_str::<JourneyUidV2>(r#""jv2_0123456789ABCDEF""#).is_err());
+        let valid = r#""jv2_0123456789abcdef""#;
+        assert_eq!(
+            serde_json::from_str::<JourneyUidV2>(valid)
+                .unwrap()
+                .as_str(),
+            "jv2_0123456789abcdef"
+        );
     }
 }

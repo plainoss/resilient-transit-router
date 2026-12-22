@@ -8,7 +8,10 @@ fn main() {
         .skip_while(|arg| arg != "--role")
         .nth(1)
         .unwrap_or_else(|| default_role().to_string());
-    println!("rtr v{} (role={role}): Stage 1 scaffold", env!("CARGO_PKG_VERSION"));
+    println!(
+        "rtr v{} (role={role}): Stage 1 scaffold",
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 const fn default_role() -> &'static str {
@@ -16,8 +19,6 @@ const fn default_role() -> &'static str {
         "monolith"
     } else if cfg!(feature = "control") {
         "control"
-    } else if cfg!(feature = "edge") {
-        "edge"
     } else {
         "edge"
     }

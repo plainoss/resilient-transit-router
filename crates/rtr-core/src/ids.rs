@@ -18,7 +18,7 @@ fn validate_non_empty(kind: &'static str, raw: &str) -> Result<String> {
 macro_rules! string_id {
     ($name:ident, $label:literal) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(transparent)]
+        #[serde(try_from = "String", into = "String")]
         pub struct $name(String);
 
         impl $name {
@@ -32,6 +32,20 @@ macro_rules! string_id {
 
             pub fn into_inner(self) -> String {
                 self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = RtrError;
+
+            fn try_from(value: String) -> Result<Self> {
+                Self::new(value)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> Self {
+                value.0
             }
         }
 
@@ -109,7 +123,7 @@ impl fmt::Display for ClusterId {
 
 /// Namespaced operator identifier: `<feed>:<agency_id>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct OperatorUid(String);
 
 impl OperatorUid {
@@ -170,6 +184,20 @@ impl OperatorUid {
     }
 }
 
+impl TryFrom<String> for OperatorUid {
+    type Error = RtrError;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::parse(&value)
+    }
+}
+
+impl From<OperatorUid> for String {
+    fn from(value: OperatorUid) -> Self {
+        value.0
+    }
+}
+
 impl fmt::Display for OperatorUid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -181,7 +209,7 @@ impl fmt::Display for OperatorUid {
 /// Used solely for formatting and service-date derivation; internal timestamps
 /// are always stored as UTC `EpochSec`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct TzId(String);
 
 impl TzId {
@@ -207,6 +235,20 @@ impl TzId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for TzId {
+    type Error = RtrError;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<TzId> for String {
+    fn from(value: TzId) -> Self {
+        value.0
     }
 }
 
@@ -324,7 +366,7 @@ mod tests {
 
     #[test]
     fn cluster_id_orders_strictly_by_epoch_and_anchor_id() {
-        let mut ids = vec![
+        let mut ids = [
             ClusterId::new(ClusterEpoch(2), StopId::new("a_stop").unwrap()),
             ClusterId::new(ClusterEpoch(1), StopId::new("z_stop").unwrap()),
             ClusterId::new(ClusterEpoch(1), StopId::new("a_stop").unwrap()),
@@ -333,6 +375,20 @@ mod tests {
         assert_eq!(ids[0].to_string(), "e1:a_stop");
         assert_eq!(ids[1].to_string(), "e1:z_stop");
         assert_eq!(ids[2].to_string(), "e2:a_stop");
+    }
+
+    #[test]
+    fn serde_deserialization_validates_ids() {
+        assert!(serde_json::from_str::<StopId>(r#""""#).is_err());
+        assert!(serde_json::from_str::<StopId>(r#""   ""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<StopId>(r#""2or8""#)
+                .unwrap()
+                .as_str(),
+            "2or8"
+        );
+        assert!(serde_json::from_str::<OperatorUid>(r#""missing_colon""#).is_err());
+        assert!(serde_json::from_str::<TzId>(r#""Europe Berlin""#).is_err());
     }
 
     #[test]
@@ -374,11 +430,23 @@ mod tests {
 
     #[test]
     fn level_tag_parsing_and_factor_vec_distinctness() {
-        assert_eq!(LevelTag::parse(Some("Frankfurt Hbf (tief)"), None), LevelTag::Tief);
-        assert_eq!(LevelTag::parse(Some("Berlin Hbf (oben)"), None), LevelTag::Oben);
-        assert_eq!(LevelTag::parse(Some("München Hbf"), None), LevelTag::Surface);
+        assert_eq!(
+            LevelTag::parse(Some("Frankfurt Hbf (tief)"), None),
+            LevelTag::Tief
+        );
+        assert_eq!(
+            LevelTag::parse(Some("Berlin Hbf (oben)"), None),
+            LevelTag::Oben
+        );
+        assert_eq!(
+            LevelTag::parse(Some("München Hbf"), None),
+            LevelTag::Surface
+        );
         assert_eq!(LevelTag::parse(Some("Main"), Some("-1")), LevelTag::Tief);
-        assert_eq!(LevelTag::parse(Some("Main"), Some("-3")), LevelTag::Other(-3));
+        assert_eq!(
+            LevelTag::parse(Some("Main"), Some("-3")),
+            LevelTag::Other(-3)
+        );
         assert_eq!(LevelTag::parse(Some("Tiefenbach"), None), LevelTag::Surface);
 
         let fv = FactorVec::zero();

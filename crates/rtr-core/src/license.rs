@@ -121,8 +121,16 @@ impl<T> OpenPayload<T> {
 
 /// Payload carrying commercial-restricted data (e.g. DB OpenBoards).
 ///
-/// Intentionally provides **no** conversion (`From`, `Into`, `TryInto`, or
-/// constructor bridge) to [`OpenPayload<T>`], enforcing compile-time isolation.
+/// Intentionally provides **no** conversion (`From`, `Into`, `TryInto`), no
+/// `into_inner()`, and no `map()` so callers cannot unwrap `T` and launder it
+/// into [`OpenPayload::new`]. Callers such as `write_gated(&GatedPayload<T>)`
+/// borrow via [`Self::inner`].
+///
+/// ```compile_fail
+/// use rtr_core::{GatedPayload, OpenLicense, OpenPayload};
+/// let g = GatedPayload::new_commercial_gated("restricted");
+/// let _laundered = OpenPayload::new(OpenLicense::CcBy4, g.into_inner());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatedPayload<T> {
     inner: T,
@@ -140,16 +148,6 @@ impl<T> GatedPayload<T> {
     pub const fn inner(&self) -> &T {
         &self.inner
     }
-
-    pub fn into_inner(self) -> T {
-        self.inner
-    }
-
-    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> GatedPayload<U> {
-        GatedPayload {
-            inner: f(self.inner),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -159,11 +157,26 @@ mod tests {
 
     #[test]
     fn open_license_lattice_promotes_share_alike() {
-        assert_eq!(OpenLicense::CcBy4.merge(OpenLicense::CcBy4), OpenLicense::CcBy4);
-        assert_eq!(OpenLicense::CcBy4.merge(OpenLicense::Odbl1), OpenLicense::Odbl1);
-        assert_eq!(OpenLicense::Odbl1.merge(OpenLicense::CcBy4), OpenLicense::Odbl1);
-        assert_eq!(OpenLicense::Odbl1.merge(OpenLicense::CcBySa4), OpenLicense::CcBySa4);
-        assert_eq!(OpenLicense::CcBySa4.merge(OpenLicense::CcBy4), OpenLicense::CcBySa4);
+        assert_eq!(
+            OpenLicense::CcBy4.merge(OpenLicense::CcBy4),
+            OpenLicense::CcBy4
+        );
+        assert_eq!(
+            OpenLicense::CcBy4.merge(OpenLicense::Odbl1),
+            OpenLicense::Odbl1
+        );
+        assert_eq!(
+            OpenLicense::Odbl1.merge(OpenLicense::CcBy4),
+            OpenLicense::Odbl1
+        );
+        assert_eq!(
+            OpenLicense::Odbl1.merge(OpenLicense::CcBySa4),
+            OpenLicense::CcBySa4
+        );
+        assert_eq!(
+            OpenLicense::CcBySa4.merge(OpenLicense::CcBy4),
+            OpenLicense::CcBySa4
+        );
         assert!(!OpenLicense::CcBy4.requires_share_alike());
         assert!(OpenLicense::Odbl1.requires_share_alike());
         assert!(OpenLicense::CcBySa4.requires_share_alike());
@@ -186,8 +199,6 @@ mod tests {
     fn gated_payload_preserves_tag() {
         let g = GatedPayload::new_commercial_gated("openboards_row");
         assert_eq!(g.license_tag(), COMMERCIAL_GATED_TAG);
-        let mapped = g.map(str::len);
-        assert_eq!(*mapped.inner(), 14);
-        assert_eq!(mapped.license_tag(), COMMERCIAL_GATED_TAG);
+        assert_eq!(*g.inner(), "openboards_row");
     }
 }

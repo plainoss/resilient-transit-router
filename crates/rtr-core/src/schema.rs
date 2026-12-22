@@ -14,6 +14,8 @@ pub const RTRM_VERSION: u32 = 2;
 pub const RTRM_ALIGNMENT: usize = 64;
 /// Fixed little-endian `.rtrm` v2 header size (exact multiple of 64 bytes).
 pub const RTRM_HEADER_SIZE: usize = 128;
+/// Fixed trailing envelope size: `ed25519_sig[64] || payload_crc32c[4] || payload_sha256[32]`.
+pub const RTRM_TRAILER_SIZE: usize = 100;
 
 /// Computes SHA-256 digest bytes using the pure-Rust `sha2` crate.
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -76,6 +78,10 @@ pub struct FeatureField {
 }
 
 /// Versioned model feature schema with deterministic SHA-256 hash.
+///
+/// Canonical hash input (for Python exporter parity in Stage 3) is compact
+/// UTF-8 JSON with no extra whitespace and exact field order:
+/// `{"schema_version":<u32>,"x_mask_polarity":"<snake_case>","num_fields":[...],"mask_fields":[...],"cat_fields":[...]}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeatureSchema {
     pub schema_version: u32,
@@ -112,6 +118,19 @@ impl FeatureSchema {
                     reason: format!("invalid or duplicate mask field {m:?}"),
                 });
             }
+            if !seen.contains(m.as_str()) {
+                return Err(RtrError::InvalidSchema {
+                    reason: format!("mask field {m:?} must reference a field in num_fields"),
+                });
+            }
+        }
+        let mut seen_cat = BTreeSet::new();
+        for c in &self.cat_fields {
+            if c.trim().is_empty() || !seen_cat.insert(c.as_str()) {
+                return Err(RtrError::InvalidSchema {
+                    reason: format!("invalid or duplicate cat field {c:?}"),
+                });
+            }
         }
         Ok(())
     }
@@ -139,31 +158,113 @@ pub struct SilverField {
 
 /// Exact 17-column Silver schema matching `pipeline/archiver/schema.py::SILVER_SCHEMA`.
 pub const SILVER_SCHEMA: &[SilverField] = &[
-    SilverField { name: "pred_sec", dtype: FieldDtype::I32, nullable: true },
-    SilverField { name: "actual_sec", dtype: FieldDtype::I32, nullable: true },
-    SilverField { name: "delay_mod60_sec", dtype: FieldDtype::I8, nullable: true },
-    SilverField { name: "obs_age_sec", dtype: FieldDtype::I32, nullable: false },
-    SilverField { name: "is_no_data", dtype: FieldDtype::Bool, nullable: false },
-    SilverField { name: "journey_uid", dtype: FieldDtype::Utf8, nullable: false },
-    SilverField { name: "operator_uid", dtype: FieldDtype::Utf8, nullable: false },
-    SilverField { name: "split_role", dtype: FieldDtype::Utf8, nullable: false },
-    SilverField { name: "lineage_parent_uid", dtype: FieldDtype::Utf8, nullable: true },
-    SilverField { name: "split_group_id", dtype: FieldDtype::Utf8, nullable: true },
-    SilverField { name: "level_tag", dtype: FieldDtype::Utf8, nullable: false },
-    SilverField { name: "stop_cluster_id", dtype: FieldDtype::Utf8, nullable: false },
-    SilverField { name: "ifopt_id", dtype: FieldDtype::Utf8, nullable: true },
-    SilverField { name: "license_tag", dtype: FieldDtype::Utf8, nullable: false },
-    SilverField { name: "source_frame_ts_ms", dtype: FieldDtype::I64, nullable: false },
-    SilverField { name: "stop_sequence", dtype: FieldDtype::I32, nullable: false },
-    SilverField { name: "event_kind", dtype: FieldDtype::Utf8, nullable: false },
+    SilverField {
+        name: "pred_sec",
+        dtype: FieldDtype::I32,
+        nullable: true,
+    },
+    SilverField {
+        name: "actual_sec",
+        dtype: FieldDtype::I32,
+        nullable: true,
+    },
+    SilverField {
+        name: "delay_mod60_sec",
+        dtype: FieldDtype::I8,
+        nullable: true,
+    },
+    SilverField {
+        name: "obs_age_sec",
+        dtype: FieldDtype::I32,
+        nullable: false,
+    },
+    SilverField {
+        name: "is_no_data",
+        dtype: FieldDtype::Bool,
+        nullable: false,
+    },
+    SilverField {
+        name: "journey_uid",
+        dtype: FieldDtype::Utf8,
+        nullable: false,
+    },
+    SilverField {
+        name: "operator_uid",
+        dtype: FieldDtype::Utf8,
+        nullable: false,
+    },
+    SilverField {
+        name: "split_role",
+        dtype: FieldDtype::Utf8,
+        nullable: false,
+    },
+    SilverField {
+        name: "lineage_parent_uid",
+        dtype: FieldDtype::Utf8,
+        nullable: true,
+    },
+    SilverField {
+        name: "split_group_id",
+        dtype: FieldDtype::Utf8,
+        nullable: true,
+    },
+    SilverField {
+        name: "level_tag",
+        dtype: FieldDtype::Utf8,
+        nullable: false,
+    },
+    SilverField {
+        name: "stop_cluster_id",
+        dtype: FieldDtype::Utf8,
+        nullable: false,
+    },
+    SilverField {
+        name: "ifopt_id",
+        dtype: FieldDtype::Utf8,
+        nullable: true,
+    },
+    SilverField {
+        name: "license_tag",
+        dtype: FieldDtype::Utf8,
+        nullable: false,
+    },
+    SilverField {
+        name: "source_frame_ts_ms",
+        dtype: FieldDtype::I64,
+        nullable: false,
+    },
+    SilverField {
+        name: "stop_sequence",
+        dtype: FieldDtype::I32,
+        nullable: false,
+    },
+    SilverField {
+        name: "event_kind",
+        dtype: FieldDtype::Utf8,
+        nullable: false,
+    },
 ];
 
 /// Validated continuous Student-`t` degrees-of-freedom parameter for `.rtrm` v2.
 ///
 /// Allows either exact `0.0` (Gaussian sentinel) or finite `nu >= 3.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "f32", into = "f32")]
 pub struct StudentNu(f32);
+
+impl TryFrom<f32> for StudentNu {
+    type Error = RtrError;
+
+    fn try_from(value: f32) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<StudentNu> for f32 {
+    fn from(value: StudentNu) -> Self {
+        value.0
+    }
+}
 
 impl StudentNu {
     pub const GAUSSIAN_SENTINEL: Self = Self(0.0);
@@ -288,7 +389,10 @@ impl RtrmHeader {
     pub fn encode(&self) -> Result<[u8; RTRM_HEADER_SIZE]> {
         if self.version != RTRM_VERSION {
             return Err(RtrError::InvalidRtrm {
-                reason: format!("unsupported version {}; expected {RTRM_VERSION}", self.version),
+                reason: format!(
+                    "unsupported version {}; expected {RTRM_VERSION}",
+                    self.version
+                ),
             });
         }
         let _ = StudentNu::new(self.student_nu.get())?;
@@ -306,11 +410,11 @@ impl RtrmHeader {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let header_slice = bytes.get(0..RTRM_HEADER_SIZE).ok_or_else(|| {
-            RtrError::InvalidRtrm {
+        let header_slice = bytes
+            .get(0..RTRM_HEADER_SIZE)
+            .ok_or_else(|| RtrError::InvalidRtrm {
                 reason: format!("header too short: {} < {RTRM_HEADER_SIZE}", bytes.len()),
-            }
-        })?;
+            })?;
         if header_slice.get(0..8) != Some(&RTRM_MAGIC[..]) {
             return Err(RtrError::InvalidRtrm {
                 reason: "bad .rtrm v2 magic bytes".to_string(),
@@ -350,15 +454,30 @@ impl RtrmHeader {
         let payload_len = read_u64(24)?;
         let payload_crc32c = read_u32(32)?;
         let flags = read_u32(36)?;
+        if flags != 0 {
+            return Err(RtrError::InvalidRtrm {
+                reason: format!("reserved header flags must be 0, got {flags:#010x}"),
+            });
+        }
         let sha_slice = header_slice
             .get(40..72)
             .ok_or_else(|| RtrError::InvalidRtrm {
                 reason: "header sha256 truncated".to_string(),
             })?;
-        let payload_sha256: [u8; 32] =
-            sha_slice.try_into().map_err(|_| RtrError::InvalidRtrm {
-                reason: "header sha256 slice mismatch".to_string(),
-            })?;
+        let payload_sha256: [u8; 32] = sha_slice.try_into().map_err(|_| RtrError::InvalidRtrm {
+            reason: "header sha256 slice mismatch".to_string(),
+        })?;
+        let reserved =
+            header_slice
+                .get(72..RTRM_HEADER_SIZE)
+                .ok_or_else(|| RtrError::InvalidRtrm {
+                    reason: "header reserved padding truncated".to_string(),
+                })?;
+        if reserved.iter().any(|&b| b != 0) {
+            return Err(RtrError::InvalidRtrm {
+                reason: "reserved header bytes [72..128] must be zero".to_string(),
+            });
+        }
 
         Ok(Self {
             version,
@@ -369,6 +488,34 @@ impl RtrmHeader {
             flags,
             payload_sha256,
         })
+    }
+
+    /// Validates that `manifest_bytes` and parsed `manifest` match this header.
+    pub fn verify_manifest_consistency(
+        &self,
+        manifest: &RtrmManifest,
+        manifest_bytes: &[u8],
+    ) -> Result<()> {
+        if manifest_bytes.len() as u64 != self.manifest_len {
+            return Err(RtrError::InvalidRtrm {
+                reason: format!(
+                    "manifest length mismatch: got {}, expected {}",
+                    manifest_bytes.len(),
+                    self.manifest_len
+                ),
+            });
+        }
+        manifest.validate()?;
+        if manifest.student_nu != self.student_nu {
+            return Err(RtrError::InvalidRtrm {
+                reason: format!(
+                    "header/manifest student_nu mismatch: header={}, manifest={}",
+                    self.student_nu.get(),
+                    manifest.student_nu.get()
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Validates both CRC32C and SHA-256 trailers against the payload bytes.
@@ -402,11 +549,57 @@ impl RtrmHeader {
 }
 
 /// Trailing integrity and Ed25519 signature envelope appended after `.rtrm` v2 payload.
+///
+/// Layout (100 bytes little-endian):
+/// - `[0..64]`   `ed25519_sig` covering `header[0..128] || manifest_bytes || payload_bytes`
+/// - `[64..68]`  `payload_crc32c` (`u32`, mirrors header for streaming tail checks)
+/// - `[68..100]` `payload_sha256` (`[u8; 32]`, mirrors header for streaming tail checks)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtrmTrailer {
     pub ed25519_sig: [u8; 64],
     pub payload_crc32c: u32,
     pub payload_sha256: [u8; 32],
+}
+
+impl RtrmTrailer {
+    pub fn encode(&self) -> [u8; RTRM_TRAILER_SIZE] {
+        let mut buf = [0u8; RTRM_TRAILER_SIZE];
+        buf[0..64].copy_from_slice(&self.ed25519_sig);
+        buf[64..68].copy_from_slice(&self.payload_crc32c.to_le_bytes());
+        buf[68..100].copy_from_slice(&self.payload_sha256);
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let s = bytes
+            .get(0..RTRM_TRAILER_SIZE)
+            .ok_or_else(|| RtrError::InvalidRtrm {
+                reason: format!("trailer too short: {} < {RTRM_TRAILER_SIZE}", bytes.len()),
+            })?;
+        let ed25519_sig: [u8; 64] =
+            s.get(0..64)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| RtrError::InvalidRtrm {
+                    reason: "trailer ed25519_sig truncated".to_string(),
+                })?;
+        let crc_arr: [u8; 4] = s
+            .get(64..68)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| RtrError::InvalidRtrm {
+                reason: "trailer crc32c truncated".to_string(),
+            })?;
+        let payload_sha256: [u8; 32] =
+            s.get(68..100)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| RtrError::InvalidRtrm {
+                    reason: "trailer sha256 truncated".to_string(),
+                })?;
+        Ok(Self {
+            ed25519_sig,
+            payload_crc32c: u32::from_le_bytes(crc_arr),
+            payload_sha256,
+        })
+    }
 }
 
 /// Full 6-input determinism stamp attached to every `/api/*` response and audit event.
@@ -508,13 +701,21 @@ mod tests {
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 64);
 
-        let mut dup = schema;
+        let mut dup = schema.clone();
         dup.num_fields.push(FeatureField {
             name: "h_arr_min".to_string(),
             dtype: FieldDtype::F32,
             nullable: false,
         });
         assert!(dup.schema_hash().is_err());
+
+        let mut bad_mask = schema.clone();
+        bad_mask.mask_fields.push("nonexistent_col".to_string());
+        assert!(bad_mask.validate().is_err());
+
+        let mut dup_cat = schema;
+        dup_cat.cat_fields.push("service_class".to_string());
+        assert!(dup_cat.validate().is_err());
     }
 
     #[test]
@@ -526,6 +727,8 @@ mod tests {
         assert!(StudentNu::new(-1.0).is_err());
         assert!(StudentNu::new(f32::NAN).is_err());
         assert!(StudentNu::new(f32::INFINITY).is_err());
+        assert!(serde_json::from_str::<StudentNu>("2.0").is_err());
+        assert_eq!(serde_json::from_str::<StudentNu>("4.5").unwrap().get(), 4.5);
     }
 
     #[test]
@@ -546,7 +749,11 @@ mod tests {
         let decoded = RtrmHeader::decode(&encoded).unwrap();
         assert_eq!(decoded, header);
         assert!(decoded.verify_payload_integrity(payload).is_ok());
-        assert!(decoded.verify_payload_integrity(b"corrupted tensor payload byte!").is_err());
+        assert!(
+            decoded
+                .verify_payload_integrity(b"corrupted tensor payload byte!")
+                .is_err()
+        );
 
         let mut bad_magic = encoded;
         bad_magic[0] = b'X';
@@ -555,6 +762,21 @@ mod tests {
         let mut bad_ver = encoded;
         bad_ver[8..12].copy_from_slice(&1u32.to_le_bytes());
         assert!(RtrmHeader::decode(&bad_ver).is_err());
+
+        let mut bad_flags = encoded;
+        bad_flags[36..40].copy_from_slice(&1u32.to_le_bytes());
+        assert!(RtrmHeader::decode(&bad_flags).is_err());
+
+        let mut bad_reserved = encoded;
+        bad_reserved[100] = 0xAA;
+        assert!(RtrmHeader::decode(&bad_reserved).is_err());
+
+        let trailer = RtrmTrailer {
+            ed25519_sig: [0x42; 64],
+            payload_crc32c: header.payload_crc32c,
+            payload_sha256: header.payload_sha256,
+        };
+        assert_eq!(RtrmTrailer::decode(&trailer.encode()).unwrap(), trailer);
 
         let manifest = RtrmManifest {
             model_name: "s2_l3_lgb_prior".to_string(),
@@ -573,6 +795,19 @@ mod tests {
             }],
         };
         assert!(manifest.validate().is_ok());
+        let manifest_bytes = vec![0u8; 256];
+        assert!(
+            decoded
+                .verify_manifest_consistency(&manifest, &manifest_bytes)
+                .is_ok()
+        );
+        let mut wrong_nu = manifest.clone();
+        wrong_nu.student_nu = StudentNu::new(0.0).unwrap();
+        assert!(
+            decoded
+                .verify_manifest_consistency(&wrong_nu, &manifest_bytes)
+                .is_err()
+        );
 
         let mut unaligned = manifest;
         unaligned.sections[0].byte_offset = 60;
