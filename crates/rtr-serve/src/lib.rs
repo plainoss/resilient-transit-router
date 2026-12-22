@@ -1,10 +1,60 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
-//! HTTP/JSON server (`:8080` + `ADMIN_BIND=127.0.0.1:8081`), `web-app/dist` SPA,
-//! `ReplayManifest` response stamping, audit bus, and `[champion, challenger]` shadow runner.
+//! HTTP/JSON server (`--bind` default `127.0.0.1:8080`, admin
+//! `ADMIN_BIND` default `127.0.0.1:8081`), `web-app/dist` SPA, `ReplayManifest`
+//! response stamping, non-blocking audit bus, and the `[champion, challenger]`
+//! shadow slots.
 //!
-//! Stage 1 scaffold — full implementation lands in Stage 5.
+//! # Architecture
+//!
+//! * [`World`] — three **independent** `ArcSwap`s (`Timetable`, `RtOverlay`,
+//!   champion `ForecastSnapshot`); a request clones all three `Arc`s at entry
+//!   ([`World::snapshot`]) and stamps their generation ids into the manifest.
+//! * `/api/route` runs on the dedicated [`rtr_routing::RoutingPool`] through
+//!   `spawn_blocking` behind a bounded semaphore (`503` + `Retry-After` when
+//!   saturated). RT ingest/refresh is a separate latest-wins single-flight loop
+//!   ([`refresh`]) that never shares the routing pool.
+//! * No forecast quantile is ever fabricated: a missing/stale forecast surfaces
+//!   as `forecast_availability` + `degraded_reason`, with `null` quantiles.
+
+pub mod admin;
+pub mod api;
+pub mod audit;
+pub mod config;
+pub mod error;
+pub mod forecast;
+pub mod manifest;
+pub mod query;
+pub mod readiness;
+pub mod refresh;
+pub mod reload;
+pub mod server;
+pub mod shadow;
+pub mod state;
+pub mod world;
 
 pub use rtr_core;
+pub use rtr_ingest;
 pub use rtr_routing;
 pub use rtr_timetable;
+
+pub use audit::{
+    AuditBus, AuditEnvelope, AuditEvent, AuditReceiver, AuditStats, DEFAULT_AUDIT_CAPACITY,
+};
+pub use config::{
+    ABSENT_HASH, MAX_ROUTE_WINDOW_SEC, MAX_TRANSFERS_CAP, STATIC_CONFIG_NAMES, ServeConfig,
+    load_static_config_hashes,
+};
+pub use error::{ApiError, ServeError};
+pub use forecast::ForecastSnapshot;
+pub use manifest::{REPLAY_MANIFEST_HEADER, StampedManifest};
+pub use readiness::{Assessment, assess};
+pub use refresh::{
+    FileRtSource, RefreshOutcome, RefreshStats, RefreshTrigger, RtFrameSource, refresh_once,
+    run_refresh_loop,
+};
+pub use reload::{ReloadReport, berlin_date, reload_timetable};
+pub use server::{ServerHandle, admin_router, public_router, spawn_servers};
+pub use shadow::{ShadowForecastSlots, ShadowJob, ShadowOutcome, ShadowStats, compare_responses};
+pub use state::{AppState, ReloadSource};
+pub use world::{Generations, SnapshotError, World, WorldSnapshot};

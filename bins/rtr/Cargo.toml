@@ -29,3 +29,8 @@ rtr-serve.workspace = true
 rtr-timetable.workspace = true
 rtr-archive = { workspace = true, optional = true }
 rtr-ml = { workspace = true, optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }

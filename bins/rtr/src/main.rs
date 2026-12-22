@@ -1,25 +1,225 @@
 #![forbid(unsafe_code)]
 //! Unified Resilient Transit Router server binary (`--role monolith | control | edge`).
 //!
-//! Stage 1 scaffold — full CLI and role wiring land in Stage 5.
+//! Wires `rtr-serve` (public + admin HTTP), the static GTFS pair loader
+//! (`--gtfs-dir`), the optional local GTFS-RT poller (`--rt-file`), static
+//! config hashing (`--data-dir`) and the audit bus (`--audit-jsonl`).
+//!
+//! Feature split: `--no-default-features --features edge` compiles **without**
+//! `rtr-archive`, `rtr-ml` (and therefore `zstd-sys`). Roles `monolith` /
+//! `control` are rejected at startup by an edge-only build.
 
-fn main() {
-    let role = std::env::args()
-        .skip_while(|arg| arg != "--role")
-        .nth(1)
-        .unwrap_or_else(|| default_role().to_string());
-    println!(
-        "rtr v{} (role={role}): Stage 1 scaffold",
-        env!("CARGO_PKG_VERSION")
-    );
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::NaiveDate;
+use clap::{Parser, ValueEnum};
+use rtr_core::{Clock, SystemClock};
+use rtr_serve::{
+    AppState, AuditBus, FileRtSource, ReloadSource, RtFrameSource, ServeConfig,
+    load_static_config_hashes, reload_timetable, run_refresh_loop, spawn_servers,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Role {
+    Monolith,
+    Control,
+    Edge,
+}
+
+impl Role {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Monolith => "monolith",
+            Self::Control => "control",
+            Self::Edge => "edge",
+        }
+    }
+
+    /// Roles that need the control-plane crates (`rtr-ml`, `rtr-archive`).
+    const fn needs_control_features(self) -> bool {
+        matches!(self, Self::Monolith | Self::Control)
+    }
 }
 
 const fn default_role() -> &'static str {
-    if cfg!(feature = "monolith") {
+    if cfg!(feature = "control") {
         "monolith"
-    } else if cfg!(feature = "control") {
-        "control"
     } else {
         "edge"
     }
+}
+
+/// Resilient Transit Router v2 server.
+#[derive(Debug, Parser)]
+#[command(name = "rtr", version, about)]
+struct Args {
+    /// Deployment role. Defaults to `monolith` (or `edge` in an edge-only build).
+    #[arg(long, value_enum, default_value = default_role())]
+    role: Role,
+
+    /// Public HTTP bind address.
+    #[arg(long, env = "RTR_BIND", default_value = "127.0.0.1:8080")]
+    bind: SocketAddr,
+
+    /// Admin HTTP bind address (loopback strongly recommended).
+    #[arg(long, env = "ADMIN_BIND", default_value = "127.0.0.1:8081")]
+    admin_bind: SocketAddr,
+
+    /// Directory containing `fv_free.zip` + `rv_free.zip` (or `fv_free/` + `rv_free/`).
+    #[arg(long, env = "RTR_GTFS_DIR")]
+    gtfs_dir: Option<PathBuf>,
+
+    /// Local GTFS-RT `.pb` file to poll (side-by-side verification; no network).
+    #[arg(long, env = "RTR_RT_FILE")]
+    rt_file: Option<PathBuf>,
+
+    /// Directory holding static JSON configs (`transfer_times`,
+    /// `systemanschluss_holds`, `hub_platforms`, `calendar_ferien_de`); hashed
+    /// into every `ReplayManifest`.
+    #[arg(long, env = "RTR_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// Built SPA directory (served only if it contains `index.html`).
+    #[arg(long, env = "RTR_WEB_DIST", default_value = "web-app/dist")]
+    web_dist: PathBuf,
+
+    /// Append audit events as JSONL to this file.
+    #[arg(long, env = "RTR_AUDIT_JSONL")]
+    audit_jsonl: Option<PathBuf>,
+
+    /// GTFS-RT poll interval in seconds.
+    #[arg(long, env = "RTR_RT_POLL_SECS", default_value_t = 15)]
+    rt_poll_secs: u64,
+
+    /// Serve (flagged degraded) even when no forecast model is loaded.
+    /// Never fabricates quantiles; a *stale* forecast still fails `/readyz`.
+    #[arg(long)]
+    allow_no_forecast: bool,
+
+    /// Explicit service date(s) `YYYY-MM-DD` (default: today in Europe/Berlin).
+    #[arg(long = "service-date", value_name = "YYYY-MM-DD")]
+    service_dates: Vec<String>,
+
+    /// Routing pool threads (`0` = auto).
+    #[arg(long, default_value_t = 0)]
+    routing_threads: usize,
+
+    /// Max concurrent `/api/route` computations before `503`.
+    #[arg(long, default_value_t = 16)]
+    max_concurrent_routes: usize,
+}
+
+fn init_tracing() {
+    let level = std::env::var("RTR_LOG")
+        .ok()
+        .and_then(|s| s.parse::<tracing::Level>().ok())
+        .unwrap_or(tracing::Level::INFO);
+    tracing_subscriber::fmt().with_max_level(level).init();
+}
+
+fn parse_dates(raw: &[String]) -> Result<Vec<NaiveDate>, String> {
+    raw.iter()
+        .map(|s| {
+            NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                .map_err(|e| format!("invalid --service-date {s:?}: {e}"))
+        })
+        .collect()
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_tracing();
+    let args = Args::parse();
+    match run(args).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("rtr: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), String> {
+    if args.role.needs_control_features() && !cfg!(feature = "control") {
+        return Err(format!(
+            "role `{}` requires the `control` feature; this is an edge-only build",
+            args.role.as_str()
+        ));
+    }
+    let service_dates = parse_dates(&args.service_dates)?;
+
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let config = ServeConfig {
+        role: args.role.as_str().to_string(),
+        allow_no_forecast: args.allow_no_forecast,
+        require_rt: args.rt_file.is_some(),
+        routing_threads: args.routing_threads,
+        max_concurrent_routes: args.max_concurrent_routes,
+        web_dist: Some(args.web_dist.clone()),
+        admin_token: std::env::var("RTR_ADMIN_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        static_config_hashes: load_static_config_hashes(args.data_dir.as_deref()),
+        ..ServeConfig::default()
+    };
+    let (audit, audit_task) = AuditBus::spawn(
+        config.audit_capacity,
+        Arc::clone(&clock),
+        args.audit_jsonl.clone(),
+    );
+    let reload_source = args.gtfs_dir.clone().map(|gtfs_dir| ReloadSource {
+        gtfs_dir,
+        service_dates,
+    });
+    let state = AppState::new(config, clock, audit, reload_source).map_err(|e| e.to_string())?;
+
+    if state.reload_source.is_some() {
+        match reload_timetable(&state).await {
+            Ok(report) => tracing::info!(
+                stops = report.stops,
+                trips = report.trips,
+                elapsed_ms = report.elapsed_ms,
+                "static timetable loaded"
+            ),
+            // Stay up: /livez = 200, /readyz = 503 missing_feed (honest).
+            Err(err) => tracing::error!(%err, "initial timetable load failed; serving unready"),
+        }
+    } else {
+        tracing::warn!("no --gtfs-dir: timetable unloaded; /readyz will report missing_feed");
+    }
+
+    let refresh_task = args.rt_file.clone().map(|rt_file| {
+        let source: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(rt_file));
+        tokio::spawn(run_refresh_loop(
+            Arc::clone(&state),
+            source,
+            Duration::from_secs(args.rt_poll_secs.max(1)),
+        ))
+    });
+
+    let handle = spawn_servers(Arc::clone(&state), args.bind, Some(args.admin_bind))
+        .await
+        .map_err(|e| format!("failed to bind listeners: {e}"))?;
+    tracing::info!(
+        public = %handle.public_addr,
+        admin = ?handle.admin_addr,
+        role = args.role.as_str(),
+        "rtr listening"
+    );
+    handle.shutdown_on(async {
+        let _ = tokio::signal::ctrl_c().await;
+    });
+    handle.wait().await;
+    if let Some(task) = refresh_task {
+        task.abort();
+        let _ = task.await;
+    }
+    drop(state);
+    let _ = tokio::time::timeout(Duration::from_secs(2), audit_task).await;
+    Ok(())
 }

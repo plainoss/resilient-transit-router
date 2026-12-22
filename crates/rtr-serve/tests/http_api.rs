@@ -1,0 +1,819 @@
+//! HTTP integration tests on ephemeral `127.0.0.1:0` listeners.
+//! (Never touches `:8080` / `:8082` / `:8090`.)
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use rtr_core::{QueryRequest, RiskProfile, SchedEpoch, TicketMode, WalkPace};
+use rtr_serve::{FileRtSource, RtFrameSource, ServeConfig, refresh_once};
+use serde_json::Value;
+
+fn rt_source(h: &Harness) -> (Arc<dyn RtFrameSource>, std::path::PathBuf) {
+    let path = h.dir.path().join("rt.pb");
+    (Arc::new(FileRtSource::new(&path)), path)
+}
+
+fn fresh_forecast(h: &Harness) {
+    // generated_at = None => never ages out (explicit "no clock" test model).
+    install_forecast(
+        &h.state,
+        forecast_source(&h.tt(), None, 0.05, 5.0, "bundle-A"),
+    );
+}
+
+#[tokio::test]
+async fn livez_is_200_even_when_timetable_unloaded() {
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        ..HarnessOpts::default()
+    })
+    .await;
+    let r = h.get("/livez").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["status"], "alive");
+    let ready = h.get("/readyz").await;
+    assert_eq!(ready.status, 503);
+    assert_eq!(ready.json()["degraded_reason"], "missing_feed");
+    assert_eq!(h.get("/api/stations?q=x").await.status, 503);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn readyz_healthy_with_fresh_forecast() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["ready"], true);
+    assert_eq!(j["degraded"], false);
+    assert_eq!(j["degraded_reason"], "none");
+    assert_eq!(j["mode"], "full");
+    assert_eq!(j["forecast"]["availability"]["status"], "available");
+    assert_eq!(j["forecast"]["bundle_sha256"], "bundle-A");
+    assert!(j["generations"]["timetable"].as_u64().unwrap() >= 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn readyz_forecast_stale_after_900s_and_recovers() {
+    let h = Harness::default().await;
+    let tt = h.tt();
+    let now = at(9, 0);
+    install_forecast(
+        &h.state,
+        forecast_source(&tt, Some(now - 1000), 0.05, 5.0, "old"),
+    );
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status, 503);
+    let j = r.json();
+    assert_eq!(j["degraded_reason"], "forecast_stale");
+    assert_eq!(j["ready"], false);
+    assert_eq!(j["forecast"]["age_sec"], 1000);
+
+    // Exactly at the boundary the snapshot is still fresh (> 900 s is stale).
+    install_forecast(
+        &h.state,
+        forecast_source(&tt, Some(now - 900), 0.05, 5.0, "edge"),
+    );
+    assert_eq!(h.get("/readyz").await.status, 200);
+
+    // Time passing alone makes a previously fresh forecast stale.
+    h.clock.advance(1);
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json()["degraded_reason"], "forecast_stale");
+
+    install_forecast(
+        &h.state,
+        forecast_source(&tt, Some(h.clock.now_epoch_sec_i64()), 0.05, 5.0, "new"),
+    );
+    assert_eq!(h.get("/readyz").await.status, 200);
+    h.stop().await;
+}
+
+trait ClockExt {
+    fn now_epoch_sec_i64(&self) -> i64;
+}
+impl ClockExt for ManualClock {
+    fn now_epoch_sec_i64(&self) -> i64 {
+        use rtr_core::Clock;
+        self.now_epoch_sec().get()
+    }
+}
+
+#[tokio::test]
+async fn readyz_rt_frozen_uses_content_hash_not_fetch_time() {
+    let h = Harness::start(HarnessOpts {
+        config: ServeConfig {
+            require_rt: true,
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    fresh_forecast(&h);
+    // RT required but never received.
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json()["degraded_reason"], "missing_feed");
+
+    let (src, path) = rt_source(&h);
+    std::fs::write(&path, rt_frame("t_ice22", 120, at(9, 0))).unwrap();
+    refresh_once(&h.state, &src).await.unwrap();
+    assert_eq!(h.get("/readyz").await.status, 200);
+
+    // Same bytes re-fetched 1000 s later: HTTP-200-style refetch must NOT count.
+    h.clock.advance(1000);
+    let out = refresh_once(&h.state, &src).await.unwrap();
+    assert!(!out.changed);
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json()["degraded_reason"], "rt_frozen");
+    let health = h.get("/api/health").await.json();
+    assert_eq!(health["degraded_reason"], "rt_frozen");
+    let feed = &health["feeds"][0];
+    assert!(
+        feed["last_fetched_ts"].as_i64().unwrap() > feed["last_entity_change_ts"].as_i64().unwrap()
+    );
+
+    // A changed payload advances last_entity_change_ts and clears the freeze.
+    std::fs::write(&path, rt_frame("t_ice22", 180, at(9, 16))).unwrap();
+    let out = refresh_once(&h.state, &src).await.unwrap();
+    assert!(out.changed);
+    assert_eq!(h.get("/readyz").await.status, 200);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn readyz_allow_no_forecast_is_ready_but_explicitly_degraded() {
+    // Without the flag a missing forecast fails readiness.
+    let strict = Harness::default().await;
+    let r = strict.get("/readyz").await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json()["degraded_reason"], "forecast_stale");
+    assert_eq!(r.json()["forecast"]["availability"]["status"], "missing");
+    strict.stop().await;
+
+    let h = Harness::start(HarnessOpts {
+        config: ServeConfig {
+            allow_no_forecast: true,
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status, 200);
+    let j = r.json();
+    assert_eq!(j["ready"], true);
+    assert_eq!(j["degraded"], true);
+    assert_eq!(j["mode"], "no_forecast_allowed");
+    assert!(
+        j["degraded_flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "no_forecast_allowed")
+    );
+    // A *stale* forecast still fails even with the flag.
+    install_forecast(
+        &h.state,
+        forecast_source(&h.tt(), Some(at(9, 0) - 5000), 0.05, 5.0, "stale"),
+    );
+    assert_eq!(h.get("/readyz").await.status, 503);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn model_checksum_failure_surfaces_in_readyz() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+    h.state.world.set_model_checksum_failed(true);
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json()["degraded_reason"], "model_checksum_failed");
+    h.state.world.set_model_checksum_failed(false);
+    assert_eq!(h.get("/readyz").await.status, 200);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn health_separates_active_from_cumulative_delayed_trips() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+    let (src, path) = rt_source(&h);
+    std::fs::write(&path, rt_frame("t_ice22", 300, at(9, 0))).unwrap();
+    let out = refresh_once(&h.state, &src).await.unwrap();
+    assert_eq!(out.matched_trips, 1);
+
+    let j = h.get("/api/health").await.json();
+    assert_eq!(j["active_delayed_trips"], 1);
+    assert_eq!(j["cumulative_delayed_today"], 1);
+    assert_eq!(j["feeds"][0]["feed_id"], "gtfs_rt");
+    assert_eq!(j["feeds"][0]["last_entity_change_ts"], at(9, 0));
+    assert!(j["generations"]["overlay"].as_u64().unwrap() >= 2);
+    assert_eq!(j["timetable"]["loaded"], true);
+
+    // After ICE 22 (arr 14:40 +5 min) has completed it is no longer *active*,
+    // but it stays in the cumulative count: the two counters diverge.
+    h.clock.set(at(16, 0));
+    let j = h.get("/api/health").await.json();
+    assert_eq!(j["active_delayed_trips"], 0);
+    assert_eq!(j["cumulative_delayed_today"], 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn stations_search_returns_hub_suggestions() {
+    let h = Harness::default().await;
+    let r = h.get("/api/stations?q=frank&limit=5").await;
+    assert_eq!(r.status, 200);
+    let arr = r.json();
+    let arr = arr.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["name"], "Frankfurt(Main)Hbf");
+    assert_eq!(arr[0]["anchor_stop_id"], "2or8");
+    let none = h.get("/api/stations?q=zzzzzz").await.json();
+    assert!(none.as_array().unwrap().is_empty());
+    // limit=0 clamps to 1; empty q lists top hubs.
+    let top = h.get("/api/stations?limit=0").await.json();
+    assert_eq!(top.as_array().unwrap().len(), 1);
+    assert_eq!(h.get("/api/stations?limit=abc").await.status, 400);
+    h.stop().await;
+}
+
+fn quantile_fields(itin: &Value) -> Vec<&Value> {
+    let m = &itin["metrics"];
+    [
+        "p10_duration_min",
+        "p50_duration_min",
+        "p80_duration_min",
+        "p90_duration_min",
+        "p95_duration_min",
+        "cvar90_duration_min",
+        "entropic_score_min",
+        "expected_duration_min",
+    ]
+    .iter()
+    .map(|k| &m[*k])
+    .collect()
+}
+
+#[tokio::test]
+async fn route_get_without_forecast_has_zero_fabricated_quantiles() {
+    let h = Harness::default().await;
+    let r = h.get(&h.route_path("")).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["forecast_availability"]["status"], "missing");
+    assert_eq!(j["degraded"], true);
+    assert!(
+        j["degraded_flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "forecast_missing")
+    );
+    let its = j["itineraries"].as_array().unwrap();
+    assert!(its.len() >= 2, "{its:?}");
+    for it in its {
+        assert_eq!(it["metrics"]["has_forecast"], false);
+        for q in quantile_fields(it) {
+            assert!(q.is_null(), "fabricated quantile leaked: {q}");
+        }
+        for leg in it["legs"].as_array().unwrap() {
+            assert_eq!(leg["has_forecast"], false);
+            assert!(leg["p_cancel"].is_null() && leg["p_delay_gt15"].is_null());
+        }
+    }
+    // No literal placeholder offsets anywhere in the payload.
+    for banned in [
+        "\"p80_duration_min\":5",
+        "\"p90_duration_min\":10",
+        "\"p95_duration_min\":15",
+        "\"cvar90_duration_min\":12",
+    ] {
+        assert!(!r.body.contains(banned), "found {banned}");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn route_get_stamps_replay_manifest_with_six_inputs() {
+    let h = Harness::start(HarnessOpts {
+        config: ServeConfig {
+            static_config_hashes: rtr_serve::load_static_config_hashes(None),
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    fresh_forecast(&h);
+    let (src, path) = rt_source(&h);
+    std::fs::write(&path, rt_frame("t_ice22", 60, at(9, 0))).unwrap();
+    refresh_once(&h.state, &src).await.unwrap();
+
+    let r = h.get(&h.route_path("")).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let hdr = r
+        .headers
+        .get("x-rtr-replay-manifest")
+        .expect("manifest header");
+    assert_eq!(hdr.len(), 64);
+    let j = r.json();
+    let m = &j["replay_manifest"];
+    assert_eq!(m["stamp_sha256"], hdr.as_str());
+    let inputs = &m["inputs"];
+    // 1. feed content hashes (static + RT payload)
+    let feeds = inputs["feed_content_hashes"].as_array().unwrap();
+    assert!(
+        feeds
+            .iter()
+            .any(|f| f[0] == "static:fv_free" && f[1].as_str().unwrap().len() == 64)
+    );
+    assert!(feeds.iter().any(|f| f[0] == "rt:gtfs_rt"));
+    // 2. rtrm bundle hash
+    assert_eq!(inputs["rtrm_bundle_hash"], "bundle-A");
+    // 3. wall clock
+    assert_eq!(inputs["wall_clock_now"], at(9, 0));
+    // 4. calib WAL offset
+    assert_eq!(inputs["calib_wal_offset"], 0);
+    // 5. four static configs
+    let cfgs = inputs["static_config_hashes"].as_array().unwrap();
+    let names: Vec<&str> = cfgs.iter().map(|c| c[0].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "transfer_times",
+            "systemanschluss_holds",
+            "hub_platforms",
+            "calendar_ferien_de"
+        ]
+    );
+    // 6. RNG + ISA/thread mode
+    assert!(
+        inputs["rng_algo_and_seed"]
+            .as_str()
+            .unwrap()
+            .starts_with("xoshiro256ss")
+    );
+    assert!(
+        inputs["isa_thread_mode"]
+            .as_str()
+            .unwrap()
+            .contains("routing_threads=")
+    );
+    // generation ids of the three inner Arcs
+    let g = &m["generations"];
+    assert!(g["timetable"].as_u64().unwrap() >= 1);
+    assert!(g["overlay"].as_u64().unwrap() >= 2);
+    assert!(g["forecast"].as_u64().unwrap() >= 1);
+    assert_eq!(j["generations"], *g);
+
+    // Deterministic: same snapshot + same clock => identical stamp & itineraries.
+    let r2 = h.get(&h.route_path("")).await;
+    assert_eq!(
+        r2.headers.get("x-rtr-replay-manifest"),
+        r.headers.get("x-rtr-replay-manifest")
+    );
+    let ids = |v: &Value| -> Vec<Value> {
+        v["itineraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].clone())
+            .collect()
+    };
+    assert_eq!(ids(&r2.json()), ids(&j));
+
+    // Advancing wall-clock changes input 3 and therefore the stamp.
+    h.clock.advance(60);
+    let r3 = h.get(&h.route_path("")).await;
+    assert_ne!(
+        r3.headers.get("x-rtr-replay-manifest"),
+        r.headers.get("x-rtr-replay-manifest")
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn route_with_forecast_reports_real_metrics() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+    let j = h
+        .get(&h.route_path("&risk=p90&walk_pace=relaxed3&max_transfers=3"))
+        .await
+        .json();
+    assert_eq!(j["forecast_availability"]["status"], "available");
+    assert_eq!(j["risk_profile"], "p90");
+    assert_eq!(j["walk_pace"], "relaxed3");
+    assert_eq!(j["theta"], 0.075);
+    let its = j["itineraries"].as_array().unwrap();
+    assert!(its.iter().all(|i| i["metrics"]["has_forecast"] == true));
+    assert!(
+        its.iter()
+            .all(|i| i["metrics"]["p90_duration_min"].is_number())
+    );
+    h.stop().await;
+}
+
+fn lines(j: &Value) -> Vec<String> {
+    j["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|i| i["legs"].as_array().unwrap().iter())
+        .map(|l| l["line_name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn route_mode_regional_excludes_long_distance() {
+    let h = Harness::default().await;
+    let flex = h.get(&h.route_path("&mode=flex")).await.json();
+    assert!(lines(&flex).iter().any(|l| l == "ICE 22"));
+    let reg = h.get(&h.route_path("&mode=regional")).await;
+    assert_eq!(reg.status, 200);
+    let reg = reg.json();
+    assert_eq!(reg["mode"], "regional");
+    let l = lines(&reg);
+    assert!(!l.is_empty());
+    assert!(l.iter().all(|n| n == "RE 70"), "{l:?}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn route_post_typed_query_request_and_rt_delay_does_not_rewrite_schedule() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+    let (src, path) = rt_source(&h);
+    std::fs::write(&path, rt_frame("t_ice22", 600, at(9, 0))).unwrap();
+    refresh_once(&h.state, &src).await.unwrap();
+
+    let req = QueryRequest {
+        origin: h.fra.clone().unwrap(),
+        destination: h.muc.clone().unwrap(),
+        min_dep: SchedEpoch::from_utc(at(10, 0)),
+        max_dep: SchedEpoch::from_utc(at(13, 0)),
+        mode: TicketMode::Flex,
+        walk_pace: WalkPace::Normal,
+        max_transfers: 2,
+        risk: RiskProfile::Balanced,
+        theta: 0.025,
+        include_alternatives: true,
+    };
+    let body = serde_json::to_string(&req).unwrap();
+    let r = http(h.public, "POST", "/api/route", Some(&body), &[]).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.headers.contains_key("x-rtr-replay-manifest"));
+    let j = r.json();
+    assert_eq!(j["origin"], "e1:2or8");
+    let ice22 = j["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["line_name"] == "ICE 22")
+        .expect("ICE 22 itinerary");
+    let leg = &ice22["legs"][0];
+    assert_eq!(
+        leg["sched_dep"],
+        at(11, 20),
+        "schedule must never be overwritten by RT"
+    );
+    assert_eq!(leg["dep_delay_sec"], 600);
+    assert_eq!(leg["rt_dep"], at(11, 30));
+
+    // GET adapter and POST produce the same itinerary ids for the same query.
+    let g = h.get(&h.route_path("")).await.json();
+    let ids = |v: &Value| -> Vec<String> {
+        let mut x: Vec<String> = v["itineraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect();
+        x.sort();
+        x
+    };
+    assert_eq!(ids(&g), ids(&j));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn route_include_alternatives_false_returns_single_itinerary() {
+    let h = Harness::default().await;
+    let all = h.get(&h.route_path("")).await.json();
+    assert!(all["itineraries"].as_array().unwrap().len() >= 2);
+    assert_eq!(all["alternatives_included"], true);
+    let one = h.get(&h.route_path("&alternatives=false")).await.json();
+    assert_eq!(one["itineraries"].as_array().unwrap().len(), 1);
+    assert_eq!(one["alternatives_included"], false);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn route_invalid_requests_are_400_or_404() {
+    let h = Harness::default().await;
+    let post = |body: String| {
+        let addr = h.public;
+        async move { http(addr, "POST", "/api/route", Some(&body), &[]).await }
+    };
+    // Garbage / wrongly typed JSON.
+    assert_eq!(post("not json".to_string()).await.status, 400);
+    assert_eq!(post(r#"{"origin":"bogus"}"#.to_string()).await.status, 400);
+    let err = post("{}".to_string()).await.json();
+    assert_eq!(err["error"], "invalid_query");
+
+    let fra = h.fra.clone().unwrap();
+    let muc = h.muc.clone().unwrap();
+    let base = QueryRequest {
+        origin: fra.clone(),
+        destination: muc.clone(),
+        min_dep: SchedEpoch::from_utc(at(10, 0)),
+        max_dep: SchedEpoch::from_utc(at(13, 0)),
+        mode: TicketMode::Flex,
+        walk_pace: WalkPace::Normal,
+        max_transfers: 2,
+        risk: RiskProfile::Balanced,
+        theta: 0.025,
+        include_alternatives: true,
+    };
+    let mut same_od = base.clone();
+    same_od.destination = fra.clone();
+    assert_eq!(
+        post(serde_json::to_string(&same_od).unwrap()).await.status,
+        400
+    );
+
+    let mut inverted = base.clone();
+    inverted.min_dep = SchedEpoch::from_utc(at(14, 0));
+    assert_eq!(
+        post(serde_json::to_string(&inverted).unwrap()).await.status,
+        400
+    );
+
+    let mut too_many = base.clone();
+    too_many.max_transfers = 99;
+    assert_eq!(
+        post(serde_json::to_string(&too_many).unwrap()).await.status,
+        400
+    );
+
+    let mut huge_window = base.clone();
+    huge_window.max_dep = SchedEpoch::from_utc(at(10, 0) + 10 * 24 * 3600);
+    assert_eq!(
+        post(serde_json::to_string(&huge_window).unwrap())
+            .await
+            .status,
+        400
+    );
+
+    // theta = -1 is rejected by QueryRequest::validate.
+    let mut v = serde_json::to_value(&base).unwrap();
+    v["theta"] = serde_json::json!(-1.0);
+    assert_eq!(post(v.to_string()).await.status, 400);
+
+    // Unknown cluster => 404 (valid shape, missing entity).
+    let mut ghost = serde_json::to_value(&base).unwrap();
+    ghost["origin"] = serde_json::json!({"epoch": 9, "anchor_id": "nope"});
+    assert_eq!(post(ghost.to_string()).await.status, 404);
+
+    // GET adapter validation.
+    assert_eq!(h.get("/api/route?from=2or8").await.status, 400);
+    assert_eq!(h.get(&h.route_path("&mode=bogus")).await.status, 400);
+    assert_eq!(h.get(&h.route_path("&walk_pace=bogus")).await.status, 400);
+    assert_eq!(h.get(&h.route_path("&risk=bogus")).await.status, 400);
+    assert_eq!(h.get(&h.route_path("&theta=NaN")).await.status, 400);
+    assert_eq!(h.get(&h.route_path("&max_transfers=99")).await.status, 400);
+    assert_eq!(
+        h.get(&h.route_path("&alternatives=maybe")).await.status,
+        400
+    );
+    assert_eq!(h.get("/api/route?from=2or8&to=2or8").await.status, 400);
+    assert_eq!(
+        h.get("/api/route?from=2or8&to=nowhere-land").await.status,
+        404
+    );
+    // Unknown API path is JSON 404, never the SPA shell.
+    let nf = h.get("/api/nope").await;
+    assert_eq!(nf.status, 404);
+    assert_eq!(nf.json()["error"], "not_found");
+    // Oversized body is rejected before parsing.
+    let big = "x".repeat(128 * 1024);
+    assert_eq!(
+        http(h.public, "POST", "/api/route", Some(&big), &[])
+            .await
+            .status,
+        413
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn route_get_resolves_hhmm_in_origin_timezone() {
+    let h = Harness::default().await;
+    // 2026-12-22 in Europe/Berlin is UTC+1: 11:00-13:00 local == 10:00-12:00 UTC,
+    // so ICE 22 (11:20 UTC) is inside and ICE 11 (11:50 UTC) is inside,
+    // but a 12:00-13:00 local window (11:00-12:00 UTC) excludes nothing at 11:20...
+    let r = h
+        .get("/api/route?from=2or8&to=11vv&date=2026-12-22&min_dep=12:30&max_dep=13:00&alternatives=true")
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    // 12:30 local == 11:30 UTC: ICE 22 @ 11:20 UTC is outside the window.
+    let l = lines(&j);
+    assert!(!l.iter().any(|n| n == "ICE 22"), "{l:?}");
+    assert!(l.iter().any(|n| n == "ICE 11" || n == "RE 70"), "{l:?}");
+    assert_eq!(
+        h.get("/api/route?from=2or8&to=11vv&min_dep=25:99")
+            .await
+            .status,
+        400
+    );
+    assert_eq!(
+        h.get("/api/route?from=2or8&to=11vv&date=22.12.2026")
+            .await
+            .status,
+        400
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn route_backpressure_returns_503_with_retry_after() {
+    let h = Harness::start(HarnessOpts {
+        config: ServeConfig {
+            max_concurrent_routes: 1,
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    let held = Arc::clone(&h.state.route_gate).try_acquire_owned().unwrap();
+    let r = h.get(&h.route_path("")).await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.headers.get("retry-after").map(String::as_str), Some("1"));
+    assert_eq!(r.json()["error"], "overloaded");
+    assert_eq!(h.state.route_counters().overloaded, 1);
+    drop(held);
+    assert_eq!(h.get(&h.route_path("")).await.status, 200);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn admin_routes_are_isolated_from_public_listener() {
+    let h = Harness::start(HarnessOpts {
+        config: ServeConfig {
+            admin_token: Some("s3cret".to_string()),
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    // Public listener never serves /admin/*.
+    for p in ["/admin/status", "/admin/audit-stats"] {
+        assert_eq!(h.get(p).await.status, 404, "{p}");
+    }
+    assert_eq!(
+        http(h.public, "POST", "/admin/reload", None, &[])
+            .await
+            .status,
+        404
+    );
+    // Admin listener never serves the public API.
+    for p in ["/api/route?from=2or8&to=11vv", "/api/health", "/livez"] {
+        assert_eq!(h.admin_get(p).await.status, 404, "{p}");
+    }
+    // Token gate.
+    assert_eq!(h.admin_get("/admin/status").await.status, 401);
+    let bad = http(
+        h.admin,
+        "GET",
+        "/admin/status",
+        None,
+        &[("Authorization", "Bearer nope")],
+    )
+    .await;
+    assert_eq!(bad.status, 401);
+    let auth = [("Authorization", "Bearer s3cret")];
+    let ok = http(h.admin, "GET", "/admin/status", None, &auth).await;
+    assert_eq!(ok.status, 200);
+    let j = ok.json();
+    assert_eq!(j["role"], "monolith");
+    assert_eq!(j["spa_enabled"], false);
+    assert_eq!(j["assessment"]["timetable_loaded"], true);
+    assert_eq!(j["shadow"]["compared"], 0);
+    assert_eq!(j["audit"]["capacity"], 256);
+    let stats = http(h.admin, "GET", "/admin/audit-stats", None, &auth).await;
+    assert_eq!(stats.status, 200);
+    assert!(stats.json()["emitted"].is_number());
+    // No gtfs-dir configured => 400, not a crash.
+    let rl = http(h.admin, "POST", "/admin/reload", None, &auth).await;
+    assert_eq!(rl.status, 400);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn admin_reload_loads_synthetic_gtfs_and_swaps_atomically() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/synthetic");
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        config: ServeConfig {
+            allow_no_forecast: true,
+            ..ServeConfig::default()
+        },
+        reload_source: Some(rtr_serve::ReloadSource {
+            gtfs_dir: fixtures,
+            service_dates: vec![chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap()],
+        }),
+        ..HarnessOpts::default()
+    })
+    .await;
+    assert_eq!(
+        h.get("/readyz").await.json()["degraded_reason"],
+        "missing_feed"
+    );
+    let r = http(h.admin, "POST", "/admin/reload", None, &[]).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["timetable_generation"], 1);
+    assert!(j["stops"].as_u64().unwrap() > 0);
+    assert!(j["trips"].as_u64().unwrap() > 0);
+    assert_eq!(j["feeds"].as_array().unwrap().len(), 2);
+    assert_eq!(h.get("/readyz").await.status, 200);
+    let st = h.get("/api/stations?q=frankfurt").await;
+    assert_eq!(st.status, 200);
+    assert!(!st.json().as_array().unwrap().is_empty());
+    let first = h.state.world.snapshot().unwrap();
+    let r2 = http(h.admin, "POST", "/admin/reload", None, &[])
+        .await
+        .json();
+    assert_eq!(r2["timetable_generation"], 2);
+    let second = h.state.world.snapshot().unwrap();
+    assert!(!Arc::ptr_eq(&first.timetable, &second.timetable));
+    // Reload resets the overlay (new TripIdx space) with a newer generation.
+    assert!(second.generations.overlay > first.generations.overlay);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn spa_is_served_when_dist_exists_and_absent_dist_never_fails_startup() {
+    let dist = TempDir::new("dist");
+    std::fs::write(
+        dist.path().join("index.html"),
+        "<!doctype html><title>rtr-spa</title>",
+    )
+    .unwrap();
+    std::fs::write(dist.path().join("app.js"), "console.log('spa')").unwrap();
+    let h = Harness::start(HarnessOpts {
+        config: ServeConfig {
+            web_dist: Some(dist.path().to_path_buf()),
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    let root = h.get("/").await;
+    assert_eq!(root.status, 200);
+    assert!(root.body.contains("rtr-spa"));
+    assert!(h.get("/app.js").await.body.contains("console.log"));
+    // Client-side route falls back to index.html.
+    assert!(h.get("/trip/deep/link").await.body.contains("rtr-spa"));
+    // API + health still win over the SPA fallback; admin is not on this listener.
+    assert_eq!(h.get("/livez").await.json()["status"], "alive");
+    assert_eq!(h.get("/api/nope").await.status, 404);
+    assert!(!h.get("/admin/status").await.body.contains("assessment"));
+    h.stop().await;
+
+    // Missing dist dir (and dir without index.html): startup succeeds, API-only.
+    for web_dist in [
+        Some(dist.path().join("does-not-exist")),
+        Some(dist.path().join("app.js")),
+        None,
+    ] {
+        let h = Harness::start(HarnessOpts {
+            config: ServeConfig {
+                web_dist,
+                ..ServeConfig::default()
+            },
+            ..HarnessOpts::default()
+        })
+        .await;
+        assert_eq!(h.get("/livez").await.status, 200);
+        let r = h.get("/").await;
+        assert_eq!(r.status, 404);
+        assert_eq!(r.json()["error"], "not_found");
+        h.stop().await;
+    }
+}

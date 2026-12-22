@@ -1,0 +1,157 @@
+//! Readiness / health classification (anti-stale, anti-freeze contract).
+//!
+//! `degraded_reason` precedence (first match wins):
+//! 1. `missing_feed` — timetable unloaded, or RT required but never received;
+//! 2. `model_checksum_failed` — the model loader flagged an Ed25519/CRC/NaN
+//!    failure (an `N-1` model may still be serving; see shadow `rollback`);
+//! 3. `rt_frozen` — a feed's payload content hash has not changed for
+//!    `> rt_freeze_threshold_sec` (HTTP 200s that bump `fetched_ts` do **not**
+//!    count as progress);
+//! 4. `forecast_stale` — forecast age `> 900 s`, degraded, or missing.
+//!
+//! `--allow-no-forecast` turns only the *missing* forecast case into a ready-
+//! but-degraded mode, flagged `"no_forecast_allowed"` in `degraded_flags`; a
+//! *stale* forecast still fails readiness, and no quantiles are ever invented.
+
+use rtr_core::{DegradedReason, EpochSec, HealthSnapshot};
+use rtr_routing::{ForecastAvailability, ForecastSource};
+use serde::Serialize;
+
+use crate::state::AppState;
+use crate::world::Generations;
+
+/// Forecast section of readiness/health payloads.
+#[derive(Debug, Clone, Serialize)]
+pub struct ForecastStatus {
+    pub availability: ForecastAvailability,
+    pub generation: u64,
+    pub label: String,
+    pub generated_at: Option<EpochSec>,
+    pub age_sec: Option<i64>,
+    pub bundle_sha256: Option<String>,
+}
+
+/// RT section of readiness/health payloads.
+#[derive(Debug, Clone, Serialize)]
+pub struct RtStatus {
+    pub required: bool,
+    pub feeds: usize,
+    pub snapshot_ts: Option<EpochSec>,
+    pub entity_count: u64,
+    pub matched_trips: u64,
+}
+
+/// Full assessment shared by `/readyz` and `/api/health`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Assessment {
+    pub ready: bool,
+    pub degraded: bool,
+    pub degraded_reason: DegradedReason,
+    pub degraded_flags: Vec<&'static str>,
+    pub timetable_loaded: bool,
+    pub forecast: ForecastStatus,
+    pub rt: RtStatus,
+    pub generations: Generations,
+    #[serde(skip)]
+    pub health: HealthSnapshot,
+}
+
+/// Classifies serving health at `now`. Cheap; safe on the hot path.
+pub fn assess(state: &AppState, now: EpochSec) -> Assessment {
+    let world = &state.world;
+    let forecast = world.forecast_slot().load_full();
+    let meta = forecast.meta();
+    let availability = meta.effective_availability(now);
+    let age_sec = meta.generated_at.and_then(|ts| now.checked_sub(ts));
+    let forecast_status = ForecastStatus {
+        availability,
+        generation: forecast.generation,
+        label: forecast.label.clone(),
+        generated_at: meta.generated_at,
+        age_sec,
+        bundle_sha256: meta.bundle_sha256.clone(),
+    };
+
+    let (snapshot, active_live) = match world.snapshot() {
+        Ok(s) => {
+            let active = s.overlay.count_active_delayed(&s.timetable, now);
+            (Some(s), Some(active))
+        }
+        Err(_) => (None, None),
+    };
+    let timetable_loaded = world.is_loaded();
+    let counters = world.health();
+    let mut health = counters.snapshot(now);
+    if let Some(active) = active_live {
+        health.active_delayed_trips = active;
+    }
+
+    let (rt_feeds, rt_ts, rt_entities, rt_matched) = match &snapshot {
+        Some(s) => (
+            s.overlay.feed_meta.len(),
+            s.overlay.snapshot_ts,
+            s.overlay.feed_meta.iter().map(|m| m.entity_count).sum(),
+            s.overlay.feed_meta.iter().map(|m| m.matched_trips).sum(),
+        ),
+        None => (0, None, 0, 0),
+    };
+
+    let mut flags: Vec<&'static str> = Vec::new();
+    let mut reason = DegradedReason::None;
+    if !timetable_loaded {
+        reason = DegradedReason::MissingFeed;
+    } else if world.model_checksum_failed() {
+        reason = DegradedReason::ModelChecksumFailed;
+    } else if state.config.require_rt && health.feeds.is_empty() {
+        reason = DegradedReason::MissingFeed;
+    } else if health.degraded_reason == DegradedReason::RtFrozen {
+        reason = DegradedReason::RtFrozen;
+    } else {
+        match availability {
+            ForecastAvailability::Available => {}
+            ForecastAvailability::Degraded(r) => reason = r,
+            ForecastAvailability::Missing => {
+                if state.config.allow_no_forecast {
+                    flags.push("no_forecast_allowed");
+                } else {
+                    reason = DegradedReason::ForecastStale;
+                }
+            }
+        }
+    }
+    if !state.config.require_rt {
+        flags.push("rt_not_required");
+    }
+    if rt_entities > 0 && rt_matched == 0 {
+        flags.push("rt_unmatched");
+    }
+
+    health.degraded_reason = reason;
+    let ready = reason.is_healthy();
+    let degraded = !reason.is_healthy() || flags.contains(&"no_forecast_allowed");
+    let generations = snapshot.as_ref().map_or_else(
+        || Generations {
+            timetable: 0,
+            overlay: 0,
+            forecast: forecast.generation,
+        },
+        |s| s.generations,
+    );
+    Assessment {
+        ready,
+        degraded,
+        degraded_reason: reason,
+        degraded_flags: flags,
+        timetable_loaded,
+        forecast: forecast_status,
+        rt: RtStatus {
+            required: state.config.require_rt,
+            feeds: rt_feeds,
+            snapshot_ts: rt_ts,
+            entity_count: rt_entities,
+            matched_trips: rt_matched,
+        },
+        generations,
+        health,
+    }
+}

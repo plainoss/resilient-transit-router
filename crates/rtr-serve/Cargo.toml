@@ -11,5 +11,22 @@ workspace = true
 
 [dependencies]
 rtr-core.workspace = true
+rtr-ingest.workspace = true
 rtr-routing.workspace = true
 rtr-timetable.workspace = true
+arc-swap = "1.9"
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util"] }
+tower-http = { version = "0.6", default-features = false, features = ["fs"] }
+tracing = "0.1"
+
+[dev-dependencies]
+prost = { version = "0.13", default-features = false, features = ["std", "prost-derive"] }
+tokio = { version = "1.54", features = ["full"] }
