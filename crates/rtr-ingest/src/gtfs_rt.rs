@@ -607,6 +607,7 @@ mod tests {
                 id: RouteId::new("S1_ROUTE").unwrap(),
                 agency: None,
                 operator_uid: None,
+                agency_name: None,
                 short_name: "S1".into(),
                 long_name: String::new(),
                 route_type: 109,

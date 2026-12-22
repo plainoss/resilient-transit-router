@@ -917,6 +917,7 @@ mod tests {
                 id: RouteId::new("l1").unwrap(),
                 agency: Some(AgencyId::new("DB").unwrap()),
                 operator_uid: None,
+                agency_name: None,
                 short_name: "RE1".to_string(),
                 long_name: "RE1".to_string(),
                 route_type: 106,

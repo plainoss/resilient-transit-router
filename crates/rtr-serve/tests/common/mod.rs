@@ -120,6 +120,7 @@ pub fn build_timetable() -> Timetable {
             id: RouteId::new(id).unwrap(),
             agency: Some(AgencyId::new("DB").unwrap()),
             operator_uid: Some(op.clone()),
+            agency_name: None,
             short_name: short.to_string(),
             long_name: short.to_string(),
             route_type: rtype,

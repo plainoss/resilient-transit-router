@@ -305,6 +305,7 @@ mod tests {
                 id: RouteId::new("R1").unwrap(),
                 agency: None,
                 operator_uid: None,
+                agency_name: None,
                 short_name: "ICE 1".into(),
                 long_name: String::new(),
                 route_type: 101,

@@ -108,6 +108,10 @@ pub struct Line {
     pub gtfs_id: RouteId,
     pub feed: FeedIdx,
     pub agency: Option<AgencyId>,
+    /// Raw GTFS `agency_name` (used to extract leading operator token for `owner_vocab`
+    /// without colliding on sequential `agency_id`s).
+    #[serde(default)]
+    pub agency_name: Option<String>,
     pub operator_uid: Option<OperatorUid>,
     pub short_name: String,
     pub long_name: String,

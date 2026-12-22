@@ -257,6 +257,7 @@ fn block_stay_seated_coupling_and_transitive_footpath_closure() {
             id: RouteId::new("L1").unwrap(),
             agency: None,
             operator_uid: None,
+            agency_name: None,
             short_name: "ICE 10".into(),
             long_name: String::new(),
             route_type: 101,

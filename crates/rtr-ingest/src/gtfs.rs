@@ -1091,6 +1091,7 @@ fn parse_routes(
             feed: feed_idx,
             id: rid.clone(),
             agency,
+            agency_name: (!agency_name.trim().is_empty()).then(|| agency_name.trim().to_string()),
             operator_uid,
             short_name: short_name.clone(),
             long_name,

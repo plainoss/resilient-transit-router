@@ -387,25 +387,85 @@ impl EmbeddedScaler {
         0
     }
 
-    /// Maps an operator/agency string to `(owner_idx, is_unk)`.
-    fn owner_idx_for(&self, owner: Option<&str>, vocab_size: usize) -> (i64, bool) {
+    /// Maps GTFS `agency_name` (leading operator token + explicit carrier
+    /// aliases, never sequential `agency_id`) and `service_class` to `(owner_idx, is_unk)`.
+    fn resolve_owner_idx(
+        &self,
+        agency_name: Option<&str>,
+        service_class: &str,
+        vocab_size: usize,
+    ) -> (i64, bool) {
         if vocab_size <= 1 || self.owner_vocab_idx.is_empty() {
             return (0, true);
         }
+        let max_idx = vocab_size.saturating_sub(1) as i64;
         let unk = self
             .owner_vocab_idx
             .get("__UNK__")
             .copied()
             .unwrap_or(0)
-            .clamp(0, vocab_size.saturating_sub(1) as i64);
-        let Some(raw) = owner.map(str::trim).filter(|s| !s.is_empty()) else {
-            return (unk, true);
-        };
-        let norm = normalize_token(raw);
-        let max_idx = vocab_size.saturating_sub(1) as i64;
-        if let Some(&idx) = self.owner_vocab_idx.get(&norm) {
+            .clamp(0, max_idx);
+        let lookup = |token: &str| -> Option<i64> {
+            let norm = normalize_token(token);
+            let &idx = self.owner_vocab_idx.get(&norm)?;
             let clamped = idx.clamp(0, max_idx);
-            return (clamped, clamped == unk && norm != "__UNK__");
+            (clamped != unk || norm == "__UNK__").then_some(clamped)
+        };
+        let name = agency_name.map(str::trim).unwrap_or("");
+        // 1. Leading whitespace-delimited token from `agency_name` (e.g.
+        //    "800318 DB Regio AG NRW" -> "800318", "NBRB61 NEB ..." -> "NBRB61").
+        if let Some(tok) = name.split_whitespace().next()
+            && let Some(idx) = lookup(tok)
+        {
+            return (idx, false);
+        }
+        // 2. Explicit carrier aliases matching pipeline/rt_inference_daemon.py
+        //    for major carriers that omit a numeric/operator prefix in fv_free.zip.
+        let alow = name.to_lowercase();
+        let sc = service_class.trim().to_ascii_uppercase();
+        let alias = if alow.contains("flix") || sc.starts_with("FLX") {
+            Some("FLX10")
+        } else if alow.contains("sbb") || alow.contains("schweizerische") {
+            Some("85")
+        } else if alow.contains("öbb") || alow.contains("oebb") || alow.contains("österreichische")
+        {
+            Some("81")
+        } else if alow.contains("sncf") || alow.contains("französische") {
+            Some("87")
+        } else if alow.contains("niederländische")
+            || alow.contains("nederlandse")
+            || alow.contains("ns ")
+            || alow == "ns"
+        {
+            Some("84")
+        } else if alow.contains("dänische") || alow.contains("dsb") {
+            Some("86")
+        } else if alow.contains("tschechische")
+            || alow.contains("ceske drahy")
+            || alow.contains("čd")
+        {
+            Some("54")
+        } else if alow.contains("polnische") || alow.contains("pkp") {
+            Some("51")
+        } else if alow.contains("zssk") {
+            Some("56")
+        } else if alow.contains("mav") || alow.contains("máv") {
+            Some("55")
+        } else if alow.contains("trenitalia") {
+            Some("83")
+        } else if alow.contains("hzzp") || alow.contains("hžpp") {
+            Some("78")
+        } else if alow.contains("tri train rental") {
+            Some("TRI")
+        } else if alow.contains("db fernverkehr") || matches!(sc.as_str(), "ICE" | "IC") {
+            Some("80")
+        } else {
+            None
+        };
+        if let Some(tok) = alias
+            && let Some(idx) = lookup(tok)
+        {
+            return (idx, false);
         }
         (unk, true)
     }
@@ -3494,8 +3554,10 @@ fn materialize_batch(
         let is_long_distance = line_opt.is_some_and(|l| l.is_long_distance);
         let owner_raw = line_opt.and_then(line_owner_key);
         let owner_norm = owner_raw.map(normalize_token);
+        let agency_name = line_opt.and_then(|l| l.agency_name.as_deref());
+        let service_class = line_opt.map(|l| l.service_class.as_str()).unwrap_or("");
         let (owner_idx, owner_is_unk) = match scaler {
-            Some(sc) => sc.owner_idx_for(owner_raw, spec.n_owner_vocab),
+            Some(sc) => sc.resolve_owner_idx(agency_name, service_class, spec.n_owner_vocab),
             None => (0, true),
         };
         let cat_idx = match (line_opt, scaler) {
@@ -5003,6 +5065,7 @@ mod tests {
                 feed,
                 id: RouteId::new("L1").unwrap(),
                 agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB Fernverkehr AG".into()),
                 operator_uid: Some(
                     OperatorUid::from_parts(
                         &FeedId::new("fv").unwrap(),
@@ -5226,6 +5289,7 @@ mod tests {
                 feed,
                 id: RouteId::new(id).unwrap(),
                 agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB Fernverkehr AG".into()),
                 operator_uid: Some(
                     OperatorUid::from_parts(
                         &FeedId::new("fv").unwrap(),
@@ -5485,6 +5549,7 @@ mod tests {
                 feed,
                 id: RouteId::new("ICE42").unwrap(),
                 agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB Fernverkehr AG".into()),
                 operator_uid: Some(
                     OperatorUid::from_parts(
                         &FeedId::new("fv").unwrap(),
@@ -5720,6 +5785,7 @@ mod tests {
                 id: RouteId::new("IC1").unwrap(),
                 agency: None,
                 operator_uid: None,
+                agency_name: None,
                 short_name: "IC 1".into(),
                 long_name: "IC 1".into(),
                 route_type: 101,
@@ -5733,6 +5799,7 @@ mod tests {
                 id: RouteId::new("RB1").unwrap(),
                 agency: None,
                 operator_uid: None,
+                agency_name: None,
                 short_name: "RB 1".into(),
                 long_name: "RB 1".into(),
                 route_type: 109,
@@ -6220,7 +6287,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let manifest = format!(
-            r#"{{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{{"num_cols":[{cols_json}],"mask_cols":["wx_temp_c","d_ris"],"mean":[{mean_json}],"std":[{std_json}],"owner_vocab":["__UNK__","DB","SBB"],"x_mask_missing_is_one":false}}}}"#
+            r#"{{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{{"num_cols":[{cols_json}],"mask_cols":["wx_temp_c","d_ris"],"mean":[{mean_json}],"std":[{std_json}],"owner_vocab":["__UNK__","80","85"],"x_mask_missing_is_one":false}}}}"#
         );
         let scaler = EmbeddedScaler::from_manifest_json(manifest.as_bytes(), &spec)
             .unwrap()
@@ -6242,7 +6309,7 @@ mod tests {
         );
         assert_eq!(batches.len(), 1);
         let b = &batches[0];
-        // owner_vocab maps "DB" -> 1 (not __UNK__ = 0)!
+        // owner_vocab maps "DB Fernverkehr AG" via alias "80" -> 1 (not __UNK__ = 0)!
         assert_eq!(b.x_cat[1], 1);
         assert_eq!(b.owner_unk_count, 0);
         // Offline wx_temp_c remains masked while live features populate.
@@ -6311,5 +6378,95 @@ mod tests {
         assert!(non_pb.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_owner_idx_uses_agency_name_prefix_and_aliases_never_agency_id() {
+        let mut spec = tiny_spec();
+        spec.n_num_features = 1;
+        spec.n_mask_features = 0;
+        let vocab = [
+            "__UNK__", "800318", "NBRB61", "80", "81", "84", "85", "86", "87", "51", "54", "FLX10",
+            "TRI", "10", "5",
+        ];
+        spec.n_owner_vocab = vocab.len();
+        let vocab_json = vocab
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let manifest = format!(
+            r#"{{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{{"num_cols":["d_ris"],"mask_cols":[],"mean":[0.0],"std":[1.0],"owner_vocab":[{vocab_json}],"x_mask_missing_is_one":false}}}}"#
+        );
+        let sc = EmbeddedScaler::from_manifest_json(manifest.as_bytes(), &spec)
+            .unwrap()
+            .unwrap();
+        let idx_of = |tok: &str| vocab.iter().position(|&v| v == tok).unwrap() as i64;
+
+        // Leading operator token from agency_name (RV operators).
+        assert_eq!(
+            sc.resolve_owner_idx(Some("800318 DB Regio AG NRW"), "RE", vocab.len()),
+            (idx_of("800318"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(
+                Some("NBRB61 NEB Niederbarnimer Eisenbahn"),
+                "RB",
+                vocab.len()
+            ),
+            (idx_of("NBRB61"), false)
+        );
+        // Major carriers without leading code prefix (FV operators).
+        assert_eq!(
+            sc.resolve_owner_idx(Some("DB Fernverkehr AG"), "ICE", vocab.len()),
+            (idx_of("80"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("Flixtrain"), "FLX", vocab.len()),
+            (idx_of("FLX10"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("ÖBB"), "RJ", vocab.len()),
+            (idx_of("81"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("SNCF"), "TGV", vocab.len()),
+            (idx_of("87"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("SBB"), "EC", vocab.len()),
+            (idx_of("85"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("PKP Intercity"), "EC", vocab.len()),
+            (idx_of("51"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("Nederlandse Spoorwegen"), "IC", vocab.len()),
+            (idx_of("84"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("Ceske Drahy"), "EC", vocab.len()),
+            (idx_of("54"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("Dänische Staatsbahnen"), "EC", vocab.len()),
+            (idx_of("86"), false)
+        );
+        assert_eq!(
+            sc.resolve_owner_idx(Some("TRI Train Rental GmbH"), "RE", vocab.len()),
+            (idx_of("TRI"), false)
+        );
+        // Unknown agency falls back to __UNK__ (does NOT collide with "10"/"5").
+        assert_eq!(
+            sc.resolve_owner_idx(Some("Some Local Rail GmbH"), "RB", vocab.len()),
+            (0, true)
+        );
+        assert_eq!(sc.resolve_owner_idx(None, "RB", vocab.len()), (0, true));
+        // Service class fallback for unprefixed ICE/IC.
+        assert_eq!(
+            sc.resolve_owner_idx(None, "ICE", vocab.len()),
+            (idx_of("80"), false)
+        );
     }
 }
