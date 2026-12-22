@@ -14,7 +14,7 @@
 //! - Persists cache metadata (`ETag`, `Last-Modified`, last SHA-256) and writes
 //!   static GTFS `.zip` refreshes atomically (`PID/nonce .tmp -> sync_all -> rename`).
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,7 @@ use reqwest::header::{
     IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER, USER_AGENT,
 };
 use reqwest::redirect::Policy as RedirectPolicy;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Identity, StatusCode};
 use rtr_core::EpochSec;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -48,6 +48,7 @@ pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(250);
 pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 const MAX_REDIRECT_HOPS: usize = 10;
+const MAX_CLIENT_PEM_BYTES: usize = 1024 * 1024;
 const ZIP_LOCAL_FILE_MAGIC: &[u8; 4] = b"PK\x03\x04";
 const GZIP_MAGIC: &[u8; 2] = &[0x1f, 0x8b];
 const GZIP_READ_CHUNK_BYTES: usize = 16 * 1024;
@@ -111,6 +112,12 @@ pub struct HttpFeedConfig {
     /// Optional ordered fallback URLs tried if the primary URL fails after
     /// retries (`429`, `5xx`, or transient network error — never on `304`).
     pub fallback_urls: Vec<String>,
+    /// Optional PEM-encoded mTLS client certificate path (must be paired with
+    /// `client_key_path`). Applied only to the primary URL, never to fallbacks.
+    pub client_cert_path: Option<PathBuf>,
+    /// Optional PEM-encoded mTLS client private key path (must be paired with
+    /// `client_cert_path`). Applied only to the primary URL, never to fallbacks.
+    pub client_key_path: Option<PathBuf>,
 }
 
 impl HttpFeedConfig {
@@ -126,6 +133,8 @@ impl HttpFeedConfig {
             base_backoff: DEFAULT_BASE_BACKOFF,
             allow_http_loopback: true,
             fallback_urls: Vec::new(),
+            client_cert_path: None,
+            client_key_path: None,
         }
     }
 
@@ -133,6 +142,19 @@ impl HttpFeedConfig {
     /// as the primary URL.
     pub fn with_fallback_urls(mut self, urls: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.fallback_urls = urls.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Configures optional PEM-encoded mTLS client certificate and private key
+    /// paths for the primary feed URL. Fallback URLs use a separate client
+    /// without this identity.
+    pub fn with_client_identity(
+        mut self,
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+    ) -> Self {
+        self.client_cert_path = Some(cert_path.into());
+        self.client_key_path = Some(key_path.into());
         self
     }
 }
@@ -200,6 +222,9 @@ pub enum GtfsRefreshOutcome {
 #[derive(Debug)]
 pub struct HttpConditionalFetcher {
     client: Client,
+    /// Separate least-privilege client without mTLS identity for fallback URLs
+    /// when the primary client presents a client certificate.
+    fallback_client: Option<Client>,
     config: HttpFeedConfig,
     parsed_url: Url,
     parsed_fallback_urls: Vec<Url>,
@@ -244,26 +269,54 @@ impl HttpConditionalFetcher {
             }
         })?;
 
-        let allow_http_loopback = config.allow_http_loopback;
-        let redirect_policy = RedirectPolicy::custom(move |attempt| {
-            if attempt.previous().len() >= MAX_REDIRECT_HOPS {
-                return attempt.error("too many redirects");
+        let identity = match (
+            config.client_cert_path.as_deref(),
+            config.client_key_path.as_deref(),
+        ) {
+            (Some(cert), Some(key)) => Some(load_client_identity(cert, key)?),
+            (Some(_), None) => {
+                return Err(HttpFetchError::InvalidConfig {
+                    reason: "client_cert_path requires client_key_path".to_string(),
+                });
             }
-            if !is_url_allowed(attempt.url(), allow_http_loopback) {
-                return attempt.error("redirect to insecure non-loopback HTTP URL rejected");
+            (None, Some(_)) => {
+                return Err(HttpFetchError::InvalidConfig {
+                    reason: "client_key_path requires client_cert_path".to_string(),
+                });
             }
-            attempt.follow()
-        });
+            (None, None) => None,
+        };
 
-        let client = Client::builder()
+        let allow_http_loopback = config.allow_http_loopback;
+        let has_identity = identity.is_some();
+        let primary_origin = has_identity.then(|| parsed_url.origin());
+        let mut primary_builder = Client::builder()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
-            .redirect(redirect_policy)
+            .redirect(make_redirect_policy(allow_http_loopback, primary_origin));
+        if let Some(id) = identity {
+            primary_builder = primary_builder.identity(id);
+        }
+        let client = primary_builder
             .build()
             .map_err(|e| HttpFetchError::ClientBuild(e.to_string()))?;
 
+        let fallback_client = if has_identity && !parsed_fallback_urls.is_empty() {
+            Some(
+                Client::builder()
+                    .connect_timeout(config.connect_timeout)
+                    .timeout(config.request_timeout)
+                    .redirect(make_redirect_policy(allow_http_loopback, None))
+                    .build()
+                    .map_err(|e| HttpFetchError::ClientBuild(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             client,
+            fallback_client,
             config,
             parsed_url,
             parsed_fallback_urls,
@@ -373,6 +426,7 @@ impl HttpConditionalFetcher {
                 .fetch_single_url(
                     &candidate_url,
                     &redacted,
+                    is_primary,
                     send_conditional,
                     allow_gzip_magic,
                 )
@@ -441,15 +495,22 @@ impl HttpConditionalFetcher {
         &mut self,
         target_url: &Url,
         redacted_url: &str,
+        use_primary_client: bool,
         send_conditional: bool,
         allow_gzip_magic: bool,
     ) -> Result<SingleFetchResult, HttpFetchError> {
         let mut attempt: u32 = 0;
         let max_retries = self.config.max_retries;
+        let client = if use_primary_client {
+            self.client.clone()
+        } else {
+            self.fallback_client
+                .clone()
+                .unwrap_or_else(|| self.client.clone())
+        };
 
         loop {
-            let mut req = self
-                .client
+            let mut req = client
                 .get(target_url.clone())
                 .header(USER_AGENT, self.user_agent_header.clone())
                 .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
@@ -732,6 +793,96 @@ impl HttpGtfsFetcher {
             }
         }
     }
+}
+
+fn is_redirect_target_allowed(
+    target: &Url,
+    allow_http_loopback: bool,
+    same_origin: Option<&url::Origin>,
+) -> Result<(), &'static str> {
+    if !is_url_allowed(target, allow_http_loopback) {
+        return Err("redirect to insecure non-loopback HTTP URL rejected");
+    }
+    if let Some(origin) = same_origin
+        && target.origin() != *origin
+    {
+        return Err("cross-origin redirect rejected when mTLS client identity is configured");
+    }
+    Ok(())
+}
+
+fn make_redirect_policy(
+    allow_http_loopback: bool,
+    same_origin: Option<url::Origin>,
+) -> RedirectPolicy {
+    RedirectPolicy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error("too many redirects");
+        }
+        if let Err(reason) =
+            is_redirect_target_allowed(attempt.url(), allow_http_loopback, same_origin.as_ref())
+        {
+            return attempt.error(reason);
+        }
+        attempt.follow()
+    })
+}
+
+fn read_pem_bounded(path: &Path, label: &str) -> Result<Vec<u8>, HttpFetchError> {
+    if path.as_os_str().is_empty() {
+        return Err(HttpFetchError::InvalidConfig {
+            reason: format!("mTLS {label} path must not be empty"),
+        });
+    }
+    let file = File::open(path).map_err(|e| HttpFetchError::InvalidConfig {
+        reason: format!("failed to open mTLS {label} file {}: {e}", path.display()),
+    })?;
+    let mut buf = Vec::new();
+    let max_plus_one = (MAX_CLIENT_PEM_BYTES as u64).saturating_add(1);
+    file.take(max_plus_one)
+        .read_to_end(&mut buf)
+        .map_err(|e| HttpFetchError::InvalidConfig {
+            reason: format!("failed to read mTLS {label} file {}: {e}", path.display()),
+        })?;
+    if buf.len() > MAX_CLIENT_PEM_BYTES {
+        return Err(HttpFetchError::InvalidConfig {
+            reason: format!(
+                "mTLS {label} file {} exceeds maximum size of {MAX_CLIENT_PEM_BYTES} bytes",
+                path.display()
+            ),
+        });
+    }
+    if buf.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(HttpFetchError::InvalidConfig {
+            reason: format!("mTLS {label} file {} is empty", path.display()),
+        });
+    }
+    Ok(buf)
+}
+
+fn load_client_identity(cert_path: &Path, key_path: &Path) -> Result<Identity, HttpFetchError> {
+    let cert_bytes = read_pem_bounded(cert_path, "client cert")?;
+    let key_bytes = read_pem_bounded(key_path, "client key")?;
+
+    let mut pem_buf = Vec::with_capacity(
+        cert_bytes
+            .len()
+            .saturating_add(key_bytes.len())
+            .saturating_add(1),
+    );
+    pem_buf.extend_from_slice(&cert_bytes);
+    if !pem_buf.ends_with(b"\n") {
+        pem_buf.push(b'\n');
+    }
+    pem_buf.extend_from_slice(&key_bytes);
+
+    // Deliberately drop the raw reqwest error so PEM bytes can never leak into logs.
+    Identity::from_pem(&pem_buf).map_err(|_| {
+        HttpFetchError::ClientBuild(
+            "invalid mTLS client identity PEM (expected certificate and private key in PEM format)"
+                .to_string(),
+        )
+    })
 }
 
 fn validate_feed_url(raw_url: &str, allow_http_loopback: bool) -> Result<Url, HttpFetchError> {
@@ -1680,5 +1831,92 @@ mod tests {
         let err = gtfs.refresh().await.unwrap_err();
         assert!(matches!(err, HttpFetchError::InvalidZip { .. }));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mtls_rejects_missing_companion_cert_or_key() {
+        let mut cert_only = HttpFeedConfig::new("https://example.com/rt.pb", "rtr-test/1.0");
+        cert_only.client_cert_path = Some(PathBuf::from("/nonexistent/client.crt"));
+        let err = HttpConditionalFetcher::new(cert_only).unwrap_err();
+        assert!(matches!(err, HttpFetchError::InvalidConfig { .. }));
+        assert!(err.to_string().contains("client_key_path"), "got: {err}");
+
+        let mut key_only = HttpFeedConfig::new("https://example.com/rt.pb", "rtr-test/1.0");
+        key_only.client_key_path = Some(PathBuf::from("/nonexistent/client.key"));
+        let err = HttpConditionalFetcher::new(key_only).unwrap_err();
+        assert!(matches!(err, HttpFetchError::InvalidConfig { .. }));
+        assert!(err.to_string().contains("client_cert_path"), "got: {err}");
+    }
+
+    #[test]
+    fn mtls_rejects_invalid_empty_missing_and_oversize_pem_without_leaking_bytes() {
+        let dir = temp_test_dir("mtls-invalid");
+        let cert_path = dir.join("client.crt");
+        let key_path = dir.join("client.key");
+
+        // Missing files -> InvalidConfig
+        let cfg_missing = HttpFeedConfig::new("https://example.com/rt.pb", "rtr-test/1.0")
+            .with_client_identity(&cert_path, &key_path);
+        assert!(matches!(
+            HttpConditionalFetcher::new(cfg_missing).unwrap_err(),
+            HttpFetchError::InvalidConfig { .. }
+        ));
+
+        // Invalid PEM content -> ClientBuild without leaking canary bytes
+        let canary = "SENSITIVE_KEY_CANARY_MUST_NOT_APPEAR_IN_ERROR";
+        fs::write(&cert_path, "not a valid certificate\n").unwrap();
+        fs::write(&key_path, format!("corrupt material {canary}\n")).unwrap();
+        let cfg_bad = HttpFeedConfig::new("https://example.com/rt.pb", "rtr-test/1.0")
+            .with_client_identity(&cert_path, &key_path);
+        let err = HttpConditionalFetcher::new(cfg_bad).unwrap_err();
+        assert!(matches!(err, HttpFetchError::ClientBuild(_)));
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(canary),
+            "error message leaked PEM content: {msg}"
+        );
+
+        // Empty/whitespace file -> InvalidConfig
+        fs::write(&cert_path, "   \n\t\n").unwrap();
+        let cfg_empty = HttpFeedConfig::new("https://example.com/rt.pb", "rtr-test/1.0")
+            .with_client_identity(&cert_path, &key_path);
+        assert!(matches!(
+            HttpConditionalFetcher::new(cfg_empty).unwrap_err(),
+            HttpFetchError::InvalidConfig { .. }
+        ));
+
+        // Oversize file (> 1 MiB) -> InvalidConfig
+        let oversize = vec![b'A'; MAX_CLIENT_PEM_BYTES + 1];
+        fs::write(&cert_path, &oversize).unwrap();
+        let cfg_big = HttpFeedConfig::new("https://example.com/rt.pb", "rtr-test/1.0")
+            .with_client_identity(&cert_path, &key_path);
+        let err_big = HttpConditionalFetcher::new(cfg_big).unwrap_err();
+        assert!(matches!(err_big, HttpFetchError::InvalidConfig { .. }));
+        assert!(err_big.to_string().contains("exceeds maximum size"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mtls_redirect_policy_rejects_cross_origin_redirects() {
+        let primary = Url::parse("https://api.mobilithek.info/feed.pb").unwrap();
+        let origin = primary.origin();
+
+        // Same-origin redirect is permitted.
+        let same = Url::parse("https://api.mobilithek.info/v2/feed.pb").unwrap();
+        assert!(is_redirect_target_allowed(&same, true, Some(&origin)).is_ok());
+
+        // Different host, port, or scheme must be rejected when mTLS origin is pinned.
+        let diff_host = Url::parse("https://other.example/feed.pb").unwrap();
+        let diff_port = Url::parse("https://api.mobilithek.info:8443/feed.pb").unwrap();
+        let diff_scheme = Url::parse("http://api.mobilithek.info/feed.pb").unwrap();
+        assert!(is_redirect_target_allowed(&diff_host, true, Some(&origin)).is_err());
+        assert!(is_redirect_target_allowed(&diff_port, true, Some(&origin)).is_err());
+        assert!(is_redirect_target_allowed(&diff_scheme, true, Some(&origin)).is_err());
+
+        // Fallback client (same_origin = None) still allows cross-origin HTTPS,
+        // while rejecting insecure non-loopback HTTP.
+        assert!(is_redirect_target_allowed(&diff_host, true, None).is_ok());
+        assert!(is_redirect_target_allowed(&diff_scheme, true, None).is_err());
     }
 }

@@ -86,15 +86,38 @@ impl HttpRtSource {
     }
 
     /// Builds a source with primary URL and ordered failover fallback URLs.
+    #[cfg(test)]
     pub fn new_with_fallbacks(
         feed_id: impl Into<String>,
         url: impl Into<String>,
         fallback_urls: Vec<String>,
         etag_file: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::new_with_options(feed_id, url, fallback_urls, etag_file, None, None)
+    }
+
+    /// Builds a source with primary URL, ordered failover fallback URLs,
+    /// optional persistent `ETag`/`Last-Modified` state file, and optional
+    /// mTLS client certificate + private key paths (applied to primary only).
+    pub fn new_with_options(
+        feed_id: impl Into<String>,
+        url: impl Into<String>,
+        fallback_urls: Vec<String>,
+        etag_file: Option<PathBuf>,
+        client_cert: Option<PathBuf>,
+        client_key: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let mut config = HttpFeedConfig::new(url, DEFAULT_USER_AGENT);
         if !fallback_urls.is_empty() {
             config = config.with_fallback_urls(fallback_urls);
+        }
+        match (client_cert, client_key) {
+            (Some(cert), Some(key)) => {
+                config = config.with_client_identity(cert, key);
+            }
+            (Some(_), None) => return Err("rt_client_cert requires rt_client_key".to_string()),
+            (None, Some(_)) => return Err("rt_client_key requires rt_client_cert".to_string()),
+            (None, None) => {}
         }
         Self::with_config(feed_id, config, etag_file)
     }
