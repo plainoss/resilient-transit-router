@@ -68,6 +68,7 @@ inline size_t checked_add(size_t a, size_t b, const char* what) {
 }
 
 inline float fast_expf(float x) {
+  if (std::isnan(x)) return x;
   x = std::clamp(x, -87.0f, 88.0f);
   constexpr float kLog2e = 1.4426950408889634f;
   constexpr float kLn2Hi = 0.693359375f;
@@ -121,8 +122,8 @@ inline void vec_sincos(float* sv, float* cv, const float* ang, int nf) {
 #endif
 }
 
-inline void vec_add_inplace(float* dst, const float* src, int n) {
-  int i = 0;
+inline void vec_add_inplace(float* dst, const float* src, size_t n) {
+  size_t i = 0;
 #if RTRM_HAS_NEON
   for (; i + 4 <= n; i += 4) {
     vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
@@ -131,8 +132,8 @@ inline void vec_add_inplace(float* dst, const float* src, int n) {
   for (; i < n; ++i) dst[i] += src[i];
 }
 
-inline void vec_silu_inplace(float* x, int n) {
-  int i = 0;
+inline void vec_silu_inplace(float* x, size_t n) {
+  size_t i = 0;
 #if RTRM_HAS_NEON
   for (; i + 4 <= n; i += 4) {
     vst1q_f32(x + i, vfast_silu(vld1q_f32(x + i)));
@@ -141,8 +142,8 @@ inline void vec_silu_inplace(float* x, int n) {
   for (; i < n; ++i) x[i] = fast_silu(x[i]);
 }
 
-inline void vec_add_silu_inplace(float* dst, const float* src, int n) {
-  int i = 0;
+inline void vec_add_silu_inplace(float* dst, const float* src, size_t n) {
+  size_t i = 0;
 #if RTRM_HAS_NEON
   for (; i + 4 <= n; i += 4) {
     vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vfast_silu(vld1q_f32(src + i))));
@@ -151,8 +152,8 @@ inline void vec_add_silu_inplace(float* dst, const float* src, int n) {
   for (; i < n; ++i) dst[i] += fast_silu(src[i]);
 }
 
-inline void vec_silu_copy(float* dst, const float* src, int n) {
-  int i = 0;
+inline void vec_silu_copy(float* dst, const float* src, size_t n) {
+  size_t i = 0;
 #if RTRM_HAS_NEON
   for (; i + 4 <= n; i += 4) {
     vst1q_f32(dst + i, vfast_silu(vld1q_f32(src + i)));
@@ -161,8 +162,8 @@ inline void vec_silu_copy(float* dst, const float* src, int n) {
   for (; i < n; ++i) dst[i] = fast_silu(src[i]);
 }
 
-inline void vec_swiglu_inplace(float* gate, const float* up, int n) {
-  int i = 0;
+inline void vec_swiglu_inplace(float* gate, const float* up, size_t n) {
+  size_t i = 0;
 #if RTRM_HAS_NEON
   for (; i + 4 <= n; i += 4) {
     vst1q_f32(gate + i, vmulq_f32(vfast_silu(vld1q_f32(gate + i)), vld1q_f32(up + i)));
@@ -264,7 +265,16 @@ class ThreadPool {
       return;
     }
     int chunk = (total + nt - 1) / nt;
-    std::function<void(int, int, int)> wrapper = [&](int tid, int lo, int hi) { fn(tid, lo, hi); };
+    std::exception_ptr first_exc = nullptr;
+    std::mutex exc_mu;
+    std::function<void(int, int, int)> wrapper = [&](int tid, int lo, int hi) {
+      try {
+        fn(tid, lo, hi);
+      } catch (...) {
+        std::lock_guard<std::mutex> elk(exc_mu);
+        if (!first_exc) first_exc = std::current_exception();
+      }
+    };
     {
       std::lock_guard<std::mutex> lk(mu_);
       job_ = &wrapper;
@@ -286,7 +296,11 @@ class ThreadPool {
         }
       }
     }
-    job_ = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      job_ = nullptr;
+    }
+    if (first_exc) std::rethrow_exception(first_exc);
   }
 
  private:
@@ -380,8 +394,11 @@ void validate_spec(const rtrm_spec_c_t& s) {
   if (s.n_plr < 1 || s.n_plr > 64) throw std::runtime_error("invalid n_plr_freqs");
   if (s.n_moln < 1 || s.n_moln > 32) throw std::runtime_error("invalid n_moln_components");
   if (s.factor_dim < 1 || s.factor_dim > 256) throw std::runtime_error("invalid factor_dim");
-  if (s.n_cat_vocab < 1 || s.n_owner_vocab < 1 || s.n_tod_vocab < 1 || s.n_feeds < 1) {
-    throw std::runtime_error("invalid vocab/feed size");
+  if (s.n_cat_vocab < 1 || s.n_cat_vocab > 65536 ||
+      s.n_owner_vocab < 1 || s.n_owner_vocab > 65536 ||
+      s.n_tod_vocab < 1 || s.n_tod_vocab > 65536 ||
+      s.n_feeds < 1 || s.n_feeds > 65536) {
+    throw std::runtime_error("invalid vocab/feed size (expected 1..65536)");
   }
   if (s.use_prior != 0 && s.use_prior != 1) throw std::runtime_error("invalid use_prior flag");
   if (s.use_prior && (s.prior_dim < 1 || s.prior_dim > 1024)) {
@@ -538,6 +555,9 @@ Weights load_weights(const std::string& path) {
   r.read_floats(w.fac2_b, static_cast<size_t>(s.factor_dim), "fac2_b");
   std::vector<float> nuv;
   r.read_floats(nuv, 1, "raw_nu");
+  if (!std::isfinite(nuv[0])) {
+    throw std::runtime_error("invalid non-finite raw_nu in .rtrmbin");
+  }
   w.raw_nu = nuv[0];
   return w;
 }
@@ -583,6 +603,8 @@ struct Workspace {
   std::vector<float> csr_attr;
   std::vector<uint8_t> trip_seen;
   std::vector<ThreadSlab> slabs;
+  int plr_cached_n = -1;
+  int plr_cached_nt = -1;
 
   void ensure(const rtrm_spec_c_t& s, int N, int T, int S, int E, int n_threads, bool want_fp16) {
     const size_t d = static_cast<size_t>(s.d_model);
@@ -624,15 +646,16 @@ struct Workspace {
     if (trip_seen.size() < static_cast<size_t>(N)) {
       trip_seen.resize(static_cast<size_t>(N));
     }
-    const int half = static_cast<int>(dh / 2);
-    if (S > 0 && static_cast<int>(rope_cos.size()) != S * half) {
-      rope_cos.resize(static_cast<size_t>(S) * half);
-      rope_sin.resize(static_cast<size_t>(S) * half);
+    const size_t half = dh / 2;
+    const size_t rope_sz = checked_mul(static_cast<size_t>(S), half, "S*half");
+    if (T > 0 && S > 0 && rope_cos.size() != rope_sz) {
+      rope_cos.resize(rope_sz);
+      rope_sin.resize(rope_sz);
       for (int pos = 0; pos < S; ++pos) {
-        for (int k = 0; k < half; ++k) {
-          float ang = static_cast<float>(pos) * std::pow(10000.0f, -static_cast<float>(k) / half);
-          rope_cos[pos * half + k] = std::cos(ang);
-          rope_sin[pos * half + k] = std::sin(ang);
+        for (size_t k = 0; k < half; ++k) {
+          float ang = static_cast<float>(pos) * std::pow(10000.0f, -static_cast<float>(k) / static_cast<float>(half));
+          rope_cos[static_cast<size_t>(pos) * half + k] = std::cos(ang);
+          rope_sin[static_cast<size_t>(pos) * half + k] = std::sin(ang);
         }
       }
     }
@@ -735,11 +758,11 @@ int32_t rtrm_forward(rtrm_handle_t* handle, const rtrm_inputs_c_t* in, rtrm_outp
     const int n_ef = s.n_edge;
     const int half = dh / 2;
     const bool use_fp16 = (in->fp16_ecsr != 0) && (RTRM_HAS_FP16_NEON != 0);
-    // Only honor skip_plr_trig for single-tile benchmark runs where slab.plr holds all rows.
-    const bool skip_plr_trig = (in->skip_plr_trig != 0) && (N <= KTILE);
-
     auto& ws = handle->ws;
     auto& pool = handle->pool;
+    // Only honor skip_plr_trig when every slab was previously populated for the exact same (N, n_threads).
+    const bool skip_plr_trig = (in->skip_plr_trig != 0) && (N <= KTILE) &&
+                               (ws.plr_cached_n == N) && (ws.plr_cached_nt == pool.size());
     ws.ensure(s, N, T, S, E, pool.size(), use_fp16);
 
     // Validate trip indices and detect whether trips are node-disjoint (safe for parallel write).
@@ -826,17 +849,21 @@ int32_t rtrm_forward(rtrm_handle_t* handle, const rtrm_inputs_c_t* in, rtrm_outp
         }
         linear_nt(sl.enc_in.data(), w.stem_mlp0_w.data(), sl.h_tmp.data(), m, d, enc_d, w.stem_mlp0_b.data());
         layer_norm_range(sl.h_tmp.data(), w.stem_ln_w.data(), w.stem_ln_b.data(), sl.h_n.data(), m, d);
-        vec_silu_inplace(sl.h_n.data(), m * d);
+        vec_silu_inplace(sl.h_n.data(), static_cast<size_t>(m) * static_cast<size_t>(d));
         float* hdst = ws.h.data() + static_cast<size_t>(base) * d;
         linear_nt(sl.h_n.data(), w.stem_mlp3_w.data(), hdst, m, d, d, w.stem_mlp3_b.data());
         if (s.use_prior) {
           linear_nt(in->prior_vec + static_cast<size_t>(base) * s.prior_dim, w.prior0_w.data(),
                     sl.h_tmp.data(), m, d, s.prior_dim, w.prior0_b.data());
           layer_norm_range(sl.h_tmp.data(), w.prior_ln_w.data(), w.prior_ln_b.data(), sl.prior_h.data(), m, d);
-          vec_add_silu_inplace(hdst, sl.prior_h.data(), m * d);
+          vec_add_silu_inplace(hdst, sl.prior_h.data(), static_cast<size_t>(m) * static_cast<size_t>(d));
         }
       }
     });
+    if (!skip_plr_trig) {
+      ws.plr_cached_n = (N <= KTILE) ? N : -1;
+      ws.plr_cached_nt = pool.size();
+    }
 
     const float ta_scale = 1.0f / std::sqrt(static_cast<float>(dh));
 #if RTRM_HAS_NEON
@@ -977,7 +1004,7 @@ int32_t rtrm_forward(rtrm_handle_t* handle, const rtrm_inputs_c_t* in, rtrm_outp
           for (int t = 0; t < T; ++t) {
             for (int p = 0; p < S; ++p) {
               float tv = in->trip_valid[static_cast<size_t>(t) * S + p];
-              if (tv <= 0.0f) continue;
+              if (!(tv > 0.0f)) continue;
               int64_t ni = in->trip_node_idx[static_cast<size_t>(t) * S + p];
               float* hr = ws.h.data() + static_cast<size_t>(ni) * d;
               const float* pr = ws.ta_proj.data() + (static_cast<size_t>(t) * S + p) * d;
@@ -998,8 +1025,8 @@ int32_t rtrm_forward(rtrm_handle_t* handle, const rtrm_inputs_c_t* in, rtrm_outp
 #if RTRM_HAS_FP16_NEON
           if (use_fp16) {
             __fp16* d16 = ws.eg_qkv_f16.data() + static_cast<size_t>(lo) * 3 * d;
-            int total = m * 3 * d;
-            int i = 0;
+            size_t total = static_cast<size_t>(m) * 3 * static_cast<size_t>(d);
+            size_t i = 0;
             for (; i + 4 <= total; i += 4) vst1_f16(d16 + i, vcvt_f16_f32(vld1q_f32(dst_qkv + i)));
             for (; i < total; ++i) d16[i] = static_cast<__fp16>(dst_qkv[i]);
           }
@@ -1165,7 +1192,8 @@ int32_t rtrm_forward(rtrm_handle_t* handle, const rtrm_inputs_c_t* in, rtrm_outp
           linear_nt(ws.eg_msg.data() + static_cast<size_t>(lo) * d, b.eg_o_w.data(),
                     ws.eg_out.data() + static_cast<size_t>(lo) * d, m, d, d, nullptr);
           vec_add_inplace(ws.h.data() + static_cast<size_t>(lo) * d,
-                          ws.eg_out.data() + static_cast<size_t>(lo) * d, m * d);
+                          ws.eg_out.data() + static_cast<size_t>(lo) * d,
+                          static_cast<size_t>(m) * static_cast<size_t>(d));
         });
       }
 
@@ -1183,7 +1211,7 @@ int32_t rtrm_forward(rtrm_handle_t* handle, const rtrm_inputs_c_t* in, rtrm_outp
           }
           cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, m, d, ff, 1.0f,
                       sl.gu.data(), 2 * ff, b.ffn_down_w.data(), ff, 0.0f, sl.ff_out.data(), d);
-          vec_add_inplace(hdst, sl.ff_out.data(), m * d);
+          vec_add_inplace(hdst, sl.ff_out.data(), static_cast<size_t>(m) * static_cast<size_t>(d));
         }
       });
     }
@@ -1218,10 +1246,10 @@ int32_t rtrm_forward(rtrm_handle_t* handle, const rtrm_inputs_c_t* in, rtrm_outp
           }
         }
         linear_nt(sl.h_n.data(), w.delay_w.data(), sl.dz.data(), m, d, d, w.delay_b.data());
-        vec_silu_inplace(sl.dz.data(), m * d);
+        vec_silu_inplace(sl.dz.data(), static_cast<size_t>(m) * static_cast<size_t>(d));
         linear_nt(sl.dz.data(), w.moln_w.data(), sl.mr.data(), m, 1 + 3 * mm, d, w.moln_b.data());
         linear_nt(sl.h_n.data(), w.fac0_w.data(), sl.fz.data(), m, d, d, w.fac0_b.data());
-        vec_silu_inplace(sl.fz.data(), m * d);
+        vec_silu_inplace(sl.fz.data(), static_cast<size_t>(m) * static_cast<size_t>(d));
         linear_nt(sl.fz.data(), w.fac2_w.data(), sl.fr.data(), m, s.factor_dim, d, w.fac2_b.data());
 
         for (int r = 0; r < m; ++r) {

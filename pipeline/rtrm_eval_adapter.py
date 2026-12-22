@@ -130,6 +130,10 @@ class RtrmSpec:
             )
         if self.backend == "native_cpu" and self.rtrmbin_path is None:
             raise ValueError("backend='native_cpu' requires rtrmbin_path")
+        if self.backend == "native_cpu" and self.agg_mode != "scatter_max":
+            raise ValueError(
+                f"backend='native_cpu' only supports agg_mode='scatter_max', got {self.agg_mode!r}"
+            )
         if int(self.chunk_size) < 1:
             raise ValueError(f"chunk_size must be >= 1, got {self.chunk_size}")
         self.chunk_size = int(self.chunk_size)
@@ -1203,7 +1207,7 @@ class RtrmModelEngine:
     def load(self) -> str:
         if self._loaded:
             return self.active_tier
-        if not self.spec.onnx_path.exists():
+        if self.spec.backend != "native_cpu" and not self.spec.onnx_path.exists():
             raise FileNotFoundError(f".rtrm ONNX artifact not found: {self.spec.onnx_path}")
 
         scaler_p = self.spec.scaler_path
@@ -1267,6 +1271,7 @@ class RtrmModelEngine:
             self._native_engine.close()
             self._native_engine = None
         self._cancel_override = None
+        self._loaded = False
 
     def _build_feed(
         self,
@@ -1360,8 +1365,10 @@ class RtrmModelEngine:
         chunk_stats: dict[str, int] = {}
         if self.spec.backend == "native_cpu":
             assert self._native_engine is not None
-            if self.spec.agg_mode == "padded_reducemax":
-                raise ValueError("native_cpu backend requires COO inputs (agg_mode='scatter_max' or 'softcap_add')")
+            if self.spec.agg_mode != "scatter_max":
+                raise ValueError(
+                    f"native_cpu backend only supports agg_mode='scatter_max', got {self.spec.agg_mode!r}"
+                )
             x_num_al, x_mask_al = align_features_to_onnx(
                 feed["x_num"],
                 feed["x_mask"],

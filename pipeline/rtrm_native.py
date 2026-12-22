@@ -183,8 +183,14 @@ class NativeRtrmEngine:
         floor_bias = np.ascontiguousarray(feed["floor_bias_indicator"], dtype=np.float32)
 
         n = int(x_num.shape[0])
-        t = int(trip_node_idx.shape[0]) if trip_node_idx.ndim == 2 else 0
-        s_len = int(trip_node_idx.shape[1]) if trip_node_idx.ndim == 2 else 0
+        if trip_node_idx.ndim != 2:
+            raise ValueError(f"trip_node_idx must be 2D [T, S], got shape {trip_node_idx.shape}")
+        t = int(trip_node_idx.shape[0])
+        s_len = int(trip_node_idx.shape[1])
+        if edge_src.ndim != 1 or edge_dst.ndim != 1 or edge_type.ndim != 1:
+            raise ValueError(
+                f"edge_src/edge_dst/edge_type must be 1D, got {edge_src.shape}, {edge_dst.shape}, {edge_type.shape}"
+            )
         e = int(edge_src.shape[0])
 
         if x_num.ndim != 2 or x_num.shape[1] != self.spec.n_num:
@@ -199,8 +205,10 @@ class NativeRtrmEngine:
             raise ValueError("edge_src/edge_dst/edge_type length mismatch")
         if e > 0 and (edge_attr.ndim != 2 or edge_attr.shape[0] != e or edge_attr.shape[1] != self.spec.n_edge):
             raise ValueError(f"edge_attr shape {edge_attr.shape} incompatible with expected [{e}, {self.spec.n_edge}]")
-        if feed_id.shape[0] != n or floor_bias.shape[0] != n:
-            raise ValueError("feed_id/floor_bias_indicator length mismatch")
+        if feed_id.ndim != 1 or floor_bias.ndim != 1 or feed_id.shape[0] != n or floor_bias.shape[0] != n:
+            raise ValueError(
+                f"feed_id/floor_bias_indicator must be 1D length {n}, got {feed_id.shape}, {floor_bias.shape}"
+            )
 
         prior_vec = None
         if self.spec.use_prior:

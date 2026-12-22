@@ -194,6 +194,15 @@ def test_rtrm_spec_backend_manifest_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="backend"):
         RtrmSpec(label="bad", onnx_path=tmp_path / "m.onnx", backend="vulkan")
 
+    with pytest.raises(ValueError, match="scatter_max"):
+        RtrmSpec(
+            label="bad_agg",
+            onnx_path=tmp_path / "m.onnx",
+            backend="native_cpu",
+            rtrmbin_path=tmp_path / "m.rtrmbin",
+            agg_mode="softcap_add",
+        )
+
     (tmp_path / "m.rtrmbin").write_bytes(b"placeholder")
     mf = tmp_path / "manifest.json"
     mf.write_text(

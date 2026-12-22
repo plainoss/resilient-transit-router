@@ -5,11 +5,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
 
 namespace {
+
+std::string temp_file(const char* name) {
+  return (std::filesystem::temp_directory_path() / name).string();
+}
 
 void check(bool cond, const char* msg) {
   if (!cond) {
@@ -57,7 +62,7 @@ void write_zero_model(const std::string& path, int use_prior, int n_layers, int 
 }
 
 void run_test_case(const char* name, int use_prior, bool overlapping_trips, int n_threads) {
-  const std::string path = "/tmp/test_rtrm_cpu_model.rtrmbin";
+  const std::string path = temp_file("test_rtrm_cpu_model.rtrmbin");
   // d_model=8, n_heads=2 -> d_head=4, half=2 (exercises scalar tails!)
   write_zero_model(path, use_prior, 2, 8, 2);
   rtrm_handle_t* h = rtrm_load(path.c_str(), n_threads);
@@ -135,13 +140,14 @@ void run_test_case(const char* name, int use_prior, bool overlapping_trips, int 
 
 int main() {
   // Reject bad/truncated files cleanly.
+  const std::string bad_path = temp_file("bad_rtrm.bin");
   {
-    std::ofstream bad("/tmp/bad_rtrm.bin", std::ios::binary);
+    std::ofstream bad(bad_path, std::ios::binary);
     bad << "not a valid model";
   }
-  check(rtrm_load("/tmp/bad_rtrm.bin", 2) == nullptr, "must reject truncated model");
+  check(rtrm_load(bad_path.c_str(), 2) == nullptr, "must reject truncated model");
   check(std::strlen(rtrm_last_error()) > 0, "rtrm_last_error must be populated");
-  std::remove("/tmp/bad_rtrm.bin");
+  std::remove(bad_path.c_str());
   check(rtrm_load("", 2) == nullptr, "must reject empty path");
 
   run_test_case("no_prior_disjoint_t1", 0, false, 1);
@@ -149,7 +155,7 @@ int main() {
   run_test_case("with_prior_overlapping_t4", 1, true, 4);
 
   // Determinism check: t=1 vs t=4 on overlapping trips + prior must match bit-close.
-  const std::string p = "/tmp/test_rtrm_det.rtrmbin";
+  const std::string p = temp_file("test_rtrm_det.rtrmbin");
   write_zero_model(p, 1, 2, 16, 4);
   rtrm_handle_t* h1 = rtrm_load(p.c_str(), 1);
   rtrm_handle_t* h4 = rtrm_load(p.c_str(), 4);
