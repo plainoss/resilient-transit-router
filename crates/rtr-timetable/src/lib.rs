@@ -1,8 +1,33 @@
 #![forbid(unsafe_code)]
-//! Immutable timetable, `RtOverlay`, stable epoch-versioned stop cliques,
-//! explicit inter-level edges, `TransferPolicy`, block/split-join metadata,
-//! station search, and optional signed wire delta codec (`feature = "wire"`).
+//! Immutable timetable, [`RtOverlay`], stable epoch-versioned stop cliques,
+//! explicit inter-level edges, [`TransferPolicy`], block/split-join metadata,
+//! station search, and optional compact wire delta codec (`feature = "wire"`).
 //!
-//! Stage 1 scaffold — full implementation lands in Stage 2.
+//! # Immutable-load contract
+//!
+//! `rtr-timetable` loads timetables into **owned** safe-Rust memory (`Vec`s
+//! indexed by dense `u32` newtypes). `memmap2` is intentionally not used:
+//! owned loads eliminate any possibility of UB from truncated/mutated files
+//! and keep `rtr-timetable` 100% `#![forbid(unsafe_code)]`. Real-time updates
+//! live in a separate [`RtOverlay`] so callers swap `Arc<RtOverlay>` per tick
+//! without duplicating the `Arc<Timetable>`.
+
+pub mod builder;
+pub mod idx;
+pub mod model;
+pub mod rt_overlay;
+pub mod timetable;
 
 pub use rtr_core;
+
+pub use builder::{
+    RawCoupling, RawInterLevelEdge, RawLine, RawStop, RawTransfer, RawTrip, TimetableBuilder,
+    TimetableError, haversine_m,
+};
+pub use idx::{BlockIdx, ClusterIdx, FeedIdx, LineIdx, RouteIdx, StopIdx, TripIdx, TzIdx};
+pub use model::{
+    Block, Cluster, Coupling, CouplingKind, FeedInfo, Footpath, FootpathKind, InterLevelEdge, Line,
+    LocationKind, Route, Stop, StopTime, TransferPolicy, Trip,
+};
+pub use rt_overlay::{AddedTrip, AddedTripSignature, FeedRtMeta, RtOverlay, StopEventRt, TripRt};
+pub use timetable::{BuildReport, RouteStop, Timetable};

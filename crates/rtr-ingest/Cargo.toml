@@ -11,11 +11,20 @@ workspace = true
 
 [features]
 default = ["gtfs"]
-gtfs = []
+gtfs = ["dep:csv", "dep:zip", "dep:prost"]
 # NeTEx / SIRI / VDV-454 / Darwin / IRIS parsers (control/monolith + Stage 6).
 eu-xml = []
-# Commercial-gated DB OpenBoards poller emitting GatedPayload<T> only.
+# Commercial-gated DB OpenBoards poller emitting GatedPayload<T> only (Stage 6).
 openboards = []
 
 [dependencies]
 rtr-core.workspace = true
+rtr-timetable.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+csv = { version = "1.4", optional = true }
+zip = { version = "2.6", default-features = false, features = ["deflate"], optional = true }
+prost = { version = "0.13", default-features = false, features = ["std", "prost-derive"], optional = true }

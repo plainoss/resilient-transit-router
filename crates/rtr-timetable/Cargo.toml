@@ -11,8 +11,12 @@ workspace = true
 
 [features]
 default = []
-# Compact signed snapshot delta codec (replaces legacy rtrp-wire) for edge workers.
+# Compact snapshot delta codec (replaces legacy rtrp-wire) for edge workers,
+# with legacy RTRP v1 read support.
 wire = []
 
 [dependencies]
 rtr-core.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+serde.workspace = true
+thiserror.workspace = true

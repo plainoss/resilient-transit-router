@@ -1,0 +1,1238 @@
+//! Error type, station clustering, transitive footpath closure, and
+//! [`TimetableBuilder`] turning raw multi-feed records into an immutable
+//! [`Timetable`].
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use chrono::NaiveDate;
+use rtr_core::{
+    AgencyId, ClusterEpoch, ClusterId, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId,
+    SchedEpoch, StopId, TripId, TzId,
+};
+use thiserror::Error;
+
+use crate::idx::{BlockIdx, ClusterIdx, FeedIdx, LineIdx, RouteIdx, StopIdx, TripIdx, TzIdx};
+use crate::model::{
+    Block, Cluster, Coupling, CouplingKind, FeedInfo, Footpath, FootpathKind, InterLevelEdge, Line,
+    LocationKind, Route, Stop, StopTime, TransferPolicy, Trip,
+};
+use crate::timetable::{BuildReport, RouteStop, Timetable};
+
+/// Errors produced when building a [`Timetable`].
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum TimetableError {
+    #[error("no feeds provided")]
+    NoFeeds,
+
+    #[error("index overflow for {0} (exceeds u32::MAX)")]
+    IndexOverflow(&'static str),
+
+    #[error("invalid transfer policy: {0}")]
+    InvalidPolicy(String),
+
+    #[error("unknown reference: {0}")]
+    UnknownRef(String),
+}
+
+/// Great-circle distance in metres between two WGS84 coordinates (haversine).
+pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const EARTH_RADIUS_M: f64 = 6_371_000.0;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let la1 = lat1.to_radians();
+    let la2 = lat2.to_radians();
+    let sin_dlat = (dlat * 0.5).sin();
+    let sin_dlon = (dlon * 0.5).sin();
+    let a = (sin_dlat * sin_dlat + la1.cos() * la2.cos() * sin_dlon * sin_dlon).clamp(0.0, 1.0);
+    2.0 * EARTH_RADIUS_M * a.sqrt().atan2((1.0 - a).clamp(0.0, 1.0).sqrt())
+}
+
+/// Raw stop record fed into [`TimetableBuilder`].
+#[derive(Debug, Clone)]
+pub struct RawStop {
+    pub feed: FeedIdx,
+    pub id: StopId,
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub kind: LocationKind,
+    pub parent_id: Option<StopId>,
+    pub tz: TzId,
+    pub level: LevelTag,
+    pub platform_code: Option<String>,
+    pub global_ref: Option<String>,
+}
+
+/// Raw line (`routes.txt`) record fed into [`TimetableBuilder`].
+#[derive(Debug, Clone)]
+pub struct RawLine {
+    pub feed: FeedIdx,
+    pub id: RouteId,
+    pub agency: Option<AgencyId>,
+    pub operator_uid: Option<OperatorUid>,
+    pub short_name: String,
+    pub long_name: String,
+    pub route_type: u16,
+    pub service_class: String,
+    pub is_long_distance: bool,
+}
+
+/// Raw dated trip record fed into [`TimetableBuilder`].
+#[derive(Debug, Clone)]
+pub struct RawTrip {
+    pub feed: FeedIdx,
+    pub line_key: u32,
+    pub id: TripId,
+    pub service_date: NaiveDate,
+    pub short_name: String,
+    pub headsign: String,
+    pub direction_id: Option<u8>,
+    pub block_id: Option<String>,
+    /// Stop indices (keys returned by [`TimetableBuilder::add_stop`]) and their
+    /// scheduled UTC stop events.
+    pub stop_times: Vec<(u32, StopTime)>,
+}
+
+/// Raw explicit vertical inter-level edge fed into [`TimetableBuilder`].
+#[derive(Debug, Clone, Copy)]
+pub struct RawInterLevelEdge {
+    pub from: u32,
+    pub to: u32,
+    pub walk_sec: u32,
+    pub step_free: bool,
+}
+
+/// Raw GTFS `transfers.txt` (type 2) edge fed into [`TimetableBuilder`].
+#[derive(Debug, Clone, Copy)]
+pub struct RawTransfer {
+    pub from: u32,
+    pub to: u32,
+    pub min_transfer_sec: u32,
+}
+
+/// Raw wing-train split/join coupling fed into [`TimetableBuilder`].
+#[derive(Debug, Clone)]
+pub struct RawCoupling {
+    pub kind: CouplingKind,
+    pub at_stop: u32,
+    pub trip_a: TripId,
+    pub trip_b: TripId,
+    pub service_date: NaiveDate,
+}
+
+/// Builder assembling an immutable [`Timetable`] from raw multi-feed records.
+#[derive(Debug, Clone)]
+pub struct TimetableBuilder {
+    cluster_epoch: ClusterEpoch,
+    policy: TransferPolicy,
+    feeds: Vec<FeedInfo>,
+    tz_ids: Vec<TzId>,
+    tz_map: HashMap<TzId, TzIdx>,
+    stops: Vec<RawStop>,
+    stop_key_by_id: HashMap<StopId, u32>,
+    lines: Vec<RawLine>,
+    trips: Vec<RawTrip>,
+    inter_level: Vec<RawInterLevelEdge>,
+    transfers: Vec<RawTransfer>,
+    couplings: Vec<RawCoupling>,
+    cluster_override_anchors: HashMap<StopId, u32>,
+    report: BuildReport,
+}
+
+impl TimetableBuilder {
+    pub fn new(cluster_epoch: ClusterEpoch, policy: TransferPolicy) -> Self {
+        Self {
+            cluster_epoch,
+            policy,
+            feeds: Vec::new(),
+            tz_ids: Vec::new(),
+            tz_map: HashMap::new(),
+            stops: Vec::new(),
+            stop_key_by_id: HashMap::new(),
+            lines: Vec::new(),
+            trips: Vec::new(),
+            inter_level: Vec::new(),
+            transfers: Vec::new(),
+            couplings: Vec::new(),
+            cluster_override_anchors: HashMap::new(),
+            report: BuildReport::default(),
+        }
+    }
+
+    pub fn add_feed(
+        &mut self,
+        id: FeedId,
+        license: OpenLicense,
+        version: Option<String>,
+        content_sha256: String,
+    ) -> Result<FeedIdx, TimetableError> {
+        let idx =
+            FeedIdx::from_usize(self.feeds.len()).ok_or(TimetableError::IndexOverflow("feeds"))?;
+        self.feeds.push(FeedInfo {
+            id,
+            license,
+            version,
+            content_sha256,
+        });
+        Ok(idx)
+    }
+
+    fn intern_tz(&mut self, tz: TzId) -> Result<TzIdx, TimetableError> {
+        if let Some(&idx) = self.tz_map.get(&tz) {
+            return Ok(idx);
+        }
+        let idx =
+            TzIdx::from_usize(self.tz_ids.len()).ok_or(TimetableError::IndexOverflow("tz_ids"))?;
+        self.tz_ids.push(tz.clone());
+        self.tz_map.insert(tz, idx);
+        Ok(idx)
+    }
+
+    /// Adds a stop, deduplicating identical `StopId`s across feeds (gtfs.de
+    /// feeds share one stop_id namespace). Returns the builder's stop key.
+    pub fn add_stop(&mut self, stop: RawStop) -> Result<u32, TimetableError> {
+        if let Some(&existing) = self.stop_key_by_id.get(&stop.id) {
+            self.report.stops_deduplicated_cross_feed =
+                self.report.stops_deduplicated_cross_feed.saturating_add(1);
+            return Ok(existing);
+        }
+        let key =
+            u32::try_from(self.stops.len()).map_err(|_| TimetableError::IndexOverflow("stops"))?;
+        self.stop_key_by_id.insert(stop.id.clone(), key);
+        self.stops.push(stop);
+        Ok(key)
+    }
+
+    pub fn add_line(&mut self, line: RawLine) -> Result<u32, TimetableError> {
+        let key =
+            u32::try_from(self.lines.len()).map_err(|_| TimetableError::IndexOverflow("lines"))?;
+        self.lines.push(line);
+        Ok(key)
+    }
+
+    pub fn add_trip(&mut self, trip: RawTrip) {
+        self.report.trips_in = self.report.trips_in.saturating_add(1);
+        self.trips.push(trip);
+    }
+
+    pub fn add_inter_level_edge(&mut self, edge: RawInterLevelEdge) {
+        self.inter_level.push(edge);
+    }
+
+    pub fn add_transfer(&mut self, transfer: RawTransfer) {
+        self.transfers.push(transfer);
+    }
+
+    pub fn add_coupling(&mut self, coupling: RawCoupling) {
+        self.couplings.push(coupling);
+    }
+
+    /// Sets a per-cluster minimum change time override keyed by anchor stop id.
+    pub fn set_cluster_override_sec(&mut self, anchor_stop_id: StopId, min_change_sec: u32) {
+        self.cluster_override_anchors
+            .insert(anchor_stop_id, min_change_sec);
+    }
+
+    pub fn find_stop_key(&self, id: &StopId) -> Option<u32> {
+        self.stop_key_by_id.get(id).copied()
+    }
+
+    /// Builds the immutable [`Timetable`].
+    pub fn build(mut self) -> Result<Timetable, TimetableError> {
+        if self.feeds.is_empty() {
+            return Err(TimetableError::NoFeeds);
+        }
+        if !self.policy.clique_radius_m.is_finite() || self.policy.clique_radius_m < 0.0 {
+            return Err(TimetableError::InvalidPolicy(
+                "clique_radius_m must be finite and >= 0".to_string(),
+            ));
+        }
+        if !self.policy.walk_speed_mps.is_finite() || self.policy.walk_speed_mps <= 0.0 {
+            return Err(TimetableError::InvalidPolicy(
+                "walk_speed_mps must be finite and > 0".to_string(),
+            ));
+        }
+
+        // 1. Intern timezones and finalize stop structs with parent indices.
+        let n_stops = self.stops.len();
+        let mut stops: Vec<Stop> = Vec::with_capacity(n_stops);
+        let mut stop_by_id: HashMap<StopId, StopIdx> = HashMap::with_capacity(n_stops);
+
+        for (i, rs) in self.stops.iter().enumerate() {
+            let sidx = StopIdx::from_usize(i).ok_or(TimetableError::IndexOverflow("stops"))?;
+            stop_by_id.insert(rs.id.clone(), sidx);
+        }
+
+        let raw_stops = std::mem::take(&mut self.stops);
+        for rs in raw_stops {
+            let tz = self.intern_tz(rs.tz)?;
+            let parent = rs
+                .parent_id
+                .as_ref()
+                .and_then(|pid| stop_by_id.get(pid).copied());
+            stops.push(Stop {
+                id: rs.id,
+                name: rs.name,
+                lat: rs.lat,
+                lon: rs.lon,
+                kind: rs.kind,
+                parent,
+                feed: rs.feed,
+                tz,
+                level: rs.level,
+                cluster: ClusterIdx(0),
+                platform_code: rs.platform_code,
+                global_ref: rs.global_ref,
+            });
+        }
+
+        // 2. Build stable epoch-versioned stop clusters (<= clique_radius_m, cross-feed).
+        let (clusters, cluster_by_id) =
+            build_clusters(&mut stops, self.cluster_epoch, self.policy.clique_radius_m)?;
+
+        // Map cluster overrides from anchor StopId -> ClusterIdx.
+        let mut cluster_overrides: Vec<(ClusterIdx, u32)> = self
+            .cluster_override_anchors
+            .iter()
+            .filter_map(|(anchor_id, &sec)| {
+                let cid = ClusterId::new(self.cluster_epoch, anchor_id.clone());
+                cluster_by_id.get(&cid).copied().map(|cidx| (cidx, sec))
+            })
+            .collect();
+        cluster_overrides.sort_by_key(|(c, _)| *c);
+        self.policy.cluster_overrides = cluster_overrides;
+
+        // 3. Finalize lines, resolving cross-feed RouteId collisions cleanly.
+        let mut lines: Vec<Line> = Vec::with_capacity(self.lines.len());
+        let mut line_by_id: HashMap<RouteId, LineIdx> = HashMap::with_capacity(self.lines.len());
+        let mut seen_line_ids: HashSet<RouteId> = HashSet::with_capacity(self.lines.len());
+
+        for (i, rl) in self.lines.into_iter().enumerate() {
+            let lidx = LineIdx::from_usize(i).ok_or(TimetableError::IndexOverflow("lines"))?;
+            let unique_id = if seen_line_ids.insert(rl.id.clone()) {
+                rl.id.clone()
+            } else {
+                self.report.lines_namespaced_on_conflict =
+                    self.report.lines_namespaced_on_conflict.saturating_add(1);
+                let feed_name = self
+                    .feeds
+                    .get(rl.feed.idx())
+                    .map(|f| f.id.as_str())
+                    .unwrap_or("feed");
+                let ns = RouteId::new(format!("{feed_name}:{}", rl.id))
+                    .unwrap_or_else(|_| rl.id.clone());
+                seen_line_ids.insert(ns.clone());
+                ns
+            };
+            line_by_id.insert(unique_id.clone(), lidx);
+            lines.push(Line {
+                id: unique_id,
+                gtfs_id: rl.id,
+                feed: rl.feed,
+                agency: rl.agency,
+                operator_uid: rl.operator_uid,
+                short_name: rl.short_name,
+                long_name: rl.long_name,
+                route_type: rl.route_type,
+                service_class: rl.service_class,
+                is_long_distance: rl.is_long_distance,
+            });
+        }
+
+        // 4. Filter/validate trips and group into FIFO RAPTOR routes.
+        let mut valid_trips: Vec<(RawTrip, Vec<StopIdx>, Vec<StopTime>)> = Vec::new();
+        let mut service_dates_set: BTreeSet<NaiveDate> = BTreeSet::new();
+
+        for mut rt in self.trips {
+            if rt.stop_times.len() < 2 {
+                self.report.trips_rejected_too_short =
+                    self.report.trips_rejected_too_short.saturating_add(1);
+                continue;
+            }
+            rt.stop_times.sort_by_key(|(_, st)| st.seq);
+            let mut prev_arr = SchedEpoch::from_utc(i64::MIN);
+            let mut monotonic = true;
+            let mut pat: Vec<StopIdx> = Vec::with_capacity(rt.stop_times.len());
+            let mut times: Vec<StopTime> = Vec::with_capacity(rt.stop_times.len());
+            for (skey, st) in &rt.stop_times {
+                if st.arr < prev_arr || st.dep < st.arr || (*skey as usize) >= n_stops {
+                    monotonic = false;
+                    break;
+                }
+                prev_arr = st.dep;
+                pat.push(StopIdx(*skey));
+                times.push(*st);
+            }
+            if !monotonic {
+                self.report.trips_rejected_non_monotonic =
+                    self.report.trips_rejected_non_monotonic.saturating_add(1);
+                continue;
+            }
+            service_dates_set.insert(rt.service_date);
+            self.report.trips_kept = self.report.trips_kept.saturating_add(1);
+            valid_trips.push((rt, pat, times));
+        }
+
+        // Group by (line_key, stop pattern), then split any overtaking trips into FIFO routes.
+        let mut pattern_groups: HashMap<(u32, Vec<StopIdx>), Vec<usize>> = HashMap::new();
+        for (idx, (rt, pat, _)) in valid_trips.iter().enumerate() {
+            pattern_groups
+                .entry((rt.line_key, pat.clone()))
+                .or_default()
+                .push(idx);
+        }
+        let mut group_keys: Vec<(u32, Vec<StopIdx>)> = pattern_groups.keys().cloned().collect();
+        group_keys.sort();
+
+        let mut routes: Vec<Route> = Vec::new();
+        let mut trips: Vec<Trip> = Vec::with_capacity(valid_trips.len());
+        let mut stop_times: Vec<StopTime> = Vec::new();
+        let mut trips_by_id: HashMap<TripId, Vec<TripIdx>> = HashMap::new();
+        let mut seen_trip_id_date: HashSet<(TripId, NaiveDate)> = HashSet::new();
+        let mut block_map: HashMap<(FeedIdx, String, NaiveDate), Vec<TripIdx>> = HashMap::new();
+
+        for gkey in group_keys {
+            let Some(mut members) = pattern_groups.remove(&gkey) else {
+                continue;
+            };
+            members.sort_by_key(|&i| {
+                valid_trips
+                    .get(i)
+                    .and_then(|(_, _, st)| st.first())
+                    .map_or(i64::MAX, |s| s.dep.get())
+            });
+
+            // Partition into FIFO buckets: a trip enters the first bucket whose
+            // last trip has arr <= candidate.arr and dep <= candidate.dep at every stop.
+            let mut buckets: Vec<Vec<usize>> = Vec::new();
+            for m in members {
+                let Some((_, _, cand_times)) = valid_trips.get(m) else {
+                    continue;
+                };
+                let mut placed = false;
+                for bucket in &mut buckets {
+                    if let Some(&last_m) = bucket.last()
+                        && let Some((_, _, last_times)) = valid_trips.get(last_m)
+                    {
+                        let fifo = last_times
+                            .iter()
+                            .zip(cand_times.iter())
+                            .all(|(a, b)| a.arr <= b.arr && a.dep <= b.dep);
+                        if fifo {
+                            bucket.push(m);
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if !placed {
+                    if !buckets.is_empty() {
+                        self.report.fifo_route_splits =
+                            self.report.fifo_route_splits.saturating_add(1);
+                    }
+                    buckets.push(vec![m]);
+                }
+            }
+
+            let line_idx = LineIdx(gkey.0);
+            let pat = gkey.1;
+            for bucket in buckets {
+                let ridx = RouteIdx::from_usize(routes.len())
+                    .ok_or(TimetableError::IndexOverflow("routes"))?;
+                let first_trip = TripIdx::from_usize(trips.len())
+                    .ok_or(TimetableError::IndexOverflow("trips"))?;
+                let st_offset = stop_times.len();
+                let n_trips = u32::try_from(bucket.len())
+                    .map_err(|_| TimetableError::IndexOverflow("route.n_trips"))?;
+
+                for m in bucket {
+                    let Some((rt, _, times)) = valid_trips.get(m) else {
+                        continue;
+                    };
+                    let tidx = TripIdx::from_usize(trips.len())
+                        .ok_or(TimetableError::IndexOverflow("trips"))?;
+                    let unique_id = if seen_trip_id_date.insert((rt.id.clone(), rt.service_date)) {
+                        rt.id.clone()
+                    } else {
+                        self.report.trips_namespaced_on_conflict =
+                            self.report.trips_namespaced_on_conflict.saturating_add(1);
+                        let feed_name = self
+                            .feeds
+                            .get(rt.feed.idx())
+                            .map(|f| f.id.as_str())
+                            .unwrap_or("feed");
+                        let ns = TripId::new(format!("{feed_name}:{}", rt.id))
+                            .unwrap_or_else(|_| rt.id.clone());
+                        seen_trip_id_date.insert((ns.clone(), rt.service_date));
+                        ns
+                    };
+
+                    if let Some(ref bid) = rt.block_id
+                        && !bid.trim().is_empty()
+                    {
+                        block_map
+                            .entry((rt.feed, bid.trim().to_string(), rt.service_date))
+                            .or_default()
+                            .push(tidx);
+                    }
+
+                    trips_by_id.entry(unique_id.clone()).or_default().push(tidx);
+                    trips.push(Trip {
+                        id: unique_id,
+                        gtfs_id: rt.id.clone(),
+                        feed: rt.feed,
+                        line: line_idx,
+                        route: ridx,
+                        service_date: rt.service_date,
+                        short_name: rt.short_name.clone(),
+                        headsign: rt.headsign.clone(),
+                        direction_id: rt.direction_id,
+                        block: None,
+                    });
+                    stop_times.extend_from_slice(times);
+                }
+
+                routes.push(Route {
+                    line: line_idx,
+                    stops: pat.clone(),
+                    first_trip,
+                    n_trips,
+                    st_offset,
+                });
+            }
+        }
+
+        // 5. Build stop -> routes CSR.
+        let mut stop_routes_lists: Vec<Vec<RouteStop>> = vec![Vec::new(); n_stops];
+        for (ri, r) in routes.iter().enumerate() {
+            let ridx = RouteIdx(ri as u32);
+            for (pos, &sidx) in r.stops.iter().enumerate() {
+                if let Some(list) = stop_routes_lists.get_mut(sidx.idx()) {
+                    list.push(RouteStop {
+                        route: ridx,
+                        pos: pos as u32,
+                    });
+                }
+            }
+        }
+        let mut stop_routes_offsets: Vec<u32> = Vec::with_capacity(n_stops + 1);
+        let mut stop_routes: Vec<RouteStop> = Vec::new();
+        for list in stop_routes_lists {
+            stop_routes_offsets.push(
+                u32::try_from(stop_routes.len())
+                    .map_err(|_| TimetableError::IndexOverflow("stop_routes"))?,
+            );
+            stop_routes.extend(list);
+        }
+        stop_routes_offsets.push(
+            u32::try_from(stop_routes.len())
+                .map_err(|_| TimetableError::IndexOverflow("stop_routes"))?,
+        );
+
+        // 6. Build blocks and stay-seated continuation links.
+        let mut block_keys: Vec<(FeedIdx, String, NaiveDate)> = block_map.keys().cloned().collect();
+        block_keys.sort();
+        let mut blocks: Vec<Block> = Vec::with_capacity(block_keys.len());
+        let mut stay_seated_next: Vec<Option<TripIdx>> = vec![None; trips.len()];
+        let mut stay_seated_prev: Vec<Option<TripIdx>> = vec![None; trips.len()];
+
+        for (feed_idx, bid, date) in block_keys {
+            let Some(mut bt) = block_map.remove(&(feed_idx, bid.clone(), date)) else {
+                continue;
+            };
+            let bidx = BlockIdx::from_usize(blocks.len())
+                .ok_or(TimetableError::IndexOverflow("blocks"))?;
+            bt.sort_by_key(|&t| {
+                trip_first_dep(&routes, &trips, &stop_times, t).unwrap_or(i64::MAX)
+            });
+            for &t in &bt {
+                if let Some(tr) = trips.get_mut(t.idx()) {
+                    tr.block = Some(bidx);
+                }
+            }
+            for pair in bt.windows(2) {
+                let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+                    continue;
+                };
+                if can_stay_seated(&stops, &routes, &trips, &stop_times, a, b) {
+                    if let Some(slot) = stay_seated_next.get_mut(a.idx()) {
+                        *slot = Some(b);
+                    }
+                    if let Some(slot) = stay_seated_prev.get_mut(b.idx()) {
+                        *slot = Some(a);
+                    }
+                }
+            }
+            let feed_name = self
+                .feeds
+                .get(feed_idx.idx())
+                .map(|f| f.id.as_str())
+                .unwrap_or("feed");
+            blocks.push(Block {
+                id: format!("{feed_name}:{bid}"),
+                service_date: date,
+                trips: bt,
+            });
+        }
+
+        // 7. Build explicit inter-level edge table.
+        let mut inter_level: Vec<InterLevelEdge> = self
+            .inter_level
+            .into_iter()
+            .filter_map(|e| {
+                let from_stop = stops.get(e.from as usize)?;
+                let to_stop = stops.get(e.to as usize)?;
+                Some(InterLevelEdge {
+                    from: StopIdx(e.from),
+                    to: StopIdx(e.to),
+                    from_level: from_stop.level,
+                    to_level: to_stop.level,
+                    walk_sec: e.walk_sec,
+                    step_free: e.step_free,
+                })
+            })
+            .collect();
+        inter_level.sort_by_key(|e| (e.from, e.to));
+        inter_level.dedup();
+
+        // 8. Build base footpaths + transitive closure.
+        let (fp_offsets, footpaths, base_count, closed_count) = build_footpaths(
+            &stops,
+            &clusters,
+            &inter_level,
+            &self.transfers,
+            &self.policy,
+        )?;
+        self.report.footpaths_base = base_count;
+        self.report.footpaths_closed = closed_count;
+
+        // 9. Resolve split/join couplings.
+        let couplings: Vec<Coupling> = self
+            .couplings
+            .into_iter()
+            .filter_map(|c| {
+                let a = trips_by_id.get(&c.trip_a)?.iter().copied().find(|&t| {
+                    trips
+                        .get(t.idx())
+                        .is_some_and(|tr| tr.service_date == c.service_date)
+                })?;
+                let b = trips_by_id.get(&c.trip_b)?.iter().copied().find(|&t| {
+                    trips
+                        .get(t.idx())
+                        .is_some_and(|tr| tr.service_date == c.service_date)
+                })?;
+                if (c.at_stop as usize) >= n_stops {
+                    return None;
+                }
+                Some(Coupling {
+                    kind: c.kind,
+                    at_stop: StopIdx(c.at_stop),
+                    a,
+                    b,
+                })
+            })
+            .collect();
+
+        let service_dates: Vec<NaiveDate> = service_dates_set.into_iter().collect();
+
+        Ok(Timetable {
+            cluster_epoch: self.cluster_epoch,
+            feeds: self.feeds,
+            tz_ids: self.tz_ids,
+            stops,
+            clusters,
+            lines,
+            routes,
+            trips,
+            stop_times,
+            stop_routes_offsets,
+            stop_routes,
+            fp_offsets,
+            footpaths,
+            inter_level,
+            blocks,
+            stay_seated_next,
+            stay_seated_prev,
+            couplings,
+            policy: self.policy,
+            service_dates,
+            stop_by_id,
+            cluster_by_id,
+            line_by_id,
+            trips_by_id,
+            report: self.report,
+        })
+    }
+}
+
+fn trip_first_dep(
+    routes: &[Route],
+    trips: &[Trip],
+    stop_times: &[StopTime],
+    t: TripIdx,
+) -> Option<i64> {
+    let tr = trips.get(t.idx())?;
+    let r = routes.get(tr.route.idx())?;
+    let k = t.0.checked_sub(r.first_trip.0)? as usize;
+    let i = r.st_offset.checked_add(k.checked_mul(r.stops.len())?)?;
+    stop_times.get(i).map(|s| s.dep.get())
+}
+
+fn trip_last_arr_and_stop(
+    routes: &[Route],
+    trips: &[Trip],
+    stop_times: &[StopTime],
+    t: TripIdx,
+) -> Option<(StopIdx, i64)> {
+    let tr = trips.get(t.idx())?;
+    let r = routes.get(tr.route.idx())?;
+    let n = r.stops.len();
+    if n == 0 {
+        return None;
+    }
+    let last_stop = *r.stops.last()?;
+    let k = t.0.checked_sub(r.first_trip.0)? as usize;
+    let i = r
+        .st_offset
+        .checked_add(k.checked_mul(n)?)?
+        .checked_add(n - 1)?;
+    stop_times.get(i).map(|s| (last_stop, s.arr.get()))
+}
+
+fn can_stay_seated(
+    stops: &[Stop],
+    routes: &[Route],
+    trips: &[Trip],
+    stop_times: &[StopTime],
+    a: TripIdx,
+    b: TripIdx,
+) -> bool {
+    let Some((last_a, arr_a)) = trip_last_arr_and_stop(routes, trips, stop_times, a) else {
+        return false;
+    };
+    let Some(tr_b) = trips.get(b.idx()) else {
+        return false;
+    };
+    let Some(r_b) = routes.get(tr_b.route.idx()) else {
+        return false;
+    };
+    let Some(&first_b) = r_b.stops.first() else {
+        return false;
+    };
+    let Some(dep_b) = trip_first_dep(routes, trips, stop_times, b) else {
+        return false;
+    };
+    if dep_b < arr_a {
+        return false;
+    }
+    match (stops.get(last_a.idx()), stops.get(first_b.idx())) {
+        (Some(sa), Some(sb)) => sa.cluster == sb.cluster,
+        _ => false,
+    }
+}
+
+/// Union-Find with path compression.
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        let mut root = x;
+        while let Some(&p) = self.parent.get(root) {
+            if p == root {
+                break;
+            }
+            root = p;
+        }
+        while let Some(slot) = self.parent.get_mut(x) {
+            let next = *slot;
+            if next == root {
+                break;
+            }
+            *slot = root;
+            x = next;
+        }
+        root
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb
+            && let Some(slot) = self.parent.get_mut(rb)
+        {
+            *slot = ra;
+        }
+    }
+}
+
+/// Spatial grid bucketing co-located parent/standalone stops into cliques
+/// of diameter `<= radius_m` (haversine). Children always join their parent.
+fn build_clusters(
+    stops: &mut [Stop],
+    epoch: ClusterEpoch,
+    radius_m: f64,
+) -> Result<(Vec<Cluster>, HashMap<ClusterId, ClusterIdx>), TimetableError> {
+    let n = stops.len();
+    let mut uf = UnionFind::new(n);
+
+    // First union every child stop with its parent station.
+    for i in 0..n {
+        if let Some(p) = stops.get(i).and_then(|s| s.parent)
+            && p.idx() < n
+        {
+            uf.union(i, p.idx());
+        }
+    }
+
+    // Spatial hash over top-level stops (parent stations + parentless stops).
+    if radius_m > 0.0 {
+        let cell_lat = (radius_m / 111_320.0).max(1e-6);
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        let mut top_level: Vec<usize> = Vec::new();
+        for (i, s) in stops.iter().enumerate() {
+            if s.parent.is_some() {
+                continue;
+            }
+            if !s.lat.is_finite() || !s.lon.is_finite() {
+                continue;
+            }
+            // Scale longitude cell by cos(lat) so cells stay roughly square.
+            let cos_lat = s.lat.to_radians().cos().abs().max(0.1);
+            let cell_lon = (cell_lat / cos_lat).max(1e-6);
+            let gy = (s.lat / cell_lat).floor() as i64;
+            let gx = (s.lon / cell_lon).floor() as i64;
+            grid.entry((gy, gx)).or_default().push(i);
+            top_level.push(i);
+        }
+
+        // Collect all candidate pairs within radius_m.
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        for &i in &top_level {
+            let Some(si) = stops.get(i) else {
+                continue;
+            };
+            let cos_lat = si.lat.to_radians().cos().abs().max(0.1);
+            let cell_lon = (cell_lat / cos_lat).max(1e-6);
+            let gy = (si.lat / cell_lat).floor() as i64;
+            let gx = (si.lon / cell_lon).floor() as i64;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let Some(bucket) = grid.get(&(gy + dy, gx + dx)) else {
+                        continue;
+                    };
+                    for &j in bucket {
+                        if j <= i {
+                            continue;
+                        }
+                        let Some(sj) = stops.get(j) else {
+                            continue;
+                        };
+                        if haversine_m(si.lat, si.lon, sj.lat, sj.lon) <= radius_m {
+                            edges.push((i, j));
+                        }
+                    }
+                }
+            }
+        }
+        // Sort deterministically so clique merging is independent of HashMap order.
+        edges.sort_by_key(|&(a, b)| {
+            let id_a = stops.get(a).map(|s| s.id.as_str()).unwrap_or("");
+            let id_b = stops.get(b).map(|s| s.id.as_str()).unwrap_or("");
+            (id_a, id_b)
+        });
+        // Merge only if every top-level pair across the two groups is <= radius_m
+        // (true clique constraint prevents transitive chaining across a city).
+        let mut top_members: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &i in &top_level {
+            top_members.insert(i, vec![i]);
+        }
+        for (a, b) in edges {
+            let ra = uf.find(a);
+            let rb = uf.find(b);
+            if ra == rb {
+                continue;
+            }
+            let can_merge = match (top_members.get(&ra), top_members.get(&rb)) {
+                (Some(ma), Some(mb)) => ma.iter().all(|&ia| {
+                    mb.iter().all(|&ib| match (stops.get(ia), stops.get(ib)) {
+                        (Some(sa), Some(sb)) => {
+                            haversine_m(sa.lat, sa.lon, sb.lat, sb.lon) <= radius_m
+                        }
+                        _ => false,
+                    })
+                }),
+                _ => false,
+            };
+            if can_merge {
+                uf.union(ra, rb);
+                let new_root = uf.find(ra);
+                let other_root = if new_root == ra { rb } else { ra };
+                if let Some(other_list) = top_members.remove(&other_root) {
+                    top_members.entry(new_root).or_default().extend(other_list);
+                }
+            }
+        }
+    }
+
+    // Group all stops by their union-find root.
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let r = uf.find(i);
+        groups.entry(r).or_default().push(i);
+    }
+
+    let mut clusters: Vec<Cluster> = Vec::with_capacity(groups.len());
+    for (_, mut members_usize) in groups {
+        members_usize.sort_by(|&a, &b| {
+            let sa = stops.get(a).map(|s| s.id.as_str()).unwrap_or("");
+            let sb = stops.get(b).map(|s| s.id.as_str()).unwrap_or("");
+            sa.cmp(sb)
+        });
+        let anchor_usize = pick_cluster_anchor(stops, &members_usize);
+        let Some(anchor_stop) = stops.get(anchor_usize) else {
+            continue;
+        };
+        let cid = ClusterId::new(epoch, anchor_stop.id.clone());
+        let name = anchor_stop.name.clone();
+        let lat = anchor_stop.lat;
+        let lon = anchor_stop.lon;
+        let members: Vec<StopIdx> = members_usize
+            .into_iter()
+            .map(|i| StopIdx(i as u32))
+            .collect();
+        clusters.push(Cluster {
+            id: cid,
+            anchor: StopIdx(anchor_usize as u32),
+            members,
+            name,
+            lat,
+            lon,
+        });
+    }
+
+    // Sort clusters strictly by ClusterId (epoch, anchor_id) — never by stop_name.
+    clusters.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut cluster_by_id: HashMap<ClusterId, ClusterIdx> = HashMap::with_capacity(clusters.len());
+    for (ci, cl) in clusters.iter().enumerate() {
+        let cidx = ClusterIdx::from_usize(ci).ok_or(TimetableError::IndexOverflow("clusters"))?;
+        cluster_by_id.insert(cl.id.clone(), cidx);
+        for &m in &cl.members {
+            if let Some(st) = stops.get_mut(m.idx()) {
+                st.cluster = cidx;
+            }
+        }
+    }
+
+    Ok((clusters, cluster_by_id))
+}
+
+/// Deterministic cluster anchor selection:
+/// 1. Member with canonical IFOPT/UIC `global_ref` (lowest ref, tie-broken by lowest `StopId`).
+/// 2. Else lowest immutable `StopId` among `LocationKind::Station` members.
+/// 3. Else lowest immutable `StopId` among all members.
+///
+/// Never inspects `stop_name` and never hashes the member list.
+fn pick_cluster_anchor(stops: &[Stop], members: &[usize]) -> usize {
+    let best_ref = members
+        .iter()
+        .copied()
+        .filter_map(|i| {
+            let s = stops.get(i)?;
+            let r = s.global_ref.as_deref()?.trim();
+            if r.is_empty() {
+                None
+            } else {
+                Some((r, s.id.as_str(), i))
+            }
+        })
+        .min_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)))
+        .map(|(_, _, i)| i);
+    if let Some(i) = best_ref {
+        return i;
+    }
+
+    let best_station = members
+        .iter()
+        .copied()
+        .filter_map(|i| {
+            let s = stops.get(i)?;
+            if s.kind == LocationKind::Station {
+                Some((s.id.as_str(), i))
+            } else {
+                None
+            }
+        })
+        .min_by(|a, b| a.0.cmp(b.0))
+        .map(|(_, i)| i);
+    if let Some(i) = best_station {
+        return i;
+    }
+
+    members
+        .iter()
+        .copied()
+        .filter_map(|i| stops.get(i).map(|s| (s.id.as_str(), i)))
+        .min_by(|a, b| a.0.cmp(b.0))
+        .map_or(0, |(_, i)| i)
+}
+
+/// Builds base footpaths (same-cluster same-level, inter-level, transfers.txt,
+/// optional proximity) and runs per-source Dijkstra to produce the transitive
+/// closure over all reachable pairs.
+fn build_footpaths(
+    stops: &[Stop],
+    clusters: &[Cluster],
+    inter_level: &[InterLevelEdge],
+    transfers: &[RawTransfer],
+    policy: &TransferPolicy,
+) -> Result<(Vec<u32>, Vec<Footpath>, u64, u64), TimetableError> {
+    let n = stops.len();
+    let mut adj: Vec<HashMap<StopIdx, Footpath>> = vec![HashMap::new(); n];
+
+    let relax = |adj: &mut [HashMap<StopIdx, Footpath>], from: StopIdx, cand: Footpath| {
+        if from == cand.to {
+            return;
+        }
+        let Some(map) = adj.get_mut(from.idx()) else {
+            return;
+        };
+        match map.get_mut(&cand.to) {
+            Some(existing) => {
+                if cand.walk_sec < existing.walk_sec
+                    || (cand.walk_sec == existing.walk_sec && cand.step_free && !existing.step_free)
+                {
+                    *existing = cand;
+                }
+            }
+            None => {
+                map.insert(cand.to, cand);
+            }
+        }
+    };
+
+    // 1. Same-cluster, same-level footpaths (capped to avoid O(m^2) blow-up on huge clusters).
+    for (ci, cl) in clusters.iter().enumerate() {
+        let change_sec = policy.cluster_change_sec(ClusterIdx(ci as u32));
+        for &a in &cl.members {
+            let Some(sa) = stops.get(a.idx()) else {
+                continue;
+            };
+            if !sa.kind.is_boardable() {
+                continue;
+            }
+            for &b in &cl.members {
+                if a == b {
+                    continue;
+                }
+                let Some(sb) = stops.get(b.idx()) else {
+                    continue;
+                };
+                if !sb.kind.is_boardable() || sa.level != sb.level {
+                    continue;
+                }
+                relax(
+                    &mut adj,
+                    a,
+                    Footpath {
+                        to: b,
+                        walk_sec: change_sec,
+                        kind: FootpathKind::SameCluster,
+                        step_free: true,
+                    },
+                );
+            }
+        }
+    }
+
+    // 2. Explicit inter-level edges.
+    for e in inter_level {
+        relax(
+            &mut adj,
+            e.from,
+            Footpath {
+                to: e.to,
+                walk_sec: e.walk_sec,
+                kind: FootpathKind::InterLevel,
+                step_free: e.step_free,
+            },
+        );
+    }
+
+    // 3. Explicit GTFS transfers.txt edges.
+    for t in transfers {
+        if (t.from as usize) < n && (t.to as usize) < n {
+            relax(
+                &mut adj,
+                StopIdx(t.from),
+                Footpath {
+                    to: StopIdx(t.to),
+                    walk_sec: t.min_transfer_sec,
+                    kind: FootpathKind::GtfsTransfer,
+                    step_free: true,
+                },
+            );
+        }
+    }
+
+    // 4. Optional cross-cluster proximity edges.
+    if policy.proximity_radius_m > 0.0 {
+        let r = policy.proximity_radius_m;
+        let cell_lat = (r / 111_320.0).max(1e-6);
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for (i, s) in stops.iter().enumerate() {
+            if !s.kind.is_boardable() || !s.lat.is_finite() || !s.lon.is_finite() {
+                continue;
+            }
+            let cos_lat = s.lat.to_radians().cos().abs().max(0.1);
+            let cell_lon = (cell_lat / cos_lat).max(1e-6);
+            grid.entry((
+                (s.lat / cell_lat).floor() as i64,
+                (s.lon / cell_lon).floor() as i64,
+            ))
+            .or_default()
+            .push(i);
+        }
+        for (i, si) in stops.iter().enumerate() {
+            if !si.kind.is_boardable() || !si.lat.is_finite() || !si.lon.is_finite() {
+                continue;
+            }
+            let cos_lat = si.lat.to_radians().cos().abs().max(0.1);
+            let cell_lon = (cell_lat / cos_lat).max(1e-6);
+            let gy = (si.lat / cell_lat).floor() as i64;
+            let gx = (si.lon / cell_lon).floor() as i64;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let Some(bucket) = grid.get(&(gy + dy, gx + dx)) else {
+                        continue;
+                    };
+                    for &j in bucket {
+                        if j <= i {
+                            continue;
+                        }
+                        let Some(sj) = stops.get(j) else {
+                            continue;
+                        };
+                        if sj.cluster == si.cluster {
+                            continue;
+                        }
+                        let d = haversine_m(si.lat, si.lon, sj.lat, sj.lon);
+                        if d <= r {
+                            let sec = (d / policy.walk_speed_mps).ceil() as u32;
+                            relax(
+                                &mut adj,
+                                StopIdx(i as u32),
+                                Footpath {
+                                    to: StopIdx(j as u32),
+                                    walk_sec: sec,
+                                    kind: FootpathKind::Proximity,
+                                    step_free: true,
+                                },
+                            );
+                            relax(
+                                &mut adj,
+                                StopIdx(j as u32),
+                                Footpath {
+                                    to: StopIdx(i as u32),
+                                    walk_sec: sec,
+                                    kind: FootpathKind::Proximity,
+                                    step_free: true,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let base_count: u64 = adj.iter().map(|m| m.len() as u64).sum();
+
+    // 5. Transitive closure via bounded per-source Dijkstra.
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let base_lists: Vec<Vec<Footpath>> = adj
+        .iter()
+        .map(|m| {
+            let mut v: Vec<Footpath> = m.values().copied().collect();
+            v.sort_by_key(|f| f.to);
+            v
+        })
+        .collect();
+
+    let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
+    let mut flat: Vec<Footpath> = Vec::new();
+    let mut closed_added = 0u64;
+
+    for src in 0..n {
+        offsets.push(
+            u32::try_from(flat.len()).map_err(|_| TimetableError::IndexOverflow("footpaths"))?,
+        );
+        let Some(direct) = base_lists.get(src) else {
+            continue;
+        };
+        if direct.is_empty() {
+            continue;
+        }
+        let mut best: HashMap<StopIdx, (u32, bool, FootpathKind)> = HashMap::new();
+        let mut heap: BinaryHeap<Reverse<(u32, StopIdx, bool)>> = BinaryHeap::new();
+        for fp in direct {
+            best.insert(fp.to, (fp.walk_sec, fp.step_free, fp.kind));
+            heap.push(Reverse((fp.walk_sec, fp.to, fp.step_free)));
+        }
+        while let Some(Reverse((dist, u, sf))) = heap.pop() {
+            if let Some(&(cur, _, _)) = best.get(&u)
+                && dist > cur
+            {
+                continue;
+            }
+            let Some(nexts) = base_lists.get(u.idx()) else {
+                continue;
+            };
+            for nxt in nexts {
+                if nxt.to.idx() == src {
+                    continue;
+                }
+                let nd = dist.saturating_add(nxt.walk_sec);
+                let nsf = sf && nxt.step_free;
+                let improve = match best.get(&nxt.to) {
+                    None => true,
+                    Some(&(old_d, old_sf, _)) => nd < old_d || (nd == old_d && nsf && !old_sf),
+                };
+                if improve {
+                    best.insert(nxt.to, (nd, nsf, FootpathKind::Closure));
+                    heap.push(Reverse((nd, nxt.to, nsf)));
+                }
+            }
+        }
+        let mut row: Vec<Footpath> = best
+            .into_iter()
+            .map(|(to, (walk_sec, step_free, kind))| {
+                if kind == FootpathKind::Closure {
+                    closed_added = closed_added.saturating_add(1);
+                }
+                Footpath {
+                    to,
+                    walk_sec,
+                    kind,
+                    step_free,
+                }
+            })
+            .collect();
+        row.sort_by_key(|f| f.to);
+        flat.extend(row);
+    }
+    offsets
+        .push(u32::try_from(flat.len()).map_err(|_| TimetableError::IndexOverflow("footpaths"))?);
+
+    Ok((offsets, flat, base_count, closed_added))
+}
