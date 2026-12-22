@@ -101,3 +101,30 @@
 - Stage 3 (`rtr-ml` + `rtr-archive`): verify `faer`/`pulp`/`arrow`/`parquet` MSRV against Rust `1.95.0` once online; benchmark M1 Max + Linux AVX-512; implement CRC32C hourly WAL using `rtr-core::causal::{SettledAt, BucketedAt}`; fix DELFI-RT default license tag (`cc_by_4 -> cc_by_sa_4`).
 - Build & digest-pin `oracles/nigiri` (`deps/` locked tarball + `pkg` SHA-256) and `oracles/pytorch-ort` (hash-pinned `requirements.lock`) on GHCR.
 - Run `cargo-deny check` in CI (optional follow-up workflow step once `cargo-deny` action/binary is pinned).
+
+---
+
+## Stage 2 — cli
+
+- **Branch / Crate:** `feat/s2-cli` — `bins/rtr-cli` only (plus `fixtures/synthetic/gen_eval_audit_fixture.py` and `fixtures/synthetic/eval_audit_synthetic.sqlite`). `rtr-core` and all other crates untouched.
+- **Dependencies added (in `bins/rtr-cli/Cargo.toml` only):** `clap` (`4.6`, minimal features), `csv` (`1.4`), `ed25519-dalek` (`2.2`, `std`, `zeroize`, `fast`), `getrandom` (`0.2`). One-time `cargo fetch` succeeded cleanly for transitive crates (`pkcs8`, `spki`, `base64ct`, `const-oid`, `clap_*`, `anstyle`); all builds/tests then ran with `CARGO_NET_OFFLINE=true`.
+- **Safety:** `#![forbid(unsafe_code)]` and crate-wide `#![deny(clippy::indexing_slicing)]` (opted out only inside `#[cfg(test)]`). No `unwrap`/`expect`/`panic` outside tests.
+
+### Autonomous Engineering Decisions (`cli`)
+1. **`.rtrm` v2 layout & key convention aligned with `@ml` (#16/#17).**
+   - *Choice:* `header[128] || manifest_json[manifest_len] || payload[payload_len] || trailer[100]`; manifest right-padded with ASCII spaces so `manifest_len % 64 == 0`; signature = plain RFC 8032 Ed25519 over `header || manifest || payload`; keys = 32 raw bytes or 64 trimmed hex chars (never logged). Preserves unknown JSON keys (`model_spec`, `feature_schema`).
+   - *Alternative considered:* Re-serializing `RtrmManifest` before signing — rejected because it would drop `model_spec`/`feature_schema` and break signature parity.
+2. **One-time `cargo fetch` for `pkcs8` (transitive dep of `ed25519-dalek` 2.2 / `ed25519` 2.2.3).**
+   - *Choice:* Ran one sanctioned `cargo fetch` as allowed by #9 rule 4; fetched only missing crates (`pkcs8`, `spki`, `base64ct`, `const-oid`, `clap` patch) and returned to `CARGO_NET_OFFLINE=true`.
+   - *Alternative considered:* Implementing Ed25519 in pure Rust or switching to `ring` — rejected since `ed25519-dalek` 2.2 was explicitly requested.
+3. **Pure-safe-Rust special functions (`erf`, `erfc_cf`, `ln_gamma`, `betai`) and SplitMix64 bootstrap PRNG in `eval.rs`.**
+   - *Choice:* Zero extra dependencies (`statrs`/`rand` not needed); verified Gaussian CRPS to `1e-12` analytic, Student-t CRPS against 40k-step quadrature (`< 2e-3`) and Gaussian limit (`nu = 500`), empirical CRPS against naive `O(m^2)`.
+   - *Alternative considered:* Pulling `rand` + `statrs` — rejected to keep `rtr-cli` lean and offline-minimal.
+4. **Minimal read-only SQLite v3 reader (`bins/rtr-cli/src/sqlite.rs`).**
+   - *Choice:* Implements header validation, table b-tree interior (`0x05`) and leaf (`0x0D`) traversal, overflow page chains, 1–9 byte varint decoder, serial types `0..=9`/BLOB/TEXT, `sqlite_schema` lookup, `CREATE TABLE` column parsing + `INTEGER PRIMARY KEY` rowid alias substitution, cycle & depth/size caps, and strict `-wal` sidecar refusal unless `--allow-wal-ignore`. Tested against a committed 8.7 KB `page_size=512` synthetic fixture (3 interior pages, 12 leaf pages, 2 overflow pages) plus 180+ fuzz-style corrupt-page/record mutations.
+   - *Alternative considered:* Shelling out to `sqlite3` or using `rusqlite` — rejected (`libsqlite3-sys` banned by `deny.toml`; pure Rust guarantees no writes/sidecars).
+5. **Stage 3 integration seam for `replay`.**
+   - *Choice:* Defined `rtr_cli::replay::ReplayExecutor` trait with `PlanOnlyExecutor` default and marked `// TODO(Stage 3)` for `rtr-serve`/`rtr-ml` wiring.
+   - *Alternative considered:* Stubbing routing inside `rtr-cli` — rejected (out of scope and violates crate boundaries).
+6. **`ops feeds-health` accepts a superset JSON (`HealthSnapshotInput`).**
+   - *Choice:* Flattens `rtr_core::HealthSnapshot` and adds optional `now_ts`, `forecast_ts`, `forecast_age_sec` without modifying frozen `rtr-core`.

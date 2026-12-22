@@ -9,5 +9,22 @@ description = "Operations, ReplayManifest replay, evaluation, and .rtrm v2 signi
 [lints]
 workspace = true
 
+[lib]
+name = "rtr_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rtr-cli"
+path = "src/main.rs"
+
 [dependencies]
 rtr-core.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+csv = "1.4"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "fast"] }
+getrandom = "0.2"
