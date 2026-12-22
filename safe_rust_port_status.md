@@ -773,3 +773,42 @@
 - `cargo check -p rtr --no-default-features --features edge --locked` — **PASS**
 - `cargo tree -p rtr-ingest --features http --locked -e normal | grep -E "openssl|native-tls|libsqlite3-sys|zstd-sys"` — **PASS** (empty)
 - `cargo tree -p rtr --no-default-features --features edge --locked -e normal | grep -E "openssl|native-tls|libsqlite3-sys|zstd-sys|reqwest"` — **PASS** (empty)
+
+---
+
+## Stage 5 — prod-ml-wire
+
+- **Branch:** `feat/prod-ml-wire` (rebased onto `origin/main` `b7e4843`)
+- **Ownership / Files Changed:** `crates/rtr-serve/` (`admin.rs`, `api.rs`, `error.rs`, `lib.rs`, `manifest.rs`, `query.rs`, `refresh.rs`, `reload.rs`, `server.rs`, `state.rs`, `world.rs`, `tests/http_api.rs`), `bins/rtr/src/` (`main.rs`, `control.rs`), and this section of `safe_rust_port_status.md`. Zero `Cargo.toml` / `Cargo.lock` edits.
+
+### Changes
+1. **`crates/rtr-serve` hardening, observability & SPA compatibility (zero new deps):**
+   - **Real `calib_wal_offset`:** added `calib_wal_offset: AtomicU64` + accessors on `World`, stamped into every `ReplayManifest` (replacing hardcoded `0`).
+   - **Prometheus `/metrics` on `ADMIN_BIND`:** pure safe Rust text exposition `0.0.4` exposing all 15 series (`rtr_route_requests_total`, `rtr_route_rejected_total`, `rtr_route_overloaded_total`, `rtr_active_delayed_trips`, `rtr_cumulative_delayed_trips`, `rtr_rt_entity_count`, `rtr_rt_matched_trips`, `rtr_rt_last_entity_change_ts`, `rtr_rt_failures_total`, `rtr_forecast_generation`, `rtr_forecast_age_sec`, `rtr_calib_wal_offset`, `rtr_audit_dropped_total`, `rtr_audit_written_total`, `rtr_ready`).
+   - **Admin security & model/shadow control routes (`ADMIN_BIND` only):** `spawn_servers` refuses non-loopback `admin_bind` without non-empty `RTR_ADMIN_TOKEN` (`PermissionDenied`). Added `POST /admin/reload-model` (invokes optional `Arc<dyn ModelReloader>`; `501` if unconfigured, `500` on failed reload), `POST /admin/shadow-promote`, and `POST /admin/shadow-rollback` (`409` if no challenger / `N-1`).
+   - **Security response headers** middleware on public router (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`).
+   - **Hooks (`rtr-serve` stays free of `rtr-ml`/`rtr-archive`/`zstd-sys`):** `ModelReloader`, `WorldUpdateObserver`, and `RtFrameObserver` (+ `refresh_once_with_observer`, `run_refresh_loop_with_observer`).
+   - **`web-app` compatibility:** added `POST /api/rt/refresh` (`202 Accepted` + coalesced single-flight `refresh.trigger()`), `GET /api/trip` (real `Timetable` + `RtOverlay` + optional `ForecastSnapshot` trajectory, honest `400`/`404` JSON, zero fabricated forecasts), `GET /api/bottlenecks` (live per-cluster stats from `Timetable` + `RtOverlay`, honest `rho: 0.0`, honors `min_events`), legacy SPA field aliases on `GET /api/stations` (`id`, `gtfs_id`, `daily_departures`, `sub_hub_count`) alongside canonical `StationSuggestion` fields, and legacy query aliases on `GET /api/route` (`origin`, `destination`, `risk_profile`, `include_alternatives`, `miss_penalty`, `hub_walks`, `sim`, `deadline`, `walk_offset`) without weakening `QueryRequest` validation.
+2. **`bins/rtr` `control` feature wiring (`bins/rtr/src/control.rs`, `#[cfg(feature = "control")]`) & graceful shutdown:**
+   - CLI flags matching `deploy/systemd/rtr-engine.service`: `--rtrm-bundle` (`RTR_RTRM_BUNDLE`), `--rtrm-pubkey` (`RTR_RTRM_PUBKEY`), `--rtrm-challenger-bundle` (`RTR_RTRM_CHALLENGER_BUNDLE`), `--rtrm-challenger-pubkey` (`RTR_RTRM_CHALLENGER_PUBKEY`), `--wal-dir` (`RTR_WAL_DIR`), `--wal-retention-hours` (`RTR_WAL_RETENTION_HOURS`, `1..=168`, default `48`), `--archive-dir` (`RTR_ARCHIVE_DIR`).
+   - Verifies `.rtrm` v2 bundles via `rtr_ml::load_rtrm_v2` (Ed25519 + CRC32C + SHA-256). On failure: logs error, sets `model_checksum_failed = true`, retains `N-1` pinned bundle on reload — never panics.
+   - Dedicated single-flight inference worker thread (`rtr-ml-worker`) driven by `rtr_ml::LatestWinsTrigger` (separate from `RoutingPool`), building honest `RtrmInputs` (`x_mask = 0` for unavailable live features), running `RtrmEngine::forward_budgeted`, checking all outputs finite, converting Hurdle-MoLN outputs (`moln_mean_f64`, `moln_cdf_f64`, `moln_quantile_f64`) to `InMemoryForecastSource`, and publishing `ForecastSnapshot` (`champion` + optional `challenger`) with real `generated_at` and `bundle_sha256` so `/readyz` reaches `200` full mode without `--allow-no-forecast`.
+   - Opens `rtr_ml::HourlyWal` when `--wal-dir` is set and propagates `last_offset` into `World::calib_wal_offset` on open, every append, and shutdown.
+   - Spawns dedicated `rtr-bronze` writer thread fed by a bounded `sync_channel` (`try_send`, off routing & RT-decode hot paths) writing immutable `zstd` Bronze frames under `DELFI_RT_DEFAULT_LICENSE` (`CcBySa4`) on every payload-hash change.
+   - Graceful `SIGTERM`/`SIGINT` shutdown: stops accepting & drains in-flight requests, aborts/joins refresh task, stops/joins inference worker, drains Bronze writer, closes/flushes `HourlyWal`, drops `AppState`, and flushes audit sink with timeout.
+3. **Tests added:**
+   - `crates/rtr-serve/tests/http_api.rs`: 6 new integration tests (`prometheus_metrics_exposes_all_required_series`, `spawn_servers_refuses_non_loopback_admin_bind_without_token`, `public_responses_include_security_headers`, `calib_wal_offset_propagates_into_replay_manifest`, `admin_reload_model_and_shadow_promote_rollback`, `spa_compat_rt_refresh_trip_bottlenecks_and_aliases`).
+   - `bins/rtr/src/control.rs`: `control_loads_valid_rtrm_infers_ready_full_and_handles_bad_sig_wal_bronze` (ephemeral Ed25519 key + synthetic `.rtrm` v2 bundle -> verifies `/readyz` `200` full mode, `SettledAt` `HourlyWal` offset propagation, Bronze `.zst` frame flush, and corrupted-signature reload retaining `N-1` while setting `model_checksum_failed = true`).
+
+### Decisions
+- **Hook traits instead of crate coupling:** `ModelReloader`, `WorldUpdateObserver`, and `RtFrameObserver` live in `rtr-serve` so `edge` stays 100% free of `rtr-ml`, `rtr-archive`, and `zstd-sys` without extra feature matrices in `rtr-serve`.
+- **Zero `Cargo.toml`/`Cargo.lock` edits:** reused existing workspace deps, a 6-line `encode_hex` helper, and `rtr_ml::parse_signing_key` in tests (no `hex`/`ed25519-dalek` added to `bins/rtr`).
+- **Honest live SPA responses:** `/api/trip` returns `null` for `live_*` and `expected_*` when neither RT nor forecast data exists (zero fabricated predictions); `/api/bottlenecks` reports `rho: 0.0` (no fake archive history) and honors caller `min_events`; `/api/rt/refresh` returns `202` with coalesced trigger status.
+- **No silent rollback flag clearing:** failed reload keeps `N-1` and sets `model_checksum_failed = true`; only a subsequent verified reload clears it.
+
+### Verification (rebased onto `origin/main` `b7e4843`, `CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2`)
+- `cargo +stable fmt --all --check` — **PASS**
+- `cargo +stable clippy --workspace --all-targets --locked --ignore-rust-version -- -D warnings` — **PASS** (`0` warnings)
+- `cargo test --workspace --locked` — **PASS** (`rtr` 1, `rtr-archive` 4, `rtr-cli` 32, `rtr-core` 29, `rtr-ingest` 10+6 [1 ign], `rtr-ml` 16+3 [1 ign], `rtr-routing` 21+5+10 [1 ign], `rtr-serve` 1+12+28 [1 ign], `rtr-timetable` 18, doc-tests 2; total `198` passed, `0` failed, `4` ignored)
+- `cargo check -p rtr --no-default-features --features edge --locked` — **PASS**
+- `cargo tree -p rtr --no-default-features --features edge --locked -e normal --prefix none | grep -qx 'zstd-sys.*'` — **PASS** (`OK: zstd-sys absent from edge tree`)
