@@ -372,3 +372,57 @@
 - Phase breakdown (`FRA->MUC flex`): `TimetableRtView::new = 0.01 ms`, `corridor = 12.3 ms` (was `77.3 ms`), `R1 = 0.5 ms`, `R3 = 14–21 ms` (was `2,101 ms`), `score_candidates (NoForecastSource) = 0.4 ms`.
 - Notes on live 2026-12-22 data (`feed_timestamp = 1797935086`): `ICE 25` shows live `+4m`, `ICE 62` shows `+3m`, `ICE 40`/`ICE 11`/`ICE 41`/`ICE 22`/`ECE 20` were on-time/scheduled in that snapshot; `RE70` was not a direct `FRA->Basel` or `FRA->Stuttgart` run in the 10:00–13:00 window (only appeared as intermediate leg in `FRA->Basel` / `FRA->Stuttgart` transfers), and `added_trips=0`/`cancelled=0` in `realtime-free.pb`.
 - Note on `Cargo.lock`: added `rtr-ingest` and `chrono-tz` strictly as `[dev-dependencies]` of `rtr-routing` (zero new external crates; resolved offline).
+
+---
+
+## Stage 3.2 — live-qa-fixes
+
+- **Branch:** `feat/s3-live-qa-fixes` (from `origin/main` `a99fb9c`)
+- **Ownership:** `crates/rtr-routing/src/raptor.rs`, `crates/rtr-routing/tests/regression_fixtures.rs`, and this section of `safe_rust_port_status.md`. No changes to `rtr-core`, `rtr-ingest`, `rtr-timetable`, `rtr-serve`, or `Cargo.lock`.
+
+### Root Causes Reproduced & Fixed (Real DE `fv_free.zip + rv_free.zip + realtime-free.pb`, `2026-12-22`)
+1. **CRITICAL — `8.36 GB` RSS explosion (reproduced `8,302.3 MB` after 10 queries; `+6,266 MB` on a single `Essen->Nürnberg t3` query):**
+   - *Cause:* `FastLabel` was `136 B` (carrying unused-during-search `sched_*`, `rt_*`, delay, `rt_state`, and `track_changed` fields), and `insert_fast_label` / `trim_bag` never freed evicted slots from `scratch.nodes`. On `Essen->Nürnberg flex 3h t3`, Round 2 pushed **`5,546,801` nodes (`864.9 MB` capacity per thread × 8 `rayon` threads)** while only `210,704` (`3.8%`) were live! On `FRA->MUC flex 3h t2`, Round 1 pushed `367,594` nodes (`85.9 MB/thread`) while only `60,603` were live. On macOS `libmalloc`, large slabs remain resident after free, pinning RSS at the single-query peak.
+   - *Fix:*
+     - Shrunk `FastLabel` **`136 B → 56 B`** (`2.43×` smaller) by replacing `earliest_possible_arr_sec: i64` with non-negative `earliest_delta_sec: u32`, using `u16` stop positions (with checked `u16::try_from`), and materializing `sched_*`/`rt_*`/delays/`rt_state`/`track_changed` from `TimetableView` only for surviving `dest_labels` in `materialize_itinerary`.
+     - Added per-round `free_list: Vec<u32>` slot recycling in `RaptorScratch` with `recycle_floor = scratch.nodes.len() as u32` at the start of each round. Only indices `>= recycle_floor` (guaranteed zero children) are recycled immediately on dominance eviction or `trim_bag`; Round-1 snapshot nodes remain immutable.
+     - Added lossless per-`label_idx` dedup in `board_bags` (keeping smallest `ready_sec`) and exact same-train Pareto dominance inside `eligible_buf` (`dep_sched_sec >=`, `next_transfers <=`, `risk_upper_bound <=` for the exact same `(trip, board_pos, alight_pos, arr_sec)`).
+2. **HIGH — Hub U-turn loops (`263/1605 = 16.4%` in live shadow; `780/3652 = 21.4%` overall and `244/340 = 71.8%` on `FRA->Basel` in repro):**
+   - *Cause:* Leaving the origin cluster on an S-Bahn/RE leg and returning to another platform in the origin cluster (e.g. `S9 Frankfurt Hbf (tief) -> Frankfurt-Niederrad -> RE70 -> Frankfurt(Main)Hbf -> ICE 12`) departed earlier and arrived at the same time as the direct ICE, escaping `label_dominates` due to `risk_slack_sec`.
+   - *Fix:* Precomputed dense `stop_clusters: Vec<u32>` once per query (`build_stop_cluster_map`) and added O(1)/depth-bounded `visited_cluster` + `visited_ancestor_cluster` checks:
+     - Disallow Round-1 transit hops staying inside `origin_cluster` (unless `is_dest`).
+     - Disallow Round `r >= 1` transit legs (and stay-seated continuations) returning to `origin_cluster`, hopping intra-cluster (`target_cluster == board_cluster`), or revisiting any ancestor cluster.
+     - Disallow footpath walk-backs into `origin_cluster`, previously visited ancestor clusters, or `dest_access_map`.
+     - Preserves stay-seated `block_id` continuations and inter-level transfers at intermediate hubs (`A -> B(tief) -> [inter-level] -> B(surface) -> C`).
+   - *Regression test:* Added `fixture8_no_hub_uturn_loop_preserves_inter_level_and_stay_seated` reproducing `S9 -> RE3 -> ICE 41` and asserting zero cluster loops, direct `ICE 41` present, intermediate inter-level `RE55 -> RE80` preserved, and stay-seated `RE55 -> RB80` (`transfers == 0`) preserved.
+3. **MEDIUM — Tail latency (`Essen->Nürnberg t3` `2,790.5 ms` / live `4,656.9 ms`, `Düsseldorf->Köln t3` `846.8 ms` / live `2,538.4 ms`, `FRA->MUC t3` `3,314.2 ms`):**
+   - *Cause:* Same root cause as RSS explosion (`5.5M` dead `FastLabel` writes + `128`-element bag churn + U-turn frontier fanout + undeduped `eligible_buf`).
+   - *Fix:* Eliminated via fixes 1 & 2 above; `t2` queries are now `67.7–89.8 ms` and `t3` queries are `141.2–247.9 ms` (all well under `350 ms`).
+
+### Before / After Real-DE Release Benchmarks (`RTR_GTFS_DIR` + `RTR_RT_FILE`, `10:00–13:00` Berlin, `2026-12-22`)
+
+| OD / Mode | Before (`a99fb9c`) | After (median, `n=5`) | Min / Max | Itins | U-turns (Before → After) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `FRA->MUC flex` (`t2`) | `311.0 ms` (`+212 MB`) | **`89.8 ms`** (`3.5×`) | `84.2 / 105.8 ms` | `399` | `91/393 → 0/399` |
+| `Essen->Nürnberg flex` (`t2`) | `189.6 ms` (`+536 MB`) | **`71.9 ms`** (`2.6×`) | `69.4 / 81.7 ms` | `113` | `63/499 → 0/113` |
+| `Düsseldorf->Köln flex` (`t2`) | `161.1 ms` | **`70.5 ms`** (`2.3×`) | `65.6 / 82.1 ms` | `345` | `0/315 → 0/345` |
+| `HAM->MUC flex` (`t2`) | `287.8 ms` | **`67.7 ms`** (`4.3×`) | `65.3 / 80.2 ms` | `119` | `57/345 → 0/119` |
+| `FRA->Basel flex` (`t2`) | `275.9 ms` | **`73.3 ms`** (`3.8×`) | `66.0 / 74.5 ms` | `96` | `244/340 (71.8%) → 0/96` |
+| `FRA->Stuttgart flex` (`t2`) | `274.6 ms` | **`69.7 ms`** (`3.9×`) | `60.2 / 83.0 ms` | `147` | `168/408 (41.2%) → 0/147` |
+| `FRA->MUC regional` (`t2`) | `424.8 ms` | **`78.7 ms`** (`5.4×`) | `76.9 / 80.8 ms` | `83` | `0/125 → 0/83` |
+| `Essen->Nürnberg flex` (`t3`) | `2,790.5 ms` (`+6,266 MB`) | **`247.9 ms`** (`11.3×`) | `241.6 / 265.7 ms` | `252` | `65/517 → 0/252` |
+| `Düsseldorf->Köln flex` (`t3`) | `846.8 ms` | **`141.2 ms`** (`6.0×`) | `127.8 / 154.4 ms` | `345` | `0/315 → 0/345` |
+| **Process RSS** (`45` queries incl. `t3`) | **`8,302.3 MB`** | **`706.6 MB`** (`11.7×` lower; `520.6 MB` after all `t2`) | — | — | **`780/3652 → 0`** |
+
+- All directs preserved (`FRA->MUC`: 5 incl. `ICE 40/11/41/62`; `HAM->MUC`: 6 incl. `ICE 25(+4m)`; `FRA->Basel`: 4 incl. `ECE 20(+14m)/ICE 12`; `FRA->Stuttgart`: 4 incl. `ICE 62(+3m)/ICE 22`; `Essen->Nürnberg`: 5 incl. `ICE 40(+3m)/91(+3m)/41`; `Düsseldorf->Köln`: 36).
+- Follow-up note (outside `rtr-routing` ownership): `rtr-ingest/src/gtfs_rt.rs::decode_gtfs_rt_into_overlay` currently has a `~147–190 MB` transient RSS spike per decode (largely from unconditionally building `build_signature_index(tt)` for all `43,647` trips even when `added_trips == 0`), while the live `RtOverlay` itself is only `~6.4 MB` (`1.2 MB` map + `5.2 MB` stop events). Skipping `build_signature_index` lazily on the first `ADDED`/`DUPLICATED` entity in a follow-up `rtr-ingest` change would drop post-RT steady RSS from `~344 MB` to `~190 MB`.
+
+### Autonomous Engineering Decisions (`live-qa-fixes`)
+1. **Materialize `sched_*`/`rt_*`/delays/`rt_state` lazily in `materialize_itinerary` instead of storing them in `FastLabel`.**
+   - *Rationale:* Only ~100–400 surviving destination labels are materialized per query vs. millions of explored labels, shrinking `FastLabel` from `136 B` to `56 B` with zero extra latency and no loss of RT/scheduled type separation.
+   - *Alternative considered:* Storing a side-table `Vec<LabelRtMeta>` — rejected because it keeps the same dead-slot overhead and cache misses.
+2. **Per-round `free_list` with `recycle_floor` instead of global refcounting or arena compaction.**
+   - *Rationale:* During round `r`, newly allocated nodes (`>= recycle_floor`) are provably childless, so recycling on eviction is O(1), safe, and keeps `nodes` bounded by live labels without touching immutable Round-1 snapshot entries.
+   - *Alternative considered:* Copying live bags into a fresh arena after each round — rejected due to extra allocation/copying and parent-index remapping complexity.
+3. **Dense cluster-index cycle check (`visited_cluster` + `visited_ancestor_cluster`) rather than tightening `risk_slack_sec`.**
+   - *Rationale:* Eliminates 100% of hub U-turn loops (including `FRA->Basel` 71.8%) while keeping full `45 min` `ε`-slack safety margin for slower-but-safer direct options like `ICE 11`.

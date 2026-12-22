@@ -1159,16 +1159,48 @@ fn real_data_structural_regression_and_latency_bench() {
         return;
     }
 
-    let ods: [(&str, ClusterId, ClusterId, TicketMode); 5] = [
-        ("FRA->MUC flex", fra.clone(), muc.clone(), TicketMode::Flex),
-        ("HAM->MUC flex", ham, muc.clone(), TicketMode::Flex),
-        ("FRA->Basel flex", fra.clone(), bas, TicketMode::Flex),
-        ("FRA->Stuttgart flex", fra.clone(), stu, TicketMode::Flex),
-        ("FRA->MUC regional", fra, muc, TicketMode::Regional),
+    let essen = cluster_of("essen hbf");
+    let nuern = cluster_of("nürnberg hbf");
+    let duss = cluster_of("düsseldorf hbf");
+    let koeln = cluster_of("köln hbf");
+    let ods: [(&str, ClusterId, ClusterId, TicketMode, u8); 9] = [
+        (
+            "FRA->MUC flex",
+            fra.clone(),
+            muc.clone(),
+            TicketMode::Flex,
+            2,
+        ),
+        (
+            "Essen->Nürnberg flex",
+            essen.clone(),
+            nuern.clone(),
+            TicketMode::Flex,
+            2,
+        ),
+        (
+            "Düsseldorf->Köln flex",
+            duss.clone(),
+            koeln.clone(),
+            TicketMode::Flex,
+            2,
+        ),
+        ("HAM->MUC flex", ham, muc.clone(), TicketMode::Flex, 2),
+        ("FRA->Basel flex", fra.clone(), bas, TicketMode::Flex, 2),
+        ("FRA->Stuttgart flex", fra.clone(), stu, TicketMode::Flex, 2),
+        (
+            "FRA->MUC regional",
+            fra.clone(),
+            muc.clone(),
+            TicketMode::Regional,
+            2,
+        ),
+        ("Essen->Nürnberg flex t3", essen, nuern, TicketMode::Flex, 3),
+        ("Düsseldorf->Köln flex t3", duss, koeln, TicketMode::Flex, 3),
     ];
 
     let cfg = RoutingConfig::default();
-    for (label, orig, dest, mode) in ods {
+    for (label, orig, dest, mode, max_transfers) in ods {
         let req = QueryRequest {
             origin: orig,
             destination: dest,
@@ -1176,7 +1208,7 @@ fn real_data_structural_regression_and_latency_bench() {
             max_dep,
             mode,
             walk_pace: WalkPace::Normal,
-            max_transfers: 2,
+            max_transfers,
             risk: RiskProfile::Balanced,
             theta: RiskProfile::Balanced.default_theta(),
             include_alternatives: true,
@@ -1220,10 +1252,17 @@ fn real_data_structural_regression_and_latency_bench() {
             !resp.itineraries.is_empty(),
             "[{label}] expected non-empty itineraries"
         );
-        if label == "FRA->MUC flex" {
+        if matches!(
+            label,
+            "FRA->MUC flex"
+                | "Essen->Nürnberg flex"
+                | "Düsseldorf->Köln flex"
+                | "Essen->Nürnberg flex t3"
+                | "Düsseldorf->Köln flex t3"
+        ) {
             assert!(
                 med < 1_000.0,
-                "FRA->MUC flex median {med:.1} ms exceeded 1000 ms budget"
+                "{label} median {med:.1} ms exceeded 1000 ms budget"
             );
         }
         if mode == TicketMode::Regional {
@@ -1294,5 +1333,320 @@ fn real_data_structural_regression_and_latency_bench() {
         for it in fastest {
             eprintln!("  {}", fmt_it(it));
         }
+        // Assert zero cluster U-turns across all real-DE ODs.
+        let uturns = count_cluster_uturns(&tt, &resp.itineraries);
+        eprintln!("  uturns_cluster={uturns}");
+        assert_eq!(uturns, 0, "[{label}] found {uturns} cluster U-turn loops");
     }
+    let rss = current_rss_mb();
+    eprintln!("RSS after real_data bench (incl. t3): {rss:.1} MB");
+    assert!(
+        rss < 1_024.0,
+        "RSS {rss:.1} MB exceeded 1024 MB steady-state target"
+    );
+}
+
+fn current_rss_mb() -> f64 {
+    let pid = std::process::id().to_string();
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+    else {
+        return 0.0;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        / 1024.0
+}
+
+fn count_cluster_uturns(
+    tt: &rtr_timetable::Timetable,
+    itins: &[rtr_routing::ResilientItinerary],
+) -> usize {
+    use std::collections::HashSet;
+    let cluster_key = |sid: &str| -> String {
+        tt.stop_idx_str(sid)
+            .and_then(|idx| tt.cluster_id_of(idx))
+            .map(|c| c.canonical_key())
+            .unwrap_or_else(|| sid.to_string())
+    };
+    let mut bad = 0usize;
+    for it in itins {
+        if it.legs.len() < 2 {
+            continue;
+        }
+        let mut seq: Vec<String> = Vec::new();
+        for leg in &it.legs {
+            let fc = cluster_key(&leg.from_stop);
+            let tc = cluster_key(&leg.to_stop);
+            if seq.last() != Some(&fc) {
+                seq.push(fc);
+            }
+            if seq.last() != Some(&tc) {
+                seq.push(tc);
+            }
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for c in &seq {
+            if !seen.insert(c.as_str()) {
+                bad += 1;
+                break;
+            }
+        }
+    }
+    bad
+}
+
+#[test]
+fn fixture8_no_hub_uturn_loop_preserves_inter_level_and_stay_seated() {
+    // Reproduces the live-shadow QA loop on FRA -> MUC:
+    //   S9 (Frankfurt Hbf tief -> Frankfurt-Niederrad)
+    //   -> RE3 (Frankfurt-Niederrad -> Frankfurt(Main)Hbf)
+    //   -> ICE 41 (Frankfurt(Main)Hbf -> München Hbf)
+    // Must reject the origin-cluster U-turn (and intermediate cluster cycles),
+    // while keeping direct ICE 41, intermediate inter-level transfers, and
+    // stay-seated block_id continuations.
+    let fra = make_cluster("2or8");
+    let nied = make_cluster("nied");
+    let wue = make_cluster("wue");
+    let muc = make_cluster("11vv");
+    let mut tt = SyntheticTimetable::new();
+    let st = |stop: u32,
+              seq: u32,
+              sched_arr: SchedEpoch,
+              sched_dep: SchedEpoch,
+              pickup: bool,
+              drop_off: bool| ViewStopTime {
+        stop,
+        seq,
+        sched_arr,
+        sched_dep,
+        pickup,
+        drop_off,
+    };
+
+    let fra_tief = tt.add_stop(
+        StopId::new("2or8_tief").unwrap(),
+        "Frankfurt Hbf (tief)",
+        fra.clone(),
+        LevelTag::Tief,
+        180,
+        true,
+    );
+    let fra_surf = tt.add_stop(
+        StopId::new("2or8_surf").unwrap(),
+        "Frankfurt(Main)Hbf",
+        fra.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let nied_p1 = tt.add_stop(
+        StopId::new("nied_p1").unwrap(),
+        "Frankfurt-Niederrad",
+        nied.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let wue_tief = tt.add_stop(
+        StopId::new("wue_tief").unwrap(),
+        "Würzburg Hbf (tief)",
+        wue.clone(),
+        LevelTag::Tief,
+        120,
+        true,
+    );
+    let wue_surf = tt.add_stop(
+        StopId::new("wue_surf").unwrap(),
+        "Würzburg Hbf",
+        wue.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+    let muc_p1 = tt.add_stop(
+        StopId::new("11vv_p1").unwrap(),
+        "München Hbf",
+        muc.clone(),
+        LevelTag::Surface,
+        0,
+        true,
+    );
+
+    // Inter-level edges inside FRA and WUE clusters.
+    tt.add_footpath(fra_tief, fra_surf, 180, true, true);
+    tt.add_footpath(fra_surf, fra_tief, 180, true, true);
+    tt.add_footpath(wue_tief, wue_surf, 120, true, true);
+    tt.add_footpath(wue_surf, wue_tief, 120, true, true);
+    tt.close_footpaths();
+
+    let fv = op_uid("fv_free", "DB");
+    let rv = op_uid("rv_free", "DB");
+
+    // U-turn prefix: S9 (FRA tief 11:20 -> Niederrad 11:26) -> RE3 (Niederrad 11:32 -> FRA surf 11:40).
+    let u_s9 = juid(&rv, "S", "S9", &fra, &nied, "s9_uturn");
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("S9", "S", false, rv.clone(), u_s9, false),
+        vec![
+            st(fra_tief, 1, hhmm(11, 20), hhmm(11, 20), true, false),
+            st(nied_p1, 2, hhmm(11, 26), hhmm(11, 26), false, true),
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+    let u_re3 = juid(&rv, "RE", "RE3", &nied, &fra, "re3_uturn");
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("RE3", "RE", false, rv.clone(), u_re3, false),
+        vec![
+            st(nied_p1, 1, hhmm(11, 32), hhmm(11, 32), true, false),
+            st(fra_surf, 2, hhmm(11, 40), hhmm(11, 40), false, true),
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+
+    // Direct ICE 41 (FRA surf 11:57 -> MUC 15:07).
+    let u_ice41 = juid(&fv, "ICE", "ICE 41", &fra, &muc, "ice41");
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("ICE 41", "ICE", true, fv.clone(), u_ice41, false),
+        vec![
+            st(fra_surf, 1, hhmm(11, 57), hhmm(11, 57), true, false),
+            st(muc_p1, 2, hhmm(15, 7), hhmm(15, 7), false, true),
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+
+    // Valid intermediate inter-level transfer at WUE:
+    //   RE55 (FRA surf 10:30 -> WUE tief 12:00) -[inter-level]-> RE80 (WUE surf 12:10 -> MUC 14:40).
+    let u_re55 = juid(&rv, "RE", "RE55", &fra, &wue, "re55_wue");
+    let (_, t_re55) = tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("RE55", "RE", false, rv.clone(), u_re55, false),
+        vec![
+            st(fra_surf, 1, hhmm(10, 30), hhmm(10, 30), true, false),
+            st(wue_tief, 2, hhmm(12, 0), hhmm(12, 0), false, true),
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+    let u_re80 = juid(&rv, "RE", "RE80", &wue, &muc, "re80_wue");
+    tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("RE80", "RE", false, rv.clone(), u_re80, false),
+        vec![
+            st(wue_surf, 1, hhmm(12, 10), hhmm(12, 10), true, false),
+            st(muc_p1, 2, hhmm(14, 40), hhmm(14, 40), false, true),
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+
+    // Valid stay-seated block_id continuation at WUE (0 transfers):
+    //   RE55 (FRA surf -> WUE tief) stay-seated -> RB80 (WUE tief 12:05 -> MUC 15:10).
+    let u_rb80 = juid(&rv, "RB", "RB80", &wue, &muc, "rb80_stay");
+    let (_, t_rb80) = tt.add_route_with_trip(
+        SyntheticTimetable::make_trip_meta("RB80", "RB", false, rv, u_rb80, false),
+        vec![
+            st(wue_tief, 1, hhmm(12, 5), hhmm(12, 5), true, false),
+            st(muc_p1, 2, hhmm(15, 10), hhmm(15, 10), false, true),
+        ],
+        vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+        RealtimeState::Scheduled,
+    );
+    tt.set_stay_seated(t_re55, t_rb80);
+
+    let req = QueryRequest {
+        origin: fra,
+        destination: muc,
+        min_dep: hhmm(10, 0),
+        max_dep: hhmm(12, 30),
+        mode: TicketMode::Flex,
+        walk_pace: WalkPace::Normal,
+        max_transfers: 2,
+        risk: RiskProfile::Balanced,
+        theta: RiskProfile::Balanced.default_theta(),
+        include_alternatives: true,
+    };
+    let resp = route_query(
+        &tt,
+        &NoForecastSource,
+        &req,
+        EpochSec::new(BASE_DAY_UTC + 9 * 3600),
+        &RoutingConfig::default(),
+    )
+    .unwrap();
+
+    // Direct ICE 41 must be returned.
+    assert!(
+        resp.itineraries
+            .iter()
+            .any(|it| it.legs.len() == 1 && it.legs[0].line_name == "ICE 41"),
+        "expected direct ICE 41"
+    );
+    // U-turn loop S9 -> RE3 -> ICE 41 must NOT appear.
+    assert!(
+        !resp.itineraries.iter().any(|it| {
+            it.legs.len() == 3
+                && it.legs[0].line_name == "S9"
+                && it.legs[1].line_name == "RE3"
+                && it.legs[2].line_name == "ICE 41"
+        }),
+        "hub U-turn loop S9 -> RE3 -> ICE 41 must be pruned!"
+    );
+    // Zero itineraries may re-enter FRA or visit any cluster twice.
+    let mut stop_cluster_map = std::collections::HashMap::new();
+    for (sid, cl) in [
+        ("2or8_tief", "FRA"),
+        ("2or8_surf", "FRA"),
+        ("nied_p1", "NIED"),
+        ("wue_tief", "WUE"),
+        ("wue_surf", "WUE"),
+        ("11vv_p1", "MUC"),
+    ] {
+        stop_cluster_map.insert(sid, cl);
+    }
+    for it in &resp.itineraries {
+        let mut seq: Vec<&str> = Vec::new();
+        for leg in &it.legs {
+            let fc = stop_cluster_map[leg.from_stop.as_str()];
+            let tc = stop_cluster_map[leg.to_stop.as_str()];
+            if seq.last() != Some(&fc) {
+                seq.push(fc);
+            }
+            if seq.last() != Some(&tc) {
+                seq.push(tc);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for c in seq {
+            assert!(
+                seen.insert(c),
+                "itinerary {:?} revisited cluster {c}",
+                it.legs
+                    .iter()
+                    .map(|l| l.line_name.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    // Intermediate inter-level transfer RE55 -> RE80 at WUE must survive.
+    assert!(
+        resp.itineraries.iter().any(|it| {
+            it.legs.len() == 2 && it.legs[0].line_name == "RE55" && it.legs[1].line_name == "RE80"
+        }),
+        "inter-level transfer at intermediate hub WUE must be preserved"
+    );
+    // Stay-seated block_id continuation RE55 -> RB80 (0 transfers) must survive.
+    assert!(
+        resp.itineraries.iter().any(|it| {
+            it.transfers == 0
+                && it.legs.len() == 2
+                && it.legs[0].line_name == "RE55"
+                && it.legs[1].line_name == "RB80"
+                && it.legs[1].is_stay_seated_from_prev
+        }),
+        "stay-seated block_id continuation at WUE must be preserved"
+    );
 }
