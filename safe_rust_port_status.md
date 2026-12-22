@@ -275,3 +275,58 @@
 3. **Deterministic node→`(trip, pos)` CSR writeback + fixed `KTILE = 1024` partitioning:** Guarantees exact `0.000e0` `t=1` vs `t=8` determinism even on overlapping trips, matching plan §5.3 without mutex contention or atomic float ordering drift.
 4. **Fast 256-entry Castagnoli CRC32C LUT in `rtr-ml/src/container.rs`:** `rtr_core` is frozen with a bit-by-bit CRC32C loop (~50 ms on 6 MB). Adding a private table-driven CRC32C verified equal to `rtr_core::crc32c` speeds up bundle verification without modifying `rtr-core`.
 5. **Follow-up optimization opportunity before retiring `services/rtrm-cpu/`:** Closing the remaining `3.0×` gap vs C++ v3 (`1.47s → ~0.5s` on L3) can be done with explicit `pulp` SIMD inside `FactorizedEdgeGATv2` gather/softmax, `sha2/asm` (or `ring::digest`) to cut crypto verify from `38 ms → < 5 ms`, and reusing workspace buffers across `forward()` calls (plus validating on Linux AVX-512).
+
+---
+
+## Stage 3 — serve
+
+- **Branch:** `feat/s3-serve` (rebased onto `origin/main` `a59d419`)
+- **Ownership:** `crates/rtr-serve/`, `bins/rtr/`, `Cargo.lock`, and this section of `safe_rust_port_status.md` (`rtr-core`, `rtr-timetable`, `rtr-ingest`, `rtr-routing`, `rtr-ml`, `rtr-archive`, `bins/rtr-cli`, `engine/`, and `services/` untouched).
+
+### Deliverables Summary
+1. **`crates/rtr-serve` (`#![forbid(unsafe_code)]`, crate-wide `#![deny(clippy::indexing_slicing)]`, zero non-test `unwrap`/`expect`/`panic`):**
+   - `src/world.rs`: Three independent `ArcSwap`s (`ArcSwapOption<Timetable>`, `ArcSwap<RtOverlay>`, `Arc<ArcSwap<ForecastSnapshot>>` shared with shadow runner) with seqlock `swap_epoch` so request snapshots never tear a new timetable with an old overlay and RT ticks never rebuild or double `Timetable`. Tracks `(timetable, overlay, forecast)` generation IDs.
+   - `src/forecast.rs`: Swappable `ForecastSnapshot` wrapping `Arc<dyn ForecastSource>` (ready for `rtr-ml` `.rtrm` v2 drop-in).
+   - `src/shadow.rs`: `[champion, challenger]` shadow slots (`ShadowForecastSlots`) with pinned `N-1` `previous` rollback slot, detached single-permit blocking comparison runner, and comparison counters (`compared`, `skipped_busy`, `errors`, `same_best_tradeoff`, `same_itinerary_set`, `mean_abs_delta_expected_min`).
+   - `src/audit.rs`: Bounded non-blocking `mpsc` typed `AuditBus` (`try_send` never blocks `/api/route`), drop/write/error counters, `by_kind` breakdown, and optional durable JSONL append sink (counts `written` strictly after flush).
+   - `src/refresh.rs`: Separate latest-wins single-flight RT refresh trigger (`Notify` coalescing) + `FileRtSource` polling local `.pb` files on `spawn_blocking` (never sharing `RoutingPool`).
+   - `src/reload.rs`: Single-flight static GTFS pair reload (`fv_free + rv_free`) swapping `Arc<Timetable>` atomically and triggering RT refresh.
+   - `src/readiness.rs`: Anti-stale / anti-freeze health assessment with explicit `degraded_reason` precedence (`missing_feed`, `model_checksum_failed`, `rt_frozen`, `forecast_stale`). `--allow-no-forecast` allows only *missing* forecasts as HTTP 200 flagged `degraded: true` + `"no_forecast_allowed"`; *stale* forecasts (`> 900s`) still fail `/readyz` (503).
+   - `src/manifest.rs`: Stamps `x-rtr-replay-manifest` header and `replay_manifest` JSON field with SHA-256 of all 6 determinism inputs (`feed_content_hashes`, `rtrm_bundle_hash`, `wall_clock_now`, `calib_wal_offset`, `static_config_hashes`, `rng_algo_and_seed` + `isa_thread_mode`).
+   - `src/query.rs` / `src/api.rs` / `src/admin.rs` / `src/server.rs` / `src/config.rs` / `src/state.rs` / `src/error.rs`: Public router (`/livez`, `/readyz`, `/api/health`, `/api/stations`, `GET`/`POST /api/route`, optional `web-app/dist` SPA fallback via `tower-http`, 64 KiB body cap, `503` + `Retry-After: 1` backpressure gate) strictly separated from admin router (`/admin/status`, `/admin/reload`, `/admin/audit-stats` + optional constant-time bearer `RTR_ADMIN_TOKEN`). Zero fabricated `+5/+10/+15/+12` quantiles.
+2. **`bins/rtr` (`#![forbid(unsafe_code)]`):**
+   - Flags/env: `--role monolith|control|edge`, `--bind` (`RTR_BIND`, default `127.0.0.1:8080`), `--admin-bind` (`ADMIN_BIND`, default `127.0.0.1:8081`), `--gtfs-dir` (`RTR_GTFS_DIR`), `--rt-file` (`RTR_RT_FILE`), `--data-dir` (`RTR_DATA_DIR`), `--web-dist` (`RTR_WEB_DIST`), `--audit-jsonl` (`RTR_AUDIT_JSONL`), `--rt-poll-secs` (`RTR_RT_POLL_SECS`, default `15`), `--allow-no-forecast`, `--service-date`, `--routing-threads`, `--max-concurrent-routes`.
+   - Rejects `--role monolith|control` in edge-only builds; cleanly aborts refresh loop and flushes audit sink on `Ctrl-C`.
+   - Feature split excludes `rtr-archive`, `rtr-ml`, and `zstd-sys` under `--no-default-features --features edge`.
+3. **Tests (`crates/rtr-serve/tests/`):**
+   - `http_api.rs` (`20` tests on `127.0.0.1:0`): `/livez`, `/readyz` (healthy, `missing_feed`, `forecast_stale` boundary at 900s, `rt_frozen` by content hash, `model_checksum_failed`, `allow_no_forecast`), `/api/health` (`active_delayed_trips` vs `cumulative_delayed_today`), `/api/stations`, `/api/route` GET & POST (`mode=regional`, `walk_pace`, `max_transfers`, `risk=p90`, `alternatives=false`, origin-TZ `HH:MM`, invalid requests -> `400`/`404`/`413`, backpressure `503`, `ReplayManifest` 6 inputs + header, zero placeholder quantiles, RT delay preserves `sched_dep`), admin isolation + bearer token + synthetic GTFS reload, SPA serving and absent `web-dist` fallback.
+   - `audit_shadow.rs` (`9` tests on `127.0.0.1:0`): bounded audit bus + non-blocking stalled consumer + JSONL sink, `[champion, challenger]` comparison + promote + `N-1` rollback, `Arc::ptr_eq` proving RT ticks never rebuild `Timetable`, refresh error counting, latest-wins single-flight coalescing (`200` triggers -> `<= 6` runs), static config hashing.
+   - `real_data.rs` (`1` `#[ignore]` smoke test over `RTR_GTFS_DIR` + optional `RTR_RT_FILE`).
+
+### Verification Results (`CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2`)
+- `cargo +stable fmt --all --check` — **PASS**
+- `cargo +stable clippy --workspace --all-targets --locked --ignore-rust-version -- -D warnings` — **PASS** (0 warnings)
+- `cargo test --workspace --locked` — **PASS** (`139` unit/integ + `2` `compile_fail` doctests passed, `4` ignored, `0` failed; `rtr-serve`: `29` passed, `1` ignored)
+- `cargo check -p rtr --no-default-features --features edge --locked` — **PASS**
+- `cargo tree -p rtr --no-default-features --features edge -i zstd-sys --locked` — **PASS** (absent; `rtr-archive` and `rtr-ml` also absent)
+- `cargo tree -p rtr --locked | grep -E 'openssl|native-tls|libsqlite3-sys'` — **CLEAN** (none present)
+
+### Real-Data Smoke Observation (`#[ignore]`)
+- Ran `real_data_end_to_end_smoke` (`--release --ignored --nocapture`) against real DE `fv_free.zip + rv_free.zip + realtime-free.pb`:
+  - `reload`: `stops=25512 clusters=8193 trips=43647` in **`778 ms`**
+  - `rt`: `entity_count=107324 matched_trips=9586 overlay_generation=2`
+  - `health`: `active_delayed=3790 cumulative=4411 reason="none"`
+  - `stations`: Frankfurt hub returned (`cluster=417, departure_count=2228, served_stop_count=41/51`)
+  - **Follow-up perf note for `rtr-routing`:** Full DE `FRA -> MUC` `route_query` over 43k trips exceeded a 45s cap (likely due to per-call `Vec` allocations in `TimetableRtView` / RAPTOR inner loops; outside `rtr-serve` ownership).
+
+### Autonomous Engineering Decisions
+1. **Added `rtr-ingest` as a direct dependency of `rtr-serve`.**
+   - *Rationale:* Allows `refresh.rs` (`decode_gtfs_rt_into_overlay`, `HealthCounters`), `reload.rs` (`ingest_gtfs_pair_from_dir`), and `query.rs` (`parse_tz`, `service_day_anchor_utc`) to live directly inside `rtr-serve` without duplicating glue code in `bins/rtr` or pulling `eu-xml`/`openboards` features into `rtr-serve`.
+   - *Alternative considered:* Callback traits in `rtr-serve` wired from `bins/rtr` — rejected as unnecessary indirection since `rtr-ingest` default (`gtfs`) is pure safe Rust with no C deps and is already required by `edge`.
+2. **`ArcSwapOption<Timetable>` + `swap_epoch` seqlock in `World`.**
+   - *Rationale:* Keeps `Timetable`, `RtOverlay`, and `ForecastSnapshot` as three strictly independent `ArcSwap`s (no `Timetable` doubling on RT ticks), represents unloaded timetable honestly as `None` (`missing_feed`), and guarantees a request never pairs a new timetable with an old overlay's `TripIdx` space.
+3. **`allow_no_forecast` covers *missing* forecasts only (still 503 on *stale*).**
+   - *Rationale:* Prevents an expired forecast (`> 900s`) from masquerading as no-forecast mode during side-by-side verification, while letting fresh side-by-side tests without a model run with explicit `degraded: true` and `mode: "no_forecast_allowed"`.
+4. **Minimal dependency-free HTTP/1.1 test client in `tests/common/mod.rs`.**
+   - *Rationale:* Avoids adding `reqwest`/`rustls`/`ring` into `rtr-serve` or the slim `edge` build lockfile.
+5. **Note on `Cargo.lock`:** Added only 5 cached pure-Rust crates (`lazy_static`, `nu-ansi-term`, `sharded-slab`, `thread_local`, `tracing-subscriber`). Regenerated strictly offline after rebasing onto `origin/main` `a59d419`.
