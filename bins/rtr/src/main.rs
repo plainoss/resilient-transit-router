@@ -4,15 +4,19 @@
 //! Wires `rtr-serve` (public + admin HTTP), the static GTFS pair loader
 //! (`--gtfs-dir`), the optional local GTFS-RT poller (`--rt-file`), static
 //! config hashing (`--data-dir`), the audit bus (`--audit-jsonl`), and under
-//! `--features control` the `rtr-ml` `.rtrm` v2 inference worker, `HourlyWal`,
+//! `--features control` conditional-GET HTTP GTFS-RT polling (`--rt-url`,
+//! `--rt-etag-file`), the `rtr-ml` `.rtrm` v2 inference worker, `HourlyWal`,
 //! and `rtr-archive` Bronze `zstd` archiver.
 //!
 //! Feature split: `--no-default-features --features edge` compiles **without**
-//! `rtr-archive`, `rtr-ml` (and therefore `zstd-sys`). Roles `monolith` /
-//! `control` are rejected at startup by an edge-only build.
+//! `rtr-archive`, `rtr-ml`, `rtr-ingest/http` (and therefore `zstd-sys` /
+//! `reqwest`). Roles `monolith` / `control` are rejected at startup by an
+//! edge-only build.
 
 #[cfg(feature = "control")]
 mod control;
+#[cfg(feature = "control")]
+mod http_rt;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -81,6 +85,16 @@ struct Args {
     /// Local GTFS-RT `.pb` file to poll (side-by-side verification; no network).
     #[arg(long, env = "RTR_RT_FILE")]
     rt_file: Option<PathBuf>,
+
+    /// Conditional-GET HTTP/HTTPS GTFS-RT protobuf feed URL (`control`/`monolith` only).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RT_URL")]
+    rt_url: Option<String>,
+
+    /// Persistent `ETag` / `If-Modified-Since` state file for `--rt-url` (`control`/`monolith` only).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RT_ETAG_FILE")]
+    rt_etag_file: Option<PathBuf>,
 
     /// Directory holding static JSON configs (`transfer_times`,
     /// `systemanschluss_holds`, `hub_platforms`, `calendar_ferien_de`); hashed
@@ -204,6 +218,23 @@ async fn main() -> ExitCode {
     }
 }
 
+fn validate_rt_args(
+    rt_file: Option<&std::path::Path>,
+    rt_url: Option<&str>,
+    rt_etag_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    if rt_file.is_some() && rt_url.is_some() {
+        return Err(
+            "cannot specify both --rt-url and --rt-file; configure only one GTFS-RT source"
+                .to_string(),
+        );
+    }
+    if rt_etag_file.is_some() && rt_url.is_none() {
+        return Err("--rt-etag-file requires --rt-url".to_string());
+    }
+    Ok(())
+}
+
 async fn run(args: Args) -> Result<(), String> {
     if args.role.needs_control_features() && !cfg!(feature = "control") {
         return Err(format!(
@@ -211,13 +242,27 @@ async fn run(args: Args) -> Result<(), String> {
             args.role.as_str()
         ));
     }
+    #[cfg(feature = "control")]
+    let rt_url = args
+        .rt_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    #[cfg(not(feature = "control"))]
+    let rt_url: Option<&str> = None;
+    #[cfg(feature = "control")]
+    let rt_etag_file = args.rt_etag_file.as_deref();
+    #[cfg(not(feature = "control"))]
+    let rt_etag_file: Option<&std::path::Path> = None;
+    validate_rt_args(args.rt_file.as_deref(), rt_url, rt_etag_file)?;
+
     let service_dates = parse_dates(&args.service_dates)?;
 
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let config = ServeConfig {
         role: args.role.as_str().to_string(),
         allow_no_forecast: args.allow_no_forecast,
-        require_rt: args.rt_file.is_some(),
+        require_rt: args.rt_file.is_some() || rt_url.is_some(),
         routing_threads: args.routing_threads,
         max_concurrent_routes: args.max_concurrent_routes,
         web_dist: Some(args.web_dist.clone()),
@@ -227,6 +272,15 @@ async fn run(args: Args) -> Result<(), String> {
             .filter(|s| !s.is_empty()),
         static_config_hashes: load_static_config_hashes(args.data_dir.as_deref()),
         ..ServeConfig::default()
+    };
+    #[cfg(feature = "control")]
+    let http_rt_source = match rt_url {
+        Some(url) => Some(Arc::new(http_rt::HttpRtSource::new(
+            config.rt_feed_id.clone(),
+            url,
+            args.rt_etag_file.clone(),
+        )?)),
+        None => None,
     };
     let (audit, audit_task) = AuditBus::spawn(
         config.audit_capacity,
@@ -273,12 +327,39 @@ async fn run(args: Args) -> Result<(), String> {
         tracing::warn!("no --gtfs-dir: timetable unloaded; /readyz will report missing_feed");
     }
 
+    let poll_interval = Duration::from_secs(args.rt_poll_secs.max(1));
+    #[cfg(feature = "control")]
+    let refresh_task = if let Some(http_src) = http_rt_source {
+        tracing::info!(
+            url = %http_src.redacted_url(),
+            etag_file = ?args.rt_etag_file,
+            poll_secs = poll_interval.as_secs(),
+            "starting conditional-GET HTTP GTFS-RT poller"
+        );
+        Some(tokio::spawn(http_rt::run_http_refresh_loop(
+            Arc::clone(&state),
+            http_src,
+            poll_interval,
+            rt_observer,
+        )))
+    } else {
+        args.rt_file.clone().map(|rt_file| {
+            let source: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(rt_file));
+            tokio::spawn(run_refresh_loop_with_observer(
+                Arc::clone(&state),
+                source,
+                poll_interval,
+                rt_observer,
+            ))
+        })
+    };
+    #[cfg(not(feature = "control"))]
     let refresh_task = args.rt_file.clone().map(|rt_file| {
         let source: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(rt_file));
         tokio::spawn(run_refresh_loop_with_observer(
             Arc::clone(&state),
             source,
-            Duration::from_secs(args.rt_poll_secs.max(1)),
+            poll_interval,
             rt_observer,
         ))
     });
@@ -303,4 +384,33 @@ async fn run(args: Args) -> Result<(), String> {
     drop(state);
     let _ = tokio::time::timeout(Duration::from_secs(5), audit_task).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn rt_arg_validation_rejects_conflicts_and_orphan_etag_file() {
+        assert!(validate_rt_args(None, None, None).is_ok());
+        assert!(validate_rt_args(Some(Path::new("a.pb")), None, None).is_ok());
+        assert!(validate_rt_args(None, Some("https://example.com/rt.pb"), None).is_ok());
+        assert!(
+            validate_rt_args(
+                None,
+                Some("https://example.com/rt.pb"),
+                Some(Path::new("etag.json"))
+            )
+            .is_ok()
+        );
+        let conflict = validate_rt_args(
+            Some(Path::new("a.pb")),
+            Some("https://example.com/rt.pb"),
+            None,
+        );
+        assert!(conflict.is_err());
+        let orphan = validate_rt_args(None, None, Some(Path::new("etag.json")));
+        assert!(orphan.is_err());
+    }
 }

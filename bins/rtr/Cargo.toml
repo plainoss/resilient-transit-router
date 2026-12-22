@@ -16,9 +16,10 @@ control = [
     "dep:rtr-archive",
     "dep:rtr-ml",
     "rtr-ingest/eu-xml",
+    "rtr-ingest/http",
     "rtr-ingest/openboards",
 ]
-# Slim edge profile: excludes rtr-archive, arrow, parquet, zstd-sys, rtr-ml, eu-xml, openboards.
+# Slim edge profile: excludes rtr-archive, arrow, parquet, zstd-sys, rtr-ml, eu-xml, http, openboards.
 edge = ["rtr-timetable/wire"]
 
 [dependencies]

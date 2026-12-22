@@ -150,6 +150,18 @@ impl RefreshTrigger {
         self.trigger_runs.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records that a refresh attempt started (for external refresh loops such
+    /// as conditional HTTP polling in `bins/rtr`).
+    pub fn record_run(&self) {
+        self.runs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records that a refresh attempt failed (for external refresh loops such
+    /// as conditional HTTP polling in `bins/rtr`).
+    pub fn record_failure(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn stats(&self) -> RefreshStats {
         let triggers = self.triggers.load(Ordering::Relaxed);
         RefreshStats {

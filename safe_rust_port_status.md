@@ -812,3 +812,41 @@
 - `cargo test --workspace --locked` — **PASS** (`rtr` 1, `rtr-archive` 4, `rtr-cli` 32, `rtr-core` 29, `rtr-ingest` 10+6 [1 ign], `rtr-ml` 16+3 [1 ign], `rtr-routing` 21+5+10 [1 ign], `rtr-serve` 1+12+28 [1 ign], `rtr-timetable` 18, doc-tests 2; total `198` passed, `0` failed, `4` ignored)
 - `cargo check -p rtr --no-default-features --features edge --locked` — **PASS**
 - `cargo tree -p rtr --no-default-features --features edge --locked -e normal --prefix none | grep -qx 'zstd-sys.*'` — **PASS** (`OK: zstd-sys absent from edge tree`)
+
+---
+
+## Stage 5 — prod-wire-http-rt
+
+- **Branch:** `feat/prod-wire-http-rt` (from `origin/main` `f816e69`)
+- **Ownership / Files Changed:** `bins/rtr/Cargo.toml`, `bins/rtr/src/main.rs`, `bins/rtr/src/http_rt.rs`, `crates/rtr-serve/src/refresh.rs` (additive `RefreshTrigger::{record_run, record_failure}` only, `+12` lines), and this section of `safe_rust_port_status.md`. Zero `Cargo.lock` edits.
+
+### Changes
+1. **`bins/rtr/Cargo.toml`:** enabled `rtr-ingest/http` under `control` only, keeping `--no-default-features --features edge` 100% free of `reqwest`, `rtr-ml`, `rtr-archive`, `zstd-sys`, `openssl`, `native-tls`, and `libsqlite3-sys` (`Cargo.lock` unchanged).
+2. **`bins/rtr/src/main.rs`:**
+   - Added `#[cfg(feature = "control")]` CLI flags: `--rt-url <URL>` (`RTR_RT_URL`) and `--rt-etag-file <PATH>` (`RTR_RT_ETAG_FILE`).
+   - Added `validate_rt_args` rejecting conflicting `--rt-url` + `--rt-file` and orphan `--rt-etag-file` without `--rt-url`.
+   - Sets `ServeConfig::require_rt = args.rt_file.is_some() || rt_url.is_some()` and constructs `HttpRtSource` before `spawn_servers` so insecure non-loopback `http://` URLs fail fast at startup.
+   - Logs redacted URL (`redact_url_for_log` strips userinfo, query string, and fragment so API keys never leak to logs).
+3. **`bins/rtr/src/http_rt.rs` (`#[cfg(feature = "control")]`, `#![forbid(unsafe_code)]`, `#![deny(clippy::indexing_slicing)]`, zero non-test `unwrap`/`expect`/`panic`):**
+   - `HttpRtFrame` and `HttpRtSource` wrapping `rtr_ingest::HttpConditionalFetcher` + a lightweight current-thread Tokio runtime (calling `shutdown_background()` in `Drop` so dropping on a Tokio worker thread never panics).
+   - `fetch_frame(&self) -> Result<Option<HttpRtFrame>, String>`: returns `Ok(None)` on `304 Not Modified`, `Ok(Some(HttpRtFrame { feed_id, bytes, sha256_hex, fetched_ts, etag, last_modified }))` on `200 OK`, and `Err(reason)` on failure after retries.
+   - `refresh_http_once` & `run_http_refresh_loop`: on `304 Not Modified`, leaves existing `Arc<RtOverlay>`, `overlay_generation`, and `last_entity_change_ts` completely untouched (no re-decode, no `RefreshFailed`, no failure bump). On `200 OK`, decodes on `spawn_blocking`, reuses precomputed SHA-256 to detect changes (keeping `last_entity_change_ts` pinned to payload content hashes), invokes `RtFrameObserver` + `notify_world_updated` only when changed, and emits `AuditEvent::RefreshApplied`. On error, increments `refresh.failures` and emits `AuditEvent::RefreshFailed` while leaving the existing overlay intact.
+4. **`crates/rtr-serve/src/refresh.rs` (minimal additive instrumentation):**
+   - Added `RefreshTrigger::record_run(&self)` and `RefreshTrigger::record_failure(&self)` (`+12` lines, zero breaking changes, zero new deps) so `/admin/status` `refresh.{runs, failures}` and Prometheus `rtr_rt_failures_total` remain accurate when `--rt-url` is active.
+5. **Tests added (`bins/rtr/src/`):**
+   - `main.rs::tests::rt_arg_validation_rejects_conflicts_and_orphan_etag_file`.
+   - `http_rt::tests::rejects_non_loopback_plaintext_http_and_redacts_secrets`.
+   - `http_rt::tests::http_rt_sequence_200_304_500_backoff_200_and_persisted_etag`: ephemeral `127.0.0.1:0` server exercising `200` → `304 Not Modified` (verifying `If-None-Match` + `If-Modified-Since`, identical `Arc::ptr_eq`, pinned `last_entity_change_ts`, `failures == 0`) → `500` backoff retry → `200` (`v2`, updated ETag & observer) → exhausted `500` (`failures == 1`, overlay preserved) → fresh source reloading persisted `ETag` (`v2`) and receiving `304` on `spawn_blocking` → safe `drop` inside `#[tokio::test]` + `audit.stats().emitted == 3`.
+
+### Decisions
+- **Custom `refresh_http_once` / `run_http_refresh_loop` instead of squeezing `304` into `RtFrameSource::fetch -> Result<Vec<u8>, String>`:** `RtFrameSource` has no `Ok(None)` variant; returning empty bytes would break decoding and returning `Err` would spam `RefreshFailed` and `rtr_rt_failures_total` on every `304`. Keeping `RtFrameSource` unchanged and adding two 3-line counters on `RefreshTrigger` preserves exact `304` semantics and accurate Prometheus/admin metrics with minimal diff outside `bins/rtr/`.
+- **Fail fast on `--rt-url` + `--rt-file` conflict:** rejecting ambiguity avoids silently ignoring an env var (`RTR_RT_FILE`) when enabling `--rt-url`.
+- **`redact_url_for_log`:** prevents query-string API tokens in transit feed URLs from hitting logs.
+
+### Verification (`CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2`)
+- `cargo +stable fmt --all --check` — **PASS**
+- `cargo +stable clippy -p rtr -p rtr-serve --all-targets --locked --ignore-rust-version -- -D warnings` — **PASS** (`0` warnings)
+- `cargo test -p rtr -p rtr-serve --locked` — **PASS** (`rtr` 4, `rtr-serve` 1+12+28 [1 ignored]; `45` passed, `0` failed, `1` ignored)
+- `cargo check -p rtr --no-default-features --features edge --locked` — **PASS**
+- `cargo tree -p rtr --no-default-features --features edge --locked -e normal --prefix none | awk '{print $1}' | grep -E '^(zstd-sys|reqwest|rtr-ml|rtr-archive)$'` — **PASS** (empty)
+- `cargo tree -p rtr --locked -e normal | grep -E 'openssl|native-tls|libsqlite3-sys'` — **PASS** (empty)
