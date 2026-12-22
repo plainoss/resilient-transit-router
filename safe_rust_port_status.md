@@ -575,3 +575,36 @@
    - *Rationale:* Keeps existing public API and test contract (`audit_shadow.rs:192` asserts `N-1` slot consumption) while guarding all transitions with `transition_lock: Mutex<()>` and checking `route_gate.available_permits() > 0` before dispatch in `api.rs`.
 4. **Module-level bounded `SCRATCH_POOL` (`OnceLock<Mutex<Vec<RaptorScratch>>>`) in `raptor.rs`.**
    - *Rationale:* Reuses scratch buffers even for direct `discover_candidates` / `route_query` callers that do not pass `&RoutingPool`; capped at `(2 * rayon::current_num_threads()).clamp(2, 16)`.
+
+---
+
+## Stage 3.4 — station-search-fix
+
+- **Branch:** `feat/s3-station-search-fix` (from `origin/main` `dc3adc7`)
+- **Ownership:** `crates/rtr-timetable/src/station_search.rs`, `crates/rtr-timetable/src/builder.rs` (display-name selection ONLY — `ClusterId` / `anchor` untouched), and this section of `safe_rust_port_status.md`.
+
+### Root Causes Fixed
+1. **German rail token normalization & `S+U` / `U+S` prefix stripping (`station_search.rs`):**
+   - `norm_station` now maps standalone tokens `hauptbahnhof` → `hbf`, `bahnhof` → `bf`, and `strasse` → `str` (after lowercasing, German umlaut/ß folding, and punctuation-to-space collapsing).
+   - Added `strip_su_prefix` to strip leading standalone `s` / `u` transit-mode prefix tokens (`S+U Berlin Hauptbahnhof`, `U+S ...`, `S ...`, `U ...`) while preserving full-form matching for exact aliases and keeping trailing `s` tokens intact for autocomplete (e.g., `"Berlin S"` matches `"Berlin Spandau"`, not `"S+U Berlin Hauptbahnhof"`).
+   - Fixes `"Berlin Hbf"`, `"Frankfurt Hbf"`, `"Hannover Hbf"`, `"Mainz Hbf"`, `"Dresden Hbf"`, `"Karlsruhe Hbf"`, `"Wiesbaden Hbf"`, `"Mannheim Hbf"`, and `"Bremen Hbf"` (`e1:100h` `"Bremen Hauptbahnhof"` 615 deps now beats `e1:asjv` `"Bremen Hbf"` 4 deps).
+2. **Member stop name matching (`station_search.rs`):**
+   - `search_hubs` now scores each cluster against `cluster.name` AND all unique normalized member stop names in `cluster.members` (reusing `seen_raw`/`seen_norms` scratch buffers to skip duplicate platform names cheaply), taking the best `(match_score + hbf_bonus)` before applying `log10(deps + 1) * 700.0` ranking.
+   - Name matching runs before `cluster_departure_count` so non-matching clusters avoid scanning `routes_at_stop`.
+3. **Generic anchor display-name refinement (`builder.rs`):**
+   - Added `refine_generic_cluster_names` right after Step 5 (`stop_routes` CSR construction) when `is_generic_station_name(&cl.name)` is true (e.g., `"Hauptbahnhof"`, `"Hauptbahnhof (tief)"`, `"Hbf"`, `"S+U Hauptbahnhof"`, `"Bahnhof"` without a city/locality token).
+   - Aggregates departures across served member stops sharing the exact non-generic name and selects the highest-departure name (tie-broken by preferring non-`(tief)/(oben)` then lexicographically smallest name).
+   - Never alters `Cluster::id`, `Cluster::anchor`, `Cluster::members`, or `cluster_by_id`. Preserves specific parent names like `"Frankfurt (Main) Hauptbahnhof"` and `"München Hbf"` untouched.
+
+### Autonomous Engineering Decisions (`station-search-fix`)
+1. **Kept leading `s`/`u` inside `norm_station` and stripped via `strip_su_prefix` only during matching.**
+   - *Rationale:* Preserves exact alias matching (`"S+U Berlin Hauptbahnhof"`) and prevents stripping single-token `"S"`/`"U"` or trailing autocomplete tokens (`"Berlin S"`).
+2. **Aggregated departures by exact member stop name in `refine_generic_cluster_names`.**
+   - *Rationale:* In multi-platform stations like Stuttgart Hbf (`16` surface stops all named `"Stuttgart Hbf"` plus a single `(tief)` stop), summing across identical member names selects `"Stuttgart Hbf"` over a single higher-volume `(tief)` platform while keeping selection deterministic and `HashMap`-order-independent.
+3. **No live-server or real-GTFS run inside this worktree.**
+   - *Rationale:* Local `data/raw` is absent in this worktree and live ports (`:8080`, `:8082`, `:8090`, `:8084`, `:8085`) are off-limits; all 3 live bug patterns are covered by deterministic unit tests.
+
+### Verification (`CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2`)
+- `cargo +stable fmt --all --check` — **PASS**
+- `cargo +stable clippy -p rtr-timetable --all-targets --locked --ignore-rust-version -- -D warnings` — **PASS** (`0` warnings)
+- `cargo test --workspace --locked` — **PASS** (`185` passed + `2` doc-tests = `187` total, `0` failed, `4` ignored: `rtr_archive: 4`, `rtr_cli: 32`, `rtr_core: 29`, `rtr_ingest: 10+6`, `rtr_ml: 16+3`, `rtr_routing: 20+5+9`, `rtr_serve: 1+12+22+0`, `rtr_timetable: 16`, doc-tests: `2`)

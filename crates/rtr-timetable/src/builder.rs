@@ -287,7 +287,7 @@ impl TimetableBuilder {
         }
 
         // 2. Build stable epoch-versioned stop clusters (<= clique_radius_m, cross-feed).
-        let (clusters, cluster_by_id) =
+        let (mut clusters, cluster_by_id) =
             build_clusters(&mut stops, self.cluster_epoch, self.policy.clique_radius_m)?;
 
         // Map cluster overrides from anchor StopId -> ClusterIdx.
@@ -543,6 +543,16 @@ impl TimetableBuilder {
         stop_routes_offsets.push(
             u32::try_from(stop_routes.len())
                 .map_err(|_| TimetableError::IndexOverflow("stop_routes"))?,
+        );
+
+        // 5b. Refine display names ONLY (ClusterId/anchor remain immutable)
+        // when the anchor's name is generic (e.g. "Hauptbahnhof" without a city prefix).
+        refine_generic_cluster_names(
+            &stops,
+            &mut clusters,
+            &routes,
+            &stop_routes_offsets,
+            &stop_routes,
         );
 
         // 6. Build blocks and stay-seated continuation links.
@@ -977,6 +987,72 @@ fn build_clusters(
     }
 
     Ok((clusters, cluster_by_id))
+}
+
+/// Replaces generic cluster display names (e.g. `"Hauptbahnhof"`,
+/// `"Hauptbahnhof (tief)"`, `"Hbf"` without a city prefix) with the
+/// highest-departure non-generic served member stop name (aggregated across
+/// member stops sharing the exact name).
+///
+/// Display name ONLY: never modifies `Cluster::id`, `Cluster::anchor`, or
+/// `Cluster::members`.
+fn refine_generic_cluster_names(
+    stops: &[Stop],
+    clusters: &mut [Cluster],
+    routes: &[Route],
+    stop_routes_offsets: &[u32],
+    stop_routes: &[RouteStop],
+) {
+    for cl in clusters.iter_mut() {
+        if !crate::station_search::is_generic_station_name(&cl.name) {
+            continue;
+        }
+        let mut deps_by_name: HashMap<&str, u32> = HashMap::new();
+        for &m in &cl.members {
+            let Some(st) = stops.get(m.idx()) else {
+                continue;
+            };
+            if crate::station_search::is_generic_station_name(&st.name) {
+                continue;
+            }
+            let (Some(&a), Some(&b)) = (
+                stop_routes_offsets.get(m.idx()),
+                stop_routes_offsets.get(m.idx().wrapping_add(1)),
+            ) else {
+                continue;
+            };
+            let mut stop_deps = 0u32;
+            if let Some(slice) = stop_routes.get(a as usize..b as usize) {
+                for rs in slice {
+                    if let Some(r) = routes.get(rs.route.idx()) {
+                        stop_deps = stop_deps.saturating_add(r.n_trips);
+                    }
+                }
+            }
+            if stop_deps > 0 {
+                let entry = deps_by_name.entry(st.name.as_str()).or_insert(0);
+                *entry = entry.saturating_add(stop_deps);
+            }
+        }
+        let best = deps_by_name.into_iter().max_by(|(na, da), (nb, db)| {
+            da.cmp(db)
+                .then_with(|| {
+                    let norm_a = crate::station_search::norm_station(na);
+                    let norm_b = crate::station_search::norm_station(nb);
+                    let a_level = norm_a
+                        .split_whitespace()
+                        .any(|t| t == "tief" || t == "oben");
+                    let b_level = norm_b
+                        .split_whitespace()
+                        .any(|t| t == "tief" || t == "oben");
+                    b_level.cmp(&a_level)
+                })
+                .then_with(|| nb.cmp(na))
+        });
+        if let Some((name, _)) = best {
+            cl.name = name.to_string();
+        }
+    }
 }
 
 /// Deterministic cluster anchor selection:

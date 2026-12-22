@@ -35,10 +35,11 @@ pub struct ResolvedQuery {
     pub level_filtered: bool,
 }
 
-/// Normalizes a station name for fuzzy matching (lowercase, folds German
-/// umlauts/ß and replaces punctuation with spaces).
+/// Normalizes a station name for fuzzy matching: lowercases, folds German
+/// umlauts/ß, replaces punctuation with spaces, and maps German rail tokens
+/// (`hauptbahnhof` -> `hbf`, `bahnhof` -> `bf`, `strasse` -> `str`).
 pub fn norm_station(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut folded = String::with_capacity(raw.len());
     let mut prev_space = true;
     for ch in raw.chars() {
         for lower in ch.to_lowercase() {
@@ -48,7 +49,7 @@ pub fn norm_station(raw: &str) -> String {
                 'ü' => "ue",
                 'ß' => "ss",
                 c if c.is_alphanumeric() => {
-                    out.push(c);
+                    folded.push(c);
                     prev_space = false;
                     continue;
                 }
@@ -56,19 +57,113 @@ pub fn norm_station(raw: &str) -> String {
             };
             if mapped == " " {
                 if !prev_space {
-                    out.push(' ');
+                    folded.push(' ');
                     prev_space = true;
                 }
             } else {
-                out.push_str(mapped);
+                folded.push_str(mapped);
                 prev_space = false;
             }
         }
     }
-    if out.ends_with(' ') {
-        out.pop();
+    let mut out = String::with_capacity(folded.len());
+    for tok in folded.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mapped = match tok {
+            "hauptbahnhof" => "hbf",
+            "bahnhof" => "bf",
+            "strasse" => "str",
+            other => other,
+        };
+        out.push_str(mapped);
     }
     out
+}
+
+/// Strips leading standalone `s` / `u` transit-mode prefix tokens (e.g. from
+/// `S+U`, `U+S`, `S `, `U `) when at least one non-prefix token remains.
+fn strip_su_prefix(norm: &str) -> &str {
+    let mut rest = norm;
+    while let Some(after) = rest.strip_prefix("s ").or_else(|| rest.strip_prefix("u ")) {
+        rest = after;
+    }
+    if rest.is_empty() || rest == "s" || rest == "u" {
+        norm
+    } else {
+        rest
+    }
+}
+
+/// True when a normalized stop/cluster name consists only of generic station
+/// words and qualifiers without a city/locality name (e.g. `"Hauptbahnhof"`,
+/// `"Hauptbahnhof (tief)"`, `"Hbf"`, `"S+U Hauptbahnhof"`, `"Bahnhof"`).
+pub(crate) fn is_generic_station_name(raw: &str) -> bool {
+    let norm = norm_station(raw);
+    if norm.is_empty() {
+        return true;
+    }
+    let mut has_station_word = false;
+    for tok in norm.split_whitespace() {
+        if matches!(tok, "hbf" | "bf") {
+            has_station_word = true;
+            continue;
+        }
+        let is_qualifier = matches!(
+            tok,
+            "s" | "u"
+                | "tief"
+                | "oben"
+                | "zob"
+                | "nord"
+                | "sued"
+                | "ost"
+                | "west"
+                | "mitte"
+                | "vorplatz"
+                | "gleis"
+                | "gl"
+                | "bahn"
+                | "b"
+                | "stg"
+                | "bus"
+                | "bussteig"
+                | "tram"
+        ) || tok.chars().all(|c| c.is_ascii_digit());
+        if !is_qualifier {
+            return false;
+        }
+    }
+    has_station_word
+}
+
+fn match_score_for_name(
+    q_norm: &str,
+    q_core: &str,
+    q_core_tokens: &[&str],
+    hay_norm: &str,
+) -> Option<i32> {
+    let hay_core = strip_su_prefix(hay_norm);
+    let exact = hay_norm == q_norm || hay_core == q_core;
+    let starts = hay_norm.starts_with(q_norm) || hay_core.starts_with(q_core);
+    let contains = hay_norm.contains(q_norm) || hay_core.contains(q_core);
+    let all_tokens =
+        !q_core_tokens.is_empty() && q_core_tokens.iter().all(|t| hay_core.contains(t));
+    if !contains && !all_tokens {
+        return None;
+    }
+    let match_score = if exact {
+        400
+    } else if starts {
+        300
+    } else if contains {
+        200
+    } else {
+        100
+    };
+    let hbf_bonus = if hay_norm.contains("hbf") { 40 } else { 0 };
+    Some(match_score + hbf_bonus)
 }
 
 fn cluster_departure_count(tt: &Timetable, c: ClusterIdx) -> (u32, usize) {
@@ -140,48 +235,53 @@ pub fn search_hubs(tt: &Timetable, query: &str, limit: usize) -> Vec<StationSugg
             .collect();
     }
 
-    let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
+    let q_core = strip_su_prefix(&q_norm);
+    let q_core_tokens: Vec<&str> = q_core.split_whitespace().collect();
     let mut scored: Vec<(i32, u32, usize, ClusterIdx)> = Vec::new();
+    let mut seen_raw: Vec<&str> = Vec::new();
+    let mut seen_norms: Vec<String> = Vec::new();
 
     for (i, cl) in tt.clusters().iter().enumerate() {
         let Some(cidx) = ClusterIdx::from_usize(i) else {
+            continue;
+        };
+        seen_raw.clear();
+        seen_norms.clear();
+
+        let cl_norm = norm_station(&cl.name);
+        let mut best_score = match_score_for_name(&q_norm, q_core, &q_core_tokens, &cl_norm);
+        seen_raw.push(cl.name.as_str());
+        seen_norms.push(cl_norm);
+
+        for &sidx in &cl.members {
+            let Some(st) = tt.stop(sidx) else {
+                continue;
+            };
+            if seen_raw.contains(&st.name.as_str()) {
+                continue;
+            }
+            seen_raw.push(st.name.as_str());
+            let m_norm = norm_station(&st.name);
+            if seen_norms.iter().any(|n| n == &m_norm) {
+                continue;
+            }
+            if let Some(s) = match_score_for_name(&q_norm, q_core, &q_core_tokens, &m_norm) {
+                best_score = Some(best_score.map_or(s, |prev| prev.max(s)));
+            }
+            seen_norms.push(m_norm);
+        }
+
+        let Some(name_score) = best_score else {
             continue;
         };
         let (deps, served) = cluster_departure_count(tt, cidx);
         if deps == 0 {
             continue;
         }
-        let hay = norm_station(&cl.name);
-        let exact = hay == q_norm;
-        let starts = hay.starts_with(&q_norm);
-        let contains = hay.contains(&q_norm);
-        let all_tokens = !q_tokens.is_empty() && q_tokens.iter().all(|t| hay.contains(t));
-        if !contains && !all_tokens {
-            continue;
-        }
-        let match_score = if exact {
-            400
-        } else if starts {
-            300
-        } else if contains {
-            200
-        } else {
-            100
-        };
-        let hbf_bonus = if hay.contains("hbf") || hay.contains("hauptbahnhof") {
-            40
-        } else {
-            0
-        };
         // Factor log10(deps + 1) into primary ranking so a major hub (e.g. 615-dep
         // `e1:100h`) beats a tiny <10-dep exact-name duplicate (e.g. 4-dep `e1:asjv`).
         let dep_bonus = ((f64::from(deps) + 1.0).log10() * 700.0).round() as i32;
-        scored.push((
-            (match_score + hbf_bonus) * 10 + dep_bonus,
-            deps,
-            served,
-            cidx,
-        ));
+        scored.push((name_score * 10 + dep_bonus, deps, served, cidx));
     }
 
     scored.sort_unstable_by(|a, b| {
@@ -311,10 +411,573 @@ mod tests {
     use rtr_core::{ClusterEpoch, FeedId, OpenLicense, RouteId, SchedEpoch, TripId, TzId};
 
     #[test]
-    fn norm_station_folds_umlauts_and_punctuation() {
+    fn norm_station_folds_umlauts_punctuation_and_rail_tokens() {
         assert_eq!(norm_station("München Hbf"), "muenchen hbf");
+        assert_eq!(norm_station("München Hauptbahnhof"), "muenchen hbf");
         assert_eq!(norm_station("Frankfurt(Main)Hbf"), "frankfurt main hbf");
-        assert_eq!(norm_station("Große Straße"), "grosse strasse");
+        assert_eq!(
+            norm_station("Frankfurt (Main) Hauptbahnhof"),
+            "frankfurt main hbf"
+        );
+        assert_eq!(norm_station("Große Straße"), "grosse str");
+        assert_eq!(norm_station("Mainz, Hauptbahnhof"), "mainz hbf");
+        assert_eq!(norm_station("S+U Berlin Hauptbahnhof"), "s u berlin hbf");
+        assert_eq!(norm_station("Bahnhof Zoo"), "bf zoo");
+        assert_eq!(strip_su_prefix("s u berlin hbf"), "berlin hbf");
+        assert_eq!(strip_su_prefix("u s alexanderplatz"), "alexanderplatz");
+        assert_eq!(strip_su_prefix("s u"), "s u");
+        assert_eq!(strip_su_prefix("berlin s"), "berlin s");
+    }
+
+    #[test]
+    fn generic_station_name_detection_preserves_city_names() {
+        for generic in [
+            "",
+            "Hauptbahnhof",
+            "Hauptbahnhof (tief)",
+            "Hauptbahnhof (oben)",
+            "Hauptbahnhof / ZOB",
+            "Hbf",
+            "Hbf (tief)",
+            "Hbf Gl. 1-4",
+            "S+U Hauptbahnhof",
+            "Bahnhof",
+            "Bahnhof (tief)",
+            "Hauptbahnhof (S-Bahn)",
+        ] {
+            assert!(
+                is_generic_station_name(generic),
+                "expected generic: {generic:?}"
+            );
+        }
+        for specific in [
+            "Stuttgart Hbf",
+            "Frankfurt (Main) Hauptbahnhof",
+            "Frankfurt(Main)Hbf",
+            "München Hbf",
+            "S+U Berlin Hauptbahnhof",
+            "Mainz, Hauptbahnhof",
+            "Mannheim, Hauptbahnhof",
+            "Bremen Hauptbahnhof",
+            "Hauptbahnhof Berlin",
+            "Bahnhofstraße",
+            "Mitte",
+            "ZOB",
+        ] {
+            assert!(
+                !is_generic_station_name(specific),
+                "expected specific (non-generic): {specific:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rv_free_hauptbahnhof_and_su_prefixes_match_hbf_queries() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let rv = b
+            .add_feed(
+                FeedId::new("rv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let hubs = [
+            (
+                "ber",
+                "S+U Berlin Hauptbahnhof",
+                52.525,
+                13.369,
+                "Berlin Hbf",
+            ),
+            (
+                "fra",
+                "Frankfurt (Main) Hauptbahnhof",
+                50.107,
+                8.663,
+                "Frankfurt Hbf",
+            ),
+            (
+                "han",
+                "Hannover Hauptbahnhof",
+                52.377,
+                9.741,
+                "Hannover Hbf",
+            ),
+            ("mz", "Mainz, Hauptbahnhof", 50.001, 8.258, "Mainz Hbf"),
+            ("dd", "Dresden Hauptbahnhof", 51.040, 13.732, "Dresden Hbf"),
+            (
+                "ka",
+                "Karlsruhe Hauptbahnhof",
+                48.993,
+                8.401,
+                "Karlsruhe Hbf",
+            ),
+            (
+                "wi",
+                "Wiesbaden Hauptbahnhof",
+                50.070,
+                8.243,
+                "Wiesbaden Hbf",
+            ),
+            (
+                "ma",
+                "Mannheim, Hauptbahnhof",
+                49.479,
+                8.469,
+                "Mannheim Hbf",
+            ),
+        ];
+        let mut keys = Vec::new();
+        for (id, name, lat, lon, _) in hubs {
+            keys.push(
+                b.add_stop(RawStop {
+                    feed: rv,
+                    id: StopId::new(id).unwrap(),
+                    name: name.into(),
+                    lat,
+                    lon,
+                    kind: LocationKind::Platform,
+                    parent_id: None,
+                    tz: tz.clone(),
+                    level: LevelTag::Surface,
+                    platform_code: None,
+                    global_ref: None,
+                })
+                .unwrap(),
+            );
+        }
+        // Also add a Bahnhof <-> Bf pair and verify exact alias still works.
+        let zoo = b
+            .add_stop(RawStop {
+                feed: rv,
+                id: StopId::new("zoo").unwrap(),
+                name: "Bahnhof Zoo".into(),
+                lat: 52.507,
+                lon: 13.332,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        // Add Berlin Spandau to prove trailing "S" in autocomplete is NOT stripped.
+        let spandau = b
+            .add_stop(RawStop {
+                feed: rv,
+                id: StopId::new("spa").unwrap(),
+                name: "Berlin Spandau".into(),
+                lat: 52.534,
+                lon: 13.197,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed: rv,
+                id: RouteId::new("RE1").unwrap(),
+                agency: None,
+                operator_uid: None,
+                short_name: "RE 1".into(),
+                long_name: String::new(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let mut all_stops = keys.clone();
+        all_stops.push(zoo);
+        all_stops.push(spandau);
+        b.add_trip(RawTrip {
+            feed: rv,
+            line_key: line,
+            id: TripId::new("T_ALL").unwrap(),
+            service_date: d,
+            short_name: "RE 1".into(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: all_stops
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let t = 1_000 + (i as i64) * 600;
+                    (
+                        s,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t),
+                            dep: SchedEpoch::from_utc(t),
+                            seq: (i + 1) as u32,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    )
+                })
+                .collect(),
+        });
+        let tt = b.build().unwrap();
+
+        for (id, _, _, _, query) in hubs {
+            let hits = search_hubs(&tt, query, 5);
+            assert!(
+                !hits.is_empty(),
+                "expected match for {query:?}, got 0 results"
+            );
+            assert_eq!(
+                hits[0].anchor_stop_id.as_str(),
+                id,
+                "wrong top hub for {query:?}: {:?}",
+                hits[0]
+            );
+        }
+
+        // Exact alias query with S+U prefix still hits Berlin Hbf.
+        let alias_hits = search_hubs(&tt, "S+U Berlin Hauptbahnhof", 5);
+        assert_eq!(alias_hits[0].anchor_stop_id.as_str(), "ber");
+
+        // Bf <-> Bahnhof folding.
+        let bf_hits = search_hubs(&tt, "Bf Zoo", 5);
+        assert_eq!(bf_hits[0].anchor_stop_id.as_str(), "zoo");
+
+        // Trailing "S" must NOT be stripped during autocomplete.
+        let auto_hits = search_hubs(&tt, "Berlin S", 5);
+        assert_eq!(auto_hits.len(), 1);
+        assert_eq!(auto_hits[0].anchor_stop_id.as_str(), "spa");
+    }
+
+    #[test]
+    fn stuttgart_hbf_matches_member_names_and_refines_generic_display_name() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let _parent = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("1rk4").unwrap(),
+                name: "Hauptbahnhof".into(),
+                lat: 48.784,
+                lon: 9.182,
+                kind: LocationKind::Station,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let mut plat_keys = Vec::new();
+        for p in 1..=4 {
+            plat_keys.push(
+                b.add_stop(RawStop {
+                    feed: fv,
+                    id: StopId::new(format!("1rk4_p{p}")).unwrap(),
+                    name: "Stuttgart Hbf".into(),
+                    lat: 48.784,
+                    lon: 9.182,
+                    kind: LocationKind::Platform,
+                    parent_id: Some(StopId::new("1rk4").unwrap()),
+                    tz: tz.clone(),
+                    level: LevelTag::Surface,
+                    platform_code: Some(p.to_string()),
+                    global_ref: None,
+                })
+                .unwrap(),
+            );
+        }
+        let tief = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("1rk4_tief").unwrap(),
+                name: "Stuttgart Hbf (tief)".into(),
+                lat: 48.784,
+                lon: 9.182,
+                kind: LocationKind::Platform,
+                parent_id: Some(StopId::new("1rk4").unwrap()),
+                tz: tz.clone(),
+                level: LevelTag::Tief,
+                platform_code: Some("101".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        // Add a non-generic anchor hub to ensure its name is preserved untouched.
+        let fra_parent = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("2or8").unwrap(),
+                name: "Frankfurt (Main) Hauptbahnhof".into(),
+                lat: 50.107,
+                lon: 8.663,
+                kind: LocationKind::Station,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let fra_plat = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("2or8_p1").unwrap(),
+                name: "Frankfurt Hbf".into(),
+                lat: 50.107,
+                lon: 8.663,
+                kind: LocationKind::Platform,
+                parent_id: Some(StopId::new("2or8").unwrap()),
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("1".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let dest = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("muc").unwrap(),
+                name: "München Hbf".into(),
+                lat: 48.140,
+                lon: 11.558,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let _ = fra_parent;
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("ICE1").unwrap(),
+                agency: None,
+                operator_uid: None,
+                short_name: "ICE 1".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let add_dep = |b: &mut TimetableBuilder, from: u32, id: &str, t: i64| {
+            b.add_trip(RawTrip {
+                feed: fv,
+                line_key: line,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: "ICE 1".into(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        from,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t),
+                            dep: SchedEpoch::from_utc(t),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        dest,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t + 3600),
+                            dep: SchedEpoch::from_utc(t + 3600),
+                            seq: 2,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        };
+        // 4 surface platforms × 10 deps = 40 total for "Stuttgart Hbf" vs 25 for "Stuttgart Hbf (tief)".
+        for (pi, &pk) in plat_keys.iter().enumerate() {
+            for j in 0..10i64 {
+                add_dep(&mut b, pk, &format!("S_{pi}_{j}"), 1_000 + j * 60);
+            }
+        }
+        for j in 0..25i64 {
+            add_dep(&mut b, tief, &format!("ST_{j}"), 1_000 + j * 60);
+        }
+        for j in 0..5i64 {
+            add_dep(&mut b, fra_plat, &format!("F_{j}"), 1_000 + j * 60);
+        }
+        let mut tt = b.build().unwrap();
+
+        // ClusterId/anchor stay immutable; display name refined to "Stuttgart Hbf".
+        let st_cid = ClusterId::new(ClusterEpoch(1), StopId::new("1rk4").unwrap());
+        let st_cidx = tt.cluster_idx(&st_cid).unwrap();
+        let st_cl = tt.cluster(st_cidx).unwrap();
+        assert_eq!(st_cl.id.canonical_key(), "e1:1rk4");
+        assert_eq!(st_cl.name, "Stuttgart Hbf");
+
+        // Non-generic parent name is preserved cleanly.
+        let fra_cid = ClusterId::new(ClusterEpoch(1), StopId::new("2or8").unwrap());
+        let fra_cidx = tt.cluster_idx(&fra_cid).unwrap();
+        assert_eq!(
+            tt.cluster(fra_cidx).unwrap().name,
+            "Frankfurt (Main) Hauptbahnhof"
+        );
+
+        for q in ["Stuttgart", "Stuttgart Hbf"] {
+            let hits = search_hubs(&tt, q, 5);
+            assert_eq!(hits.len(), 1, "expected 1 hit for {q:?}");
+            assert_eq!(hits[0].cluster_id.canonical_key(), "e1:1rk4");
+            assert_eq!(hits[0].name, "Stuttgart Hbf");
+            assert_eq!(hits[0].departure_count, 65);
+        }
+
+        // Also verify search_hubs matches member stop names even if cluster.name
+        // itself stays generic (e.g., "Hauptbahnhof").
+        tt.clusters[st_cidx.idx()].name = "Hauptbahnhof".into();
+        let hits = search_hubs(&tt, "Stuttgart Hbf", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].cluster_id.canonical_key(), "e1:1rk4");
+
+        let resolved = resolve_query_stops(&tt, "Stuttgart Hbf (tief)").unwrap();
+        assert!(resolved.level_filtered);
+        assert_eq!(resolved.stops.len(), 1);
+    }
+
+    #[test]
+    fn bremen_hauptbahnhof_beats_tiny_exact_duplicate() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let hub = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("100h").unwrap(),
+                name: "Bremen Hauptbahnhof".into(),
+                lat: 53.083,
+                lon: 8.813,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let tiny = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("asjv").unwrap(),
+                name: "Bremen Hbf".into(),
+                lat: 53.183,
+                lon: 8.913,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let dest = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("ham").unwrap(),
+                name: "Hamburg Hbf".into(),
+                lat: 53.553,
+                lon: 10.007,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("RE1").unwrap(),
+                agency: None,
+                operator_uid: None,
+                short_name: "RE 1".into(),
+                long_name: String::new(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let add_dep = |b: &mut TimetableBuilder, from: u32, id: &str, t: i64| {
+            b.add_trip(RawTrip {
+                feed: fv,
+                line_key: line,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: "RE 1".into(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        from,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t),
+                            dep: SchedEpoch::from_utc(t),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        dest,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t + 3600),
+                            dep: SchedEpoch::from_utc(t + 3600),
+                            seq: 2,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        };
+        for i in 0..615i64 {
+            add_dep(&mut b, hub, &format!("HUB_{i}"), 1_000 + i * 60);
+        }
+        for i in 0..4i64 {
+            add_dep(&mut b, tiny, &format!("TINY_{i}"), 1_000 + i * 60);
+        }
+        let tt = b.build().unwrap();
+
+        let hits = search_hubs(&tt, "Bremen Hbf", 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].anchor_stop_id.as_str(), "100h");
+        assert_eq!(hits[0].departure_count, 615);
+        assert_eq!(hits[1].anchor_stop_id.as_str(), "asjv");
+        assert_eq!(hits[1].departure_count, 4);
     }
 
     #[test]
