@@ -431,7 +431,17 @@ fn find_trip(
         && let Ok(tid) = TripId::new(raw)
     {
         let found = match date {
-            Some(d) => tt.trip_idx(&tid, d),
+            Some(d) => tt.trip_idx(&tid, d).or_else(|| {
+                tt.trip_instances(&tid)
+                    .iter()
+                    .copied()
+                    .filter_map(|tidx| {
+                        let sdate = tt.trip(tidx)?.service_date;
+                        Some(((sdate - d).num_days().unsigned_abs(), sdate, tidx))
+                    })
+                    .min_by_key(|&(dist, sdate, tidx)| (dist, sdate, tidx.0))
+                    .map(|(_, _, tidx)| tidx)
+            }),
             None => tt.trip_instances(&tid).first().copied(),
         };
         if let Some(tidx) = found {
@@ -549,7 +559,12 @@ pub async fn trip(
             .stop_tz(stop_idx)
             .and_then(|id| parse_tz(id).ok())
             .unwrap_or(chrono_tz::UTC);
-        let day_anchor = service_day_anchor_utc(trip.service_date, tz).unwrap_or(0);
+        let day_anchor = service_day_anchor_utc(trip.service_date, tz).ok_or_else(|| {
+            ApiError::Internal(format!(
+                "no valid local midnight for date {} in timezone {tz}",
+                trip.service_date
+            ))
+        })?;
         let arr_sched = st.arr.get();
         let dep_sched = st.dep.get();
         let arr_min = (arr_sched - day_anchor).div_euclid(60);
@@ -775,7 +790,11 @@ fn finite_opt(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite())
 }
 
-fn origin_date_and_anchor(tt: &Timetable, origin: &ClusterId, ref_epoch_sec: i64) -> (String, i64) {
+fn origin_date_and_anchor(
+    tt: &Timetable,
+    origin: &ClusterId,
+    ref_epoch_sec: i64,
+) -> Result<(String, i64), ApiError> {
     use chrono::TimeZone;
     let tz = tt
         .cluster_idx(origin)
@@ -785,16 +804,25 @@ fn origin_date_and_anchor(tt: &Timetable, origin: &ClusterId, ref_epoch_sec: i64
         .unwrap_or(chrono_tz::UTC);
     let date = chrono::DateTime::from_timestamp(ref_epoch_sec, 0)
         .map(|dt| tz.from_utc_datetime(&dt.naive_utc()).date_naive())
-        .or_else(|| berlin_date(EpochSec::new(ref_epoch_sec)));
-    match date {
-        Some(d) => (
-            d.format("%Y-%m-%d").to_string(),
-            service_day_anchor_utc(d, tz).unwrap_or(0),
-        ),
-        None => (String::new(), 0),
-    }
+        .or_else(|| berlin_date(EpochSec::new(ref_epoch_sec)))
+        .ok_or_else(|| {
+            ApiError::Internal(format!(
+                "reference epoch {ref_epoch_sec} out of range for date resolution"
+            ))
+        })?;
+    let day_anchor = service_day_anchor_utc(date, tz).ok_or_else(|| {
+        ApiError::Internal(format!(
+            "no valid local midnight for date {date} in timezone {tz}"
+        ))
+    })?;
+    Ok((date.format("%Y-%m-%d").to_string(), day_anchor))
 }
 
+/// HTTP view of a transit leg.
+///
+/// SPA-facing `*_min` fields (`dep_min`, `arr_min`, `scheduled_dep_min`,
+/// `scheduled_arr_min`) are origin-local service-day minutes, while
+/// `sched_dep`/`sched_arr`/`rt_dep`/`rt_arr` remain UTC Unix epochs.
 #[derive(Serialize)]
 struct LegApiView {
     // Existing v2 LegSummary fields.
@@ -849,6 +877,10 @@ struct LegApiView {
     is_bottleneck_hub: bool,
 }
 
+/// HTTP view of itinerary Monte Carlo metrics.
+///
+/// SPA-facing `*_arr_min` fields (`expected_arr_min`, `p90_arr_min`,
+/// `cvar90_arr_min`) are origin-local service-day minutes.
 #[derive(Serialize)]
 struct MetricsApiView {
     // Existing v2 ItineraryMetrics fields.
@@ -896,6 +928,12 @@ struct TransferNodeApiView {
     fallbacks: Vec<serde_json::Value>,
 }
 
+/// HTTP view of a scored itinerary combining canonical v2 fields and SPA aliases.
+///
+/// `*_min` fields (`dep_min`, `arr_min`, `scheduled_*_min`, `effective_*_min`,
+/// and `metrics.*_arr_min`) are origin-local service-day minutes for the SPA,
+/// while `dep_sched`/`arr_sched`/`dep_rt`/`arr_rt` (and leg `sched_*`/`rt_*`)
+/// remain UTC Unix epochs.
 #[derive(Serialize)]
 struct ItineraryApiView {
     // Existing v2 ResilientItinerary fields.
@@ -985,12 +1023,16 @@ fn build_itinerary_views(
             let dep_min_local = (it.dep_sched.get() - day_anchor).div_euclid(60);
             let arr_min_local = (it.arr_sched.get() - day_anchor).div_euclid(60);
             let dep_min_local_f64 = (it.dep_sched.get() - day_anchor) as f64 / 60.0;
-            let effective_dep_min = it.dep_rt.map(|rt| (rt.get() - day_anchor) as f64 / 60.0);
-            let effective_arr_min = it.arr_rt.map(|rt| (rt.get() - day_anchor) as f64 / 60.0);
-            let effective_duration_min = match (effective_dep_min, effective_arr_min) {
-                (Some(d), Some(a)) => Some((a - d).max(0.0)),
-                _ => None,
-            };
+            let (effective_dep_min, effective_arr_min, effective_duration_min) =
+                if it.dep_rt.is_some() || it.arr_rt.is_some() {
+                    let dep_eff = it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get);
+                    let arr_eff = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
+                    let d_min = (dep_eff - day_anchor) as f64 / 60.0;
+                    let a_min = (arr_eff - day_anchor) as f64 / 60.0;
+                    (Some(d_min), Some(a_min), Some((a_min - d_min).max(0.0)))
+                } else {
+                    (None, None, None)
+                };
 
             let mut scheduled_wait_min = 0.0f64;
             let mut transfer_nodes = Vec::with_capacity(it.legs.len().saturating_sub(1));
@@ -1087,10 +1129,26 @@ fn build_itinerary_views(
                         is_stay_seated_from_prev: l.is_stay_seated_from_prev,
                         transfer_walk_before_sec: l.transfer_walk_before_sec,
                         has_forecast: l.has_forecast,
-                        p_cancel: l.p_cancel,
-                        p_delay_gt5: l.p_delay_gt5,
-                        p_delay_gt15: l.p_delay_gt15,
-                        expected_delay_min: l.expected_delay_min,
+                        p_cancel: if l.has_forecast {
+                            finite_opt(l.p_cancel)
+                        } else {
+                            None
+                        },
+                        p_delay_gt5: if l.has_forecast {
+                            finite_opt(l.p_delay_gt5)
+                        } else {
+                            None
+                        },
+                        p_delay_gt15: if l.has_forecast {
+                            finite_opt(l.p_delay_gt15)
+                        } else {
+                            None
+                        },
+                        expected_delay_min: if l.has_forecast {
+                            finite_opt(l.expected_delay_min)
+                        } else {
+                            None
+                        },
                         trip_id,
                         raw_trip_id,
                         route_short: l.line_name.clone(),
@@ -1121,21 +1179,11 @@ fn build_itinerary_views(
                 .collect();
 
             let has_fc = it.metrics.has_forecast;
-            let expected_duration_min = if has_fc {
-                finite_opt(it.metrics.expected_duration_min)
-            } else {
-                None
-            };
-            let p90_duration_min = if has_fc {
-                finite_opt(it.metrics.p90_duration_min)
-            } else {
-                None
-            };
-            let cvar90_duration_min = if has_fc {
-                finite_opt(it.metrics.cvar90_duration_min)
-            } else {
-                None
-            };
+            let fc_opt = |v: Option<f64>| if has_fc { finite_opt(v) } else { None };
+            let expected_duration_min = fc_opt(it.metrics.expected_duration_min);
+            let p90_duration_min = fc_opt(it.metrics.p90_duration_min);
+            let cvar90_duration_min = fc_opt(it.metrics.cvar90_duration_min);
+            let entropic_score_min = fc_opt(it.metrics.entropic_score_min);
             let expected_arr_min = expected_duration_min.map(|d| dep_min_local_f64 + d);
             let p90_arr_min = p90_duration_min.map(|d| dep_min_local_f64 + d);
             let cvar90_arr_min = cvar90_duration_min.map(|d| dep_min_local_f64 + d);
@@ -1146,19 +1194,19 @@ fn build_itinerary_views(
                 has_forecast: has_fc,
                 expected_arr_min,
                 expected_duration_min,
-                p10_duration_min: it.metrics.p10_duration_min,
-                p50_duration_min: it.metrics.p50_duration_min,
-                p80_duration_min: it.metrics.p80_duration_min,
+                p10_duration_min: fc_opt(it.metrics.p10_duration_min),
+                p50_duration_min: fc_opt(it.metrics.p50_duration_min),
+                p80_duration_min: fc_opt(it.metrics.p80_duration_min),
                 p90_duration_min,
-                p95_duration_min: it.metrics.p95_duration_min,
+                p95_duration_min: fc_opt(it.metrics.p95_duration_min),
                 cvar90_duration_min,
-                entropic_score_min: it.metrics.entropic_score_min,
-                prob_no_missed_transfer: it.metrics.prob_no_missed_transfer,
-                prob_origin_cancel: it.metrics.prob_origin_cancel,
-                prob_on_time_10m: it.metrics.prob_on_time_10m,
-                prob_on_time_15m: it.metrics.prob_on_time_15m,
-                prob_zugbindung_lifted_20m: it.metrics.prob_zugbindung_lifted_20m,
-                prob_fahrgastrechte_60m: it.metrics.prob_fahrgastrechte_60m,
+                entropic_score_min,
+                prob_no_missed_transfer: fc_opt(it.metrics.prob_no_missed_transfer),
+                prob_origin_cancel: fc_opt(it.metrics.prob_origin_cancel),
+                prob_on_time_10m: fc_opt(it.metrics.prob_on_time_10m),
+                prob_on_time_15m: fc_opt(it.metrics.prob_on_time_15m),
+                prob_zugbindung_lifted_20m: fc_opt(it.metrics.prob_zugbindung_lifted_20m),
+                prob_fahrgastrechte_60m: fc_opt(it.metrics.prob_fahrgastrechte_60m),
                 p90_arr_min,
                 cvar90_arr_min,
                 delta_vs_fastest_min,
@@ -1201,7 +1249,7 @@ fn build_itinerary_views(
                 bottleneck_warnings: Vec::new(),
                 is_canceled,
                 canceled_reason,
-                score: finite_opt(it.metrics.entropic_score_min),
+                score: entropic_score_min,
             }
         })
         .collect()
@@ -1340,7 +1388,7 @@ async fn execute_route(
     let a = assess_for_snapshot(state, Some(&snapshot), now);
     let route_degraded = !route.forecast_availability.is_available();
     let (date, day_anchor) =
-        origin_date_and_anchor(&snapshot.timetable, &req.origin, req.min_dep.get());
+        origin_date_and_anchor(&snapshot.timetable, &req.origin, req.min_dep.get())?;
     let live_source = if a.rt.matched_trips > 0 {
         "live:gtfs-rt"
     } else {
@@ -1368,9 +1416,19 @@ async fn execute_route(
     let fastest_expected_duration_min = route
         .itineraries
         .iter()
-        .filter(|it| it.metrics.has_forecast)
+        .filter(|it| {
+            it.metrics.has_forecast && !it.legs.iter().any(|l| l.rt_state.is_unavailable())
+        })
         .filter_map(|it| finite_opt(it.metrics.expected_duration_min))
-        .min_by(f64::total_cmp);
+        .min_by(f64::total_cmp)
+        .or_else(|| {
+            route
+                .itineraries
+                .iter()
+                .filter(|it| it.metrics.has_forecast)
+                .filter_map(|it| finite_opt(it.metrics.expected_duration_min))
+                .min_by(f64::total_cmp)
+        });
     let target_duration_bound_min = fastest_expected_duration_min.map(|d| d + 20.0);
     let itineraries = build_itinerary_views(
         &snapshot.timetable,

@@ -277,9 +277,9 @@ export interface TripStopInfo {
   track?: string | null;
   arr_min: number;
   dep_min: number;
-  expected_delay_min: number;
-  expected_arr_delay_min: number;
-  expected_dep_delay_min: number;
+  expected_delay_min: number | null;
+  expected_arr_delay_min: number | null;
+  expected_dep_delay_min: number | null;
   live_delay_min: number | null;
   live_arr_delay_min: number | null;
   live_dep_delay_min: number | null;

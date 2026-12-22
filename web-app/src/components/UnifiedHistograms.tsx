@@ -812,29 +812,33 @@ export function UnifiedHistograms({
               );
             })()}
 
-            {tn.is_delayed_earlier_catch && it.legs[hi + 1] && (
-              <div className="hist-readout muted" style={{ marginBottom: 8 }}>
-                Outgoing {it.legs[hi + 1].route_short} (sched. {fmtTime(it.legs[hi + 1].dep_min)}) is running late (~
-                {fmtTime(legEffDep(it.legs[hi + 1]))}) — miss risk includes early train recovery.
-              </div>
-            )}
+            {(() => {
+              const nextLeg = (it.legs || [])[hi + 1];
+              return (
+                <>
+                  {tn.is_delayed_earlier_catch && nextLeg && (
+                    <div className="hist-readout muted" style={{ marginBottom: 8 }}>
+                      Outgoing {nextLeg.route_short} (sched. {fmtTime(nextLeg.dep_min)}) is running late (~
+                      {fmtTime(legEffDep(nextLeg))}) — miss risk includes early train recovery.
+                    </div>
+                  )}
 
-            <div className="outcome-list" role="group" aria-label="Next train outcomes">
-              <button
-                type="button"
-                className="outcome-row"
-                data-hist-outcome="0"
-                aria-pressed={activeOut === 0}
-                onClick={() => onSelectOutcome(0, 'A')}
-              >
-                <span className="outcome-dot" style={{ background: 'var(--good)' }} aria-hidden="true" />
-                <div className="outcome-left">
-                  <strong>
-                    {it.legs[hi + 1]?.route_short || 'Next'}{' '}
-                    {it.legs[hi + 1]?.is_delayed_earlier_catch
-                      ? `~${fmtTime(legEffDep(it.legs[hi + 1]))} (sched. ${fmtTime(it.legs[hi + 1].dep_min)})`
-                      : fmtTime(it.legs[hi + 1]?.dep_min || 0)}
-                  </strong>
+                  <div className="outcome-list" role="group" aria-label="Next train outcomes">
+                    <button
+                      type="button"
+                      className="outcome-row"
+                      data-hist-outcome="0"
+                      aria-pressed={activeOut === 0}
+                      onClick={() => onSelectOutcome(0, 'A')}
+                    >
+                      <span className="outcome-dot" style={{ background: 'var(--good)' }} aria-hidden="true" />
+                      <div className="outcome-left">
+                        <strong>
+                          {nextLeg?.route_short || 'Next'}{' '}
+                          {nextLeg?.is_delayed_earlier_catch
+                            ? `~${fmtTime(legEffDep(nextLeg))} (sched. ${fmtTime(nextLeg.dep_min)})`
+                            : fmtTime(nextLeg?.dep_min || 0)}
+                        </strong>
                   <span className="muted">Plan A · if ≤+{maxCatch}m</span>
                 </div>
                 <div className="outcome-right">
@@ -896,7 +900,10 @@ export function UnifiedHistograms({
                   </button>
                 );
               })}
-            </div>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         )}
       </div>

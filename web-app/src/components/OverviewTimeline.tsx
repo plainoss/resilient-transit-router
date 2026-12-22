@@ -57,9 +57,10 @@ function buildCompactTimeMapper(
   endCap: number,
   whEnd: number
 ): { xFn: (m: number) => number; isTailWarped: boolean } {
+  const legs = it.legs || [];
   const effDep = itinEffDep(it);
   const effArr = itinEffArr(it);
-  const maxOverrunEnd = it.legs.reduce((mx, lg) => {
+  const maxOverrunEnd = legs.reduce((mx, lg) => {
     const live = legEstIndicator(lg);
     const ov = showDelayShadows && !live?.isCanceled ? legShadowOverrun(lg) : 0;
     return Math.max(mx, legEffArr(lg) + ov);
@@ -76,7 +77,7 @@ function buildCompactTimeMapper(
   const intervals: Interval[] = [];
   let cursor = effDep;
 
-  it.legs.forEach((lg) => {
+  legs.forEach((lg) => {
     const dep = Math.max(cursor, legEffDep(lg));
     const arr = Math.max(dep + 1, legEffArr(lg));
     if (dep > cursor) {

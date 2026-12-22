@@ -1731,3 +1731,86 @@ async fn spa_api_contract_fields_present_with_and_without_forecast() {
     }
     h.stop().await;
 }
+
+#[tokio::test]
+async fn trip_cross_midnight_date_fallback_and_partial_rt_effective_consistency() {
+    use prost::Message;
+    use rtr_ingest::{
+        FeedEntity, FeedHeader, FeedMessage, StopTimeEvent, StopTimeUpdate, TripDescriptor,
+        TripUpdate,
+    };
+
+    let h = Harness::default().await;
+
+    // 1. Warning 2: querying a trip with the next calendar date falls back to
+    //    the closest existing service_date instance instead of returning 404.
+    let tr = h.get("/api/trip?trip_id=t_ice22&date=2026-12-23").await;
+    assert_eq!(tr.status, 200, "{}", tr.body);
+    let tj = tr.json();
+    assert_eq!(tj["trip_id"], "t_ice22");
+    assert_eq!(tj["service_date"], "2026-12-22");
+
+    // 2. Warning 5: partial RT update (departure-only StopTimeUpdate on stop 1)
+    //    still yields consistent effective_dep_min, effective_arr_min, and
+    //    effective_duration_min where eff_arr - eff_dep == eff_dur.
+    let msg = FeedMessage {
+        header: FeedHeader {
+            gtfs_realtime_version: "2.0".to_string(),
+            incrementality: None,
+            timestamp: Some(u64::try_from(at(9, 0)).unwrap()),
+        },
+        entity: vec![FeedEntity {
+            id: "e-t_ice22-dep-only".to_string(),
+            is_deleted: None,
+            trip_update: Some(TripUpdate {
+                trip: TripDescriptor {
+                    trip_id: Some("t_ice22".to_string()),
+                    start_time: None,
+                    start_date: Some("20261222".to_string()),
+                    schedule_relationship: None,
+                    route_id: None,
+                },
+                stop_time_update: vec![StopTimeUpdate {
+                    stop_sequence: Some(1),
+                    arrival: None,
+                    departure: Some(StopTimeEvent {
+                        delay: Some(360),
+                        time: None,
+                        uncertainty: None,
+                    }),
+                    stop_id: None,
+                    schedule_relationship: None,
+                }],
+                timestamp: Some(u64::try_from(at(9, 0)).unwrap()),
+                delay: None,
+            }),
+        }],
+    }
+    .encode_to_vec();
+    let (src, path) = rt_source(&h);
+    std::fs::write(&path, msg).unwrap();
+    refresh_once(&h.state, &src).await.unwrap();
+
+    let j = h.get(&h.route_path("")).await.json();
+    let ice22 = j["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["line_name"] == "ICE 22")
+        .expect("ICE 22 itinerary");
+    let eff_dep = ice22["effective_dep_min"]
+        .as_f64()
+        .expect("effective_dep_min");
+    let eff_arr = ice22["effective_arr_min"]
+        .as_f64()
+        .expect("effective_arr_min");
+    let eff_dur = ice22["effective_duration_min"]
+        .as_f64()
+        .expect("effective_duration_min");
+    assert!(
+        ((eff_arr - eff_dep) - eff_dur).abs() < 1e-6,
+        "eff_arr ({eff_arr}) - eff_dep ({eff_dep}) != eff_dur ({eff_dur})"
+    );
+    assert_eq!(eff_dep, ice22["scheduled_dep_min"].as_f64().unwrap() + 6.0);
+    h.stop().await;
+}
