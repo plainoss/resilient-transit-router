@@ -1,0 +1,31 @@
+[package]
+name = "rtr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified Resilient Transit Router binary (--role monolith | control | edge)"
+
+[lints]
+workspace = true
+
+[features]
+default = ["monolith"]
+monolith = ["control", "rtr-timetable/wire"]
+control = [
+    "dep:rtr-archive",
+    "dep:rtr-ml",
+    "rtr-ingest/eu-xml",
+    "rtr-ingest/openboards",
+]
+# Slim edge profile: excludes rtr-archive, arrow, parquet, zstd-sys, rtr-ml, eu-xml, openboards.
+edge = ["rtr-timetable/wire"]
+
+[dependencies]
+rtr-core.workspace = true
+rtr-ingest.workspace = true
+rtr-routing.workspace = true
+rtr-serve.workspace = true
+rtr-timetable.workspace = true
+rtr-archive = { workspace = true, optional = true }
+rtr-ml = { workspace = true, optional = true }

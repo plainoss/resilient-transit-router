@@ -1,0 +1,7 @@
+trip_id,arrival_time,departure_time,stop_id,stop_sequence
+T_RE70_1020,10:20:00,10:20:00,1ok1_p14,1
+T_RE70_1020,12:55:00,12:55:00,stutt_rv,2
+T_RE70_1120,11:20:00,11:20:00,1ok1_p14,1
+T_RE70_1120,14:55:00,14:55:00,basel_rv,2
+T_S1_OB,23:50:00,23:50:00,1ok1_tief,1
+T_S1_OB,24:15:00,24:15:00,stutt_rv,2

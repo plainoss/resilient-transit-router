@@ -1,0 +1,21 @@
+[package]
+name = "rtr-ingest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Fuzz-hardened feed parsers (GTFS, GTFS-RT, EU XML) and conditional-GET connectors"
+
+[lints]
+workspace = true
+
+[features]
+default = ["gtfs"]
+gtfs = []
+# NeTEx / SIRI / VDV-454 / Darwin / IRIS parsers (control/monolith + Stage 6).
+eu-xml = []
+# Commercial-gated DB OpenBoards poller emitting GatedPayload<T> only.
+openboards = []
+
+[dependencies]
+rtr-core.workspace = true

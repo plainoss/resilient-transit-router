@@ -1,0 +1,4 @@
+clique_anchor_id,cluster_epoch,feed_a,stop_id_a,feed_b,stop_id_b,approx_distance_m,expected_same_cluster
+2or8,1,fv_free,2or8,rv_free,1ok1,12.0,true
+d57m,1,fv_free,d57m,rv_free,88lx,11.0,true
+2or8,1,fv_free,2or8,rv_free,stutt,260000.0,false

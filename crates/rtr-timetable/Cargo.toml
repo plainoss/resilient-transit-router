@@ -1,0 +1,18 @@
+[package]
+name = "rtr-timetable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Immutable timetable, RtOverlay, stable cliques, inter-level edges, and optional wire delta codec"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Compact signed snapshot delta codec (replaces legacy rtrp-wire) for edge workers.
+wire = []
+
+[dependencies]
+rtr-core.workspace = true

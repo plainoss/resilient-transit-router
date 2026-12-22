@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    # 7 library crates
+    "crates/rtr-core",
+    "crates/rtr-timetable",
+    "crates/rtr-ingest",
+    "crates/rtr-ml",
+    "crates/rtr-routing",
+    "crates/rtr-archive",
+    "crates/rtr-serve",
+    # 2 binary crates
+    "bins/rtr",
+    "bins/rtr-cli",
+]
+exclude = ["oracles/*", "pipeline/phase05/ort_bench", "engine"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/w69b/resilient-transit-router"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+# Module-scoped clippy::indexing_slicing = "deny" is applied in untrusted
+# parsers, wire decoders, .rtrm loaders, and HTTP handlers — not in
+# benchmarked CSR/RAPTOR inner loops.
+
+[workspace.dependencies]
+rtr-core = { path = "crates/rtr-core" }
+rtr-timetable = { path = "crates/rtr-timetable" }
+rtr-ingest = { path = "crates/rtr-ingest" }
+rtr-ml = { path = "crates/rtr-ml" }
+rtr-routing = { path = "crates/rtr-routing" }
+rtr-archive = { path = "crates/rtr-archive" }
+rtr-serve = { path = "crates/rtr-serve" }
+
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"

@@ -1,0 +1,15 @@
+[package]
+name = "rtr-serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "HTTP/JSON API, ADMIN_BIND, SPA static serving, ReplayManifest headers, and shadow A/B runner"
+
+[lints]
+workspace = true
+
+[dependencies]
+rtr-core.workspace = true
+rtr-routing.workspace = true
+rtr-timetable.workspace = true

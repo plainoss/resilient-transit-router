@@ -1,0 +1,13 @@
+[package]
+name = "rtr-archive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Control/monolith-only Bronze and Silver Parquet archiver with license lattice isolation"
+
+[lints]
+workspace = true
+
+[dependencies]
+rtr-core.workspace = true

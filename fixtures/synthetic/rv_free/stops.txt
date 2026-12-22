@@ -1,0 +1,10 @@
+stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station
+1ok1,Frankfurt(Main)Hbf,50.107220,8.663910,1,
+1ok1_p14,Frankfurt(Main)Hbf Gl. 14,50.107260,8.663960,0,1ok1
+1ok1_tief,Frankfurt(Main)Hbf (tief),50.107180,8.663820,0,1ok1
+88lx,Hamburg Hbf,53.552810,10.007020,1,
+88lx_p5,Hamburg Hbf Gl. 5,53.552850,10.007080,0,88lx
+stutt_rv,Stuttgart Hbf,48.784150,9.181760,0,
+basel_rv,Basel SBB,47.547480,7.589700,0,
+ber_oben,Berlin Hbf (oben),52.525589,13.369548,0,
+ber_tief,Berlin Hbf (tief),52.525620,13.369490,0,

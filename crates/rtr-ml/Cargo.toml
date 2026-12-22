@@ -1,0 +1,20 @@
+[package]
+name = "rtr-ml"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure safe-Rust .rtrm v2 loader, CSR features, tiled attention kernels, and CRC32C causal WAL"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Optional fp16 edge-CSR gather path (halves DRAM bandwidth on indirect gathers).
+fp16_ecsr = []
+# Optional benchmark comparison feature for single-threaded BLAS harnesses.
+accelerate-bench = []
+
+[dependencies]
+rtr-core.workspace = true

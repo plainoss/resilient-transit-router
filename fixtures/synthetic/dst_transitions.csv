@@ -1,0 +1,5 @@
+case_id,tz_id,service_date,day_length_hours,gtfs_time,expected_utc_iso,expected_local_iso,notes
+berlin_spring_forward_after,Europe/Berlin,2026-03-29,23,03:30:00,2026-03-29T01:30:00Z,2026-03-29T03:30:00+02:00,CET->CEST jump 02:00->03:00; local noon-12h anchor = 2026-03-28T22:00:00Z
+berlin_spring_forward_overnight,Europe/Berlin,2026-03-29,23,24:30:00,2026-03-29T22:30:00Z,2026-03-30T00:30:00+02:00,Overnight >=24:00:00 anchored to local noon-12h (2026-03-28T22:00:00Z)
+berlin_fall_back_overnight,Europe/Berlin,2026-10-25,25,24:30:00,2026-10-25T23:30:00Z,2026-10-26T00:30:00+01:00,CEST->CET fall-back; local noon-12h anchor = 2026-10-24T23:00:00Z
+london_bst_overnight,Europe/London,2026-06-15,24,25:15:00,2026-06-16T00:15:00Z,2026-06-16T01:15:00+01:00,Non-Berlin TZ invariant (UK Darwin uses Europe/London; anchor 2026-06-14T23:00:00Z)

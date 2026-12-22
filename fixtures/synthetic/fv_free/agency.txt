@@ -1,0 +1,2 @@
+agency_id,agency_name,agency_url,agency_timezone
+DB,Synthetic FV Rail,https://example.invalid/fv,Europe/Berlin

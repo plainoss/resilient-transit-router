@@ -1,0 +1,4 @@
+route_id,service_id,trip_id,trip_short_name,block_id
+R_RE70,DAILY,T_RE70_1020,RE70,
+R_RE70,DAILY,T_RE70_1120,RE70,
+R_S1,DAILY,T_S1_OB,S1,

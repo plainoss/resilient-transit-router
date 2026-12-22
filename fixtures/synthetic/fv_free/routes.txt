@@ -1,0 +1,7 @@
+route_id,agency_id,route_short_name,route_long_name,route_type
+R_ICE22,DB,ICE 22,Frankfurt - Muenchen,101
+R_ICE40,DB,ICE 40,Frankfurt - Muenchen,101
+R_ICE11,DB,ICE 11,Frankfurt - Muenchen,101
+R_ICE41,DB,ICE 41,Frankfurt - Muenchen,101
+R_ICE25,DB,ICE 25,Hamburg - Muenchen,101
+R_ECE20,DB,ECE 20,Frankfurt - Basel SBB,101

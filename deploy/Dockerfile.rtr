@@ -1,0 +1,52 @@
+# Multi-stage static musl build for the pure safe-Rust v2 Resilient Transit Router (`bins/rtr`).
+# Leaves deploy/Dockerfile.engine intact during the 72h shadow cutover.
+#
+# Build monolith (default):
+#   docker build -f deploy/Dockerfile.rtr -t rtr:v2 .
+# Build slim edge worker (excludes rtr-archive, arrow, parquet, zstd-sys, rtr-ml, eu-xml, openboards):
+#   docker build -f deploy/Dockerfile.rtr --build-arg RTR_FEATURES=edge --build-arg RTR_DEFAULT_FEATURES=false -t rtr-edge:v2 .
+
+FROM node:22-bookworm-slim AS web-builder
+WORKDIR /src/web-app
+COPY web-app/package.json web-app/package-lock.json ./
+RUN npm ci
+COPY web-app/ ./
+RUN npm run build
+
+FROM rust:1.95.0-bookworm AS rust-builder
+ARG TARGET_ARCH=x86_64
+ARG RTR_FEATURES=monolith
+ARG RTR_DEFAULT_FEATURES=true
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends musl-tools pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add "${TARGET_ARCH}-unknown-linux-musl"
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml deny.toml ./
+COPY crates ./crates
+COPY bins ./bins
+
+RUN if [ "${RTR_DEFAULT_FEATURES}" = "true" ]; then \
+        cargo build --release --locked --bin rtr --target "${TARGET_ARCH}-unknown-linux-musl" --features "${RTR_FEATURES}"; \
+    else \
+        cargo build --release --locked --bin rtr --target "${TARGET_ARCH}-unknown-linux-musl" --no-default-features --features "${RTR_FEATURES}"; \
+    fi \
+    && cp "/src/target/${TARGET_ARCH}-unknown-linux-musl/release/rtr" /src/rtr-bin
+
+FROM gcr.io/distroless/static-debian12:nonroot AS runtime
+WORKDIR /app
+
+COPY --from=rust-builder /src/rtr-bin /app/rtr
+COPY --from=web-builder /src/web-app/dist /app/web-app/dist
+COPY data/calendar_ferien_de.json data/cross_border_stations.json data/hub_platforms.json data/systemanschluss_holds.json data/transfer_times.json /app/data/
+
+ENV HOST=0.0.0.0 \
+    PORT=8080 \
+    ADMIN_BIND=127.0.0.1:8081 \
+    RTR_ROLE=monolith
+
+EXPOSE 8080
+USER nonroot:nonroot
+ENTRYPOINT ["/app/rtr"]

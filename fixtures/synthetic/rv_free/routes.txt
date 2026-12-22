@@ -1,0 +1,3 @@
+route_id,agency_id,route_short_name,route_long_name,route_type
+R_RE70,DB_REGIO,RE70,Frankfurt - Stuttgart - Basel,106
+R_S1,DB_REGIO,S1,Frankfurt(tief) - Offenbach,109

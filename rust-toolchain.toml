@@ -1,4 +1,6 @@
 [toolchain]
-channel = "1.90.0"
-components = ["rustfmt", "clippy"]
+# Matches the locally installed 1.95.0 toolchain (rustc 1.95.0, 2026-04-14).
+# CI and deploy/Dockerfile.rtr pin the exact patch version 1.95.0 and install
+# rustfmt/clippy explicitly so offline dev environments never trigger rustup sync.
+channel = "1.95"
 profile = "minimal"

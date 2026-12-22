@@ -1,0 +1,11 @@
+stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station
+2or8,Frankfurt(Main)Hbf,50.107145,8.663789,1,
+2or8_p7,Frankfurt(Main)Hbf Gl. 7,50.107200,8.663850,0,2or8
+d57m,Hamburg Hbf,53.552736,10.006909,1,
+d57m_p12,Hamburg Hbf Gl. 12,53.552800,10.006980,0,d57m
+stutt,Stuttgart Hbf,48.784084,9.181635,1,
+stutt_p6,Stuttgart Hbf Gl. 6,48.784120,9.181700,0,stutt
+11vv,Muenchen Hbf,48.140232,11.558335,1,
+11vv_p20,Muenchen Hbf Gl. 20,48.140290,11.558400,0,11vv
+basel,Basel SBB,47.547400,7.589563,1,
+basel_p8,Basel SBB Gl. 8,47.547440,7.589620,0,basel

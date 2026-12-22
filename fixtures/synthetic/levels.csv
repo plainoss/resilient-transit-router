@@ -1,0 +1,5 @@
+from_stop_id,from_level,to_stop_id,to_level,inter_level_walk_sec,step_free_accessible
+2or8_p7,surface,1ok1_tief,tief,180,true
+1ok1_tief,tief,2or8_p7,surface,210,true
+ber_oben,oben,ber_tief,tief,240,true
+ber_tief,tief,ber_oben,oben,240,true

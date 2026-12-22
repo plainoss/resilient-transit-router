@@ -1,0 +1,14 @@
+[package]
+name = "rtr-routing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RAPTOR/McRAPTOR, admissible corridor bounds, risk-aware retention, and joint MEAT DP"
+
+[lints]
+workspace = true
+
+[dependencies]
+rtr-core.workspace = true
+rtr-timetable.workspace = true

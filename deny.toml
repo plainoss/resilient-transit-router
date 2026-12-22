@@ -1,0 +1,52 @@
+# cargo-deny policy for the pure safe-Rust v2 workspace.
+# First-party crates enforce `#![forbid(unsafe_code)]`.
+# Audited residual C/ASM boundary:
+#   - `ring` (TLS / Ed25519 verification)
+#   - `zstd-sys` (libzstd required by `parquet` zstd-3 strictly inside `rtr-archive`;
+#     MUST remain excluded from `bins/rtr --no-default-features --features edge`).
+
+[graph]
+all-features = false
+no-default-features = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+deny = [
+    { name = "openssl", wrappers = [], reason = "Use pure-Rust/ring rustls instead of OpenSSL." },
+    { name = "openssl-sys", wrappers = [], reason = "Use pure-Rust/ring rustls instead of OpenSSL." },
+    { name = "native-tls", wrappers = [], reason = "Use rustls (ring backend) instead of platform native-tls." },
+    { name = "libsqlite3-sys", wrappers = [], reason = "Runtime uses segmented CRC32C WAL + Parquet, never embedded SQLite." },
+    { name = "ort", wrappers = [], reason = "ONNX Runtime is an offline differential CI oracle only — never shipped." },
+    { name = "ort-sys", wrappers = [], reason = "ONNX Runtime is an offline differential CI oracle only — never shipped." },
+    { name = "lightgbm", wrappers = [], reason = "LightGBM stays offline in Python; runtime evaluates exported AST only." },
+    { name = "lightgbm3", wrappers = [], reason = "LightGBM stays offline in Python; runtime evaluates exported AST only." },
+    # Confine zstd-sys strictly to rtr-archive (control/monolith builds only).
+    { name = "zstd-sys", wrappers = ["rtr-archive", "zstd-safe", "zstd", "parquet"], reason = "zstd-sys is confined strictly to rtr-archive and excluded from edge builds." },
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[advisories]
+version = 2
+db-path = "~/.cargo/advisory-db"
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

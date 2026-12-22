@@ -1,0 +1,13 @@
+[package]
+name = "rtr-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Operations, ReplayManifest replay, evaluation, and .rtrm v2 signing CLI"
+
+[lints]
+workspace = true
+
+[dependencies]
+rtr-core.workspace = true
