@@ -759,9 +759,9 @@ def _build_transfers_test_split(
                     CAST(0 AS TINYINT) AS feat_side,
                     CAST(s.id_A AS VARCHAR) AS id,
                     CAST(s.ride_instance_id_A AS VARCHAR) AS ride_instance_id,
-                    CAST(COALESCE(s.stop_seq_A, 0) AS INTEGER) AS stop_seq,
-                    s.t_sched_arr_utc_A AS t_sched_arr_utc,
-                    COALESCE(s.t_sched_dep_utc_A, s.t_sched_arr_utc_A) AS t_sched_dep_utc
+                    CAST(COALESCE(s.seq_A, 0) AS INTEGER) AS stop_seq,
+                    s.t_sched_arr_A_utc AS t_sched_arr_utc,
+                    s.t_sched_arr_A_utc AS t_sched_dep_utc
                 FROM read_parquet('{tr_snap_path}', file_row_number=true) s
                 JOIN _chunk_snaps cs ON s.t_now_utc = cs.t_now_utc
                 UNION ALL
@@ -771,9 +771,9 @@ def _build_transfers_test_split(
                     CAST(1 AS TINYINT) AS feat_side,
                     CAST(s.id_B AS VARCHAR) AS id,
                     CAST(s.ride_instance_id_B AS VARCHAR) AS ride_instance_id,
-                    CAST(COALESCE(s.stop_seq_B, 0) AS INTEGER) AS stop_seq,
-                    s.t_sched_arr_utc_B AS t_sched_arr_utc,
-                    COALESCE(s.t_sched_dep_utc_B, s.t_sched_arr_utc_B) AS t_sched_dep_utc
+                    CAST(COALESCE(s.seq_B, 0) AS INTEGER) AS stop_seq,
+                    s.t_sched_dep_B_utc AS t_sched_arr_utc,
+                    s.t_sched_dep_B_utc AS t_sched_dep_utc
                 FROM read_parquet('{tr_snap_path}', file_row_number=true) s
                 JOIN _chunk_snaps cs ON s.t_now_utc = cs.t_now_utc
             )
@@ -1185,12 +1185,10 @@ def _write_synthetic_dataset(
                 "id_B": f"trB#{i}",
                 "ride_instance_id_A": f"tr_ridA_{i}",
                 "ride_instance_id_B": f"tr_ridB_{i}",
-                "stop_seq_A": 1,
-                "stop_seq_B": 0,
-                "t_sched_arr_utc_A": t_arr_a,
-                "t_sched_dep_utc_A": t_arr_a + timedelta(minutes=1),
-                "t_sched_arr_utc_B": t_arr_b,
-                "t_sched_dep_utc_B": t_arr_b + timedelta(minutes=1),
+                "seq_A": 1,
+                "seq_B": 0,
+                "t_sched_arr_A_utc": t_arr_a,
+                "t_sched_dep_B_utc": t_arr_b + timedelta(minutes=1),
                 "sched_buffer_min": sched_buf,
                 "min_transfer_min": min_tr,
                 "actual_transfer_margin_min": actual_m,

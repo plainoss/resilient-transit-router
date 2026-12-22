@@ -111,6 +111,7 @@ rclone_copy_safe() {
   local src="$1" dst="$2"
   shift 2
   run_cmd timeout --signal=TERM "$(remaining_sec)" rclone copy \
+    --s3-no-check-bucket --retries 5 --low-level-retries 10 \
     --exclude ".env*" --exclude "*secret*" --exclude "*credentials*" --exclude "*.key" --exclude "*.pem" \
     --exclude "*rclone*" --exclude ".duckdb_tmp/**" \
     "$@" "$src" "$dst"
