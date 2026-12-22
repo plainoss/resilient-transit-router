@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use rtr_archive::{ArchiveWriter, DELFI_RT_DEFAULT_LICENSE, ZstdNdjsonCodec};
 use rtr_ml::rtr_core::{
@@ -40,6 +41,10 @@ const MAX_PUBKEY_FILE_BYTES: u64 = 4096;
 const MAX_WORKSPACE_BYTES: usize = 512 * 1024 * 1024;
 const TILE_NODES: usize = 4096;
 const BRONZE_QUEUE_CAP: usize = 64;
+const LIVE_WINDOW_LOOKBACK_SEC: i64 = 1800;
+const LIVE_WINDOW_LOOKAHEAD_SEC: i64 = 4 * 3600;
+const MAX_STOPS_PER_TRIP: usize = 48;
+const MAX_LIVE_NODES: usize = 131_072;
 
 /// Control-plane CLI configuration.
 #[derive(Debug, Clone)]
@@ -510,7 +515,7 @@ fn run_inference_worker(
                 let now = state.now();
                 if let Some(ref c) = champ {
                     match infer_snapshot(&world_snap.timetable, &world_snap.overlay, c, now) {
-                        Ok(Some(source)) => {
+                        Ok(Some((source, stats))) => {
                             let gen_id = state.world.next_forecast_generation();
                             state.world.set_forecast(ForecastSnapshot::new(
                                 gen_id,
@@ -518,17 +523,36 @@ fn run_inference_worker(
                                 "champion",
                                 Arc::new(source),
                             ));
+                            tracing::info!(
+                                role = "champion",
+                                n_nodes = stats.n_nodes,
+                                n_trips = stats.n_trips,
+                                trip_len = stats.trip_len,
+                                n_edges = stats.n_edges,
+                                elapsed_ms = stats.elapsed_ms,
+                                gen = gen_id,
+                                "forecast snapshot published"
+                            );
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            tracing::warn!(
+                                role = "champion",
+                                "champion inference returned empty graph; keeping N-1"
+                            );
+                        }
                         Err(err) => {
-                            tracing::error!(error = %err, "champion inference failed; keeping N-1");
+                            tracing::warn!(
+                                role = "champion",
+                                error = %err,
+                                "champion inference failed; keeping N-1"
+                            );
                             state.world.set_model_checksum_failed(true);
                         }
                     }
                 }
                 if let Some(ref ch) = chall {
                     match infer_snapshot(&world_snap.timetable, &world_snap.overlay, ch, now) {
-                        Ok(Some(source)) => {
+                        Ok(Some((source, stats))) => {
                             let gen_id = state.world.next_forecast_generation();
                             state
                                 .shadow
@@ -538,10 +562,29 @@ fn run_inference_worker(
                                     "challenger",
                                     Arc::new(source),
                                 ))));
+                            tracing::info!(
+                                role = "challenger",
+                                n_nodes = stats.n_nodes,
+                                n_trips = stats.n_trips,
+                                trip_len = stats.trip_len,
+                                n_edges = stats.n_edges,
+                                elapsed_ms = stats.elapsed_ms,
+                                gen = gen_id,
+                                "forecast snapshot published"
+                            );
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            tracing::warn!(
+                                role = "challenger",
+                                "challenger inference returned empty graph"
+                            );
+                        }
                         Err(err) => {
-                            tracing::error!(error = %err, "challenger inference failed");
+                            tracing::warn!(
+                                role = "challenger",
+                                error = %err,
+                                "challenger inference failed"
+                            );
                         }
                     }
                 }
@@ -640,36 +683,206 @@ fn service_class_idx(class: &str, vocab: usize) -> i64 {
     raw.min(vocab.saturating_sub(1)) as i64
 }
 
-/// Builds strictly honest `RtrmInputs` from `(Timetable, RtOverlay)`.
-/// Any feature slot unavailable live is left `0.0` with `x_mask = 0.0`
-/// (`OneIsPresentZeroIsMissing`) — zero fabricated feature inputs!
-fn build_inputs(tt: &Timetable, overlay: &RtOverlay, spec: &ModelSpec) -> Option<OwnedRtrmInputs> {
-    let n_trips_total = tt.n_trips();
-    if n_trips_total == 0 {
-        return None;
-    }
+struct InferStats {
+    n_nodes: usize,
+    n_trips: usize,
+    trip_len: usize,
+    n_edges: usize,
+    elapsed_ms: u128,
+}
 
-    let mut trip_len = 0usize;
-    let mut active_trips: Vec<(TripIdx, JourneyUidV2, usize)> = Vec::new();
-    let mut n_nodes = 0usize;
-    let mut n_edges = 0usize;
+struct CandidateTrip {
+    tidx: TripIdx,
+    is_long_distance: bool,
+    has_delay: bool,
+    earliest_eff_dep: i64,
+    stop_positions: Vec<usize>,
+}
+
+fn collect_candidate_trips(
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    now: EpochSec,
+    max_stops_per_trip: usize,
+) -> (Vec<CandidateTrip>, bool) {
+    let n_trips_total = tt.n_trips();
+    let win_start = now.get().saturating_sub(LIVE_WINDOW_LOOKBACK_SEC);
+    let win_end = now.get().saturating_add(LIVE_WINDOW_LOOKAHEAD_SEC);
+    let mut candidates = Vec::new();
 
     for i in 0..n_trips_total {
         let Ok(t_u32) = u32::try_from(i) else {
             break;
         };
         let tidx = TripIdx(t_u32);
-        let st_len = tt.stop_times_of_trip(tidx).len();
-        if st_len == 0 {
+        let stop_times = tt.stop_times_of_trip(tidx);
+        if stop_times.is_empty() {
             continue;
         }
-        let Some(juid) = compute_trip_juid(tt, tidx) else {
+        let mut stop_positions = Vec::new();
+        let mut has_delay = false;
+        let mut earliest_eff_dep = i64::MAX;
+
+        for (pos, st) in stop_times.iter().enumerate() {
+            let delay_arr = overlay.arr_delay_sec(tidx, pos);
+            let delay_dep = overlay.dep_delay_sec(tidx, pos);
+            let eff_arr = st
+                .arr
+                .get()
+                .saturating_add(i64::from(delay_arr.or(delay_dep).unwrap_or(0)));
+            let eff_dep = st
+                .dep
+                .get()
+                .saturating_add(i64::from(delay_dep.or(delay_arr).unwrap_or(0)));
+            let lo = eff_arr.min(eff_dep);
+            let hi = eff_arr.max(eff_dep);
+            if hi < win_start || lo > win_end {
+                continue;
+            }
+            if delay_dep.or(delay_arr).is_some_and(|d| d != 0) {
+                has_delay = true;
+            }
+            earliest_eff_dep = earliest_eff_dep.min(eff_dep);
+            stop_positions.push(pos);
+            if stop_positions.len() >= max_stops_per_trip {
+                break;
+            }
+        }
+
+        if stop_positions.is_empty() {
+            continue;
+        }
+        let is_long_distance = tt
+            .trip(tidx)
+            .and_then(|t| tt.line(t.line))
+            .is_some_and(|l| l.is_long_distance);
+        candidates.push(CandidateTrip {
+            tidx,
+            is_long_distance,
+            has_delay,
+            earliest_eff_dep,
+            stop_positions,
+        });
+    }
+
+    if !candidates.is_empty() {
+        return (candidates, false);
+    }
+
+    // Fallback when zero trips overlap [now - 1800, now + 4 * 3600] (e.g. synthetic
+    // tests whose fixed clock differs from trip timestamps).
+    for i in 0..n_trips_total {
+        let Ok(t_u32) = u32::try_from(i) else {
+            break;
+        };
+        let tidx = TripIdx(t_u32);
+        let stop_times = tt.stop_times_of_trip(tidx);
+        let kept = stop_times.len().min(max_stops_per_trip);
+        if kept == 0 {
+            continue;
+        }
+        let mut stop_positions = Vec::with_capacity(kept);
+        let mut has_delay = false;
+        let mut earliest_eff_dep = i64::MAX;
+        for (pos, st) in stop_times.iter().take(kept).enumerate() {
+            let delay_arr = overlay.arr_delay_sec(tidx, pos);
+            let delay_dep = overlay.dep_delay_sec(tidx, pos);
+            if delay_dep.or(delay_arr).is_some_and(|d| d != 0) {
+                has_delay = true;
+            }
+            let eff_dep = st
+                .dep
+                .get()
+                .saturating_add(i64::from(delay_dep.or(delay_arr).unwrap_or(0)));
+            earliest_eff_dep = earliest_eff_dep.min(eff_dep);
+            stop_positions.push(pos);
+        }
+        let is_long_distance = tt
+            .trip(tidx)
+            .and_then(|t| tt.line(t.line))
+            .is_some_and(|l| l.is_long_distance);
+        candidates.push(CandidateTrip {
+            tidx,
+            is_long_distance,
+            has_delay,
+            earliest_eff_dep,
+            stop_positions,
+        });
+    }
+    (candidates, true)
+}
+
+/// Builds strictly honest `RtrmInputs` from `(Timetable, RtOverlay)` scoped to
+/// active/near-term stop-times in `[now - 1800, now + 4 * 3600]`.
+/// Any feature slot unavailable live is left `0.0` with `x_mask = 0.0`
+/// (`OneIsPresentZeroIsMissing`) — zero fabricated feature inputs!
+fn build_inputs(
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    spec: &ModelSpec,
+    now: EpochSec,
+) -> Option<OwnedRtrmInputs> {
+    build_inputs_with_limits(tt, overlay, spec, now, MAX_STOPS_PER_TRIP, MAX_LIVE_NODES)
+}
+
+fn build_inputs_with_limits(
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    spec: &ModelSpec,
+    now: EpochSec,
+    max_stops_per_trip: usize,
+    max_live_nodes: usize,
+) -> Option<OwnedRtrmInputs> {
+    if tt.n_trips() == 0 || max_stops_per_trip == 0 || max_live_nodes == 0 {
+        return None;
+    }
+
+    let (mut candidates, used_fallback) =
+        collect_candidate_trips(tt, overlay, now, max_stops_per_trip);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Prioritize long-distance, then delayed, then soonest-departing trips.
+    candidates.sort_by_key(|c| {
+        (
+            !c.is_long_distance,
+            !c.has_delay,
+            c.earliest_eff_dep,
+            c.tidx.0,
+        )
+    });
+
+    let mut trip_len = 0usize;
+    let mut active_trips: Vec<(TripIdx, JourneyUidV2, Vec<usize>)> = Vec::new();
+    let mut n_nodes = 0usize;
+    let mut n_edges = 0usize;
+    let mut capped_trips = 0usize;
+
+    for cand in candidates {
+        let st_len = cand.stop_positions.len();
+        if n_nodes >= max_live_nodes || n_nodes.saturating_add(st_len) > max_live_nodes {
+            capped_trips = capped_trips.saturating_add(1);
+            continue;
+        }
+        let Some(juid) = compute_trip_juid(tt, cand.tidx) else {
             continue;
         };
         trip_len = trip_len.max(st_len);
         n_nodes = n_nodes.saturating_add(st_len);
         n_edges = n_edges.saturating_add(st_len.saturating_sub(1));
-        active_trips.push((tidx, juid, st_len));
+        active_trips.push((cand.tidx, juid, cand.stop_positions));
+    }
+
+    if used_fallback || capped_trips > 0 {
+        tracing::info!(
+            used_fallback,
+            capped_trips,
+            n_trips = active_trips.len(),
+            n_nodes,
+            trip_len,
+            "live graph window selection"
+        );
     }
 
     if n_nodes == 0 || active_trips.is_empty() || trip_len == 0 {
@@ -700,7 +913,7 @@ fn build_inputs(tt: &Timetable, overlay: &RtOverlay, spec: &ModelSpec) -> Option
     let mut node_cursor = 0usize;
     let mut edge_cursor = 0usize;
 
-    for (t_row, (tidx, juid, _st_len)) in active_trips.into_iter().enumerate() {
+    for (t_row, (tidx, juid, stop_positions)) in active_trips.into_iter().enumerate() {
         let Some(trip) = tt.trip(tidx) else {
             continue;
         };
@@ -711,7 +924,10 @@ fn build_inputs(tt: &Timetable, overlay: &RtOverlay, spec: &ModelSpec) -> Option
         let stop_times = tt.stop_times_of_trip(tidx);
         let mut prev_node: Option<(usize, i64)> = None;
 
-        for (pos, st) in stop_times.iter().enumerate() {
+        for (out_pos, pos) in stop_positions.into_iter().enumerate() {
+            let Some(st) = stop_times.get(pos) else {
+                continue;
+            };
             let cur_node = node_cursor;
             node_cursor = node_cursor.saturating_add(1);
             let cur_node_i64 = i64::try_from(cur_node).unwrap_or(0);
@@ -742,7 +958,7 @@ fn build_inputs(tt: &Timetable, overlay: &RtOverlay, spec: &ModelSpec) -> Option
             feed_id.push(feed);
             node_keys.push((juid.clone(), st.seq));
 
-            let flat_trip = t_row.saturating_mul(trip_len).saturating_add(pos);
+            let flat_trip = t_row.saturating_mul(trip_len).saturating_add(out_pos);
             if let Some(slot) = trip_node_idx.get_mut(flat_trip) {
                 *slot = cur_node_i64;
             }
@@ -811,11 +1027,16 @@ fn infer_snapshot(
     overlay: &RtOverlay,
     loaded: &LoadedEngine,
     now: EpochSec,
-) -> Result<Option<InMemoryForecastSource>, String> {
+) -> Result<Option<(InMemoryForecastSource, InferStats)>, String> {
+    let started = Instant::now();
     let spec = loaded.engine.spec();
-    let Some(owned) = build_inputs(tt, overlay, spec) else {
+    let Some(owned) = build_inputs(tt, overlay, spec, now) else {
         return Ok(None);
     };
+    let n_nodes = owned.n_nodes;
+    let n_trips = owned.n_trips;
+    let trip_len = owned.trip_len;
+    let n_edges = owned.n_edges;
     let inputs = RtrmInputs {
         n_nodes: owned.n_nodes,
         n_trips: owned.n_trips,
@@ -937,7 +1158,17 @@ fn infer_snapshot(
             ),
         );
     }
-    Ok(Some(source))
+    let elapsed_ms = started.elapsed().as_millis();
+    Ok(Some((
+        source,
+        InferStats {
+            n_nodes,
+            n_trips,
+            trip_len,
+            n_edges,
+            elapsed_ms,
+        },
+    )))
 }
 
 #[cfg(test)]
@@ -958,7 +1189,7 @@ mod tests {
         LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
     };
     use rtr_serve::{AuditBus, ServeConfig};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     struct FixedClock(i64);
     impl Clock for FixedClock {
@@ -1449,5 +1680,264 @@ mod tests {
         }
         assert!(found_zst, "expected Bronze .zst archive file on disk");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_window_test_timetable(now: i64) -> (Timetable, RtOverlay) {
+        use rtr_ml::rtr_core::RealtimeState;
+        use rtr_serve::rtr_timetable::{StopEventRt, TripRt};
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ab".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("WS1").unwrap(),
+                name: "Start".into(),
+                lat: 50.0,
+                lon: 8.0,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("1".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("WS2").unwrap(),
+                name: "End".into(),
+                lat: 50.5,
+                lon: 8.5,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("2".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let make_line = |b: &mut TimetableBuilder, id: &str, class: &str, is_ld: bool| {
+            b.add_line(RawLine {
+                feed,
+                id: RouteId::new(id).unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: Some(
+                    OperatorUid::from_parts(
+                        &FeedId::new("fv").unwrap(),
+                        &AgencyId::new("DB").unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                short_name: id.into(),
+                long_name: id.into(),
+                route_type: if is_ld { 101 } else { 109 },
+                service_class: class.into(),
+                is_long_distance: is_ld,
+            })
+            .unwrap()
+        };
+        let l_ld = make_line(&mut b, "ICE1", "ICE", true);
+        let l_reg = make_line(&mut b, "RE1", "RE", false);
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+
+        let mk_stop = |t: i64, seq: u32| {
+            (
+                if seq % 2 == 1 { s1 } else { s2 },
+                StopTime {
+                    arr: SchedEpoch::from_utc(t),
+                    dep: SchedEpoch::from_utc(t),
+                    seq,
+                    pickup: true,
+                    drop_off: true,
+                },
+            )
+        };
+
+        // 1. Past trip outside [now - 1800, now + 4 * 3600] -> excluded.
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_reg,
+            id: TripId::new("PAST").unwrap(),
+            service_date: d,
+            short_name: "PAST".into(),
+            headsign: "End".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![mk_stop(now - 5400, 1), mk_stop(now - 3600, 2)],
+        });
+        // 2. Future trip outside window -> excluded.
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_ld,
+            id: TripId::new("FUTURE").unwrap(),
+            service_date: d,
+            short_name: "FUTURE".into(),
+            headsign: "End".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![mk_stop(now + 5 * 3600, 1), mk_stop(now + 6 * 3600, 2)],
+        });
+        // 3. Active mega trip (60 stops inside window) -> capped at MAX_STOPS_PER_TRIP.
+        let mega_stops = (0..60)
+            .map(|k| mk_stop(now + (k as i64) * 120, (k + 1) as u32))
+            .collect();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_ld,
+            id: TripId::new("MEGA").unwrap(),
+            service_date: d,
+            short_name: "MEGA".into(),
+            headsign: "End".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: mega_stops,
+        });
+        // 4. Delayed trip: scheduled before window (-2400/-2100), +1800s RT delay -> inside!
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_reg,
+            id: TripId::new("DELAYED").unwrap(),
+            service_date: d,
+            short_name: "DELAYED".into(),
+            headsign: "End".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![mk_stop(now - 2400, 1), mk_stop(now - 2100, 2)],
+        });
+        // 5. Partial-overlap trip: first 2 stops outside, last 2 inside, delay on original idx 3.
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_reg,
+            id: TripId::new("PARTIAL").unwrap(),
+            service_date: d,
+            short_name: "PARTIAL".into(),
+            headsign: "End".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                mk_stop(now - 3000, 1),
+                mk_stop(now - 2400, 2),
+                mk_stop(now - 1200, 3),
+                mk_stop(now + 600, 4),
+            ],
+        });
+        // 6. On-time regional trip departing earlier than DELAYED, to verify delay priority.
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_reg,
+            id: TripId::new("ONTIME").unwrap(),
+            service_date: d,
+            short_name: "ONTIME".into(),
+            headsign: "End".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![mk_stop(now - 900, 1), mk_stop(now - 300, 2)],
+        });
+
+        let tt = b.build().unwrap();
+        let delayed_idx = tt.trip_idx(&TripId::new("DELAYED").unwrap(), d).unwrap();
+        let partial_idx = tt.trip_idx(&TripId::new("PARTIAL").unwrap(), d).unwrap();
+        let mut overlay = RtOverlay::empty();
+        overlay.trips.insert(
+            delayed_idx,
+            TripRt {
+                state: RealtimeState::Delayed(1800),
+                trip_delay_sec: Some(1800),
+                stop_events: Vec::new(),
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        overlay.trips.insert(
+            partial_idx,
+            TripRt {
+                state: RealtimeState::Delayed(300),
+                trip_delay_sec: None,
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(Some(300), Some(300)),
+                ],
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        (tt, overlay)
+    }
+
+    #[test]
+    fn build_inputs_filters_window_caps_trip_len_and_keeps_delayed_trips() {
+        let now = 1_797_940_000i64;
+        let (tt, overlay) = build_window_test_timetable(now);
+        let spec = tiny_spec();
+
+        let owned = build_inputs(&tt, &overlay, &spec, EpochSec::new(now)).unwrap();
+        assert_eq!(owned.n_trips, 4);
+        assert_eq!(owned.trip_len, MAX_STOPS_PER_TRIP);
+        assert_eq!(owned.n_nodes, MAX_STOPS_PER_TRIP + 2 + 2 + 2);
+        assert_eq!(owned.n_edges, (MAX_STOPS_PER_TRIP - 1) + 1 + 1 + 1);
+
+        // Verify all edge endpoints and valid trip_node_idx entries stay within bounds and unique.
+        let mut seen = vec![false; owned.n_nodes];
+        for (&idx, &valid) in owned.trip_node_idx.iter().zip(owned.trip_valid.iter()) {
+            if valid > 0.0 {
+                let u = usize::try_from(idx).unwrap();
+                assert!(u < owned.n_nodes);
+                assert!(!seen[u], "duplicate valid node index {u}");
+                seen[u] = true;
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+        for (&src, &dst) in owned.edge_src.iter().zip(owned.edge_dst.iter()) {
+            assert!((src as usize) < owned.n_nodes);
+            assert!((dst as usize) < owned.n_nodes);
+        }
+
+        // Priority order:
+        // 1. MEGA (long-distance)
+        // 2. PARTIAL (delayed regional, earliest_eff_dep = now - 1200)
+        // 3. DELAYED (delayed regional, earliest_eff_dep = now - 600)
+        // 4. ONTIME (on-time regional, even though earliest_eff_dep = now - 900)
+        let n_num = spec.n_num_features;
+        let partial_node_start = MAX_STOPS_PER_TRIP;
+        assert_eq!(owned.x_num[partial_node_start * n_num], 0.0);
+        assert_eq!(owned.x_mask[partial_node_start], 0.0);
+        assert_eq!(owned.x_num[(partial_node_start + 1) * n_num], 5.0);
+        assert_eq!(owned.x_mask[partial_node_start + 1], 1.0);
+        assert_eq!(owned.node_keys[partial_node_start].1, 3);
+        assert_eq!(owned.node_keys[partial_node_start + 1].1, 4);
+
+        let delayed_node_start = MAX_STOPS_PER_TRIP + 2;
+        assert_eq!(owned.x_num[delayed_node_start * n_num], 30.0);
+        assert_eq!(owned.x_mask[delayed_node_start], 1.0);
+        assert_eq!(owned.x_num[(delayed_node_start + 1) * n_num], 30.0);
+        assert_eq!(owned.x_mask[delayed_node_start + 1], 1.0);
+
+        let ontime_node_start = MAX_STOPS_PER_TRIP + 4;
+        assert_eq!(owned.x_num[ontime_node_start * n_num], 0.0);
+        assert_eq!(owned.x_mask[ontime_node_start], 0.0);
+
+        // Soft max_live_nodes guard keeps MEGA (48) and drops the remaining trips when capped at 49.
+        let capped =
+            build_inputs_with_limits(&tt, &overlay, &spec, EpochSec::new(now), 48, 49).unwrap();
+        assert_eq!(capped.n_trips, 1);
+        assert_eq!(capped.n_nodes, 48);
+
+        // Soft max_live_nodes guard at 52 keeps MEGA + PARTIAL + DELAYED, dropping ONTIME.
+        let capped_52 =
+            build_inputs_with_limits(&tt, &overlay, &spec, EpochSec::new(now), 48, 52).unwrap();
+        assert_eq!(capped_52.n_trips, 3);
+        assert_eq!(capped_52.n_nodes, 52);
     }
 }

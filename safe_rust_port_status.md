@@ -850,3 +850,15 @@
 - `cargo check -p rtr --no-default-features --features edge --locked` — **PASS**
 - `cargo tree -p rtr --no-default-features --features edge --locked -e normal --prefix none | awk '{print $1}' | grep -E '^(zstd-sys|reqwest|rtr-ml|rtr-archive)$'` — **PASS** (empty)
 - `cargo tree -p rtr --locked -e normal | grep -E 'openssl|native-tls|libsqlite3-sys'` — **PASS** (empty)
+
+## Stage 5 — prod-ml-active-window
+
+- **Branch:** `feat/prod-ml-active-window` (from `origin/main` `c79cace`)
+- **Problem:** `bins/rtr/src/control.rs` (`build_inputs`) built live inference graphs over all trips in the 24h timetable (`43,647` trips / `~600k+` nodes / `~4.4M` padded axial-trip slots on real DE data), causing `O(n_trips * trip_len^2)` stalls (>70s CPU, `/readyz` stuck at `503`).
+- **Fix (`bins/rtr/src/control.rs` only):**
+  - Scoped `build_inputs` (taking `now: EpochSec` from `infer_snapshot`) to stop-times overlapping `[now - 1800, now + 4 * 3600]` using RT-adjusted effective arrival/departure times (`arr_delay_sec` / `dep_delay_sec`), preserving original stop positions for overlay lookups while tightly packing output slots `0..kept_len`.
+  - Added `MAX_STOPS_PER_TRIP = 48` cap per trip so mega-trips cannot pad every other trip's axial attention matrix.
+  - Added soft `MAX_LIVE_NODES = 131_072` guard prioritizing long-distance → delayed → soonest-departing trips (keeping admitted trips intact and computing `JourneyUidV2` only for admitted trips).
+  - Preserved a clean fallback to all trips (still capped to `MAX_STOPS_PER_TRIP` and `MAX_LIVE_NODES`) when zero trips overlap `[now - 1800, now + 4 * 3600]` (for synthetic tests with fixed clocks outside trip timestamps).
+  - Added `InferStats` and `tracing::info!(role, n_nodes, n_trips, trip_len, n_edges, elapsed_ms, gen, "forecast snapshot published")` plus `tracing::warn!` on `Ok(None)` and `Err` in `run_inference_worker`.
+  - Added unit test `build_inputs_filters_window_caps_trip_len_and_keeps_delayed_trips` covering window exclusion, `MAX_STOPS_PER_TRIP` cap, RT-delayed trip inclusion, original-index delay alignment on partial overlap, priority ordering, and `max_live_nodes` soft cap.
