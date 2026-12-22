@@ -32,7 +32,7 @@ RTR_ARCHIVE_DIR=/opt/resilient-transit-router/data/archive \
 ./target-v2/release/rtr --role monolith
 ```
 
-> Note: `RTR_RT_URL` supports primary + optional `RTR_RT_FALLBACK_URL` failover. For authenticated Mobilithek DELFI-Realtime feeds, configure `MOBILITHEK_DELFI_RT_URL`, `MOBILITHEK_CERT_PATH`, `MOBILITHEK_KEY_PATH`, `MOBILITHEK_API_KEY`, and `MOBILITHEK_HEADER_NAME` in `/opt/resilient-transit-router/.env` (chmod `0600`). For offline snapshot replay only, unset `RTR_RT_URL` and pass `RTR_RT_FILE`. Optional ingest knobs: `RTR_DB_RAIL_ONLY=false`, `RTR_SERVICE_DAYS_AHEAD=2`.
+> Note: `RTR_RT_URL` supports primary + optional `RTR_RT_FALLBACK_URL` failover. Pure-Rust `rtr` v2 supports optional mTLS client certificates (PEM) on the primary URL via `RTR_RT_CLIENT_CERT` / `RTR_RT_CLIENT_KEY` (falling back to `MOBILITHEK_CERT_PATH` / `MOBILITHEK_KEY_PATH` when `RTR_RT_URL` is set and the explicit vars are unset; both cert and key are required, and client certs are never sent to fallback URLs). Set credentials in `/opt/resilient-transit-router/.env` (chmod `0600`). For offline snapshot replay only, unset `RTR_RT_URL` and pass `RTR_RT_FILE`. Optional ingest knobs: `RTR_DB_RAIL_ONLY=false`, `RTR_SERVICE_DAYS_AHEAD=2`.
 
 Verify before shifting traffic:
 1. `/readyz` (full mode): `curl -fsS http://127.0.0.1:8084/readyz` → HTTP `200`, `degraded: false` (never `no_forecast_allowed`, `forecast_stale`, or `rt_frozen`).

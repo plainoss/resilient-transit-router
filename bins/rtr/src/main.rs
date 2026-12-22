@@ -105,6 +105,18 @@ struct Args {
     )]
     rt_fallback_urls: Vec<String>,
 
+    /// Optional PEM-encoded mTLS client certificate path for `--rt-url` (`control`/`monolith` only).
+    /// Falls back to `MOBILITHEK_CERT_PATH` when `--rt-url` is set and neither explicit flag is given.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RT_CLIENT_CERT")]
+    rt_client_cert: Option<PathBuf>,
+
+    /// Optional PEM-encoded mTLS client private key path for `--rt-url` (`control`/`monolith` only).
+    /// Falls back to `MOBILITHEK_KEY_PATH` when `--rt-url` is set and neither explicit flag is given.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RT_CLIENT_KEY")]
+    rt_client_key: Option<PathBuf>,
+
     /// Restrict static GTFS ingestion to DB-rail agencies only (default: all German rail FV+RV).
     #[arg(long, env = "RTR_DB_RAIL_ONLY", default_value_t = false)]
     db_rail_only: bool,
@@ -284,10 +296,40 @@ async fn main() -> ExitCode {
     }
 }
 
+#[cfg(feature = "control")]
+fn non_empty_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.filter(|p| {
+        p.to_str()
+            .map_or(!p.as_os_str().is_empty(), |s| !s.trim().is_empty())
+    })
+}
+
+#[cfg(feature = "control")]
+fn resolve_rt_client_identity(
+    explicit_cert: Option<PathBuf>,
+    explicit_key: Option<PathBuf>,
+    fallback_cert: Option<PathBuf>,
+    fallback_key: Option<PathBuf>,
+    has_rt_url: bool,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let explicit_cert = non_empty_path(explicit_cert);
+    let explicit_key = non_empty_path(explicit_key);
+    if !has_rt_url {
+        return (explicit_cert, explicit_key);
+    }
+    if explicit_cert.is_none() && explicit_key.is_none() {
+        (non_empty_path(fallback_cert), non_empty_path(fallback_key))
+    } else {
+        (explicit_cert, explicit_key)
+    }
+}
+
 fn validate_rt_args(
     rt_file: Option<&std::path::Path>,
     rt_url: Option<&str>,
     rt_etag_file: Option<&std::path::Path>,
+    rt_client_cert: Option<&std::path::Path>,
+    rt_client_key: Option<&std::path::Path>,
 ) -> Result<(), String> {
     if rt_file.is_some() && rt_url.is_some() {
         return Err(
@@ -297,6 +339,12 @@ fn validate_rt_args(
     }
     if rt_etag_file.is_some() && rt_url.is_none() {
         return Err("--rt-etag-file requires --rt-url".to_string());
+    }
+    if (rt_client_cert.is_some() || rt_client_key.is_some()) && rt_url.is_none() {
+        return Err("--rt-client-cert and --rt-client-key require --rt-url".to_string());
+    }
+    if rt_client_cert.is_some() != rt_client_key.is_some() {
+        return Err("--rt-client-cert and --rt-client-key must be provided together".to_string());
     }
     Ok(())
 }
@@ -320,7 +368,23 @@ async fn run(args: Args) -> Result<(), String> {
     let rt_etag_file = args.rt_etag_file.as_deref();
     #[cfg(not(feature = "control"))]
     let rt_etag_file: Option<&std::path::Path> = None;
-    validate_rt_args(args.rt_file.as_deref(), rt_url, rt_etag_file)?;
+    #[cfg(feature = "control")]
+    let (rt_client_cert, rt_client_key) = resolve_rt_client_identity(
+        args.rt_client_cert,
+        args.rt_client_key,
+        std::env::var_os("MOBILITHEK_CERT_PATH").map(PathBuf::from),
+        std::env::var_os("MOBILITHEK_KEY_PATH").map(PathBuf::from),
+        rt_url.is_some(),
+    );
+    #[cfg(not(feature = "control"))]
+    let (rt_client_cert, rt_client_key): (Option<PathBuf>, Option<PathBuf>) = (None, None);
+    validate_rt_args(
+        args.rt_file.as_deref(),
+        rt_url,
+        rt_etag_file,
+        rt_client_cert.as_deref(),
+        rt_client_key.as_deref(),
+    )?;
 
     let service_dates = parse_dates(&args.service_dates)?;
 
@@ -373,12 +437,16 @@ async fn run(args: Args) -> Result<(), String> {
         ..ServeConfig::default()
     };
     #[cfg(feature = "control")]
+    let mtls_enabled = rt_client_cert.is_some();
+    #[cfg(feature = "control")]
     let http_rt_source = match rt_url {
-        Some(url) => Some(Arc::new(http_rt::HttpRtSource::new_with_fallbacks(
+        Some(url) => Some(Arc::new(http_rt::HttpRtSource::new_with_options(
             config.rt_feed_id.clone(),
             url,
             rt_fallback_urls,
             args.rt_etag_file.clone(),
+            rt_client_cert,
+            rt_client_key,
         )?)),
         None => None,
     };
@@ -443,6 +511,7 @@ async fn run(args: Args) -> Result<(), String> {
         tracing::info!(
             url = %http_src.redacted_url(),
             etag_file = ?args.rt_etag_file,
+            mtls_enabled,
             poll_secs = poll_interval.as_secs(),
             "starting conditional-GET HTTP GTFS-RT poller"
         );
@@ -571,14 +640,28 @@ mod tests {
 
     #[test]
     fn rt_arg_validation_rejects_conflicts_and_orphan_etag_file() {
-        assert!(validate_rt_args(None, None, None).is_ok());
-        assert!(validate_rt_args(Some(Path::new("a.pb")), None, None).is_ok());
-        assert!(validate_rt_args(None, Some("https://example.com/rt.pb"), None).is_ok());
+        assert!(validate_rt_args(None, None, None, None, None).is_ok());
+        assert!(validate_rt_args(Some(Path::new("a.pb")), None, None, None, None).is_ok());
+        assert!(
+            validate_rt_args(None, Some("https://example.com/rt.pb"), None, None, None).is_ok()
+        );
         assert!(
             validate_rt_args(
                 None,
                 Some("https://example.com/rt.pb"),
-                Some(Path::new("etag.json"))
+                Some(Path::new("etag.json")),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_rt_args(
+                None,
+                Some("https://example.com/rt.pb"),
+                Some(Path::new("etag.json")),
+                Some(Path::new("client.crt")),
+                Some(Path::new("client.key")),
             )
             .is_ok()
         );
@@ -586,9 +669,80 @@ mod tests {
             Some(Path::new("a.pb")),
             Some("https://example.com/rt.pb"),
             None,
+            None,
+            None,
         );
         assert!(conflict.is_err());
-        let orphan = validate_rt_args(None, None, Some(Path::new("etag.json")));
+        let orphan = validate_rt_args(None, None, Some(Path::new("etag.json")), None, None);
         assert!(orphan.is_err());
+        assert!(validate_rt_args(None, None, None, Some(Path::new("c.crt")), None).is_err());
+        assert!(validate_rt_args(None, None, None, None, Some(Path::new("c.key"))).is_err());
+        assert!(
+            validate_rt_args(
+                None,
+                None,
+                None,
+                Some(Path::new("c.crt")),
+                Some(Path::new("c.key")),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_rt_args(
+                None,
+                Some("https://example.com/rt.pb"),
+                None,
+                Some(Path::new("c.crt")),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_rt_args(
+                None,
+                Some("https://example.com/rt.pb"),
+                None,
+                None,
+                Some(Path::new("c.key")),
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "control")]
+    #[test]
+    fn mtls_identity_resolution_handles_fallbacks_and_empty_paths() {
+        let fb_cert = Some(PathBuf::from("fb.crt"));
+        let fb_key = Some(PathBuf::from("fb.key"));
+
+        // Fallback env vars are ignored when --rt-url is unset.
+        assert_eq!(
+            resolve_rt_client_identity(None, None, fb_cert.clone(), fb_key.clone(), false),
+            (None, None)
+        );
+
+        // Fallback env vars apply when --rt-url is set and explicit flags are unset.
+        assert_eq!(
+            resolve_rt_client_identity(None, None, fb_cert.clone(), fb_key.clone(), true),
+            (fb_cert.clone(), fb_key.clone())
+        );
+
+        // Empty/whitespace env strings normalize to None.
+        assert_eq!(
+            resolve_rt_client_identity(
+                Some(PathBuf::from("")),
+                Some(PathBuf::from("   ")),
+                Some(PathBuf::from("")),
+                Some(PathBuf::from(" ")),
+                true
+            ),
+            (None, None)
+        );
+
+        // Partial explicit flag must NOT silently mix with fallback env vars.
+        assert_eq!(
+            resolve_rt_client_identity(Some(PathBuf::from("ex.crt")), None, fb_cert, fb_key, true),
+            (Some(PathBuf::from("ex.crt")), None)
+        );
     }
 }
