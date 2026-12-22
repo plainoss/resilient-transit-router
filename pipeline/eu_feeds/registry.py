@@ -203,14 +203,20 @@ EU_FEEDS: tuple[FeedEntry, ...] = (
         upstream_license_name="NLOD 2.0 (Norwegian Licence for Open Government Data, CC BY 4.0 compatible)",
         auth_required="none",
         api_key_env_vars=(),
-        auth_notes="No key required; polite `ET-Client-Name` identification header required by Entur.",
+        auth_notes=(
+            "No key required; polite `ET-Client-Name` identification header required by Entur "
+            "(use GET; HEAD may return 502). Portal: https://developer.entur.no/"
+        ),
         floor_bias_indicator=0.0,
         zero_shot_holdout=False,
         gate3_targets=GATE3_DEFAULT_TARGETS,
-        static_url="https://api.entur.io/timetable-data/v1/downloads/",
+        static_url="https://storage.googleapis.com/marduk-production/outbound/netex/rb_norway-aggregated-netex.zip",
         rt_url="https://api.entur.io/realtime/v1/rest/et",
         adapter_mode="netex_siri_to_silver",
-        coverage_notes="Reference Nordic NeTEx + SIRI-ET schema adapter feeding Silver.",
+        coverage_notes=(
+            "Reference Nordic NeTEx + SIRI-ET schema adapter feeding Silver "
+            "(GTFS mirror: https://storage.googleapis.com/marduk-production/outbound/gtfs/rb_norway-aggregated-gtfs.zip)."
+        ),
         verify_freshness=False,
     ),
     FeedEntry(
@@ -314,14 +320,17 @@ EU_FEEDS: tuple[FeedEntry, ...] = (
         upstream_license_name="NMBS/SNCB Open Data Licence (CC BY 4.0 equivalent)",
         auth_required="none",
         api_key_env_vars=(),
-        auth_notes="Public NMBS/SNCB static GTFS and GTFS-RT feeds; verify rate/update cadence.",
+        auth_notes=(
+            "Public Belgian Mobility Open Data endpoints (static ZIP + GTFS-RT JSON, no API key required). "
+            "Portal: https://data.belgianmobility.io; mirror: https://gtfs.irail.be/nmbs/gtfs/latest.zip (https://gtfs.be/)."
+        ),
         floor_bias_indicator=0.5,
         zero_shot_holdout=False,
         gate3_targets=GATE3_DEFAULT_TARGETS,
-        static_url="https://sncb-opendata.hafas.de/gtfs/",
-        rt_url="https://sncb-opendata.hafas.de/gtfs/rt/",
+        static_url="https://api-management-opendata-production.azure-api.net/api/gtfs/feed/nmbssncb/static",
+        rt_url="https://api-management-opendata-production.azure-api.net/api/gtfs/feed/nmbssncb/rt/trip-update",
         adapter_mode="native_silver",
-        coverage_notes="Verify live RT freshness and Aachen/Liège cross-border trip linkage.",
+        coverage_notes="Verify live RT JSON freshness and Aachen/Liège cross-border trip linkage (alerts at /rt/alert).",
         verify_freshness=True,
     ),
     FeedEntry(
@@ -358,14 +367,20 @@ EU_FEEDS: tuple[FeedEntry, ...] = (
         upstream_license_name="Czech Open Data Terms / CC BY 4.0 (verify per feed)",
         auth_required="none",
         api_key_env_vars=(),
-        auth_notes="Public CIS JŘ/data.gov.cz schedules; RT availability varies by operator/region.",
+        auth_notes=(
+            "Public CIS JŘ static GTFS via spojenka.cz (redirects to spojenka D3S endpoint); "
+            "no verified national ČD GTFS-RT URL yet (Prague PID static: https://data.pid.cz/PID_GTFS.zip)."
+        ),
         floor_bias_indicator=0.5,
         zero_shot_holdout=False,
         gate3_targets=GATE3_DEFAULT_TARGETS,
-        static_url="https://data.gov.cz/",
-        rt_url="https://data.gov.cz/",
+        static_url="https://spojenka.d3s.mff.cuni.cz/api/data/timetable/gtfs",
+        rt_url="",
         adapter_mode="native_silver",
-        coverage_notes="Verify RT coverage/freshness for Bad Schandau/Děčín basin.",
+        coverage_notes=(
+            "Verify national RT coverage/freshness for Bad Schandau/Děčín basin "
+            "(legacy portal https://data.gov.cz/ kept as directory reference only)."
+        ),
         verify_freshness=True,
     ),
 )
