@@ -2899,6 +2899,7 @@ def run_training_arm(args: argparse.Namespace) -> dict[str, Any]:
         args.cache_dir, manifest, args.features_dir, args.snapshots_dir,
     )
     pair_margin_is_scheduled = manifest.get("pair_margin_semantics") == "scheduled_only"
+    edge_types = tuple(manifest.get("edge_types") or EDGE_TYPES_V2)
     scaler_file_path = args.cache_dir / manifest["scaler_file"]
     scaler = torch.load(scaler_file_path, map_location="cpu", weights_only=True)
     spec = _spec_from_scaler(ARM_SPECS[args.arm], scaler, manifest=manifest)
