@@ -13,7 +13,7 @@ members = [
     "bins/rtr",
     "bins/rtr-cli",
 ]
-exclude = ["oracles/*", "pipeline/phase05/ort_bench", "engine"]
+exclude = ["oracles/*"]
 
 [workspace.package]
 version = "0.2.0"

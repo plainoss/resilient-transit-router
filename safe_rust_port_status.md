@@ -639,3 +639,37 @@
    - *Rationale:* Prevents an unrelated surface bus stop merged into a `Tief` cluster within `150 m` from receiving bogus inter-level edges or causing false name matches, while falling back cleanly when a `Tief` parent has blank-level children.
 3. **Kept `rtr-routing` untouched and noted origin-side follow-up:**
    - *Observation (outside ownership):* `rtr-routing/src/rtr_timetable_adapter.rs::cluster_access_stops` only yields stops in `cl.members`, and `rtr-routing/src/raptor.rs::run_round_1` does not expand cross-cluster footpaths from `origin_access` before boarding Round 1. Transfers *arriving* at `1uod` walk `1uod -> 1rk4` immediately via the new `FootpathKind::InterLevel` edge, whereas queries whose *origin* is directly `e1:1uod` would need a small `rtr-routing` follow-up (origin footpath expansion) to walk upstairs to `1rk4` before Round 1.
+
+---
+
+## Stage 4 — legacy-cleanup
+
+- **Branch:** `feat/cleanup-legacy-v5-cpp` (rebased onto `origin/main` `ef50c07`)
+- **Scope:** Tracked legacy removals (`git rm` only), `.github/workflows/ci.yml`, root `Cargo.toml`, `docs/LEGACY_APPROACHES.md`, active doc links (`README.md`, `deploy/README.md`), and this section of `safe_rust_port_status.md`. Zero edits to `crates/`, `bins/`, `deploy/Dockerfile.rtr`, `deploy/systemd/`, or `oracles/`.
+
+### Tracked Files Removed (48 files, 42,225 deletions; recoverable via `git show 1891af6:<path>`)
+1. `services/` (`26` files: `services/nigiri-gateway/` and `services/rtrm-cpu/`).
+2. `engine/` (`13` files: `engine/{Cargo.toml,Cargo.lock,build.rs,src/*}`).
+3. `deploy/Dockerfile.engine` (`1` file).
+4. `pipeline/phase05/ort_bench/` (`4` files).
+5. Confirmed-dead `v5` scripts (`4` files): `pipeline/cloud/nebius_run_v5.sh`, `pipeline/models/eval_v5_on_frozen_v4.py`, `pipeline/tests/test_features_v5_leakage.py`, `pipeline/tests/test_v5_live_parity.py`.
+
+### Config & Doc Updates
+- Created concise [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md) (`53` lines) documenting retired approaches, `git show 1891af6:<path>` recovery, M1 Max perf trade-off (`490 ms` C++ v3 vs `1,467.5 ms` / `1.12 GB` RSS pure-Rust `rtr-ml`), kept `v5` files, and untouched references.
+- Removed `rust-engine-legacy` job from `.github/workflows/ci.yml` (`yaml.safe_load` verified; jobs: `rust-v2`, `web-app`, `python`).
+- Updated root `Cargo.toml` `exclude = ["oracles/*"]` (dropping deleted `pipeline/phase05/ort_bench` and `engine`).
+- Updated active doc references in `README.md` and `deploy/README.md` to point at `deploy/Dockerfile.rtr`, the v2 workspace, and `docs/LEGACY_APPROACHES.md`.
+
+### Kept & Untouched (with Rationale)
+- **Kept `v5`-named scripts (imported/invoked by non-`v5` code/tests):** `pipeline/build_snapshots_v5.py`, `pipeline/models/build_features_v5.py`, `pipeline/models/calibrate_v5_val.py`.
+- **Untouched references:** `pipeline/rtrm_native.py` and `pipeline/tests/test_rtrm_native.py`, `deploy/Dockerfile.rtr` comment (line 2), `deploy/systemd/`, `crates/rtr-ml/src/{engine,simd}.rs` provenance comments, `.gitignore`, `DATA_LICENSES.md`, `docs/REALTIME_SETUP.md`, historical `docs/RESEARCH_REPORT.html`, and all untracked runtime/data dirs (`engine/target-shadow/`, `services/nigiri-gateway/{.pkg.lock,deps/}`, `docs/RESILIENT_RAIL_RESEARCH_REPORT*.html`).
+- **Live services:** No live PIDs or protected ports touched.
+
+### Verification (`CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=target-v2`)
+- `cargo +stable fmt --all --check` — **PASS**
+- `cargo +stable clippy --workspace --all-targets --locked --ignore-rust-version -- -D warnings` — **PASS** (`0` warnings)
+- `cargo test --workspace --locked` — **PASS** (`187` passed + `2` doc-tests = `189` total, `0` failed, `4` ignored: `rtr_archive: 4`, `rtr_cli: 32`, `rtr_core: 29`, `rtr_ingest: 10+6`, `rtr_ml: 16+3`, `rtr_routing: 20+5+9`, `rtr_serve: 1+12+22+0`, `rtr_timetable: 18`, doc-tests: `2`)
+- `cargo check -p rtr --no-default-features --features edge --locked` — **PASS**
+- `cargo tree -p rtr --no-default-features --features edge --locked -e normal --prefix none` exact `zstd-sys` guard — **PASS** (`OK: zstd-sys absent from edge tree`)
+- `yaml.safe_load('.github/workflows/ci.yml')` — **PASS** (`['rust-v2', 'web-app', 'python']`)
+- Hygiene: `0` `/Users/` paths added; untracked runtime/report files confirmed intact on disk.

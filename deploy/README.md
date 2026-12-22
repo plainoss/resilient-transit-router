@@ -16,7 +16,7 @@ Upload only runtime files (never copy `.env`, `eval_audit.sqlite`, `*/preds`, `s
 
 > **Important (Linux / `amd64`):** Do **not** copy `data/processed/tl2cgen_cache_v5/` — it contains macOS ARM64 `.dylib` files and machine-local absolute paths in `tl2cgen_manifest.json`. Omit it on Linux and keep **`DISABLE_TL2CGEN=1`** (uses native LightGBM C++ fallback). If you want compiled predictors on Linux later, rebuild `.so` libraries directly on the VM via `pipeline/compile_tl2cgen.py`.
 
-- Code: `engine/`, `web-app/dist/` (built with `npm run build`), `pipeline/` (runtime files + `.venv`), `scripts/update_gtfs.py`, `scripts/check_health.py`
+- Code: `Cargo.toml`, `Cargo.lock`, `crates/`, `bins/`, `web-app/dist/` (built with `npm run build`), `pipeline/` (runtime files + `.venv`), `scripts/update_gtfs.py`, `scripts/check_health.py` (legacy `engine/` retired; see [`../docs/LEGACY_APPROACHES.md`](../docs/LEGACY_APPROACHES.md))
 - Static engine data (~21 MB): `data/*.json` (required — 4 `gtfs.rs` loaders silently fall back to empty defaults if missing), `data/processed/delay_model.json`, `data/raw/{fv_free.zip,rv_free.zip}` (do **not** copy `data/raw/realtime-free.pb`; both services share `data/live/realtime-free.pb` via `RT_CACHE_DIR` and `--gtfs-rt`)
 - Minimal `models_v5` runtime bundle (~244 MiB excl. `preds/` and live SQLite):
   - `data/processed/models_v5/` (excluding `*/preds`)
@@ -56,7 +56,7 @@ Note: `rtr-sidecar.service` passes `--no-shadow-ab --no-openboards-archive` so p
 
 ## Docker Notes
 
-[`Dockerfile.engine`](Dockerfile.engine) sets `HOST=0.0.0.0` (for `-p 127.0.0.1:8080:8080`) while keeping `ADMIN_BIND=127.0.0.1:8081`. When exposing the admin listener to host-local systemd timers, run with `--network host -e HOST=127.0.0.1`.
+[`Dockerfile.rtr`](Dockerfile.rtr) builds the safe-Rust v2 binary (`bins/rtr`) as either the default `monolith` image or the slim `--build-arg RTR_FEATURES=edge --build-arg RTR_DEFAULT_FEATURES=false` worker. The legacy `deploy/Dockerfile.engine` has been retired — see [`../docs/LEGACY_APPROACHES.md`](../docs/LEGACY_APPROACHES.md) for recovery instructions. (Existing `deploy/systemd/` units remain in place during cutover.)
 
 ## One-Time Cleanup for Existing 1.1 GB `ring_buffer.sqlite`
 
