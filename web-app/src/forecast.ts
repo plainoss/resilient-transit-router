@@ -132,6 +132,35 @@ export function fmtLater(slip: number): string {
   return slip < 0 ? `${Math.abs(slip)}m earlier` : slip === 0 ? 'Same arrival' : `+${slip}m later`;
 }
 
+/** Copy for the planner-level horizon notice banner when visible rows are outside the forecast window. */
+export function horizonNoticeText(input: {
+  orderedCount: number;
+  beyondHorizonCount: number;
+  partialCount: number;
+  minOpensInMin: number | null;
+  maxOpensInMin: number | null;
+}): string | null {
+  const { orderedCount, beyondHorizonCount, partialCount, minOpensInMin, maxOpensInMin } = input;
+  if (orderedCount <= 0 || (beyondHorizonCount <= 0 && partialCount <= 0)) return null;
+  if (beyondHorizonCount === orderedCount) {
+    if (minOpensInMin != null) {
+      const opensTxt = fmtOpensIn(minOpensInMin);
+      const varies = maxOpensInMin != null && Math.round(maxOpensInMin) > Math.round(minOpensInMin);
+      return varies
+        ? `Forecast opens in ~${opensTxt} for the earliest covered departure — live odds only cover the next hours.`
+        : `Forecast opens in ~${opensTxt} — live odds only cover the next hours.`;
+    }
+    return 'Too early for live forecasts on these departures — showing scheduled times.';
+  }
+  if (partialCount > 0 && beyondHorizonCount > 0) {
+    return 'Some trains are outside the forecast horizon — combined odds are hidden for partial or future rows.';
+  }
+  if (beyondHorizonCount > 0) {
+    return `${beyondHorizonCount} ${beyondHorizonCount === 1 ? 'departure is' : 'departures are'} outside the live forecast window.`;
+  }
+  return 'Partial forecast: some trains lack live odds, so combined probabilities are hidden for those rows.';
+}
+
 /** Subtle info banner copy when `/api/route` reports `forecast_warming: true`. */
 export const FORECAST_WARMING_BANNER =
   'Warming up forecasts for later today & tomorrow — refresh in ~1 min.';
