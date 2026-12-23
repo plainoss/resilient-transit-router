@@ -539,6 +539,8 @@ def register_station_refs_v5(con: duckdb.DuckDBPyConnection) -> None:
                 eva_info[eva_clean] = (n_s, n_lat, n_lon)
 
     if STATIONS_CSV.exists():
+        # Note: in trainline-eu stations.csv, `db_id` and `uic` are distinct (DB API / EVA lookups
+        # must use `db_id`, not `uic`). Prefer `db_id` first here as coordinate fallback only.
         rows = con.execute(
             f"""
             SELECT name, latitude, longitude, db_id, uic

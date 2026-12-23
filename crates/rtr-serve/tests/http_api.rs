@@ -3554,3 +3554,268 @@ async fn f3_b_cancel1_orders_viable_before_canceled_at_equal_dep_and_preserves_s
     assert_eq!(sim_row["is_canceled"], true);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn same_cluster_ifopt_track_swap_surfaces_target_platform_code_on_route_and_trip() {
+    use chrono::NaiveDate;
+    use prost::Message as _;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId, SchedEpoch,
+        StopId, TripId, TzId,
+    };
+    use rtr_ingest::gtfs_rt::{
+        FeedEntity, FeedHeader, FeedMessage, StopTimeUpdate, TripDescriptor, TripUpdate,
+    };
+    use rtr_serve::{FileRtSource, RtFrameSource, refresh_once};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("delfi").unwrap(),
+            OpenLicense::CcBySa4,
+            None,
+            "ab".repeat(32),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let orig_parent_id = StopId::new("de:08111:6115").unwrap();
+    let _s_orig_parent = b
+        .add_stop(RawStop {
+            feed,
+            id: orig_parent_id.clone(),
+            name: "Stuttgart Hbf".into(),
+            lat: 48.7840,
+            lon: 9.1816,
+            kind: LocationKind::Station,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap();
+    let s_orig_p4 = b
+        .add_stop(RawStop {
+            feed,
+            id: StopId::new("de:08111:6115:1:4").unwrap(),
+            name: "Stuttgart Hbf".into(),
+            lat: 48.7840,
+            lon: 9.1816,
+            kind: LocationKind::Platform,
+            parent_id: Some(orig_parent_id.clone()),
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: Some("4".into()),
+            global_ref: None,
+        })
+        .unwrap();
+    let _s_orig_p7 = b
+        .add_stop(RawStop {
+            feed,
+            id: StopId::new("de:08111:6115:1:7").unwrap(),
+            name: "Stuttgart Hbf".into(),
+            lat: 48.7840,
+            lon: 9.1816,
+            kind: LocationKind::Platform,
+            parent_id: Some(orig_parent_id),
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: Some("7".into()),
+            global_ref: None,
+        })
+        .unwrap();
+    let dest_parent_id = StopId::new("de:08111:6000").unwrap();
+    let _s_dest_parent = b
+        .add_stop(RawStop {
+            feed,
+            id: dest_parent_id.clone(),
+            name: "Esslingen".into(),
+            lat: 48.7420,
+            lon: 9.3000,
+            kind: LocationKind::Station,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap();
+    let s_dest_p2 = b
+        .add_stop(RawStop {
+            feed,
+            id: StopId::new("de:08111:6000:1:2").unwrap(),
+            name: "Esslingen".into(),
+            lat: 48.7420,
+            lon: 9.3000,
+            kind: LocationKind::Platform,
+            parent_id: Some(dest_parent_id.clone()),
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: Some("2".into()),
+            global_ref: None,
+        })
+        .unwrap();
+    let _s_dest_p_missing = b
+        .add_stop(RawStop {
+            feed,
+            id: StopId::new("de:08111:6000:1:9").unwrap(),
+            name: "Esslingen".into(),
+            lat: 48.7420,
+            lon: 9.3000,
+            kind: LocationKind::Platform,
+            parent_id: Some(dest_parent_id),
+            tz,
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap();
+    let op = OperatorUid::from_parts(
+        &FeedId::new("delfi").unwrap(),
+        &AgencyId::new("DB").unwrap(),
+    )
+    .unwrap();
+    let line = b
+        .add_line(RawLine {
+            feed,
+            id: RouteId::new("R_RE1").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op),
+            agency_name: None,
+            short_name: "RE 1".into(),
+            long_name: "RE 1".into(),
+            route_type: 106,
+            service_class: "RE".into(),
+            is_long_distance: false,
+        })
+        .unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    b.add_trip(RawTrip {
+        feed,
+        line_key: line,
+        id: TripId::new("t_ifopt_swap").unwrap(),
+        service_date: date,
+        short_name: "RE 1".into(),
+        headsign: "Esslingen".into(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (
+                s_orig_p4,
+                StopTime {
+                    arr: SchedEpoch::from_utc(at(9, 0)),
+                    dep: SchedEpoch::from_utc(at(9, 0)),
+                    seq: 1,
+                    pickup: true,
+                    drop_off: false,
+                },
+            ),
+            (
+                s_dest_p2,
+                StopTime {
+                    arr: SchedEpoch::from_utc(at(9, 20)),
+                    dep: SchedEpoch::from_utc(at(9, 20)),
+                    seq: 2,
+                    pickup: false,
+                    drop_off: true,
+                },
+            ),
+        ],
+    });
+    let tt = b.build().unwrap();
+    let h = Harness::default().await;
+    h.state.world.install_timetable(Arc::new(tt));
+
+    let frame = FeedMessage {
+        header: FeedHeader {
+            gtfs_realtime_version: "2.0".to_string(),
+            incrementality: Some(0),
+            timestamp: Some(u64::try_from(at(8, 55)).unwrap()),
+        },
+        entity: vec![FeedEntity {
+            id: "e_swap".to_string(),
+            is_deleted: None,
+            trip_update: Some(TripUpdate {
+                trip: TripDescriptor {
+                    trip_id: Some("t_ifopt_swap".to_string()),
+                    start_time: None,
+                    start_date: Some("20261222".to_string()),
+                    schedule_relationship: None,
+                    route_id: None,
+                },
+                stop_time_update: vec![
+                    // Origin swaps from IFOPT :4 (platform "4") to IFOPT :7 (platform "7").
+                    StopTimeUpdate {
+                        stop_sequence: Some(1),
+                        stop_id: Some("de:08111:6115:1:7".to_string()),
+                        arrival: None,
+                        departure: None,
+                        schedule_relationship: None,
+                    },
+                    // Destination swaps from IFOPT :2 (platform "2") to IFOPT :9 (platform None).
+                    StopTimeUpdate {
+                        stop_sequence: Some(2),
+                        stop_id: Some("de:08111:6000:1:9".to_string()),
+                        arrival: None,
+                        departure: None,
+                        schedule_relationship: None,
+                    },
+                ],
+                timestamp: Some(u64::try_from(at(8, 55)).unwrap()),
+                delay: None,
+            }),
+        }],
+    }
+    .encode_to_vec();
+    let rt_path = h.dir.path().join("rt_ifopt_swap.pb");
+    std::fs::write(&rt_path, frame).unwrap();
+    let src: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(&rt_path));
+    refresh_once(&h.state, &src).await.unwrap();
+
+    let snap = h.state.world.snapshot().unwrap();
+    let origin_c = snap
+        .timetable
+        .cluster_id_of(rtr_timetable::StopIdx(s_orig_p4))
+        .unwrap()
+        .canonical_key();
+    let dest_c = snap
+        .timetable
+        .cluster_id_of(rtr_timetable::StopIdx(s_dest_p2))
+        .unwrap()
+        .canonical_key();
+
+    let r_route = h
+        .get(&format!(
+            "/api/route?from={origin_c}&to={dest_c}&min_dep={}&max_dep={}",
+            at(8, 50),
+            at(9, 30)
+        ))
+        .await;
+    assert_eq!(r_route.status, 200, "{}", r_route.body);
+    let j_route = r_route.json();
+    let leg = &j_route["itineraries"][0]["legs"][0];
+    assert_eq!(leg["trip_id"], "t_ifopt_swap");
+    assert_eq!(leg["track_changed"], true);
+    assert_eq!(leg["dep_track"], "7");
+    assert!(
+        leg["arr_track"].is_null(),
+        "expected null arr_track when target stop lacks platform_code, got {}",
+        leg["arr_track"]
+    );
+
+    let r_trip = h
+        .get("/api/trip?trip_id=t_ifopt_swap&date=2026-12-22")
+        .await;
+    assert_eq!(r_trip.status, 200, "{}", r_trip.body);
+    let j_trip = r_trip.json();
+    assert_eq!(j_trip["stops"][0]["track"], "7");
+    assert!(
+        j_trip["stops"][1]["track"].is_null(),
+        "expected null track on stop 1 when swapped stop lacks platform_code, got {}",
+        j_trip["stops"][1]["track"]
+    );
+    h.stop().await;
+}

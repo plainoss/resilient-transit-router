@@ -349,6 +349,7 @@ fn decode_gtfs_rt_inner(
             vec![default_ev; sched_stops.len()]
         };
         let mut track_overrides: Vec<(u32, String)> = Vec::new();
+        let mut any_track_changed = false;
         let mut max_pos_delay: Option<i32> = trip_delay.filter(|&d| d > 0);
         let mut min_neg_delay: Option<i32> = trip_delay.filter(|&d| d < 0);
 
@@ -434,7 +435,13 @@ fn decode_gtfs_rt_inner(
                 && tt.cluster_of(rt_stop) == tt.cluster_of(sched_stop)
             {
                 track_changed = true;
-                track_overrides.push((pos as u32, sid_raw.to_string()));
+                any_track_changed = true;
+                if let Some(platform) = tt
+                    .stop(rt_stop)
+                    .and_then(|s| clean_platform_label(s.platform_code.as_deref()))
+                {
+                    track_overrides.push((pos as u32, platform));
+                }
             }
 
             for d in [arr_delay, dep_delay].into_iter().flatten() {
@@ -458,7 +465,7 @@ fn decode_gtfs_rt_inner(
             RealtimeState::Delayed(d)
         } else if let Some(d) = min_neg_delay {
             RealtimeState::Early(d)
-        } else if !track_overrides.is_empty() {
+        } else if !track_overrides.is_empty() || any_track_changed {
             RealtimeState::TrackChanged
         } else if trip_delay == Some(0)
             || stop_events
@@ -498,6 +505,23 @@ fn decode_gtfs_rt_inner(
 
     health.update_from_overlay(tt, &overlay, fetched_ts);
     Ok(overlay)
+}
+
+fn clean_platform_label(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // DELFI emits raw IFOPT identifiers (e.g. "de:07334:35001:4:2") as stop_id
+    // and occasionally in platform_code; suppress them so track_overrides never
+    // stores raw IFOPT IDs.
+    if s.len() >= 3
+        && s.get(0..3).is_some_and(|p| p.eq_ignore_ascii_case("de:"))
+        && s.matches(':').count() >= 2
+    {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 fn infer_class_from_token(token: &str) -> String {
@@ -1037,5 +1061,242 @@ mod tests {
         assert_eq!(ov_trip.arr_delay_sec(tidx, 0), None);
         assert_eq!(ov_trip.arr_delay_sec(tidx, 1), None);
         assert_eq!(ov_trip.dep_delay_sec(tidx, 1), Some(120));
+    }
+
+    #[test]
+    fn same_cluster_ifopt_track_swap_resolves_target_platform_code() {
+        use rtr_core::{AgencyId, ClusterEpoch, LevelTag, OpenLicense, OperatorUid};
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, StopIdx, StopTime, TransferPolicy,
+        };
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ab".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let parent_id = StopId::new("de:08111:6115").unwrap();
+        let _s_parent = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: parent_id.clone(),
+                name: "Stuttgart Hbf".into(),
+                lat: 48.7840,
+                lon: 9.1816,
+                kind: LocationKind::Station,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s_p4 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("de:08111:6115:1:4").unwrap(),
+                name: "Stuttgart Hbf".into(),
+                lat: 48.7840,
+                lon: 9.1816,
+                kind: LocationKind::Platform,
+                parent_id: Some(parent_id.clone()),
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("4".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s_p7 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("de:08111:6115:1:7").unwrap(),
+                name: "Stuttgart Hbf".into(),
+                lat: 48.7840,
+                lon: 9.1816,
+                kind: LocationKind::Platform,
+                parent_id: Some(parent_id.clone()),
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some(" 7 A ".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s_p_ifopt_only = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("de:08111:6115:1:9").unwrap(),
+                name: "Stuttgart Hbf".into(),
+                lat: 48.7840,
+                lon: 9.1816,
+                kind: LocationKind::Platform,
+                parent_id: Some(parent_id),
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("de:08111:6115:1:9".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s_dest = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("de:08111:6000:1:2").unwrap(),
+                name: "Esslingen".into(),
+                lat: 48.7420,
+                lon: 9.3000,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("2".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let _unused = s_p_ifopt_only;
+        let op = OperatorUid::from_parts(
+            &FeedId::new("delfi").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("R_RE1").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: Some(op),
+                agency_name: None,
+                short_name: "RE 1".into(),
+                long_name: "RE 1".into(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let t1_id = TripId::new("T_SWAP").unwrap();
+        let t2_id = TripId::new("T_SWAP_MISSING_PC").unwrap();
+        for tid in [&t1_id, &t2_id] {
+            b.add_trip(RawTrip {
+                feed: fv,
+                line_key: line,
+                id: tid.clone(),
+                service_date: date,
+                short_name: "RE 1".into(),
+                headsign: "Esslingen".into(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        s_p4,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(1_000),
+                            dep: SchedEpoch::from_utc(1_000),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: false,
+                        },
+                    ),
+                    (
+                        s_dest,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(2_000),
+                            dep: SchedEpoch::from_utc(2_000),
+                            seq: 2,
+                            pickup: false,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        assert_eq!(tt.cluster_of(StopIdx(s_p4)), tt.cluster_of(StopIdx(s_p7)));
+        assert_eq!(
+            tt.cluster_of(StopIdx(s_p4)),
+            tt.cluster_of(StopIdx(s_p_ifopt_only))
+        );
+
+        let fid = FeedId::new("rt").unwrap();
+        let mut hc = HealthCounters::new(900);
+        let msg = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(2_000),
+            },
+            entity: vec![
+                // Target stop has clean platform_code ("7 A") -> resolved in track_overrides.
+                FeedEntity {
+                    id: "e_swap_clean".into(),
+                    is_deleted: None,
+                    trip_update: Some(TripUpdate {
+                        trip: TripDescriptor {
+                            trip_id: Some(t1_id.to_string()),
+                            route_id: None,
+                            start_time: None,
+                            start_date: Some(date.format("%Y%m%d").to_string()),
+                            schedule_relationship: None,
+                        },
+                        stop_time_update: vec![StopTimeUpdate {
+                            stop_sequence: Some(1),
+                            stop_id: Some("de:08111:6115:1:7".into()),
+                            arrival: None,
+                            departure: None,
+                            schedule_relationship: None,
+                        }],
+                        timestamp: Some(2_000),
+                        delay: None,
+                    }),
+                },
+                // Target stop has raw IFOPT in platform_code -> track_changed=true, no IFOPT leaked.
+                FeedEntity {
+                    id: "e_swap_ifopt_pc".into(),
+                    is_deleted: None,
+                    trip_update: Some(TripUpdate {
+                        trip: TripDescriptor {
+                            trip_id: Some(t2_id.to_string()),
+                            route_id: None,
+                            start_time: None,
+                            start_date: Some(date.format("%Y%m%d").to_string()),
+                            schedule_relationship: None,
+                        },
+                        stop_time_update: vec![StopTimeUpdate {
+                            stop_sequence: Some(1),
+                            stop_id: Some("de:08111:6115:1:9".into()),
+                            arrival: None,
+                            departure: None,
+                            schedule_relationship: None,
+                        }],
+                        timestamp: Some(2_000),
+                        delay: None,
+                    }),
+                },
+            ],
+        };
+
+        let ov = decode_gtfs_rt_into_overlay(
+            &msg.encode_to_vec(),
+            fid,
+            EpochSec::new(2_000),
+            &tt,
+            &mut hc,
+            1,
+        )
+        .unwrap();
+
+        let t1 = tt.trip_idx(&t1_id, date).unwrap();
+        assert_eq!(ov.trip_state(t1), RealtimeState::TrackChanged);
+        assert!(ov.stop_event(t1, 0).track_changed);
+        assert_eq!(ov.live_track_at(t1, 0), Some("7 A"));
+
+        let t2 = tt.trip_idx(&t2_id, date).unwrap();
+        assert_eq!(ov.trip_state(t2), RealtimeState::TrackChanged);
+        assert!(ov.stop_event(t2, 0).track_changed);
+        assert_eq!(ov.live_track_at(t2, 0), None);
+        assert!(ov.trip_rt(t2).unwrap().track_overrides.is_empty());
     }
 }

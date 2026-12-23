@@ -682,6 +682,8 @@ def build_reference_tables_v5(
                     eva_names.setdefault(eva_clean, str(sname))
 
     if STATIONS_CSV.exists():
+        # Note: in trainline-eu stations.csv, `db_id` and `uic` are distinct (DB API / EVA lookups
+        # must use `db_id`, not `uic`). Prefer `db_id` first here as coordinate fallback only.
         rows = con.execute(
             f"""
             SELECT latitude, longitude, db_id, uic

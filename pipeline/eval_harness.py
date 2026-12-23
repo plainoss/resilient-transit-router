@@ -364,6 +364,8 @@ def build_or_load_causal_context(con: duckdb.DuckDBPyConnection, force_rebuild: 
             eva_coords.setdefault(eva_clean, (float(lat), float(lon)))
 
     if STATIONS_CSV.exists():
+        # Note: in trainline-eu stations.csv, `db_id` and `uic` are distinct (DB API / EVA lookups
+        # must use `db_id`, not `uic`). Prefer `db_id` first here as coordinate fallback only.
         with STATIONS_CSV.open(encoding="utf-8") as f:
             reader = csv.DictReader(f, delimiter=";")
             for row in reader:
