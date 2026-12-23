@@ -47,21 +47,24 @@ pub const INTERIOR_DIP_MAX_SCHED_DWELL_SEC: i64 = 300;
 /// emitted by upstream feeds or formed by cross-feed merging between strongly
 /// delayed immediate neighbors.
 ///
-/// Leaves 1-stop/2-stop trips, origin/terminus stops, and unavailable/`NoData`
-/// target stops untouched. Full-stop dips require both neighbors active and
-/// scheduled dwell `<= 5 min`. Single-half arrival dips require an active
-/// non-unavailable `prev` stop (so partial-cancellation restart stops after
-/// `Skipped`/`Cancelled` upstream stops are preserved); single-half departure
-/// dips require an active non-unavailable `next` stop. On longer dwells
-/// (`> 5 min`), single-half dips trigger only when the intra-stop gap greatly
-/// exceeds `dwell_sec` (arrival dip: `dep - arr >= dwell_sec + 15 min`;
-/// departure dip: `arr - dep > dwell_sec`, i.e. impossible `rt_dep < rt_arr`).
+/// Leaves 1-stop trips, origin stops, and unavailable/`NoData` target stops
+/// untouched. At the final terminus stop (`n - 1`) with `sched_dep <= sched_arr`
+/// (no onward departure), clears a bogus `dep_delay_sec` that diverges from
+/// `arr_delay_sec` by `>= 15 min` (e.g. return-trip delay leaking onto Basel SBB).
+/// Full-stop interior dips require both neighbors active and scheduled dwell
+/// `<= 5 min`. Single-half arrival dips require an active non-unavailable `prev`
+/// stop (so partial-cancellation restart stops after `Skipped`/`Cancelled`
+/// upstream stops are preserved); single-half departure dips require an active
+/// non-unavailable `next` stop. On longer dwells (`> 5 min`), single-half dips
+/// trigger only when the intra-stop gap greatly exceeds `dwell_sec` (arrival
+/// dip: `dep - arr >= dwell_sec + 15 min`; departure dip: `arr - dep > dwell_sec`,
+/// i.e. impossible `rt_dep < rt_arr`).
 pub fn suppress_bogus_interior_dips(
     stop_events: &mut [StopEventRt],
     sched_stops: &[StopTime],
 ) -> u64 {
     let n = stop_events.len();
-    if n < 3 || sched_stops.len() < n {
+    if n < 2 || sched_stops.len() < n {
         return 0;
     }
     // Read neighbors from an immutable snapshot so repairing stop `i` cannot
@@ -169,6 +172,26 @@ pub fn suppress_bogus_interior_dips(
             *slot = repaired;
             suppressed = suppressed.saturating_add(1);
         }
+    }
+
+    // Final terminus stop (`n - 1`): when scheduled dwell is <= 0 (no onward
+    // departure on this trip) and both arrival and departure delays are present
+    // with |dep - arr| >= 15 min (e.g. return-trip dep delay leaking onto
+    // Basel SBB: ICE 12 `15a6v` arr=+1m/dep=+20m, NJ `9mwd` arr=0m/dep=+17m),
+    // clear the bogus `dep_delay_sec` so arrival truth drives state and UI.
+    if let (Some(last_slot), Some(last_sched)) =
+        (stop_events.get_mut(n - 1), sched_stops.get(n - 1))
+        && !last_slot.is_unavailable()
+        && last_slot.state != RealtimeState::NoData
+        && last_sched.dep.get() <= last_sched.arr.get()
+        && let (Some(a), Some(d)) = (last_slot.arr_delay_sec, last_slot.dep_delay_sec)
+        && (i64::from(d) - i64::from(a)).abs() >= i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
+    {
+        let mut repaired = StopEventRt::from_delays(Some(a), None);
+        repaired.track_changed = last_slot.track_changed;
+        repaired.uncertainty_sec = None;
+        *last_slot = repaired;
+        suppressed = suppressed.saturating_add(1);
     }
 
     suppressed
@@ -2463,5 +2486,161 @@ mod tests {
         let merged_restart = merge_rt_overlays(&tt, &base_restart, &primary_touch, 4);
         assert_eq!(merged_restart.arr_delay_sec(tidx, 1), Some(0));
         assert_eq!(merged_restart.dep_delay_sec(tidx, 1), Some(1440));
+    }
+
+    #[test]
+    fn clears_divergent_terminus_dep_delay_on_zero_dwell_final_stop() {
+        use crate::builder::{RawLine, RawStop, RawTrip, TimetableBuilder};
+        use crate::model::{LocationKind, TransferPolicy};
+        use rtr_core::{ClusterEpoch, LevelTag, OpenLicense, RouteId, TzId};
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("gtfs_de").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "sha_tt".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mut stops = Vec::new();
+        for i in 0..4u32 {
+            stops.push(
+                b.add_stop(RawStop {
+                    feed,
+                    id: StopId::new(format!("BS{i}")).unwrap(),
+                    name: format!("Stop {i}"),
+                    lat: 47.55 + f64::from(i) * 0.01,
+                    lon: 7.59,
+                    kind: LocationKind::Platform,
+                    parent_id: None,
+                    tz: tz.clone(),
+                    level: LevelTag::Surface,
+                    platform_code: None,
+                    global_ref: None,
+                })
+                .unwrap(),
+            );
+        }
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ICE12").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "ICE 12".to_string(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".to_string(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let base_ts = 1_766_398_800i64;
+        let stop_times = stops
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let t = base_ts + (i as i64) * 600;
+                // Final terminus stop (i == 3, Basel SBB) has sched_arr == sched_dep.
+                let dwell = if i == 3 { 0 } else { 60 };
+                (
+                    s,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(t),
+                        dep: SchedEpoch::from_utc(t + dwell),
+                        seq: i as u32,
+                        pickup: i != 3,
+                        drop_off: i != 0,
+                    },
+                )
+            })
+            .collect();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("T_BASEL").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
+            short_name: "ICE 12".to_string(),
+            headsign: "Basel SBB".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times,
+        });
+        let tt = b.build().unwrap();
+        let tidx = TripIdx(0);
+        let sched_stops = tt.stop_times_of_trip(tidx);
+
+        // 1. ICE 12 (15a6v) Basel SBB: arr=+1m (60s), dep=+20m (1200s), dwell=0m.
+        let mut ev_ice12 = vec![
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt::from_delays(Some(-120), Some(0)),
+            StopEventRt {
+                arr_delay_sec: Some(60),
+                dep_delay_sec: Some(1200),
+                state: RealtimeState::Delayed(1200),
+                track_changed: true,
+                uncertainty_sec: Some(30),
+            },
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_ice12, sched_stops), 1);
+        assert_eq!(ev_ice12[3].arr_delay_sec, Some(60));
+        assert_eq!(ev_ice12[3].dep_delay_sec, None);
+        assert_eq!(ev_ice12[3].state, RealtimeState::Delayed(60));
+        assert!(ev_ice12[3].track_changed);
+        assert_eq!(ev_ice12[3].uncertainty_sec, None);
+
+        // 2. NJ (9mwd) Basel SBB via cross-feed merge: base arr=0m, primary dep=+17m.
+        let mut base_nj = RtOverlay::empty();
+        base_nj.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Scheduled,
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(0), Some(0)),
+                    StopEventRt::from_delays(Some(0), Some(0)),
+                    StopEventRt::from_delays(Some(-240), Some(0)),
+                    StopEventRt::from_delays(Some(0), None),
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut primary_nj = RtOverlay::empty();
+        primary_nj.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(1020),
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(None, Some(1020)),
+                ],
+                update_ts: Some(EpochSec::new(1100)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let merged_nj = merge_rt_overlays(&tt, &base_nj, &primary_nj, 1);
+        assert_eq!(merged_nj.arr_delay_sec(tidx, 3), Some(0));
+        assert_eq!(merged_nj.dep_delay_sec(tidx, 3), None);
+        assert_eq!(
+            merged_nj.stop_event(tidx, 3).state,
+            RealtimeState::Scheduled
+        );
+
+        // 3. Modest terminus difference (< 15m) stays untouched.
+        let mut ev_ok = vec![
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt::from_delays(Some(60), Some(300)),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_ok, sched_stops), 0);
+        assert_eq!(ev_ok[3].dep_delay_sec, Some(300));
     }
 }
