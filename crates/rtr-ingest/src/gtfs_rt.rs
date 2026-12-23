@@ -30,6 +30,27 @@ use crate::time::parse_yyyymmdd;
 /// There is intentionally **no** `+3 h` upper cap: real rail disruptions exceed `+200 min`.
 pub const MAX_PLAUSIBLE_EARLY_SEC: i32 = -900;
 
+/// Minimum neighbor delay (seconds) required on **both** immediate neighbors
+/// to treat a near-zero interior stop delay as bogus upstream telemetry (`+15 min`).
+///
+/// Confirmed live against `https://realtime.gtfs.de/realtime-free.pb`: upstream
+/// occasionally emits `0..+5 min` interior stop delays between strongly delayed
+/// stops (e.g. `+44m -> 0/0m -> +44m`).
+pub const INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC: i32 = 900;
+
+/// Maximum delay (seconds) of an interior stop considered a bogus near-zero dip (`+5 min`).
+pub const INTERIOR_DIP_MAX_CURR_DELAY_SEC: i32 = 300;
+
+/// Minimum sudden drop (seconds) on a single half-event (`arr_delay_sec` or
+/// `dep_delay_sec`) relative to **both** immediate adjacent references to be
+/// treated as a bogus half-event dip (`15 min`).
+pub const INTERIOR_DIP_HALF_MIN_DROP_SEC: i32 = 900;
+
+/// Maximum scheduled dwell (seconds) at an interior stop eligible for dip
+/// interpolation (`5 min`). Longer dwells (reversals, coupling, recovery buffers)
+/// are left untouched.
+pub const INTERIOR_DIP_MAX_SCHED_DWELL_SEC: i64 = 300;
+
 /// Filters implausible negative delays (`< -900 s`) while preserving arbitrarily
 /// large positive delays.
 #[inline]
@@ -156,6 +177,9 @@ pub struct GtfsRtDecodeStats {
     pub added_trips: u64,
     pub cancelled_trips: u64,
     pub alerts_count: u64,
+    /// Number of bogus interior near-zero or single-half delay dips repaired
+    /// by conservative interpolation between strongly delayed neighbors.
+    pub bogus_dips_suppressed: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -333,6 +357,7 @@ fn decode_gtfs_rt_inner(
     let mut added_count = 0u64;
     let mut cancelled_count = 0u64;
     let mut alerts_count = 0u64;
+    let mut bogus_dips_suppressed = 0u64;
 
     // Built lazily only when an ADDED/DUPLICATED entity is encountered.
     let mut sig_index: Option<SignatureIndex> = None;
@@ -512,7 +537,8 @@ fn decode_gtfs_rt_inner(
             if let Some(tidx) = matched_static
                 && !overlay.contains_trip(tidx)
             {
-                let mut trip_rt = build_trip_rt_from_updates(tt, tidx, &tu, tu_ts);
+                let (mut trip_rt, dips) = build_trip_rt_from_updates(tt, tidx, &tu, tu_ts);
+                bogus_dips_suppressed = bogus_dips_suppressed.saturating_add(dips);
                 if trip_rt.state == RealtimeState::NoData {
                     trip_rt.state = state;
                 }
@@ -583,7 +609,8 @@ fn decode_gtfs_rt_inner(
             continue;
         }
 
-        let trip_rt = build_trip_rt_from_updates(tt, trip_idx, &tu, tu_ts);
+        let (trip_rt, dips) = build_trip_rt_from_updates(tt, trip_idx, &tu, tu_ts);
+        bogus_dips_suppressed = bogus_dips_suppressed.saturating_add(dips);
         overlay.set_trip(trip_idx, trip_rt);
     }
 
@@ -609,8 +636,119 @@ fn decode_gtfs_rt_inner(
         added_trips: added_count,
         cancelled_trips: cancelled_count,
         alerts_count,
+        bogus_dips_suppressed,
     };
     Ok((overlay, stats))
+}
+
+/// Conservatively repairs bogus interior near-zero dips (and single-half dips)
+/// emitted by upstream `gtfs.de` between strongly delayed immediate neighbors.
+///
+/// Leaves 1-stop/2-stop trips, origin/terminus stops, unavailable/`NoData`
+/// stops, and stops with scheduled dwell `> 5 min` untouched.
+fn suppress_bogus_interior_dips(stop_events: &mut [StopEventRt], sched_stops: &[StopTime]) -> u64 {
+    let n = stop_events.len();
+    if n < 3 || sched_stops.len() < n {
+        return 0;
+    }
+    // Read neighbors from an immutable snapshot so repairing stop `i` cannot
+    // cascade into stop `i + 1`.
+    let snap = stop_events.to_vec();
+    let mut suppressed = 0u64;
+
+    for pos in 1..(n - 1) {
+        let (Some(&prev), Some(&curr), Some(&next), Some(sched)) = (
+            snap.get(pos - 1),
+            snap.get(pos),
+            snap.get(pos + 1),
+            sched_stops.get(pos),
+        ) else {
+            continue;
+        };
+        if prev.is_unavailable()
+            || prev.state == RealtimeState::NoData
+            || curr.is_unavailable()
+            || curr.state == RealtimeState::NoData
+            || next.is_unavailable()
+            || next.state == RealtimeState::NoData
+        {
+            continue;
+        }
+        let dwell_sec = sched.dep.get().saturating_sub(sched.arr.get());
+        if dwell_sec > INTERIOR_DIP_MAX_SCHED_DWELL_SEC {
+            continue;
+        }
+        let Some(prev_d) = prev.dep_delay_sec.or(prev.arr_delay_sec) else {
+            continue;
+        };
+        let Some(next_d) = next.arr_delay_sec.or(next.dep_delay_sec) else {
+            continue;
+        };
+
+        let Some(slot) = stop_events.get_mut(pos) else {
+            continue;
+        };
+
+        // Case A: full-stop near-zero dip between two strongly delayed neighbors
+        // (e.g. +44m -> 0/0m -> +44m, +50m -> 0/+1m -> +49m).
+        let curr_rep = curr.dep_delay_sec.or(curr.arr_delay_sec);
+        let all_curr_low = curr_rep.is_some()
+            && curr
+                .arr_delay_sec
+                .is_none_or(|d| d <= INTERIOR_DIP_MAX_CURR_DELAY_SEC)
+            && curr
+                .dep_delay_sec
+                .is_none_or(|d| d <= INTERIOR_DIP_MAX_CURR_DELAY_SEC);
+        if prev_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+            && next_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+            && all_curr_low
+        {
+            let interp = ((i64::from(prev_d) + i64::from(next_d)) / 2) as i32;
+            let arr_d = curr.arr_delay_sec.map(|_| interp);
+            let dep_d = curr.dep_delay_sec.map(|_| interp);
+            let mut repaired = StopEventRt::from_delays(arr_d, dep_d);
+            repaired.track_changed = curr.track_changed;
+            repaired.uncertainty_sec = None;
+            *slot = repaired;
+            suppressed = suppressed.saturating_add(1);
+            continue;
+        }
+
+        // Case B: single-half bogus dip where either arrival or departure drops
+        // by >= 15 min relative to BOTH adjacent references across a <= 5 min dwell
+        // (e.g. prev_dep=+89m, curr_arr=+12m, curr_dep=+89m, next_arr=+89m).
+        let mut arr_d = curr.arr_delay_sec;
+        let mut dep_d = curr.dep_delay_sec;
+        let mut changed = false;
+
+        if let (Some(a), Some(d)) = (curr.arr_delay_sec, curr.dep_delay_sec) {
+            if prev_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                && d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                && prev_d.saturating_sub(a) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                && d.saturating_sub(a) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+            {
+                arr_d = Some(((i64::from(prev_d) + i64::from(d)) / 2) as i32);
+                changed = true;
+            } else if a >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                && next_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                && a.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                && next_d.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+            {
+                dep_d = Some(((i64::from(a) + i64::from(next_d)) / 2) as i32);
+                changed = true;
+            }
+        }
+
+        if changed {
+            let mut repaired = StopEventRt::from_delays(arr_d, dep_d);
+            repaired.track_changed = curr.track_changed;
+            repaired.uncertainty_sec = None;
+            *slot = repaired;
+            suppressed = suppressed.saturating_add(1);
+        }
+    }
+
+    suppressed
 }
 
 fn build_trip_rt_from_updates(
@@ -618,7 +756,7 @@ fn build_trip_rt_from_updates(
     trip_idx: TripIdx,
     tu: &TripUpdate,
     tu_ts: Option<EpochSec>,
-) -> TripRt {
+) -> (TripRt, u64) {
     let sched_stops = tt.stop_times_of_trip(trip_idx);
     let trip_stops = tt.stops_of_trip(trip_idx);
     let trip_delay = tu.delay.and_then(sanitize_delay);
@@ -743,6 +881,8 @@ fn build_trip_rt_from_updates(
         *slot = ev;
     }
 
+    let dips_suppressed = suppress_bogus_interior_dips(&mut stop_events, sched_stops);
+
     let trip_state = if let Some(d) = max_pos_delay {
         RealtimeState::Delayed(d)
     } else if let Some(d) = min_neg_delay {
@@ -759,13 +899,16 @@ fn build_trip_rt_from_updates(
         RealtimeState::NoData
     };
 
-    TripRt {
-        trip_delay_sec: trip_delay,
-        state: trip_state,
-        stop_events,
-        update_ts: tu_ts,
-        track_overrides,
-    }
+    (
+        TripRt {
+            trip_delay_sec: trip_delay,
+            state: trip_state,
+            stop_events,
+            update_ts: tu_ts,
+            track_overrides,
+        },
+        dips_suppressed,
+    )
 }
 
 fn infer_class_from_token(token: &str) -> String {
@@ -1738,5 +1881,278 @@ mod tests {
             SchedEpoch::from_utc(2_000)
         );
         assert_eq!(added.sched_times.get(1).unwrap().seq, 2);
+    }
+
+    fn make_multi_stop_tt(mid_dwell_sec: i64, n_stops: usize) -> (Timetable, NaiveDate, TripId) {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mut stop_times = Vec::with_capacity(n_stops);
+        let mut t_cursor = 10_000i64;
+        for i in 0..n_stops {
+            let s = b
+                .add_stop(RawStop {
+                    feed: fv,
+                    id: StopId::new(format!("S{i}")).unwrap(),
+                    name: format!("Stop {i}"),
+                    lat: 52.0 + (i as f64) * 0.05,
+                    lon: 13.0,
+                    kind: LocationKind::Platform,
+                    parent_id: None,
+                    tz: tz.clone(),
+                    level: LevelTag::Surface,
+                    platform_code: None,
+                    global_ref: None,
+                })
+                .unwrap();
+            let arr = t_cursor;
+            let dwell = if i > 0 && i + 1 < n_stops {
+                mid_dwell_sec
+            } else {
+                0
+            };
+            let dep = arr + dwell;
+            t_cursor = dep + 600;
+            stop_times.push((
+                s,
+                StopTime {
+                    arr: SchedEpoch::from_utc(arr),
+                    dep: SchedEpoch::from_utc(dep),
+                    seq: (i as u32) + 1,
+                    pickup: true,
+                    drop_off: true,
+                },
+            ));
+        }
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("ICE10_ROUTE").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: None,
+                short_name: "ICE 10".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let tid = TripId::new("T_MULTI").unwrap();
+        b.add_trip(RawTrip {
+            feed: fv,
+            line_key: line,
+            id: tid.clone(),
+            service_date: d,
+            short_name: "ICE 10".into(),
+            headsign: "Berlin".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times,
+        });
+        (b.build().unwrap(), d, tid)
+    }
+
+    fn encode_delays_msg(tid: &TripId, d: NaiveDate, delays: &[(u32, i32, i32)]) -> Vec<u8> {
+        let msg = RawFeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(12_000),
+            },
+            entity: vec![RawFeedEntity {
+                id: "e1".into(),
+                is_deleted: None,
+                trip_update: Some(TripUpdate {
+                    trip: TripDescriptor {
+                        trip_id: Some(tid.to_string()),
+                        start_time: None,
+                        start_date: Some(d.format("%Y%m%d").to_string()),
+                        schedule_relationship: Some(TRIP_REL_SCHEDULED),
+                        route_id: None,
+                    },
+                    stop_time_update: delays
+                        .iter()
+                        .map(|&(seq, arr, dep)| StopTimeUpdate {
+                            stop_sequence: Some(seq),
+                            arrival: Some(StopTimeEvent {
+                                delay: Some(arr),
+                                time: None,
+                                uncertainty: None,
+                            }),
+                            departure: Some(StopTimeEvent {
+                                delay: Some(dep),
+                                time: None,
+                                uncertainty: None,
+                            }),
+                            stop_id: None,
+                            schedule_relationship: Some(0),
+                        })
+                        .collect(),
+                    timestamp: Some(12_000),
+                    delay: None,
+                }),
+                alert: None,
+            }],
+        };
+        msg.encode_to_vec()
+    }
+
+    #[test]
+    fn suppresses_bogus_interior_near_zero_and_single_half_dips() {
+        let (tt, d, tid) = make_multi_stop_tt(120, 3);
+        let tidx = tt.trip_idx(&tid, d).unwrap();
+        let fid = FeedId::new("gtfs_de").unwrap();
+
+        // Full-stop interior dip: RE1 (+50m -> 0/+1m -> +49m) -> midpoint +2970s.
+        let pb_full = encode_delays_msg(&tid, d, &[(1, 3000, 3000), (2, 0, 60), (3, 2940, 2940)]);
+        let mut hc = HealthCounters::new(900);
+        let (ov, stats) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_full,
+            fid.clone(),
+            EpochSec::new(12_000),
+            &tt,
+            &mut hc,
+            1,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats.bogus_dips_suppressed, 1);
+        assert_eq!(ov.arr_delay_sec(tidx, 1), Some(2970));
+        assert_eq!(ov.dep_delay_sec(tidx, 1), Some(2970));
+
+        // Single-half arrival dip (ICE 10 / 957 Berlin Hbf): +89m -> arr +12m / dep +89m -> +89m.
+        let pb_half_arr =
+            encode_delays_msg(&tid, d, &[(1, 5340, 5340), (2, 720, 5340), (3, 5340, 5340)]);
+        let (ov_ha, stats_ha) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_half_arr,
+            fid.clone(),
+            EpochSec::new(12_000),
+            &tt,
+            &mut hc,
+            2,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats_ha.bogus_dips_suppressed, 1);
+        assert_eq!(ov_ha.arr_delay_sec(tidx, 1), Some(5340));
+        assert_eq!(ov_ha.dep_delay_sec(tidx, 1), Some(5340));
+
+        // Mirror single-half departure dip: +60m -> arr +60m / dep +5m -> +60m.
+        let pb_half_dep =
+            encode_delays_msg(&tid, d, &[(1, 3600, 3600), (2, 3600, 300), (3, 3600, 3600)]);
+        let (ov_hd, stats_hd) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_half_dep,
+            fid,
+            EpochSec::new(12_000),
+            &tt,
+            &mut hc,
+            3,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats_hd.bogus_dips_suppressed, 1);
+        assert_eq!(ov_hd.arr_delay_sec(tidx, 1), Some(3600));
+        assert_eq!(ov_hd.dep_delay_sec(tidx, 1), Some(3600));
+    }
+
+    #[test]
+    fn preserves_legitimate_ontime_terminal_recovery_long_dwell_and_two_stop_trips() {
+        let fid = FeedId::new("gtfs_de").unwrap();
+        let mut hc = HealthCounters::new(900);
+
+        // 1. All on-time -> untouched.
+        let (tt, d, tid) = make_multi_stop_tt(120, 3);
+        let tidx = tt.trip_idx(&tid, d).unwrap();
+        let pb_ontime = encode_delays_msg(&tid, d, &[(1, 0, 0), (2, 0, 0), (3, 0, 0)]);
+        let (ov, stats) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_ontime,
+            fid.clone(),
+            EpochSec::new(12_000),
+            &tt,
+            &mut hc,
+            1,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats.bogus_dips_suppressed, 0);
+        assert_eq!(ov.dep_delay_sec(tidx, 1), Some(0));
+
+        // 2. Genuine terminal recovery (+20m -> +10m -> 0m) -> untouched.
+        let pb_rec = encode_delays_msg(&tid, d, &[(1, 1200, 1200), (2, 600, 600), (3, 0, 0)]);
+        let (ov_rec, stats_rec) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_rec,
+            fid.clone(),
+            EpochSec::new(12_000),
+            &tt,
+            &mut hc,
+            2,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats_rec.bogus_dips_suppressed, 0);
+        assert_eq!(ov_rec.dep_delay_sec(tidx, 1), Some(600));
+        assert_eq!(ov_rec.arr_delay_sec(tidx, 2), Some(0));
+
+        // 3. Neighbors below +15m threshold (+10m -> 0m -> +10m) -> untouched.
+        let pb_mod = encode_delays_msg(&tid, d, &[(1, 600, 600), (2, 0, 0), (3, 600, 600)]);
+        let (ov_mod, stats_mod) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_mod,
+            fid.clone(),
+            EpochSec::new(12_000),
+            &tt,
+            &mut hc,
+            3,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats_mod.bogus_dips_suppressed, 0);
+        assert_eq!(ov_mod.dep_delay_sec(tidx, 1), Some(0));
+
+        // 4. Long scheduled dwell (900s > 300s) -> untouched.
+        let (tt_dwell, d_dwell, tid_dwell) = make_multi_stop_tt(900, 3);
+        let tidx_dwell = tt_dwell.trip_idx(&tid_dwell, d_dwell).unwrap();
+        let pb_dwell = encode_delays_msg(
+            &tid_dwell,
+            d_dwell,
+            &[(1, 1800, 1800), (2, 0, 0), (3, 1800, 1800)],
+        );
+        let (ov_dwell, stats_dwell) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_dwell,
+            fid.clone(),
+            EpochSec::new(12_000),
+            &tt_dwell,
+            &mut hc,
+            4,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats_dwell.bogus_dips_suppressed, 0);
+        assert_eq!(ov_dwell.dep_delay_sec(tidx_dwell, 1), Some(0));
+
+        // 5. 2-stop trip -> untouched.
+        let (tt2, d2, tid2) = make_multi_stop_tt(0, 2);
+        let tidx2 = tt2.trip_idx(&tid2, d2).unwrap();
+        let pb2 = encode_delays_msg(&tid2, d2, &[(1, 1800, 1800), (2, 0, 0)]);
+        let (ov2, stats2) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb2,
+            fid,
+            EpochSec::new(12_000),
+            &tt2,
+            &mut hc,
+            5,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats2.bogus_dips_suppressed, 0);
+        assert_eq!(ov2.arr_delay_sec(tidx2, 1), Some(0));
     }
 }

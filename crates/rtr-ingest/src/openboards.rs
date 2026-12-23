@@ -23,7 +23,7 @@
 //! - Zero secret leakage (`OpenBoardsApiKey` / `OpenBoardsClientId` redact in
 //!   `Debug`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -78,6 +78,18 @@ pub const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_LOOKBACK_MIN: u32 = 5;
 /// Default lookahead after `now` for `timeWindow.timeEnd` (minutes).
 pub const DEFAULT_LOOKAHEAD_MIN: u32 = 45;
+/// Default maximum recursive time-window split depth for saturated transport types
+/// (`depth 1` -> ~25m halves, `depth 2` -> ~12–13m quarters).
+pub const DEFAULT_MAX_SPLIT_DEPTH: u8 = 2;
+/// Default hard cap on extra split POST requests per board direction so
+/// saturated hubs (e.g. `CITY_TRAIN` at Berlin Ostkreuz / München Hbf) never
+/// trigger HTTP 429s.
+pub const DEFAULT_MAX_SPLIT_REQUESTS_PER_BOARD: u32 = 4;
+/// Minimum sub-window width (seconds) below which splitting stops.
+const MIN_SPLIT_WINDOW_SEC: i64 = 10 * 60;
+/// Minimum `x-ratelimit-remaining` headroom required before issuing optional
+/// truncation-split requests.
+const MIN_RATELIMIT_HEADROOM_FOR_SPLIT: u64 = 2;
 /// DB OpenBoards API hard max for `maxEntriesPerTransportType`.
 pub const MAX_ENTRIES_PER_TRANSPORT_TYPE: u32 = 50;
 
@@ -162,6 +174,10 @@ pub struct OpenBoardsConfig {
     pub max_bytes: usize,
     pub lookback_min: u32,
     pub lookahead_min: u32,
+    /// Max recursive time-window split depth for saturated transport types (`0..=2`).
+    pub max_split_depth: u8,
+    /// Hard cap on extra split requests issued per board direction (`0` disables splitting).
+    pub max_split_requests_per_board: u32,
     /// Test-only allowance for plaintext `http://` loopback targets.
     pub allow_http_loopback: bool,
     pub user_agent: String,
@@ -180,6 +196,8 @@ impl OpenBoardsConfig {
             max_bytes: DEFAULT_MAX_BYTES,
             lookback_min: DEFAULT_LOOKBACK_MIN,
             lookahead_min: DEFAULT_LOOKAHEAD_MIN,
+            max_split_depth: DEFAULT_MAX_SPLIT_DEPTH,
+            max_split_requests_per_board: DEFAULT_MAX_SPLIT_REQUESTS_PER_BOARD,
             allow_http_loopback: false,
             user_agent: "resilient-transit-router/0.2 (openboards)".to_string(),
         }
@@ -640,6 +658,7 @@ struct RateState {
     max_burst: f64,
     refill_per_sec: f64,
     last_refill: Instant,
+    last_ratelimit_remaining: Option<u64>,
     pause_until: Option<Instant>,
     circuit_open_until: Option<Instant>,
     consecutive_server_errors: u32,
@@ -655,6 +674,7 @@ impl RateState {
             max_burst: burst,
             refill_per_sec: (rpm as f64) / 60.0,
             last_refill: Instant::now(),
+            last_ratelimit_remaining: None,
             pause_until: None,
             circuit_open_until: None,
             consecutive_server_errors: 0,
@@ -707,12 +727,30 @@ impl RateState {
     }
 
     fn note_ratelimit_remaining(&mut self, remaining: u64, now: Instant) {
+        self.last_ratelimit_remaining = Some(remaining);
         if remaining == 0 {
             let min_pause_sec = (1.0 / self.refill_per_sec).ceil().max(1.0) as u64;
             let until = now + Duration::from_secs(min_pause_sec);
             self.pause_until = Some(self.pause_until.map_or(until, |p| p.max(until)));
             self.tokens = 0.0;
         }
+    }
+
+    fn can_afford_optional_split(&mut self, now: Instant) -> bool {
+        if self.check_circuit(now).is_some() {
+            return false;
+        }
+        if self.pause_until.is_some_and(|p| p > now) {
+            return false;
+        }
+        if self
+            .last_ratelimit_remaining
+            .is_some_and(|r| r <= MIN_RATELIMIT_HEADROOM_FOR_SPLIT)
+        {
+            return false;
+        }
+        self.refill(now);
+        self.tokens >= 1.0
     }
 
     fn note_429(&mut self, retry_after: Duration, now: Instant) {
@@ -890,6 +928,29 @@ impl OpenBoardsClient {
         end_sec: i64,
         group: TransportGroup,
     ) -> Result<GatedPayload<OpenBoardsFetchResult>, OpenBoardsError> {
+        self.fetch_board_window_for_types(
+            direction,
+            evas,
+            board_config,
+            start_sec,
+            end_sec,
+            group.transport_types(),
+        )
+        .await
+    }
+
+    /// Fetches a single board for an explicit `[start_sec, end_sec]` UTC window
+    /// and optional explicit `transportTypes` filter slice (used to retry only
+    /// saturated transport types such as `["CITY_TRAIN"]`).
+    pub async fn fetch_board_window_for_types(
+        &self,
+        direction: BoardDirection,
+        evas: &[&str],
+        board_config: BoardConfiguration,
+        start_sec: i64,
+        end_sec: i64,
+        transport_types: Option<&[&str]>,
+    ) -> Result<GatedPayload<OpenBoardsFetchResult>, OpenBoardsError> {
         if evas.is_empty() {
             return Err(OpenBoardsError::InvalidConfig(
                 "at least one EVA number is required".to_string(),
@@ -930,7 +991,13 @@ impl OpenBoardsClient {
             .map_err(|e| OpenBoardsError::InvalidConfig(format!("invalid endpoint URL: {e}")))?;
         ensure_url_allowed(&parsed_url, self.cfg.allow_http_loopback)?;
 
-        let payload = build_request_body_window(evas, board_config, start_sec, end_sec, group);
+        let payload = build_request_body_window_types(
+            evas,
+            board_config,
+            start_sec,
+            end_sec,
+            transport_types,
+        );
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| OpenBoardsError::Json(e.to_string()))?;
 
@@ -1088,8 +1155,12 @@ impl OpenBoardsClient {
     /// Fetches departures and arrivals for one Tier-1 hub using `["DIRECT"]`.
     ///
     /// Because `maxEntriesPerTransportType = 50` is already per transport type,
-    /// retries on saturation split the `timeWindow` in half (`[start..mid]`,
-    /// `[mid..end]`) rather than spending calls on LD/REG type filters.
+    /// retries on saturation perform a bounded adaptive time-window split
+    /// (up to `max_split_depth` -> ~12–15 min quarters) targeting **only** the
+    /// saturated transport type(s) (e.g. `["CITY_TRAIN"]`) instead of
+    /// re-fetching already-complete `HIGH_SPEED_TRAIN`/`INTERCITY_TRAIN`/
+    /// `REGIONAL_TRAIN` entries. Every optional split request is strictly gated
+    /// by `max_split_requests_per_board` and token-bucket / rate-limit headroom.
     pub async fn fetch_hub_direct_pair(
         &self,
         eva: &str,
@@ -1101,37 +1172,87 @@ impl OpenBoardsClient {
         let end_sec = now
             .get()
             .saturating_add(i64::from(self.cfg.lookahead_min.clamp(1, 60)) * 60);
-        let mid_sec = start_sec + (end_sec.saturating_sub(start_sec) / 2);
+        let max_depth = self.cfg.max_split_depth.min(2);
+        let max_splits = self.cfg.max_split_requests_per_board;
 
         let mut out = Vec::with_capacity(4);
         for dir in [BoardDirection::Departure, BoardDirection::Arrival] {
             let res = self
-                .fetch_board_window(
+                .fetch_board_window_for_types(
                     dir,
                     &[eva],
                     BoardConfiguration::Direct,
                     start_sec,
                     end_sec,
-                    TransportGroup::All,
+                    None,
                 )
                 .await?;
-            let saturated = res.inner().is_truncated();
+            let saturated_types: Vec<String> = res
+                .inner()
+                .truncated_types
+                .iter()
+                .filter(|t| t.as_str() != "UNKNOWN")
+                .cloned()
+                .collect();
             out.push(res);
-            if saturated && mid_sec > start_sec && end_sec > mid_sec {
-                for (ws, we) in [(start_sec, mid_sec), (mid_sec, end_sec)] {
-                    if let Ok(half_res) = self
-                        .fetch_board_window(
-                            dir,
-                            &[eva],
-                            BoardConfiguration::Direct,
-                            ws,
-                            we,
-                            TransportGroup::All,
-                        )
-                        .await
-                    {
-                        out.push(half_res);
+
+            if saturated_types.is_empty() || max_depth == 0 || max_splits == 0 {
+                continue;
+            }
+            let mid_sec = start_sec + (end_sec.saturating_sub(start_sec) / 2);
+            if mid_sec.saturating_sub(start_sec) < MIN_SPLIT_WINDOW_SEC
+                || end_sec.saturating_sub(mid_sec) < MIN_SPLIT_WINDOW_SEC
+            {
+                continue;
+            }
+
+            let mut queue: VecDeque<(u8, i64, i64, String)> = VecDeque::new();
+            for ttype in saturated_types {
+                queue.push_back((1, start_sec, mid_sec, ttype.clone()));
+                queue.push_back((1, mid_sec, end_sec, ttype));
+            }
+
+            let mut splits_used = 0u32;
+            while let Some((depth, ws, we, ttype)) = queue.pop_front() {
+                if splits_used >= max_splits {
+                    break;
+                }
+                let can_split = self
+                    .rate
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut g| g.can_afford_optional_split(Instant::now()));
+                if !can_split {
+                    break;
+                }
+                splits_used = splits_used.saturating_add(1);
+                let single_type = [ttype.as_str()];
+                match self
+                    .fetch_board_window_for_types(
+                        dir,
+                        &[eva],
+                        BoardConfiguration::Direct,
+                        ws,
+                        we,
+                        Some(&single_type),
+                    )
+                    .await
+                {
+                    Ok(sub_res) => {
+                        let still_saturated =
+                            sub_res.inner().truncated_types.iter().any(|t| t == &ttype);
+                        out.push(sub_res);
+                        if still_saturated && depth < max_depth {
+                            let sub_mid = ws + (we.saturating_sub(ws) / 2);
+                            if sub_mid.saturating_sub(ws) >= MIN_SPLIT_WINDOW_SEC
+                                && we.saturating_sub(sub_mid) >= MIN_SPLIT_WINDOW_SEC
+                            {
+                                queue.push_back((depth + 1, ws, sub_mid, ttype.clone()));
+                                queue.push_back((depth + 1, sub_mid, we, ttype));
+                            }
+                        }
                     }
+                    Err(_) => break,
                 }
             }
         }
@@ -1139,12 +1260,12 @@ impl OpenBoardsClient {
     }
 }
 
-fn build_request_body_window(
+fn build_request_body_window_types(
     evas: &[&str],
     board_config: BoardConfiguration,
     start_sec: i64,
     end_sec: i64,
-    group: TransportGroup,
+    transport_types: Option<&[&str]>,
 ) -> serde_json::Value {
     let start_dt = Utc
         .timestamp_opt(start_sec, 0)
@@ -1173,7 +1294,7 @@ fn build_request_body_window(
         },
         "maxEntriesPerTransportType": MAX_ENTRIES_PER_TRANSPORT_TYPE
     });
-    if let Some(types) = group.transport_types()
+    if let Some(types) = transport_types
         && let Some(obj) = body.as_object_mut()
     {
         obj.insert("transportTypes".to_string(), serde_json::json!(types));
@@ -1793,9 +1914,13 @@ pub fn decode_openboards_into_overlay(
             .get(pos)
             .and_then(|&s| tt.stop(s))
             .and_then(|s| clean_platform_label(s.platform_code.as_deref()));
-        let sched_platform = static_platform
+        // Prefer OpenBoards' own per-journey `platformSchedule.name` over
+        // static `stop.platform_code` (which is always `None` on `gtfs.de` and
+        // may differ from a specific train run's planned track on DELFI).
+        let sched_platform = ev
+            .platform_schedule_name
             .as_deref()
-            .or(ev.platform_schedule_name.as_deref());
+            .or(static_platform.as_deref());
         let live_platform = ev.platform_name.as_deref();
         let track_changed = match (sched_platform, live_platform) {
             (Some(s), Some(l)) => normalize_platform_base(s) != normalize_platform_base(l),
@@ -3282,5 +3407,169 @@ mod tests {
                 .and_then(|e| e.dep_delay_sec),
             Some(420)
         );
+    }
+
+    #[test]
+    fn platform_schedule_flags_track_changed_even_when_static_platform_code_is_none() {
+        let (tt, t_re60, _t_rb10, _t_re14) = make_ffm_timetable(false); // platform_code: None
+        let mut cw = StationCrosswalk::load_hubs_json_file(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json"),
+        )
+        .unwrap();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut health = HealthCounters::new(900);
+        let now = EpochSec::new(1_766_518_500);
+
+        let resp = BoardResponse {
+            departures: vec![BoardEntry {
+                eva_number: Some("8000105".into()),
+                journey_id: Some("ICE_24_SWAP".into()),
+                time_schedule: Some("2026-12-23T20:34:00+01:00".into()),
+                time: Some("2026-12-23T20:35:00+01:00".into()),
+                time_type: Some("PREVIEW".into()),
+                platform: Some(PlatformField::Name("5".into())),
+                platform_schedule: Some(PlatformField::Name("17".into())),
+                transport: Some(TransportInfo {
+                    category: Some("RE".into()),
+                    journey_number: Some(4681),
+                    line: Some(LineInfo {
+                        name: Some("RE60".into()),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let batches = vec![GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
+            direction: BoardDirection::Departure,
+            requested_evas: vec!["8000105".into()],
+            board_config: BoardConfiguration::Direct,
+            response: resp,
+            raw_sha256: "ab".repeat(32),
+            truncated_types: vec![],
+            elapsed: Duration::from_millis(1),
+        })];
+        let out = decode_openboards_into_overlay(
+            &batches,
+            FeedId::new("openboards").unwrap(),
+            now,
+            &tt,
+            &mut cw,
+            &resolver,
+            &matcher,
+            &mut health,
+            1,
+        );
+        assert!(out.inner().overlay.stop_event(t_re60, 0).track_changed);
+        assert_eq!(out.inner().overlay.live_track_at(t_re60, 0), Some("5"));
+        assert_eq!(out.inner().stats.platform_swaps, 1);
+    }
+
+    fn make_saturated_city_board(n_city: usize, with_hs_and_reg: bool) -> Vec<u8> {
+        let mut deps = Vec::with_capacity(n_city + 2);
+        for i in 0..n_city {
+            deps.push(serde_json::json!({
+                "journeyId": format!("CITY-{i}"),
+                "evaNumber": "8011162",
+                "timeSchedule": "2026-12-23T20:30:00+01:00",
+                "time": "2026-12-23T20:30:00+01:00",
+                "timeType": "PREVIEW",
+                "transport": { "type": "CITY_TRAIN", "category": "S" }
+            }));
+        }
+        if with_hs_and_reg {
+            deps.push(serde_json::json!({
+                "journeyId": "HS-1",
+                "evaNumber": "8011162",
+                "timeSchedule": "2026-12-23T20:32:00+01:00",
+                "time": "2026-12-23T20:32:00+01:00",
+                "timeType": "PREVIEW",
+                "transport": { "type": "HIGH_SPEED_TRAIN", "category": "ICE" }
+            }));
+            deps.push(serde_json::json!({
+                "journeyId": "REG-1",
+                "evaNumber": "8011162",
+                "timeSchedule": "2026-12-23T20:34:00+01:00",
+                "time": "2026-12-23T20:34:00+01:00",
+                "timeType": "PREVIEW",
+                "transport": { "type": "REGIONAL_TRAIN", "category": "RE" }
+            }));
+        }
+        serde_json::to_vec(&serde_json::json!({ "departures": deps, "arrivals": [] })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn adaptive_split_targets_only_city_train_and_respects_max_split_requests_cap() {
+        let sat_body = make_saturated_city_board(50, true);
+        let ok_arr_body =
+            serde_json::to_vec(&serde_json::json!({ "departures": [], "arrivals": [] })).unwrap();
+        let hdrs = vec![("x-ratelimit-remaining", "9".to_string())];
+        // Departures: 1 initial (50 CITY_TRAIN + 1 HS + 1 REG) + 4 max splits (all stay 50 CITY_TRAIN).
+        // Arrivals: 1 initial (empty, no splits). Total = 6 requests strictly!
+        let responses = vec![
+            (200, hdrs.clone(), sat_body.clone()),
+            (200, hdrs.clone(), sat_body.clone()),
+            (200, hdrs.clone(), sat_body.clone()),
+            (200, hdrs.clone(), sat_body.clone()),
+            (200, hdrs.clone(), sat_body),
+            (200, hdrs, ok_arr_body),
+        ];
+        let (base_url, recorded) = spawn_mock_server(responses).await;
+        let mut cfg =
+            OpenBoardsConfig::new(OpenBoardsApiKey::new("k"), OpenBoardsClientId::new("c"));
+        cfg.base_url = base_url;
+        cfg.allow_http_loopback = true;
+        cfg.max_req_per_min = 55;
+        cfg.max_burst = 10;
+        cfg.max_split_depth = 2;
+        cfg.max_split_requests_per_board = 4;
+        let client = OpenBoardsClient::new(cfg).unwrap();
+        let now = EpochSec::new(1_766_518_500);
+
+        let results = client.fetch_hub_direct_pair("8011162", now).await.unwrap();
+        // 1 full dep + 4 CITY_TRAIN splits (capped at max_split_requests_per_board=4) + 1 arr.
+        assert_eq!(results.len(), 6);
+        let reqs = recorded.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 6);
+
+        // First request (full dep) must NOT filter transportTypes.
+        assert!(!reqs.first().unwrap().contains("transportTypes"));
+        // Next 4 requests (splits: 2 half windows + 2 quarter windows) must filter ONLY CITY_TRAIN.
+        for split_req in reqs.iter().skip(1).take(4) {
+            assert!(
+                split_req.contains("\"CITY_TRAIN\""),
+                "split must target CITY_TRAIN only: {split_req}"
+            );
+            assert!(!split_req.contains("HIGH_SPEED_TRAIN"));
+            assert!(!split_req.contains("REGIONAL_TRAIN"));
+            assert!(!split_req.contains("INTERCITY_TRAIN"));
+        }
+
+        // Verify low x-ratelimit-remaining (<= 2) skips optional splits immediately (no 429 risk).
+        let sat_body2 = make_saturated_city_board(50, false);
+        let low_hdrs = vec![("x-ratelimit-remaining", "2".to_string())];
+        let arr_body2 =
+            serde_json::to_vec(&serde_json::json!({ "departures": [], "arrivals": [] })).unwrap();
+        let (base_url2, recorded2) = spawn_mock_server(vec![
+            (200, low_hdrs.clone(), sat_body2),
+            (200, low_hdrs, arr_body2),
+        ])
+        .await;
+        let mut cfg2 =
+            OpenBoardsConfig::new(OpenBoardsApiKey::new("k"), OpenBoardsClientId::new("c"));
+        cfg2.base_url = base_url2;
+        cfg2.allow_http_loopback = true;
+        cfg2.max_req_per_min = 55;
+        cfg2.max_burst = 10;
+        let client2 = OpenBoardsClient::new(cfg2).unwrap();
+        let res2 = client2.fetch_hub_direct_pair("8000261", now).await.unwrap();
+        assert_eq!(
+            res2.len(),
+            2,
+            "must not issue split retries when headroom <= 2"
+        );
+        assert_eq!(recorded2.lock().unwrap().len(), 2);
     }
 }
