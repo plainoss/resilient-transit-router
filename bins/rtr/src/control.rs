@@ -2401,7 +2401,8 @@ fn run_inference_worker(
     let mut hub_topo_cache: Option<HubTopologyCache> = None;
     let mut rt_history = RtHistoryState::default();
     let mut forecast_retention = ForecastRetention::default();
-    let mut last_infer_at: Option<(EpochSec, u64, Option<String>)> = None;
+    let mut last_infer_champ: Option<(EpochSec, u64, Option<String>)> = None;
+    let mut last_infer_chall: Option<(EpochSec, u64, Option<String>)> = None;
 
     // Replay retained WAL segments on startup so online calibration survives restarts.
     if params.enable_recalibrator {
@@ -2522,22 +2523,25 @@ fn run_inference_worker(
                     .enable_recalibrator
                     .then_some((&delay_recal, &cancel_recal));
 
+                let interval_sec = i64::try_from(params.ml_interval_secs).unwrap_or(i64::MAX);
                 let champ_sha = champ.as_ref().map(|c| c.bundle_sha256.clone());
-                let infer_due = match last_infer_at {
-                    None => true,
-                    Some((prev_ts, prev_epoch, ref prev_sha)) => {
-                        params.ml_interval_secs == 0
-                            || prev_epoch != tt_epoch
-                            || *prev_sha != champ_sha
-                            || now.get().saturating_sub(prev_ts.get())
-                                >= params.ml_interval_secs as i64
+                let chall_sha = chall.as_ref().map(|c| c.bundle_sha256.clone());
+                let is_due = |last: &Option<(EpochSec, u64, Option<String>)>,
+                              sha: &Option<String>| {
+                    match last {
+                        None => true,
+                        Some((prev_ts, prev_epoch, prev_sha)) => {
+                            params.ml_interval_secs == 0
+                                || *prev_epoch != tt_epoch
+                                || prev_sha != sha
+                                || now.get().saturating_sub(prev_ts.get()) >= interval_sec
+                        }
                     }
                 };
-                if infer_due {
-                    last_infer_at = Some((now, tt_epoch, champ_sha));
-                }
+                let champ_due = champ.is_some() && is_due(&last_infer_champ, &champ_sha);
+                let chall_due = chall.is_some() && is_due(&last_infer_chall, &chall_sha);
 
-                if infer_due && let Some(ref c) = champ {
+                if champ_due && let Some(ref c) = champ {
                     match infer_snapshot_with_context(
                         &world_snap.timetable,
                         &world_snap.overlay,
@@ -2570,6 +2574,7 @@ fn run_inference_worker(
                                 owner_unk_ratio: stats.owner_unk_ratio,
                                 n_nodes: stats.n_nodes,
                             };
+                            last_infer_champ = Some((now, tt_epoch, champ_sha.clone()));
                             tracing::info!(
                                 role = "champion",
                                 n_nodes = stats.n_nodes,
@@ -2605,7 +2610,7 @@ fn run_inference_worker(
                         }
                     }
                 }
-                if infer_due && let Some(ref ch) = chall {
+                if chall_due && let Some(ref ch) = chall {
                     match infer_snapshot_with_context(
                         &world_snap.timetable,
                         &world_snap.overlay,
@@ -2626,6 +2631,7 @@ fn run_inference_worker(
                                     "challenger",
                                     Arc::new(source),
                                 ))));
+                            last_infer_chall = Some((now, tt_epoch, chall_sha.clone()));
                             tracing::info!(
                                 role = "challenger",
                                 n_nodes = stats.n_nodes,
