@@ -66,6 +66,13 @@ export function forecastLabel(it: ForecastLabelInput): ForecastLabel {
         short: 'Forecast pending',
         long: 'Not covered by the latest forecast pass yet; it normally appears within a few minutes.',
       };
+    case 'warming':
+      return {
+        status,
+        hasMetrics: false,
+        short: 'Warming up',
+        long: 'Server just started — forecasts for later trips are still computing.',
+      };
     case 'partial':
       return {
         status,
@@ -102,6 +109,8 @@ export function legNoLiveText(lg: Pick<LegInfo, 'is_ml_forecast' | 'forecast_rea
       return 'No live · forecast opens later';
     case 'not_covered':
       return 'No live · no forecast yet';
+    case 'warming':
+      return 'No live · forecast warming up';
     case 'model_unavailable':
       return 'No live · forecast offline';
     default:
@@ -122,6 +131,10 @@ export function fbLaterMin(fb: Pick<FallbackOption, 'scheduled_final_arr_min' | 
 export function fmtLater(slip: number): string {
   return slip < 0 ? `${Math.abs(slip)}m earlier` : slip === 0 ? 'Same arrival' : `+${slip}m later`;
 }
+
+/** Subtle info banner copy when `/api/route` reports `forecast_warming: true`. */
+export const FORECAST_WARMING_BANNER =
+  'Warming up forecasts for later today & tomorrow — refresh in ~1 min.';
 
 /** Share of probability mass NOT covered by the listed scenarios (cancellations / rounding), or 0. */
 export function uncoveredMass(probs: number[]): number {

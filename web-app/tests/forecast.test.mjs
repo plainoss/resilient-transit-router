@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  FORECAST_WARMING_BANNER,
   fbLaterMin,
   fmtLater,
   fmtOpensIn,
@@ -84,4 +85,14 @@ test('uncoveredMass reports the probability not covered by listed scenarios', ()
   assert.equal(uncoveredMass([0.6, 0.6]), 0);
   assert.equal(uncoveredMass([]), 1);
   assert.equal(uncoveredMass([Number.NaN, 0.5]), 0.5);
+});
+
+test('forecastLabel and legNoLiveText handle warming status cleanly instead of No forecast', () => {
+  const warming = forecastLabel({ forecast_status: 'warming' });
+  assert.equal(warming.status, 'warming');
+  assert.equal(warming.hasMetrics, false);
+  assert.equal(warming.short, 'Warming up');
+  assert.match(warming.long, /still computing/i);
+  assert.equal(legNoLiveText({ is_ml_forecast: false, forecast_reason: 'warming' }, 0), 'No live · forecast warming up');
+  assert.match(FORECAST_WARMING_BANNER, /Warming up forecasts/i);
 });

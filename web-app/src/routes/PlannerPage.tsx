@@ -13,7 +13,7 @@ import { OverviewTimeline } from '../components/OverviewTimeline';
 import { ResilienceChart } from '../components/ResilienceChart';
 import { SearchBar } from '../components/SearchBar';
 import { useRouteData } from '../context/RouteDataContext';
-import { forecastLabel } from '../forecast';
+import { FORECAST_WARMING_BANNER, forecastLabel } from '../forecast';
 import type { PlannerSearch, SortMode } from '../types';
 import {
   addDaysISO,
@@ -613,6 +613,12 @@ export function PlannerPage() {
             </button>
           </div>
         </div>
+
+        {routeData?.forecast_warming && !loading && (
+          <div className="horizon-note" role="status" aria-live="polite" data-forecast-warming="true">
+            <span>{FORECAST_WARMING_BANNER}</span>
+          </div>
+        )}
 
         {isTruncated && !loading && (
           <div className="horizon-note" role="note">
