@@ -347,7 +347,18 @@ pub fn build_query_request(
     let deadline_min = match params.deadline.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(raw) => {
-            let dl_epoch = parse_instant(raw, day_anchor)?;
+            let mut dl_epoch = parse_instant(raw, day_anchor)?;
+            // Roll overnight clock deadlines (e.g. `deadline=05:50` with `min_dep=21:00`)
+            // forward to the next service day (+24h) when not already specified as epoch
+            // seconds or `24..=29:MM`.
+            let is_epoch = raw.len() >= 9 && raw.bytes().all(|b| b.is_ascii_digit());
+            if !is_epoch
+                && dl_epoch < min_dep
+                && let Some((h, _)) = raw.split_once(':')
+                && h.trim().parse::<i64>().is_ok_and(|hh| hh < 24)
+            {
+                dl_epoch = dl_epoch.saturating_add(86_400);
+            }
             let offset_sec = dl_epoch.saturating_sub(day_anchor);
             let mins = offset_sec.div_euclid(60);
             if !(0..=i64::from(MAX_DEADLINE_MIN)).contains(&mins) {
@@ -525,5 +536,115 @@ mod tests {
             parse_hub_walks(Some(&many)),
             Err(ApiError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn overnight_deadline_rolls_forward_when_before_min_dep() {
+        use rtr_core::{
+            ClusterEpoch, FeedId, LevelTag, OpenLicense, RouteId, SchedEpoch, StopId, TripId, TzId,
+        };
+        use rtr_timetable::builder::{RawLine, RawStop, RawTrip, TimetableBuilder};
+        use rtr_timetable::model::TransferPolicy;
+        use rtr_timetable::{LocationKind, StopTime};
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let a = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("fra").unwrap(),
+                name: "Frankfurt (Main) Hbf".to_string(),
+                lat: 50.107,
+                lon: 8.663,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let c = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("muc").unwrap(),
+                name: "München Hbf".to_string(),
+                lat: 48.140,
+                lon: 11.558,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ICE91").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "ICE 91".into(),
+                long_name: "ICE 91".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t1").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
+            short_name: "ICE 91".into(),
+            headsign: String::new(),
+            block_id: None,
+            direction_id: Some(0),
+            stop_times: vec![
+                (
+                    a,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(1_798_056_000),
+                        dep: SchedEpoch::from_utc(1_798_056_000),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    c,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(1_798_088_400),
+                        dep: SchedEpoch::from_utc(1_798_088_400),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let params = RouteParams {
+            from: Some("Frankfurt (Main) Hbf".to_string()),
+            to: Some("München Hbf".to_string()),
+            date: Some("2026-12-23".to_string()),
+            min_dep: Some("21:00".to_string()),
+            max_dep: Some("23:59".to_string()),
+            deadline: Some("05:50".to_string()),
+            ..RouteParams::default()
+        };
+        let req =
+            build_query_request(&tt, &params, rtr_core::EpochSec::new(1_798_056_000)).unwrap();
+        assert_eq!(req.deadline_min, Some(29 * 60 + 50));
     }
 }

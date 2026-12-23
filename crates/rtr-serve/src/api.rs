@@ -918,10 +918,9 @@ pub async fn bottlenecks(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(rows)).into_response())
 }
 
-const DELAY_BIN_UPPER: [i32; 15] = [0, 1, 2, 4, 6, 9, 13, 18, 25, 35, 50, 70, 95, 130, 10_000];
-const DELAY_BIN_LABELS: [&str; 15] = [
-    "≤0m", "1m", "2m", "3-4m", "5-6m", "7-9m", "10-13m", "14-18m", "19-25m", "26-35m", "36-50m",
-    "51-70m", "71-95m", "96-130m", ">130m",
+const DELAY_BIN_LABELS: [&str; rtr_routing::NUM_DELAY_BINS] = [
+    "≤0.5m", "0.5-1.5m", "1.5-2.5m", "2.5-3.5m", "3.5-5m", "5-7m", "7-10m", "10-15m", "15-20m",
+    "20-30m", "30-45m", "45-60m", "60-90m", "90-120m", "120-180m",
 ];
 
 fn finite_opt(v: Option<f64>) -> Option<f64> {
@@ -1233,17 +1232,18 @@ struct RouteApiResponse<'a> {
     subgraph_trips: usize,
     subgraph_connections: usize,
     query_ms: u64,
-    delay_bin_upper: &'static [i32],
+    delay_bin_upper: &'static [f64],
     delay_bin_labels: &'static [&'static str],
     live: LiveOverlayBody,
 }
 
 fn pmf_prob_in_range(pmf15: &[f32], min_d_min: i64, max_d_min: i64) -> f64 {
-    if pmf15.len() < DELAY_BIN_UPPER.len() || max_d_min < min_d_min {
+    if pmf15.len() < rtr_routing::NUM_DELAY_BINS || max_d_min < min_d_min {
         return 0.0;
     }
     let total: f64 = pmf15
         .iter()
+        .take(rtr_routing::NUM_DELAY_BINS)
         .map(|&v| {
             if v.is_finite() {
                 f64::from(v.max(0.0))
@@ -1255,41 +1255,27 @@ fn pmf_prob_in_range(pmf15: &[f32], min_d_min: i64, max_d_min: i64) -> f64 {
     if total <= 1e-12 {
         return 0.0;
     }
+    let q_lo = (min_d_min as f64 - 0.5).max(0.0);
+    let q_hi = max_d_min as f64 + 0.5;
+    let last_idx = rtr_routing::NUM_DELAY_BINS - 1;
     let mut mass = 0.0f64;
-    for (i, &upper_i32) in DELAY_BIN_UPPER.iter().enumerate() {
+    for (i, &(lo, hi)) in rtr_routing::DELAY_BIN_BOUNDS_MIN.iter().enumerate() {
         let Some(&raw_p) = pmf15.get(i) else {
             continue;
         };
         if !raw_p.is_finite() || raw_p <= 0.0 {
             continue;
         }
-        let p = f64::from(raw_p) / total;
-        let hi = i64::from(upper_i32);
-        let frac = if i == 0 {
-            if min_d_min <= 0 && max_d_min >= 0 {
-                1.0
-            } else {
-                0.0
-            }
-        } else if i + 1 == DELAY_BIN_UPPER.len() {
-            if min_d_min <= 131 && max_d_min >= 131 {
-                1.0
-            } else {
-                0.0
-            }
+        let width = (hi - lo).max(1e-9);
+        let eff_q_hi = if i == last_idx && max_d_min >= 180 {
+            hi
         } else {
-            let prev_hi = DELAY_BIN_UPPER.get(i - 1).copied().map_or(0, i64::from);
-            let lo = prev_hi + 1;
-            let ov_lo = lo.max(min_d_min);
-            let ov_hi = hi.min(max_d_min);
-            if ov_hi >= ov_lo {
-                let width = (hi - lo + 1).max(1) as f64;
-                ((ov_hi - ov_lo + 1) as f64 / width).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
+            q_hi
         };
-        mass += p * frac;
+        let ov = (eff_q_hi.min(hi) - q_lo.max(lo)).max(0.0);
+        if ov > 0.0 {
+            mass += (f64::from(raw_p) / total) * (ov / width).clamp(0.0, 1.0);
+        }
     }
     mass.clamp(0.0, 1.0)
 }
@@ -1756,51 +1742,413 @@ fn build_origin_cancel_fallbacks(
     let missed_route_short = format_train_label(&first.line_name, &first.service_class);
     let plan_arr_min = plan_arrival_min(it, day_anchor);
     let plan_sched_arr_min = (it.arr_sched.get() - day_anchor).div_euclid(60);
-    let p_cancel = if first.has_forecast {
-        finite_opt(first.p_cancel).unwrap_or(0.0).clamp(0.0, 1.0)
+    let raw_p_cancel = if it.metrics.has_forecast {
+        finite_opt(it.metrics.prob_origin_cancel).or_else(|| {
+            if first.has_forecast {
+                finite_opt(first.p_cancel)
+            } else {
+                None
+            }
+        })
+    } else if first.has_forecast {
+        finite_opt(first.p_cancel)
     } else {
-        0.0
+        None
+    }
+    .unwrap_or(0.0)
+    .clamp(0.0, 1.0);
+    // Guarantee `on_plan + sum(origin_cancel_fallbacks.joint_prob) <= 1.0` and
+    // partition the cancel mass across backup trains via sequential survival
+    // (traveler takes the first backup that runs; if it cancels, spills to the next).
+    let oc_cap = match finite_opt(it.metrics.prob_no_missed_transfer) {
+        Some(on_plan) => raw_p_cancel.min((1.0 - on_plan.clamp(0.0, 1.0)).max(0.0)),
+        None => raw_p_cancel,
     };
 
-    cands
-        .into_iter()
-        .filter_map(|alt| {
-            let af = alt.legs.first()?;
-            let af_dep_min = (af.sched_dep.get() - day_anchor).div_euclid(60);
-            let af_eff_dep_min =
-                (af.rt_dep.map_or(af.sched_dep.get(), RtEpoch::get) - day_anchor) as f64 / 60.0;
-            let exp_final_arr = it_expected_final_arr_min(alt, day_anchor);
-            let sched_final_arr_min = (alt.arr_sched.get() - day_anchor).div_euclid(60);
-            let catch_prob = if alt.metrics.has_forecast {
-                finite_opt(alt.metrics.prob_no_missed_transfer).unwrap_or(1.0)
-            } else {
-                1.0
-            };
-            Some(FallbackOptionApiView {
-                trigger_label: format!("If {missed_route_short} canceled"),
-                next_trip_id: trip_id_string(tt, alt, 0, af.trip_idx),
-                next_route_short: format_train_label(&af.line_name, &af.service_class),
-                next_dep_min: af_dep_min,
-                next_live_dep_delay_min: af.dep_delay_sec.map(|s| f64::from(s) / 60.0),
-                next_eff_dep_min: af_eff_dep_min,
-                wait_added_min: (af_eff_dep_min - first_eff_dep_min).max(0.0),
-                scheduled_final_arr_min: sched_final_arr_min,
-                expected_final_arr_min: exp_final_arr,
-                expected_added_delay_min: exp_final_arr - plan_arr_min,
-                later_than_plan_min: sched_final_arr_min - plan_sched_arr_min,
-                trigger_prob: p_cancel,
-                joint_prob: p_cancel,
-                min_trigger_delay_min: 0,
-                max_trigger_delay_min: 0,
-                catch_prob,
-                expected_trigger_arr_min: first_sched_dep_min as f64,
-                missed_route_short: missed_route_short.clone(),
-                missed_dep_min: first_sched_dep_min,
-                walk_min: 0,
-                fallback_legs: build_fallback_legs(tt, alt, 0, day_anchor),
-            })
+    let mut remaining = oc_cap;
+    let mut out = Vec::with_capacity(cands.len());
+    for alt in cands {
+        let Some(af) = alt.legs.first() else {
+            continue;
+        };
+        let alt_cancel = if af.has_forecast {
+            finite_opt(af.p_cancel).unwrap_or(0.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let share = (remaining * (1.0 - alt_cancel)).clamp(0.0, remaining);
+        remaining = (remaining - share).max(0.0);
+
+        let af_dep_min = (af.sched_dep.get() - day_anchor).div_euclid(60);
+        let af_eff_dep_min =
+            (af.rt_dep.map_or(af.sched_dep.get(), RtEpoch::get) - day_anchor) as f64 / 60.0;
+        let exp_final_arr = it_expected_final_arr_min(alt, day_anchor);
+        let sched_final_arr_min = (alt.arr_sched.get() - day_anchor).div_euclid(60);
+        let catch_prob = if alt.metrics.has_forecast {
+            finite_opt(alt.metrics.prob_no_missed_transfer).unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        out.push(FallbackOptionApiView {
+            trigger_label: format!("If {missed_route_short} canceled"),
+            next_trip_id: trip_id_string(tt, alt, 0, af.trip_idx),
+            next_route_short: format_train_label(&af.line_name, &af.service_class),
+            next_dep_min: af_dep_min,
+            next_live_dep_delay_min: af.dep_delay_sec.map(|s| f64::from(s) / 60.0),
+            next_eff_dep_min: af_eff_dep_min,
+            wait_added_min: (af_eff_dep_min - first_eff_dep_min).max(0.0),
+            scheduled_final_arr_min: sched_final_arr_min,
+            expected_final_arr_min: exp_final_arr,
+            expected_added_delay_min: exp_final_arr - plan_arr_min,
+            later_than_plan_min: sched_final_arr_min - plan_sched_arr_min,
+            trigger_prob: share,
+            joint_prob: share,
+            min_trigger_delay_min: 0,
+            max_trigger_delay_min: 0,
+            catch_prob,
+            expected_trigger_arr_min: first_sched_dep_min as f64,
+            missed_route_short: missed_route_short.clone(),
+            missed_dep_min: first_sched_dep_min,
+            walk_min: 0,
+            fallback_legs: build_fallback_legs(tt, alt, 0, day_anchor),
+        });
+    }
+    out
+}
+
+/// Computes weighted quantile over sorted `(value, weight)` atoms with total weight `~1.0`.
+fn weighted_quantile(atoms: &[(f64, f64)], q: f64) -> f64 {
+    let total: f64 = atoms.iter().map(|(_, w)| *w).sum();
+    if total <= 1e-12 {
+        return atoms.first().map_or(0.0, |(v, _)| *v);
+    }
+    let target = (q.clamp(0.0, 1.0) * total).clamp(0.0, total);
+    let mut acc = 0.0;
+    for &(v, w) in atoms {
+        acc += w;
+        if acc + 1e-12 >= target {
+            return v;
+        }
+    }
+    atoms.last().map_or(0.0, |(v, _)| *v)
+}
+
+/// Computes weighted CVaR at tail fraction `alpha` (e.g. `0.90` -> mean of worst 10%).
+fn weighted_cvar(atoms: &[(f64, f64)], alpha: f64) -> f64 {
+    let total: f64 = atoms.iter().map(|(_, w)| *w).sum();
+    if total <= 1e-12 {
+        return atoms.first().map_or(0.0, |(v, _)| *v);
+    }
+    let tail_mass = ((1.0 - alpha.clamp(0.0, 0.9999)) * total).max(1e-12);
+    let cutoff = total - tail_mass;
+    let mut acc = 0.0;
+    let mut tail_sum = 0.0;
+    let mut tail_w = 0.0;
+    for &(v, w) in atoms {
+        let next = acc + w;
+        if next > cutoff {
+            let take = (next - cutoff.max(acc)).max(0.0);
+            tail_sum += v * take;
+            tail_w += take;
+        }
+        acc = next;
+    }
+    if tail_w > 1e-12 {
+        tail_sum / tail_w
+    } else {
+        atoms.last().map_or(0.0, |(v, _)| *v)
+    }
+}
+
+/// Reconciles physical arrival/duration metrics with real capped fallback trains so
+/// expected arrival, quantiles, CVaR90, EU passenger-rights (>=60m), and deadline
+/// probabilities reflect actual fallback arrivals rather than collapsing to `sched + miss_penalty`.
+fn reconcile_metrics_with_fallbacks(
+    metrics: &mut MetricsApiView,
+    transfer_nodes: &[TransferNodeApiView],
+    origin_cancel_fallbacks: &[FallbackOptionApiView],
+    dep_min_local_f64: f64,
+    plan_sched_arr_min: f64,
+    deadline_min: Option<f64>,
+    theta: f64,
+) {
+    if !metrics.has_forecast {
+        return;
+    }
+    let all_fbs = transfer_nodes
+        .iter()
+        .flat_map(|tn| tn.fallbacks.iter())
+        .chain(origin_cancel_fallbacks.iter());
+    let mut fb_atoms: Vec<(f64, f64)> = Vec::new();
+    let mut fb_sum = 0.0f64;
+    let mut fb_fgr60_mass = 0.0f64;
+    let mut fb_miss_dl_mass = 0.0f64;
+    for fb in all_fbs {
+        if fb.joint_prob <= 1e-9 || !fb.joint_prob.is_finite() {
+            continue;
+        }
+        if !fb.expected_final_arr_min.is_finite() {
+            continue;
+        }
+        let jp = fb.joint_prob.clamp(0.0, 1.0);
+        let dur = (fb.expected_final_arr_min - dep_min_local_f64).max(0.0);
+        fb_atoms.push((dur, jp));
+        fb_sum += jp;
+        if fb.expected_final_arr_min - plan_sched_arr_min >= 60.0 - 1e-6 {
+            fb_fgr60_mass += jp;
+        }
+        if let Some(dl) = deadline_min
+            && fb.expected_final_arr_min > dl + 1e-6
+        {
+            fb_miss_dl_mass += jp;
+        }
+    }
+    if fb_sum <= 1e-6 {
+        return;
+    }
+    // Always enforce EU >=60m lower bound and deadline upper bound when real fallbacks exist.
+    if let Some(fgr) = metrics.prob_fahrgastrechte_60m.as_mut() {
+        *fgr = (*fgr).max(fb_fgr60_mass).clamp(0.0, 1.0);
+    }
+    if deadline_min.is_some()
+        && let Some(p_dl) = metrics.prob_arrive_by_deadline.as_mut()
+    {
+        *p_dl = (*p_dl)
+            .min((1.0 - fb_miss_dl_mass).max(0.0))
+            .clamp(0.0, 1.0);
+    }
+    if fb_sum < 0.01 {
+        return;
+    }
+
+    let Some(mc_exp) = metrics.expected_duration_min else {
+        return;
+    };
+    let on_plan_dur = (plan_sched_arr_min - dep_min_local_f64).max(0.0);
+    let rem_mass = (1.0 - fb_sum).max(0.0);
+    let mut atoms: Vec<(f64, f64)> = Vec::with_capacity(fb_atoms.len() + 6);
+    atoms.extend(fb_atoms);
+    if rem_mass > 1e-9 {
+        let prev_p10 = metrics.p10_duration_min.unwrap_or(on_plan_dur);
+        let prev_p50 = metrics.p50_duration_min.unwrap_or(on_plan_dur);
+        let prev_p80 = metrics.p80_duration_min.unwrap_or(on_plan_dur);
+        let prev_p90 = metrics.p90_duration_min.unwrap_or(on_plan_dur);
+        let prev_p95 = metrics.p95_duration_min.unwrap_or(mc_exp).max(prev_p90);
+        let prev_cvar90 = metrics
+            .cvar90_duration_min
+            .unwrap_or(prev_p95)
+            .max(prev_p95);
+        // Represent the top 10% tail with (prev_p95 @ 0.05, 2*prev_cvar90 - prev_p95 @ 0.05)
+        // so both p95 and CVaR90 of the residual MC distribution are preserved exactly
+        // without crashing a real heavy delay tail on small/moderate fallbacks.
+        let tail_hi = (2.0 * prev_cvar90 - prev_p95).max(prev_cvar90);
+        let on_plan_q = [prev_p10, prev_p50, prev_p80, prev_p90, prev_p95, tail_hi];
+        let weights = [0.20, 0.30, 0.30, 0.10, 0.05, 0.05];
+        for (q_dur, w) in on_plan_q.into_iter().zip(weights) {
+            atoms.push((q_dur.max(0.0), rem_mass * w));
+        }
+    }
+    atoms.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let total_w: f64 = atoms.iter().map(|(_, w)| *w).sum();
+    if total_w <= 1e-12 {
+        return;
+    }
+    let mix_mean = atoms.iter().map(|(v, w)| v * w).sum::<f64>() / total_w;
+    let p10 = weighted_quantile(&atoms, 0.10);
+    let p50 = weighted_quantile(&atoms, 0.50).max(p10);
+    let p80 = weighted_quantile(&atoms, 0.80).max(p50);
+    let p90 = weighted_quantile(&atoms, 0.90).max(p80);
+    let p95 = weighted_quantile(&atoms, 0.95).max(p90);
+    let cvar90 = weighted_cvar(&atoms, 0.90).max(p90);
+
+    // Numerically stable entropic risk measure preserving Jensen's inequality (entropic >= mean).
+    let mix_entropic = if theta > 1e-9 {
+        let max_v = atoms
+            .iter()
+            .map(|(v, _)| *v)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let lse = atoms
+            .iter()
+            .map(|(v, w)| (w / total_w) * (theta * (v - max_v)).exp())
+            .sum::<f64>()
+            .max(1e-300)
+            .ln();
+        (max_v + lse / theta).max(mix_mean)
+    } else {
+        mix_mean
+    };
+
+    metrics.expected_duration_min = Some(mix_mean);
+    metrics.expected_arr_min = Some(dep_min_local_f64 + mix_mean);
+    metrics.p10_duration_min = Some(p10);
+    metrics.p50_duration_min = Some(p50);
+    metrics.p80_duration_min = Some(p80);
+    metrics.p90_duration_min = Some(p90);
+    metrics.p95_duration_min = Some(p95);
+    metrics.cvar90_duration_min = Some(cvar90);
+    metrics.p90_arr_min = Some(dep_min_local_f64 + p90);
+    metrics.cvar90_arr_min = Some(dep_min_local_f64 + cvar90);
+    metrics.entropic_score_min = Some(
+        metrics
+            .entropic_score_min
+            .map_or(mix_entropic, |prev| prev.max(mix_entropic).max(mix_mean)),
+    );
+}
+
+/// Marks the non-dominated Pareto frontier across viable forecasted itineraries
+/// minimizing `(expected_duration_min, cvar90_duration_min, -prob_no_missed_transfer)`.
+fn mark_pareto_optimal(itineraries: &mut [ItineraryApiView]) {
+    let eps = 1e-6;
+    let pts: Vec<Option<(f64, f64, f64)>> = itineraries
+        .iter()
+        .map(|it| {
+            if it.is_canceled || !it.metrics.has_forecast {
+                return None;
+            }
+            let exp = finite_opt(it.metrics.expected_duration_min)?;
+            let cvar = finite_opt(it.metrics.cvar90_duration_min).unwrap_or(exp);
+            let on_plan = finite_opt(it.metrics.prob_no_missed_transfer).unwrap_or(0.0);
+            Some((exp, cvar, -on_plan))
         })
-        .collect()
+        .collect();
+    for (i, it) in itineraries.iter_mut().enumerate() {
+        let Some(&(ei, ci, ri)) = pts.get(i).and_then(Option::as_ref) else {
+            it.metrics.is_pareto_optimal = false;
+            continue;
+        };
+        let dominated = pts.iter().enumerate().any(|(j, other)| {
+            if i == j {
+                return false;
+            }
+            let Some((ej, cj, rj)) = *other else {
+                return false;
+            };
+            let le_all = ej <= ei + eps && cj <= ci + eps && rj <= ri + eps;
+            let lt_one = ej < ei - eps || cj < ci - eps || rj < ri - eps;
+            le_all && lt_one
+        });
+        it.metrics.is_pareto_optimal = !dominated;
+    }
+}
+
+struct ApiWinners {
+    tradeoff: Option<String>,
+    reliable: Option<String>,
+    mean: Option<String>,
+    cvar90: Option<String>,
+    p90: Option<String>,
+}
+
+/// Recomputes `best_*_id` winners from the post-reconciliation `ItineraryApiView`
+/// slice so headline badges always agree with fallback-adjusted metrics and
+/// `is_pareto_optimal` (excluding canceled itineraries whenever any viable exists).
+fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> ApiWinners {
+    let pick_min = |key: &dyn Fn(&ItineraryApiView) -> Option<f64>| -> Option<String> {
+        itineraries
+            .iter()
+            .filter_map(|it| key(it).map(|v| (it.is_canceled, v, it.id.as_str())))
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(b.2))
+            })
+            .map(|(_, _, id)| id.to_string())
+    };
+    let best_tradeoff_id = if has_deadline {
+        itineraries
+            .iter()
+            .filter_map(|it| {
+                if !it.metrics.has_forecast {
+                    return None;
+                }
+                let ent = finite_opt(it.metrics.entropic_score_min)?;
+                let p_dl = finite_opt(it.metrics.prob_arrive_by_deadline).unwrap_or(0.0);
+                let dl_tier: u8 = if p_dl >= 0.5 {
+                    0
+                } else if p_dl > 0.0 {
+                    1
+                } else {
+                    2
+                };
+                Some((it.is_canceled, dl_tier, ent, it.id.as_str()))
+            })
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.3.cmp(b.3))
+            })
+            .map(|(_, _, _, id)| id.to_string())
+    } else {
+        pick_min(&|it| {
+            it.metrics
+                .has_forecast
+                .then_some(it.metrics.entropic_score_min)
+                .flatten()
+                .filter(|v| v.is_finite())
+        })
+    };
+    let best_mean_id = pick_min(&|it| {
+        it.metrics
+            .has_forecast
+            .then_some(it.metrics.expected_duration_min)
+            .flatten()
+            .filter(|v| v.is_finite())
+    });
+    let best_cvar90_id = pick_min(&|it| {
+        it.metrics
+            .has_forecast
+            .then_some(it.metrics.cvar90_duration_min)
+            .flatten()
+            .filter(|v| v.is_finite())
+    });
+    let best_p90_id = pick_min(&|it| {
+        it.metrics
+            .has_forecast
+            .then_some(it.metrics.p90_duration_min)
+            .flatten()
+            .filter(|v| v.is_finite())
+    });
+    let best_reliable_id = itineraries
+        .iter()
+        .filter_map(|it| {
+            if !it.metrics.has_forecast {
+                return None;
+            }
+            let p = finite_opt(it.metrics.prob_on_time_15m)?;
+            let dur =
+                finite_opt(it.metrics.expected_duration_min).unwrap_or(it.scheduled_duration_min);
+            let is_top_tier = p >= 0.99;
+            Some((
+                it.is_canceled,
+                !is_top_tier,
+                is_top_tier,
+                p,
+                dur,
+                it.id.as_str(),
+            ))
+        })
+        .min_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| {
+                    if a.2 {
+                        a.4.total_cmp(&b.4).then_with(|| b.3.total_cmp(&a.3))
+                    } else {
+                        b.3.total_cmp(&a.3).then_with(|| a.4.total_cmp(&b.4))
+                    }
+                })
+                .then_with(|| a.5.cmp(b.5))
+        })
+        .map(|(_, _, _, _, _, id)| id.to_string());
+    ApiWinners {
+        tradeoff: best_tradeoff_id,
+        reliable: best_reliable_id,
+        mean: best_mean_id,
+        cvar90: best_cvar90_id,
+        p90: best_p90_id,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1813,6 +2161,7 @@ fn build_itinerary_views(
     keep_id: Option<&str>,
     day_anchor: i64,
     fastest_exp_dur: Option<f64>,
+    deadline_min: Option<f64>,
     fctx: ForecastCtx,
 ) -> Vec<ItineraryApiView> {
     // Pre-index non-canceled legs by boarding cluster sorted by sched_dep so
@@ -2177,7 +2526,7 @@ fn build_itinerary_views(
             let delta_vs_fastest_min = expected_duration_min
                 .zip(fastest_exp_dur)
                 .map(|(d, f)| (d - f).max(0.0));
-            let metrics = MetricsApiView {
+            let mut metrics = MetricsApiView {
                 has_forecast: has_fc,
                 expected_arr_min,
                 expected_duration_min,
@@ -2204,10 +2553,25 @@ fn build_itinerary_views(
                 fsd_dominated_by: None,
                 arrival_peaks: Vec::new(),
             };
+            let plan_sched_arr_min = plan_arrival_min(it, day_anchor);
+            reconcile_metrics_with_fallbacks(
+                &mut metrics,
+                &transfer_nodes,
+                &origin_cancel_fallbacks,
+                dep_min_local_f64,
+                plan_sched_arr_min,
+                deadline_min,
+                f64::from(route.theta.max(0.0)),
+            );
 
             let is_canceled = it.legs.iter().any(|l| l.rt_state.is_unavailable());
             let canceled_reason = is_canceled.then_some("Canceled or skipped in live feed");
             let (forecast_status, forecast_opens_in_min) = itinerary_forecast_status(it, fctx);
+            let score = if is_canceled {
+                None
+            } else {
+                metrics.entropic_score_min
+            };
             ItineraryApiView {
                 id: it.id.clone(),
                 dep_sched: it.dep_sched,
@@ -2228,7 +2592,7 @@ fn build_itinerary_views(
                 scheduled_dep_min: dep_min_local,
                 scheduled_arr_min: arr_min_local,
                 scheduled_wait_min,
-                has_delayed_earlier_catch: false,
+                has_delayed_earlier_catch: it.has_delayed_earlier_catch(),
                 effective_dep_min,
                 effective_arr_min,
                 effective_duration_min,
@@ -2237,7 +2601,7 @@ fn build_itinerary_views(
                 bottleneck_warnings: Vec::new(),
                 is_canceled,
                 canceled_reason,
-                score: entropic_score_min,
+                score,
                 forecast_status,
                 forecast_opens_in_min,
             }
@@ -2857,7 +3221,6 @@ async fn execute_route(
                 .filter_map(|it| finite_opt(it.metrics.expected_duration_min))
                 .min_by(f64::total_cmp)
         });
-    let target_duration_bound_min = fastest_expected_duration_min.map(|d| d + 20.0);
     let mut itineraries = build_itinerary_views(
         &snapshot.timetable,
         &effective_overlay,
@@ -2867,6 +3230,7 @@ async fn execute_route(
         keep_id.as_deref(),
         day_anchor,
         fastest_expected_duration_min,
+        req.deadline_min.map(f64::from),
         ForecastCtx {
             now_sec: now.get(),
             horizon_sec: state.config.forecast_horizon_sec,
@@ -2954,6 +3318,46 @@ async fn execute_route(
             .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
             .then_with(|| a.id.cmp(&b.id))
     });
+    let fastest_expected_duration_min = itineraries
+        .iter()
+        .filter(|it| it.metrics.has_forecast && !it.is_canceled)
+        .filter_map(|it| finite_opt(it.metrics.expected_duration_min))
+        .min_by(f64::total_cmp)
+        .or(fastest_expected_duration_min);
+    let target_duration_bound_min = fastest_expected_duration_min.map(|d| d + 20.0);
+    if let Some(fastest) = fastest_expected_duration_min {
+        for it in &mut itineraries {
+            if it.metrics.has_forecast
+                && let Some(d) = finite_opt(it.metrics.expected_duration_min)
+            {
+                it.metrics.delta_vs_fastest_min = Some((d - fastest).max(0.0));
+            }
+        }
+    }
+    mark_pareto_optimal(&mut itineraries);
+    let any_leg_has_live_rt = itineraries.iter().any(|it| {
+        it.legs.iter().any(|l| {
+            l.rt_dep.is_some()
+                || l.rt_arr.is_some()
+                || matches!(
+                    l.rt_state,
+                    rtr_core::RealtimeState::Delayed(_)
+                        | rtr_core::RealtimeState::Early(_)
+                        | rtr_core::RealtimeState::Cancelled
+                        | rtr_core::RealtimeState::Skipped
+                        | rtr_core::RealtimeState::TrackChanged
+                )
+        })
+    });
+    let is_future_date = berlin_date(now)
+        .zip(NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok())
+        .is_some_and(|(today, q_date)| q_date > today);
+    if is_future_date && !any_leg_has_live_rt && live.simulated_trip_ids.is_empty() {
+        live.last_refresh_source = "none";
+        live.matched_trips = 0;
+        live.delayed_trips = 0;
+        live.canceled_trips = 0;
+    }
     let total_candidates = if req.include_alternatives {
         phase_timings
             .n_raw
@@ -2971,12 +3375,13 @@ async fn execute_route(
     } else {
         None
     };
-    let reconcile_winner = |orig: &Option<String>| -> Option<String> {
-        match orig {
+    let winners = pick_api_winners(&itineraries, req.deadline_min.is_some());
+    let reconcile_winner = |recomp: Option<String>, orig: &Option<String>| -> Option<String> {
+        recomp.or_else(|| match orig {
             Some(id) if kept_ids.contains(id.as_str()) => Some(id.clone()),
             Some(_) => single_kept.clone(),
             None => None,
-        }
+        })
     };
     let best_tradeoff_id = if let Some(ref k) = single_kept {
         if route.best_tradeoff_id.is_some()
@@ -2987,12 +3392,12 @@ async fn execute_route(
             None
         }
     } else {
-        reconcile_winner(&route.best_tradeoff_id)
+        reconcile_winner(winners.tradeoff, &route.best_tradeoff_id)
     };
-    let best_reliable_id = reconcile_winner(&route.best_reliable_id);
-    let best_mean_id = reconcile_winner(&route.best_mean_id);
-    let best_cvar90_id = reconcile_winner(&route.best_cvar90_id);
-    let best_p90_id = reconcile_winner(&route.best_p90_id);
+    let best_reliable_id = reconcile_winner(winners.reliable, &route.best_reliable_id);
+    let best_mean_id = reconcile_winner(winners.mean, &route.best_mean_id);
+    let best_cvar90_id = reconcile_winner(winners.cvar90, &route.best_cvar90_id);
+    let best_p90_id = reconcile_winner(winners.p90, &route.best_p90_id);
 
     let miss_penalty_min = req
         .miss_penalty_min
@@ -3045,7 +3450,7 @@ async fn execute_route(
         subgraph_trips: snapshot.timetable.n_trips(),
         subgraph_connections: 0,
         query_ms,
-        delay_bin_upper: &DELAY_BIN_UPPER,
+        delay_bin_upper: &rtr_routing::DELAY_BIN_UPPER_MIN,
         delay_bin_labels: &DELAY_BIN_LABELS,
         live,
     };
@@ -3292,17 +3697,16 @@ mod tests {
         assert_eq!(clean_platform_label(None), None);
 
         let mut pmf = [0.0f32; 15];
-        pmf[0] = 0.25; // <=0m
-        pmf[3] = 0.35; // 3-4m
-        pmf[6] = 0.25; // 10-13m
-        pmf[14] = 0.15; // >130m
+        pmf[0] = 0.25; // (0.0, 0.5]
+        pmf[3] = 0.35; // (2.5, 3.5]
+        pmf[6] = 0.25; // (7.0, 10.0]
+        pmf[14] = 0.15; // (120.0, 180.0]
         assert!((pmf_prob_in_range(&pmf, -10, -5)).abs() < 1e-6);
         assert!((pmf_prob_in_range(&pmf, 0, 0) - 0.25).abs() < 1e-6);
-        assert!((pmf_prob_in_range(&pmf, 3, 4) - 0.35).abs() < 1e-6);
-        assert!((pmf_prob_in_range(&pmf, 10, 999) - 0.40).abs() < 1e-6);
-        assert!((pmf_prob_in_range(&pmf, 141, 200)).abs() < 1e-6);
-        assert!((pmf_prob_in_range(&pmf, 201, 999)).abs() < 1e-6);
-        assert!((pmf_prob_in_range(&pmf, 10, 140) - 0.40).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 3, 3) - 0.35).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 7, 999) - 0.40).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 181, 999)).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 7, 180) - 0.40).abs() < 1e-6);
         assert!((pmf_prob_in_range(&pmf, 0, 999) - 1.0).abs() < 1e-6);
     }
 
@@ -3635,6 +4039,732 @@ mod tests {
         assert_eq!(
             arr_track, None,
             "track_changed=true with unresolvable track must not fall back to stale static '2' or leak 'de:...'"
+        );
+    }
+
+    #[test]
+    fn build_itinerary_views_serializes_has_delayed_earlier_catch_true() {
+        use chrono::NaiveDate;
+        use rtr_core::{
+            AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RiskProfile,
+            RouteId, StopId, TicketMode, TripId, TzId, WalkPace,
+        };
+        use rtr_routing::{
+            ForecastAvailability, ItineraryMetrics, LegSummary, NoForecastSource, RngSeedRecord,
+            RouteResponse,
+        };
+        use rtr_timetable::{LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder};
+
+        let mut b =
+            TimetableBuilder::new(ClusterEpoch(1), rtr_timetable::TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ab".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s_a = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("han").unwrap(),
+                name: "Hannover".into(),
+                lat: 52.37,
+                lon: 9.74,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s_b = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("goe").unwrap(),
+                name: "Goettingen".into(),
+                lat: 51.53,
+                lon: 9.91,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s_c = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("ks").unwrap(),
+                name: "Kassel".into(),
+                lat: 51.31,
+                lon: 9.45,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let op = OperatorUid::from_parts(
+            &FeedId::new("delfi").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("R1").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: Some(op),
+                agency_name: None,
+                short_name: "ICE 22".into(),
+                long_name: "ICE 22".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("T_NJ").unwrap(),
+            service_date: date,
+            short_name: "NJ".into(),
+            headsign: "Goettingen".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s_a,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(0),
+                        dep: SchedEpoch::from_utc(0),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s_b,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(39 * 60),
+                        dep: SchedEpoch::from_utc(39 * 60),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("T_ICE22").unwrap(),
+            service_date: date,
+            short_name: "ICE 22".into(),
+            headsign: "Kassel".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s_b,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(-25 * 60),
+                        dep: SchedEpoch::from_utc(-25 * 60),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s_c,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(-6 * 60),
+                        dep: SchedEpoch::from_utc(-6 * 60),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let ov = RtOverlay::default();
+        let it = ResilientItinerary {
+            id: "it_late_catch".to_string(),
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(-6 * 60),
+            dep_rt: None,
+            arr_rt: Some(RtEpoch::from_utc(66 * 60)),
+            dep_min: 0,
+            arr_min: -6,
+            scheduled_duration_min: 66.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            from_static_pass: false,
+            transit_keys: Vec::new(),
+            legs: vec![
+                LegSummary {
+                    trip_idx: 0,
+                    line_name: "NJ".to_string(),
+                    service_class: "NJ".to_string(),
+                    is_long_distance: true,
+                    from_stop: "han".to_string(),
+                    from_name: "Hannover".to_string(),
+                    to_stop: "goe".to_string(),
+                    to_name: "Goettingen".to_string(),
+                    sched_dep: SchedEpoch::from_utc(0),
+                    sched_arr: SchedEpoch::from_utc(39 * 60),
+                    rt_dep: None,
+                    rt_arr: None,
+                    dep_delay_sec: None,
+                    arr_delay_sec: None,
+                    rt_state: RealtimeState::NoData,
+                    track_changed: false,
+                    is_stay_seated_from_prev: false,
+                    transfer_walk_before_sec: 0,
+                    base_transfer_walk_before_sec: 0,
+                    is_user_override: false,
+                    default_transfer_walk_before_sec: 0,
+                    board_seq: 1,
+                    alight_seq: 2,
+                    board_stop_idx: 0,
+                    alight_stop_idx: 1,
+                    has_forecast: false,
+                    p_cancel: None,
+                    p_delay_gt5: None,
+                    p_delay_gt15: None,
+                    expected_delay_min: None,
+                },
+                LegSummary {
+                    trip_idx: 1,
+                    line_name: "ICE 22".to_string(),
+                    service_class: "ICE".to_string(),
+                    is_long_distance: true,
+                    from_stop: "goe".to_string(),
+                    from_name: "Goettingen".to_string(),
+                    to_stop: "ks".to_string(),
+                    to_name: "Kassel".to_string(),
+                    sched_dep: SchedEpoch::from_utc(-25 * 60),
+                    sched_arr: SchedEpoch::from_utc(-6 * 60),
+                    rt_dep: Some(RtEpoch::from_utc(49 * 60)),
+                    rt_arr: Some(RtEpoch::from_utc(66 * 60)),
+                    dep_delay_sec: Some(4440),
+                    arr_delay_sec: Some(4320),
+                    rt_state: RealtimeState::Delayed(4320),
+                    track_changed: false,
+                    is_stay_seated_from_prev: false,
+                    transfer_walk_before_sec: 84,
+                    base_transfer_walk_before_sec: 84,
+                    is_user_override: false,
+                    default_transfer_walk_before_sec: 0,
+                    board_seq: 1,
+                    alight_seq: 2,
+                    board_stop_idx: 1,
+                    alight_stop_idx: 2,
+                    has_forecast: false,
+                    p_cancel: None,
+                    p_delay_gt5: None,
+                    p_delay_gt15: None,
+                    expected_delay_min: None,
+                },
+            ],
+            metrics: ItineraryMetrics::default(),
+            risk_upper_bound: 0,
+        };
+        let route = RouteResponse {
+            origin: "han".to_string(),
+            destination: "ks".to_string(),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            risk_profile: RiskProfile::Balanced,
+            theta: 0.025,
+            forecast_availability: ForecastAvailability::Missing,
+            rng_record: RngSeedRecord::new(0, 16),
+            itineraries: vec![it],
+            best_tradeoff_id: None,
+            best_reliable_id: None,
+            best_mean_id: None,
+            best_cvar90_id: None,
+            best_p90_id: None,
+        };
+        let views = build_itinerary_views(
+            &tt,
+            &ov,
+            &NoForecastSource,
+            None,
+            &route,
+            None,
+            0,
+            None,
+            None,
+            ForecastCtx {
+                now_sec: 0,
+                horizon_sec: 36 * 3600,
+                model_available: false,
+            },
+        );
+        assert_eq!(views.len(), 1);
+        let j = serde_json::to_value(views.first().unwrap()).unwrap();
+        assert_eq!(
+            j.get("has_delayed_earlier_catch")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            j.get("scheduled_duration_min")
+                .and_then(serde_json::Value::as_f64),
+            Some(66.0)
+        );
+        assert_eq!(
+            j.get("effective_duration_min")
+                .and_then(serde_json::Value::as_f64),
+            Some(66.0)
+        );
+    }
+
+    #[test]
+    fn reconcile_metrics_pareto_and_canonical_delay_bins() {
+        // Canonical delay bin bounds match rtr_routing::forecast.
+        assert_eq!(DELAY_BIN_LABELS.len(), rtr_routing::NUM_DELAY_BINS);
+        let mut pmf = [0.0f32; rtr_routing::NUM_DELAY_BINS];
+        pmf[0] = 0.25; // (0.0, 0.5]
+        pmf[1] = 0.25; // (0.5, 1.5]
+        pmf[14] = 0.50; // (120.0, 180.0]
+        assert!((pmf_prob_in_range(&pmf, 0, 0) - 0.25).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 1, 1) - 0.25).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 120, 999) - 0.50).abs() < 1e-6);
+
+        // Dominant 95% fallback +86m later lifts expected, cvar90, and fgr60.
+        let mut m = MetricsApiView {
+            has_forecast: true,
+            expected_arr_min: Some(333.0),
+            expected_duration_min: Some(333.0),
+            p10_duration_min: Some(317.0),
+            p50_duration_min: Some(332.0),
+            p80_duration_min: Some(335.0),
+            p90_duration_min: Some(337.0),
+            p95_duration_min: Some(338.0),
+            cvar90_duration_min: Some(338.0),
+            entropic_score_min: Some(334.0),
+            prob_no_missed_transfer: Some(0.04),
+            prob_origin_cancel: Some(0.01),
+            prob_on_time_10m: Some(0.04),
+            prob_on_time_15m: Some(0.04),
+            prob_zugbindung_lifted_20m: Some(0.0),
+            prob_fahrgastrechte_60m: Some(0.0),
+            p90_arr_min: Some(337.0),
+            cvar90_arr_min: Some(338.0),
+            delta_vs_fastest_min: None,
+            prob_within_fastest_20m: None,
+            prob_arrive_by_deadline: Some(1.0),
+            is_pareto_optimal: false,
+            is_fsd_dominated: false,
+            fsd_dominated_by: None,
+            arrival_peaks: Vec::new(),
+        };
+        let fb = FallbackOptionApiView {
+            trigger_label: "If >=+1m late".to_string(),
+            next_trip_id: "ice11".to_string(),
+            next_route_short: "ICE 11".to_string(),
+            next_dep_min: 205,
+            next_live_dep_delay_min: None,
+            next_eff_dep_min: 205.0,
+            wait_added_min: 86.0,
+            scheduled_final_arr_min: 403,
+            expected_final_arr_min: 404.0,
+            expected_added_delay_min: 87.0,
+            later_than_plan_min: 86,
+            trigger_prob: 0.96,
+            joint_prob: 0.95,
+            min_trigger_delay_min: 1,
+            max_trigger_delay_min: 999,
+            catch_prob: 1.0,
+            expected_trigger_arr_min: 200.0,
+            missed_route_short: "RE 1".to_string(),
+            missed_dep_min: 119,
+            walk_min: 12,
+            fallback_legs: Vec::new(),
+        };
+        reconcile_metrics_with_fallbacks(&mut m, &[], &[fb], 0.0, 317.0, Some(380.0), 0.025);
+        assert!(m.expected_duration_min.unwrap() > 395.0);
+        assert!(m.cvar90_duration_min.unwrap() >= m.p90_duration_min.unwrap());
+        assert!(m.entropic_score_min.unwrap() >= m.expected_duration_min.unwrap());
+        assert!(m.prob_fahrgastrechte_60m.unwrap() >= 0.95);
+        assert!(m.prob_arrive_by_deadline.unwrap() <= 0.05 + 1e-9);
+        assert!(m.p10_duration_min.unwrap() <= m.p50_duration_min.unwrap());
+        assert!(m.p50_duration_min.unwrap() <= m.p80_duration_min.unwrap());
+        assert!(m.p80_duration_min.unwrap() <= m.p90_duration_min.unwrap());
+        assert!(m.p90_duration_min.unwrap() <= m.p95_duration_min.unwrap());
+
+        // mark_pareto_optimal marks non-dominated rows true and strictly dominated rows false.
+        let mk_view = |id: &str, exp: f64, cvar: f64, on_plan: f64| ItineraryApiView {
+            id: id.to_string(),
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc((exp * 60.0) as i64),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: 0,
+            arr_min: exp as i64,
+            scheduled_duration_min: exp,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            from_static_pass: false,
+            transit_keys: Vec::new(),
+            legs: Vec::new(),
+            metrics: MetricsApiView {
+                has_forecast: true,
+                expected_arr_min: Some(exp),
+                expected_duration_min: Some(exp),
+                p10_duration_min: Some(exp),
+                p50_duration_min: Some(exp),
+                p80_duration_min: Some(exp),
+                p90_duration_min: Some(cvar),
+                p95_duration_min: Some(cvar),
+                cvar90_duration_min: Some(cvar),
+                entropic_score_min: Some(exp),
+                prob_no_missed_transfer: Some(on_plan),
+                prob_origin_cancel: Some(0.0),
+                prob_on_time_10m: Some(on_plan),
+                prob_on_time_15m: Some(on_plan),
+                prob_zugbindung_lifted_20m: Some(0.0),
+                prob_fahrgastrechte_60m: Some(0.0),
+                p90_arr_min: Some(cvar),
+                cvar90_arr_min: Some(cvar),
+                delta_vs_fastest_min: None,
+                prob_within_fastest_20m: None,
+                prob_arrive_by_deadline: None,
+                is_pareto_optimal: false,
+                is_fsd_dominated: false,
+                fsd_dominated_by: None,
+                arrival_peaks: Vec::new(),
+            },
+            risk_upper_bound: 0,
+            scheduled_dep_min: 0,
+            scheduled_arr_min: exp as i64,
+            scheduled_wait_min: 0.0,
+            has_delayed_earlier_catch: false,
+            effective_dep_min: Some(0.0),
+            effective_arr_min: Some(exp),
+            effective_duration_min: Some(exp),
+            transfer_nodes: Vec::new(),
+            origin_cancel_fallbacks: Vec::new(),
+            bottleneck_warnings: Vec::new(),
+            is_canceled: false,
+            canceled_reason: None,
+            score: Some(exp),
+            forecast_status: "full",
+            forecast_opens_in_min: None,
+        };
+        let mut views = vec![
+            mk_view("fast_risky", 100.0, 140.0, 0.80),
+            mk_view("dominated", 120.0, 150.0, 0.75),
+            mk_view("safe_slower", 115.0, 118.0, 0.99),
+        ];
+        mark_pareto_optimal(&mut views);
+        let flags: Vec<bool> = views.iter().map(|v| v.metrics.is_pareto_optimal).collect();
+        assert_eq!(flags, vec![true, false, true]);
+
+        // Small 2% fallback at 120m must NOT crash a real heavy on-plan CVaR90 tail (110m).
+        let mut heavy = MetricsApiView {
+            has_forecast: true,
+            expected_arr_min: Some(60.0),
+            expected_duration_min: Some(60.0),
+            p10_duration_min: Some(50.0),
+            p50_duration_min: Some(58.0),
+            p80_duration_min: Some(70.0),
+            p90_duration_min: Some(80.0),
+            p95_duration_min: Some(90.0),
+            cvar90_duration_min: Some(110.0),
+            entropic_score_min: Some(64.0),
+            prob_no_missed_transfer: Some(0.98),
+            prob_origin_cancel: Some(0.02),
+            prob_on_time_10m: Some(0.90),
+            prob_on_time_15m: Some(0.95),
+            prob_zugbindung_lifted_20m: Some(0.0),
+            prob_fahrgastrechte_60m: Some(0.02),
+            p90_arr_min: Some(80.0),
+            cvar90_arr_min: Some(110.0),
+            delta_vs_fastest_min: None,
+            prob_within_fastest_20m: None,
+            prob_arrive_by_deadline: Some(1.0),
+            is_pareto_optimal: false,
+            is_fsd_dominated: false,
+            fsd_dominated_by: None,
+            arrival_peaks: Vec::new(),
+        };
+        let tiny_fb = FallbackOptionApiView {
+            trigger_label: "If canceled".to_string(),
+            next_trip_id: "b1".to_string(),
+            next_route_short: "ICE 2".to_string(),
+            next_dep_min: 15,
+            next_live_dep_delay_min: None,
+            next_eff_dep_min: 15.0,
+            wait_added_min: 15.0,
+            scheduled_final_arr_min: 120,
+            expected_final_arr_min: 120.0,
+            expected_added_delay_min: 60.0,
+            later_than_plan_min: 60,
+            trigger_prob: 0.02,
+            joint_prob: 0.02,
+            min_trigger_delay_min: 0,
+            max_trigger_delay_min: 0,
+            catch_prob: 1.0,
+            expected_trigger_arr_min: 0.0,
+            missed_route_short: "ICE 1".to_string(),
+            missed_dep_min: 0,
+            walk_min: 0,
+            fallback_legs: Vec::new(),
+        };
+        reconcile_metrics_with_fallbacks(&mut heavy, &[], &[tiny_fb], 0.0, 60.0, None, 0.025);
+        assert!(
+            heavy.cvar90_duration_min.unwrap() >= 110.0,
+            "2% fallback crashed cvar90 to {:?}",
+            heavy.cvar90_duration_min
+        );
+
+        // Post-reconciliation winner selection: late dominant fallback loses best_tradeoff_id
+        // and best_mean_id to the viable alternative.
+        let mut late_reconciled = mk_view("late_fb", 333.0, 338.0, 0.04);
+        late_reconciled.metrics.entropic_score_min = Some(334.0);
+        late_reconciled.metrics.prob_arrive_by_deadline = Some(1.0);
+        let fb_late = FallbackOptionApiView {
+            trigger_label: "If >=+1m late".to_string(),
+            next_trip_id: "ice11".to_string(),
+            next_route_short: "ICE 11".to_string(),
+            next_dep_min: 205,
+            next_live_dep_delay_min: None,
+            next_eff_dep_min: 205.0,
+            wait_added_min: 86.0,
+            scheduled_final_arr_min: 403,
+            expected_final_arr_min: 404.0,
+            expected_added_delay_min: 87.0,
+            later_than_plan_min: 86,
+            trigger_prob: 0.96,
+            joint_prob: 0.95,
+            min_trigger_delay_min: 1,
+            max_trigger_delay_min: 999,
+            catch_prob: 1.0,
+            expected_trigger_arr_min: 200.0,
+            missed_route_short: "RE 1".to_string(),
+            missed_dep_min: 119,
+            walk_min: 12,
+            fallback_legs: Vec::new(),
+        };
+        reconcile_metrics_with_fallbacks(
+            &mut late_reconciled.metrics,
+            &[],
+            &[fb_late],
+            0.0,
+            317.0,
+            Some(380.0),
+            0.025,
+        );
+        let viable_alt = mk_view("viable_alt", 360.0, 370.0, 0.99);
+        let mut viable_alt = viable_alt;
+        viable_alt.metrics.prob_arrive_by_deadline = Some(1.0);
+        let pool = vec![late_reconciled, viable_alt];
+        let w = pick_api_winners(&pool, true);
+        assert_eq!(w.tradeoff.as_deref(), Some("viable_alt"));
+        assert_eq!(w.reliable.as_deref(), Some("viable_alt"));
+        assert_eq!(w.mean.as_deref(), Some("viable_alt"));
+        assert_eq!(w.cvar90.as_deref(), Some("viable_alt"));
+        assert_eq!(w.p90.as_deref(), Some("viable_alt"));
+    }
+
+    #[test]
+    fn origin_cancel_fallbacks_never_exceed_one_hundred_percent() {
+        use rtr_core::{
+            ClusterEpoch, FeedId, LevelTag, OpenLicense, RouteId, StopId, TripId, TzId,
+        };
+        use rtr_routing::ItineraryMetrics;
+        use rtr_timetable::builder::{RawLine, RawStop, RawTrip, TimetableBuilder};
+        use rtr_timetable::model::TransferPolicy;
+        use rtr_timetable::{LocationKind, StopTime};
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let a = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("ber").unwrap(),
+                name: "Berlin Hbf".to_string(),
+                lat: 52.52,
+                lon: 13.37,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let c = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("lej").unwrap(),
+                name: "Leipzig Hbf".to_string(),
+                lat: 51.34,
+                lon: 12.38,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        for (i, dep) in [0i64, 600, 1200, 1800].into_iter().enumerate() {
+            let line = b
+                .add_line(RawLine {
+                    feed,
+                    id: RouteId::new(format!("r{i}")).unwrap(),
+                    agency: None,
+                    agency_name: None,
+                    operator_uid: None,
+                    short_name: format!("ICE {i}"),
+                    long_name: format!("ICE {i}"),
+                    route_type: 101,
+                    service_class: "ICE".into(),
+                    is_long_distance: true,
+                })
+                .unwrap();
+            b.add_trip(RawTrip {
+                feed,
+                line_key: line,
+                id: TripId::new(format!("t{i}")).unwrap(),
+                service_date: NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
+                short_name: format!("ICE {i}"),
+                headsign: String::new(),
+                block_id: None,
+                direction_id: Some(0),
+                stop_times: vec![
+                    (
+                        a,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(dep),
+                            dep: SchedEpoch::from_utc(dep),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        c,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(dep + 3600),
+                            dep: SchedEpoch::from_utc(dep + 3600),
+                            seq: 2,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        let mk_it =
+            |id: &str, trip_idx: u32, dep: i64, on_plan: f64, p_cancel: f64| ResilientItinerary {
+                id: id.to_string(),
+                dep_sched: SchedEpoch::from_utc(dep),
+                arr_sched: SchedEpoch::from_utc(dep + 3600),
+                dep_rt: None,
+                arr_rt: None,
+                dep_min: dep / 60,
+                arr_min: (dep + 3600) / 60,
+                scheduled_duration_min: 60.0,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: 0,
+                from_static_pass: false,
+                transit_keys: Vec::new(),
+                legs: vec![rtr_routing::LegSummary {
+                    trip_idx,
+                    line_name: format!("ICE {trip_idx}"),
+                    service_class: "ICE".to_string(),
+                    is_long_distance: true,
+                    from_stop: "ber".to_string(),
+                    from_name: "Berlin Hbf".to_string(),
+                    to_stop: "lej".to_string(),
+                    to_name: "Leipzig Hbf".to_string(),
+                    sched_dep: SchedEpoch::from_utc(dep),
+                    sched_arr: SchedEpoch::from_utc(dep + 3600),
+                    rt_dep: None,
+                    rt_arr: None,
+                    dep_delay_sec: None,
+                    arr_delay_sec: None,
+                    rt_state: RealtimeState::NoData,
+                    track_changed: false,
+                    is_stay_seated_from_prev: false,
+                    transfer_walk_before_sec: 0,
+                    base_transfer_walk_before_sec: 0,
+                    is_user_override: false,
+                    default_transfer_walk_before_sec: 0,
+                    board_seq: 1,
+                    alight_seq: 2,
+                    board_stop_idx: 0,
+                    alight_stop_idx: 1,
+                    has_forecast: true,
+                    p_cancel: Some(p_cancel),
+                    p_delay_gt5: Some(0.0),
+                    p_delay_gt15: Some(0.0),
+                    expected_delay_min: Some(0.0),
+                }],
+                metrics: ItineraryMetrics {
+                    has_forecast: true,
+                    prob_no_missed_transfer: Some(on_plan),
+                    prob_origin_cancel: Some(p_cancel),
+                    ..ItineraryMetrics::default()
+                },
+                risk_upper_bound: 0,
+            };
+        let target = mk_it("target", 0, 0, 0.94, 0.06);
+        let route = RouteResponse {
+            origin: "e1:ber".to_string(),
+            destination: "e1:lej".to_string(),
+            mode: rtr_core::TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            risk_profile: rtr_core::RiskProfile::Balanced,
+            theta: 0.025,
+            forecast_availability: ForecastAvailability::Available,
+            rng_record: rtr_routing::RngSeedRecord::new(1, 16),
+            itineraries: vec![
+                target.clone(),
+                mk_it("b1", 1, 600, 0.95, 0.0556),
+                mk_it("b2", 2, 1200, 0.95, 0.0556),
+                mk_it("b3", 3, 1800, 0.95, 0.0556),
+            ],
+            best_tradeoff_id: None,
+            best_reliable_id: None,
+            best_mean_id: None,
+            best_cvar90_id: None,
+            best_p90_id: None,
+        };
+        let ocf = build_origin_cancel_fallbacks(&tt, &route, &target, 0);
+        assert_eq!(ocf.len(), 3);
+        let sum_jp: f64 = ocf.iter().map(|f| f.joint_prob).sum();
+        assert!(sum_jp <= 0.06 + 1e-9, "sum_jp={sum_jp} exceeded p_cancel");
+        assert!(
+            0.94 + sum_jp <= 1.0 + 1e-9,
+            "on_plan + sum_jp={} exceeded 1.0",
+            0.94 + sum_jp
         );
     }
 }
