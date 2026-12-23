@@ -7,6 +7,7 @@ import {
   fmtLater,
   fmtOpensIn,
   forecastLabel,
+  horizonNoticeText,
   legNoLiveText,
   uncoveredMass,
 } from '../src/forecast.ts';
@@ -95,4 +96,27 @@ test('forecastLabel and legNoLiveText handle warming status cleanly instead of N
   assert.match(warming.long, /still computing/i);
   assert.equal(legNoLiveText({ is_ml_forecast: false, forecast_reason: 'warming' }, 0), 'No live · forecast warming up');
   assert.match(FORECAST_WARMING_BANNER, /Warming up forecasts/i);
+});
+
+test('horizonNoticeText qualifies earliest departure when opens_in_min varies across rows', () => {
+  assert.equal(
+    horizonNoticeText({
+      orderedCount: 5,
+      beyondHorizonCount: 5,
+      partialCount: 0,
+      minOpensInMin: 1465,
+      maxOpensInMin: 1518,
+    }),
+    'Forecast opens in ~24h 25m for the earliest covered departure — live odds only cover the next hours.'
+  );
+  assert.equal(
+    horizonNoticeText({
+      orderedCount: 2,
+      beyondHorizonCount: 2,
+      partialCount: 0,
+      minOpensInMin: 1465,
+      maxOpensInMin: 1465,
+    }),
+    'Forecast opens in ~24h 25m — live odds only cover the next hours.'
+  );
 });

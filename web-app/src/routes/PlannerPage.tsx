@@ -13,7 +13,7 @@ import { OverviewTimeline } from '../components/OverviewTimeline';
 import { ResilienceChart } from '../components/ResilienceChart';
 import { SearchBar } from '../components/SearchBar';
 import { useRouteData } from '../context/RouteDataContext';
-import { FORECAST_WARMING_BANNER, forecastLabel } from '../forecast';
+import { FORECAST_WARMING_BANNER, forecastLabel, horizonNoticeText } from '../forecast';
 import type { PlannerSearch, SortMode } from '../types';
 import {
   addDaysISO,
@@ -481,18 +481,20 @@ export function PlannerPage() {
         : acc,
     null
   );
-  const horizonNotice =
-    ordered.length > 0 && (beyondHorizonRows.length > 0 || partialRows.length > 0)
-      ? beyondHorizonRows.length === ordered.length
-        ? minOpensIn != null
-          ? `Forecast opens in ~${fmtDur(minOpensIn)} — live odds only cover the next hours.`
-          : 'Too early for live forecasts on these departures — showing scheduled times.'
-        : partialRows.length > 0 && beyondHorizonRows.length > 0
-        ? 'Some trains are outside the forecast horizon — combined odds are hidden for partial or future rows.'
-        : beyondHorizonRows.length > 0
-        ? `${beyondHorizonRows.length} ${beyondHorizonRows.length === 1 ? 'departure is' : 'departures are'} outside the live forecast window.`
-        : 'Partial forecast: some trains lack live odds, so combined probabilities are hidden for those rows.'
-      : null;
+  const maxOpensIn = beyondHorizonRows.reduce<number | null>(
+    (acc, r) =>
+      r.forecast_opens_in_min != null && (acc == null || r.forecast_opens_in_min > acc)
+        ? r.forecast_opens_in_min
+        : acc,
+    null
+  );
+  const horizonNotice = horizonNoticeText({
+    orderedCount: ordered.length,
+    beyondHorizonCount: beyondHorizonRows.length,
+    partialCount: partialRows.length,
+    minOpensInMin: minOpensIn,
+    maxOpensInMin: maxOpensIn,
+  });
   const horizonEndISO = addDaysISO(todayISO, 2);
   const isLikelyBeyondTimetable = allItins.length === 0 && !loading && !error && activeDataDate > horizonEndISO;
 

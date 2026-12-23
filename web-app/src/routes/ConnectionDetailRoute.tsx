@@ -786,12 +786,20 @@ export function ConnectionDetailRoute() {
                       const tn = it.transfer_nodes?.[li] || null;
                       const nextLg = it.legs[li + 1];
                       const prod = productColors(classifyTransitProduct(lg.route_short, lg.train_cat));
-                      const depEstD = legEstDepDelay(lg);
-                      const arrEstD = legEstArrDelay(lg);
-                      const schedDur = Math.max(1, lg.arr_min - lg.dep_min);
                       const dbDepD = legDbDepDelay(lg);
                       const dbArrD = legDbArrDelay(lg);
+                      const depEstD = legEstDepDelay(lg);
+                      // For a single-leg direct itinerary without live DB arrival, align leg Est with the hero's MC expected arrival.
+                      const arrEstD =
+                        it.transfers === 0 &&
+                        it.legs.length === 1 &&
+                        !lg.live_canceled &&
+                        dbArrD == null &&
+                        it.metrics?.expected_arr_min != null
+                          ? Math.max(0, Math.round(it.metrics.expected_arr_min - lg.arr_min))
+                          : legEstArrDelay(lg);
                       const trackChg = legTrackChanged(lg);
+                      const schedDur = Math.max(1, lg.arr_min - lg.dep_min);
                       const interCount = lg.intermediate_stops_count;
                       const hasInlineStops = interCount == null || interCount > 0;
                       const isInlineOpen = Boolean(expandedInlineLegs[li]);
