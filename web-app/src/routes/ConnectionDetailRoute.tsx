@@ -17,6 +17,7 @@ import {
 import { LedgerTimeCells } from '../components/LedgerStopCells';
 import { UnifiedHistograms } from '../components/UnifiedHistograms';
 import { useRouteData } from '../context/RouteDataContext';
+import { forecastLabel, legNoLiveText } from '../forecast';
 import type { LegInfo, TripTrajectoryResponse } from '../types';
 import {
   buildCascadeScenarios,
@@ -33,6 +34,7 @@ import {
   legDbDepDelay,
   legEstArrDelay,
   legEstDepDelay,
+  okToneClass,
   pct,
   pct1,
   productColors,
@@ -348,8 +350,8 @@ export function ConnectionDetailRoute() {
   const simLeg = it ? it.legs[Math.min(simLegIdx, Math.max(0, it.legs.length - 1))] : null;
 
   const okColor = it ? (it.is_canceled ? 'var(--bad)' : it.transfers === 0 ? 'var(--good)' : connectionOkColor(it)) : 'var(--good)';
-  const okTone =
-    okColor === 'var(--bad)' ? 'tone-bad' : okColor === 'var(--mid)' ? 'tone-mid' : 'tone-good';
+  const okTone = okToneClass(okColor);
+  const fcLabel = forecastLabel(it ?? {});
 
   const verdict = !it || !routeData
     ? null
@@ -603,7 +605,7 @@ export function ConnectionDetailRoute() {
                           ? 'Direct train'
                           : it.metrics?.prob_no_missed_transfer != null
                           ? `${pct(it.metrics.prob_no_missed_transfer)} on plan`
-                          : 'No forecast'}
+                          : fcLabel.short}
                       </span>
                     </div>
                   )}
@@ -640,16 +642,25 @@ export function ConnectionDetailRoute() {
                             ? 'Direct train'
                             : it.metrics?.prob_no_missed_transfer != null
                             ? `${pct(it.metrics.prob_no_missed_transfer)} on plan`
-                            : 'No forecast'}
+                            : fcLabel.short}
                         </span>
                       </div>
                     )}
                   </div>
 
+                  {!it.is_canceled && !fcLabel.hasMetrics && it.transfers > 0 && (
+                    <div className="forecast-note" role="note" data-forecast-status={fcLabel.status}>
+                      <IconWarning size={14} />
+                      <span>{fcLabel.long}</span>
+                    </div>
+                  )}
+
                   {!it.is_canceled && (
                     <div className="hero-kpis">
                       <div className="hero-kpi">
-                        <span className="hero-kpi-lbl">Expected</span>
+                        <span className="hero-kpi-lbl">
+                          {it.metrics?.expected_duration_min != null ? 'Expected' : 'Planned'}
+                        </span>
                         <strong className="hero-kpi-val">
                           {it.metrics?.expected_duration_min != null
                             ? fmtDur(it.metrics.expected_duration_min)
@@ -671,7 +682,7 @@ export function ConnectionDetailRoute() {
                         <span className="hero-kpi-sub">
                           {it.metrics?.cvar90_arr_min != null
                             ? `arr ~${fmtTime(it.metrics.cvar90_arr_min)}`
-                            : 'No forecast'}
+                            : fcLabel.short}
                         </span>
                       </div>
                       <div className="hero-kpi">
@@ -745,9 +756,21 @@ export function ConnectionDetailRoute() {
                       const effBuf = tn ? tn.effective_buffer_min ?? tn.scheduled_buffer_min : 0;
                       const puf = tn ? effBuf - tn.min_transfer_min : 0;
                       const trClr =
-                        risk?.level === 'bad' ? 'var(--bad)' : risk?.level === 'mid' ? 'var(--mid)' : 'var(--good)';
+                        risk?.level === 'bad'
+                          ? 'var(--bad)'
+                          : risk?.level === 'mid'
+                          ? 'var(--mid)'
+                          : risk?.level === 'none'
+                          ? 'var(--muted)'
+                          : 'var(--good)';
                       const trTone =
-                        risk?.level === 'bad' ? 'badge-bad' : risk?.level === 'mid' ? 'tone-mid' : 'tone-good';
+                        risk?.level === 'bad'
+                          ? 'badge-bad'
+                          : risk?.level === 'mid'
+                          ? 'tone-mid'
+                          : risk?.level === 'none'
+                          ? 'tone-neutral'
+                          : 'tone-good';
 
                       const riddenStops = inlineEntry?.data
                         ? (inlineEntry.data.stops || []).filter((s) => s.segment === 'ridden')
@@ -808,7 +831,7 @@ export function ConnectionDetailRoute() {
                                     <span className="badge badge-bad">Canceled</span>
                                   ) : lg.is_telemetry_missing ? (
                                     <span className="muted itin-avg-hint">
-                                      No live · {arrEstD === 0 ? 'on time avg' : `+${arrEstD}m avg`}
+                                      {legNoLiveText(lg, arrEstD)}
                                     </span>
                                   ) : dbArrD == null && lg.live_upstream_delay_min != null ? (
                                     <span
@@ -1047,9 +1070,15 @@ export function ConnectionDetailRoute() {
                               : walkKindLabel
                               ? `${activeWalkMin}m ${walkKindLabel}`
                               : `${activeWalkMin}m walk`;
-                            const marginLabel = `${puf >= 0 ? `+${puf}m` : `${puf}m`} ${
+                            const fmtMargin = (m: number) => (m >= 0 ? `+${m}m` : `${m}m`);
+                            // The catch % assumes only part of an announced departure delay on the next
+                            // train materialises (door-closing haircut + recovery discount); show that
+                            // planning margin next to the announced one so both agree with the %.
+                            const modelPuf =
+                              tn.credited_buffer_min != null ? tn.credited_buffer_min - tn.min_transfer_min : null;
+                            const marginLabel = `${fmtMargin(puf)} ${
                               tn.is_delayed_earlier_catch ? 'live margin' : 'buffer'
-                            }`;
+                            }${modelPuf != null && modelPuf < puf ? ` (model plans ${fmtMargin(modelPuf)})` : ''}`;
                             const walkPct =
                               effBuf <= 0
                                 ? 100
@@ -1120,14 +1149,14 @@ export function ConnectionDetailRoute() {
                                           </span>
                                         ) : null}
                                       </div>
-                                      <button
-                                        type="button"
-                                        className={`itin-catch-pill ${trTone} itin-catch-btn`}
-                                        onClick={selectTransfer}
-                                        aria-label={`Select ${hubShort} transfer risk (${tn.catch_prob != null ? `${pct(tn.catch_prob)} catch` : 'no forecast'})`}
-                                      >
-                                        {tn.catch_prob != null ? `${pct(tn.catch_prob)} catch` : 'No forecast'}
-                                      </button>
+                                        <button
+                                          type="button"
+                                          className={`itin-catch-pill ${trTone} itin-catch-btn`}
+                                          onClick={selectTransfer}
+                                          aria-label={`Select ${hubShort} transfer risk (${tn.catch_prob != null ? `${pct(tn.catch_prob)} catch` : fcLabel.short})`}
+                                        >
+                                          {tn.catch_prob != null ? `${pct(tn.catch_prob)} catch` : fcLabel.short}
+                                        </button>
                                     </div>
                                     <button
                                       type="button"

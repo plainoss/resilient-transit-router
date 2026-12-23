@@ -4,6 +4,19 @@ export type SortMode = 'time' | 'best';
 export type StylePreset = 'fast' | 'balanced' | 'safe';
 export type WalkPace = 'fast' | 'normal' | 'relaxed3' | 'relaxed5';
 
+/** Per-itinerary ML-forecast availability reported by `/api/route` (`forecast_status`). */
+export type ForecastStatus =
+  | 'full'
+  | 'partial'
+  | 'completed'
+  | 'in_progress'
+  | 'beyond_horizon'
+  | 'not_covered'
+  | 'model_unavailable';
+
+/** Per-leg reason for a missing ML forecast (`forecast_reason`). */
+export type LegForecastReason = 'completed' | 'beyond_horizon' | 'not_covered' | 'model_unavailable';
+
 export interface HubWalkOverride {
   walkMin: number;
   label: string;
@@ -130,10 +143,13 @@ export interface LegInfo {
   arr_min: number;
   live_delay_min: number | null;
   live_dep_delay_min: number | null;
+  live_arr_delay_min?: number | null;
   live_dep_sigma_min?: number | null;
   live_upstream_delay_min?: number | null;
   live_upstream_station?: string | null;
   is_ml_forecast?: boolean;
+  /** Why this leg has no ML forecast (absent when it has one). */
+  forecast_reason?: LegForecastReason;
   is_telemetry_missing?: boolean;
   live_canceled: boolean;
   is_delayed_earlier_catch?: boolean;
@@ -171,8 +187,13 @@ export interface FallbackOption {
   wait_added_min: number;
   scheduled_final_arr_min?: number;
   expected_final_arr_min: number;
+  /** Expected fallback arrival minus the on-plan arrival (signed). */
   expected_added_delay_min: number;
+  /** Scheduled fallback arrival minus scheduled Plan A arrival (the one "+Nm later" number). */
+  later_than_plan_min?: number;
+  /** P(this fallback is used | you reach this transfer); with `catch_prob` of the node these sum to 1. */
   trigger_prob: number;
+  /** `trigger_prob` × P(reaching this transfer on plan): overall probability across the itinerary. */
   joint_prob: number;
   min_trigger_delay_min: number;
   max_trigger_delay_min: number;
@@ -200,6 +221,8 @@ export interface TransferNode {
   override_key?: string;
   scheduled_buffer_min: number;
   effective_buffer_min?: number;
+  /** Gap the catch % plans with when the next train has an announced live departure delay (only partly credited). */
+  credited_buffer_min?: number;
   min_transfer_min: number;
   default_walk_min?: number;
   floor_walk_min?: number;
@@ -241,6 +264,10 @@ export interface ResilientItinerary {
   canceled_reason?: string | null;
   metrics: McMetrics;
   score: number | null;
+  /** Why (or whether) ML forecasts exist for this itinerary. Absent on older servers. */
+  forecast_status?: ForecastStatus;
+  /** Minutes until the first leg enters the live forecast horizon (`beyond_horizon` only). */
+  forecast_opens_in_min?: number;
 }
 
 export interface RouteApiResponse {
@@ -268,6 +295,8 @@ export interface RouteApiResponse {
   best_mean_id: string | null;
   best_cvar90_id: string | null;
   best_p90_id: string | null;
+  truncated?: boolean;
+  total_candidates?: number;
   live: LiveOverlay;
 }
 

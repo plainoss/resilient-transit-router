@@ -208,7 +208,7 @@ function validatePlannerSearch(raw: Record<string, unknown>): PlannerSearch {
 
   const transfersRaw = num('transfers');
   const transfers =
-    transfersRaw != null && Number.isInteger(transfersRaw) && transfersRaw >= 0 && transfersRaw <= 3
+    transfersRaw != null && Number.isInteger(transfersRaw) && transfersRaw >= 0 && transfersRaw <= 8
       ? transfersRaw
       : undefined;
 

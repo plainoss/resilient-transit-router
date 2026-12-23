@@ -141,7 +141,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
       from: nextFrom.trim() || DEFAULT_FROM,
       to: nextTo.trim() || DEFAULT_TO,
       date: dateVal || todayLocalISO(),
-      time: timeVal.trim() || undefined,
+      time: timeVal.trim() || (timeMode === 'arr' ? '18:00' : undefined),
       timeMode,
       winStart: undefined,
       winSpan: undefined,

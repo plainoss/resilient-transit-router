@@ -1,6 +1,6 @@
 import { Outlet, getRouteApi, useNavigate } from '@tanstack/react-router';
 import type React from 'react';
-import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   IconCheck,
   IconExpandLess,
@@ -13,13 +13,16 @@ import { OverviewTimeline } from '../components/OverviewTimeline';
 import { ResilienceChart } from '../components/ResilienceChart';
 import { SearchBar } from '../components/SearchBar';
 import { useRouteData } from '../context/RouteDataContext';
+import { forecastLabel } from '../forecast';
 import type { PlannerSearch, SortMode } from '../types';
 import {
+  addDaysISO,
   computeWindowRanking,
   connectionOkColor,
   currentLocalMin,
   deduplicateItineraries,
   delayTone,
+  fmtDayLabel,
   fmtDur,
   fmtShortTime,
   fmtTime,
@@ -30,6 +33,7 @@ import {
   legDbDepDelay,
   legEstArrDelay,
   legEstDepDelay,
+  okToneClass,
   pct,
   pruneSlowerConnections,
   shortHubName,
@@ -44,10 +48,16 @@ const routeApi = getRouteApi('/_planner');
 export function PlannerPage() {
   const search = routeApi.useSearch();
   const navigate = useNavigate({ from: '/' });
-  const { routeData, loading, error, syncSearchAndFetch, ensureEarlierDep } = useRouteData();
+  const { routeData, loading, error, syncSearchAndFetch, loadLater, loadEarlier, laterExhausted, dataKey } =
+    useRouteData();
+  const [pagerBusy, setPagerBusy] = useState<'earlier' | 'later' | null>(null);
+  const [pagerError, setPagerError] = useState<{ dir: 'earlier' | 'later'; msg: string } | null>(null);
   const compact = useCompactView(720);
   const phoneCompact = useCompactView(480);
-  const earlierAnchorRef = useRef<{ depId: string; prevTop: number; prevFirstId: string; targetStart: number } | null>(null);
+  /** Row whose on-screen offset is held constant while pages are merged in (scroll anchoring). */
+  const scrollAnchorRef = useRef<{ depId: string; prevTop: number } | null>(null);
+  /** Ids that have been visible for the current search; they stay visible (monotonic append). */
+  const pinnedRef = useRef<{ key: string; ids: Set<string> }>({ key: '', ids: new Set() });
 
   useEffect(() => {
     syncSearchAndFetch(search);
@@ -113,7 +123,12 @@ export function PlannerPage() {
   const isDataPastDate = activeDataDate < todayISO;
   const nowMin = currentLocalMin();
   const parsedTime = parseHHMMSafe(search.time);
-  const defaultAnchor = search.timeMode === 'arr' ? 300 : parsedTime ?? (isToday ? nowMin : 300);
+  const defaultAnchor =
+    search.timeMode === 'arr'
+      ? parsedTime != null && parsedTime < 360
+        ? Math.max(0, parsedTime - 180)
+        : 300
+      : parsedTime ?? (isToday ? nowMin : 300);
   const baseStart = search.winStart ?? defaultAnchor;
   const baseSpan = search.winSpan ?? 180;
 
@@ -138,8 +153,26 @@ export function PlannerPage() {
       ? allItins.filter((r) => r.dep_min >= (search.winStart ?? 0))
       : allItins.filter((r) => r.dep_min >= winMin && r.dep_min <= winMax);
 
-  const hiddenInWin = Math.max(0, allInWin.length - fastestInWin.length);
-  const shown = fastestOnly ? fastestInWin : allInWin;
+  const shownBase = fastestOnly ? fastestInWin : allInWin;
+
+  // Monotonic append: everything that was visible for this list stays visible when pages are merged
+  // in, the window moves, the Fastest ranking changes or a live refresh lands. The pinned set is reset
+  // only when the loaded list itself is replaced by a different search (the context's `dataKey`, which
+  // changes together with the data — not when the URL changes while the old list is still on screen)
+  // or when Fastest is toggled.
+  const pinKey = JSON.stringify([dataKey, fastestOnly]);
+  if (pinnedRef.current.key !== pinKey) pinnedRef.current = { key: pinKey, ids: new Set() };
+  const pinnedIds = pinnedRef.current.ids;
+  const baseIds = new Set(shownBase.map((r) => r.id));
+  // Without an explicit window the view follows the clock (or the requested time): rows before the
+  // window start simply dropped out of it, exactly like the unpinned list.
+  const followsClock = search.winStart == null;
+  const pinnedExtra = allItins.filter(
+    (r) => pinnedIds.has(r.id) && !baseIds.has(r.id) && !(followsClock && r.dep_min < baseStart)
+  );
+  const shown = pinnedExtra.length ? [...shownBase, ...pinnedExtra] : shownBase;
+  const shownIdSet = new Set(shown.map((r) => r.id));
+  const hiddenInWin = allInWin.filter((r) => !shownIdSet.has(r.id)).length;
 
   const sortMode: SortMode = search.sort || 'time';
   const wActive = shown.length > 0;
@@ -148,7 +181,13 @@ export function PlannerPage() {
     : { winScore: () => 0, arrivalDominatedBy: new Map(), bestInWinId: null };
 
   const ordered = [...shown].sort((a, b) => {
-    if (sortMode === 'time') return a.dep_min - b.dep_min || winScore(a) - winScore(b);
+    if (sortMode === 'time') {
+      // Chronological with a deterministic tie-break, so rows already on screen never swap places
+      // when more rows are merged in.
+      return (
+        a.dep_min - b.dep_min || a.scheduled_arr_min - b.scheduled_arr_min || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      );
+    }
     const domDiff = (arrivalDominatedBy.has(a.id) ? 1 : 0) - (arrivalDominatedBy.has(b.id) ? 1 : 0);
     return domDiff || winScore(a) - winScore(b) || a.dep_min - b.dep_min;
   });
@@ -199,52 +238,178 @@ export function PlannerPage() {
         winBest.metrics?.prob_no_missed_transfer != null &&
         globalBest.metrics.prob_no_missed_transfer >= winBest.metrics.prob_no_missed_transfer + 0.15));
 
-  const canEarlier = baseStart > 300;
+  const canEarlier = baseStart > 0;
   const lastShownDep = ordered.length ? Math.max(...ordered.map((r) => r.dep_min)) : winMax;
-  const hasLater = afterFastStart.length > fastestInWin.length || lastShownDep < 1380;
+  const laterPool = fastestOnly ? fastestPool : allItins;
+  // Departures that are already loaded but fall outside the visible window can be revealed
+  // without a request; otherwise "Later connections" has to fetch the next page from the server.
+  const moreLoadedLater = laterPool.some((r) => r.dep_min > lastShownDep);
+  const pagingEnabled = search.timeMode !== 'arr';
+  const showLaterBtn = pagingEnabled && ordered.length > 0 && (moreLoadedLater || !laterExhausted);
+  const showLaterEnd = pagingEnabled && ordered.length > 0 && !moreLoadedLater && laterExhausted;
+  const showEarlierEnd = pagingEnabled && ordered.length > 0 && !canEarlier;
+  const dayLabel = fmtDayLabel(activeDataDate);
+  const nextDayISO = addDaysISO(activeDataDate, 1);
+  const prevDayISO = addDaysISO(activeDataDate, -1);
+  const canPrevDay = prevDayISO >= todayISO;
+  const busy = loading || pagerBusy != null;
 
   const handleEarlier = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur();
-    const target = Math.max(300, baseStart - 120);
-    const rows = Array.from(document.querySelectorAll<HTMLElement>('.u-rowbtn'));
-    const anchorEl = rows.find((el) => el.getBoundingClientRect().bottom > 56) || rows[0];
-    const depId = anchorEl?.getAttribute('data-dep-id');
-    earlierAnchorRef.current =
-      anchorEl && depId
-        ? {
-            depId,
-            prevTop: anchorEl.getBoundingClientRect().top,
-            prevFirstId: ordered[0]?.id || '',
-            targetStart: target,
-          }
-        : null;
-    await ensureEarlierDep(target);
-    updateSearch({ winStart: target, winSpan: baseSpan + 120 });
+    if (busy) return;
+    setPagerError(null);
+    let target = Math.max(0, baseStart - 120);
+    captureScrollAnchor();
+    setPagerBusy('earlier');
+    try {
+      const visibleNow = (itins: typeof allItins) =>
+        (fastestOnly
+          ? pruneSlowerConnections(itins, {
+              bestTradeoffId: routeData?.best_tradeoff_id,
+              deadlineMin: routeData?.deadline_min,
+            }).kept
+          : itins
+        ).filter((r) => r.dep_min >= target && r.dep_min < baseStart && !shownIdSet.has(r.id));
+      let res = await loadEarlier(target);
+      // Nothing (visible) departs in this slice: keep stepping back (at most 3 extra requests) until
+      // something shows up or the service day starts.
+      for (
+        let step = 0;
+        step < 3 && !res.stale && !res.error && visibleNow(res.itineraries).length === 0 && target > 0;
+        step++
+      ) {
+        target = Math.max(0, target - 120);
+        res = await loadEarlier(target);
+      }
+      if (res.stale) {
+        scrollAnchorRef.current = null;
+        setPagerError({ dir: 'earlier', msg: 'The connections were just refreshed. Tap again to load earlier ones.' });
+        return;
+      }
+      if (res.error) {
+        scrollAnchorRef.current = null;
+        setPagerError({ dir: 'earlier', msg: `Couldn't load earlier connections: ${res.error}` });
+        return;
+      }
+      // Only ever lowers winStart / extends the span: the end of the window stays where it was.
+      updateSearch({ winStart: target, winSpan: baseSpan + Math.max(0, baseStart - target) });
+      releaseScrollAnchor();
+    } finally {
+      setPagerBusy(null);
+      releaseScrollAnchor();
+    }
   };
 
-  const handleLater = (e: React.MouseEvent<HTMLButtonElement>) => {
+  /** Rows revealed per "Later connections" click once a page has been loaded. */
+  const REVEAL_ROWS = 8;
+
+  const handleLater = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur();
-    const nextEnd = Math.max(baseStart + baseSpan + 120, lastShownDep + 150);
-    updateSearch({ winStart: baseStart, winSpan: nextEnd - baseStart });
-  };
-
-  const firstOrderedId = ordered[0]?.id || '';
-  useLayoutEffect(() => {
-    const anchor = earlierAnchorRef.current;
-    if (!anchor) return;
-    if (firstOrderedId && firstOrderedId !== anchor.prevFirstId) {
-      const el = document.querySelector<HTMLElement>(`[data-dep-id="${CSS.escape(anchor.depId)}"]`);
-      if (el) {
-        const delta = el.getBoundingClientRect().top - anchor.prevTop;
-        if (Math.abs(delta) > 0.5) {
-          window.scrollBy({ top: delta, behavior: 'instant' as ScrollBehavior });
+    if (busy) return;
+    setPagerError(null);
+    captureScrollAnchor();
+    if (moreLoadedLater) {
+      // Already loaded but outside the visible window: widen it just enough to show the next rows.
+      const nextDeps = laterPool
+        .filter((r) => r.dep_min > lastShownDep)
+        .map((r) => r.dep_min)
+        .sort((a, b) => a - b);
+      const revealTo = nextDeps[Math.min(REVEAL_ROWS, nextDeps.length) - 1];
+      const nextEnd = Math.max(lastShownDep + 150, nextDeps[0] + 1, Math.min(revealTo + 1, lastShownDep + 360));
+      updateSearch({ winStart: baseStart, winSpan: Math.max(baseSpan, nextEnd - baseStart) });
+      releaseScrollAnchor();
+      return;
+    }
+    setPagerBusy('later');
+    try {
+      let revealTo: number | null = null;
+      let loadedTo: number | null = null;
+      let exhausted = false;
+      // The server returns a capped page of itineraries; fetch further pages until some of them are
+      // actually visible (the "Fastest" filter may hide whole pages of slower alternatives).
+      for (let page = 0; page < 4; page++) {
+        const res = await loadLater();
+        if (res.stale) {
+          setPagerError({ dir: 'later', msg: 'The connections were just refreshed. Tap again to load later ones.' });
+          return;
+        }
+        if (res.error) {
+          setPagerError({ dir: 'later', msg: `Couldn't load later connections: ${res.error}` });
+          return;
+        }
+        loadedTo = res.maxDepMin ?? loadedTo;
+        const pool = fastestOnly
+          ? pruneSlowerConnections(res.itineraries, {
+              bestTradeoffId: routeData?.best_tradeoff_id,
+              deadlineMin: routeData?.deadline_min,
+            }).kept
+          : res.itineraries;
+        const fresh = pool.map((r) => r.dep_min).filter((d) => d > lastShownDep).sort((a, b) => a - b);
+        if (fresh.length > 0) {
+          revealTo = fresh[Math.min(REVEAL_ROWS, fresh.length) - 1];
+          break;
+        }
+        if (res.exhausted) {
+          exhausted = true;
+          break;
         }
       }
-      earlierAnchorRef.current = null;
-    } else if (baseStart <= anchor.targetStart && !loading) {
-      earlierAnchorRef.current = null;
+      if (revealTo != null) {
+        // Exactly up to the revealed rows: the rest of the page stays loaded for the next click.
+        updateSearch({ winStart: baseStart, winSpan: Math.max(baseSpan, revealTo + 1 - baseStart) });
+        releaseScrollAnchor();
+      } else if (!exhausted) {
+        setPagerError({
+          dir: 'later',
+          msg: `No faster connections up to ${fmtShortTime(loadedTo ?? lastShownDep)} yet. Tap again to search further.`,
+        });
+      }
+    } finally {
+      setPagerBusy(null);
+      releaseScrollAnchor();
     }
-  }, [firstOrderedId, ordered.length, baseStart, loading]);
+  };
+
+  const goToDay = (iso: string, anchor?: { winStart: number; winSpan: number }) => {
+    setPagerError(null);
+    updateSearch({
+      date: iso,
+      time: undefined,
+      timeMode: 'dep',
+      winStart: anchor?.winStart,
+      winSpan: anchor?.winSpan,
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  // Remember what is on screen so it can never be dropped later (see pinnedRef above).
+  useLayoutEffect(() => {
+    for (const r of ordered) pinnedRef.current.ids.add(r.id);
+  });
+
+  // Scroll anchoring: while pages are merged in (rows can land above the viewport, e.g. earlier
+  // departures or chronologically interleaved rows), keep the anchor row at its on-screen offset.
+  useLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    if (!anchor) return;
+    const el = document.querySelector<HTMLElement>(`[data-dep-id="${CSS.escape(anchor.depId)}"]`);
+    if (!el) return;
+    const delta = el.getBoundingClientRect().top - anchor.prevTop;
+    if (Math.abs(delta) > 0.5) window.scrollBy({ top: delta, behavior: 'instant' as ScrollBehavior });
+  });
+
+  const captureScrollAnchor = () => {
+    const rows = Array.from(document.querySelectorAll<HTMLElement>('.u-rowbtn'));
+    const el = rows.find((row) => row.getBoundingClientRect().bottom > 56) || rows[0];
+    const depId = el?.getAttribute('data-dep-id');
+    scrollAnchorRef.current = el && depId ? { depId, prevTop: el.getBoundingClientRect().top } : null;
+  };
+  const releaseScrollAnchor = () => {
+    const held = scrollAnchorRef.current;
+    window.setTimeout(() => {
+      if (scrollAnchorRef.current === held) scrollAnchorRef.current = null;
+    }, 700);
+  };
 
   const firstDepStr = ordered.length > 0 ? fmtTime(ordered[0].dep_min) : '';
   const lastDepStr = ordered.length > 0 ? fmtTime(ordered[ordered.length - 1].dep_min) : '';
@@ -356,7 +521,7 @@ export function PlannerPage() {
                   ? 'Direct'
                   : globalBest.metrics?.prob_no_missed_transfer != null
                   ? `${pct(globalBest.metrics.prob_no_missed_transfer)} on plan`
-                  : 'No forecast'}
+                  : forecastLabel(globalBest).short}
               </span>
             </span>
             <button type="button" className="btn btn-tonal btn-sm" onClick={() => openConnection(globalBest.id)}>
@@ -366,10 +531,29 @@ export function PlannerPage() {
         )}
 
         {canEarlier && (
-          <button type="button" id="earlier-btn" className="pager-btn" onClick={handleEarlier} disabled={loading}>
+          <button type="button" id="earlier-btn" className="pager-btn" onClick={handleEarlier} disabled={busy} aria-busy={pagerBusy === 'earlier'}>
             <IconExpandLess size={18} />
-            <span>Earlier connections</span>
+            <span>{pagerBusy === 'earlier' ? 'Loading earlier connections…' : 'Earlier connections'}</span>
           </button>
+        )}
+        {showEarlierEnd && (
+          <div id="earlier-end" className="pager-note">
+            <span>No earlier connections on {dayLabel}.</span>
+            {canPrevDay && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => goToDay(prevDayISO, { winStart: 1200, winSpan: 240 })}
+              >
+                Show late connections on {fmtDayLabel(prevDayISO)}
+              </button>
+            )}
+          </div>
+        )}
+        {pagerError?.dir === 'earlier' && (
+          <div role="alert" className="pager-error">
+            {pagerError.msg}
+          </div>
         )}
 
         {!compact && ordered.length > 0 && (
@@ -440,8 +624,7 @@ export function PlannerPage() {
               : r.transfers === 0
               ? 'var(--good)'
               : connectionOkColor(r);
-            const okTone =
-              okClr === 'var(--bad)' ? 'tone-bad' : okClr === 'var(--mid)' ? 'tone-mid' : 'tone-good';
+            const okTone = okToneClass(okClr);
 
             const firstLeg = (r.legs || [])[0];
             const lastLeg = (r.legs || [])[(r.legs || []).length - 1];
@@ -616,7 +799,7 @@ export function PlannerPage() {
                                   ? 'Direct train'
                                   : r.metrics?.prob_no_missed_transfer != null
                                   ? `${pct(r.metrics.prob_no_missed_transfer)} on plan`
-                                  : 'No forecast'
+                                  : forecastLabel(r).long
                               }
                             >
                               {r.transfers === 0
@@ -710,11 +893,24 @@ export function PlannerPage() {
           })}
         </div>
 
-        {hasLater && ordered.length > 0 && (
-          <button type="button" id="later-btn" className="pager-btn" onClick={handleLater}>
+        {pagerError?.dir === 'later' && (
+          <div role="alert" className="pager-error">
+            {pagerError.msg}
+          </div>
+        )}
+        {showLaterBtn && (
+          <button type="button" id="later-btn" className="pager-btn" onClick={handleLater} disabled={busy} aria-busy={pagerBusy === 'later'}>
             <IconExpandMore size={18} />
-            <span>Later connections</span>
+            <span>{pagerBusy === 'later' ? 'Loading later connections…' : 'Later connections'}</span>
           </button>
+        )}
+        {showLaterEnd && (
+          <div id="later-end" className="pager-note">
+            <span>No later connections on {dayLabel}.</span>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => goToDay(nextDayISO)}>
+              Show first connections on {fmtDayLabel(nextDayISO)}
+            </button>
+          </div>
         )}
       </section>
 
