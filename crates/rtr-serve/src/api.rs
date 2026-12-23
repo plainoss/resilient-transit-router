@@ -456,17 +456,39 @@ fn clean_platform_label(raw: Option<&str>) -> Option<String> {
     Some(s.to_string())
 }
 
+/// True for short platform/bus-bay codes such as `"a1"`, `"b2"`, `"c10"`
+/// (1 ASCII letter followed by 1..=2 ASCII digits).
+fn is_short_bay_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    matches!(bytes.len(), 2 | 3)
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes
+            .get(1..)
+            .is_some_and(|rest| !rest.is_empty() && rest.iter().all(u8::is_ascii_digit))
+}
+
 fn generic_hauptbahnhof_level_suffix(name: &str) -> Option<&'static str> {
     let trimmed = name.trim();
-    if trimmed.eq_ignore_ascii_case("Hauptbahnhof") {
-        Some("")
-    } else if trimmed.eq_ignore_ascii_case("Hauptbahnhof (tief)") {
-        Some(" (tief)")
-    } else if trimmed.eq_ignore_ascii_case("Hauptbahnhof (oben)") {
-        Some(" (oben)")
+    let low = trimmed.to_ascii_lowercase();
+    let (base, suffix) = if let Some(rest) = low.strip_suffix(" (tief)") {
+        (rest.trim_end(), " (tief)")
+    } else if let Some(rest) = low.strip_suffix(" (oben)") {
+        (rest.trim_end(), " (oben)")
+    } else if let Some((head, tail)) = low.rsplit_once(char::is_whitespace)
+        && is_short_bay_token(tail)
+    {
+        let head_t = head.trim_end();
+        if let Some(rest) = head_t.strip_suffix(" (tief)") {
+            (rest.trim_end(), " (tief)")
+        } else if let Some(rest) = head_t.strip_suffix(" (oben)") {
+            (rest.trim_end(), " (oben)")
+        } else {
+            (head_t, "")
+        }
     } else {
-        None
-    }
+        (low.as_str(), "")
+    };
+    (base == "hauptbahnhof" || base == "hbf").then_some(suffix)
 }
 
 fn is_bare_generic_stop_name(name: &str) -> bool {
@@ -3804,14 +3826,95 @@ mod tests {
         );
         // Generic cluster with no city fallback stays bare
         mk(&mut b, "gen_1", "Hauptbahnhof", None, 50.0);
+        // Kiel Hbf cluster where an anchor/child carries bare "Hauptbahnhof A1"
+        mk(&mut b, "3dyb", "Hauptbahnhof A1", None, 54.315);
+        mk(&mut b, "3dyb_p1", "Kiel Hbf", Some("3dyb"), 54.315);
         // Normal named stop stays untouched
         mk(&mut b, "koeln_1", "Köln Hbf", None, 50.9429);
+
+        let line = b
+            .add_line(rtr_timetable::RawLine {
+                feed,
+                id: rtr_core::RouteId::new("RE7").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "RE 7".into(),
+                long_name: "RE 7".into(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let kiel_p2 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("3dyb_p2").unwrap(),
+                name: "Kiel Hbf".into(),
+                lat: 54.315,
+                lon: 9.18,
+                kind: LocationKind::Platform,
+                parent_id: Some(StopId::new("3dyb").unwrap()),
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let hh_dest = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("hh_dest").unwrap(),
+                name: "Hamburg Hbf".into(),
+                lat: 53.553,
+                lon: 10.007,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        b.add_trip(rtr_timetable::RawTrip {
+            feed,
+            line_key: line,
+            id: rtr_core::TripId::new("T_KIEL").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "RE 7".into(),
+            headsign: String::new(),
+            block_id: None,
+            direction_id: Some(0),
+            stop_times: vec![
+                (
+                    kiel_p2,
+                    rtr_timetable::StopTime {
+                        arr: SchedEpoch::from_utc(1_000),
+                        dep: SchedEpoch::from_utc(1_000),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    hh_dest,
+                    rtr_timetable::StopTime {
+                        arr: SchedEpoch::from_utc(4_600),
+                        dep: SchedEpoch::from_utc(4_600),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
 
         let tt = b.build().unwrap();
         let s_surf = tt.stop_idx_str("de:08111:6115").unwrap();
         let s_tief = tt.stop_idx_str("de:08111:6118").unwrap();
         let s_oben = tt.stop_idx_str("de:08111:6119").unwrap();
         let generic_stop = tt.stop_idx_str("gen_1").unwrap();
+        let kiel_a1 = tt.stop_idx_str("3dyb").unwrap();
         let koeln = tt.stop_idx_str("koeln_1").unwrap();
 
         let cluster_name = tt
@@ -3839,6 +3942,30 @@ mod tests {
         assert_eq!(
             resolve_display_stop_name(&tt, Some(koeln), "Köln Hbf"),
             "Köln Hbf"
+        );
+        // Bare bay-suffixed "Hauptbahnhof A1" refines cluster name & stop display name to "Kiel Hbf".
+        assert_eq!(
+            tt.cluster_of(kiel_a1)
+                .and_then(|c| tt.cluster(c))
+                .unwrap()
+                .name,
+            "Kiel Hbf"
+        );
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(kiel_a1), "Hauptbahnhof A1"),
+            "Kiel Hbf"
+        );
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(kiel_a1), "Hbf B2"),
+            "Kiel Hbf"
+        );
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(s_tief), "Hauptbahnhof (tief) A1"),
+            "Stuttgart Hauptbahnhof (tief)"
+        );
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(kiel_a1), "Kiel Hauptbahnhof"),
+            "Kiel Hauptbahnhof"
         );
         // Strips baked-in track suffixes while preserving level qualifiers and non-track names.
         assert_eq!(
