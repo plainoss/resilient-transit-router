@@ -637,34 +637,73 @@ impl<'a> TimetableView for TimetableRtView<'a> {
 
     fn trip_stop_rt(&self, trip: u32, pos: usize) -> ViewStopRt {
         let base_t = self.timetable.n_trips() as u32;
-        let (ev, trip_delay_sec, trip_state) = if trip < base_t {
+        let (ev, trip_delay_sec, trip_state, stop_events) = if trip < base_t {
             match self.rt.trip_rt(TripIdx(trip)) {
-                Some(tr) => (tr.event_at(pos), tr.trip_delay_sec, tr.state),
+                Some(tr) => (
+                    tr.event_at(pos),
+                    tr.trip_delay_sec,
+                    tr.state,
+                    tr.stop_events.as_slice(),
+                ),
                 None => return ViewStopRt::NO_DATA,
             }
         } else {
             let idx = (trip - base_t) as usize;
-            let (ev, st) = self
+            let (ev, st, events) = self
                 .extra_trip(idx)
-                .map(|t| (t.rt_events.get(pos).copied().unwrap_or_default(), t.state))
-                .unwrap_or((Default::default(), RealtimeState::NoData));
-            (ev, None, st)
+                .map(|t| {
+                    (
+                        t.rt_events.get(pos).copied().unwrap_or_default(),
+                        t.state,
+                        t.rt_events.as_slice(),
+                    )
+                })
+                .unwrap_or((Default::default(), RealtimeState::NoData, &[]));
+            (ev, None, st, events)
         };
         let trip_unavailable = trip_state.is_unavailable();
-        let state = if trip_unavailable && !ev.is_unavailable() {
+        let mut state = if trip_unavailable && !ev.is_unavailable() {
             trip_state
         } else {
             ev.state
         };
-        let (arr_delay_sec, dep_delay_sec) =
-            if trip_unavailable || ev.is_unavailable() || ev.state == RealtimeState::NoData {
-                (None, None)
+        let (arr_delay_sec, dep_delay_sec) = if trip_unavailable || ev.is_unavailable() {
+            (None, None)
+        } else if ev.state == RealtimeState::NoData
+            || (ev.arr_delay_sec.is_none()
+                && ev.dep_delay_sec.is_none()
+                && trip_delay_sec.is_none())
+        {
+            // When an intermediate stop is missing live RT data on a trip that already
+            // observed a delay upstream, propagate the most recent upstream delay so
+            // routing never assumes the train magically snapped back to schedule.
+            let upstream_d = stop_events
+                .get(..pos.min(stop_events.len()))
+                .into_iter()
+                .flatten()
+                .rev()
+                .find(|prev| !prev.is_unavailable() && prev.state != RealtimeState::NoData)
+                .and_then(|prev| prev.dep_delay_sec.or(prev.arr_delay_sec));
+            if let Some(d) = upstream_d {
+                if state == RealtimeState::NoData {
+                    state = if d > 0 {
+                        RealtimeState::Delayed(d)
+                    } else if d < 0 {
+                        RealtimeState::Early(d)
+                    } else {
+                        RealtimeState::Scheduled
+                    };
+                }
+                (Some(d), Some(d))
             } else {
-                (
-                    ev.arr_delay_sec.or(trip_delay_sec),
-                    ev.dep_delay_sec.or(trip_delay_sec),
-                )
-            };
+                (None, None)
+            }
+        } else {
+            (
+                ev.arr_delay_sec.or(trip_delay_sec),
+                ev.dep_delay_sec.or(trip_delay_sec),
+            )
+        };
         ViewStopRt {
             state,
             arr_delay_sec,
@@ -1953,5 +1992,127 @@ mod tests {
                 "trip_meta.is_long_distance mismatch for ADDED {label}"
             );
         }
+    }
+
+    #[test]
+    fn trip_stop_rt_propagates_upstream_delay_into_missing_intermediate_stop() {
+        use rtr_timetable::{StopEventRt, TripRt};
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop = |b: &mut TimetableBuilder, id: &str, name: &str, lat: f64, lon: f64| {
+            b.add_stop(RawStop {
+                feed,
+                id: StopId::new(id).unwrap(),
+                name: name.to_string(),
+                lat,
+                lon,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap()
+        };
+        let s0 = mk_stop(&mut b, "duisburg", "Duisburg Hbf", 51.43, 6.77);
+        let s1 = mk_stop(&mut b, "dus_air", "Düsseldorf Flughafen", 51.29, 6.77);
+        let s2 = mk_stop(&mut b, "dus_hbf", "Düsseldorf Hbf", 51.22, 6.79);
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("RE11").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "RE 11".into(),
+                long_name: "RE 11".into(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("re11_2tte").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
+            short_name: "RE11".into(),
+            headsign: String::new(),
+            block_id: None,
+            direction_id: Some(0),
+            stop_times: vec![
+                (
+                    s0,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(1_000),
+                        dep: SchedEpoch::from_utc(1_000),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(1_600),
+                        dep: SchedEpoch::from_utc(1_600),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(2_200),
+                        dep: SchedEpoch::from_utc(2_200),
+                        seq: 3,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let mut ov = RtOverlay::empty();
+        ov.trips.insert(
+            TripIdx(0),
+            TripRt {
+                state: RealtimeState::Delayed(2220),
+                trip_delay_sec: None,
+                stop_events: vec![
+                    StopEventRt {
+                        state: RealtimeState::Delayed(2220),
+                        arr_delay_sec: Some(2220),
+                        dep_delay_sec: Some(2220),
+                        uncertainty_sec: None,
+                        track_changed: false,
+                    },
+                    StopEventRt::NO_DATA,
+                    StopEventRt {
+                        state: RealtimeState::Delayed(2220),
+                        arr_delay_sec: Some(2220),
+                        dep_delay_sec: Some(2220),
+                        uncertainty_sec: None,
+                        track_changed: false,
+                    },
+                ],
+                ..TripRt::default()
+            },
+        );
+        let view = TimetableRtView::new(&tt, &ov);
+        let mid_rt = view.trip_stop_rt(0, 1);
+        assert_eq!(mid_rt.arr_delay_sec, Some(2220));
+        assert_eq!(mid_rt.dep_delay_sec, Some(2220));
+        assert_eq!(mid_rt.state, RealtimeState::Delayed(2220));
     }
 }

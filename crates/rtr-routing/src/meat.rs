@@ -419,8 +419,8 @@ fn rescore_candidate(
     let dep0_min = cand.dep_sched.get() as f64 / 60.0;
     let cand_arr_min = cand.arr_sched.get() as f64 / 60.0;
     let sched_dur_min = (cand_arr_min - dep0_min).max(0.0);
-    let miss_pen_tr = miss_penalty_min.max(15.0);
-    let miss_pen_cancel = miss_penalty_min.max(30.0);
+    let miss_pen_tr = miss_penalty_min.max(0.0);
+    let miss_pen_cancel = miss_penalty_min.max(0.0);
 
     let mut dur_samples = Vec::with_capacity(pairs * 2);
     let mut origin_cancels = 0usize;
@@ -752,11 +752,15 @@ pub fn score_candidates<F: ForecastSource>(
         candidates.into_par_iter().map(score_one).collect()
     };
 
-    let best_tradeoff_id = pick_best(&itineraries, |it| it.metrics.entropic_score_min);
+    let best_tradeoff_id = if req.deadline_min.is_some() {
+        pick_best_tradeoff_with_deadline(&itineraries)
+    } else {
+        pick_best(&itineraries, |it| it.metrics.entropic_score_min)
+    };
     let best_mean_id = pick_best(&itineraries, |it| it.metrics.expected_duration_min);
     let best_cvar90_id = pick_best(&itineraries, |it| it.metrics.cvar90_duration_min);
     let best_p90_id = pick_best(&itineraries, |it| it.metrics.p90_duration_min);
-    let best_reliable_id = pick_best(&itineraries, |it| it.metrics.prob_on_time_15m.map(|p| -p));
+    let best_reliable_id = pick_best_reliable(&itineraries);
 
     RouteResponse {
         origin: req.origin.to_string(),
@@ -790,6 +794,76 @@ fn pick_best<G: Fn(&ResilientItinerary) -> Option<f64>>(
                 .then_with(|| a.2.cmp(b.2))
         })
         .map(|(_, _, id)| id.to_string())
+}
+
+fn pick_best_tradeoff_with_deadline(itins: &[ResilientItinerary]) -> Option<String> {
+    let is_avail = |it: &ResilientItinerary| !it.legs.iter().any(|l| l.rt_state.is_unavailable());
+    itins
+        .iter()
+        .filter_map(|it| {
+            let ent = it.metrics.entropic_score_min?;
+            let p_dl = it
+                .metrics
+                .prob_arrive_by_deadline
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let dl_tier: u8 = if p_dl >= 0.5 {
+                0
+            } else if p_dl > 0.0 {
+                1
+            } else {
+                2
+            };
+            Some((!is_avail(it), dl_tier, ent, it.id.as_str()))
+        })
+        .min_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.3.cmp(b.3))
+        })
+        .map(|(_, _, _, id)| id.to_string())
+}
+
+fn pick_best_reliable(itins: &[ResilientItinerary]) -> Option<String> {
+    const RELIABLE_TIER_THRESHOLD: f64 = 0.99;
+    let is_avail = |it: &ResilientItinerary| !it.legs.iter().any(|l| l.rt_state.is_unavailable());
+    itins
+        .iter()
+        .filter_map(|it| {
+            let p = it.metrics.prob_on_time_15m.filter(|v| v.is_finite())?;
+            let dur = it
+                .metrics
+                .expected_duration_min
+                .filter(|v| v.is_finite())
+                .unwrap_or(it.scheduled_duration_min);
+            // Any trip at >= 99% on-time is treated as practically certain; prefer the
+            // fastest one instead of picking a 7h-31h itinerary for +0.1-0.2% MC noise.
+            let is_top_tier = p >= RELIABLE_TIER_THRESHOLD;
+            Some((
+                !is_avail(it),
+                !is_top_tier,
+                is_top_tier,
+                p,
+                dur,
+                it.id.as_str(),
+            ))
+        })
+        .min_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| {
+                    if a.2 {
+                        // Both >= 99%: pick fastest first, then higher p.
+                        a.4.total_cmp(&b.4).then_with(|| b.3.total_cmp(&a.3))
+                    } else {
+                        // Both < 99%: pick highest p first, then faster duration.
+                        b.3.total_cmp(&a.3).then_with(|| a.4.total_cmp(&b.4))
+                    }
+                })
+                .then_with(|| a.5.cmp(b.5))
+        })
+        .map(|(_, _, _, _, _, id)| id.to_string())
 }
 
 /// Executes an end-to-end routing query strictly on `view` + `forecast` + `req`.
@@ -1668,5 +1742,142 @@ mod tests {
         let it_early = &resp.itineraries[3];
         assert!(!it_early.has_delayed_earlier_catch());
         assert!((it_early.scheduled_duration_min - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn miss_penalty_zero_and_default_ten_have_no_hidden_floor() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "ICE 1");
+        let u2 = make_uid(&op, "ICE 2");
+        let leg1 = test_leg(&op, &u1, "a", "b", 0, 3600, None, 0, 0);
+        let leg2 = test_leg(&op, &u2, "b", "c", 3720, 7200, None, 300, 300); // guaranteed miss
+        let cand_miss = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(7200),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![leg1.run_key.clone(), leg2.run_key.clone()],
+            legs: vec![leg1, leg2],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let zero_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_src.insert(u1, 2, zero_fc.clone());
+        fc_src.insert(u2, 2, zero_fc);
+        let cfg = RoutingConfig {
+            mc_trials: 16,
+            ..RoutingConfig::default()
+        };
+        let mut req_zero = make_req();
+        req_zero.miss_penalty_min = Some(0.0);
+        let m0 = &score_candidates(
+            vec![cand_miss.clone()],
+            &fc_src,
+            &req_zero,
+            EpochSec::new(1000),
+            &cfg,
+        )
+        .itineraries[0]
+            .metrics;
+        assert!((m0.expected_duration_min.unwrap() - 120.0).abs() < 1e-6);
+
+        let mut req_ten = make_req();
+        req_ten.miss_penalty_min = Some(10.0);
+        let m10 = &score_candidates(
+            vec![cand_miss],
+            &fc_src,
+            &req_ten,
+            EpochSec::new(1000),
+            &cfg,
+        )
+        .itineraries[0]
+            .metrics;
+        assert!((m10.expected_duration_min.unwrap() - 130.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn best_tradeoff_prefers_deadline_feasible_and_best_reliable_prefers_fast_99pct() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let mk_itin = |tag: &str, dur_min: f64, ent: f64, p_ot15: f64, p_dl: f64| {
+            let u = make_uid(&op, tag);
+            let leg = test_leg(&op, &u, "a", "c", 0, (dur_min * 60.0) as i64, None, 0, 0);
+            ResilientItinerary {
+                id: tag.to_string(),
+                dep_sched: SchedEpoch::from_utc(0),
+                arr_sched: SchedEpoch::from_utc((dur_min * 60.0) as i64),
+                dep_rt: None,
+                arr_rt: None,
+                dep_min: 0,
+                arr_min: dur_min as i64,
+                scheduled_duration_min: dur_min,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: 0,
+                from_static_pass: false,
+                transit_keys: vec![leg.run_key.clone()],
+                legs: vec![],
+                metrics: ItineraryMetrics {
+                    has_forecast: true,
+                    expected_duration_min: Some(dur_min),
+                    entropic_score_min: Some(ent),
+                    prob_on_time_15m: Some(p_ot15),
+                    prob_arrive_by_deadline: Some(p_dl),
+                    ..ItineraryMetrics::default()
+                },
+                risk_upper_bound: 0,
+            }
+        };
+
+        let itins = vec![
+            mk_itin("miss_dl_fast", 251.0, 252.0, 0.999, 0.0),
+            mk_itin("meet_dl_slower", 275.0, 276.0, 1.0, 1.0),
+        ];
+        assert_eq!(
+            pick_best_tradeoff_with_deadline(&itins).as_deref(),
+            Some("meet_dl_slower")
+        );
+
+        let rel_itins = vec![
+            mk_itin("slow_31h_997", 1862.0, 1865.0, 0.997, 1.0),
+            mk_itin("fast_6h_994", 396.0, 399.0, 0.994, 1.0),
+            mk_itin("doomed_4h_000", 240.0, 300.0, 0.0, 0.0),
+        ];
+        assert_eq!(
+            pick_best_reliable(&rel_itins).as_deref(),
+            Some("fast_6h_994")
+        );
     }
 }

@@ -4254,6 +4254,38 @@ fn deduplicate_canceled_candidates<F: ForecastSource>(
     out
 }
 
+fn is_temporally_valid_candidate(cand: &CandidateItinerary) -> bool {
+    if cand.legs.is_empty() {
+        return false;
+    }
+    let first_eff_dep = cand
+        .legs
+        .first()
+        .map_or(0, CandidateTransitLeg::eff_dep_sec);
+    let last_eff_arr = cand.legs.last().map_or(0, CandidateTransitLeg::eff_arr_sec);
+    if last_eff_arr < first_eff_dep {
+        return false;
+    }
+    let mut prev: Option<&CandidateTransitLeg> = None;
+    for leg in &cand.legs {
+        if leg.eff_arr_sec() < leg.eff_dep_sec() {
+            return false;
+        }
+        if let Some(p) = prev {
+            // Even schedule-only fallback warnings must be schedule-ordered;
+            // RT-pass candidates additionally must never have `prev.eff_arr > next.eff_dep`.
+            if p.sched_arr.get() > leg.sched_dep.get() {
+                return false;
+            }
+            if !cand.from_static_pass && p.eff_arr_sec() > leg.eff_dep_sec() {
+                return false;
+            }
+        }
+        prev = Some(leg);
+    }
+    true
+}
+
 /// Runs full K-sweep + RT + static-fallback stochastic-safe RAPTOR discovery.
 pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
     view: &T,
@@ -4625,6 +4657,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     for raw in best_raw.into_values() {
         if let Some(cand) =
             materialize_raw_candidate(view, &raw, &dest_access_map, req.walk_pace, &mut meta_cache)
+            && is_temporally_valid_candidate(&cand)
         {
             all_candidates.push(cand);
         }
@@ -4639,7 +4672,11 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     let re_deduped =
         deduplicate_display_candidates(view, forecast, deduplicate_candidates(collapsed));
     let shortcut_pruned = prune_redundant_shortcuts(re_deduped, req.walk_pace);
-    Ok(deduplicate_canceled_candidates(forecast, shortcut_pruned))
+    let temporally_valid: Vec<CandidateItinerary> = shortcut_pruned
+        .into_iter()
+        .filter(is_temporally_valid_candidate)
+        .collect();
+    Ok(deduplicate_canceled_candidates(forecast, temporally_valid))
 }
 
 #[cfg(test)]
@@ -7879,5 +7916,75 @@ mod tests {
         assert_eq!(collapsed[0].legs.len(), 2);
         assert_eq!(collapsed[0].legs[0].rt_state, RealtimeState::Delayed(120));
         assert_eq!(collapsed[0].legs[1].rt_state, RealtimeState::Delayed(180));
+    }
+
+    #[test]
+    fn temporally_valid_candidate_rejects_backward_arrivals_and_transfers() {
+        let mk_leg = |line: &str, dep: i64, arr: i64, rt_dep: Option<i64>, rt_arr: Option<i64>| {
+            let base = mk_cand(line, false, dep, arr, rt_arr, 10_000);
+            let key = base.transit_keys[0].clone();
+            CandidateTransitLeg {
+                trip_idx: 0,
+                line_name: line.to_string(),
+                service_class: "ICE".to_string(),
+                is_long_distance: true,
+                board_stop_idx: 0,
+                alight_stop_idx: 1,
+                board_stop: StopId::new("a").unwrap(),
+                alight_stop: StopId::new("b").unwrap(),
+                board_stop_name: "A".to_string(),
+                alight_stop_name: "B".to_string(),
+                board_seq: 1,
+                alight_seq: 2,
+                sched_dep: SchedEpoch::from_utc(dep),
+                sched_arr: SchedEpoch::from_utc(arr),
+                rt_dep: rt_dep.map(RtEpoch::from_utc),
+                rt_arr: rt_arr.map(RtEpoch::from_utc),
+                dep_delay_sec: None,
+                arr_delay_sec: None,
+                rt_state: RealtimeState::NoData,
+                track_changed: false,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                is_user_override: false,
+                default_transfer_walk_before_sec: 0,
+                run_key: key,
+            }
+        };
+
+        let mut valid = mk_cand("ICE 1", false, 1_000, 2_000, Some(2_100), 10_000);
+        valid.legs = vec![mk_leg("ICE 1", 1_000, 2_000, None, Some(2_100))];
+        assert!(is_temporally_valid_candidate(&valid));
+
+        // Single leg arriving before departure (eff_arr < eff_dep).
+        valid.legs[0].rt_dep = Some(RtEpoch::from_utc(2_500));
+        valid.legs[0].rt_arr = Some(RtEpoch::from_utc(2_000));
+        assert!(!is_temporally_valid_candidate(&valid));
+
+        // Multi-leg RT-pass transfer where prev_leg.eff_arr > next_leg.eff_dep (Oberhausen->DUS repro).
+        let mut backward_transfer = mk_cand("RE 5", false, 1_000, 2_400, Some(2_400), 10_000);
+        backward_transfer.legs = vec![
+            mk_leg("RE 5", 1_000, 2_000, None, Some(2_500)),
+            mk_leg("ICE 10", 2_100, 2_800, Some(1_800), Some(2_800)),
+        ];
+        assert!(!is_temporally_valid_candidate(&backward_transfer));
+
+        // Overall itinerary arriving before first leg departs (even on static pass).
+        let mut backward_overall = mk_cand("RE 5", true, 1_000, 2_400, Some(900), 10_000);
+        backward_overall.legs = vec![
+            mk_leg("RE 5", 1_000, 1_500, Some(2_000), Some(2_200)),
+            mk_leg("ICE 10", 1_600, 1_900, Some(1_600), Some(1_900)),
+        ];
+        assert!(!is_temporally_valid_candidate(&backward_overall));
+
+        // Schedule-feasible static-pass fallback where live delay breaks the transfer
+        // stays visible (so UI warns the traveler) as long as overall arrival >= departure.
+        let mut static_warn = mk_cand("RE 5", true, 1_000, 3_000, Some(3_000), 10_000);
+        static_warn.legs = vec![
+            mk_leg("RE 5", 1_000, 2_000, None, Some(2_700)),
+            mk_leg("ICE 10", 2_200, 3_000, None, Some(3_000)),
+        ];
+        assert!(is_temporally_valid_candidate(&static_warn));
     }
 }
