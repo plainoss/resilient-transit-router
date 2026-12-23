@@ -13,6 +13,7 @@ import {
   connectionOkColor,
   deadlineBannerState,
   detailVerdict,
+  displayLegEstArrDelay,
   extractApiErrorMessage,
   fmtTime,
   hasUnabsorbedChronicTrain,
@@ -24,6 +25,7 @@ import {
   liveBadgeState,
   matchesStationFilter,
   okToneClass,
+  simulatedLegDelayMin,
   topFallbackOf,
   transferRiskAssessment,
 } from '../src/utils.ts';
@@ -819,4 +821,38 @@ test('buildCascadeScenarios aligns direct single-leg Plan A expArrMin with hero 
   const scens = buildCascadeScenarios(it);
   assert.equal(scens[0].id, 'A');
   assert.equal(scens[0].expArrMin, 812);
+});
+
+test('displayLegEstArrDelay floors simulated what-if delay without touching real forecasts', () => {
+  const simLeg = makeLeg({
+    trip_id: '1404w',
+    live_dep_delay_min: 15,
+    live_arr_delay_min: 15,
+    live_delay_min: 15,
+    expected_arr_delay_min: 1.85675,
+  });
+  // From simOverrides
+  const d1 = simulatedLegDelayMin(simLeg, { '1404w': { delayMin: 15, canceled: false } }, []);
+  assert.equal(d1, 15);
+  assert.equal(displayLegEstArrDelay(simLeg, { simDelayMin: d1 }), 15);
+
+  // From live.simulated_trip_ids fallback
+  const d2 = simulatedLegDelayMin(simLeg, {}, ['1404w']);
+  assert.equal(d2, 15);
+  assert.equal(displayLegEstArrDelay(simLeg, { simDelayMin: d2 }), 15);
+
+  // Real non-simulated leg stays completely untouched
+  assert.equal(simulatedLegDelayMin(simLeg, {}, []), null);
+  assert.equal(displayLegEstArrDelay(simLeg, { simDelayMin: null }), 2);
+
+  // Single-leg direct hero alignment still preserved
+  const directLeg = makeLeg({ arr_min: 806, expected_arr_delay_min: 6.98375 });
+  assert.equal(
+    displayLegEstArrDelay(directLeg, {
+      simDelayMin: null,
+      isSingleDirectNoDb: true,
+      heroExpectedArrMin: 812.3366,
+    }),
+    6
+  );
 });

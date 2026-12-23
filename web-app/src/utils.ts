@@ -626,6 +626,47 @@ export function legEstArrDelay(lg: LegInfo): number {
   return Math.max(0, Math.round(lg.expected_arr_delay_min || 0));
 }
 
+export function simulatedLegDelayMin(
+  lg: Pick<LegInfo, 'trip_id' | 'live_canceled' | 'live_arr_delay_min' | 'live_delay_min'>,
+  simOverrides?: Record<string, { delayMin: number; canceled: boolean }>,
+  simulatedTripIds?: string[]
+): number | null {
+  if (lg.live_canceled) return null;
+  const ov = simOverrides?.[lg.trip_id];
+  if (ov) {
+    return ov.canceled ? null : ov.delayMin;
+  }
+  if (simulatedTripIds?.includes(lg.trip_id)) {
+    const dbArr = lg.live_arr_delay_min ?? lg.live_delay_min;
+    return dbArr != null && Number.isFinite(dbArr) ? Math.round(dbArr) : null;
+  }
+  return null;
+}
+
+/**
+ * Display-ready estimated arrival delay for a leg: preserves real (non-simulated) forecasts,
+ * floors simulated trips at their active what-if delay so Est never contradicts simulated DB time,
+ * and keeps single-leg direct itineraries aligned with the hero's MC expected arrival.
+ */
+export function displayLegEstArrDelay(
+  lg: LegInfo,
+  opts?: {
+    simDelayMin?: number | null;
+    isSingleDirectNoDb?: boolean;
+    heroExpectedArrMin?: number | null;
+  }
+): number {
+  if (lg.live_canceled) return 0;
+  const base =
+    opts?.isSingleDirectNoDb && opts?.heroExpectedArrMin != null
+      ? Math.max(0, Math.round(opts.heroExpectedArrMin - lg.arr_min))
+      : legEstArrDelay(lg);
+  if (opts?.simDelayMin != null && Number.isFinite(opts.simDelayMin) && opts.simDelayMin > 0) {
+    return Math.max(base, Math.round(opts.simDelayMin));
+  }
+  return base;
+}
+
 export function legEstDepMin(lg: LegInfo): number {
   return lg.dep_min + legEstDepDelay(lg);
 }

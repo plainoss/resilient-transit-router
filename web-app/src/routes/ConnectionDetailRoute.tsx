@@ -26,6 +26,7 @@ import {
   connectionOkColor,
   deadlineBannerState,
   detailVerdict,
+  displayLegEstArrDelay,
   fmtDelta,
   fmtDur,
   fmtFeedFreshness,
@@ -36,7 +37,6 @@ import {
   ledgerColumnLabels,
   legDbArrDelay,
   legDbDepDelay,
-  legEstArrDelay,
   legEstDepDelay,
   legTrackChanged,
   okToneClass,
@@ -44,6 +44,7 @@ import {
   pct1,
   productColors,
   shortHubName,
+  simulatedLegDelayMin,
   targetProb,
   todayLocalISO,
   transferRiskAssessment,
@@ -788,16 +789,18 @@ export function ConnectionDetailRoute() {
                       const prod = productColors(classifyTransitProduct(lg.route_short, lg.train_cat));
                       const dbDepD = legDbDepDelay(lg);
                       const dbArrD = legDbArrDelay(lg);
-                      const depEstD = legEstDepDelay(lg);
-                      // For a single-leg direct itinerary without live DB arrival, align leg Est with the hero's MC expected arrival.
-                      const arrEstD =
-                        it.transfers === 0 &&
-                        it.legs.length === 1 &&
-                        !lg.live_canceled &&
-                        dbArrD == null &&
-                        it.metrics?.expected_arr_min != null
-                          ? Math.max(0, Math.round(it.metrics.expected_arr_min - lg.arr_min))
-                          : legEstArrDelay(lg);
+                      const simDelayMin = simulatedLegDelayMin(lg, simOverrides, live?.simulated_trip_ids);
+                      const depEstD =
+                        simDelayMin != null && simDelayMin > 0
+                          ? Math.max(legEstDepDelay(lg), Math.round(simDelayMin))
+                          : legEstDepDelay(lg);
+                      // Align Est with active what-if simulated delay and keep single-leg direct aligned with hero MC mean.
+                      const arrEstD = displayLegEstArrDelay(lg, {
+                        simDelayMin,
+                        isSingleDirectNoDb:
+                          it.transfers === 0 && it.legs.length === 1 && !lg.live_canceled && dbArrD == null,
+                        heroExpectedArrMin: it.metrics?.expected_arr_min,
+                      });
                       const trackChg = legTrackChanged(lg);
                       const schedDur = Math.max(1, lg.arr_min - lg.dep_min);
                       const interCount = lg.intermediate_stops_count;
