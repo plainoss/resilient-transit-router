@@ -1,5 +1,6 @@
 # Raw downloads & derived artifacts
 data/raw/
+data/raw_delfi/
 data/live/
 data/processed/*.json
 data/processed/*.parquet
