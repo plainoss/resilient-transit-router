@@ -248,13 +248,22 @@ fn refresh_http_blocking(
     let overlay =
         decode_gtfs_rt_into_overlay(&frame.bytes, feed_id, now, &tt, &mut health, generation)
             .map_err(|e| e.to_string())?;
+    if let Some(today) = rtr_serve::berlin_date(now) {
+        health.reset_daily_counters_if_new_day(&today.format("%Y-%m-%d").to_string());
+    }
     health.update_from_overlay(&tt, &overlay, now);
     let changed = prev_hash.as_deref() != Some(frame.sha256_hex.as_str());
-    let entity_count = overlay.feed_meta.iter().map(|m| m.entity_count).sum();
-    let matched_trips = overlay.feed_meta.iter().map(|m| m.matched_trips).sum();
+    let entity_count: u64 = overlay.feed_meta.iter().map(|m| m.entity_count).sum();
+    let matched_trips: u64 = overlay.feed_meta.iter().map(|m| m.matched_trips).sum();
     if !state.world.publish_overlay(epoch, overlay, health) {
         return Err("discarded: timetable reloaded during decode".to_string());
     }
+    let unmatched_ratio = if entity_count > 0 {
+        Some(entity_count.saturating_sub(matched_trips) as f64 / entity_count as f64)
+    } else {
+        None
+    };
+    state.world.set_rt_unmatched_ratio(unmatched_ratio);
     if changed {
         if let Some(obs) = observer {
             obs.on_frame_changed(&state.config.rt_feed_id, &frame.bytes, now);
@@ -790,5 +799,149 @@ mod tests {
         audit_task.abort();
         let _ = audit_task.await;
         let _ = std::fs::remove_file(&etag_path);
+    }
+
+    fn encode_empty_feed_pb(ts: u64) -> Vec<u8> {
+        let mut header = Vec::new();
+        pb_str(1, "2.0", &mut header);
+        pb_uint64(3, ts, &mut header);
+
+        let mut msg = Vec::new();
+        pb_bytes(1, &header, &mut msg);
+        msg
+    }
+
+    #[tokio::test]
+    async fn http_rt_resets_daily_counters_at_berlin_midnight_and_updates_unmatched_ratio() {
+        let day1_ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 22)
+            .unwrap()
+            .and_hms_opt(22, 55, 0) // 23:55 CET (Europe/Berlin)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let same_berlin_day_ts = day1_ts + 4 * 60; // 23:59 CET
+        let next_berlin_day_ts = day1_ts + 6 * 60; // 00:01 CET on 2026-12-23 (still 23:01 UTC Dec 22)
+        let next_berlin_day_matched_ts = next_berlin_day_ts + 60;
+        let next_berlin_day_empty_ts = next_berlin_day_ts + 120;
+
+        let pb_matched_delayed = encode_trip_delay_pb("T1", "20261222", day1_ts as u64, 180);
+        let pb_unmatched_same_day =
+            encode_trip_delay_pb("UNKNOWN_1", "20261222", same_berlin_day_ts as u64, 120);
+        let pb_unmatched_next_day =
+            encode_trip_delay_pb("UNKNOWN_2", "20261223", next_berlin_day_ts as u64, 120);
+        let pb_matched_ontime =
+            encode_trip_delay_pb("T1", "20261222", next_berlin_day_matched_ts as u64, 0);
+        let pb_empty = encode_empty_feed_pb(next_berlin_day_empty_ts as u64);
+
+        let (url, _recorded, server) = spawn_scripted_server(vec![
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![],
+                body: pb_matched_delayed,
+            },
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![],
+                body: pb_unmatched_same_day,
+            },
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![],
+                body: pb_unmatched_next_day,
+            },
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![],
+                body: pb_matched_ontime,
+            },
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![],
+                body: pb_empty,
+            },
+        ]);
+
+        let clock = Arc::new(TestClock::new(day1_ts));
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let (audit, audit_task) = AuditBus::spawn(32, Arc::clone(&clock_dyn), None);
+        let config = ServeConfig {
+            require_rt: true,
+            allow_no_forecast: true,
+            ..ServeConfig::default()
+        };
+        let state = AppState::new(config, clock_dyn, audit, None).unwrap();
+        state
+            .world
+            .install_timetable(Arc::new(synthetic_timetable()));
+        let mut feed_cfg = HttpFeedConfig::new(&url, DEFAULT_USER_AGENT);
+        feed_cfg.max_retries = 0;
+        let source = Arc::new(HttpRtSource::with_config("gtfs_rt", feed_cfg, None).unwrap());
+
+        assert_eq!(state.world.rt_unmatched_ratio(), None);
+
+        // 1. 2026-12-22 23:55 CET: matched delayed trip initializes day key and ratio 0.0
+        refresh_http_once(&state, &source, None)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let health = state.world.health();
+            assert_eq!(health.service_day_key(), Some("2026-12-22"));
+            assert_eq!(health.cumulative_delayed_today(), 1);
+        }
+        assert_eq!(state.world.rt_unmatched_ratio(), Some(0.0));
+
+        // 2. 2026-12-22 23:59 CET: unmatched trip retains daily count, updates ratio to 1.0
+        clock.set(same_berlin_day_ts);
+        refresh_http_once(&state, &source, None)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let health = state.world.health();
+            assert_eq!(health.service_day_key(), Some("2026-12-22"));
+            assert_eq!(health.cumulative_delayed_today(), 1);
+        }
+        assert_eq!(state.world.rt_unmatched_ratio(), Some(1.0));
+
+        // 3. 2026-12-23 00:01 CET (still 2026-12-22 UTC): daily counter resets
+        clock.set(next_berlin_day_ts);
+        refresh_http_once(&state, &source, None)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let health = state.world.health();
+            assert_eq!(health.service_day_key(), Some("2026-12-23"));
+            assert_eq!(health.cumulative_delayed_today(), 0);
+        }
+        assert_eq!(state.world.rt_unmatched_ratio(), Some(1.0));
+
+        // 4. 2026-12-23 00:02 CET: matched on-time trip keeps count 0 and sets ratio 0.0
+        clock.set(next_berlin_day_matched_ts);
+        refresh_http_once(&state, &source, None)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let health = state.world.health();
+            assert_eq!(health.service_day_key(), Some("2026-12-23"));
+            assert_eq!(health.cumulative_delayed_today(), 0);
+        }
+        assert_eq!(state.world.rt_unmatched_ratio(), Some(0.0));
+
+        // 5. 2026-12-23 00:03 CET: empty feed sets ratio to None
+        clock.set(next_berlin_day_empty_ts);
+        refresh_http_once(&state, &source, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.world.rt_unmatched_ratio(), None);
+
+        drop(source);
+        server.join().unwrap();
+        drop(state);
+        audit_task.abort();
+        let _ = audit_task.await;
     }
 }
