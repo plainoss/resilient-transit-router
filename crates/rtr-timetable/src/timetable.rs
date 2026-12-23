@@ -327,6 +327,9 @@ impl Timetable {
         let Some(r) = self.route(route) else {
             return (&[], &[]);
         };
+        if k >= r.n_trips {
+            return (r.stops.as_slice(), &[]);
+        }
         let n = r.stops.len();
         let start = r.st_offset.saturating_add((k as usize).saturating_mul(n));
         let times = self
