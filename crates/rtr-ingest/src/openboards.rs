@@ -1113,14 +1113,17 @@ impl OpenBoardsClient {
         }
         self.metrics.circuit_open.store(false, Ordering::Relaxed);
 
+        let is_split_subrequest = transport_types.is_some();
         let truncated_types = response.truncated_transport_types(direction);
         if !truncated_types.is_empty() {
             self.metrics
                 .truncations_total
                 .fetch_add(1, Ordering::Relaxed);
-            eprintln!(
-                "WARN openboards: truncation detected (evas={evas:?}, direction={direction:?}, types={truncated_types:?})"
-            );
+            if let Some(level) = classify_truncation_log(&truncated_types, is_split_subrequest) {
+                eprintln!(
+                    "{level} openboards: truncation detected (evas={evas:?}, direction={direction:?}, split={is_split_subrequest}, types={truncated_types:?})"
+                );
+            }
         }
 
         Ok(GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
@@ -1410,6 +1413,29 @@ fn maybe_gunzip(
         }
     }
     Ok(out)
+}
+
+/// Classifies log severity for OpenBoards 50-entry transport-type truncation.
+///
+/// Expected `CITY_TRAIN` saturation on major S-Bahn hubs (e.g. `8011162`
+/// Berlin Ostbahnhof) logs once at `INFO` on the initial unsplit request and
+/// stays quiet on capped adaptive split sub-requests, while unexpected
+/// non-`CITY_TRAIN` saturation logs `WARN` on the initial request.
+fn classify_truncation_log(
+    truncated_types: &[String],
+    is_split_subrequest: bool,
+) -> Option<&'static str> {
+    if truncated_types.is_empty() {
+        return None;
+    }
+    let has_non_city = truncated_types.iter().any(|t| t != "CITY_TRAIN");
+    if is_split_subrequest {
+        if has_non_city { Some("INFO") } else { None }
+    } else if has_non_city {
+        Some("WARN")
+    } else {
+        Some("INFO")
+    }
 }
 
 // --- Normalization, dedup, canonical hashing, and RtOverlay decoding ---------
@@ -3571,5 +3597,23 @@ mod tests {
             "must not issue split retries when headroom <= 2"
         );
         assert_eq!(recorded2.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn truncation_log_classifies_expected_city_train_splits_quietly() {
+        assert_eq!(classify_truncation_log(&[], false), None);
+        assert_eq!(classify_truncation_log(&[], true), None);
+
+        let city = vec!["CITY_TRAIN".to_string()];
+        assert_eq!(classify_truncation_log(&city, false), Some("INFO"));
+        assert_eq!(classify_truncation_log(&city, true), None);
+
+        let hs = vec!["HIGH_SPEED_TRAIN".to_string()];
+        assert_eq!(classify_truncation_log(&hs, false), Some("WARN"));
+        assert_eq!(classify_truncation_log(&hs, true), Some("INFO"));
+
+        let mixed = vec!["CITY_TRAIN".to_string(), "REGIONAL_TRAIN".to_string()];
+        assert_eq!(classify_truncation_log(&mixed, false), Some("WARN"));
+        assert_eq!(classify_truncation_log(&mixed, true), Some("INFO"));
     }
 }

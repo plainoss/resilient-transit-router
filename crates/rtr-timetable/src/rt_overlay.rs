@@ -986,12 +986,36 @@ fn merge_trip_rt(
                 if !chosen.is_unavailable()
                     && !primary_ev.is_unavailable()
                     && primary_ev.state != RealtimeState::NoData
-                    && !primary_is_stale
                 {
-                    chosen.arr_delay_sec = chosen.arr_delay_sec.or(primary_ev.arr_delay_sec);
-                    chosen.dep_delay_sec = chosen.dep_delay_sec.or(primary_ev.dep_delay_sec);
-                    chosen.uncertainty_sec = chosen.uncertainty_sec.or(primary_ev.uncertainty_sec);
-                    chosen.track_changed |= primary_ev.track_changed;
+                    if !primary_is_stale {
+                        chosen.arr_delay_sec = chosen.arr_delay_sec.or(primary_ev.arr_delay_sec);
+                        chosen.dep_delay_sec = chosen.dep_delay_sec.or(primary_ev.dep_delay_sec);
+                        chosen.uncertainty_sec =
+                            chosen.uncertainty_sec.or(primary_ev.uncertainty_sec);
+                        chosen.track_changed |= primary_ev.track_changed;
+                    } else if !chosen.track_changed && primary_ev.track_changed {
+                        // A fresher base without platform telemetry (e.g. gtfs.de,
+                        // which has no track_override at `pos`) or reporting the
+                        // exact same platform label (e.g. SIRI without
+                        // platformSchedule) must not wipe out primary's
+                        // track_changed flag.
+                        let pos_u32 = pos as u32;
+                        let base_track = base_rt
+                            .track_overrides
+                            .iter()
+                            .find(|(p, _)| *p == pos_u32)
+                            .map(|(_, s)| s.trim())
+                            .filter(|s| !s.is_empty());
+                        let primary_track = primary_rt
+                            .track_overrides
+                            .iter()
+                            .find(|(p, _)| *p == pos_u32)
+                            .map(|(_, s)| s.trim())
+                            .filter(|s| !s.is_empty());
+                        if base_track.is_none() || base_track == primary_track {
+                            chosen.track_changed = true;
+                        }
+                    }
                 }
                 chosen
             }
@@ -1077,6 +1101,9 @@ fn merge_trip_rt(
 ///        `base` is preserved against a non-unavailable `primary`.
 ///    - Platform-change-only (`TrackChanged` with no delays) events preserve
 ///      existing active stop delays while setting `track_changed = true`.
+///      A fresher `base` that lacks a track override at a stop (e.g. `gtfs.de`)
+///      or reports the same platform label does not erase `primary`'s
+///      `track_changed = true`; a fresher conflicting track override wins.
 /// 2. **Track overrides:** merged by stop position (`u32`); `primary` wins per
 ///    position for non-empty labels; output is sorted by stop position.
 /// 3. **`added_trips`:** preserves both overlays, deduplicating by
@@ -2059,5 +2086,88 @@ mod tests {
             merged_sched.stop_event(tidx, 3).state,
             RealtimeState::Scheduled
         );
+    }
+
+    #[test]
+    fn merge_preserves_primary_track_changed_when_base_is_newer_without_conflicting_track() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        // Fresher gtfs.de-like base (no platform overrides, track_changed=false).
+        let mut base = RtOverlay::empty();
+        base.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(240),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(240), Some(240)),
+                    StopEventRt::from_delays(Some(180), Some(180)),
+                    StopEventRt::from_delays(Some(120), Some(120)),
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(2000)),
+                track_overrides: vec![(1, "5".to_string()), (2, "17".to_string())],
+            },
+        );
+
+        // Slightly older OpenBoards primary (poll every 75-240s vs gtfs.de 15s):
+        // - stop 0: base has NO track_override -> track_changed=true MUST survive.
+        // - stop 1: base has SAME track "5" (e.g. SIRI without platformSchedule) -> MUST survive.
+        // - stop 2: base has CONFLICTING newer track "17" vs stale "5" -> MUST NOT leak.
+        let mut primary = RtOverlay::empty();
+        primary.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(180),
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::TrackChanged,
+                        track_changed: true,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: Some(120),
+                        dep_delay_sec: Some(120),
+                        state: RealtimeState::Delayed(120),
+                        track_changed: true,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: Some(90),
+                        dep_delay_sec: Some(90),
+                        state: RealtimeState::Delayed(90),
+                        track_changed: true,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1900)),
+                track_overrides: vec![
+                    (0, "5".to_string()),
+                    (1, "5".to_string()),
+                    (2, "5".to_string()),
+                ],
+            },
+        );
+
+        let merged = merge_rt_overlays(&tt, &base, &primary, 10);
+        // Stop 0: base's fresher delay kept, live track "5" kept, track_changed preserved!
+        assert_eq!(merged.dep_delay_sec(tidx, 0), Some(240));
+        assert_eq!(merged.live_track_at(tidx, 0), Some("5"));
+        assert!(merged.stop_event(tidx, 0).track_changed);
+
+        // Stop 1: same live track "5" -> track_changed preserved!
+        assert_eq!(merged.dep_delay_sec(tidx, 1), Some(180));
+        assert_eq!(merged.live_track_at(tidx, 1), Some("5"));
+        assert!(merged.stop_event(tidx, 1).track_changed);
+
+        // Stop 2: newer conflicting base track "17" -> stale track_changed NOT leaked.
+        assert_eq!(merged.dep_delay_sec(tidx, 2), Some(120));
+        assert_eq!(merged.live_track_at(tidx, 2), Some("17"));
+        assert!(!merged.stop_event(tidx, 2).track_changed);
     }
 }
