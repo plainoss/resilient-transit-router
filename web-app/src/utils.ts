@@ -4,6 +4,7 @@ import type {
   ArrivalPeak,
   FallbackOption,
   LegInfo,
+  LiveOverlay,
   PlannerSearch,
   ResilientItinerary,
   RouteApiResponse,
@@ -400,11 +401,19 @@ export function itinEffDur(it: ResilientItinerary): number {
   return it.effective_duration_min ?? it.scheduled_duration_min;
 }
 
+export function isItineraryCanceled(it: {
+  is_canceled?: boolean;
+  legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
+}): boolean {
+  if (it.is_canceled) return true;
+  return Boolean((it.legs || []).some((l) => l.live_canceled || l.is_canceled));
+}
+
 export function canceledTimeFlags(it: {
   is_canceled?: boolean;
   legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
 }): { strikeDep: boolean; strikeArr: boolean } {
-  if (!it.is_canceled) {
+  if (!isItineraryCanceled(it)) {
     return { strikeDep: false, strikeArr: false };
   }
   const legs = it.legs || [];
@@ -414,15 +423,172 @@ export function canceledTimeFlags(it: {
 }
 
 export function compareItinerariesByTime(
-  a: Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'>,
-  b: Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'>
+  a: Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'> & {
+    legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
+  },
+  b: Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'> & {
+    legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
+  }
 ): number {
   return (
     a.dep_min - b.dep_min ||
-    (a.is_canceled ? 1 : 0) - (b.is_canceled ? 1 : 0) ||
+    (isItineraryCanceled(a) ? 1 : 0) - (isItineraryCanceled(b) ? 1 : 0) ||
     a.scheduled_arr_min - b.scheduled_arr_min ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   );
+}
+
+export function compareItinerariesByBest<
+  T extends Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'> & {
+    legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
+  }
+>(
+  a: T,
+  b: T,
+  opts: {
+    isPast: (it: T) => boolean;
+    isLate?: (it: T) => boolean;
+    arrivalDominatedBy: { has(id: string): boolean };
+    winScore: (it: T) => number;
+  }
+): number {
+  // Canceled itineraries (including leg-canceled) must ALWAYS sit strictly after all viable options.
+  const aCancel = isItineraryCanceled(a) ? 1 : 0;
+  const bCancel = isItineraryCanceled(b) ? 1 : 0;
+  if (aCancel !== bCancel) return aCancel - bCancel;
+  if (opts.isLate) {
+    const aLate = opts.isLate(a) ? 1 : 0;
+    const bLate = opts.isLate(b) ? 1 : 0;
+    if (aLate !== bLate) return aLate - bLate;
+  }
+  const aPast = opts.isPast(a) ? 1 : 0;
+  const bPast = opts.isPast(b) ? 1 : 0;
+  if (aPast !== bPast) return aPast - bPast;
+  const domDiff = (opts.arrivalDominatedBy.has(a.id) ? 1 : 0) - (opts.arrivalDominatedBy.has(b.id) ? 1 : 0);
+  if (domDiff !== 0) return domDiff;
+  const scoreDiff = opts.winScore(a) - opts.winScore(b);
+  if (scoreDiff !== 0) return scoreDiff;
+  return (
+    a.dep_min - b.dep_min ||
+    a.scheduled_arr_min - b.scheduled_arr_min ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
+}
+
+export type DeadlineBannerKind = 'none' | 'ok' | 'no_forecast' | 'impossible';
+
+export function deadlineBannerState(
+  deadlineMin: number | null | undefined,
+  itins: Array<
+    Pick<ResilientItinerary, 'is_canceled' | 'effective_arr_min' | 'scheduled_arr_min'> & {
+      legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
+      metrics?: { prob_arrive_by_deadline?: number | null } | null;
+    }
+  >
+): { kind: DeadlineBannerKind; cutoffMin: number | null } {
+  if (deadlineMin == null) return { kind: 'none', cutoffMin: null };
+  if (!itins.length) return { kind: 'ok', cutoffMin: deadlineMin };
+  const withProb = itins.filter((x) => x.metrics?.prob_arrive_by_deadline != null);
+  if (withProb.length === 0) {
+    // Missing forecasts across the whole window: never claim impossibility; keep the deadline divider.
+    return { kind: 'no_forecast', cutoffMin: deadlineMin };
+  }
+  if (withProb.every((x) => (x.metrics!.prob_arrive_by_deadline ?? 0) < 0.05)) {
+    const hasUnforecastedOnTime = itins.some(
+      (x) =>
+        x.metrics?.prob_arrive_by_deadline == null &&
+        !isItineraryCanceled(x) &&
+        (x.effective_arr_min ?? x.scheduled_arr_min) <= deadlineMin
+    );
+    if (hasUnforecastedOnTime) {
+      return { kind: 'no_forecast', cutoffMin: deadlineMin };
+    }
+    return { kind: 'impossible', cutoffMin: null };
+  }
+  return { kind: 'ok', cutoffMin: deadlineMin };
+}
+
+export type LiveBadgeKind = 'sim' | 'stale' | 'live' | 'forecast_only' | 'scheduled' | 'offline';
+
+export interface LiveBadgeState {
+  kind: LiveBadgeKind;
+  fullLabel: string;
+  shortLabel: string;
+  popoverSummary: string;
+  isStale: boolean;
+}
+
+export function liveBadgeState(input: {
+  live: LiveOverlay | null;
+  routeDate?: string | null;
+  searchDate?: string | null;
+  hasForecast?: boolean;
+  sims: number;
+  nowMs: number;
+  todayISO: string;
+  ageTxt?: string;
+  sourceLabel?: string;
+}): LiveBadgeState {
+  const { live, routeDate, searchDate, hasForecast, sims, nowMs, todayISO, ageTxt = '', sourceLabel = '' } = input;
+  const matched = live?.matched_trips || 0;
+  const delayed = live?.delayed_trips || 0;
+  const stale = matched > 0 && sims === 0 && isFeedStale(live?.feed_timestamp, nowMs, 120);
+  const targetDate = live?.date_str || routeDate || searchDate || todayISO;
+  const isFutureDate = Boolean(targetDate && targetDate > todayISO);
+  const isNoneSource = !live?.last_refresh_source || live.last_refresh_source === 'none';
+
+  if (sims > 0) {
+    return {
+      kind: 'sim',
+      fullLabel: `Sim (${sims})`,
+      shortLabel: `Sim ${sims}`,
+      popoverSummary: `${matched.toLocaleString()} trips · ${delayed.toLocaleString()} delayed${ageTxt ? ` · ${ageTxt}` : ''}${sourceLabel ? ` · ${sourceLabel}` : ''}`,
+      isStale: false,
+    };
+  }
+  if (stale) {
+    return {
+      kind: 'stale',
+      fullLabel: `Stale · ${ageTxt || 'check feed'}`,
+      shortLabel: 'Stale',
+      popoverSummary: `Stale feed · ${matched.toLocaleString()} trips · ${delayed.toLocaleString()} delayed${ageTxt ? ` · ${ageTxt}` : ''}${sourceLabel ? ` · ${sourceLabel}` : ''}`,
+      isStale: true,
+    };
+  }
+  if (matched > 0) {
+    return {
+      kind: 'live',
+      fullLabel: `${delayed.toLocaleString()} delayed`,
+      shortLabel: 'Live',
+      popoverSummary: `${matched.toLocaleString()} trips · ${delayed.toLocaleString()} delayed${ageTxt ? ` · ${ageTxt}` : ''}${sourceLabel ? ` · ${sourceLabel}` : ''}`,
+      isStale: false,
+    };
+  }
+  if (isFutureDate && isNoneSource) {
+    if (hasForecast) {
+      return {
+        kind: 'forecast_only',
+        fullLabel: 'Forecast only',
+        shortLabel: 'Forecast',
+        popoverSummary: `Forecasts available for ${targetDate} · live DB feeds only cover today.`,
+        isStale: false,
+      };
+    }
+    return {
+      kind: 'scheduled',
+      fullLabel: 'Scheduled',
+      shortLabel: 'Scheduled',
+      popoverSummary: `Scheduled timetable for ${targetDate} · live DB feeds only cover today.`,
+      isStale: false,
+    };
+  }
+  return {
+    kind: 'offline',
+    fullLabel: 'Offline',
+    shortLabel: 'Offline',
+    popoverSummary: `${matched.toLocaleString()} trips · ${delayed.toLocaleString()} delayed${ageTxt ? ` · ${ageTxt}` : ''}${sourceLabel ? ` · ${sourceLabel}` : ''}`,
+    isStale: false,
+  };
 }
 
 export type DelayTone = 'good' | 'mid' | 'bad';
@@ -589,6 +755,12 @@ export function hasUnabsorbedChronicTrain(it: ResilientItinerary): boolean {
 export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode, idx: number) {
   const leg = it.legs?.[idx];
   const nextLeg = it.legs?.[idx + 1];
+  if (nextLeg?.live_canceled) {
+    return { level: 'bad' as const, reason: 'Canceled onward train' };
+  }
+  if (leg?.live_canceled) {
+    return { level: 'bad' as const, reason: 'Canceled incoming train' };
+  }
   const cp = tn.catch_prob;
   const fb0 = tn.fallbacks?.[0];
   // One definition everywhere: the next catchable train after a missed transfer, measured by
@@ -721,7 +893,7 @@ export function computeWindowRanking(
   wActive: boolean,
   isPastFn?: (it: ResilientItinerary) => boolean
 ) {
-  const active = shown.filter((x) => !x.is_canceled && !(isPastFn && isPastFn(x)));
+  const active = shown.filter((x) => !isItineraryCanceled(x) && !(isPastFn && isPastFn(x)));
   if (!active.length) {
     return {
       winScore: () => 0,
@@ -865,7 +1037,11 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
     (it.legs?.[0]?.p_cancel != null &&
       it.forecast_status !== 'beyond_horizon' &&
       it.forecast_status !== 'completed');
-  const probNoMiss = it.transfers === 0 ? 1.0 : it.metrics?.prob_no_missed_transfer;
+  const probNoMiss = !hasItinForecast
+    ? null
+    : it.transfers === 0
+    ? (it.metrics?.prob_no_missed_transfer ?? 1.0)
+    : it.metrics?.prob_no_missed_transfer;
   const fmtScenarioProb = (jp: number, known: boolean) =>
     !known ? '—' : jp > 0 && jp < 0.005 ? '<1%' : pct(jp);
   const scens: CascadeScenario[] = [

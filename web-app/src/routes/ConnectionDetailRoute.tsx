@@ -24,6 +24,7 @@ import {
   canceledTimeFlags,
   classifyTransitProduct,
   connectionOkColor,
+  deadlineBannerState,
   fmtDelta,
   fmtDur,
   fmtFeedFreshness,
@@ -252,6 +253,10 @@ export function ConnectionDetailRoute() {
     navigate({ to: '/', search: () => search, resetScroll: false });
   }, [navigate, search]);
 
+  const handleViewAlternatives = useCallback(() => {
+    navigate({ to: '/', search: () => ({ ...search, sim: undefined }), resetScroll: false });
+  }, [navigate, search]);
+
   useEffect(() => {
     if (restoreRafRef.current != null) {
       cancelAnimationFrame(restoreRafRef.current);
@@ -358,8 +363,8 @@ export function ConnectionDetailRoute() {
 
   const dlMode = routeData?.deadline_min != null;
   const dlStr = dlMode && routeData?.deadline_min != null ? fmtTime(routeData.deadline_min) : '';
-  const dlImpossible =
-    dlMode && (routeData?.itineraries || []).every((x) => (x.metrics.prob_arrive_by_deadline ?? 0) < 0.05);
+  const dlState = deadlineBannerState(routeData?.deadline_min ?? null, routeData?.itineraries || []);
+  const dlImpossible = dlState.kind === 'impossible';
 
   const simCount = Math.max(live?.simulated_trip_ids?.length || 0, Object.keys(simOverrides).length);
   const hasSim = simCount > 0;
@@ -373,7 +378,7 @@ export function ConnectionDetailRoute() {
   const verdict = !it || !routeData
     ? null
     : it.is_canceled
-    ? { cls: 'badge-bad', kind: 'warn' as const, text: 'Canceled' }
+    ? null
     : dlImpossible
     ? { cls: 'badge-mid', kind: 'warn' as const, text: `Cannot arrive by ${dlStr}` }
     : it.id === routeData.best_tradeoff_id
@@ -586,8 +591,12 @@ export function ConnectionDetailRoute() {
                       Reset custom walks
                     </button>
                   )}
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={handleCloseToPlanner}>
-                    {hasSim ? 'See replacement connections' : 'Back to connections'}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={hasSim ? handleViewAlternatives : handleCloseToPlanner}
+                  >
+                    {hasSim ? 'View alternatives' : 'Back to connections'}
                   </button>
                 </div>
               </div>
@@ -595,17 +604,30 @@ export function ConnectionDetailRoute() {
               <div className="u-drawer u-drawer-modal" data-drawer={it.id}>
                 {/* ZONE 1: Hero Summary Card */}
                 <section className="detail-hero" aria-label="Connection summary">
-                  {it.is_canceled && (
-                    <div className="status-banner status-banner-bad" style={{ marginBottom: '0.5rem' }}>
-                      <IconWarning size={16} />
-                      <span>
-                        <strong>Canceled</strong> ·{' '}
-                        {it.legs.some((lg) => simOverrides[lg.trip_id]?.canceled)
-                          ? 'Canceled in your what-if simulation.'
-                          : it.canceled_reason || 'This connection does not run as scheduled.'}
-                      </span>
-                    </div>
-                  )}
+                  {it.is_canceled && (() => {
+                    const isSimCanceled = it.legs.some((lg) => simOverrides[lg.trip_id]?.canceled);
+                    return (
+                      <div className="status-banner status-banner-bad" style={{ marginBottom: '0.5rem' }}>
+                        <IconWarning size={16} />
+                        <span>
+                          <strong>Canceled</strong> ·{' '}
+                          {isSimCanceled
+                            ? 'Canceled in your what-if simulation.'
+                            : it.canceled_reason || 'This connection does not run as scheduled.'}
+                        </span>
+                        {isSimCanceled && (
+                          <button
+                            type="button"
+                            className="btn btn-tonal btn-sm"
+                            style={{ marginLeft: 'auto', flexShrink: 0 }}
+                            onClick={handleViewAlternatives}
+                          >
+                            View alternatives
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {verdict && (
                     <div className="hero-eyebrow">
                       <span className={`badge ${verdict.cls}`}>
@@ -656,24 +678,22 @@ export function ConnectionDetailRoute() {
                       </strong>
                       <div className="hero-plan-dur">
                         {!it.is_canceled &&
-                        it.metrics?.expected_arr_min != null &&
                         (itinEstDepMin(it) !== it.dep_min ||
-                          Math.round(it.metrics.expected_arr_min) !== it.scheduled_arr_min)
+                          (it.metrics?.expected_arr_min != null &&
+                            Math.round(it.metrics.expected_arr_min) !== it.scheduled_arr_min))
                           ? `sched ${fmtTime(it.dep_min)}–${fmtTime(it.scheduled_arr_min)} · ${fmtDur(
                               it.scheduled_duration_min ?? itinEffDur(it)
                             )} plan`
                           : `${fmtDur(it.scheduled_duration_min ?? itinEffDur(it))} plan`}
                       </div>
                     </div>
-                    {!verdict && (
+                    {!verdict && !it.is_canceled && (
                       <div className="hero-eyebrow">
-                        {!it.is_canceled && it.has_delayed_earlier_catch && (
+                        {it.has_delayed_earlier_catch && (
                           <span className="badge badge-mid">Late catch</span>
                         )}
                         <span id="detail-modal-ok" className={`hero-ok-pill ${okTone}`}>
-                          {it.is_canceled
-                            ? 'Canceled'
-                            : it.transfers === 0
+                          {it.transfers === 0
                             ? 'Direct train'
                             : it.metrics?.prob_no_missed_transfer != null
                             ? `${pct(it.metrics.prob_no_missed_transfer)} on plan`
@@ -1113,9 +1133,12 @@ export function ConnectionDetailRoute() {
                             // planning margin next to the announced one so both agree with the %.
                             const modelPuf =
                               tn.credited_buffer_min != null ? tn.credited_buffer_min - tn.min_transfer_min : null;
-                            const marginLabel = `${fmtMargin(puf)} ${
-                              tn.is_delayed_earlier_catch ? 'live margin' : 'buffer'
-                            }${modelPuf != null && modelPuf < puf ? ` (model plans ${fmtMargin(modelPuf)})` : ''}`;
+                            const hasCanceledLeg = Boolean(nextLg?.live_canceled || lg.live_canceled);
+                            const marginLabel = hasCanceledLeg
+                              ? ''
+                              : `${fmtMargin(puf)} ${
+                                  tn.is_delayed_earlier_catch ? 'live margin' : 'buffer'
+                                }${modelPuf != null && modelPuf < puf ? ` (model plans ${fmtMargin(modelPuf)})` : ''}`;
                             const walkPct =
                               effBuf <= 0
                                 ? 100
@@ -1190,9 +1213,19 @@ export function ConnectionDetailRoute() {
                                           type="button"
                                           className={`itin-catch-pill ${trTone} itin-catch-btn`}
                                           onClick={selectTransfer}
-                                          aria-label={`Select ${hubShort} transfer risk (${tn.catch_prob != null ? `${pct(tn.catch_prob)} catch` : fcLabel.short})`}
+                                          aria-label={`Select ${hubShort} transfer risk (${
+                                            hasCanceledLeg
+                                              ? risk?.reason || 'Canceled'
+                                              : tn.catch_prob != null
+                                              ? `${pct(tn.catch_prob)} catch`
+                                              : fcLabel.short
+                                          })`}
                                         >
-                                          {tn.catch_prob != null ? `${pct(tn.catch_prob)} catch` : fcLabel.short}
+                                          {hasCanceledLeg
+                                            ? 'Unavailable'
+                                            : tn.catch_prob != null
+                                            ? `${pct(tn.catch_prob)} catch`
+                                            : fcLabel.short}
                                         </button>
                                     </div>
                                     <button
@@ -1200,12 +1233,14 @@ export function ConnectionDetailRoute() {
                                       className="itin-tr-bar-btn"
                                       data-tr-idx={li}
                                       aria-pressed={li === selectedTransferIdx}
-                                      aria-label={`Inspect ${hubShort} transfer risk: ${effBuf}m transfer, ${marginLabel}`}
+                                      aria-label={`Inspect ${hubShort} transfer risk: ${
+                                        hasCanceledLeg ? risk?.reason || 'Canceled' : `${effBuf}m transfer, ${marginLabel}`
+                                      }`}
                                       onClick={selectTransfer}
                                     >
                                       <div className="itin-tr-split-bar" aria-hidden="true">
                                         <span className="itin-tr-bar-walk" style={{ width: `${walkPct}%` }} />
-                                        {marginPct > 0 && (
+                                        {!hasCanceledLeg && marginPct > 0 && (
                                           <span
                                             className={`itin-tr-bar-margin is-${
                                               risk?.level === 'bad'
@@ -1219,17 +1254,25 @@ export function ConnectionDetailRoute() {
                                         )}
                                       </div>
                                       <div className="itin-tr-sub muted">
-                                        <span style={puf < 0 ? { color: trClr, fontWeight: 600 } : undefined}>
-                                          {marginLabel}
-                                        </span>
-                                        {barNote ? (
-                                          <span style={{ color: barNote.color, fontWeight: barNote.bold ? 600 : 500 }}>
-                                            {' · '}
-                                            {barNote.text}
+                                        {hasCanceledLeg ? (
+                                          <span style={{ color: trClr, fontWeight: 600 }}>
+                                            {barNote?.text || 'Canceled onward train'}
                                           </span>
-                                        ) : tn.walk_note ? (
-                                          <span> · {tn.walk_note}</span>
-                                        ) : null}
+                                        ) : (
+                                          <>
+                                            <span style={puf < 0 ? { color: trClr, fontWeight: 600 } : undefined}>
+                                              {marginLabel}
+                                            </span>
+                                            {barNote ? (
+                                              <span style={{ color: barNote.color, fontWeight: barNote.bold ? 600 : 500 }}>
+                                                {' · '}
+                                                {barNote.text}
+                                              </span>
+                                            ) : tn.walk_note ? (
+                                              <span> · {tn.walk_note}</span>
+                                            ) : null}
+                                          </>
+                                        )}
                                       </div>
                                     </button>
                                   </div>

@@ -5,16 +5,20 @@ import {
   buildCascadeScenarios,
   canceledTimeFlags,
   classifyTransitProduct,
+  compareItinerariesByBest,
   compareItinerariesByTime,
   computeTimeRangeLabel,
   computeTimelineTicks,
   computeWindowRanking,
   connectionOkColor,
+  deadlineBannerState,
   extractApiErrorMessage,
   fmtTime,
   hasUnabsorbedChronicTrain,
+  isItineraryCanceled,
   isItineraryPast,
   legResidualOverrun,
+  liveBadgeState,
   matchesStationFilter,
   okToneClass,
   transferRiskAssessment,
@@ -446,4 +450,225 @@ test('buildCascadeScenarios hides fake 0% / rare C0 odds on direct beyond_horizo
   assert.ok(c0);
   assert.equal(c0.prob, '—');
   assert.equal(c0.isRare, false);
+});
+
+test('buildCascadeScenarios renders Plan A as — (not 100%) on direct beyond_horizon train', () => {
+  const it = makeItinerary({
+    transfers: 0,
+    forecast_status: 'beyond_horizon',
+    legs: [makeLeg({ route_short: 'ICE 43', p_cancel: 0 })],
+    transfer_nodes: [],
+    origin_cancel_fallbacks: [
+      {
+        trigger_label: 'If cancelled',
+        next_trip_id: 'fb_ocf',
+        next_route_short: 'ICE 78',
+        next_dep_min: 1037,
+        wait_added_min: 17,
+        scheduled_final_arr_min: 1280,
+        expected_final_arr_min: 1280,
+        expected_added_delay_min: 17,
+        later_than_plan_min: 17,
+        trigger_prob: 0,
+        joint_prob: 0,
+        min_trigger_delay_min: 0,
+        max_trigger_delay_min: 0,
+        catch_prob: 1,
+        expected_trigger_arr_min: 1020,
+        missed_route_short: 'ICE 43',
+        missed_dep_min: 1020,
+        fallback_legs: [
+          {
+            trip_id: 'fb_ocf',
+            from_id: 's1',
+            to_id: 's2',
+            route_short: 'ICE 78',
+            from_name: 'Köln Hbf',
+            to_name: 'Hamburg Hbf',
+            dep_min: 1037,
+            arr_min: 1280,
+          },
+        ],
+      },
+    ],
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: false,
+      prob_no_missed_transfer: null,
+    },
+  });
+  const scens = buildCascadeScenarios(it);
+  assert.equal(scens[0].id, 'A');
+  assert.equal(scens[0].prob, '—');
+  assert.equal(scens[1].id, 'C0');
+  assert.equal(scens[1].prob, '—');
+});
+
+test('compareItinerariesByBest always places canceled and leg-canceled itineraries strictly after viable', () => {
+  const canceledFlag = makeItinerary({
+    id: 'it_canceled_flag',
+    dep_min: 1315,
+    scheduled_arr_min: 1500,
+    is_canceled: true,
+    score: 10,
+  });
+  const canceledLeg = makeItinerary({
+    id: 'it_canceled_leg',
+    dep_min: 1320,
+    scheduled_arr_min: 1500,
+    is_canceled: false,
+    legs: [makeLeg({ live_canceled: false }), makeLeg({ trip_id: 't2', live_canceled: true })],
+    score: 15,
+  });
+  const viableGood = makeItinerary({
+    id: 'it_viable_good',
+    dep_min: 1363,
+    scheduled_arr_min: 1573,
+    is_canceled: false,
+    score: 210,
+  });
+  const viableDominated = makeItinerary({
+    id: 'it_viable_dom',
+    dep_min: 1400,
+    scheduled_arr_min: 1680,
+    is_canceled: false,
+    score: 280,
+  });
+  assert.equal(isItineraryCanceled(canceledFlag), true);
+  assert.equal(isItineraryCanceled(canceledLeg), true);
+  assert.equal(isItineraryCanceled(viableGood), false);
+
+  const dominated = new Set(['it_viable_dom']);
+  const scores = new Map([
+    ['it_canceled_flag', 10],
+    ['it_canceled_leg', 15],
+    ['it_viable_good', 210],
+    ['it_viable_dom', 280],
+  ]);
+  const sorted = [canceledFlag, viableDominated, canceledLeg, viableGood].sort((a, b) =>
+    compareItinerariesByBest(a, b, {
+      isPast: () => false,
+      isLate: (x) => x.id === 'it_viable_dom',
+      arrivalDominatedBy: dominated,
+      winScore: (x) => scores.get(x.id) ?? 999,
+    })
+  );
+  assert.deepEqual(
+    sorted.map((x) => x.id),
+    ['it_viable_good', 'it_viable_dom', 'it_canceled_flag', 'it_canceled_leg']
+  );
+
+  // computeWindowRanking also excludes leg-canceled rows
+  const rank = computeWindowRanking([canceledLeg, viableGood], true);
+  assert.equal(rank.bestInWinId, 'it_viable_good');
+});
+
+test('deadlineBannerState returns no_forecast when prob_arrive_by_deadline is null across all rows', () => {
+  const rowOnTime = makeItinerary({
+    id: 'it_ontime',
+    scheduled_arr_min: 600,
+    metrics: { ...makeItinerary().metrics, has_forecast: false, prob_arrive_by_deadline: null },
+  });
+  const rowLate = makeItinerary({
+    id: 'it_late',
+    scheduled_arr_min: 780,
+    metrics: { ...makeItinerary().metrics, has_forecast: false, prob_arrive_by_deadline: null },
+  });
+  assert.deepEqual(deadlineBannerState(750, [rowOnTime, rowLate]), {
+    kind: 'no_forecast',
+    cutoffMin: 750,
+  });
+
+  const rowUnlikely = makeItinerary({
+    id: 'it_unlikely',
+    scheduled_arr_min: 780,
+    metrics: { ...makeItinerary().metrics, has_forecast: true, prob_arrive_by_deadline: 0.01 },
+  });
+  assert.deepEqual(deadlineBannerState(750, [rowUnlikely]), {
+    kind: 'impossible',
+    cutoffMin: null,
+  });
+
+  const rowPossible = makeItinerary({
+    id: 'it_ok',
+    scheduled_arr_min: 690,
+    metrics: { ...makeItinerary().metrics, has_forecast: true, prob_arrive_by_deadline: 0.85 },
+  });
+  assert.deepEqual(deadlineBannerState(750, [rowPossible, rowUnlikely]), {
+    kind: 'ok',
+    cutoffMin: 750,
+  });
+});
+
+test('liveBadgeState shows Scheduled / Forecast only on future dates instead of Offline', () => {
+  const futureNone = {
+    date_str: '2026-12-24',
+    feed_timestamp: 0,
+    total_entities: 0,
+    matched_trips: 0,
+    delayed_trips: 0,
+    canceled_trips: 0,
+    last_refresh_source: 'none',
+    simulated_trip_ids: [],
+  };
+  const nowMs = Date.UTC(2026, 11, 23, 21, 0, 0);
+
+  const sched = liveBadgeState({
+    live: futureNone,
+    routeDate: '2026-12-24',
+    hasForecast: false,
+    sims: 0,
+    nowMs,
+    todayISO: '2026-12-23',
+  });
+  assert.equal(sched.kind, 'scheduled');
+  assert.equal(sched.fullLabel, 'Scheduled');
+
+  const fcOnly = liveBadgeState({
+    live: futureNone,
+    routeDate: '2026-12-24',
+    hasForecast: true,
+    sims: 0,
+    nowMs,
+    todayISO: '2026-12-23',
+  });
+  assert.equal(fcOnly.kind, 'forecast_only');
+  assert.equal(fcOnly.fullLabel, 'Forecast only');
+
+  const todayOutage = liveBadgeState({
+    live: { ...futureNone, date_str: '2026-12-23' },
+    routeDate: '2026-12-23',
+    hasForecast: false,
+    sims: 0,
+    nowMs,
+    todayISO: '2026-12-23',
+  });
+  assert.equal(todayOutage.kind, 'offline');
+  assert.equal(todayOutage.fullLabel, 'Offline');
+
+  const liveOk = liveBadgeState({
+    live: {
+      ...futureNone,
+      date_str: '2026-12-23',
+      matched_trips: 1200,
+      delayed_trips: 34,
+      feed_timestamp: Math.floor(nowMs / 1000) - 20,
+      last_refresh_source: 'live:openboards',
+    },
+    sims: 0,
+    nowMs,
+    todayISO: '2026-12-23',
+  });
+  assert.equal(liveOk.kind, 'live');
+  assert.equal(liveOk.fullLabel, '34 delayed');
+});
+
+test('transferRiskAssessment labels canceled onward train cleanly instead of likely miss', () => {
+  const leg0 = makeLeg({ live_canceled: false });
+  const leg1 = makeLeg({ trip_id: 't2', live_canceled: true });
+  const tn0 = makeTransfer({ scheduled_buffer_min: 209, effective_buffer_min: 209, min_transfer_min: 7, catch_prob: 0 });
+  const it = makeItinerary({ is_canceled: true, legs: [leg0, leg1], transfer_nodes: [tn0] });
+  const risk = transferRiskAssessment(it, tn0, 0);
+  assert.equal(risk.level, 'bad');
+  assert.equal(risk.reason, 'Canceled onward train');
 });

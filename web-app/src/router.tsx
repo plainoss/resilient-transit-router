@@ -14,7 +14,7 @@ import { HotspotsPage } from './routes/HotspotsPage';
 import { PlannerPage } from './routes/PlannerPage';
 import { TripTrajectoryRoute } from './routes/TripTrajectoryRoute';
 import type { PlannerSearch, SortMode, StylePreset, TicketMode, TimeMode, WalkPace } from './types';
-import { DEFAULT_FROM, DEFAULT_TO, isFeedStale } from './utils';
+import { DEFAULT_FROM, DEFAULT_TO, liveBadgeState, todayLocalISO } from './utils';
 
 function formatFeedAge(feedTs?: number, nowMs: number = Date.now()): string {
   if (!feedTs) return '';
@@ -40,7 +40,7 @@ function formatFeedSource(src?: string): string {
 }
 
 function RootLayout() {
-  const { live, refreshRt, clearSim, simOverrides, activeSearch } = useRouteData();
+  const { live, routeData, refreshRt, clearSim, simOverrides, activeSearch } = useRouteData();
   const [rtOpen, setRtOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -55,10 +55,37 @@ function RootLayout() {
   }, []);
 
   const sims = Math.max(live?.simulated_trip_ids?.length || 0, Object.keys(simOverrides).length);
-  const matched = live?.matched_trips || 0;
-  const delayed = live?.delayed_trips || 0;
   const ageTxt = formatFeedAge(live?.feed_timestamp, nowMs);
-  const stale = matched > 0 && sims === 0 && isFeedStale(live?.feed_timestamp, nowMs, 120);
+  const hasForecast = Boolean(
+    routeData?.itineraries?.some(
+      (it) => it.metrics?.has_forecast === true || it.forecast_status === 'full'
+    )
+  );
+  const sourceLabel =
+    live?.last_refresh_source && live.last_refresh_source !== 'none'
+      ? formatFeedSource(live.last_refresh_source)
+      : '';
+  const liveBadge = liveBadgeState({
+    live,
+    routeDate: routeData?.date,
+    searchDate: activeSearch?.date,
+    hasForecast,
+    sims,
+    nowMs,
+    todayISO: todayLocalISO(),
+    ageTxt,
+    sourceLabel,
+  });
+  const livePillClass =
+    liveBadge.kind === 'sim'
+      ? 'live-sim'
+      : liveBadge.kind === 'stale'
+      ? 'live-stale'
+      : liveBadge.kind === 'live'
+      ? 'live-ok'
+      : liveBadge.kind === 'scheduled' || liveBadge.kind === 'forecast_only'
+      ? 'live-scheduled'
+      : '';
 
   useEffect(() => {
     if (!rtOpen) return;
@@ -117,32 +144,19 @@ function RootLayout() {
             <button
               type="button"
               id="live-badge"
-              className={`live-pill md-assist-chip ${sims > 0 ? 'live-sim' : stale ? 'live-stale' : matched > 0 ? 'live-ok' : ''}`}
+              className={`live-pill md-assist-chip ${livePillClass}`}
               aria-expanded={rtOpen}
               onClick={() => setRtOpen((v) => !v)}
             >
               <span className="live-dot" aria-hidden="true" />
-              <span className="live-label-full">
-                {sims > 0
-                  ? `Sim (${sims})`
-                  : stale
-                  ? `Stale · ${ageTxt || 'check feed'}`
-                  : matched > 0
-                  ? `${delayed.toLocaleString()} delayed`
-                  : 'Offline'}
-              </span>
-              <span className="live-label-short">
-                {sims > 0 ? `Sim ${sims}` : stale ? 'Stale' : matched > 0 ? 'Live' : 'Offline'}
-              </span>
+              <span className="live-label-full">{liveBadge.fullLabel}</span>
+              <span className="live-label-short">{liveBadge.shortLabel}</span>
             </button>
 
             {rtOpen && (
               <div className="live-popover" role="dialog" aria-label="Real-time feed status">
-                <div className={stale ? 'live-stale-note' : 'muted'}>
-                  {stale ? 'Stale feed · ' : ''}
-                  {matched.toLocaleString()} trips · {delayed.toLocaleString()} delayed
-                  {ageTxt ? ` · ${ageTxt}` : ''}
-                  {live?.last_refresh_source ? ` · ${formatFeedSource(live.last_refresh_source)}` : ''}
+                <div className={liveBadge.isStale ? 'live-stale-note' : 'muted'}>
+                  {liveBadge.popoverSummary}
                 </div>
                 <div className="live-popover-actions">
                   <button
@@ -219,7 +233,7 @@ function validatePlannerSearch(raw: Record<string, unknown>): PlannerSearch {
       ? 'relaxed3'
       : undefined;
 
-  const transfersRaw = num('transfers');
+  const transfersRaw = num('transfers') ?? num('max_transfers');
   const transfers =
     transfersRaw != null && Number.isInteger(transfersRaw) && transfersRaw >= 0 && transfersRaw <= 8
       ? transfersRaw

@@ -18,18 +18,21 @@ import type { PlannerSearch, SortMode } from '../types';
 import {
   addDaysISO,
   canceledTimeFlags,
+  compareItinerariesByBest,
   compareItinerariesByTime,
   computeTimeRangeLabel,
   computeTimelineTicks,
   computeWindowRanking,
   connectionOkColor,
   currentLocalMin,
+  deadlineBannerState,
   deduplicateItineraries,
   delayTone,
   fmtDayLabel,
   fmtDur,
   fmtShortTime,
   fmtTime,
+  isItineraryCanceled,
   isItineraryPast,
   itinEffArr,
   itinEffDep,
@@ -90,6 +93,7 @@ export function PlannerPage() {
         if (next.timeMode === 'dep') delete next.timeMode;
         if (next.mode === 'flex') delete next.mode;
         if (next.transfers == null) delete next.transfers;
+        delete (next as Record<string, unknown>).max_transfers;
         if (next.walk === 0) delete next.walk;
         if (next.pace === 'normal') delete next.pace;
         if (next.sort === 'time') delete next.sort;
@@ -117,8 +121,8 @@ export function PlannerPage() {
     [routeData?.itineraries]
   );
   const dlMode = routeData?.deadline_min != null;
-  const dlImpossible =
-    dlMode && allItins.length > 0 && allItins.every((x) => (x.metrics.prob_arrive_by_deadline ?? 0) < 0.05);
+  const dlState = deadlineBannerState(routeData?.deadline_min ?? null, allItins);
+  const dlImpossible = dlState.kind === 'impossible';
 
   // DB-style Fastest Connections pruning (with Resilient Backup exemption)
   const fastestOnly = search.fastest !== false;
@@ -208,26 +212,27 @@ export function PlannerPage() {
     ? computeWindowRanking(shown, true, isPastRow)
     : { winScore: () => 0, arrivalDominatedBy: new Map(), bestInWinId: null };
 
-  const dlCutoffMin = dlMode && !dlImpossible && routeData?.deadline_min != null ? routeData.deadline_min : null;
+  const dlCutoffMin = dlState.cutoffMin;
   const isPastDeadline = (it: (typeof shown)[number]) =>
-    dlCutoffMin != null && !it.is_canceled && itinEffArr(it) > dlCutoffMin;
+    dlCutoffMin != null && !isItineraryCanceled(it) && itinEffArr(it) > dlCutoffMin;
 
   const ordered = [...shown].sort((a, b) => {
-    if (dlCutoffMin != null) {
-      const aLate = isPastDeadline(a) ? 1 : 0;
-      const bLate = isPastDeadline(b) ? 1 : 0;
-      if (aLate !== bLate) return aLate - bLate;
-    }
     if (sortMode === 'time') {
+      if (dlCutoffMin != null) {
+        const aLate = isPastDeadline(a) ? 1 : 0;
+        const bLate = isPastDeadline(b) ? 1 : 0;
+        if (aLate !== bLate) return aLate - bLate;
+      }
       // Chronological with a deterministic tie-break, so rows already on screen never swap places
       // when more rows are merged in, keeping viable rows ahead of canceled ones at equal dep_min.
       return compareItinerariesByTime(a, b);
     }
-    const aPast = isPastRow(a) ? 1 : 0;
-    const bPast = isPastRow(b) ? 1 : 0;
-    if (aPast !== bPast) return aPast - bPast;
-    const domDiff = (arrivalDominatedBy.has(a.id) ? 1 : 0) - (arrivalDominatedBy.has(b.id) ? 1 : 0);
-    return domDiff || winScore(a) - winScore(b) || a.dep_min - b.dep_min;
+    return compareItinerariesByBest(a, b, {
+      isPast: isPastRow,
+      isLate: dlCutoffMin != null ? isPastDeadline : undefined,
+      arrivalDominatedBy,
+      winScore,
+    });
   });
 
   const vbW = compact ? (phoneCompact ? 344 : 520) : 680;
@@ -512,6 +517,13 @@ export function PlannerPage() {
         )}
       </div>
 
+      {dlState.kind === 'no_forecast' && routeData?.deadline_min != null && (
+        <div id="status-banner" className="status-banner">
+          Forecast unavailable for this window — showing scheduled arrivals relative to{' '}
+          {fmtTime(routeData.deadline_min)}.
+        </div>
+      )}
+
       {dlImpossible && routeData?.deadline_min != null && (
         <div id="status-banner" className="status-banner">
           No departure can reliably arrive at {routeData.dest_name} by {fmtTime(routeData.deadline_min)} — showing
@@ -699,7 +711,7 @@ export function PlannerPage() {
           )}
 
           {ordered.map((r, rowIdx) => {
-            const isCanceled = Boolean(r.is_canceled);
+            const isCanceled = isItineraryCanceled(r);
             const isPast = isPastRow(r);
             const afterDeadline = isPastDeadline(r);
             const showDeadlineDivider =

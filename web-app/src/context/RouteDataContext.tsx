@@ -372,7 +372,9 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       .then((h: HealthResponse | null) => {
         if (h) {
           setHealth(h);
-          setLive(h.live ?? null);
+          if (!routeDataRef.current) {
+            setLive(h.live ?? null);
+          }
         }
       })
       .catch(() => {});
