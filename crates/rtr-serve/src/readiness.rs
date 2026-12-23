@@ -172,15 +172,15 @@ pub fn assess_for_snapshot(
         None => (0, None, 0, 0),
     };
 
-    let merge_mode = state.config.merge_mode();
-    let openboards_enabled = state.config.rt_openboards_enabled || world.rt_openboards_enabled();
+    let merge_mode = world.rt_merge_mode();
+    let openboards_enabled = world.rt_openboards_enabled();
     let openboards_feed_id = world.rt_openboards_feed_id();
     let effective_ob_feed_id = if openboards_feed_id.is_empty() {
         state.config.rt_openboards_feed_id.clone()
     } else {
         openboards_feed_id
     };
-    let siri_configured = state.config.rt_siri_url.is_some() || world.rt_siri_configured();
+    let siri_configured = world.rt_siri_configured();
     let siri_feed_id = world.rt_siri_feed_id();
     let multi_feed_mode = openboards_enabled || siri_configured;
     let rt_sources = world.rt_sources_snapshot();
