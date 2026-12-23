@@ -54,6 +54,18 @@ pub struct RaptorConfig {
     /// Optional exact departure-group preservation: if true, avoids letting an
     /// earlier arrival prune a distinct later departure when `risk_slack_sec > 0`.
     pub retain_direct_and_one_transfer: bool,
+    /// Adaptive transfer-round stopping once at least one destination arrival is
+    /// found at `first_hit` transfers.
+    ///
+    /// - `None`: always expand up to `req.max_transfers`.
+    /// - `Some(0)`: strictly stop after the `first_hit` transfer round finishes.
+    /// - `Some(extra)` (`extra >= 1`, default `Some(1)`): tapers extra rounds by
+    ///   transfer depth so direct ODs still explore 1- and 2-transfer alternatives
+    ///   while deep regional queries avoid wasteful 4+ transfer expansions:
+    ///   - `first_hit == 0` -> `first_hit + extra.max(2)` (default `2`)
+    ///   - `first_hit == 1..=2` -> `first_hit + extra` (default `2` / `3`)
+    ///   - `first_hit >= 3` -> `first_hit` (`0` extra rounds)
+    pub adaptive_extra_rounds: Option<u8>,
 }
 
 impl Default for RaptorConfig {
@@ -66,6 +78,7 @@ impl Default for RaptorConfig {
             enable_corridor_pruning: true,
             corridor_config: CorridorConfig::default(),
             retain_direct_and_one_transfer: true,
+            adaptive_extra_rounds: Some(1),
         }
     }
 }
@@ -1491,6 +1504,515 @@ fn run_round_1<T: TimetableView, F: ForecastSource>(
     }
 }
 
+#[inline]
+fn min_dest_transfers(nodes: &[FastLabel], dest_labels: &[u32]) -> Option<u8> {
+    dest_labels
+        .iter()
+        .filter_map(|&idx| nodes.get(idx as usize).map(|l| l.transfers))
+        .min()
+}
+
+/// Computes the effective maximum transfer count allowed once at least one
+/// destination arrival has been found at `first_hit` transfers.
+#[inline]
+fn adaptive_transfer_cap(
+    first_hit: u8,
+    adaptive_extra_rounds: Option<u8>,
+    max_transfers: u8,
+) -> u8 {
+    let Some(extra) = adaptive_extra_rounds else {
+        return max_transfers;
+    };
+    let cap = if extra == 0 {
+        first_hit
+    } else {
+        let effective_extra = match first_hit {
+            0 => extra.max(2),
+            1..=2 => extra,
+            _ => 0,
+        };
+        first_hit.saturating_add(effective_extra)
+    };
+    cap.min(max_transfers)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SeedLabel {
+    prev: u32,
+    trip: u32,
+    board_cluster: u32,
+    stop_cluster: u32,
+}
+
+#[inline]
+fn seed_visited_trip(seed_nodes: &[SeedLabel], mut idx: u32, trip: u32) -> bool {
+    while idx != NO_PARENT {
+        let Some(node) = seed_nodes.get(idx as usize) else {
+            break;
+        };
+        if node.trip == trip {
+            return true;
+        }
+        idx = node.prev;
+    }
+    false
+}
+
+#[inline]
+fn seed_visited_cluster(
+    seed_nodes: &[SeedLabel],
+    origin_cluster: u32,
+    board_cluster: u32,
+    mut idx: u32,
+    target_cluster: u32,
+) -> bool {
+    if target_cluster == NO_CLUSTER {
+        return false;
+    }
+    if target_cluster == origin_cluster || target_cluster == board_cluster {
+        return true;
+    }
+    while idx != NO_PARENT {
+        let Some(node) = seed_nodes.get(idx as usize) else {
+            break;
+        };
+        if node.stop_cluster == target_cluster || node.board_cluster == target_cluster {
+            return true;
+        }
+        idx = node.prev;
+    }
+    false
+}
+
+#[inline]
+fn seed_visited_ancestor_cluster(
+    seed_nodes: &[SeedLabel],
+    origin_cluster: u32,
+    cur_cluster: u32,
+    mut idx: u32,
+    target_cluster: u32,
+) -> bool {
+    if target_cluster == NO_CLUSTER || target_cluster == cur_cluster {
+        return false;
+    }
+    if target_cluster == origin_cluster {
+        return true;
+    }
+    let Some(first) = seed_nodes.get(idx as usize) else {
+        return false;
+    };
+    if first.board_cluster == target_cluster {
+        return true;
+    }
+    idx = first.prev;
+    while idx != NO_PARENT {
+        let Some(node) = seed_nodes.get(idx as usize) else {
+            break;
+        };
+        if node.stop_cluster == target_cluster || node.board_cluster == target_cluster {
+            return true;
+        }
+        idx = node.prev;
+    }
+    false
+}
+
+/// Fast scalar earliest-arrival RAPTOR run when Round 1 finishes with an empty
+/// destination frontier (`r1.dest_labels.is_empty()`).
+///
+/// Tracks `(best_arr, best_dep)` per stop plus a compact `SeedLabel` chain for
+/// cycle safety — no Pareto bags, no forecasts, no `trip_meta` materialization.
+/// Every returned `(dep_sched_sec, arr_sec, transfers)` tuple represents a
+/// genuinely feasible itinerary under `use_rt`, `mode`, `walk_pace`, and
+/// `seed_scale` (so passing `seed_scale >= k_sweep_scale` makes every seed
+/// mathematically admissible for `DestFrontier`).
+#[allow(clippy::too_many_arguments)]
+fn seed_dest_frontier<T: TimetableView>(
+    view: &T,
+    r1: &Round1Snapshot,
+    r1_nodes: &[FastLabel],
+    is_dest_stop: &[bool],
+    stop_clusters: &StopClusterLookup<'_, T>,
+    origin_cluster: u32,
+    mode: TicketMode,
+    walk_pace: WalkPace,
+    seed_scale: f64,
+    max_transfers: u8,
+    use_rt: bool,
+    corridor: &BackwardCorridorBound,
+) -> Vec<(i64, i64, u8)> {
+    let n_stops = view.n_stops();
+    if n_stops == 0 || max_transfers == 0 || r1.marked_bags.is_empty() {
+        return Vec::new();
+    }
+
+    let unreachable = crate::corridor::UNREACHABLE_SEC;
+    let mut best_arr = vec![unreachable; n_stops];
+    let mut best_dep = vec![i64::MIN; n_stops];
+    let mut best_node = vec![NO_PARENT; n_stops];
+
+    let mut next_arr = vec![unreachable; n_stops];
+    let mut next_dep = vec![i64::MIN; n_stops];
+    let mut next_node = vec![NO_PARENT; n_stops];
+    let mut next_gen = vec![0u32; n_stops];
+    let mut next_touched: Vec<u32> = Vec::new();
+
+    let mut board_ready = vec![unreachable; n_stops];
+    let mut board_dep = vec![i64::MIN; n_stops];
+    let mut board_node = vec![NO_PARENT; n_stops];
+    let mut board_gen = vec![0u32; n_stops];
+    let mut board_touched: Vec<u32> = Vec::new();
+
+    let mut seed_nodes: Vec<SeedLabel> = Vec::new();
+    let mut cur_touched: Vec<u32> = Vec::new();
+    let mut fp_buf: Vec<ViewFootpath> = Vec::new();
+    let mut route_buf: Vec<(u32, u32)> = Vec::new();
+
+    // Seed round 0 from Round-1 alightings (transfers == 0).
+    for (stop, bag) in &r1.marked_bags {
+        let s = *stop as usize;
+        if s >= n_stops || !corridor.is_stop_reachable(*stop) || bag.is_empty() {
+            continue;
+        }
+        let mut s_arr = unreachable;
+        let mut s_dep = i64::MIN;
+        let mut s_trip = NO_PARENT;
+        let mut s_board_cluster = origin_cluster;
+        for &lidx in bag {
+            let Some(l) = r1_nodes.get(lidx as usize) else {
+                continue;
+            };
+            if l.arr_sec < s_arr || (l.arr_sec == s_arr && l.dep_sched_sec > s_dep) {
+                s_arr = l.arr_sec;
+                s_dep = l.dep_sched_sec;
+                s_trip = l.trip;
+                s_board_cluster = l.board_cluster;
+            }
+        }
+        if s_arr < unreachable {
+            let nid = seed_nodes.len() as u32;
+            seed_nodes.push(SeedLabel {
+                prev: NO_PARENT,
+                trip: s_trip,
+                board_cluster: s_board_cluster,
+                stop_cluster: stop_clusters.cluster_of(*stop),
+            });
+            best_arr[s] = s_arr;
+            best_dep[s] = s_dep;
+            best_node[s] = nid;
+            cur_touched.push(*stop);
+        }
+    }
+
+    let mut mark_gen = 0u32;
+    let mut seeds: Vec<(i64, i64, u8)> = Vec::new();
+
+    for round in 1..=max_transfers {
+        if cur_touched.is_empty() {
+            break;
+        }
+        mark_gen = mark_gen.wrapping_add(1);
+        if mark_gen == 0 {
+            next_gen.fill(0);
+            board_gen.fill(0);
+            mark_gen = 1;
+        }
+        let recycle_floor = seed_nodes.len() as u32;
+        board_touched.clear();
+        next_touched.clear();
+
+        // Relax footpaths from all stops improved in the previous round.
+        for &from_stop in &cur_touched {
+            let fs = from_stop as usize;
+            let arr = best_arr[fs];
+            let dep = best_dep[fs];
+            let nid = best_node[fs];
+            let from_cluster = stop_clusters.cluster_of(from_stop);
+
+            let same_walk = scale_intermediate_transfer_sec(
+                view.base_transfer_sec(from_stop, from_stop),
+                walk_pace,
+                seed_scale,
+            );
+            let same_ready = arr.saturating_add(i64::from(same_walk));
+            if board_gen[fs] != mark_gen {
+                board_gen[fs] = mark_gen;
+                board_ready[fs] = same_ready;
+                board_dep[fs] = dep;
+                board_node[fs] = nid;
+                board_touched.push(from_stop);
+            } else if same_ready < board_ready[fs]
+                || (same_ready == board_ready[fs] && dep > board_dep[fs])
+            {
+                board_ready[fs] = same_ready;
+                board_dep[fs] = dep;
+                board_node[fs] = nid;
+            }
+
+            view.fill_footpaths_from(from_stop, &mut fp_buf);
+            for fp in &fp_buf {
+                let bs = fp.to_stop as usize;
+                if bs >= n_stops
+                    || is_dest_stop_at(is_dest_stop, fp.to_stop)
+                    || !corridor.is_stop_reachable(fp.to_stop)
+                {
+                    continue;
+                }
+                let to_cluster = stop_clusters.cluster_of(fp.to_stop);
+                if to_cluster != NO_CLUSTER
+                    && to_cluster != from_cluster
+                    && to_cluster == origin_cluster
+                {
+                    continue;
+                }
+                if seed_visited_ancestor_cluster(
+                    &seed_nodes,
+                    origin_cluster,
+                    from_cluster,
+                    nid,
+                    to_cluster,
+                ) {
+                    continue;
+                }
+                let scaled_walk =
+                    scale_intermediate_transfer_sec(fp.walk_sec, walk_pace, seed_scale);
+                let ready = arr.saturating_add(i64::from(scaled_walk));
+                if board_gen[bs] != mark_gen {
+                    board_gen[bs] = mark_gen;
+                    board_ready[bs] = ready;
+                    board_dep[bs] = dep;
+                    board_node[bs] = nid;
+                    board_touched.push(fp.to_stop);
+                } else if ready < board_ready[bs]
+                    || (ready == board_ready[bs] && dep > board_dep[bs])
+                {
+                    board_ready[bs] = ready;
+                    board_dep[bs] = dep;
+                    board_node[bs] = nid;
+                }
+            }
+        }
+
+        board_touched.sort_unstable();
+        let mut best_dest_arr = unreachable;
+
+        for &board_stop in &board_touched {
+            let bs = board_stop as usize;
+            let ready_sec = board_ready[bs];
+            let orig_dep = board_dep[bs];
+            let prev_nid = board_node[bs];
+            let board_cluster = stop_clusters.cluster_of(board_stop);
+            if !corridor.is_stop_reachable(board_stop) {
+                continue;
+            }
+
+            view.fill_routes_at_stop(board_stop, &mut route_buf);
+            for &(route, board_pos) in &route_buf {
+                if let Some(is_ld) = view.route_is_long_distance(route)
+                    && !mode_allows_service(mode, is_ld)
+                {
+                    continue;
+                }
+                let is_fifo_static = view.route_is_fifo_static(route);
+                let start_off = if is_fifo_static {
+                    let delay_pad = if use_rt {
+                        view.route_max_pos_delay_sec(route)
+                            .map(|d| i64::from(d.max(0)))
+                    } else {
+                        Some(0)
+                    };
+                    if let Some(pad) = delay_pad {
+                        view.first_route_trip_at_or_after(
+                            route,
+                            board_pos as usize,
+                            SchedEpoch::from_utc(ready_sec.saturating_sub(pad)),
+                        )
+                        .unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let early_pad = if is_fifo_static {
+                    if use_rt {
+                        view.route_max_neg_delay_sec(route)
+                            .map(|d| i64::from(d.max(0)))
+                    } else {
+                        Some(0)
+                    }
+                } else {
+                    None
+                };
+
+                let mut scan_trip = |trip: u32, sts: TripStopTimes<'_>| -> bool {
+                    let Some(board_st) = sts.get(board_pos as usize) else {
+                        return true;
+                    };
+                    if best_dest_arr < unreachable
+                        && let Some(ep) = early_pad
+                        && board_st.sched_dep.get().saturating_sub(ep) > best_dest_arr
+                    {
+                        return false;
+                    }
+                    if !board_st.pickup {
+                        return true;
+                    }
+                    if seed_visited_trip(&seed_nodes, prev_nid, trip) {
+                        return true;
+                    }
+                    if use_rt && view.trip_state(trip) == RealtimeState::Cancelled {
+                        return true;
+                    }
+                    let Some(is_ld) = view.trip_is_long_distance(trip) else {
+                        return true;
+                    };
+                    if !mode_allows_service(mode, is_ld) {
+                        return true;
+                    }
+                    if !use_rt && view.trip_is_added_or_duplicated(trip) {
+                        return true;
+                    }
+                    let trip_has_rt = use_rt && view.has_trip_rt(trip);
+                    let rt_dep = if trip_has_rt {
+                        let rt = view.trip_stop_rt(trip, board_pos as usize);
+                        if rt.is_unavailable() {
+                            return true;
+                        }
+                        rt.rt_dep(board_st.sched_dep)
+                    } else {
+                        None
+                    };
+                    let eff_dep = rt_dep
+                        .map(|r| r.get())
+                        .unwrap_or_else(|| board_st.sched_dep.get());
+                    if eff_dep < ready_sec {
+                        return true;
+                    }
+
+                    for apos in (board_pos as usize + 1)..sts.len() {
+                        let Some(alight_st) = sts.get(apos) else {
+                            continue;
+                        };
+                        if !alight_st.drop_off {
+                            continue;
+                        }
+                        let st_idx = alight_st.stop as usize;
+                        if st_idx >= n_stops || !corridor.is_stop_reachable(alight_st.stop) {
+                            continue;
+                        }
+                        let is_dest = is_dest_stop_at(is_dest_stop, alight_st.stop);
+                        let target_cluster = stop_clusters.cluster_of(alight_st.stop);
+                        if !is_dest
+                            && seed_visited_cluster(
+                                &seed_nodes,
+                                origin_cluster,
+                                board_cluster,
+                                prev_nid,
+                                target_cluster,
+                            )
+                        {
+                            continue;
+                        }
+                        let rt_arr = if trip_has_rt {
+                            let rt = view.trip_stop_rt(trip, apos);
+                            if rt.is_unavailable() {
+                                continue;
+                            }
+                            rt.rt_arr(alight_st.sched_arr)
+                        } else {
+                            None
+                        };
+                        let eff_arr = rt_arr
+                            .map(|r| r.get())
+                            .unwrap_or_else(|| alight_st.sched_arr.get());
+                        if eff_arr < eff_dep {
+                            continue;
+                        }
+
+                        // Strict improvement over previous rounds and any staged update in this round.
+                        let beats_best = eff_arr < best_arr[st_idx]
+                            || (eff_arr == best_arr[st_idx] && orig_dep > best_dep[st_idx]);
+                        if !beats_best {
+                            continue;
+                        }
+                        let beats_next = next_gen[st_idx] != mark_gen
+                            || eff_arr < next_arr[st_idx]
+                            || (eff_arr == next_arr[st_idx] && orig_dep > next_dep[st_idx]);
+                        if !beats_next {
+                            continue;
+                        }
+
+                        let cand_label = SeedLabel {
+                            prev: prev_nid,
+                            trip,
+                            board_cluster,
+                            stop_cluster: target_cluster,
+                        };
+                        if next_gen[st_idx] != mark_gen {
+                            next_gen[st_idx] = mark_gen;
+                            let nid = seed_nodes.len() as u32;
+                            seed_nodes.push(cand_label);
+                            next_node[st_idx] = nid;
+                            next_touched.push(alight_st.stop);
+                        } else if next_node[st_idx] >= recycle_floor {
+                            seed_nodes[next_node[st_idx] as usize] = cand_label;
+                        } else {
+                            let nid = seed_nodes.len() as u32;
+                            seed_nodes.push(cand_label);
+                            next_node[st_idx] = nid;
+                        }
+                        next_arr[st_idx] = eff_arr;
+                        next_dep[st_idx] = orig_dep;
+                        if is_dest && eff_arr < best_dest_arr {
+                            best_dest_arr = eff_arr;
+                        }
+                    }
+                    true
+                };
+
+                if let Some((first_trip, n_trips)) = view.route_trip_range(route) {
+                    for k in start_off..n_trips {
+                        let trip = first_trip.saturating_add(k);
+                        let keep_going =
+                            view.with_route_trip_stop_times(route, k, |sts| scan_trip(trip, sts));
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                } else {
+                    for trip in view.route_trips(route) {
+                        let keep_going =
+                            view.with_trip_stop_times(trip, |sts| scan_trip(trip, sts));
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        cur_touched.clear();
+        for &stop in &next_touched {
+            let s = stop as usize;
+            best_arr[s] = next_arr[s];
+            best_dep[s] = next_dep[s];
+            best_node[s] = next_node[s];
+            if is_dest_stop_at(is_dest_stop, stop) {
+                seeds.push((next_dep[s], next_arr[s], round));
+            } else {
+                cur_touched.push(stop);
+            }
+        }
+        if !seeds.is_empty() {
+            break;
+        }
+        cur_touched.sort_unstable();
+    }
+
+    seeds
+}
+
 /// Executes rounds `1..max_legs` starting from a reusable [`Round1Snapshot`]
 /// for one K-sweep intermediate transfer-time multiplier.
 #[allow(clippy::too_many_arguments)]
@@ -1537,11 +2059,19 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
         if scratch.cur_touched.is_empty() {
             break;
         }
+        let effective_max_transfers = min_dest_transfers(&scratch.nodes, &scratch.dest_labels)
+            .map_or(max_transfers, |fh| {
+                adaptive_transfer_cap(fh, config.adaptive_extra_rounds, max_transfers)
+            });
+        let effective_max_legs = usize::from(effective_max_transfers) + 1;
+        if round >= effective_max_legs {
+            break;
+        }
         // Only slots allocated during this round have zero children pointing to them
         // and can be safely recycled immediately upon dominance/trim eviction.
         let recycle_floor = scratch.nodes.len() as u32;
         scratch.free_list.clear();
-        let is_final_round = round + 1 == max_legs;
+        let is_final_round = round + 1 == effective_max_legs;
         let b_gen = scratch.bump_gen();
         let n_gen = b_gen;
         scratch.board_touched.clear();
@@ -1625,9 +2155,9 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                     }
                 }
 
-                // Regular transfer requires `label.transfers + 1 <= max_transfers`.
+                // Regular transfer requires `label.transfers + 1 <= effective_max_transfers`.
                 let next_transfers = label.transfers.saturating_add(1);
-                if next_transfers > max_transfers {
+                if next_transfers > effective_max_transfers {
                     continue;
                 }
 
@@ -2646,7 +3176,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     let mut r1_st_scratch = acquire_scratch(view.n_stops(), req.max_transfers);
     use rayon::prelude::*;
     let n_trips = view.n_trips();
-    let (r1_rt, r1_st) = if req.max_transfers > 0 {
+    let (mut r1_rt, mut r1_st) = if req.max_transfers > 0 {
         rayon::join(
             || {
                 let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
@@ -2719,6 +3249,98 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
         );
         (rt, st)
     };
+    // Fast scalar earliest-arrival seed when Round 1 found no direct arrivals.
+    // Runs strictly per `use_rt` view at `max(scales)` so every pushed bound is
+    // genuinely feasible across all K-sweep profiles of that pass.
+    if req.max_transfers >= 2
+        && let Some(corr) = corridor
+    {
+        let need_rt = r1_rt.dest_labels.is_empty();
+        let need_st = r1_st.dest_labels.is_empty();
+        let rt_seed_scale = rt_scales.iter().copied().fold(0.5_f64, f64::max);
+        let st_seed_scale = static_scales.iter().copied().fold(0.5_f64, f64::max);
+        let (rt_seeds, st_seeds) = if need_rt && need_st {
+            rayon::join(
+                || {
+                    seed_dest_frontier(
+                        view,
+                        &r1_rt,
+                        &r1_rt_scratch.nodes,
+                        &is_dest_stop,
+                        &stop_clusters,
+                        origin_cluster,
+                        req.mode,
+                        req.walk_pace,
+                        rt_seed_scale,
+                        req.max_transfers,
+                        true,
+                        corr,
+                    )
+                },
+                || {
+                    seed_dest_frontier(
+                        view,
+                        &r1_st,
+                        &r1_st_scratch.nodes,
+                        &is_dest_stop,
+                        &stop_clusters,
+                        origin_cluster,
+                        req.mode,
+                        req.walk_pace,
+                        st_seed_scale,
+                        req.max_transfers,
+                        false,
+                        corr,
+                    )
+                },
+            )
+        } else {
+            let rt_s = if need_rt {
+                seed_dest_frontier(
+                    view,
+                    &r1_rt,
+                    &r1_rt_scratch.nodes,
+                    &is_dest_stop,
+                    &stop_clusters,
+                    origin_cluster,
+                    req.mode,
+                    req.walk_pace,
+                    rt_seed_scale,
+                    req.max_transfers,
+                    true,
+                    corr,
+                )
+            } else {
+                Vec::new()
+            };
+            let st_s = if need_st {
+                seed_dest_frontier(
+                    view,
+                    &r1_st,
+                    &r1_st_scratch.nodes,
+                    &is_dest_stop,
+                    &stop_clusters,
+                    origin_cluster,
+                    req.mode,
+                    req.walk_pace,
+                    st_seed_scale,
+                    req.max_transfers,
+                    false,
+                    corr,
+                )
+            } else {
+                Vec::new()
+            };
+            (rt_s, st_s)
+        };
+        for (dep, arr, transfers) in rt_seeds {
+            r1_rt.dest_frontier.push(dep, arr, transfers);
+        }
+        for (dep, arr, transfers) in st_seeds {
+            r1_st.dest_frontier.push(dep, arr, transfers);
+        }
+    }
+
     let jobs: Vec<(bool, f64)> = rt_scales
         .iter()
         .map(|&s| (true, s))
@@ -3340,5 +3962,418 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .len();
         assert!(pooled_len >= 1 && pooled_len <= rayon::current_num_threads().clamp(1, 8));
+    }
+
+    #[test]
+    fn adaptive_transfer_cap_tapers_by_first_hit_depth() {
+        // Default `Some(1)` tapers extra rounds by transfer depth.
+        assert_eq!(adaptive_transfer_cap(0, Some(1), 8), 2);
+        assert_eq!(adaptive_transfer_cap(1, Some(1), 8), 2);
+        assert_eq!(adaptive_transfer_cap(2, Some(1), 8), 3);
+        assert_eq!(adaptive_transfer_cap(3, Some(1), 8), 3);
+        assert_eq!(adaptive_transfer_cap(4, Some(1), 8), 4);
+        // Always bounded by `req.max_transfers`.
+        assert_eq!(adaptive_transfer_cap(0, Some(1), 1), 1);
+        assert_eq!(adaptive_transfer_cap(2, Some(1), 2), 2);
+        // Explicit `Some(0)` strictly caps at `first_hit`.
+        assert_eq!(adaptive_transfer_cap(0, Some(0), 8), 0);
+        assert_eq!(adaptive_transfer_cap(2, Some(0), 8), 2);
+        // `None` disables adaptive stopping.
+        assert_eq!(adaptive_transfer_cap(0, None, 8), 8);
+        assert_eq!(adaptive_transfer_cap(3, None, 6), 6);
+    }
+
+    #[test]
+    fn adaptive_stopping_caps_extra_rounds_and_deepens_past_two_when_needed() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let mk_cluster = |id: &str| SyntheticTimetable::cluster(id).unwrap();
+        let mk_uid = |line: &str, o: &ClusterId, d: &ClusterId| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "RE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: o.clone(),
+                dest_cluster: d.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+        let add_stop = |tt: &mut SyntheticTimetable, id: &str| {
+            let cl = mk_cluster(id);
+            (
+                tt.add_stop(
+                    StopId::new(id).unwrap(),
+                    id,
+                    cl.clone(),
+                    LevelTag::Surface,
+                    0,
+                    true,
+                ),
+                cl,
+            )
+        };
+        let add_leg = |tt: &mut SyntheticTimetable,
+                       line: &str,
+                       a: u32,
+                       b: u32,
+                       ca: &ClusterId,
+                       cb: &ClusterId,
+                       dep: i64,
+                       arr: i64| {
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    line,
+                    "RE",
+                    false,
+                    op.clone(),
+                    mk_uid(line, ca, cb),
+                    false,
+                ),
+                vec![vst(a, 1, dep, dep), vst(b, 2, arr, arr)],
+                Vec::new(),
+                RealtimeState::Scheduled,
+            );
+        };
+
+        // Case 1: 3-transfer-only chain (plus a slower 4-transfer alternative).
+        // With `max_transfers = 6` and default `adaptive_extra_rounds = Some(1)`,
+        // RAPTOR must deepen past 2, find the 3-transfer route, and stop before 4.
+        let mut tt3 = SyntheticTimetable::new().with_policy(60, 60);
+        let (o, co) = add_stop(&mut tt3, "o");
+        let (a1, ca1) = add_stop(&mut tt3, "a1");
+        let (a2, ca2) = add_stop(&mut tt3, "a2");
+        let (a3, ca3) = add_stop(&mut tt3, "a3");
+        let (b1, cb1) = add_stop(&mut tt3, "b1");
+        let (b2, cb2) = add_stop(&mut tt3, "b2");
+        let (b3, cb3) = add_stop(&mut tt3, "b3");
+        let (b4, cb4) = add_stop(&mut tt3, "b4");
+        let (d, cd) = add_stop(&mut tt3, "d");
+
+        // 3-transfer route: O -> A1 -> A2 -> A3 -> D (arr 14_000).
+        add_leg(&mut tt3, "R3_1", o, a1, &co, &ca1, 10_000, 10_600);
+        add_leg(&mut tt3, "R3_2", a1, a2, &ca1, &ca2, 10_900, 11_500);
+        add_leg(&mut tt3, "R3_3", a2, a3, &ca2, &ca3, 11_800, 12_400);
+        add_leg(&mut tt3, "R3_4", a3, d, &ca3, &cd, 12_700, 14_000);
+
+        // Faster 4-transfer route (arr 13_800) so `dest_frontier` does NOT prune it;
+        // only adaptive stopping at `first_hit = 3` keeps it out.
+        add_leg(&mut tt3, "R4_1", o, b1, &co, &cb1, 10_000, 10_500);
+        add_leg(&mut tt3, "R4_2", b1, b2, &cb1, &cb2, 10_700, 11_200);
+        add_leg(&mut tt3, "R4_3", b2, b3, &cb2, &cb3, 11_400, 11_900);
+        add_leg(&mut tt3, "R4_4", b3, b4, &cb3, &cb4, 12_100, 12_600);
+        add_leg(&mut tt3, "R4_5", b4, d, &cb4, &cd, 12_800, 13_800);
+
+        let req = QueryRequest {
+            origin: co.clone(),
+            destination: cd.clone(),
+            min_dep: SchedEpoch::from_utc(9_000),
+            max_dep: SchedEpoch::from_utc(11_000),
+            mode: TicketMode::Regional,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 6,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+        };
+
+        let cands_adaptive =
+            discover_candidates(&tt3, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        assert_eq!(cands_adaptive.len(), 1);
+        assert_eq!(cands_adaptive[0].transfers, 3);
+
+        let cfg_unbounded = RaptorConfig {
+            adaptive_extra_rounds: None,
+            ..RaptorConfig::default()
+        };
+        let cands_unbounded =
+            discover_candidates(&tt3, &NoForecastSource, &req, &cfg_unbounded).unwrap();
+        assert!(cands_unbounded.iter().any(|c| c.transfers == 3));
+        assert!(cands_unbounded.iter().any(|c| c.transfers == 4));
+
+        // Case 2: Direct route exists (`first_hit = 0`) alongside a faster 2-transfer
+        // and a faster 4-transfer route. Default `Some(1)` keeps 0 and 2, stops before 4;
+        // `Some(0)` keeps only 0.
+        add_leg(&mut tt3, "DIRECT", o, d, &co, &cd, 10_000, 15_000);
+        let cands_direct_adaptive =
+            discover_candidates(&tt3, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        assert!(cands_direct_adaptive.iter().any(|c| c.transfers == 0));
+        assert!(
+            !cands_direct_adaptive.iter().any(|c| c.transfers >= 3),
+            "expected adaptive stopping to cap at 2 transfers when direct exists, got {cands_direct_adaptive:?}"
+        );
+
+        let cfg_zero = RaptorConfig {
+            adaptive_extra_rounds: Some(0),
+            ..RaptorConfig::default()
+        };
+        let cands_zero = discover_candidates(&tt3, &NoForecastSource, &req, &cfg_zero).unwrap();
+        assert_eq!(cands_zero.len(), 1);
+        assert_eq!(cands_zero[0].transfers, 0);
+    }
+
+    #[test]
+    fn seed_dest_frontier_emits_only_feasible_bounds_and_respects_rt_and_scale() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::LevelTag;
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let mk_cluster = |id: &str| SyntheticTimetable::cluster(id).unwrap();
+        let mk_uid = |line: &str, o: &ClusterId, d: &ClusterId| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "ICE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: o.clone(),
+                dest_cluster: d.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        let mut tt = SyntheticTimetable::new().with_policy(300, 300);
+        let co = mk_cluster("o");
+        let ca = mk_cluster("a");
+        let cb = mk_cluster("b");
+        let cd = mk_cluster("d");
+        let s_o = tt.add_stop(
+            StopId::new("o").unwrap(),
+            "O",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_a = tt.add_stop(
+            StopId::new("a").unwrap(),
+            "A",
+            ca.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_b = tt.add_stop(
+            StopId::new("b").unwrap(),
+            "B",
+            cb.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("d").unwrap(),
+            "D",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+
+        // Adversarial short walk-back footpath B -> A (30s) smaller than same-stop transfer (300s)
+        // to prove seed cycle checks reject non-simple paths.
+        tt.add_footpath(s_b, s_a, 30, false, true);
+
+        // O -> A: dep 10_000, arr 10_600.
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "L1",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("L1", &co, &ca),
+                false,
+            ),
+            vec![vst(s_o, 1, 10_000, 10_000), vst(s_a, 2, 10_600, 10_600)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // Tight transfer A -> B: dep 10_920 (320s gap: feasible at scale 1.0 (300s),
+        // INFEASIBLE at scale 1.25 (375s)!).
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "L2_TIGHT",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("L2_TIGHT", &ca, &cb),
+                false,
+            ),
+            vec![vst(s_a, 1, 10_920, 10_920), vst(s_b, 2, 11_000, 11_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // B -> D: dep 11_400, arr 12_000 (RT cancelled! Static-only!).
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "L3_CANCELLED",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("L3_CANCELLED", &cb, &cd),
+                false,
+            ),
+            vec![vst(s_b, 1, 11_400, 11_400), vst(s_d, 2, 12_000, 12_000)],
+            vec![
+                ViewStopRt {
+                    state: RealtimeState::Cancelled,
+                    arr_delay_sec: None,
+                    dep_delay_sec: None,
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Cancelled,
+                    arr_delay_sec: None,
+                    dep_delay_sec: None,
+                    track_changed: false,
+                },
+            ],
+            RealtimeState::Cancelled,
+        );
+        // Slower A -> D direct-from-A backup: dep 11_200 (600s gap: feasible at 1.25),
+        // arr 14_000. Only active in RT (added trip -> excluded from static pass!).
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "L2_RT_ONLY",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("L2_RT_ONLY", &ca, &cd),
+                true,
+            ),
+            vec![vst(s_a, 1, 11_200, 11_200), vst(s_d, 2, 14_000, 14_000)],
+            vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+            RealtimeState::Added,
+        );
+
+        let origin_access = tt.cluster_access_stops(&co);
+        let dest_access = tt.cluster_access_stops(&cd);
+        let mut is_dest_stop = vec![false; tt.n_stops()];
+        for da in &dest_access {
+            is_dest_stop[da.stop as usize] = true;
+        }
+        let stop_clusters = StopClusterLookup::build(&tt, &co, &origin_access);
+        let origin_cluster = stop_clusters.origin_cluster();
+        let corr =
+            compute_backward_corridor_bound(&tt, &cd, TicketMode::Flex, CorridorConfig::default());
+        let cfg = RaptorConfig::default();
+
+        let mut sc_st = acquire_scratch(tt.n_stops(), 3);
+        let mut fc_st = ForecastRiskCache::new(&NoForecastSource, tt.n_trips());
+        let r1_st = run_round_1(
+            &tt,
+            &mut fc_st,
+            &mut sc_st,
+            &origin_access,
+            &is_dest_stop,
+            &stop_clusters,
+            origin_cluster,
+            SchedEpoch::from_utc(9_000),
+            SchedEpoch::from_utc(11_000),
+            TicketMode::Flex,
+            false,
+            &cfg,
+            Some(&corr),
+        );
+        assert!(r1_st.dest_labels.is_empty());
+
+        // Static at scale 1.0 finds the 2-transfer (10_000 -> 12_000, t=2) seed.
+        let st_seeds_10 = seed_dest_frontier(
+            &tt,
+            &r1_st,
+            &sc_st.nodes,
+            &is_dest_stop,
+            &stop_clusters,
+            origin_cluster,
+            TicketMode::Flex,
+            WalkPace::Normal,
+            1.0,
+            3,
+            false,
+            &corr,
+        );
+        assert_eq!(st_seeds_10, vec![(10_000, 12_000, 2)]);
+
+        // Static at scale 1.25 cannot make the 320s transfer (needs 375s) and excludes
+        // the RT-added trip -> returns empty (never emits an infeasible bound).
+        let st_seeds_125 = seed_dest_frontier(
+            &tt,
+            &r1_st,
+            &sc_st.nodes,
+            &is_dest_stop,
+            &stop_clusters,
+            origin_cluster,
+            TicketMode::Flex,
+            WalkPace::Normal,
+            1.25,
+            3,
+            false,
+            &corr,
+        );
+        assert!(st_seeds_125.is_empty());
+
+        // RT at scale 1.25 skips the cancelled leg and finds the RT-only 1-transfer
+        // (10_000 -> 14_000, t=1) seed.
+        let mut sc_rt = acquire_scratch(tt.n_stops(), 3);
+        let mut fc_rt = ForecastRiskCache::new(&NoForecastSource, tt.n_trips());
+        let r1_rt = run_round_1(
+            &tt,
+            &mut fc_rt,
+            &mut sc_rt,
+            &origin_access,
+            &is_dest_stop,
+            &stop_clusters,
+            origin_cluster,
+            SchedEpoch::from_utc(9_000),
+            SchedEpoch::from_utc(11_000),
+            TicketMode::Flex,
+            true,
+            &cfg,
+            Some(&corr),
+        );
+        let rt_seeds_125 = seed_dest_frontier(
+            &tt,
+            &r1_rt,
+            &sc_rt.nodes,
+            &is_dest_stop,
+            &stop_clusters,
+            origin_cluster,
+            TicketMode::Flex,
+            WalkPace::Normal,
+            1.25,
+            3,
+            true,
+            &corr,
+        );
+        assert_eq!(rt_seeds_125, vec![(10_000, 14_000, 1)]);
     }
 }
