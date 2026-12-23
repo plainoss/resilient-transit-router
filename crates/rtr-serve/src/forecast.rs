@@ -70,4 +70,12 @@ impl ForecastSource for ForecastSnapshot {
     ) -> Option<&StopEventForecast> {
         self.source.event_forecast(journey_uid, stop_seq)
     }
+
+    #[inline]
+    fn trip_events(
+        &self,
+        journey_uid: &JourneyUidV2,
+    ) -> Option<Option<&[(u32, StopEventForecast)]>> {
+        self.source.trip_events(journey_uid)
+    }
 }

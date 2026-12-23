@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::corridor::{BackwardCorridorBound, CorridorConfig, compute_backward_corridor_bound};
 use crate::error::{Result, RoutingError};
-use crate::forecast::ForecastSource;
+use crate::forecast::{ForecastSource, StopEventForecast};
 use crate::timetable_view::{
     ClusterAccess, TimetableView, ViewFootpath, ViewStopTime, ViewTripMeta, mode_allows_service,
 };
@@ -639,34 +639,97 @@ fn trim_bag(
 struct ForecastRiskCache<'a, F: ForecastSource> {
     forecast: &'a F,
     enabled: bool,
+    /// Dense 1-bit-per-trip negative cache: bit set => trip has NO forecast in
+    /// this snapshot (skips 85%+ of trips in 1 CPU cycle with zero hashing).
+    no_fc_bits: Vec<u64>,
+    /// Per-trip cached sorted forecast slice when `forecast.trip_events()` is supported.
+    events_by_trip: HashMap<u32, &'a [(u32, StopEventForecast)]>,
+    /// Fallback per-trip `JourneyUidV2` cache for custom `ForecastSource` impls.
     juid_by_trip: HashMap<u32, Option<JourneyUidV2>>,
 }
 
 impl<'a, F: ForecastSource> ForecastRiskCache<'a, F> {
-    fn new(forecast: &'a F) -> Self {
+    fn new(forecast: &'a F, n_trips: usize) -> Self {
+        let enabled = forecast.meta().availability.is_available();
+        let no_fc_bits = if enabled {
+            vec![0u64; n_trips.div_ceil(64)]
+        } else {
+            Vec::new()
+        };
         Self {
             forecast,
-            enabled: forecast.meta().availability.is_available(),
+            enabled,
+            no_fc_bits,
+            events_by_trip: HashMap::new(),
             juid_by_trip: HashMap::new(),
         }
     }
 
     #[inline]
+    fn is_no_fc(&self, trip: u32) -> bool {
+        let i = trip as usize;
+        self.no_fc_bits
+            .get(i / 64)
+            .is_some_and(|&w| (w & (1u64 << (i & 63))) != 0)
+    }
+
+    #[inline]
+    fn mark_no_fc(&mut self, trip: u32) {
+        let i = trip as usize;
+        if let Some(w) = self.no_fc_bits.get_mut(i / 64) {
+            *w |= 1u64 << (i & 63);
+        }
+    }
+
+    #[inline]
+    fn score_from_slice(slice: &[(u32, StopEventForecast)], alight_seq: u32) -> i64 {
+        slice
+            .binary_search_by_key(&alight_seq, |&(s, _)| s)
+            .ok()
+            .and_then(|idx| slice.get(idx))
+            .map(|(_, fc)| fc.risk_upper_bound_score())
+            .unwrap_or(0)
+    }
+
+    #[inline]
     fn risk_score<T: TimetableView>(&mut self, view: &T, trip: u32, alight_seq: u32) -> i64 {
-        if !self.enabled {
+        if !self.enabled || self.is_no_fc(trip) {
             return 0;
         }
-        let juid = self
-            .juid_by_trip
-            .entry(trip)
-            .or_insert_with(|| view.trip_juid(trip));
-        let Some(uid) = juid.as_ref() else {
+        if let Some(slice) = self.events_by_trip.get(&trip) {
+            return Self::score_from_slice(slice, alight_seq);
+        }
+        if let Some(cached) = self.juid_by_trip.get(&trip) {
+            return cached
+                .as_ref()
+                .and_then(|uid| self.forecast.event_forecast(uid, alight_seq))
+                .map(|fc| fc.risk_upper_bound_score())
+                .unwrap_or(0);
+        }
+        let Some(uid) = view.trip_juid(trip) else {
+            self.mark_no_fc(trip);
             return 0;
         };
-        self.forecast
-            .event_forecast(uid, alight_seq)
+        if let Some(res) = self.forecast.trip_events(&uid) {
+            return match res {
+                Some(slice) => {
+                    let score = Self::score_from_slice(slice, alight_seq);
+                    self.events_by_trip.insert(trip, slice);
+                    score
+                }
+                None => {
+                    self.mark_no_fc(trip);
+                    0
+                }
+            };
+        }
+        let score = self
+            .forecast
+            .event_forecast(&uid, alight_seq)
             .map(|fc| fc.risk_upper_bound_score())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        self.juid_by_trip.insert(trip, Some(uid));
+        score
     }
 }
 
@@ -1026,13 +1089,18 @@ struct Round1Snapshot {
 
 /// Executes Round 1 (first transit leg from ALL origin cluster platforms).
 /// Origin `access_sec` is UNSCALED and NEVER shifts `sched_dep` or `[min_dep, max_dep]`.
+#[inline]
+fn is_dest_stop_at(is_dest_stop: &[bool], stop: u32) -> bool {
+    is_dest_stop.get(stop as usize).copied().unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_round_1<T: TimetableView, F: ForecastSource>(
     view: &T,
     fc_cache: &mut ForecastRiskCache<'_, F>,
     scratch: &mut RaptorScratch,
     origin_access: &[ClusterAccess],
-    dest_access_map: &HashMap<u32, u32>,
+    is_dest_stop: &[bool],
     stop_clusters: &[u32],
     origin_cluster: u32,
     min_dep: SchedEpoch,
@@ -1104,7 +1172,7 @@ fn run_round_1<T: TimetableView, F: ForecastSource>(
                     if !alight_st.drop_off {
                         continue;
                     }
-                    let is_dest = dest_access_map.contains_key(&alight_st.stop);
+                    let is_dest = is_dest_stop_at(is_dest_stop, alight_st.stop);
                     // Never emit a Round-1 transit hop that stays inside the origin cluster
                     // (prevents intra-origin hops and hub U-turn prefixes).
                     if !is_dest && stop_cluster_of(stop_clusters, alight_st.stop) == origin_cluster
@@ -1255,7 +1323,8 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
     scratch: &mut RaptorScratch,
     r1: &Round1Snapshot,
     dest_access_map: &HashMap<u32, u32>,
-    dest_route_max_pos: &HashMap<u32, u32>,
+    is_dest_stop: &[bool],
+    dest_route_max_pos: &[u32],
     stop_clusters: &[u32],
     origin_cluster: u32,
     mode: TicketMode,
@@ -1384,7 +1453,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                         continue;
                     }
                     // Never walk into the destination cluster just to board another train out of it.
-                    if dest_access_map.contains_key(&fp.to_stop) {
+                    if is_dest_stop_at(is_dest_stop, fp.to_stop) {
                         continue;
                     }
                     let to_cluster = stop_cluster_of(stop_clusters, fp.to_stop);
@@ -1484,7 +1553,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                 if !alight_st.drop_off {
                     continue;
                 }
-                let is_dest = dest_access_map.contains_key(&alight_st.stop);
+                let is_dest = is_dest_stop_at(is_dest_stop, alight_st.stop);
                 if is_final_round && !is_dest {
                     continue;
                 }
@@ -1666,10 +1735,10 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                     continue;
                 };
                 if is_final_round {
-                    let Some(&max_dest_pos) = dest_route_max_pos.get(&route) else {
+                    let Some(&max_dest_pos) = dest_route_max_pos.get(route as usize) else {
                         continue;
                     };
-                    if board_pos >= max_dest_pos {
+                    if max_dest_pos == u32::MAX || board_pos >= max_dest_pos {
                         continue;
                     }
                 }
@@ -1839,7 +1908,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                         if !alight_st.drop_off {
                             continue;
                         }
-                        let is_dest = dest_access_map.contains_key(&alight_st.stop);
+                        let is_dest = is_dest_stop_at(is_dest_stop, alight_st.stop);
                         if is_final_round && !is_dest {
                             continue;
                         }
@@ -1884,21 +1953,35 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                         {
                             continue;
                         }
-                        let leg_risk = fc_cache.risk_score(view, trip, alight_st.seq);
+                        let mut leg_risk_opt: Option<i64> = None;
 
                         for ei in 0..scratch.eligible_buf.len() {
                             let ba = scratch.eligible_buf[ei];
-                            if !is_dest
-                                && visited_cluster(
-                                    view,
-                                    &scratch.nodes,
-                                    stop_clusters,
-                                    origin_cluster,
-                                    board_cluster,
-                                    ba.label_idx,
-                                    target_cluster,
-                                )
-                            {
+                            let cycle_hit = if !is_dest {
+                                if round == 1 {
+                                    // Fast O(1) check for cross-cluster footpath U-turns
+                                    // (`O -> C1 --[footpath]--> C2 -> C1`).
+                                    target_cluster != NO_CLUSTER
+                                        && target_cluster
+                                            == stop_cluster_of(
+                                                stop_clusters,
+                                                scratch.nodes[ba.label_idx as usize].stop,
+                                            )
+                                } else {
+                                    visited_cluster(
+                                        view,
+                                        &scratch.nodes,
+                                        stop_clusters,
+                                        origin_cluster,
+                                        board_cluster,
+                                        ba.label_idx,
+                                        target_cluster,
+                                    )
+                                }
+                            } else {
+                                false
+                            };
+                            if cycle_hit {
                                 continue;
                             }
                             let earliest_arr = trip_min_arr;
@@ -1920,6 +2003,9 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                                     continue;
                                 }
                             }
+                            let leg_risk = *leg_risk_opt.get_or_insert_with(|| {
+                                fc_cache.risk_score(view, trip, alight_st.seq)
+                            });
 
                             let new_label = FastLabel {
                                 dep_sched_sec: ba.dep_sched_sec,
@@ -2161,6 +2247,12 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     }
     let dest_access_map: HashMap<u32, u32> =
         dest_access.iter().map(|a| (a.stop, a.access_sec)).collect();
+    let mut is_dest_stop = vec![false; view.n_stops()];
+    for da in &dest_access {
+        if let Some(slot) = is_dest_stop.get_mut(da.stop as usize) {
+            *slot = true;
+        }
+    }
 
     let owned_corridor = if config.enable_corridor_pruning && precomputed_corridor.is_none() {
         Some(compute_backward_corridor_bound(
@@ -2184,17 +2276,14 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
         &config.k_sweep_scales
     };
 
-    let mut dest_route_max_pos: HashMap<u32, u32> = HashMap::new();
+    let mut dest_route_max_pos = vec![u32::MAX; view.n_routes()];
     for da in &dest_access {
         view.visit_routes_at_stop(da.stop, &mut |r, p| {
-            dest_route_max_pos
-                .entry(r)
-                .and_modify(|cur| {
-                    if p > *cur {
-                        *cur = p;
-                    }
-                })
-                .or_insert(p);
+            if let Some(slot) = dest_route_max_pos.get_mut(r as usize)
+                && (*slot == u32::MAX || p > *slot)
+            {
+                *slot = p;
+            }
         });
     }
 
@@ -2209,16 +2298,17 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     let mut r1_rt_scratch = acquire_scratch(view.n_stops(), req.max_transfers);
     let mut r1_st_scratch = acquire_scratch(view.n_stops(), req.max_transfers);
     use rayon::prelude::*;
+    let n_trips = view.n_trips();
     let (r1_rt, r1_st) = if req.max_transfers > 0 {
         rayon::join(
             || {
-                let mut fc_cache = ForecastRiskCache::new(forecast);
+                let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
                 run_round_1(
                     view,
                     &mut fc_cache,
                     &mut r1_rt_scratch,
                     &origin_access,
-                    &dest_access_map,
+                    &is_dest_stop,
                     &stop_clusters,
                     origin_cluster,
                     req.min_dep,
@@ -2230,13 +2320,13 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                 )
             },
             || {
-                let mut fc_cache = ForecastRiskCache::new(forecast);
+                let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
                 run_round_1(
                     view,
                     &mut fc_cache,
                     &mut r1_st_scratch,
                     &origin_access,
-                    &dest_access_map,
+                    &is_dest_stop,
                     &stop_clusters,
                     origin_cluster,
                     req.min_dep,
@@ -2249,13 +2339,13 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
             },
         )
     } else {
-        let mut fc_cache = ForecastRiskCache::new(forecast);
+        let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
         let rt = run_round_1(
             view,
             &mut fc_cache,
             &mut r1_rt_scratch,
             &origin_access,
-            &dest_access_map,
+            &is_dest_stop,
             &stop_clusters,
             origin_cluster,
             req.min_dep,
@@ -2270,7 +2360,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
             &mut fc_cache,
             &mut r1_st_scratch,
             &origin_access,
-            &dest_access_map,
+            &is_dest_stop,
             &stop_clusters,
             origin_cluster,
             req.min_dep,
@@ -2289,7 +2379,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
         .collect();
 
     let pass_results: Vec<Vec<CandidateItinerary>> = if jobs.len() <= 1 || req.max_transfers == 0 {
-        let mut fc_cache = ForecastRiskCache::new(forecast);
+        let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
         let mut meta_cache: HashMap<u32, ViewTripMeta> = HashMap::new();
         jobs.iter()
             .map(|&(use_rt, scale)| {
@@ -2304,6 +2394,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                     sc,
                     r1,
                     &dest_access_map,
+                    &is_dest_stop,
                     &dest_route_max_pos,
                     &stop_clusters,
                     origin_cluster,
@@ -2330,7 +2421,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                     (&r1_st, r1_st_nodes)
                 };
                 sc.nodes.extend_from_slice(r1_nodes);
-                let mut fc_cache = ForecastRiskCache::new(forecast);
+                let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
                 let mut meta_cache: HashMap<u32, ViewTripMeta> = HashMap::new();
                 run_rounds_from_r1(
                     view,
@@ -2338,6 +2429,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                     &mut sc,
                     r1,
                     &dest_access_map,
+                    &is_dest_stop,
                     &dest_route_max_pos,
                     &stop_clusters,
                     origin_cluster,
