@@ -128,13 +128,15 @@ pub enum SnapshotError {
     Busy,
 }
 
-/// Consistent clone of all three inner `Arc`s (plus compiled hub transfers) taken at request entry.
+/// Consistent clone of all three inner `Arc`s (plus compiled hub transfers
+/// and precomputed overlay counts) taken at request entry.
 #[derive(Debug, Clone)]
 pub struct WorldSnapshot {
     pub timetable: Arc<Timetable>,
     pub overlay: Arc<RtOverlay>,
     pub forecast: Arc<ForecastSnapshot>,
     pub hub_transfers: Option<Arc<CompiledHubTransfers>>,
+    pub cancelled_trips: u64,
     pub generations: Generations,
 }
 
@@ -142,6 +144,7 @@ pub struct WorldSnapshot {
 pub struct World {
     timetable: ArcSwapOption<Timetable>,
     overlay: ArcSwap<RtOverlay>,
+    overlay_cancelled_trips: AtomicU64,
     forecast: Arc<ArcSwap<ForecastSnapshot>>,
     hub_transfers: ArcSwapOption<CompiledHubTransfers>,
     health: ArcSwap<HealthCounters>,
@@ -172,6 +175,7 @@ impl World {
         Self {
             timetable: ArcSwapOption::from(None),
             overlay: ArcSwap::from_pointee(RtOverlay::empty()),
+            overlay_cancelled_trips: AtomicU64::new(0),
             forecast: Arc::new(ArcSwap::from_pointee(ForecastSnapshot::none(0, now))),
             hub_transfers: ArcSwapOption::from(None),
             health: ArcSwap::from_pointee(HealthCounters::new(rt_freeze_threshold_sec)),
@@ -483,6 +487,7 @@ impl World {
         self.timetable.store(Some(tt));
         let mut empty = RtOverlay::empty();
         empty.generation = self.next_overlay_generation();
+        self.overlay_cancelled_trips.store(0, Ordering::Release);
         self.overlay.store(Arc::new(empty));
         self.health
             .store(Arc::new(HealthCounters::new(self.rt_freeze_threshold_sec)));
@@ -506,9 +511,16 @@ impl World {
         if self.swap_epoch.load(Ordering::SeqCst) != expected_epoch {
             return false;
         }
+        let cancelled = overlay.count_cancelled();
         self.overlay.store(Arc::new(overlay));
+        self.overlay_cancelled_trips
+            .store(cancelled, Ordering::Release);
         self.health.store(Arc::new(health));
         true
+    }
+
+    pub fn overlay_cancelled_trips(&self) -> u64 {
+        self.overlay_cancelled_trips.load(Ordering::Acquire)
     }
 
     /// Clones `(Arc<Timetable>, Arc<RtOverlay>, Arc<ForecastSnapshot>)`.
@@ -523,6 +535,7 @@ impl World {
                 return Err(SnapshotError::Unloaded);
             };
             let overlay = self.overlay.load_full();
+            let cancelled_trips = self.overlay_cancelled_trips.load(Ordering::Acquire);
             let forecast = self.forecast.load_full();
             let hub_transfers = self.hub_transfers.load_full();
             let tt_generation = self.tt_generation.load(Ordering::SeqCst);
@@ -539,6 +552,7 @@ impl World {
                 overlay,
                 forecast,
                 hub_transfers,
+                cancelled_trips,
                 generations,
             });
         }

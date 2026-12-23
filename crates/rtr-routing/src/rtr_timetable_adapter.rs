@@ -26,6 +26,7 @@ pub struct TimetableRtView<'a> {
     extra_trips: Vec<&'a AddedTrip>,
     extra_stop_routes: HashMap<u32, Vec<(u32, u32)>>,
     couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>>,
+    couplings_by_trip: HashMap<u32, Vec<u32>>,
     hub_transfers: Option<&'a CompiledHubTransfers>,
     min_policy_transfer_sec: u32,
 }
@@ -52,7 +53,10 @@ impl<'a> TimetableRtView<'a> {
             extra_trips.push(added);
         }
         let mut couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        let mut couplings_by_trip: HashMap<u32, Vec<u32>> = HashMap::new();
         for c in timetable.couplings() {
+            couplings_by_trip.entry(c.a.0).or_default().push(c.b.0);
+            couplings_by_trip.entry(c.b.0).or_default().push(c.a.0);
             if matches!(c.kind, CouplingKind::Split | CouplingKind::Join) {
                 couplings_by_trip_stop
                     .entry((c.a.0, c.at_stop.0))
@@ -75,6 +79,7 @@ impl<'a> TimetableRtView<'a> {
             extra_trips,
             extra_stop_routes,
             couplings_by_trip_stop,
+            couplings_by_trip,
             hub_transfers: None,
             min_policy_transfer_sec,
         }
@@ -471,10 +476,10 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .map(|b| b.id.clone());
             let stay_seated_next = self.timetable.stay_seated_next(tidx).map(|nt| nt.0);
             let coupling_peers = self
-                .timetable
-                .couplings_of(tidx)
-                .map(|c| if c.a == tidx { c.b.0 } else { c.a.0 })
-                .collect();
+                .couplings_by_trip
+                .get(&trip)
+                .cloned()
+                .unwrap_or_default();
             Some(ViewTripMeta {
                 trip_idx: trip,
                 line_name,

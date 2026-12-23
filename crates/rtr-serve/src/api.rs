@@ -110,7 +110,7 @@ struct LiveOverlayBody {
 
 fn build_live_overlay(
     a: &Assessment,
-    overlay: &RtOverlay,
+    cancelled_trips: u64,
     date_str: String,
     source: &'static str,
 ) -> LiveOverlayBody {
@@ -120,7 +120,7 @@ fn build_live_overlay(
         total_entities: a.rt.entity_count,
         matched_trips: a.rt.matched_trips,
         delayed_trips: a.health.active_delayed_trips,
-        canceled_trips: overlay.count_cancelled(),
+        canceled_trips: cancelled_trips,
         last_refresh_source: source,
         simulated_trip_ids: Vec::new(),
     }
@@ -165,7 +165,6 @@ pub async fn health(State(state): Shared) -> Response {
     let a = assess(&state, now);
     state.note_readiness(a.ready, a.degraded_reason);
     let degraded_reason = a.degraded_reason_str();
-    let overlay = state.world.overlay();
     let default_date = berlin_date(now)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default();
@@ -197,7 +196,12 @@ pub async fn health(State(state): Shared) -> Response {
     } else {
         "none"
     };
-    let live = build_live_overlay(&a, &overlay, default_date.clone(), live_source);
+    let live = build_live_overlay(
+        &a,
+        state.world.overlay_cancelled_trips(),
+        default_date.clone(),
+        live_source,
+    );
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(HealthBody {
@@ -762,9 +766,8 @@ struct BottleneckRow {
     rho: f64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct StationAgg {
-    name: String,
     n_events: u64,
     n_delayed_obs: u64,
     delay_sum_min: f64,
@@ -787,13 +790,13 @@ pub async fn bottlenecks(
     let tt = &snapshot.timetable;
     let overlay = &snapshot.overlay;
 
-    let mut aggs: HashMap<String, StationAgg> = HashMap::new();
+    let mut aggs: Vec<StationAgg> = vec![StationAgg::default(); tt.clusters().len()];
     for (&trip_idx, tr) in &overlay.trips {
         let stops = tt.stops_of_trip(trip_idx);
         let trip_canceled = tr.state.is_unavailable();
         let mut prev_delay_min: Option<f64> = None;
         for (pos, &stop_idx) in stops.iter().enumerate() {
-            let Some(cluster) = tt.cluster_of(stop_idx).and_then(|c| tt.cluster(c)) else {
+            let Some(cidx) = tt.cluster_of(stop_idx) else {
                 continue;
             };
             let ev_unavailable = trip_canceled || overlay.is_unavailable(trip_idx, pos);
@@ -807,11 +810,9 @@ pub async fn bottlenecks(
             if !ev_unavailable && delay_sec.is_none() {
                 continue;
             }
-            let key = cluster.id.canonical_key();
-            let agg = aggs.entry(key).or_insert_with(|| StationAgg {
-                name: cluster.name.clone(),
-                ..StationAgg::default()
-            });
+            let Some(agg) = aggs.get_mut(cidx.idx()) else {
+                continue;
+            };
             agg.n_events = agg.n_events.saturating_add(1);
             if ev_unavailable {
                 agg.n_canceled = agg.n_canceled.saturating_add(1);
@@ -835,13 +836,15 @@ pub async fn bottlenecks(
 
     let mut rows: Vec<BottleneckRow> = aggs
         .into_iter()
+        .enumerate()
         .filter(|(_, a)| a.n_events >= min_events)
-        .map(|(station_key, a)| {
+        .filter_map(|(ci, a)| {
+            let cl = tt.cluster(rtr_timetable::ClusterIdx(ci as u32))?;
             let n_total = a.n_events.max(1) as f64;
             let n_obs = a.n_delayed_obs.max(1) as f64;
-            BottleneckRow {
-                station_key,
-                name: a.name,
+            Some(BottleneckRow {
+                station_key: cl.id.canonical_key(),
+                name: cl.name.clone(),
                 n_events: a.n_events,
                 avg_delay: if a.n_delayed_obs > 0 {
                     a.delay_sum_min / n_obs
@@ -857,7 +860,7 @@ pub async fn bottlenecks(
                 p_gt15: a.n_gt15 as f64 / n_total,
                 cancel_rate: a.n_canceled as f64 / n_total,
                 rho: 0.0,
-            }
+            })
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -1270,9 +1273,16 @@ fn build_fallback_legs(
         .enumerate()
         .skip(start_leg_idx)
         .map(|(li, lg)| {
-            let from_name =
-                resolve_display_stop_name(tt, tt.stop_idx_str(&lg.from_stop), &lg.from_name);
-            let to_name = resolve_display_stop_name(tt, tt.stop_idx_str(&lg.to_stop), &lg.to_name);
+            let from_name = resolve_display_stop_name(
+                tt,
+                Some(rtr_timetable::StopIdx(lg.board_stop_idx)),
+                &lg.from_name,
+            );
+            let to_name = resolve_display_stop_name(
+                tt,
+                Some(rtr_timetable::StopIdx(lg.alight_stop_idx)),
+                &lg.to_name,
+            );
             FallbackLegApiView {
                 trip_id: trip_id_string(tt, alt, li, lg.trip_idx),
                 from_id: lg.from_stop.clone(),
@@ -1299,10 +1309,14 @@ fn it_expected_final_arr_min(it: &ResilientItinerary, day_anchor: i64) -> f64 {
     (arr_eff - day_anchor) as f64 / 60.0
 }
 
+/// `(sched_dep_utc, trip_idx, itin_idx, leg_idx)`.
+type ClusterLegIndex = HashMap<rtr_timetable::ClusterIdx, Vec<(i64, u32, usize, usize)>>;
+
 #[allow(clippy::too_many_arguments)]
 fn build_transfer_fallbacks(
     tt: &Timetable,
     route: &RouteResponse,
+    cluster_index: &ClusterLegIndex,
     it: &ResilientItinerary,
     prev: &rtr_routing::LegSummary,
     next: &rtr_routing::LegSummary,
@@ -1313,39 +1327,34 @@ fn build_transfer_fallbacks(
     day_anchor: i64,
 ) -> Vec<FallbackOptionApiView> {
     let transfer_cluster = tt
-        .stop_idx_str(&next.from_stop)
-        .and_then(|s| tt.cluster_of(s))
-        .or_else(|| {
-            tt.stop_idx_str(&prev.to_stop)
-                .and_then(|s| tt.cluster_of(s))
-        });
+        .cluster_of(rtr_timetable::StopIdx(next.board_stop_idx))
+        .or_else(|| tt.cluster_of(rtr_timetable::StopIdx(prev.alight_stop_idx)));
     let Some(t_cluster) = transfer_cluster else {
         return Vec::new();
     };
+    let Some(sorted_legs) = cluster_index.get(&t_cluster) else {
+        return Vec::new();
+    };
+    let start = sorted_legs.partition_point(|&(dep, _, _, _)| dep <= next.sched_dep.get());
     let mut best_by_trip: HashMap<u32, (usize, &ResilientItinerary)> = HashMap::new();
-    for alt in &route.itineraries {
-        if alt.id == it.id || alt.legs.iter().any(|l| l.rt_state.is_unavailable()) {
+    for &(_, trip_idx, alt_idx, li) in sorted_legs.iter().skip(start) {
+        if trip_idx == next.trip_idx {
             continue;
         }
-        for (li, al) in alt.legs.iter().enumerate() {
-            if al.trip_idx == next.trip_idx || al.sched_dep <= next.sched_dep {
-                continue;
-            }
-            let al_cluster = tt
-                .stop_idx_str(&al.from_stop)
-                .and_then(|s| tt.cluster_of(s));
-            if al_cluster != Some(t_cluster) {
-                continue;
-            }
-            match best_by_trip.get_mut(&al.trip_idx) {
-                Some(existing) => {
-                    if alt.arr_sched < existing.1.arr_sched {
-                        *existing = (li, alt);
-                    }
+        let Some(alt) = route.itineraries.get(alt_idx) else {
+            continue;
+        };
+        if alt.id == it.id {
+            continue;
+        }
+        match best_by_trip.get_mut(&trip_idx) {
+            Some(existing) => {
+                if alt.arr_sched < existing.1.arr_sched {
+                    *existing = (li, alt);
                 }
-                None => {
-                    best_by_trip.insert(al.trip_idx, (li, alt));
-                }
+            }
+            None => {
+                best_by_trip.insert(trip_idx, (li, alt));
             }
         }
     }
@@ -1516,18 +1525,43 @@ fn build_origin_cancel_fallbacks(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_itinerary_views(
     tt: &Timetable,
     overlay: &RtOverlay,
     forecast: &dyn ForecastSource,
     hub_transfers: Option<&CompiledHubTransfers>,
     route: &RouteResponse,
+    keep_id: Option<&str>,
     day_anchor: i64,
     fastest_exp_dur: Option<f64>,
 ) -> Vec<ItineraryApiView> {
+    // Pre-index non-canceled legs by boarding cluster sorted by sched_dep so
+    // fallback lookups run in O(log N) instead of O(I^2 * L^2).
+    let mut cluster_index: ClusterLegIndex = HashMap::new();
+    for (alt_idx, alt) in route.itineraries.iter().enumerate() {
+        if alt.legs.iter().any(|l| l.rt_state.is_unavailable()) {
+            continue;
+        }
+        for (li, al) in alt.legs.iter().enumerate() {
+            if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(al.board_stop_idx)) {
+                cluster_index.entry(cl).or_default().push((
+                    al.sched_dep.get(),
+                    al.trip_idx,
+                    alt_idx,
+                    li,
+                ));
+            }
+        }
+    }
+    for list in cluster_index.values_mut() {
+        list.sort_unstable_by_key(|&(dep, _, _, _)| dep);
+    }
+
     route
         .itineraries
         .iter()
+        .filter(|it| keep_id.is_none_or(|k| it.id == k))
         .map(|it| {
             let dep_min_local = (it.dep_sched.get() - day_anchor).div_euclid(60);
             let arr_min_local = (it.arr_sched.get() - day_anchor).div_euclid(60);
@@ -1592,9 +1626,11 @@ fn build_itinerary_views(
                     None
                 } else {
                     hub_transfers.and_then(|ht| {
-                        let fs = tt.stop_idx_str(&prev.to_stop)?;
-                        let ts = tt.stop_idx_str(&next.from_stop)?;
-                        let (_, floor_sec) = ht.resolve_same_cluster(tt, fs, ts)?;
+                        let (_, floor_sec) = ht.resolve_same_cluster(
+                            tt,
+                            rtr_timetable::StopIdx(prev.alight_stop_idx),
+                            rtr_timetable::StopIdx(next.board_stop_idx),
+                        )?;
                         Some((f64::from(floor_sec) / 60.0).round() as i64)
                     })
                 };
@@ -1619,6 +1655,7 @@ fn build_itinerary_views(
                 let fallbacks = build_transfer_fallbacks(
                     tt,
                     route,
+                    &cluster_index,
                     it,
                     prev,
                     next,
@@ -1628,11 +1665,14 @@ fn build_itinerary_views(
                     max_catch_delay_min,
                     day_anchor,
                 );
-                let prev_to_name =
-                    resolve_display_stop_name(tt, tt.stop_idx_str(&prev.to_stop), &prev.to_name);
+                let prev_to_name = resolve_display_stop_name(
+                    tt,
+                    Some(rtr_timetable::StopIdx(prev.alight_stop_idx)),
+                    &prev.to_name,
+                );
                 let next_from_name = resolve_display_stop_name(
                     tt,
-                    tt.stop_idx_str(&next.from_stop),
+                    Some(rtr_timetable::StopIdx(next.board_stop_idx)),
                     &next.from_name,
                 );
                 transfer_nodes.push(TransferNodeApiView {
@@ -1663,10 +1703,16 @@ fn build_itinerary_views(
                     let raw_trip_id = trip_meta
                         .map(|t| t.gtfs_id.to_string())
                         .unwrap_or_else(|| trip_id.clone());
-                    let from_name =
-                        resolve_display_stop_name(tt, tt.stop_idx_str(&l.from_stop), &l.from_name);
-                    let to_name =
-                        resolve_display_stop_name(tt, tt.stop_idx_str(&l.to_stop), &l.to_name);
+                    let from_name = resolve_display_stop_name(
+                        tt,
+                        Some(rtr_timetable::StopIdx(l.board_stop_idx)),
+                        &l.from_name,
+                    );
+                    let to_name = resolve_display_stop_name(
+                        tt,
+                        Some(rtr_timetable::StopIdx(l.alight_stop_idx)),
+                        &l.to_name,
+                    );
                     let terminus_name = trip_meta.and_then(|t| {
                         tt.stops_of_trip(TripIdx(l.trip_idx))
                             .last()
@@ -1900,19 +1946,6 @@ fn finish(state: &AppState, outcome: Result<Response, ApiError>) -> Response {
     }
 }
 
-/// Keeps only the single best itinerary when `include_alternatives = false`.
-fn trim_to_best(resp: &mut RouteResponse) {
-    let keep = resp.best_tradeoff_id.clone().or_else(|| {
-        resp.itineraries
-            .iter()
-            .min_by_key(|i| (i.arr_sched, i.dep_sched))
-            .map(|i| i.id.clone())
-    });
-    if let Some(id) = keep {
-        resp.itineraries.retain(|i| i.id == id);
-    }
-}
-
 async fn execute_route(
     state: &Arc<AppState>,
     snapshot: WorldSnapshot,
@@ -1976,10 +2009,18 @@ async fn execute_route(
         state.shadow.record_skipped_busy();
     }
 
-    let mut route = (*champion_response).clone();
-    if !req.include_alternatives {
-        trim_to_best(&mut route);
-    }
+    let route = champion_response;
+    let keep_id: Option<String> = if req.include_alternatives {
+        None
+    } else {
+        route.best_tradeoff_id.clone().or_else(|| {
+            route
+                .itineraries
+                .iter()
+                .min_by_key(|i| (i.arr_sched, i.dep_sched))
+                .map(|i| i.id.clone())
+        })
+    };
 
     let manifest = stamp(state, &snapshot, now, route.rng_record.replay_stamp())?;
     let a = assess_for_snapshot(state, Some(&snapshot), now);
@@ -1991,7 +2032,7 @@ async fn execute_route(
     } else {
         "none"
     };
-    let live = build_live_overlay(&a, &snapshot.overlay, date.clone(), live_source);
+    let live = build_live_overlay(&a, snapshot.cancelled_trips, date.clone(), live_source);
     let mut flags = a.degraded_flags;
     if matches!(route.forecast_availability, ForecastAvailability::Missing)
         && !flags.contains(&"no_forecast_allowed")
@@ -2033,6 +2074,7 @@ async fn execute_route(
         &*snapshot.forecast,
         snapshot.hub_transfers.as_deref(),
         &route,
+        keep_id.as_deref(),
         day_anchor,
         fastest_expected_duration_min,
     );

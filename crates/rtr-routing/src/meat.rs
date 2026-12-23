@@ -73,6 +73,11 @@ pub struct LegSummary {
     pub board_seq: u32,
     #[serde(default)]
     pub alight_seq: u32,
+    /// Internal timetable indices (skipped in JSON to keep API payloads unchanged).
+    #[serde(skip)]
+    pub board_stop_idx: u32,
+    #[serde(skip)]
+    pub alight_stop_idx: u32,
     pub has_forecast: bool,
     pub p_cancel: Option<f64>,
     pub p_delay_gt5: Option<f64>,
@@ -514,6 +519,8 @@ pub fn score_candidates<F: ForecastSource>(
                     base_transfer_walk_before_sec: l.base_transfer_walk_before_sec,
                     board_seq: l.board_seq,
                     alight_seq: l.alight_seq,
+                    board_stop_idx: l.board_stop_idx,
+                    alight_stop_idx: l.alight_stop_idx,
                     has_forecast: fc.is_some(),
                     p_cancel: fc.map(|f| f.p_cancel),
                     p_delay_gt5: fc.map(|f| f.p_gt5),
