@@ -717,15 +717,58 @@ export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
   let bestMass = 0.03;
   (it.transfer_nodes || []).forEach((tn, idx) => {
     const leg = it.legs?.[idx];
-    const fb = tn?.fallbacks?.[0];
-    if (!fb || !leg) return;
-    const mass = fb.joint_prob ?? fb.trigger_prob ?? 0;
-    if (mass > bestMass) {
-      bestMass = mass;
-      best = { ...fb, splitArr: legEffArr(leg) };
+    if (!leg) return;
+    for (const fb of tn?.fallbacks || []) {
+      const mass = fb.joint_prob ?? fb.trigger_prob ?? 0;
+      if (mass > bestMass) {
+        bestMass = mass;
+        best = { ...fb, splitArr: legEffArr(leg) };
+      }
     }
   });
   return best;
+}
+
+export function ledgerColumnLabels(hasAnyLive: boolean): {
+  leftCol: 'DB' | 'Sched';
+  keyHint: 'DB left · Est if ≠' | 'Sched left · Est if ≠';
+} {
+  return hasAnyLive
+    ? { leftCol: 'DB', keyHint: 'DB left · Est if ≠' }
+    : { leftCol: 'Sched', keyHint: 'Sched left · Est if ≠' };
+}
+
+export interface DetailVerdict {
+  cls: 'badge-brand' | 'badge-good' | 'badge-mid';
+  kind: 'best' | 'good' | 'warn';
+  text: string;
+}
+
+export function detailVerdict(
+  it: ResilientItinerary | null,
+  routeData: Pick<RouteApiResponse, 'itineraries' | 'best_tradeoff_id'> | null,
+  dlImpossible: boolean,
+  dlStr: string
+): DetailVerdict | null {
+  if (!it || !routeData || isItineraryCanceled(it)) return null;
+  if (dlImpossible) {
+    return { cls: 'badge-mid', kind: 'warn', text: `Cannot arrive by ${dlStr}` };
+  }
+  // Never crown a single re-fetched row against itself.
+  if ((routeData.itineraries || []).length <= 1) return null;
+  if (it.id === routeData.best_tradeoff_id) {
+    const deltaTxt = fmtDelta(it.metrics.delta_vs_fastest_min);
+    return {
+      cls: 'badge-brand',
+      kind: 'best',
+      text: `Best trade-off · ${deltaTxt === 'Fastest' ? 'fastest overall' : `${deltaTxt} vs fastest`}`,
+    };
+  }
+  const reliableEnough = it.transfers === 0 || (it.metrics.prob_no_missed_transfer ?? 0) >= 0.75;
+  if (it.metrics.is_pareto_optimal && !it.metrics.is_fsd_dominated && reliableEnough) {
+    return { cls: 'badge-good', kind: 'good', text: 'Top trade-off' };
+  }
+  return null;
 }
 
 export function legExpectedOverrun(lg: LegInfo): number {
