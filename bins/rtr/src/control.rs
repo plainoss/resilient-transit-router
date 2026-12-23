@@ -84,6 +84,11 @@ const PRIOR_RAMP_END_MIN: f64 = 120.0;
 const LIVE_ANCHOR_MIN_DELAY_MIN: f64 = 10.0;
 const LIVE_ANCHOR_RECOVERY_FRAC: f64 = 0.20;
 const LIVE_ANCHOR_MAX_RECOVERY_MIN: f64 = 15.0;
+/// Minimum ML-visible trip count at which the overlay is considered populated
+/// enough that subsequent small fluctuations do not bypass `ml_interval_secs`.
+const COLD_START_RT_SETTLED_TRIPS: usize = 500;
+/// Minimum absolute trip count before a cold-start RT jump triggers immediate re-inference.
+const COLD_START_RT_JUMP_MIN_TRIPS: usize = 100;
 const OBS_WEIGHT_MAX_EXCLUSIVE: f32 = MAX_OBS_UPSTREAM_WEIGHT - 0.01;
 const MIN_PROB_CLAMP: f64 = 1e-6;
 
@@ -2569,6 +2574,19 @@ fn select_ml_overlay(
     }
 }
 
+/// Returns `true` when the previous champion inference ran against an empty or
+/// partial RT overlay (e.g. cold-start `gen=1` before the first `gtfs.de` poll
+/// populated `World::open_overlay()`) and the ML-visible trip count has since
+/// jumped sharply, so unanchored startup forecasts are replaced immediately
+/// rather than waiting `ml_interval_secs`.
+fn should_refresh_for_cold_start_rt(prev_ml_trips: usize, cur_ml_trips: usize) -> bool {
+    prev_ml_trips < COLD_START_RT_SETTLED_TRIPS
+        && cur_ml_trips
+            >= prev_ml_trips
+                .saturating_mul(2)
+                .max(COLD_START_RT_JUMP_MIN_TRIPS)
+}
+
 fn run_inference_worker(
     state: Arc<AppState>,
     slots: Arc<Mutex<EngineSlots>>,
@@ -2586,6 +2604,7 @@ fn run_inference_worker(
     let mut rt_history = RtHistoryState::default();
     let mut forecast_retention = ForecastRetention::default();
     let mut last_infer_champ: Option<(EpochSec, u64, Option<String>)> = None;
+    let mut last_infer_champ_ml_trips: usize = 0;
     let mut last_infer_chall: Option<(EpochSec, u64, Option<String>)> = None;
     let mut last_far_infer: Option<(EpochSec, u64, Option<String>)> = None;
 
@@ -2727,7 +2746,11 @@ fn run_inference_worker(
                         }
                     }
                 };
-                let champ_due = champ.is_some() && is_due(&last_infer_champ, &champ_sha);
+                let ml_trip_count = ml_overlay.trips.len();
+                let champ_rt_jump = last_infer_champ.is_some()
+                    && should_refresh_for_cold_start_rt(last_infer_champ_ml_trips, ml_trip_count);
+                let champ_due =
+                    champ.is_some() && (is_due(&last_infer_champ, &champ_sha) || champ_rt_jump);
                 let chall_due = chall.is_some() && is_due(&last_infer_chall, &chall_sha);
 
                 if champ_due && let Some(ref c) = champ {
@@ -2764,6 +2787,7 @@ fn run_inference_worker(
                                 n_nodes: stats.n_nodes,
                             };
                             last_infer_champ = Some((now, tt_epoch, champ_sha.clone()));
+                            last_infer_champ_ml_trips = ml_trip_count;
                             tracing::info!(
                                 role = "champion",
                                 n_nodes = stats.n_nodes,
@@ -2774,6 +2798,8 @@ fn run_inference_worker(
                                 elapsed_ms = stats.elapsed_ms,
                                 imputation_ratio = stats.imputation_ratio,
                                 owner_unk_ratio = stats.owner_unk_ratio,
+                                ml_trips = ml_trip_count,
+                                cold_start_rt_jump = champ_rt_jump,
                                 scored_n = score_summary.n,
                                 mae_min = score_summary.mae_min,
                                 brier_gt15 = score_summary.brier_gt15,
@@ -9566,5 +9592,27 @@ mod tests {
             obs1.h_arr_min_raw,
         );
         assert_eq!(obs1_guarded, collapsed);
+    }
+
+    #[test]
+    fn cold_start_rt_jump_triggers_immediate_re_inference_only_until_settled() {
+        // Empty gen=1 -> first gtfs.de poll triggers immediate refresh.
+        assert!(!should_refresh_for_cold_start_rt(0, 0));
+        assert!(!should_refresh_for_cold_start_rt(0, 50));
+        assert!(should_refresh_for_cold_start_rt(0, 100));
+        assert!(should_refresh_for_cold_start_rt(0, 8_400));
+
+        // Partial SIRI-only gen=1 -> full gtfs.de overlay triggers immediate refresh.
+        assert!(!should_refresh_for_cold_start_rt(150, 299));
+        assert!(should_refresh_for_cold_start_rt(150, 300));
+        assert!(should_refresh_for_cold_start_rt(150, 8_400));
+        assert!(should_refresh_for_cold_start_rt(400, 800));
+
+        // Once overlay is populated (>= 500 trips), steady-state swings respect ml_interval_secs.
+        assert!(!should_refresh_for_cold_start_rt(500, 8_400));
+        assert!(!should_refresh_for_cold_start_rt(8_000, 8_500));
+
+        // Tiny test overlays (< 100 trips) never trigger spurious re-runs.
+        assert!(!should_refresh_for_cold_start_rt(1, 2));
     }
 }
