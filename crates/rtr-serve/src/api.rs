@@ -2147,36 +2147,27 @@ struct ApiWinners {
 /// Recomputes `best_*_id` winners from the post-reconciliation `ItineraryApiView`
 /// slice so headline badges always agree with fallback-adjusted metrics and
 /// `is_pareto_optimal` (excluding canceled itineraries whenever any viable exists).
+/// When `has_deadline` is true, all five winners apply the same deadline tier
+/// (`p_dl >= 0.5` -> `0`, `p_dl > 0.0` -> `1`, else `2`) before ranking;
+/// `best_reliable_id` ranks by `prob_on_time_15m` (`>= 0.99` top tier, fastest first).
 fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> ApiWinners {
+    let dl_tier_of = |it: &ItineraryApiView| -> u8 {
+        if !has_deadline {
+            return 0;
+        }
+        let p_dl = finite_opt(it.metrics.prob_arrive_by_deadline).unwrap_or(0.0);
+        if p_dl >= 0.5 {
+            0
+        } else if p_dl > 0.0 {
+            1
+        } else {
+            2
+        }
+    };
     let pick_min = |key: &dyn Fn(&ItineraryApiView) -> Option<f64>| -> Option<String> {
         itineraries
             .iter()
-            .filter_map(|it| key(it).map(|v| (it.is_canceled, v, it.id.as_str())))
-            .min_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.total_cmp(&b.1))
-                    .then_with(|| a.2.cmp(b.2))
-            })
-            .map(|(_, _, id)| id.to_string())
-    };
-    let best_tradeoff_id = if has_deadline {
-        itineraries
-            .iter()
-            .filter_map(|it| {
-                if !it.metrics.has_forecast {
-                    return None;
-                }
-                let ent = finite_opt(it.metrics.entropic_score_min)?;
-                let p_dl = finite_opt(it.metrics.prob_arrive_by_deadline).unwrap_or(0.0);
-                let dl_tier: u8 = if p_dl >= 0.5 {
-                    0
-                } else if p_dl > 0.0 {
-                    1
-                } else {
-                    2
-                };
-                Some((it.is_canceled, dl_tier, ent, it.id.as_str()))
-            })
+            .filter_map(|it| key(it).map(|v| (it.is_canceled, dl_tier_of(it), v, it.id.as_str())))
             .min_by(|a, b| {
                 a.0.cmp(&b.0)
                     .then_with(|| a.1.cmp(&b.1))
@@ -2184,15 +2175,14 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
                     .then_with(|| a.3.cmp(b.3))
             })
             .map(|(_, _, _, id)| id.to_string())
-    } else {
-        pick_min(&|it| {
-            it.metrics
-                .has_forecast
-                .then_some(it.metrics.entropic_score_min)
-                .flatten()
-                .filter(|v| v.is_finite())
-        })
     };
+    let best_tradeoff_id = pick_min(&|it| {
+        it.metrics
+            .has_forecast
+            .then_some(it.metrics.entropic_score_min)
+            .flatten()
+            .filter(|v| v.is_finite())
+    });
     let best_mean_id = pick_min(&|it| {
         it.metrics
             .has_forecast
@@ -2223,18 +2213,7 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
             let p = finite_opt(it.metrics.prob_on_time_15m)?;
             let dur =
                 finite_opt(it.metrics.expected_duration_min).unwrap_or(it.scheduled_duration_min);
-            let dl_tier: u8 = if !has_deadline {
-                0
-            } else {
-                let p_dl = finite_opt(it.metrics.prob_arrive_by_deadline).unwrap_or(0.0);
-                if p_dl >= 0.5 {
-                    0
-                } else if p_dl > 0.0 {
-                    1
-                } else {
-                    2
-                }
-            };
+            let dl_tier = dl_tier_of(it);
             let is_top_tier = p >= 0.99;
             Some((
                 it.is_canceled,
@@ -5280,20 +5259,28 @@ mod tests {
         let with_dl = pick_api_winners(&pool, true);
         assert_eq!(with_dl.reliable.as_deref(), Some("arr_0517"));
         assert_eq!(with_dl.tradeoff.as_deref(), Some("arr_0517"));
+        assert_eq!(with_dl.mean.as_deref(), Some("arr_0517"));
+        assert_eq!(with_dl.p90.as_deref(), Some("arr_0517"));
+        assert_eq!(with_dl.cvar90.as_deref(), Some("arr_0517"));
 
         let no_dl = pick_api_winners(&pool, false);
         assert_eq!(no_dl.reliable.as_deref(), Some("arr_0603"));
         assert_eq!(no_dl.tradeoff.as_deref(), Some("arr_0603"));
+        assert_eq!(no_dl.mean.as_deref(), Some("arr_0603"));
+        assert_eq!(no_dl.p90.as_deref(), Some("arr_0603"));
+        assert_eq!(no_dl.cvar90.as_deref(), Some("arr_0603"));
 
-        // When no viable candidate hits p_dl >= 0.5, prefer p_dl > 0.0 over p_dl == 0.0.
+        // When no viable candidate hits p_dl >= 0.5, all winners prefer p_dl > 0.0 over p_dl == 0.0.
         let partial_pool = vec![
             mk_view("arr_late", 300.0, 0.998, Some(0.0), false),
             mk_view("arr_maybe", 360.0, 0.920, Some(0.25), false),
         ];
-        assert_eq!(
-            pick_api_winners(&partial_pool, true).reliable.as_deref(),
-            Some("arr_maybe")
-        );
+        let pw = pick_api_winners(&partial_pool, true);
+        assert_eq!(pw.reliable.as_deref(), Some("arr_maybe"));
+        assert_eq!(pw.tradeoff.as_deref(), Some("arr_maybe"));
+        assert_eq!(pw.mean.as_deref(), Some("arr_maybe"));
+        assert_eq!(pw.p90.as_deref(), Some("arr_maybe"));
+        assert_eq!(pw.cvar90.as_deref(), Some("arr_maybe"));
     }
 
     #[test]
