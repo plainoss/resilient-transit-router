@@ -140,3 +140,119 @@ Captured via `ps -ww -p 1223` and `ps eww -p 1223` (env var **names only**, zero
   - `--enable-recalibrator true`
   - `--rt-poll-secs 30`
 - **Relevant env var names present:** `RTR_ADMIN_TOKEN` (no `DB_OPENBOARDS_*`, `MOBILITHEK_*`, `DELFI_*`, or `SIRI_*` vars set in the running process environment).
+
+---
+
+## 6. Stage 2 — Integration & Automated Test Gate (`feat/hybrid-rt-e2e`)
+
+Merged approved branches (`6a44098`, `6780259`, `6c60496`, `d0e8d88`, `102afd5`, `49e7721`) via octopus merge `526eed0`, applied `cargo fmt --all` (`bde4166`), and received independent final review approval (`main...bde4166`).
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Pass (0 warnings) |
+| `cargo test --workspace` | **389 passed, 0 failed, 4 ignored** (`rtr`: 31, `rtr-archive`: 5+1 doc, `rtr-cli`: 32, `rtr-core`: 29+1 doc, `rtr-ingest`: 70+6 int, `rtr-ml`: 18+3 int, `rtr-routing`: 47+22 int, `rtr-serve`: 33+60 int, `rtr-timetable`: 31) |
+| `cargo test -p rtr-ingest --features "eu-xml,http,openboards"` | **70 unit + 6 integration passed (1 ignored), 0 failed** |
+| `cargo check -p rtr --no-default-features --features edge` | Pass |
+| `quick-xml 0.42.0` license | Confirmed **`MIT`** in cargo registry cache (`cargo-deny` not installed) |
+| `web-app` (`tsc --noEmit` + `vite build`) | Pass (JS `473.05 kB`, CSS `67.41 kB`, built in `1.04 s`) |
+| Diff hygiene (`main...bde4166`) | 0 secrets, 0 `/Users/...` paths, 0 `unsafe`, 0 prod `unwrap`/`expect`/`panic` |
+
+---
+
+## 7. Stage 4 — Live 3-Mode Shadow Verification (`127.0.0.1:28084` / `:28085`)
+
+Built release binary `cargo build --release -p rtr` (`4m 13s`). Ran all 3 modes (plus rollback drill) against live DB OpenBoards v1, live IPv6 `has-a.name` SIRI-ET, and live `https://realtime.gtfs.de/realtime-free.pb` using isolated temp storage (removed after capture), a fresh random in-process `RTR_ADMIN_TOKEN`, and read-only main-checkout data + `<scratch>` model bundles. PID `1223` (`:8084`/`:8085`) was untouched throughout.
+
+### Mode Summary vs `:8084` Baseline
+
+| Metric | `:8084` Baseline (`gtfs-rt` only) | Mode 1 (3-Source Layered) | Mode 2 (2-Source Layered) | Mode 3a (SIRI Degraded Drill) | Mode 3b (Open-Only Rollback) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `/readyz` HTTP | `200` | **`200`** | **`200`** | **`200`** | **`200`** |
+| `degraded` / `degraded_flags` | `false` / `[]` | `false` / `[]` | `false` / `[]` | `false` / `["rt_siri_degraded"]` | `false` / `[]` |
+| `active_sources` | `["gtfs-rt"]` | `["openboards","siri","gtfs-rt"]` | `["openboards","gtfs-rt"]` | `["gtfs-rt"]` | `["gtfs-rt"]` |
+| `primary_source` | `gtfs-rt` | `openboards` | `openboards` | `gtfs-rt` | `gtfs-rt` |
+| `commercial_gated_active` | — | **`true`** | **`true`** | `false` | **`false`** |
+| `rtr_rt_entity_count` | `51,360` | **`54,722`** (`51,360`+`1,843`+`1,519`) | `53,247` (`51,379`+`1,868`) | `51,303` | `49,765` |
+| `rtr_rt_matched_trips` | `7,464` | **`8,086`** (peak `8,187`, **`+622` / `+8.3%`**) | **`8,060`** (peak `8,070`) | `7,454` | `7,369` |
+| `active_delayed_trips` | `1,474` | **`1,580`** (`+106`) | `1,491` | `1,396` | `1,377` |
+| `rtr_openboards_requests_total` | — | `164` (`0` err, **`0` 429**, **`0` circuit**) | `112` (`0` err, **`0` 429**, **`0` circuit**) | `0` | `0` |
+| `rtr_openboards_truncations_total` | — | `6` (`CITY_TRAIN` on `8011162`) | `5` (`CITY_TRAIN` on `8011162`, `8000261`) | `0` | `0` |
+| `rtr_openboards_matched_trips` | — | **`602`** (`18` swaps, `12` cancels) | **`601`** (`24` swaps, `10` cancels) | `0` | `0` |
+| `rtr_openboards_poll_duration_ms` | — | `40,165 ms` | `41,521 ms` | `0` | `0` |
+| `rtr_siri_requests_total` | — | `4` (`0` err, **`0` degraded**) | `0` | `2` (`2` err, **`1` degraded**) | `0` |
+| `rtr_siri_matched_trips` | — | `20` | `0` | `0` | `0` |
+| `rtr_rt_failures_total` | — | `0` | `0` | `0` | `0` |
+
+Note on `live_overlay.last_refresh_source`: mapped directly from `active_sources` by `live_refresh_source_label` (`api.rs:114-136`): Mode 1 -> `"live:openboards+siri+gtfs-rt"`, Mode 2 -> `"live:openboards+gtfs-rt"`, Modes 3a/3b -> `"live:gtfs-rt"`.
+
+### Sample Route Coverage & Latency (Mode 1 vs `:8084` Baseline)
+
+| OD Pair (`2026-12-23 21:20`) | Baseline `:8084` | Mode 1 `:28084` |
+| --- | --- | --- |
+| `Schifferstadt -> Bondorf` (`e1:bmf0 -> e1:c7b`) | HTTP `200`, `40` itins, `4,790.4 ms` | HTTP `200`, `40` itins, `7,844.8 ms` |
+| `Frankfurt (Main) Hbf -> Berlin Hbf` (`e1:1ok1 -> e1:4030`) | HTTP `200`, `40` itins, `759.3 ms` | HTTP `200`, `40` itins, `895.3 ms` |
+| `Köln Hbf -> München Hbf` (`e1:1zgn -> e1:11vv`) | HTTP `200`, `40` itins, `1,272.8 ms` | HTTP `200`, `40` itins, `832.4 ms` |
+
+### Bronze License Isolation Proof (Mode 1 `archive/bronze/`)
+
+- `license=cc_by_4/`: **2 files**, **100% `.xml.zst`** (SIRI-ET)
+- `license=cc_by_sa_4/`: **9 files**, **100% `.pb.zst`** (`realtime.gtfs.de`)
+- License partition violations: **`0`**
+- `openboards` / `commercial_gated` files anywhere in `bronze/` (and `silver/` absent): **`0`**
+
+### Operational Follow-Ups Observed
+- **`rtr_siri_matched_trips` = `20` (of `1,519` live journeys):** `siri_rt.rs` currently populates `StationCrosswalk` from `data/openboards_hubs.json` (63 hubs) only; also loading `data/raw/stations.csv` will expand IFOPT/EVA resolution across the full German rail network.
+- **OpenBoards `CITY_TRAIN` truncations:** `6` warnings in Mode 1 (all `8011162` Berlin S-Bahn) and `5` in Mode 2 (`8011162`, `8000261`) with `0` HTTP `429`s — consider a shorter `lookahead_min` (e.g., `30`) or separate S-Bahn handling if S-Bahn completeness beyond 50 entries matters.
+
+### Teardown Verification
+- All shadow `rtr` processes terminated cleanly; ports `28084` and `28085` verified closed (`open=False`).
+- `/tmp/rtr-shadow-e2e` deleted after capturing JSON summary.
+- PID `1223` (`./target-v2/release/rtr`) verified running and untouched (`ELAPSED 01:19:39`).
+
+---
+
+## 8. Stage 5 Cutover Command (Ready to Run)
+
+Preserves every flag from the PID `1223` baseline (Section 5) with OpenBoards + `has-a.name` SIRI-ET layered on top. Load `RTR_ADMIN_TOKEN`, `DB_OPENBOARDS_API_KEY`, and `DB_OPENBOARDS_CLIENT_ID` strictly from `.env` (never pass credentials as CLI flags):
+
+```bash
+set -a && source .env && set +a
+./target-v2/release/rtr \
+  --role monolith \
+  --bind 0.0.0.0:8084 \
+  --admin-bind 127.0.0.1:8085 \
+  --gtfs-dir data/raw \
+  --rail-only \
+  --rt-url https://realtime.gtfs.de/realtime-free.pb \
+  --rt-etag-file <scratch>/gtfsde_etag.json \
+  --data-dir data \
+  --web-dist web-app/dist \
+  --audit-jsonl <scratch>/rtr_audit_prod.jsonl \
+  --rtrm-bundle <scratch>/s2_l4_can_only_v2.rtrm \
+  --rtrm-pubkey <scratch>/test_rtrm.pk \
+  --rtrm-challenger-bundle <scratch>/s3_l4_live_only_v1.rtrm \
+  --rtrm-challenger-pubkey <scratch>/test_rtrm.pk \
+  --ml-threads 4 \
+  --ml-interval-secs 180 \
+  --wal-dir <scratch>/rtr_wal \
+  --archive-dir <scratch>/rtr_archive \
+  --archive-max-mb 2048 \
+  --archive-retention-hours 48 \
+  --service-days-ahead 2 \
+  --enable-recalibrator true \
+  --rt-poll-secs 30 \
+  --openboards-enabled \
+  --openboards-stations-file data/openboards_hubs.json \
+  --openboards-merge-mode layered \
+  --openboards-tier1-poll-secs 75 \
+  --openboards-tier2-poll-secs 240 \
+  --openboards-max-rpm 40 \
+  --openboards-burst 5 \
+  --openboards-lookahead-min 45 \
+  --rt-siri-url http://2a00-12d8-700e-0-9a12-3eb4-e927-3d9a.has-a.name/feed/siri/feed.xml \
+  --rt-siri-allow-http-host 2a00-12d8-700e-0-9a12-3eb4-e927-3d9a.has-a.name \
+  --rt-siri-poll-secs 60
+```
+
+**Instant rollback:** set `RTR_OPENBOARDS_ENABLED=false` (and optionally omit `--rt-siri-url`) and restart; `/readyz` returns `200` with `commercial_gated_active: false` in open-only `gtfs-rt` mode (verified in Mode 3b).
