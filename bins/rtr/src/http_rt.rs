@@ -20,12 +20,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rtr_core::{EpochSec, FeedId};
+use rtr_core::{EpochSec, FeedId, OpenLicense};
 use rtr_ingest::{
     HealthCounters, HttpConditionalFetcher, HttpFeedConfig, HttpFetchOutcome,
-    decode_gtfs_rt_into_overlay,
+    decode_gtfs_rt_into_overlay_with_license,
 };
-use rtr_serve::{AppState, AuditEvent, RefreshOutcome, RtFrameObserver};
+use rtr_serve::{AppState, AuditEvent, RefreshOutcome};
+
+use crate::control::OpenFrameSink;
 
 const DEFAULT_USER_AGENT: &str = concat!("resilient-transit-router/", env!("CARGO_PKG_VERSION"));
 
@@ -222,36 +224,35 @@ pub fn redact_url_for_log(raw: &str) -> String {
     }
 }
 
-fn refresh_http_blocking(
+fn apply_http_frame_blocking(
     state: &AppState,
-    source: &HttpRtSource,
-    observer: Option<&dyn RtFrameObserver>,
-) -> Result<Option<RefreshOutcome>, String> {
-    let epoch = state.world.epoch();
-    if epoch & 1 == 1 {
-        return Err("timetable swap in flight".to_string());
-    }
-    let tt = state
-        .world
-        .timetable()
-        .ok_or_else(|| "timetable not loaded".to_string())?;
-    let Some(frame) = source.fetch_frame()? else {
-        return Ok(None);
-    };
-    let now = state.now();
-    let feed_id = FeedId::new(&state.config.rt_feed_id).map_err(|e| e.to_string())?;
+    feed_id_str: &str,
+    frame: &HttpRtFrame,
+    epoch: u64,
+    tt: &rtr_timetable::Timetable,
+    observer: Option<&dyn OpenFrameSink>,
+) -> Result<RefreshOutcome, String> {
+    let fetched_ts = frame.fetched_ts;
+    let feed_id = FeedId::new(feed_id_str).map_err(|e| e.to_string())?;
     let mut health: HealthCounters = (*state.world.health()).clone();
     let prev_hash = health
         .feed_state(&feed_id)
         .map(|s| s.last_payload_sha256.clone());
     let generation = state.world.next_overlay_generation();
-    let overlay =
-        decode_gtfs_rt_into_overlay(&frame.bytes, feed_id, now, &tt, &mut health, generation)
-            .map_err(|e| e.to_string())?;
-    if let Some(today) = rtr_serve::berlin_date(now) {
+    let overlay = decode_gtfs_rt_into_overlay_with_license(
+        &frame.bytes,
+        feed_id,
+        fetched_ts,
+        tt,
+        &mut health,
+        generation,
+        OpenLicense::CcBySa4,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(today) = rtr_serve::berlin_date(fetched_ts) {
         health.reset_daily_counters_if_new_day(&today.format("%Y-%m-%d").to_string());
     }
-    health.update_from_overlay(&tt, &overlay, now);
+    health.update_from_overlay(tt, &overlay, fetched_ts);
     let changed = prev_hash.as_deref() != Some(frame.sha256_hex.as_str());
     let entity_count: u64 = overlay.feed_meta.iter().map(|m| m.entity_count).sum();
     let matched_trips: u64 = overlay.feed_meta.iter().map(|m| m.matched_trips).sum();
@@ -266,16 +267,41 @@ fn refresh_http_blocking(
     state.world.set_rt_unmatched_ratio(unmatched_ratio);
     if changed {
         if let Some(obs) = observer {
-            obs.on_frame_changed(&state.config.rt_feed_id, &frame.bytes, now);
+            obs.on_open_frame(
+                feed_id_str,
+                OpenLicense::CcBySa4,
+                "pb",
+                &frame.bytes,
+                fetched_ts,
+            );
         }
         state.notify_world_updated();
     }
-    Ok(Some(RefreshOutcome {
+    Ok(RefreshOutcome {
         changed,
         entity_count,
         matched_trips,
         overlay_generation: generation,
-    }))
+    })
+}
+
+fn refresh_http_blocking(
+    state: &AppState,
+    source: &HttpRtSource,
+    observer: Option<&dyn OpenFrameSink>,
+) -> Result<Option<RefreshOutcome>, String> {
+    let epoch = state.world.epoch();
+    if epoch & 1 == 1 {
+        return Err("timetable swap in flight".to_string());
+    }
+    let tt = state
+        .world
+        .timetable()
+        .ok_or_else(|| "timetable not loaded".to_string())?;
+    let Some(frame) = source.fetch_frame()? else {
+        return Ok(None);
+    };
+    apply_http_frame_blocking(state, source.feed_id(), &frame, epoch, &tt, observer).map(Some)
 }
 
 /// Runs one conditional-GET refresh on the blocking pool and records stats and
@@ -283,7 +309,7 @@ fn refresh_http_blocking(
 pub async fn refresh_http_once(
     state: &Arc<AppState>,
     source: &Arc<HttpRtSource>,
-    observer: Option<&Arc<dyn RtFrameObserver>>,
+    observer: Option<&Arc<dyn OpenFrameSink>>,
 ) -> Result<Option<RefreshOutcome>, String> {
     state.refresh.record_run();
     let st = Arc::clone(state);
@@ -319,7 +345,7 @@ pub async fn run_http_refresh_loop(
     state: Arc<AppState>,
     source: Arc<HttpRtSource>,
     poll: Duration,
-    observer: Option<Arc<dyn RtFrameObserver>>,
+    observer: Option<Arc<dyn OpenFrameSink>>,
 ) {
     let mut interval = tokio::time::interval(poll.max(Duration::from_secs(1)));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -379,11 +405,34 @@ mod tests {
         }
     }
 
-    struct CountingObserver(AtomicUsize);
+    struct CountingObserver {
+        count: AtomicUsize,
+        seen: Mutex<Vec<(String, OpenLicense, &'static str, EpochSec)>>,
+    }
 
-    impl RtFrameObserver for CountingObserver {
-        fn on_frame_changed(&self, _feed_id: &str, _raw_bytes: &[u8], _fetched_ts: EpochSec) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+    impl CountingObserver {
+        fn new() -> Self {
+            Self {
+                count: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl OpenFrameSink for CountingObserver {
+        fn on_open_frame(
+            &self,
+            feed_id: &str,
+            license: OpenLicense,
+            fmt: &'static str,
+            _raw_bytes: &[u8],
+            fetched_ts: EpochSec,
+        ) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.seen
+                .lock()
+                .unwrap()
+                .push((feed_id.to_string(), license, fmt, fetched_ts));
         }
     }
 
@@ -700,14 +749,15 @@ mod tests {
         state
             .world
             .install_timetable(Arc::new(synthetic_timetable()));
-        let observer = Arc::new(CountingObserver(AtomicUsize::new(0)));
-        let obs_dyn: Arc<dyn RtFrameObserver> = observer.clone();
+        let observer = Arc::new(CountingObserver::new());
+        let obs_dyn: Arc<dyn OpenFrameSink> = observer.clone();
 
         let mut feed_cfg = HttpFeedConfig::new(&url, DEFAULT_USER_AGENT);
         feed_cfg.max_retries = 1;
         feed_cfg.base_backoff = Duration::from_millis(15);
+        // Distinct feed_id vs state.config.rt_feed_id proves source.feed_id() is used.
         let source = Arc::new(
-            HttpRtSource::with_config("gtfs_rt", feed_cfg, Some(etag_path.clone())).unwrap(),
+            HttpRtSource::with_config("delfi_rt", feed_cfg, Some(etag_path.clone())).unwrap(),
         );
 
         // Step 1: 200 OK
@@ -718,11 +768,23 @@ mod tests {
         assert!(out1.changed);
         assert_eq!(out1.entity_count, 1);
         assert_eq!(out1.matched_trips, 1);
-        assert_eq!(observer.0.load(Ordering::SeqCst), 1);
+        assert_eq!(observer.count.load(Ordering::SeqCst), 1);
         let ov1 = state.world.overlay();
-        let fid = FeedId::new("gtfs_rt").unwrap();
+        let fid = FeedId::new("delfi_rt").unwrap();
         let fs1 = state.world.health().feed_state(&fid).cloned().unwrap();
-        assert_eq!(fs1.last_entity_change_ts, EpochSec::new(1_797_930_100));
+        // frame.fetched_ts (real wall clock from HttpConditionalFetcher) is used, NOT TestClock.
+        assert_ne!(fs1.last_entity_change_ts, EpochSec::new(1_797_930_100));
+        assert_eq!(
+            fs1.last_entity_change_ts,
+            ov1.feed_meta[0].last_fetched_ts
+        );
+        {
+            let seen = observer.seen.lock().unwrap();
+            assert_eq!(seen[0].0, "delfi_rt");
+            assert_eq!(seen[0].1, OpenLicense::CcBySa4);
+            assert_eq!(seen[0].2, "pb");
+            assert_eq!(seen[0].3, ov1.feed_meta[0].last_fetched_ts);
+        }
         assert!(etag_path.exists());
 
         // Step 2: 304 Not Modified keeps overlay Arc & last_entity_change_ts untouched
@@ -735,8 +797,8 @@ mod tests {
         assert!(Arc::ptr_eq(&ov1, &ov2));
         assert_eq!(ov2.generation, ov1.generation);
         let fs2 = state.world.health().feed_state(&fid).cloned().unwrap();
-        assert_eq!(fs2.last_entity_change_ts, EpochSec::new(1_797_930_100));
-        assert_eq!(observer.0.load(Ordering::SeqCst), 1);
+        assert_eq!(fs2.last_entity_change_ts, fs1.last_entity_change_ts);
+        assert_eq!(observer.count.load(Ordering::SeqCst), 1);
         assert_eq!(state.refresh.stats().failures, 0);
 
         // Step 3 -> 4: 500 backoff -> 200 OK v2
@@ -750,8 +812,9 @@ mod tests {
         let ov3 = state.world.overlay();
         assert!(!Arc::ptr_eq(&ov2, &ov3));
         let fs3 = state.world.health().feed_state(&fid).cloned().unwrap();
-        assert_eq!(fs3.last_entity_change_ts, EpochSec::new(1_797_930_200));
-        assert_eq!(observer.0.load(Ordering::SeqCst), 2);
+        assert_eq!(fs3.last_entity_change_ts, ov3.feed_meta[0].last_fetched_ts);
+        assert!(fs3.last_entity_change_ts >= fs1.last_entity_change_ts);
+        assert_eq!(observer.count.load(Ordering::SeqCst), 2);
         assert_eq!(state.refresh.stats().failures, 0);
 
         // Step 5 -> 6: exhausted 500 increments failures and leaves overlay intact
@@ -833,34 +896,6 @@ mod tests {
             encode_trip_delay_pb("T1", "20261222", next_berlin_day_matched_ts as u64, 0);
         let pb_empty = encode_empty_feed_pb(next_berlin_day_empty_ts as u64);
 
-        let (url, _recorded, server) = spawn_scripted_server(vec![
-            ScriptedResponse {
-                status: "200 OK",
-                headers: vec![],
-                body: pb_matched_delayed,
-            },
-            ScriptedResponse {
-                status: "200 OK",
-                headers: vec![],
-                body: pb_unmatched_same_day,
-            },
-            ScriptedResponse {
-                status: "200 OK",
-                headers: vec![],
-                body: pb_unmatched_next_day,
-            },
-            ScriptedResponse {
-                status: "200 OK",
-                headers: vec![],
-                body: pb_matched_ontime,
-            },
-            ScriptedResponse {
-                status: "200 OK",
-                headers: vec![],
-                body: pb_empty,
-            },
-        ]);
-
         let clock = Arc::new(TestClock::new(day1_ts));
         let clock_dyn: Arc<dyn Clock> = clock.clone();
         let (audit, audit_task) = AuditBus::spawn(32, Arc::clone(&clock_dyn), None);
@@ -870,20 +905,31 @@ mod tests {
             ..ServeConfig::default()
         };
         let state = AppState::new(config, clock_dyn, audit, None).unwrap();
-        state
-            .world
-            .install_timetable(Arc::new(synthetic_timetable()));
-        let mut feed_cfg = HttpFeedConfig::new(&url, DEFAULT_USER_AGENT);
-        feed_cfg.max_retries = 0;
-        let source = Arc::new(HttpRtSource::with_config("gtfs_rt", feed_cfg, None).unwrap());
+        let tt = Arc::new(synthetic_timetable());
+        state.world.install_timetable(Arc::clone(&tt));
+        let epoch = state.world.epoch();
 
         assert_eq!(state.world.rt_unmatched_ratio(), None);
 
+        let mk_frame = |bytes: Vec<u8>, ts: i64, sha: &str| HttpRtFrame {
+            feed_id: "gtfs_rt".to_string(),
+            bytes,
+            sha256_hex: sha.to_string(),
+            fetched_ts: EpochSec::new(ts),
+            etag: None,
+            last_modified: None,
+        };
+
         // 1. 2026-12-22 23:55 CET: matched delayed trip initializes day key and ratio 0.0
-        refresh_http_once(&state, &source, None)
-            .await
-            .unwrap()
-            .unwrap();
+        apply_http_frame_blocking(
+            &state,
+            "gtfs_rt",
+            &mk_frame(pb_matched_delayed, day1_ts, "s1"),
+            epoch,
+            &tt,
+            None,
+        )
+        .unwrap();
         {
             let health = state.world.health();
             assert_eq!(health.service_day_key(), Some("2026-12-22"));
@@ -892,11 +938,15 @@ mod tests {
         assert_eq!(state.world.rt_unmatched_ratio(), Some(0.0));
 
         // 2. 2026-12-22 23:59 CET: unmatched trip retains daily count, updates ratio to 1.0
-        clock.set(same_berlin_day_ts);
-        refresh_http_once(&state, &source, None)
-            .await
-            .unwrap()
-            .unwrap();
+        apply_http_frame_blocking(
+            &state,
+            "gtfs_rt",
+            &mk_frame(pb_unmatched_same_day, same_berlin_day_ts, "s2"),
+            epoch,
+            &tt,
+            None,
+        )
+        .unwrap();
         {
             let health = state.world.health();
             assert_eq!(health.service_day_key(), Some("2026-12-22"));
@@ -905,11 +955,15 @@ mod tests {
         assert_eq!(state.world.rt_unmatched_ratio(), Some(1.0));
 
         // 3. 2026-12-23 00:01 CET (still 2026-12-22 UTC): daily counter resets
-        clock.set(next_berlin_day_ts);
-        refresh_http_once(&state, &source, None)
-            .await
-            .unwrap()
-            .unwrap();
+        apply_http_frame_blocking(
+            &state,
+            "gtfs_rt",
+            &mk_frame(pb_unmatched_next_day, next_berlin_day_ts, "s3"),
+            epoch,
+            &tt,
+            None,
+        )
+        .unwrap();
         {
             let health = state.world.health();
             assert_eq!(health.service_day_key(), Some("2026-12-23"));
@@ -918,11 +972,15 @@ mod tests {
         assert_eq!(state.world.rt_unmatched_ratio(), Some(1.0));
 
         // 4. 2026-12-23 00:02 CET: matched on-time trip keeps count 0 and sets ratio 0.0
-        clock.set(next_berlin_day_matched_ts);
-        refresh_http_once(&state, &source, None)
-            .await
-            .unwrap()
-            .unwrap();
+        apply_http_frame_blocking(
+            &state,
+            "gtfs_rt",
+            &mk_frame(pb_matched_ontime, next_berlin_day_matched_ts, "s4"),
+            epoch,
+            &tt,
+            None,
+        )
+        .unwrap();
         {
             let health = state.world.health();
             assert_eq!(health.service_day_key(), Some("2026-12-23"));
@@ -931,15 +989,17 @@ mod tests {
         assert_eq!(state.world.rt_unmatched_ratio(), Some(0.0));
 
         // 5. 2026-12-23 00:03 CET: empty feed sets ratio to None
-        clock.set(next_berlin_day_empty_ts);
-        refresh_http_once(&state, &source, None)
-            .await
-            .unwrap()
-            .unwrap();
+        apply_http_frame_blocking(
+            &state,
+            "gtfs_rt",
+            &mk_frame(pb_empty, next_berlin_day_empty_ts, "s5"),
+            epoch,
+            &tt,
+            None,
+        )
+        .unwrap();
         assert_eq!(state.world.rt_unmatched_ratio(), None);
 
-        drop(source);
-        server.join().unwrap();
         drop(state);
         audit_task.abort();
         let _ = audit_task.await;

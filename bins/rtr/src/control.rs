@@ -20,11 +20,12 @@ use std::thread::JoinHandle;
 use std::time::{Instant, UNIX_EPOCH};
 
 use chrono::{Datelike, NaiveDate, Timelike};
-use rtr_archive::{ArchiveWriter, DELFI_RT_DEFAULT_LICENSE, ZstdNdjsonCodec};
+use rtr_archive::{ArchiveWriter, ZstdNdjsonCodec};
 use rtr_ml::rtr_core::{
     AgencyId, Clock, ClusterEpoch, ClusterId, DegradedReason, EpochSec, FactorVec, JourneyUidKey,
-    JourneyUidV2, MAX_OBS_UPSTREAM_WEIGHT, MIN_LEAD_SEC, OpenPayload, OperatorUid, RTRM_ALIGNMENT,
-    RTRM_HEADER_SIZE, RtrmHeader, SETTLE_LAG_SEC, SettledAt, StopId, TripId, sha256_hex,
+    JourneyUidV2, MAX_OBS_UPSTREAM_WEIGHT, MIN_LEAD_SEC, OpenLicense, OpenPayload, OperatorUid,
+    RTRM_ALIGNMENT, RTRM_HEADER_SIZE, RtrmHeader, SETTLE_LAG_SEC, SettledAt, StopId, TripId,
+    sha256_hex,
 };
 use rtr_ml::{
     CalibRecord, CancelCalibRecord, CancelCalibrator, CausalRecalibrator,
@@ -1247,9 +1248,41 @@ impl ModelReloader for ReloaderImpl {
 
 // --- Bronze archive writer & retention pruning ---
 
-type BronzeTx = SyncSender<(Vec<u8>, i64)>;
+type BronzeTx = SyncSender<(OpenLicense, &'static str, Vec<u8>, i64)>;
 
-/// Non-blocking Bronze frame observer that hands changed GTFS-RT payloads to a
+/// Per-feed licensed Bronze frame sink (reused by `http_rt` and future `siri_rt`).
+pub trait OpenFrameSink: Send + Sync {
+    fn on_open_frame(
+        &self,
+        feed_id: &str,
+        license: OpenLicense,
+        fmt: &'static str,
+        raw_bytes: &[u8],
+        fetched_ts: EpochSec,
+    );
+}
+
+fn is_disallowed_bronze_feed(feed_id: &str) -> bool {
+    let norm = feed_id.trim().to_ascii_lowercase();
+    norm.contains("openboards") || norm.contains("commercial_gated")
+}
+
+/// Explicit open-feed allowlist for Bronze archiving.
+/// Rejects `"openboards"`, `"commercial_gated"`, and any unrecognized feed ID.
+fn classify_open_bronze_feed(feed_id: &str) -> Option<(OpenLicense, &'static str)> {
+    if is_disallowed_bronze_feed(feed_id) {
+        return None;
+    }
+    let norm = feed_id.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "gtfs_rt" | "gtfs-rt" | "realtime.gtfs.de" | "delfi_rt" | "delfi-rt"
+        | "mobilithek_delfi" => Some((OpenLicense::CcBySa4, "pb")),
+        "siri" | "siri_hasaname" | "siri-hasaname" => Some((OpenLicense::CcBy4, "xml")),
+        _ => None,
+    }
+}
+
+/// Non-blocking Bronze frame observer that hands changed open-feed payloads to a
 /// dedicated writer thread via a bounded `sync_channel` and enforces bounded
 /// age/size retention strictly within `archive_dir/bronze`.
 pub struct BronzeObserver {
@@ -1276,14 +1309,14 @@ impl BronzeObserver {
             .map_err(|e| format!("failed to create archive dir: {e}"))?;
         let max_bytes = archive_max_mb.saturating_mul(1024 * 1024);
         let retention_secs = archive_retention_hours.saturating_mul(3600);
-        let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, i64)>(BRONZE_QUEUE_CAP);
+        let (tx, rx) = mpsc::sync_channel::<(OpenLicense, &'static str, Vec<u8>, i64)>(BRONZE_QUEUE_CAP);
         let thread = std::thread::Builder::new()
             .name("rtr-bronze".to_string())
             .spawn(move || {
                 let writer = ArchiveWriter::new(archive_dir.clone(), ZstdNdjsonCodec::default());
-                while let Ok((bytes, ts_sec)) = rx.recv() {
-                    let payload = OpenPayload::new(DELFI_RT_DEFAULT_LICENSE, bytes.as_slice());
-                    match writer.write_bronze_open(&payload, "pb", ts_sec) {
+                while let Ok((license, fmt, bytes, ts_sec)) = rx.recv() {
+                    let payload = OpenPayload::new(license, bytes.as_slice());
+                    match writer.write_bronze_open(&payload, fmt, ts_sec) {
                         Ok(res) if !res.deduplicated => {
                             let pruned = prune_bronze_archive(
                                 &archive_dir,
@@ -1296,13 +1329,13 @@ impl BronzeObserver {
                                     pruned_files = pruned,
                                     max_mb = archive_max_mb,
                                     retention_hours = archive_retention_hours,
-                                    "pruned expired Bronze .pb.zst archive files"
+                                    "pruned expired Bronze archive files"
                                 );
                             }
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            tracing::warn!(error = %err, "failed to archive Bronze GTFS-RT frame");
+                            tracing::warn!(error = %err, fmt, "failed to archive Bronze open frame");
                         }
                     }
                 }
@@ -1312,6 +1345,37 @@ impl BronzeObserver {
             tx: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
         }))
+    }
+
+    /// Enqueues an open-licensed frame into the Bronze writer after enforcing
+    /// the explicit open-feed allowlist (defense-in-depth against commercial-gated leaks).
+    pub fn record_open_frame(
+        &self,
+        feed_id: &str,
+        license: OpenLicense,
+        fmt: &'static str,
+        raw_bytes: &[u8],
+        fetched_ts: EpochSec,
+    ) -> bool {
+        if is_disallowed_bronze_feed(feed_id) || classify_open_bronze_feed(feed_id).is_none() {
+            tracing::warn!(
+                feed_id = %feed_id,
+                "dropping disallowed or commercial-gated feed from Bronze archive"
+            );
+            return false;
+        }
+        let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = guard.as_ref() {
+            if tx
+                .try_send((license, fmt, raw_bytes.to_vec(), fetched_ts.get()))
+                .is_err()
+            {
+                tracing::warn!(feed_id = %feed_id, "Bronze archive queue full or closed; dropping frame");
+                return false;
+            }
+            return true;
+        }
+        false
     }
 
     pub fn shutdown(&self) {
@@ -1330,14 +1394,29 @@ impl BronzeObserver {
     }
 }
 
+impl OpenFrameSink for BronzeObserver {
+    fn on_open_frame(
+        &self,
+        feed_id: &str,
+        license: OpenLicense,
+        fmt: &'static str,
+        raw_bytes: &[u8],
+        fetched_ts: EpochSec,
+    ) {
+        let _ = self.record_open_frame(feed_id, license, fmt, raw_bytes, fetched_ts);
+    }
+}
+
 impl RtFrameObserver for BronzeObserver {
-    fn on_frame_changed(&self, _feed_id: &str, raw_bytes: &[u8], fetched_ts: EpochSec) {
-        let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(tx) = guard.as_ref()
-            && tx.try_send((raw_bytes.to_vec(), fetched_ts.get())).is_err()
-        {
-            tracing::warn!("Bronze archive queue full or closed; dropping frame");
-        }
+    fn on_frame_changed(&self, feed_id: &str, raw_bytes: &[u8], fetched_ts: EpochSec) {
+        let Some((license, fmt)) = classify_open_bronze_feed(feed_id) else {
+            tracing::warn!(
+                feed_id = %feed_id,
+                "rejecting disallowed or unknown feed from Bronze archive"
+            );
+            return;
+        };
+        let _ = self.record_open_frame(feed_id, license, fmt, raw_bytes, fetched_ts);
     }
 }
 
@@ -1347,10 +1426,10 @@ struct BronzeFileEntry {
     mtime_sec: i64,
 }
 
-fn is_pb_zst(path: &Path) -> bool {
+fn is_bronze_zst(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|name| name.ends_with(".pb.zst"))
+        .is_some_and(|name| name.ends_with(".pb.zst") || name.ends_with(".xml.zst"))
 }
 
 /// Prunes oldest `.pb.zst` files strictly inside `archive_dir/bronze` by age and
@@ -1392,7 +1471,7 @@ fn prune_bronze_archive(
                 stack.push(path);
                 continue;
             }
-            if !ft.is_file() || !is_pb_zst(&path) {
+            if !ft.is_file() || !is_bronze_zst(&path) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -1421,7 +1500,7 @@ fn prune_bronze_archive(
     let mut pruned = 0usize;
 
     let try_remove = |path: &Path| -> bool {
-        if !path.starts_with(&bronze_root) || !is_pb_zst(path) {
+        if !path.starts_with(&bronze_root) || !is_bronze_zst(path) {
             return false;
         }
         match fs::remove_file(path) {
@@ -2198,6 +2277,12 @@ impl ControlPlane {
             .map(|b| Arc::clone(b) as Arc<dyn RtFrameObserver>)
     }
 
+    /// Optional [`BronzeObserver`] handle implementing [`OpenFrameSink`] for
+    /// per-feed licensed archiving (`http_rt` and future `siri_rt`).
+    pub fn bronze_observer(&self) -> Option<Arc<BronzeObserver>> {
+        self.bronze.as_ref().map(Arc::clone)
+    }
+
     /// Appends a causal calibration record to `HourlyWal` (if enabled) and
     /// immediately updates `World::calib_wal_offset`.
     #[allow(dead_code)]
@@ -2436,6 +2521,22 @@ impl ForecastRetention {
     }
 }
 
+/// Selects the RT overlay visible to ML inference, `rt_history`, WAL settlement,
+/// and live scoring. Defaults strictly to `World::open_overlay()` so
+/// commercial-gated OpenBoards data never leaks into ML/WAL/scoring unless
+/// `allow_ml_features` is explicitly enabled.
+fn select_ml_overlay(
+    state: &AppState,
+    served_overlay: &Arc<RtOverlay>,
+    allow_ml_features: bool,
+) -> Arc<RtOverlay> {
+    if allow_ml_features {
+        Arc::clone(served_overlay)
+    } else {
+        state.world.open_overlay()
+    }
+}
+
 fn run_inference_worker(
     state: Arc<AppState>,
     slots: Arc<Mutex<EngineSlots>>,
@@ -2496,6 +2597,12 @@ fn run_inference_worker(
                 let rt_frozen =
                     state.world.health().snapshot(now).degraded_reason == DegradedReason::RtFrozen;
 
+                let ml_overlay = select_ml_overlay(
+                    &state,
+                    &world_snap.overlay,
+                    state.config.rt_openboards_allow_ml_features,
+                );
+
                 // Refresh timetable-epoch-scoped caches lazily.
                 if hub_topo_cache
                     .as_ref()
@@ -2503,7 +2610,7 @@ fn run_inference_worker(
                 {
                     hub_topo_cache = Some(HubTopologyCache::build(tt_epoch, &world_snap.timetable));
                 }
-                rt_history.update(tt_epoch, &world_snap.timetable, &world_snap.overlay, now);
+                rt_history.update(tt_epoch, &world_snap.timetable, &ml_overlay, now);
 
                 // Settle matured delay + cancel outcomes into HourlyWal and rolling 24h LiveScoreWindow.
                 {
@@ -2511,7 +2618,7 @@ fn run_inference_worker(
                     let (emitted_delay, emitted_cancel, offset) = tracker.settle_due_with_tt(
                         tt_epoch,
                         Some(&world_snap.timetable),
-                        &world_snap.overlay,
+                        &ml_overlay,
                         wal_guard.as_mut(),
                         &*state.clock,
                     );
@@ -2596,7 +2703,7 @@ fn run_inference_worker(
                 if champ_due && let Some(ref c) = champ {
                     match infer_snapshot_with_context(
                         &world_snap.timetable,
-                        &world_snap.overlay,
+                        &ml_overlay,
                         c,
                         now,
                         &params,
@@ -2681,7 +2788,7 @@ fn run_inference_worker(
                     if far_due && last_infer_champ.is_some() {
                         match infer_snapshot_tiered(
                             &world_snap.timetable,
-                            &world_snap.overlay,
+                            &ml_overlay,
                             c,
                             now,
                             &params,
@@ -2724,7 +2831,7 @@ fn run_inference_worker(
                 if chall_due && let Some(ref ch) = chall {
                     match infer_snapshot_with_context(
                         &world_snap.timetable,
-                        &world_snap.overlay,
+                        &ml_overlay,
                         ch,
                         now,
                         &params,
@@ -7773,5 +7880,206 @@ mod tests {
         // Offline-dependent cols stay honestly masked (imputed to 0.0).
         assert_eq!(b.x_num[base_n + cidx("rem_recovery_capacity")], 0.0);
         assert_eq!(b.x_num[base_n + cidx("rem_reserve_est")], 0.0);
+    }
+
+    #[test]
+    fn bronze_observer_rejects_openboards_and_commercial_gated_feeds() {
+        let dir = temp_dir("bronze_allowlist");
+        let obs = BronzeObserver::spawn_with_retention(dir.clone(), 64, 48).unwrap();
+
+        for rejected in [
+            "openboards",
+            "OpenBoards_v1",
+            "db-openboards",
+            "commercial_gated",
+            "unknown_feed",
+        ] {
+            assert!(
+                !obs.record_open_frame(
+                    rejected,
+                    OpenLicense::CcBySa4,
+                    "pb",
+                    b"blocked-payload",
+                    EpochSec::new(1_797_940_000),
+                ),
+                "expected BronzeObserver to reject {rejected}"
+            );
+            obs.on_frame_changed(rejected, b"blocked-payload", EpochSec::new(1_797_940_001));
+        }
+        obs.shutdown();
+
+        // No files may have been written for any rejected feed.
+        let bronze_dir = dir.join("bronze");
+        assert!(
+            !bronze_dir.exists()
+                || std::fs::read_dir(&bronze_dir)
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "expected empty bronze dir when only disallowed feeds were sent"
+        );
+
+        // Allowed open feeds succeed (GTFS-RT pb + SIRI xml).
+        let obs2 = BronzeObserver::spawn_with_retention(dir.clone(), 64, 48).unwrap();
+        assert!(obs2.record_open_frame(
+            "gtfs_rt",
+            OpenLicense::CcBySa4,
+            "pb",
+            b"open-gtfs-rt-bytes",
+            EpochSec::new(1_797_940_002),
+        ));
+        assert!(obs2.record_open_frame(
+            "siri_hasaname",
+            OpenLicense::CcBy4,
+            "xml",
+            b"<Siri/>",
+            EpochSec::new(1_797_940_003),
+        ));
+        obs2.shutdown();
+
+        let mut exts = Vec::new();
+        let mut stack = vec![bronze_dir];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    exts.push(name.to_string());
+                }
+            }
+        }
+        assert!(
+            exts.iter().any(|n| n.ends_with(".pb.zst")),
+            "expected .pb.zst for gtfs_rt: {exts:?}"
+        );
+        assert!(
+            exts.iter().any(|n| n.ends_with(".xml.zst")),
+            "expected .xml.zst for siri_hasaname: {exts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ml_overlay_selector_isolates_commercial_gated_unless_opted_in() {
+        use rtr_core::{COMMERCIAL_GATED_TAG, FeedId, GatedPayload, RealtimeState};
+        use rtr_serve::rtr_timetable::{FeedRtMeta, TripRt};
+        use rtr_serve::{AuditBus, ServeConfig};
+
+        let now = 1_797_940_000;
+        let (tt, _open_ov) = build_window_test_timetable(now);
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock(now));
+        let (audit, audit_task) = AuditBus::spawn(16, Arc::clone(&clock), None);
+        let state = AppState::new(
+            ServeConfig {
+                allow_no_forecast: true,
+                rt_openboards_enabled: true,
+                ..ServeConfig::default()
+            },
+            clock,
+            audit,
+            None,
+        )
+        .unwrap();
+        state.world.set_rt_openboards_enabled(true);
+        state.world.install_timetable(Arc::new(tt));
+
+        // Publish open GTFS-RT overlay on trip 0.
+        let mut open_ov = RtOverlay::empty();
+        open_ov.snapshot_ts = Some(EpochSec::new(now));
+        open_ov.set_trip(
+            TripIdx(0),
+            TripRt {
+                trip_delay_sec: Some(60),
+                state: RealtimeState::Delayed(60),
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(now)),
+                track_overrides: Vec::new(),
+            },
+        );
+        open_ov.feed_meta.push(FeedRtMeta {
+            feed_id: FeedId::new("gtfs_rt").unwrap(),
+            feed_idx: None,
+            feed_timestamp: Some(EpochSec::new(now)),
+            last_fetched_ts: EpochSec::new(now),
+            last_entity_change_ts: EpochSec::new(now),
+            payload_sha256: "open-sha".into(),
+            entity_count: 1,
+            matched_trips: 1,
+            unmatched_entities: 0,
+            added_trips: 0,
+            cancelled_trips: 0,
+            license_tag: Some("cc_by_sa_4".into()),
+        });
+        assert!(state.world.publish_overlay(
+            state.world.epoch(),
+            open_ov,
+            rtr_serve::rtr_ingest::HealthCounters::with_defaults()
+        ));
+
+        // Publish commercial-gated OpenBoards overlay with a distinct delay on trip 0.
+        let mut gated_ov = RtOverlay::empty();
+        gated_ov.snapshot_ts = Some(EpochSec::new(now + 10));
+        gated_ov.set_trip(
+            TripIdx(0),
+            TripRt {
+                trip_delay_sec: Some(900),
+                state: RealtimeState::Delayed(900),
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(now + 10)),
+                track_overrides: Vec::new(),
+            },
+        );
+        gated_ov.feed_meta.push(FeedRtMeta {
+            feed_id: FeedId::new("openboards").unwrap(),
+            feed_idx: None,
+            feed_timestamp: Some(EpochSec::new(now + 10)),
+            last_fetched_ts: EpochSec::new(now + 10),
+            last_entity_change_ts: EpochSec::new(now + 10),
+            payload_sha256: "gated-sha".into(),
+            entity_count: 1,
+            matched_trips: 1,
+            unmatched_entities: 0,
+            added_trips: 0,
+            cancelled_trips: 0,
+            license_tag: Some(COMMERCIAL_GATED_TAG.into()),
+        });
+        assert!(state.world.publish_gated_overlay(
+            state.world.epoch(),
+            GatedPayload::new_commercial_gated(gated_ov),
+            rtr_serve::rtr_ingest::HealthCounters::with_defaults()
+        ));
+
+        let snap = state.world.snapshot().unwrap();
+        assert!(snap.overlay.contains_commercial_gated());
+
+        // Default (allow_ml_features = false): ML/history/WAL/scoring see ONLY open_overlay.
+        let gated_off = select_ml_overlay(&state, &snap.overlay, false);
+        assert!(!gated_off.contains_commercial_gated());
+        assert_eq!(
+            gated_off.trips.get(&TripIdx(0)).and_then(|t| t.event_at(0).dep_delay_sec),
+            Some(60)
+        );
+
+        // Explicitly opted-in (allow_ml_features = true): ML sees served overlay (expanded stop events).
+        let gated_on = select_ml_overlay(&state, &snap.overlay, true);
+        assert!(gated_on.contains_commercial_gated());
+        assert_eq!(
+            gated_on.trips.get(&TripIdx(0)).and_then(|t| t.event_at(0).dep_delay_sec),
+            Some(900)
+        );
+
+        // Guardrail check: every single world_snap.overlay access in run_inference_worker
+        // was replaced with ml_overlay (all 5 sites).
+        let src = include_str!("control.rs");
+        let needle = concat!("&world_snap", ".overlay");
+        assert_eq!(
+            src.matches(needle).count(),
+            1,
+            "expected only the single select_ml_overlay(&state, {needle}, ...) call"
+        );
+        drop(state);
+        audit_task.abort();
+        let _ = audit_task.await;
     }
 }

@@ -17,6 +17,8 @@
 mod control;
 #[cfg(feature = "control")]
 mod http_rt;
+#[cfg(feature = "control")]
+mod openboards_rt;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -275,6 +277,84 @@ struct Args {
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_ML_INTERVAL_SECS", default_value_t = 120)]
     ml_interval_secs: u64,
+
+    /// Enable commercial-gated DB OpenBoards v1 primary RT lane (default OFF).
+    /// Requires `DB_OPENBOARDS_API_KEY` and `DB_OPENBOARDS_CLIENT_ID` strictly from env.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_OPENBOARDS_ENABLED", default_value_t = false)]
+    openboards_enabled: bool,
+
+    /// DB OpenBoards v1 base URL.
+    #[cfg(feature = "control")]
+    #[arg(
+        long,
+        env = "RTR_OPENBOARDS_BASE_URL",
+        default_value = rtr_ingest::DEFAULT_OPENBOARDS_BASE_URL
+    )]
+    openboards_base_url: String,
+
+    /// Path to `openboards_hubs.json` catalog.
+    #[cfg(feature = "control")]
+    #[arg(
+        long,
+        env = "RTR_OPENBOARDS_STATIONS_FILE",
+        default_value = "data/openboards_hubs.json"
+    )]
+    openboards_stations_file: PathBuf,
+
+    /// Max sustained DB OpenBoards request rate in RPM (clamped `5..=55`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_OPENBOARDS_MAX_RPM", default_value_t = 40)]
+    openboards_max_rpm: u32,
+
+    /// DB OpenBoards token-bucket burst size (clamped `1..=10`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_OPENBOARDS_BURST", default_value_t = 5)]
+    openboards_burst: u32,
+
+    /// DB OpenBoards `timeWindow` lookahead in minutes (`1..=60`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_OPENBOARDS_LOOKAHEAD_MIN", default_value_t = 45)]
+    openboards_lookahead_min: u32,
+
+    /// DB OpenBoards Tier-1 hub poll interval in seconds (`DIRECT`, 1 EVA/POST).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_OPENBOARDS_TIER1_POLL_SECS", default_value_t = 75)]
+    openboards_tier1_poll_secs: u64,
+
+    /// DB OpenBoards Tier-2 round-robin poll interval in seconds (`NONE` batch).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_OPENBOARDS_TIER2_POLL_SECS", default_value_t = 240)]
+    openboards_tier2_poll_secs: u64,
+
+    /// Multi-source RT merge mode: `layered` | `failover` | `primary-only`.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_OPENBOARDS_MERGE_MODE", default_value = "layered")]
+    openboards_merge_mode: String,
+
+    /// Allow commercial-gated OpenBoards features into ML/WAL/scoring (default OFF).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_OPENBOARDS_ALLOW_ML_FEATURES", default_value_t = false)]
+    openboards_allow_ml_features: bool,
+
+    /// Optional `has-a.name` SIRI-ET feed URL (`cc_by_4`; poller hook staged).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RT_SIRI_URL")]
+    rt_siri_url: Option<String>,
+
+    /// Explicit host-scoped HTTP allowlist entry for `--rt-siri-url` (never global TLS bypass).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RT_SIRI_ALLOW_HTTP_HOST")]
+    rt_siri_allow_http_host: Option<String>,
+
+    /// Polling interval in seconds for the optional SIRI-ET lane.
+    #[cfg(feature = "control")]
+    #[arg(
+        long,
+        env = "RTR_RT_SIRI_POLL_SECS",
+        default_value_t = rtr_serve::config::DEFAULT_RT_SIRI_POLL_SECS
+    )]
+    rt_siri_poll_secs: u64,
 }
 
 fn init_tracing() {
@@ -380,6 +460,18 @@ fn resolve_rt_client_identity(
     }
 }
 
+#[cfg(feature = "control")]
+fn validate_merge_mode(raw: &str) -> Result<rtr_serve::config::RtMergeMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "layered" => Ok(rtr_serve::config::RtMergeMode::Layered),
+        "failover" => Ok(rtr_serve::config::RtMergeMode::Failover),
+        "primary-only" | "primary_only" => Ok(rtr_serve::config::RtMergeMode::PrimaryOnly),
+        other => Err(format!(
+            "invalid --openboards-merge-mode {other:?}: expected layered | failover | primary-only"
+        )),
+    }
+}
+
 fn validate_rt_args(
     rt_file: Option<&std::path::Path>,
     rt_url: Option<&str>,
@@ -480,10 +572,52 @@ async fn run(args: Args) -> Result<(), String> {
     #[cfg(not(feature = "control"))]
     let calendar_json_for_config: Option<PathBuf> = None;
 
+    #[cfg(feature = "control")]
+    let openboards_enabled = args.openboards_enabled;
+    #[cfg(not(feature = "control"))]
+    let openboards_enabled = false;
+    #[cfg(feature = "control")]
+    let rt_merge_mode = validate_merge_mode(&args.openboards_merge_mode)?;
+    #[cfg(not(feature = "control"))]
+    let rt_merge_mode = rtr_serve::config::RtMergeMode::Layered;
+    #[cfg(feature = "control")]
+    let rt_openboards_allow_ml_features = args.openboards_allow_ml_features;
+    #[cfg(not(feature = "control"))]
+    let rt_openboards_allow_ml_features = false;
+    #[cfg(feature = "control")]
+    let rt_siri_url = args
+        .rt_siri_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    #[cfg(not(feature = "control"))]
+    let rt_siri_url: Option<String> = None;
+    #[cfg(feature = "control")]
+    let rt_siri_allow_http_host = args
+        .rt_siri_allow_http_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    #[cfg(not(feature = "control"))]
+    let rt_siri_allow_http_host: Option<String> = None;
+    #[cfg(feature = "control")]
+    let rt_siri_poll_secs = args.rt_siri_poll_secs;
+    #[cfg(not(feature = "control"))]
+    let rt_siri_poll_secs = rtr_serve::config::DEFAULT_RT_SIRI_POLL_SECS;
+
+    #[cfg(feature = "control")]
+    let openboards_creds = if openboards_enabled {
+        Some(openboards_rt::OpenBoardsCredentials::from_env()?)
+    } else {
+        None
+    };
+
     let config = ServeConfig {
         role: args.role.as_str().to_string(),
         allow_no_forecast: args.allow_no_forecast,
-        require_rt: args.rt_file.is_some() || rt_url.is_some(),
+        require_rt: args.rt_file.is_some() || rt_url.is_some() || openboards_enabled,
         routing_threads: args.routing_threads,
         max_concurrent_routes: args.max_concurrent_routes,
         web_dist: Some(args.web_dist.clone()),
@@ -500,7 +634,32 @@ async fn run(args: Args) -> Result<(), String> {
         calendar_json_path: calendar_json_for_config.clone(),
         rt_fallback_url: rt_fallback_first,
         forecast_horizon_sec,
+        rt_openboards_enabled: openboards_enabled,
+        rt_merge_mode: rt_merge_mode.as_str().to_string(),
+        rt_openboards_allow_ml_features,
+        rt_siri_url: rt_siri_url.clone(),
+        rt_siri_allow_http_host,
+        rt_siri_poll_secs,
         ..ServeConfig::default()
+    };
+    #[cfg(feature = "control")]
+    let openboards_rt_source = match openboards_creds {
+        Some(creds) => Some(Arc::new(openboards_rt::OpenBoardsRtSource::new(
+            openboards_rt::OpenBoardsRtConfig {
+                base_url: args.openboards_base_url.clone(),
+                stations_file: args.openboards_stations_file.clone(),
+                feed_id: config.rt_openboards_feed_id.clone(),
+                max_rpm: args.openboards_max_rpm,
+                burst: args.openboards_burst,
+                lookahead_min: args.openboards_lookahead_min,
+                tier1_poll: Duration::from_secs(args.openboards_tier1_poll_secs.max(1)),
+                tier2_poll: Duration::from_secs(args.openboards_tier2_poll_secs.max(1)),
+                tier2_batch_size: openboards_rt::DEFAULT_TIER2_BATCH_SIZE,
+                allow_http_loopback: false,
+            },
+            creds,
+        )?)),
+        None => None,
     };
     #[cfg(feature = "control")]
     let mtls_enabled = rt_client_cert.is_some();
@@ -526,6 +685,19 @@ async fn run(args: Args) -> Result<(), String> {
         service_dates,
     });
     let state = AppState::new(config, clock, audit, reload_source).map_err(|e| e.to_string())?;
+    state.world.set_rt_merge_mode(rt_merge_mode);
+    state.world.set_rt_openboards_enabled(openboards_enabled);
+    state
+        .world
+        .set_rt_openboards_feed_id(state.config.rt_openboards_feed_id.clone());
+    // Hook point: stays false until `siri_rt.rs` lands after `eu_xml.rs`.
+    state.world.set_rt_siri_configured(false);
+    if rt_siri_url.is_some() {
+        tracing::info!(
+            poll_secs = rt_siri_poll_secs,
+            "rt_siri_url configured; SIRI-ET poller hook pending siri_rt integration"
+        );
+    }
 
     #[cfg(feature = "control")]
     let calendar_json = calendar_json_for_config;
@@ -557,6 +729,10 @@ async fn run(args: Args) -> Result<(), String> {
 
     #[cfg(feature = "control")]
     let rt_observer = control_plane.rt_observer();
+    #[cfg(feature = "control")]
+    let bronze_sink: Option<Arc<dyn control::OpenFrameSink>> = control_plane
+        .bronze_observer()
+        .map(|b| b as Arc<dyn control::OpenFrameSink>);
     #[cfg(not(feature = "control"))]
     let rt_observer: Option<Arc<dyn rtr_serve::RtFrameObserver>> = None;
 
@@ -589,7 +765,7 @@ async fn run(args: Args) -> Result<(), String> {
             Arc::clone(&state),
             http_src,
             poll_interval,
-            rt_observer,
+            bronze_sink,
         )))
     } else {
         args.rt_file.clone().map(|rt_file| {
@@ -602,6 +778,25 @@ async fn run(args: Args) -> Result<(), String> {
             ))
         })
     };
+    #[cfg(feature = "control")]
+    let openboards_task = openboards_rt_source.map(|ob_src| {
+        let (t1, t2) = ob_src.hub_counts();
+        tracing::info!(
+            feed_id = %ob_src.feed_id(),
+            base_url = %ob_src.redacted_base_url(),
+            tier1_hubs = t1,
+            tier2_hubs = t2,
+            merge_mode = rt_merge_mode.as_str(),
+            allow_ml_features = rt_openboards_allow_ml_features,
+            tier1_poll_secs = ob_src.tier1_poll().as_secs(),
+            "starting commercial-gated DB OpenBoards RT poller (non-archived)"
+        );
+        tokio::spawn(openboards_rt::run_openboards_refresh_loop(
+            Arc::clone(&state),
+            ob_src,
+        ))
+    });
+    // Hook point for `siri_rt::run_siri_refresh_loop` once `eu_xml.rs` lands.
     #[cfg(not(feature = "control"))]
     let refresh_task = args.rt_file.clone().map(|rt_file| {
         let source: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(rt_file));
@@ -693,6 +888,11 @@ async fn run(args: Args) -> Result<(), String> {
         let _ = task.await;
     }
     if let Some(task) = refresh_task {
+        task.abort();
+        let _ = task.await;
+    }
+    #[cfg(feature = "control")]
+    if let Some(task) = openboards_task {
         task.abort();
         let _ = task.await;
     }
@@ -861,5 +1061,22 @@ mod tests {
             ),
             (Some(PathBuf::from("ex.crt")), None)
         );
+    }
+
+    #[cfg(feature = "control")]
+    #[test]
+    fn merge_mode_validation_accepts_known_and_rejects_typos() {
+        use rtr_serve::config::RtMergeMode;
+        assert_eq!(validate_merge_mode("layered"), Ok(RtMergeMode::Layered));
+        assert_eq!(validate_merge_mode("failover"), Ok(RtMergeMode::Failover));
+        assert_eq!(
+            validate_merge_mode("primary-only"),
+            Ok(RtMergeMode::PrimaryOnly)
+        );
+        assert_eq!(
+            validate_merge_mode("PRIMARY_ONLY"),
+            Ok(RtMergeMode::PrimaryOnly)
+        );
+        assert!(validate_merge_mode("invalid").is_err());
     }
 }
