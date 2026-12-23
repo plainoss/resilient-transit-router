@@ -21,10 +21,17 @@ This document captures the read-only live Phase 0 probe results, verified API/fe
   - Frankfurt (Main) Hbf (`8000105`): `bc=["NONE"]` returned **21** departures (only 2 `CITY_TRAIN`). `bc=["DIRECT"]` returned **41** departures across `['8000105', '8098105']` (22 `CITY_TRAIN`, 10 `REGIONAL_TRAIN`, 9 `HIGH_SPEED_TRAIN`).
   - `bc=["WALK"]` matched `bc=["NONE"]` on both hubs.
   - **Recommendation:** poll major multi-level hubs with `boardConfigurations: ["DIRECT"]` and deduplicate by `(journeyId, evaNumber, timeSchedule)`.
-- **Multi-hub batching:** Confirmed working — a single request with `evaNumbers: ["8000105", "8011160", "8002549"]` returned 44 entries across all 3 EVAs (`8002549`: 15, `8011160`: 8, `8000105`: 21) and `meta.consideredStopPlaces` listed all 3.
+- **Multi-hub batching & `boardConfigurations` constraint (follow-up verified):**
+  - `bc=["DIRECT"]` with 2 hubs (`["8000105", "8011160"]`) → **HTTP 400**: `"'evaNumbers' must contain only one value unless 'boardConfigurations' is 'NONE' (given: 2 values)"`. Multi-hub batching works **only** with `bc=["NONE"]`; `bc=["DIRECT"]` is strictly **1 hub per POST**.
+  - A 3-hub `bc=["NONE"]` 90 m request (`["8000105", "8011160", "8002549"]`) returned HTTP 200, `n=86` (`HIGH_SPEED_TRAIN: 28`, `REGIONAL_TRAIN: 50` [capped], `CITY_TRAIN: 4`, `INTERCITY_TRAIN: 2`, `INTER_REGIONAL_TRAIN: 2`). Because the cap of `50` is **per request per transport type** (shared across all EVAs in the batch), batching hubs risks starving high-volume regional/S-Bahn entries across the batch.
 - **Hard cap on `maxEntriesPerTransportType`:** **50** (`m=50` → HTTP 200; `m=51, 60, 64, 70, 75, 99, 100` → HTTP 400 `'maxEntriesPerTransportType' exceeds the allowed maximum`).
 - **Rate limit header:** `x-ratelimit-limit: name=Default burst-limit,10;` (`x-ratelimit-remaining` decrements per call).
-- **Unknown window params ignored:** `duration` and `timeWindow` returned HTTP 200 with unchanged count (21); default server horizon during late-evening probe (~20:35 CET) was roughly +25–30 min (`20:35..21:03`).
+- **`timeWindow` schema verified (follow-up):**
+  - **Correct field names:** `timeWindow: {"timeStart": "<ISO8601>", "timeEnd": "<ISO8601>"}` (sending `{start, end}` or `duration` is silently ignored and falls back to the ~25–30 min default horizon).
+  - 90 m (`20:30..22:00+01:00`) with `bc=["DIRECT"]`, `maxEntriesPerTransportType: 50`:
+    - Frankfurt (`8000105`): **HTTP 200, `n=97`** (`CITY_TRAIN: 50` [capped], `REGIONAL_TRAIN: 32`, `HIGH_SPEED_TRAIN: 15`), range `20:08:00..21:55:00` (includes delayed trains).
+    - Berlin (`8011160`): **HTTP 200, `n=97`** (`CITY_TRAIN: 50` [capped], `REGIONAL_TRAIN: 38`, `HIGH_SPEED_TRAIN: 6`, `INTERCITY_TRAIN: 3`), range `19:59:00..22:00:00`.
+  - **Implication:** Prefer **1 hub per POST with `bc=["DIRECT"]`** + explicit `timeWindow: {timeStart, timeEnd}`; keep window to 45–60 min if avoiding `CITY_TRAIN` cap truncation at major hubs.
 
 ### Transport-Type Group Split Check (`maxEntriesPerTransportType: 50`, `bc=["NONE"]`, ~20:35 CET)
 
