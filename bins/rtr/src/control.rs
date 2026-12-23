@@ -59,6 +59,12 @@ const MAX_STOPS_PER_TRIP: usize = 48;
 const DEFAULT_LIVE_MAX_STOPS_PER_TRIP: usize = 64;
 const MAX_BATCH_NODES: usize = 131_072;
 const DEFAULT_LIVE_MAX_BATCHES: usize = 4;
+/// Far tier: trips departing between the near window end and this horizon are inferred on a
+/// slower cadence so next-day itineraries also get forecasts (the near tier alone only
+/// reaches `DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC`).
+const DEFAULT_LIVE_FAR_LOOKAHEAD_SEC: i64 = 36 * 3600;
+const DEFAULT_LIVE_FAR_INTERVAL_SEC: u64 = 900;
+const DEFAULT_LIVE_FAR_MAX_BATCHES: usize = 16;
 const DEFAULT_ARCHIVE_MAX_MB: u64 = 2048;
 const DEFAULT_ARCHIVE_RETENTION_HOURS: u64 = 48;
 const MAX_PENDING_FORECASTS: usize = 200_000;
@@ -105,6 +111,12 @@ pub struct ControlConfig {
     pub live_lookahead_secs: i64,
     pub live_max_stops_per_trip: usize,
     pub live_max_batches: usize,
+    /// Far-tier inference horizon in seconds (`<= live_lookahead_secs` disables the far tier).
+    pub live_far_lookahead_secs: i64,
+    /// Minimum seconds between far-tier inference passes.
+    pub live_far_interval_secs: u64,
+    /// Max sequential batches for one far-tier pass.
+    pub live_far_max_batches: usize,
     pub calendar_json: Option<PathBuf>,
     pub enable_recalibrator: bool,
 }
@@ -126,6 +138,9 @@ impl Default for ControlConfig {
             live_lookahead_secs: DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC,
             live_max_stops_per_trip: DEFAULT_LIVE_MAX_STOPS_PER_TRIP,
             live_max_batches: DEFAULT_LIVE_MAX_BATCHES,
+            live_far_lookahead_secs: DEFAULT_LIVE_FAR_LOOKAHEAD_SEC,
+            live_far_interval_secs: DEFAULT_LIVE_FAR_INTERVAL_SEC,
+            live_far_max_batches: DEFAULT_LIVE_FAR_MAX_BATCHES,
             calendar_json: None,
             enable_recalibrator: true,
         }
@@ -2108,6 +2123,9 @@ impl ControlPlane {
             lookahead_sec: cfg.live_lookahead_secs.max(60),
             max_stops_per_trip: cfg.live_max_stops_per_trip.max(1),
             max_batches: cfg.live_max_batches.max(1),
+            far_lookahead_sec: cfg.live_far_lookahead_secs,
+            far_interval_secs: cfg.live_far_interval_secs,
+            far_max_batches: cfg.live_far_max_batches.max(1),
             calendar,
             enable_recalibrator: cfg.enable_recalibrator,
             ml_interval_secs: cfg.ml_interval_secs,
@@ -2256,9 +2274,18 @@ struct LiveInferParams {
     lookahead_sec: i64,
     max_stops_per_trip: usize,
     max_batches: usize,
+    far_lookahead_sec: i64,
+    far_interval_secs: u64,
+    far_max_batches: usize,
     calendar: Option<Arc<HolidayCalendar>>,
     enable_recalibrator: bool,
     ml_interval_secs: u64,
+}
+
+impl LiveInferParams {
+    fn far_enabled(&self) -> bool {
+        self.far_lookahead_sec > self.lookahead_sec && self.far_max_batches > 0
+    }
 }
 
 impl Default for LiveInferParams {
@@ -2267,6 +2294,9 @@ impl Default for LiveInferParams {
             lookahead_sec: DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC,
             max_stops_per_trip: DEFAULT_LIVE_MAX_STOPS_PER_TRIP,
             max_batches: DEFAULT_LIVE_MAX_BATCHES,
+            far_lookahead_sec: DEFAULT_LIVE_FAR_LOOKAHEAD_SEC,
+            far_interval_secs: DEFAULT_LIVE_FAR_INTERVAL_SEC,
+            far_max_batches: DEFAULT_LIVE_FAR_MAX_BATCHES,
             calendar: None,
             enable_recalibrator: true,
             ml_interval_secs: 120,
@@ -2343,7 +2373,8 @@ fn refit_recalibrators(
 /// Retains recently inferred `(journey_uid, stop_seq)` forecasts for 4 hours
 /// so in-progress and recently-departed trips keep ML predictions visible.
 const FORECAST_HISTORY_TTL_SEC: i64 = 4 * 3600;
-const FORECAST_HISTORY_MAX_EVENTS: usize = 500_000;
+/// Holds departed trips (4 h) plus the far tier (up to ~36 h ahead, ~2M stop events).
+const FORECAST_HISTORY_MAX_EVENTS: usize = 3_000_000;
 
 #[derive(Default)]
 struct ForecastRetention {
@@ -2352,6 +2383,21 @@ struct ForecastRetention {
 }
 
 impl ForecastRetention {
+    /// Stores a far-tier pass so its forecasts are republished with every near-tier snapshot
+    /// until the next far pass refreshes them (or the TTL expires).
+    fn absorb(&mut self, source: &InMemoryForecastSource, now: EpochSec) -> usize {
+        let mut n = 0usize;
+        for (u, s, fc) in source.iter_entries() {
+            self.entries.insert((u.clone(), s), (now, fc.clone()));
+            n = n.saturating_add(1);
+        }
+        n
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn merge_into(&mut self, source: &mut InMemoryForecastSource, now: EpochSec) {
         let cutoff = now.get().saturating_sub(FORECAST_HISTORY_TTL_SEC);
         self.entries.retain(|_, (ts, _)| ts.get() >= cutoff);
@@ -2363,6 +2409,11 @@ impl ForecastRetention {
             self.entries.insert((u.clone(), s), (now, fc.clone()));
         }
         if self.entries.len() > FORECAST_HISTORY_MAX_EVENTS {
+            tracing::warn!(
+                retained = self.entries.len(),
+                cap = FORECAST_HISTORY_MAX_EVENTS,
+                "forecast retention over cap; evicting oldest entries"
+            );
             let mut by_age: Vec<(EpochSec, JourneyUidV2, u32)> = self
                 .entries
                 .iter()
@@ -2403,6 +2454,7 @@ fn run_inference_worker(
     let mut forecast_retention = ForecastRetention::default();
     let mut last_infer_champ: Option<(EpochSec, u64, Option<String>)> = None;
     let mut last_infer_chall: Option<(EpochSec, u64, Option<String>)> = None;
+    let mut last_far_infer: Option<(EpochSec, u64, Option<String>)> = None;
 
     // Replay retained WAL segments on startup so online calibration survives restarts.
     if params.enable_recalibrator {
@@ -2607,6 +2659,65 @@ fn run_inference_worker(
                                 "champion inference failed; keeping N-1"
                             );
                             state.world.set_inference_failed(true);
+                        }
+                    }
+                }
+                // Far tier: next-day trips on a slower cadence. Runs *after* the near tier so a
+                // fresh near snapshot is never delayed by it; the far forecasts are republished by
+                // every following near pass via `ForecastRetention`.
+                if params.far_enabled()
+                    && let Some(ref c) = champ
+                {
+                    let far_due = match &last_far_infer {
+                        None => true,
+                        Some((prev_ts, prev_epoch, prev_sha)) => {
+                            *prev_epoch != tt_epoch
+                                || *prev_sha != champ_sha
+                                || now.get().saturating_sub(prev_ts.get())
+                                    >= i64::try_from(params.far_interval_secs).unwrap_or(i64::MAX)
+                        }
+                    };
+                    // Wait for the first near publish so startup serves near forecasts first.
+                    if far_due && last_infer_champ.is_some() {
+                        match infer_snapshot_tiered(
+                            &world_snap.timetable,
+                            &world_snap.overlay,
+                            c,
+                            now,
+                            &params,
+                            hub_topo_cache.as_ref(),
+                            Some(&rt_history),
+                            active_recal,
+                            true,
+                        ) {
+                            Ok(Some((far_source, stats, _))) => {
+                                let absorbed = forecast_retention.absorb(&far_source, now);
+                                last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
+                                tracing::info!(
+                                    role = "champion",
+                                    tier = "far",
+                                    n_nodes = stats.n_nodes,
+                                    n_trips = stats.n_trips,
+                                    n_batches = stats.n_batches,
+                                    elapsed_ms = stats.elapsed_ms,
+                                    absorbed,
+                                    retained = forecast_retention.len(),
+                                    "far-tier forecasts retained"
+                                );
+                            }
+                            Ok(None) => {
+                                last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    role = "champion",
+                                    tier = "far",
+                                    error = %err,
+                                    "far-tier inference failed; keeping previous far forecasts"
+                                );
+                                // Back off one interval instead of retrying every cycle.
+                                last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
+                            }
                         }
                     }
                 }
@@ -3474,16 +3585,43 @@ struct CandidateTrip {
     stop_positions: Vec<usize>,
 }
 
+/// Absolute-time stop window of one inference pass.
+#[derive(Debug, Clone, Copy)]
+struct InferWindow {
+    start: i64,
+    end: i64,
+    /// Trips with any stop inside this `(start, end)` span belong to an earlier tier and are
+    /// skipped here (the far tier never re-infers what the near tier already covers).
+    skip_touching: Option<(i64, i64)>,
+}
+
+impl InferWindow {
+    fn near(now: EpochSec, lookahead_sec: i64) -> Self {
+        Self {
+            start: now.get().saturating_sub(LIVE_WINDOW_LOOKBACK_SEC),
+            end: now.get().saturating_add(lookahead_sec.max(60)),
+            skip_touching: None,
+        }
+    }
+
+    fn far(now: EpochSec, near_lookahead_sec: i64, far_lookahead_sec: i64) -> Self {
+        let near = Self::near(now, near_lookahead_sec);
+        Self {
+            start: near.end.saturating_add(1),
+            end: now.get().saturating_add(far_lookahead_sec),
+            skip_touching: Some((near.start, near.end)),
+        }
+    }
+}
+
 fn collect_candidate_trips(
     tt: &Timetable,
     overlay: &RtOverlay,
-    now: EpochSec,
-    lookahead_sec: i64,
+    window: InferWindow,
     max_stops_per_trip: usize,
 ) -> (Vec<CandidateTrip>, bool) {
     let n_trips_total = tt.n_trips();
-    let win_start = now.get().saturating_sub(LIVE_WINDOW_LOOKBACK_SEC);
-    let win_end = now.get().saturating_add(lookahead_sec.max(60));
+    let (win_start, win_end) = (window.start, window.end);
     let mut candidates = Vec::new();
 
     for i in 0..n_trips_total {
@@ -3502,9 +3640,14 @@ fn collect_candidate_trips(
         let mut has_delay = false;
         let mut has_skip = trip_unavail;
         let mut earliest_eff_dep = i64::MAX;
+        let mut first_in_window: Option<usize> = None;
+        let mut touches_earlier_tier = false;
 
+        // A trip that has any stop in the window is inferred from its first in-window stop
+        // through its last stop (capped at `max_stops_per_trip`): downstream stops past the
+        // window end are included so a leg alighting beyond it still gets a forecast
+        // instead of a partial one.
         for (pos, st) in stop_times.iter().enumerate() {
-            let ev = overlay.stop_event(tidx, pos);
             let delay_arr = overlay.arr_delay_sec(tidx, pos);
             let delay_dep = overlay.dep_delay_sec(tidx, pos);
             let eff_arr = st
@@ -3517,10 +3660,24 @@ fn collect_candidate_trips(
                 .saturating_add(i64::from(delay_dep.or(delay_arr).unwrap_or(0)));
             let lo = eff_arr.min(eff_dep);
             let hi = eff_arr.max(eff_dep);
-            if hi < win_start || lo > win_end {
-                continue;
+            if let Some((skip_lo, skip_hi)) = window.skip_touching
+                && hi >= skip_lo
+                && lo <= skip_hi
+            {
+                touches_earlier_tier = true;
+                break;
             }
-            if ev.is_unavailable() {
+            let in_window = !(hi < win_start || lo > win_end);
+            if first_in_window.is_none() {
+                if !in_window {
+                    continue;
+                }
+                first_in_window = Some(pos);
+            }
+            if stop_positions.len() >= max_stops_per_trip {
+                break;
+            }
+            if overlay.stop_event(tidx, pos).is_unavailable() {
                 has_skip = true;
             }
             if delay_dep.or(delay_arr).is_some_and(|d| d != 0) {
@@ -3528,12 +3685,9 @@ fn collect_candidate_trips(
             }
             earliest_eff_dep = earliest_eff_dep.min(eff_dep);
             stop_positions.push(pos);
-            if stop_positions.len() >= max_stops_per_trip {
-                break;
-            }
         }
 
-        if stop_positions.is_empty() {
+        if touches_earlier_tier || stop_positions.is_empty() {
             continue;
         }
         let is_long_distance = tt
@@ -3550,7 +3704,7 @@ fn collect_candidate_trips(
         });
     }
 
-    if !candidates.is_empty() {
+    if !candidates.is_empty() || window.skip_touching.is_some() {
         return (candidates, false);
     }
 
@@ -3691,19 +3845,56 @@ fn build_input_batches_with_context(
     hub_topo: Option<&HubTopologyCache>,
     rt_history: Option<&RtHistoryState>,
 ) -> Vec<OwnedRtrmInputs> {
+    build_input_batches_tiered(
+        tt,
+        overlay,
+        spec,
+        scaler,
+        now,
+        InferWindow::near(now, lookahead_sec),
+        max_stops_per_trip,
+        max_batch_nodes,
+        max_batches,
+        calendar,
+        hub_topo,
+        rt_history,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_input_batches_tiered(
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    spec: &ModelSpec,
+    scaler: Option<&EmbeddedScaler>,
+    now: EpochSec,
+    window: InferWindow,
+    max_stops_per_trip: usize,
+    max_batch_nodes: usize,
+    max_batches: usize,
+    calendar: Option<&HolidayCalendar>,
+    hub_topo: Option<&HubTopologyCache>,
+    rt_history: Option<&RtHistoryState>,
+) -> Vec<OwnedRtrmInputs> {
     if tt.n_trips() == 0 || max_stops_per_trip == 0 || max_batch_nodes == 0 || max_batches == 0 {
         return Vec::new();
     }
 
     let (mut candidates, used_fallback) =
-        collect_candidate_trips(tt, overlay, now, lookahead_sec, max_stops_per_trip);
+        collect_candidate_trips(tt, overlay, window, max_stops_per_trip);
     if candidates.is_empty() {
         return Vec::new();
     }
 
-    // Prioritize long-distance -> delayed -> skipped/canceled -> soonest-departing trips.
+    // Under a batch cap, drop the *latest-departing* trips first so the next hours are always
+    // covered; within the same hour prioritize long-distance -> delayed -> skipped/canceled ->
+    // soonest-departing. (Departed/in-progress trips share bucket 0.)
     candidates.sort_by_key(|c| {
         (
+            c.earliest_eff_dep
+                .saturating_sub(now.get())
+                .div_euclid(3600)
+                .max(0),
             !c.is_long_distance,
             !c.has_delay,
             !c.has_skip,
@@ -4849,18 +5040,57 @@ fn infer_snapshot_with_context(
     rt_history: Option<&RtHistoryState>,
     recalibrators: Option<(&CausalRecalibrator, &CancelCalibrator)>,
 ) -> Result<Option<(InMemoryForecastSource, InferStats, Vec<PendingCandidate>)>, String> {
+    infer_snapshot_tiered(
+        tt,
+        overlay,
+        loaded,
+        now,
+        params,
+        hub_topo,
+        rt_history,
+        recalibrators,
+        false,
+    )
+}
+
+/// One inference pass over the near window (`far = false`) or the far window (`far = true`,
+/// trips departing after the near window up to `far_lookahead_sec`). Far-tier passes never
+/// emit settlement candidates: their lead time is too long to feed online calibration.
+#[allow(clippy::too_many_arguments)]
+fn infer_snapshot_tiered(
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    loaded: &LoadedEngine,
+    now: EpochSec,
+    params: &LiveInferParams,
+    hub_topo: Option<&HubTopologyCache>,
+    rt_history: Option<&RtHistoryState>,
+    recalibrators: Option<(&CausalRecalibrator, &CancelCalibrator)>,
+    far: bool,
+) -> Result<Option<(InMemoryForecastSource, InferStats, Vec<PendingCandidate>)>, String> {
     let started = Instant::now();
     let spec = loaded.engine.spec();
-    let batches = build_input_batches_with_context(
+    let (window, max_batches) = if far {
+        (
+            InferWindow::far(now, params.lookahead_sec, params.far_lookahead_sec),
+            params.far_max_batches,
+        )
+    } else {
+        (
+            InferWindow::near(now, params.lookahead_sec),
+            params.max_batches,
+        )
+    };
+    let batches = build_input_batches_tiered(
         tt,
         overlay,
         spec,
         loaded.scaler.as_deref(),
         now,
-        params.lookahead_sec,
+        window,
         params.max_stops_per_trip,
         MAX_BATCH_NODES,
-        params.max_batches,
+        max_batches,
         params.calendar.as_deref(),
         hub_topo,
         rt_history,
@@ -4951,7 +5181,8 @@ fn infer_snapshot_with_context(
                 / 5.0;
 
             // Record RAW (uncalibrated) model outputs BEFORE recalibration to prevent feedback loops.
-            if meta.sched_arr_sec.saturating_sub(now.get()) >= MIN_LEAD_SEC
+            if !far
+                && meta.sched_arr_sec.saturating_sub(now.get()) >= MIN_LEAD_SEC
                 && pending.len() < MAX_PENDING_FORECASTS
             {
                 pending.push(PendingCandidate {
@@ -5827,6 +6058,142 @@ mod tests {
             build_inputs_with_limits(&tt, &overlay, &spec, EpochSec::new(now), 48, 52).unwrap();
         assert_eq!(capped_52.n_trips, 3);
         assert_eq!(capped_52.n_nodes, 52);
+    }
+
+    #[test]
+    fn near_window_includes_downstream_stops_and_far_tier_only_takes_untouched_trips() {
+        let now = 1_797_940_000i64;
+        let now_e = EpochSec::new(now);
+        let (tt, overlay) = build_window_test_timetable(now);
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let idx = |id: &str| tt.trip_idx(&TripId::new(id).unwrap(), d).unwrap();
+
+        // Near window with a 60 s lookahead: PARTIAL has stops at -3000,-2400,-1200 (< -1800
+        // cut) and +600 (beyond the window end). The first in-window stop is seq 3; the stop
+        // past the window end must still be included (no partial forecast for a leg that
+        // alights after the window).
+        let (near, _) = collect_candidate_trips(&tt, &overlay, InferWindow::near(now_e, 60), 48);
+        let partial = near
+            .iter()
+            .find(|c| c.tidx == idx("PARTIAL"))
+            .expect("PARTIAL in near window");
+        assert_eq!(partial.stop_positions, vec![2, 3]);
+        // Trips entirely outside the window stay out.
+        assert!(near.iter().all(|c| c.tidx != idx("PAST")));
+        assert!(near.iter().all(|c| c.tidx != idx("FUTURE")));
+
+        // Far tier (near = 4 h, far = 36 h): FUTURE departs at +5 h and never touches the near
+        // window; MEGA/PARTIAL/DELAYED/ONTIME touch it and belong to the near tier.
+        let (far, used_fallback) = collect_candidate_trips(
+            &tt,
+            &overlay,
+            InferWindow::far(now_e, LIVE_WINDOW_LOOKAHEAD_SEC, 36 * 3600),
+            48,
+        );
+        assert!(!used_fallback);
+        assert_eq!(far.len(), 1);
+        assert_eq!(far[0].tidx, idx("FUTURE"));
+        assert_eq!(far[0].stop_positions, vec![0, 1]);
+
+        // An empty far window must not trigger the "scan everything" fallback.
+        let (none, used_fallback) = collect_candidate_trips(
+            &tt,
+            &overlay,
+            InferWindow::far(
+                now_e,
+                LIVE_WINDOW_LOOKAHEAD_SEC,
+                LIVE_WINDOW_LOOKAHEAD_SEC + 60,
+            ),
+            48,
+        );
+        assert!(none.is_empty());
+        assert!(!used_fallback);
+    }
+
+    #[test]
+    fn forecast_retention_absorb_republishes_far_entries_until_fresh_overrides() {
+        let mk_fc = |expected: f64| {
+            StopEventForecast::from_factor_vec_with_stats(
+                0.0,
+                0.0,
+                0.0,
+                expected,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                [0.0; NUM_DELAY_BINS],
+                None,
+                FactorVec([0.0; FactorVec::DIM]),
+            )
+        };
+        let meta = |t: i64| ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(t)),
+            bundle_sha256: None,
+            copula_nu: rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+        };
+        let far_uid = JourneyUidV2::parse("jv2_00000000000000aa").unwrap();
+        let near_uid = JourneyUidV2::parse("jv2_00000000000000bb").unwrap();
+        let t0 = EpochSec::new(1_800_000_000);
+
+        let mut far_pass = InMemoryForecastSource::new(meta(t0.get()));
+        far_pass.insert(far_uid.clone(), 3, mk_fc(1.0));
+        far_pass.insert(near_uid.clone(), 1, mk_fc(2.0));
+        let mut retention = ForecastRetention::default();
+        assert_eq!(retention.absorb(&far_pass, t0), 2);
+
+        // A later near pass supersedes `near_uid`; `far_uid` is republished from retention.
+        let t1 = EpochSec::new(t0.get() + 95);
+        let mut near_pass = InMemoryForecastSource::new(meta(t1.get()));
+        near_pass.insert(near_uid.clone(), 1, mk_fc(9.0));
+        retention.merge_into(&mut near_pass, t1);
+        assert!(near_pass.event_forecast(&far_uid, 3).is_some());
+        let fresh = near_pass.event_forecast(&near_uid, 1).unwrap();
+        assert!((fresh.expected_delay_min - 9.0).abs() < 1e-6);
+
+        // Past the TTL the retained entries vanish.
+        let t2 = EpochSec::new(t0.get() + FORECAST_HISTORY_TTL_SEC + 10_000);
+        let mut late = InMemoryForecastSource::new(meta(t2.get()));
+        retention.merge_into(&mut late, t2);
+        assert!(late.event_forecast(&far_uid, 3).is_none());
+    }
+
+    #[test]
+    fn capped_batches_drop_latest_departing_trips_first_not_regional_ones() {
+        let now = 1_797_940_000i64;
+        let now_e = EpochSec::new(now);
+        let (tt, overlay) = build_window_test_timetable(now);
+        let spec = tiny_spec();
+        // Window wide enough to include FUTURE (+5 h); cap = one batch that only fits trips up
+        // to 4 nodes. FUTURE (2 nodes, bucket 5, long-distance) must come after every trip in
+        // bucket 0 even though long-distance used to win unconditionally.
+        let batches = build_input_batches_tiered(
+            &tt,
+            &overlay,
+            &spec,
+            None,
+            now_e,
+            InferWindow::near(now_e, 7 * 3600),
+            48,
+            6,
+            1,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(batches.len(), 1);
+        let d = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let future = compute_trip_juid(
+            &tt,
+            tt.trip_idx(&TripId::new("FUTURE").unwrap(), d).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            batches[0].node_meta.iter().all(|m| m.juid != future),
+            "the latest-departing trip is dropped first under a batch cap"
+        );
     }
 
     #[test]

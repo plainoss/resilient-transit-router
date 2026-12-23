@@ -224,6 +224,10 @@ fn admissible_backward_corridor_matches_unpruned_brute_force_on_random_graphs() 
             risk: RiskProfile::Balanced,
             theta: RiskProfile::Balanced.default_theta(),
             include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
         };
 
         // Check both wide slack (all feasible paths) and tight 45m slack
@@ -425,6 +429,10 @@ fn nigiri_oracle_harness_asserts_superset_recall() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = route_query(
         &tt,
@@ -567,6 +575,10 @@ fn corridor_retains_static_fallback_for_rt_cancelled_trip() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let cfg = RaptorConfig {
         enable_corridor_pruning: true,
@@ -734,6 +746,10 @@ fn fast_two_transfer_does_not_prune_slower_direct_candidate() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let cfg = RaptorConfig {
         enable_corridor_pruning: true,

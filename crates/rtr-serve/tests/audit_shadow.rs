@@ -216,6 +216,10 @@ async fn compare_responses_is_pure_and_symmetric_on_identical_input() {
         risk: rtr_core::RiskProfile::Balanced,
         theta: 0.025,
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = rtr_routing::route_query(
         &view,

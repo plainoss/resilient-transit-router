@@ -307,6 +307,10 @@ fn fixture1_fra_muc_exact_times_dedup_and_safer_ice11_retained() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = route_query(
         &tt,
@@ -418,6 +422,10 @@ fn fixture2_ham_muc_ice25_at_1001_not_dropped_at_min_dep_1000() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = route_query(
         &tt,
@@ -540,6 +548,10 @@ fn fixture3_fra_basel_ece20_dedup_and_re70_present() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let mut cfg = RoutingConfig::default();
     cfg.raptor.risk_slack_sec = 90 * 60;
@@ -663,6 +675,10 @@ fn fixture4_fra_stuttgart_re70_1020_and_ice22_1120() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = route_query(
         &tt,
@@ -700,6 +716,10 @@ fn fixture5_regional_mode_forbids_all_ice_services() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = route_query(
         &tt,
@@ -735,6 +755,10 @@ fn fixture6_routing_output_is_invariant_to_restart_time() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let pool = RoutingPool::new(2).unwrap();
     let cfg = RoutingConfig::default();
@@ -776,6 +800,10 @@ fn no_forecast_returns_explicit_missing_and_zero_placeholders() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = route_query(
         &tt,
@@ -959,6 +987,10 @@ fn rtr_timetable_adapter_routes_end_to_end() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = route_query(
         &view,
@@ -1146,6 +1178,10 @@ fn real_data_structural_regression_and_latency_bench() {
                     risk: RiskProfile::Balanced,
                     theta: RiskProfile::Balanced.default_theta(),
                     include_alternatives: true,
+                    miss_penalty_min: None,
+                    deadline_min: None,
+                    limit: None,
+                    sim: Vec::new(),
                 };
                 let tp = Instant::now();
                 let cands =
@@ -1213,6 +1249,10 @@ fn real_data_structural_regression_and_latency_bench() {
             risk: RiskProfile::Balanced,
             theta: RiskProfile::Balanced.default_theta(),
             include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
         };
         let mut samples = Vec::new();
         let mut last_resp = None;
@@ -1569,6 +1609,10 @@ fn fixture8_no_hub_uturn_loop_preserves_inter_level_and_stay_seated() {
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = route_query(
         &tt,
@@ -1876,6 +1920,10 @@ fn fixture9_stuttgart_tief_origin_steps_up_inter_level_to_ice11_without_uturn() 
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp = route_query(
         &view,
@@ -2028,6 +2076,10 @@ fn fixture9_stuttgart_tief_origin_steps_up_inter_level_to_ice11_without_uturn() 
         risk: RiskProfile::Balanced,
         theta: RiskProfile::Balanced.default_theta(),
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let resp_dn = route_query(
         &view_rev,

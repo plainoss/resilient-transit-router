@@ -255,7 +255,15 @@ pub struct ServeConfig {
     pub calendar_json_path: Option<PathBuf>,
     /// Optional fallback GTFS-RT feed URL.
     pub rt_fallback_url: Option<String>,
+    /// Forward horizon (seconds) of the live ML inference window (`rtr --live-lookahead-secs`).
+    /// Stop events later than `now + horizon` are never inferred, so the API uses it to tell
+    /// "too early for a forecast" apart from "forecast missing".
+    pub forecast_horizon_sec: i64,
 }
+
+/// Default live inference horizon (36 h: 6 h near tier + far tier), mirrored from the control
+/// plane's `--live-far-lookahead-secs`.
+pub const DEFAULT_FORECAST_HORIZON_SEC: i64 = 36 * 3600;
 
 impl Default for ServeConfig {
     fn default() -> Self {
@@ -279,6 +287,7 @@ impl Default for ServeConfig {
             transfer_times_path: None,
             calendar_json_path: None,
             rt_fallback_url: None,
+            forecast_horizon_sec: DEFAULT_FORECAST_HORIZON_SEC,
         }
     }
 }

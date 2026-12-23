@@ -909,7 +909,12 @@ fn materialize_raw_candidate<T: TimetableView>(
     walk_pace: WalkPace,
     meta_cache: &mut HashMap<u32, ViewTripMeta>,
 ) -> Option<CandidateItinerary> {
-    let use_rt = !raw.from_static_pass;
+    // Live data is always attached, even to candidates found by the static (schedule-only)
+    // fallback pass: that pass exists to keep schedule-feasible itineraries visible when the
+    // live delay breaks a connection, so hiding the delay there made exactly the itineraries
+    // that most need a warning look like clean "scheduled" ones (`from_static_pass` only
+    // affects ranking via `eff_arr_sec` / `eff_dep_sec`).
+    let use_rt = true;
     let mut legs = Vec::with_capacity(raw.chain.len());
     let mut transit_keys = Vec::with_capacity(raw.chain.len());
     let mut first_sched_dep = 0i64;
@@ -940,16 +945,20 @@ fn materialize_raw_candidate<T: TimetableView>(
         } else {
             crate::timetable_view::ViewStopRt::NO_DATA
         };
-        let rt_dep = if trip_has_rt {
-            board_rt.rt_dep(board_st.sched_dep)
+        let dep_delay_sec = if trip_has_rt && !board_rt.is_unavailable() {
+            board_rt.dep_delay_sec.or(board_rt.arr_delay_sec)
         } else {
             None
         };
-        let rt_arr = if trip_has_rt {
-            alight_rt.rt_arr(alight_st.sched_arr)
+        let arr_delay_sec = if trip_has_rt && !alight_rt.is_unavailable() {
+            alight_rt.arr_delay_sec.or(alight_rt.dep_delay_sec)
         } else {
             None
         };
+        let rt_dep = dep_delay_sec.and_then(|d| board_st.sched_dep.apply_delay_sec(d));
+        let rt_arr = arr_delay_sec.and_then(|d| alight_st.sched_arr.apply_delay_sec(d));
+        let dep_delay_sec = rt_dep.and(dep_delay_sec);
+        let arr_delay_sec = rt_arr.and(arr_delay_sec);
         if ci == 0 {
             first_sched_dep = board_st.sched_dep.get();
             first_rt_dep = rt_dep;
@@ -997,16 +1006,8 @@ fn materialize_raw_candidate<T: TimetableView>(
             sched_arr: alight_st.sched_arr,
             rt_dep,
             rt_arr,
-            dep_delay_sec: if trip_has_rt {
-                board_rt.dep_delay_sec
-            } else {
-                None
-            },
-            arr_delay_sec: if trip_has_rt {
-                alight_rt.arr_delay_sec
-            } else {
-                None
-            },
+            dep_delay_sec,
+            arr_delay_sec,
             rt_state: if use_rt {
                 if alight_rt.state == RealtimeState::NoData
                     && board_rt.state != RealtimeState::NoData
@@ -3116,6 +3117,150 @@ pub fn deduplicate_candidates(candidates: Vec<CandidateItinerary>) -> Vec<Candid
     out
 }
 
+#[inline]
+fn format_display_route_label(raw_short: &str, train_cat: &str) -> String {
+    let raw = raw_short.trim();
+    let cat = train_cat.trim();
+    if !raw.is_empty() && !cat.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let trimmed = raw.trim_start_matches('0');
+        let num = if trimmed.is_empty() { "0" } else { trimmed };
+        format!("{cat} {num}")
+    } else {
+        raw.to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DisplayLegKey {
+    route_label: String,
+    service_class: String,
+    board_cluster: String,
+    alight_cluster: String,
+    sched_dep: i64,
+    sched_arr: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DisplaySignature {
+    dep_sched: i64,
+    arr_sched: i64,
+    legs: Vec<DisplayLegKey>,
+}
+
+fn display_signature<T: TimetableView>(
+    view: &T,
+    cand: &CandidateItinerary,
+) -> Option<DisplaySignature> {
+    if cand.legs.is_empty() {
+        return None;
+    }
+    let legs = cand
+        .legs
+        .iter()
+        .map(|l| DisplayLegKey {
+            route_label: format_display_route_label(&l.line_name, &l.service_class),
+            service_class: l.service_class.clone(),
+            board_cluster: view
+                .cluster_of_stop(l.board_stop_idx)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| l.board_stop.to_string()),
+            alight_cluster: view
+                .cluster_of_stop(l.alight_stop_idx)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| l.alight_stop.to_string()),
+            sched_dep: l.sched_dep.get(),
+            sched_arr: l.sched_arr.get(),
+        })
+        .collect();
+    Some(DisplaySignature {
+        dep_sched: cand.dep_sched.get(),
+        arr_sched: cand.arr_sched.get(),
+        legs,
+    })
+}
+
+fn display_candidate_rank<F: ForecastSource>(
+    cand: &CandidateItinerary,
+    forecast: &F,
+    fc_enabled: bool,
+) -> (bool, bool, bool, bool, i64, u32, u8, i64, u32) {
+    let any_unavail = cand.legs.iter().any(|l| l.rt_state.is_unavailable());
+    let has_full_fc = fc_enabled
+        && cand.legs.iter().all(|l| {
+            forecast
+                .event_forecast(l.run_key.journey_uid(), l.alight_seq)
+                .is_some()
+        });
+    let has_any_rt = cand
+        .legs
+        .iter()
+        .any(|l| l.rt_dep.is_some() || l.rt_arr.is_some() || l.rt_state != RealtimeState::NoData);
+    let total_walk: u32 = cand.legs.iter().map(|l| l.transfer_walk_before_sec).sum();
+    (
+        any_unavail,
+        cand.from_static_pass,
+        !has_full_fc,
+        !has_any_rt,
+        cand.eff_arr_sec(),
+        total_walk,
+        cand.transfers,
+        cand.risk_upper_bound,
+        cand.k_sweep_scale_bps,
+    )
+}
+
+/// Deduplicates display-identical candidates (e.g. coupled/dual-feed GTFS trips
+/// sharing the same visible line, board/alight clusters, and scheduled times
+/// while differing only in internal `trip_idx`/`journey_uid`).
+fn deduplicate_display_candidates<T: TimetableView, F: ForecastSource>(
+    view: &T,
+    forecast: &F,
+    candidates: Vec<CandidateItinerary>,
+) -> Vec<CandidateItinerary> {
+    let fc_enabled = forecast.meta().availability.is_available();
+    let mut by_sig: HashMap<DisplaySignature, CandidateItinerary> = HashMap::new();
+    let mut passthrough: Vec<CandidateItinerary> = Vec::new();
+    for cand in candidates {
+        let Some(sig) = display_signature(view, &cand) else {
+            passthrough.push(cand);
+            continue;
+        };
+        match by_sig.get(&sig) {
+            None => {
+                by_sig.insert(sig, cand);
+            }
+            Some(existing) => {
+                let r_new = display_candidate_rank(&cand, forecast, fc_enabled);
+                let r_old = display_candidate_rank(existing, forecast, fc_enabled);
+                let replace = r_new < r_old
+                    || (r_new == r_old
+                        && cmp_transit_keys(&cand.transit_keys, &existing.transit_keys)
+                            == std::cmp::Ordering::Less);
+                if replace {
+                    by_sig.insert(sig, cand);
+                }
+            }
+        }
+    }
+    let mut out: Vec<CandidateItinerary> = by_sig.into_values().chain(passthrough).collect();
+    out.sort_by(|a, b| {
+        (
+            a.dep_sched.get(),
+            a.arr_sched.get(),
+            a.transfers,
+            a.risk_upper_bound,
+        )
+            .cmp(&(
+                b.dep_sched.get(),
+                b.arr_sched.get(),
+                b.transfers,
+                b.risk_upper_bound,
+            ))
+            .then_with(|| cmp_transit_keys(&a.transit_keys, &b.transit_keys))
+    });
+    out
+}
+
 /// Runs full K-sweep + RT + static-fallback stochastic-safe RAPTOR discovery.
 pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
     view: &T,
@@ -3488,7 +3633,8 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
         }
     }
 
-    Ok(deduplicate_candidates(all_candidates))
+    let deduped = deduplicate_candidates(all_candidates);
+    Ok(deduplicate_display_candidates(view, forecast, deduped))
 }
 
 #[cfg(test)]
@@ -3799,6 +3945,10 @@ mod tests {
             risk: RiskProfile::Balanced,
             theta: 0.025,
             include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
         };
         let cands =
             discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
@@ -3955,6 +4105,10 @@ mod tests {
             risk: RiskProfile::Balanced,
             theta: 0.025,
             include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
         };
         // Wave 7 (P0-1): RAPTOR now uses an exact zero-margin corridor bound (`rem_legs = 0`,
         // no `recovery_margin` overshoot or double-counting) because `corridor.rs` already
@@ -4121,6 +4275,10 @@ mod tests {
             risk: RiskProfile::Balanced,
             theta: 0.025,
             include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
         };
 
         let cands_adaptive =
@@ -4405,5 +4563,279 @@ mod tests {
             &corr,
         );
         assert_eq!(rt_seeds_125, vec![(10_000, 14_000, 1)]);
+    }
+
+    #[test]
+    fn b_rt1_materialize_preserves_delay_fallback_and_blocks_unavailable() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("o").unwrap();
+        let cd = SyntheticTimetable::cluster("d").unwrap();
+        let uid = JourneyUidV2::compute(&JourneyUidKey {
+            operator_uid: op.clone(),
+            service_class: "ICE".to_string(),
+            line_token: "ICE 42".to_string(),
+            origin_cluster: co.clone(),
+            dest_cluster: cd.clone(),
+            service_date: "2026-12-22".to_string(),
+            disambig: "42".to_string(),
+        })
+        .unwrap();
+
+        let mut tt = SyntheticTimetable::new();
+        let so = tt.add_stop(
+            StopId::new("o").unwrap(),
+            "Origin",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let sd = tt.add_stop(
+            StopId::new("d").unwrap(),
+            "Dest",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        // Boarding stop carries only arr_delay_sec (+240s), alighting stop carries only dep_delay_sec (+300s).
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("ICE 42", "ICE", true, op, uid, false),
+            vec![
+                ViewStopTime {
+                    stop: so,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(10_000),
+                    sched_dep: SchedEpoch::from_utc(10_000),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: sd,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(12_000),
+                    sched_dep: SchedEpoch::from_utc(12_000),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![
+                ViewStopRt {
+                    state: RealtimeState::Delayed(240),
+                    arr_delay_sec: Some(240),
+                    dep_delay_sec: None,
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Delayed(300),
+                    arr_delay_sec: None,
+                    dep_delay_sec: Some(300),
+                    track_changed: false,
+                },
+            ],
+            RealtimeState::Delayed(300),
+        );
+
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(11_000),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 0,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands =
+            discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        assert_eq!(cands.len(), 1);
+        let leg = &cands[0].legs[0];
+        assert_eq!(leg.rt_dep, Some(RtEpoch::from_utc(10_240)));
+        assert_eq!(leg.dep_delay_sec, Some(240));
+        assert_eq!(leg.rt_arr, Some(RtEpoch::from_utc(12_300)));
+        assert_eq!(leg.arr_delay_sec, Some(300));
+    }
+
+    #[test]
+    fn b_dup1_deduplicates_display_identical_trips_across_different_juids() {
+        use crate::forecast::{
+            ForecastAvailability, ForecastSnapshotMeta, InMemoryForecastSource, StopEventForecast,
+        };
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::{FactorVec, LevelTag, QueryRequest, RiskProfile, StudentNu};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("5lht").unwrap();
+        let cd = SyntheticTimetable::cluster("b2zs").unwrap();
+        let uid_a = JourneyUidV2::compute(&JourneyUidKey {
+            operator_uid: op.clone(),
+            service_class: "NJ".to_string(),
+            line_token: "NJ".to_string(),
+            origin_cluster: co.clone(),
+            dest_cluster: cd.clone(),
+            service_date: "2026-12-25".to_string(),
+            disambig: "trip_a".to_string(),
+        })
+        .unwrap();
+        let uid_b = JourneyUidV2::compute(&JourneyUidKey {
+            operator_uid: op.clone(),
+            service_class: "NJ".to_string(),
+            line_token: "NJ".to_string(),
+            origin_cluster: co.clone(),
+            dest_cluster: cd.clone(),
+            service_date: "2026-12-25".to_string(),
+            disambig: "trip_b".to_string(),
+        })
+        .unwrap();
+
+        let mut tt = SyntheticTimetable::new();
+        let so1 = tt.add_stop(
+            StopId::new("5lht_p1").unwrap(),
+            "Origin",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let so2 = tt.add_stop(
+            StopId::new("5lht_p2").unwrap(),
+            "Origin",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let sd = tt.add_stop(
+            StopId::new("b2zs").unwrap(),
+            "Dest",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("NJ", "NJ", true, op.clone(), uid_a, false),
+            vec![
+                ViewStopTime {
+                    stop: so1,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(10_000),
+                    sched_dep: SchedEpoch::from_utc(10_000),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: sd,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(28_000),
+                    sched_dep: SchedEpoch::from_utc(28_000),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA, ViewStopRt::NO_DATA],
+            RealtimeState::NoData,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("NJ", "NJ", true, op, uid_b.clone(), false),
+            vec![
+                ViewStopTime {
+                    stop: so2,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(10_000),
+                    sched_dep: SchedEpoch::from_utc(10_000),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: sd,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(28_000),
+                    sched_dep: SchedEpoch::from_utc(28_000),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![
+                ViewStopRt {
+                    state: RealtimeState::Delayed(120),
+                    arr_delay_sec: Some(120),
+                    dep_delay_sec: Some(120),
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Delayed(120),
+                    arr_delay_sec: Some(120),
+                    dep_delay_sec: Some(120),
+                    track_changed: false,
+                },
+            ],
+            RealtimeState::Delayed(120),
+        );
+
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(rtr_core::EpochSec::new(9_000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        fc_src.insert(
+            uid_b.clone(),
+            2,
+            StopEventForecast::from_factor_vec_with_stats(
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+                None,
+                FactorVec::zero(),
+            ),
+        );
+
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(11_000),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Fast,
+            max_transfers: 0,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands = discover_candidates(&tt, &fc_src, &req, &RaptorConfig::default()).unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].legs[0].run_key.journey_uid(), &uid_b);
     }
 }

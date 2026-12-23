@@ -10,6 +10,9 @@
 //! `hub_walks` (per-request transfer-walk overrides, see [`parse_hub_walks`]).
 
 use chrono::NaiveDate;
+use rtr_core::dto::{
+    MAX_DEADLINE_MIN, MAX_MISS_PENALTY_MIN, MAX_ROUTE_LIMIT, MAX_SIM_ADJUSTMENTS, SimAdjustment,
+};
 use rtr_core::{
     ClusterEpoch, ClusterId, QueryRequest, RiskProfile, SchedEpoch, StopId, TicketMode, TzId,
     WalkPace,
@@ -44,17 +47,69 @@ pub struct RouteParams {
     pub theta: Option<String>,
     #[serde(alias = "include_alternatives")]
     pub alternatives: Option<String>,
-    /// Legacy SPA parameter accepted for compatibility (not yet modeled in v2 routing).
+    /// Optional MC missed-transfer penalty in minutes (`0.0..=240.0`).
     pub miss_penalty: Option<String>,
     /// Per-request user transfer-walk overrides: `key=minutes[,key=minutes...]` (see
     /// [`parse_hub_walks`]); keys are the `override_key` of `transfer_nodes`.
     pub hub_walks: Option<String>,
-    /// Legacy SPA parameter accepted for compatibility.
+    /// Stateless per-request what-if disruptions: `<trip_id>:<delay_min|cancel>`
+    /// (comma-separated or repeated query parameter).
     pub sim: Option<String>,
-    /// Legacy SPA parameter accepted for compatibility.
+    /// Optional arrival deadline (`HH:MM` 00..=29 in origin-local time, or UTC epoch seconds).
     pub deadline: Option<String>,
-    /// Legacy SPA parameter accepted for compatibility.
+    /// Legacy walk-offset alias (minutes) used when `walk_pace` is omitted.
     pub walk_offset: Option<String>,
+    /// Optional itinerary cap (`1..=200`, default `40`).
+    pub limit: Option<String>,
+}
+
+impl RouteParams {
+    /// Builds [`RouteParams`] from raw `(key, value)` query pairs while merging
+    /// repeated `sim` and `hub_walks` parameters with commas.
+    pub fn from_pairs(pairs: &[(String, String)]) -> Self {
+        let mut out = Self::default();
+        let mut sim_parts: Vec<&str> = Vec::new();
+        let mut hub_parts: Vec<&str> = Vec::new();
+        for (k, v) in pairs {
+            match k.as_str() {
+                "from" | "origin" => out.from = Some(v.clone()),
+                "to" | "destination" => out.to = Some(v.clone()),
+                "date" => out.date = Some(v.clone()),
+                "min_dep" => out.min_dep = Some(v.clone()),
+                "max_dep" => out.max_dep = Some(v.clone()),
+                "mode" => out.mode = Some(v.clone()),
+                "walk_pace" => out.walk_pace = Some(v.clone()),
+                "max_transfers" => out.max_transfers = Some(v.clone()),
+                "risk" | "risk_profile" => out.risk = Some(v.clone()),
+                "theta" => out.theta = Some(v.clone()),
+                "alternatives" | "include_alternatives" => out.alternatives = Some(v.clone()),
+                "miss_penalty" => out.miss_penalty = Some(v.clone()),
+                "hub_walks" => {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        hub_parts.push(t);
+                    }
+                }
+                "sim" => {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        sim_parts.push(t);
+                    }
+                }
+                "deadline" => out.deadline = Some(v.clone()),
+                "walk_offset" => out.walk_offset = Some(v.clone()),
+                "limit" => out.limit = Some(v.clone()),
+                _ => {}
+            }
+        }
+        if !hub_parts.is_empty() {
+            out.hub_walks = Some(hub_parts.join(","));
+        }
+        if !sim_parts.is_empty() {
+            out.sim = Some(sim_parts.join(","));
+        }
+        out
+    }
 }
 
 fn required<'a>(name: &str, value: &'a Option<String>) -> Result<&'a str, ApiError> {
@@ -141,7 +196,28 @@ pub fn build_query_request(
         })?,
     };
     let walk_pace = match params.walk_pace.as_deref().map(str::trim) {
-        None | Some("") => WalkPace::Normal,
+        None | Some("") => match params.walk_offset.as_deref().map(str::trim) {
+            None | Some("") => WalkPace::Normal,
+            Some(raw) => {
+                let off: f64 = raw.parse().map_err(|_| {
+                    ApiError::BadRequest(format!("invalid walk_offset {raw:?}: expected a number"))
+                })?;
+                if !off.is_finite() {
+                    return Err(ApiError::BadRequest(format!(
+                        "invalid walk_offset {raw:?}: must be finite"
+                    )));
+                }
+                if off <= -1.0 {
+                    WalkPace::Fast
+                } else if off >= 5.0 {
+                    WalkPace::Relaxed5
+                } else if off > 0.0 {
+                    WalkPace::Relaxed3
+                } else {
+                    WalkPace::Normal
+                }
+            }
+        },
         Some(raw) => WalkPace::parse_str(raw).ok_or_else(|| {
             ApiError::BadRequest(format!(
                 "invalid walk_pace {raw:?}: expected fast|normal|relaxed3|relaxed5"
@@ -173,6 +249,39 @@ pub fn build_query_request(
         None => true,
         Some(raw) => parse_bool("alternatives", raw)?,
     };
+    let miss_penalty_min = match params.miss_penalty.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => {
+            let val = raw.parse::<f64>().map_err(|_| {
+                ApiError::BadRequest(format!(
+                    "invalid miss_penalty {raw:?}: expected a finite number in 0..={MAX_MISS_PENALTY_MIN}"
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=MAX_MISS_PENALTY_MIN).contains(&val) {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid miss_penalty {raw:?}: must be finite and in 0..={MAX_MISS_PENALTY_MIN}"
+                )));
+            }
+            Some(val)
+        }
+    };
+    let limit = match params.limit.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => {
+            let val = raw.parse::<usize>().map_err(|_| {
+                ApiError::BadRequest(format!(
+                    "invalid limit {raw:?}: expected integer in 1..={MAX_ROUTE_LIMIT}"
+                ))
+            })?;
+            if !(1..=MAX_ROUTE_LIMIT).contains(&val) {
+                return Err(ApiError::BadRequest(format!(
+                    "limit must be in 1..={MAX_ROUTE_LIMIT}, got {val}"
+                )));
+            }
+            Some(val)
+        }
+    };
+    let sim = parse_sim(params.sim.as_deref())?;
 
     // Time window resolved in the origin's timezone (never hard-coded Berlin).
     let tz_id: Option<TzId> = tt
@@ -235,6 +344,21 @@ pub fn build_query_request(
         Some(raw) => parse_instant(raw, day_anchor)?,
     };
 
+    let deadline_min = match params.deadline.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => {
+            let dl_epoch = parse_instant(raw, day_anchor)?;
+            let offset_sec = dl_epoch.saturating_sub(day_anchor);
+            let mins = offset_sec.div_euclid(60);
+            if !(0..=i64::from(MAX_DEADLINE_MIN)).contains(&mins) {
+                return Err(ApiError::BadRequest(format!(
+                    "deadline {raw:?} resolves outside 0..={MAX_DEADLINE_MIN} service-day minutes"
+                )));
+            }
+            Some(mins as i32)
+        }
+    };
+
     let req = QueryRequest {
         origin,
         destination,
@@ -246,9 +370,36 @@ pub fn build_query_request(
         risk,
         theta,
         include_alternatives,
+        miss_penalty_min,
+        deadline_min,
+        limit,
+        sim,
     };
     guard_request(&req)?;
     Ok(req)
+}
+
+/// Parses comma-separated `sim=<trip_id>:<delay_min|cancel>` entries.
+pub fn parse_sim(raw: Option<&str>) -> Result<Vec<SimAdjustment>, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if out.len() >= MAX_SIM_ADJUSTMENTS {
+            return Err(ApiError::BadRequest(format!(
+                "sim accepts at most {MAX_SIM_ADJUSTMENTS} entries"
+            )));
+        }
+        let adj =
+            SimAdjustment::parse_str(entry).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        out.push(adj);
+    }
+    Ok(out)
 }
 
 /// Maximum number of `key=minutes` entries accepted in one `hub_walks` parameter.

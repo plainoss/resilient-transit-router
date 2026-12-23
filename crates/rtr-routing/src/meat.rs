@@ -35,6 +35,9 @@ pub struct RoutingConfig {
     pub rng_seed: u64,
     pub mc_trials: usize,
     pub miss_penalty_min: Option<f64>,
+    /// Origin-local service-day midnight UTC anchor used to resolve
+    /// `QueryRequest::deadline_min` into UTC epoch minutes.
+    pub day_anchor: Option<EpochSec>,
 }
 
 impl Default for RoutingConfig {
@@ -44,6 +47,7 @@ impl Default for RoutingConfig {
             rng_seed: 0x5254_5232_2026_1222,
             mc_trials: DEFAULT_MC_TRIALS,
             miss_penalty_min: None,
+            day_anchor: None,
         }
     }
 }
@@ -115,6 +119,8 @@ pub struct ItineraryMetrics {
     pub prob_origin_cancel: Option<f64>,
     pub prob_on_time_10m: Option<f64>,
     pub prob_on_time_15m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prob_arrive_by_deadline: Option<f64>,
     pub prob_zugbindung_lifted_20m: Option<f64>,
     pub prob_fahrgastrechte_60m: Option<f64>,
 }
@@ -244,13 +250,17 @@ struct PrecompLeg {
     obs_arr_delay_min: f64,
     min_arr_floor: f64,
     is_stay_seated: bool,
+    is_unavailable: bool,
     walk_params: (f64, f64, f64),
     fc: Option<PrecompFc>,
 }
 
 /// Runs antithetic Student-`t` copula Monte Carlo over one candidate itinerary.
 /// Returns `ItineraryMetrics::default()` (`has_forecast = false`, all quantiles
-/// `None`) when no forecast is attached to any leg.
+/// `None`) when no leg has a forecast, **or** when any leg that has not yet alighted
+/// (`alight time > wall_clock_now`) lacks one: a leg without a forecast would silently
+/// fall back to its observed/zero delay and produce a degenerate, overconfident
+/// distribution (P10 = P50 = P90). Legs that already ran keep their observed delay.
 #[allow(clippy::too_many_arguments)]
 fn rescore_candidate(
     cand: &CandidateItinerary,
@@ -259,11 +269,20 @@ fn rescore_candidate(
     chi2_params: Option<&Chi2Params>,
     req: &QueryRequest,
     miss_penalty_min: f64,
+    deadline_epoch_min: Option<f64>,
     itin_seed: u64,
     trials: usize,
+    wall_clock_now: i64,
 ) -> ItineraryMetrics {
     let any_forecast = leg_forecasts.iter().any(Option::is_some);
     if !any_forecast {
+        return ItineraryMetrics::default();
+    }
+    let uncovered_future_leg = cand.legs.iter().enumerate().any(|(i, leg)| {
+        leg_forecasts.get(i).copied().flatten().is_none()
+            && leg.rt_arr.map_or(leg.sched_arr.get(), |r| r.get()) > wall_clock_now
+    });
+    if uncovered_future_leg {
         return ItineraryMetrics::default();
     }
 
@@ -287,7 +306,6 @@ fn rescore_candidate(
                 .map(|r| r.get() as f64 / 60.0)
                 .map_or(sched_arr_min - 15.0, |rt| rt.max(sched_arr_min - 15.0));
             let walk_params = if i > 0 && !leg.is_stay_seated_from_prev {
-                let base_walk_min = f64::from(leg.base_transfer_walk_before_sec) / 60.0;
                 if leg.is_user_override {
                     // Deliberate user walk: pace applied once to the base walk, no hub
                     // platform-delta inflation (copula `is_user_override` branch).
@@ -306,9 +324,26 @@ fn rescore_candidate(
                         None,
                     )
                 } else {
+                    // The walk the UI shows (and RAPTOR feasibility uses) is the base walk scaled
+                    // by the requested pace (Fast x0.7, Relaxed +3/+5 min). The MC must centre its
+                    // walk distribution on that same paced walk (k-sweep scale stays excluded),
+                    // otherwise a "Fast" 5m walk is sampled as the unscaled ~7m one and the
+                    // transfer reads 0% catch next to a visible positive buffer.
+                    let paced_walk_min = if leg.base_transfer_walk_before_sec == 0 {
+                        0.0
+                    } else {
+                        f64::from(scale_intermediate_transfer_sec(
+                            leg.base_transfer_walk_before_sec,
+                            req.walk_pace,
+                            1.0,
+                        )) / 60.0
+                    };
                     walk_triangular_params_with_platform(
-                        base_walk_min.max(1.0),
-                        (base_walk_min * 0.7).max(1.5),
+                        paced_walk_min.max(1.0),
+                        // Floor relative to the *paced* walk (as for user overrides): with the
+                        // unscaled base a Fast walk (0.7x base) would sit exactly on its floor
+                        // and the distribution would have no mass below the displayed walk.
+                        (paced_walk_min * 0.7).max(1.5),
                         false,
                         req.walk_pace,
                         false,
@@ -341,6 +376,7 @@ fn rescore_candidate(
                 obs_arr_delay_min,
                 min_arr_floor,
                 is_stay_seated: leg.is_stay_seated_from_prev,
+                is_unavailable: leg.rt_state.is_unavailable(),
                 walk_params,
                 fc,
             }
@@ -368,6 +404,7 @@ fn rescore_candidate(
     let mut transfer_misses = vec![0usize; n_transfers];
     let mut on_time_10 = 0usize;
     let mut on_time_15 = 0usize;
+    let mut arrive_by_deadline = 0usize;
     let mut zug_lift_20 = 0usize;
     let mut fgr_60 = 0usize;
 
@@ -420,6 +457,17 @@ fn rescore_candidate(
                     }
                 }
 
+                if leg.is_unavailable {
+                    if i == 0 {
+                        trial_canceled = true;
+                    } else {
+                        trial_missed = true;
+                    }
+                    miss_extra_penalty += miss_pen_cancel;
+                    cur_arr_min = cur_arr_min.max(cand_arr_min);
+                    break;
+                }
+
                 // Sample survival and arrival delay via 16-factor Student-t copula.
                 let eps_e = trng.gen_std_normal();
                 let delay_min = if let Some(fc) = &leg.fc {
@@ -456,6 +504,7 @@ fn rescore_candidate(
             }
 
             let total_dur = (cur_arr_min - dep0_min + miss_extra_penalty).max(0.0);
+            let trial_arr_min = dep0_min + total_dur;
             let sched_delay = total_dur - sched_dur_min;
 
             if trial_canceled {
@@ -468,11 +517,16 @@ fn rescore_candidate(
             if trial_missed || trial_canceled {
                 missed_transfer_trials += 1;
             }
-            if sched_delay <= 10.0 && !trial_canceled {
+            if sched_delay <= 10.0 && !trial_canceled && !trial_missed {
                 on_time_10 += 1;
             }
-            if sched_delay <= 15.0 && !trial_canceled {
+            if sched_delay <= 15.0 && !trial_canceled && !trial_missed {
                 on_time_15 += 1;
+            }
+            if let Some(dl_min) = deadline_epoch_min
+                && trial_arr_min <= dl_min + 1e-9
+            {
+                arrive_by_deadline += 1;
             }
             if sched_delay >= 20.0 || (req.mode == TicketMode::Sparpreis && trial_missed) {
                 zug_lift_20 += 1;
@@ -532,6 +586,7 @@ fn rescore_candidate(
         prob_origin_cancel: Some(origin_cancels as f64 / total_n),
         prob_on_time_10m: Some(on_time_10 as f64 / total_n),
         prob_on_time_15m: Some(on_time_15 as f64 / total_n),
+        prob_arrive_by_deadline: deadline_epoch_min.map(|_| arrive_by_deadline as f64 / total_n),
         prob_zugbindung_lifted_20m: Some(zug_lift_20 as f64 / total_n),
         prob_fahrgastrechte_60m: Some(fgr_60 as f64 / total_n),
     }
@@ -548,9 +603,17 @@ pub fn score_candidates<F: ForecastSource>(
 ) -> RouteResponse {
     let meta = forecast.meta();
     let availability = meta.effective_availability(wall_clock_now);
-    let miss_pen = config
+    let miss_pen = req
         .miss_penalty_min
+        .or(config.miss_penalty_min)
         .unwrap_or_else(|| f64::from(req.risk.default_miss_penalty_min()));
+    let deadline_epoch_min = req.deadline_min.map(|dl| {
+        let anchor_sec = config.day_anchor.map_or_else(
+            || req.min_dep.get() - req.min_dep.get().rem_euclid(86_400),
+            EpochSec::get,
+        );
+        anchor_sec as f64 / 60.0 + f64::from(dl)
+    });
     let rng_record = RngSeedRecord::new(config.rng_seed, config.mc_trials);
 
     let t_params = StudentTCdfParams::new(meta.copula_nu);
@@ -576,8 +639,10 @@ pub fn score_candidates<F: ForecastSource>(
                 chi2_params.as_ref(),
                 req,
                 miss_pen,
+                deadline_epoch_min,
                 itin_seed,
                 config.mc_trials,
+                wall_clock_now.get(),
             )
         } else {
             ItineraryMetrics::default()
@@ -679,15 +744,16 @@ fn pick_best<G: Fn(&ResilientItinerary) -> Option<f64>>(
     itins: &[ResilientItinerary],
     key: G,
 ) -> Option<String> {
+    let is_avail = |it: &ResilientItinerary| !it.legs.iter().any(|l| l.rt_state.is_unavailable());
     itins
         .iter()
-        .filter_map(|it| key(it).map(|v| (v, it.id.as_str())))
+        .filter_map(|it| key(it).map(|v| (!is_avail(it), v, it.id.as_str())))
         .min_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.cmp(b.1))
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.2.cmp(b.2))
         })
-        .map(|(_, id)| id.to_string())
+        .map(|(_, _, id)| id.to_string())
 }
 
 /// Executes an end-to-end routing query strictly on `view` + `forecast` + `req`.
@@ -844,6 +910,10 @@ mod tests {
             risk: RiskProfile::Balanced,
             theta: 0.025,
             include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
         }
     }
 
@@ -1139,5 +1209,291 @@ mod tests {
         assert_eq!(m.transfer_catch_probs[0], 0.0);
         assert_eq!(m.transfer_catch_probs[1], 1.0);
         assert_eq!(m.prob_no_missed_transfer, Some(0.0));
+    }
+
+    /// Catch probability of a single 1-transfer itinerary whose first leg arrives at 3600 s on
+    /// time and whose second leg departs `gap_sec` later (with `dep_delay_sec` announced live),
+    /// for a base (unpaced) transfer walk of `base_walk_sec` under `pace`.
+    fn one_transfer_catch(
+        pace: WalkPace,
+        base_walk_sec: u32,
+        gap_sec: i64,
+        dep_delay_sec: Option<i32>,
+    ) -> f64 {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "S1");
+        let u2 = make_uid(&op, "ICE 11");
+        let leg1 = test_leg(&op, &u1, "a", "b", 0, 3600, None, 0, 0);
+        let mut leg2 = test_leg(
+            &op,
+            &u2,
+            "b",
+            "c",
+            3600 + gap_sec,
+            7200,
+            None,
+            base_walk_sec,
+            base_walk_sec,
+        );
+        leg2.dep_delay_sec = dep_delay_sec;
+        let cand = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(7200),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![leg1.run_key.clone(), leg2.run_key.clone()],
+            legs: vec![leg1, leg2],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let zero_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_src.insert(u1, 2, zero_fc.clone());
+        fc_src.insert(u2, 2, zero_fc);
+        let cfg = RoutingConfig {
+            mc_trials: 4000,
+            ..RoutingConfig::default()
+        };
+        let mut req = make_req();
+        req.walk_pace = pace;
+        let resp = score_candidates(vec![cand], &fc_src, &req, EpochSec::new(1000), &cfg);
+        resp.itineraries[0].metrics.transfer_catch_probs[0]
+    }
+
+    #[test]
+    fn mc_walk_follows_requested_pace_like_the_displayed_walk() {
+        // Base walk 10 min, gap 8 min: at Normal pace the transfer cannot be made...
+        let normal = one_transfer_catch(WalkPace::Normal, 600, 480, None);
+        assert!(normal < 0.05, "normal catch {normal}");
+        // ...but at Fast pace the displayed walk is 7 min (0.7 x 10), which fits in 8 min.
+        // The MC used to keep sampling the unpaced 10 min walk and report 0% here.
+        let fast = one_transfer_catch(WalkPace::Fast, 600, 480, None);
+        assert!(fast > 0.6, "fast catch {fast}");
+
+        // Base walk 5 min, gap 7 min: Normal catches; Relaxed(+3m) shows an 8 min walk > 7 min gap.
+        let normal = one_transfer_catch(WalkPace::Normal, 300, 420, None);
+        assert!(normal > 0.95, "normal catch {normal}");
+        let relaxed = one_transfer_catch(WalkPace::Relaxed3, 300, 420, None);
+        assert!(relaxed < 0.3, "relaxed catch {relaxed}");
+
+        // B-FEAS1 (Hamburg Hbf reproducer): base walk 5m + Relaxed5 (+5m) => 10m min transfer
+        // on an 8m gap must NEVER produce high-confidence catch >= 0.5.
+        let relaxed5 = one_transfer_catch(WalkPace::Relaxed5, 300, 480, None);
+        assert!(relaxed5 < 0.05, "relaxed5 catch {relaxed5}");
+    }
+
+    #[test]
+    fn mc_fast_pace_walk_has_mass_below_the_displayed_walk() {
+        // Fast pace, base walk 10 min -> displayed walk 7 min. With exactly a 7 min gap a quick
+        // walker still makes it some of the time (not 0%, not a certainty).
+        let p = one_transfer_catch(WalkPace::Fast, 600, 420, None);
+        assert!(p > 0.15 && p < 0.7, "catch {p}");
+        // One extra minute of slack must raise the catch probability.
+        let p_more = one_transfer_catch(WalkPace::Fast, 600, 480, None);
+        assert!(p_more > p, "catch {p_more} <= {p}");
+    }
+
+    #[test]
+    fn mc_credits_only_part_of_announced_live_departure_delay() {
+        // Fast pace, base walk 10 min -> 7 min paced walk. The departure is scheduled exactly when
+        // the first train arrives and announced +9 min: the full 9 min would leave a 9 min gap
+        // (> the whole walk distribution), but only (9-1)*0.85 = 6.8 min is credited.
+        let credited = one_transfer_catch(WalkPace::Fast, 600, 0, Some(9 * 60));
+        let full_gap = one_transfer_catch(WalkPace::Fast, 600, 9 * 60, None);
+        assert!(full_gap > 0.95, "full-gap catch {full_gap}");
+        assert!(
+            credited < 0.4 && credited < full_gap - 0.5,
+            "credited catch {credited}"
+        );
+        // A bigger announced delay leaves enough credited slack: (14-1)*0.85 = 11.05 min.
+        let p = one_transfer_catch(WalkPace::Fast, 600, 0, Some(14 * 60));
+        assert!(p > 0.95, "catch {p}");
+    }
+
+    #[test]
+    fn b_spa1_miss_penalty_and_deadline_affect_mc_metrics() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "ICE 1");
+        let u2 = make_uid(&op, "ICE 2");
+        // 1-transfer itinerary with impossible 2m gap vs 5m walk => guaranteed missed transfer.
+        let leg1 = test_leg(&op, &u1, "a", "b", 0, 3600, None, 0, 0);
+        let leg2 = test_leg(&op, &u2, "b", "c", 3720, 7200, None, 300, 300);
+        let cand = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(7200),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![leg1.run_key.clone(), leg2.run_key.clone()],
+            legs: vec![leg1, leg2],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let zero_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_src.insert(u1, 2, zero_fc.clone());
+        fc_src.insert(u2, 2, zero_fc);
+        let cfg = RoutingConfig {
+            mc_trials: 16,
+            day_anchor: Some(EpochSec::new(0)),
+            ..RoutingConfig::default()
+        };
+        let mut req_low = make_req();
+        req_low.miss_penalty_min = Some(15.0);
+        req_low.deadline_min = Some(150); // 120m sched + 15m penalty = 135m <= 150m
+        let resp_low = score_candidates(
+            vec![cand.clone()],
+            &fc_src,
+            &req_low,
+            EpochSec::new(1000),
+            &cfg,
+        );
+        let m_low = &resp_low.itineraries[0].metrics;
+        assert!((m_low.expected_duration_min.unwrap() - 135.0).abs() < 1e-6);
+        assert_eq!(m_low.prob_arrive_by_deadline, Some(1.0));
+
+        let mut req_high = make_req();
+        req_high.miss_penalty_min = Some(60.0);
+        req_high.deadline_min = Some(150); // 120m sched + 60m penalty = 180m > 150m
+        let resp_high = score_candidates(vec![cand], &fc_src, &req_high, EpochSec::new(1000), &cfg);
+        let m_high = &resp_high.itineraries[0].metrics;
+        assert!((m_high.expected_duration_min.unwrap() - 180.0).abs() < 1e-6);
+        assert_eq!(m_high.prob_arrive_by_deadline, Some(0.0));
+    }
+
+    #[test]
+    fn unavailable_leg_forces_cancel_and_loses_best_winner() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "ICE 1");
+        let u2 = make_uid(&op, "RE 2");
+        let mut leg_c = test_leg(&op, &u1, "a", "c", 0, 3600, None, 0, 0);
+        leg_c.rt_state = RealtimeState::Cancelled;
+        let leg_ok = test_leg(&op, &u2, "a", "c", 0, 5400, None, 0, 0);
+        let cand_c = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(3600),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            transit_keys: vec![leg_c.run_key.clone()],
+            legs: vec![leg_c],
+            from_static_pass: true,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let cand_ok = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(5400),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            transit_keys: vec![leg_ok.run_key.clone()],
+            legs: vec![leg_ok],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let ok_id = super::deterministic_itinerary_id(&cand_ok.transit_keys);
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let zero_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_src.insert(u1, 2, zero_fc.clone());
+        fc_src.insert(u2, 2, zero_fc);
+        let cfg = RoutingConfig {
+            mc_trials: 16,
+            ..RoutingConfig::default()
+        };
+        let resp = score_candidates(
+            vec![cand_c, cand_ok],
+            &fc_src,
+            &make_req(),
+            EpochSec::new(1000),
+            &cfg,
+        );
+        assert_eq!(resp.itineraries[0].metrics.prob_origin_cancel, Some(1.0));
+        assert_eq!(resp.best_tradeoff_id.as_deref(), Some(ok_id.as_str()));
+        assert_eq!(resp.best_mean_id.as_deref(), Some(ok_id.as_str()));
     }
 }

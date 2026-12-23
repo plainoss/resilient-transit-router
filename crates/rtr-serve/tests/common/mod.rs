@@ -156,6 +156,83 @@ pub fn build_timetable() -> Timetable {
     b.build().unwrap()
 }
 
+/// `A(aaaa) --t_in 10:00-10:30--> HUB(hubb) --{t_out1 10:38, t_out2 11:08, t_out3 11:38}--> C(cccc)`;
+/// every outbound train arrives at C 60 min after its departure from the hub. One planned transfer
+/// (8 min gap) with two catchable fallbacks 30 / 60 min later.
+pub fn build_transfer_timetable() -> Timetable {
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("fv_free").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "ab".repeat(32),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let stop = |id: &str, name: &str, lat: f64, lon: f64| RawStop {
+        feed,
+        id: StopId::new(id).unwrap(),
+        name: name.to_string(),
+        lat,
+        lon,
+        kind: LocationKind::Platform,
+        parent_id: None,
+        tz: tz.clone(),
+        level: LevelTag::Surface,
+        platform_code: None,
+        global_ref: None,
+    };
+    let a = b.add_stop(stop("aaaa", "Alpha", 49.0, 8.0)).unwrap();
+    let hub = b.add_stop(stop("hubb", "Hub", 49.5, 8.4)).unwrap();
+    let c = b.add_stop(stop("cccc", "Gamma", 50.0, 9.0)).unwrap();
+    let op = OperatorUid::from_parts(
+        &FeedId::new("fv_free").unwrap(),
+        &AgencyId::new("DB").unwrap(),
+    )
+    .unwrap();
+    let mut add_line = |id: &str, short: &str| {
+        b.add_line(RawLine {
+            feed,
+            id: RouteId::new(id).unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op.clone()),
+            agency_name: None,
+            short_name: short.to_string(),
+            long_name: short.to_string(),
+            route_type: 101,
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+        })
+        .unwrap()
+    };
+    let l_in = add_line("in", "ICE 1");
+    let l_out = add_line("out", "ICE 2");
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    for (line, tid, name, from, to, dep, arr) in [
+        (l_in, "t_in", "ICE 1", a, hub, at(10, 0), at(10, 30)),
+        (l_out, "t_out1", "ICE 2", hub, c, at(10, 38), at(11, 38)),
+        (l_out, "t_out2", "ICE 2", hub, c, at(11, 8), at(12, 8)),
+        (l_out, "t_out3", "ICE 2", hub, c, at(11, 38), at(12, 38)),
+    ] {
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new(tid).unwrap(),
+            service_date: date,
+            short_name: name.to_string(),
+            headsign: "Gamma".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (from, st(dep, dep, 1, true, false)),
+                (to, st(arr, arr, 2, false, true)),
+            ],
+        });
+    }
+    b.build().unwrap()
+}
+
 pub fn juid_of(tt: &Timetable, gtfs_trip: &str) -> JourneyUidV2 {
     let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
     let idx = tt.trip_idx(&TripId::new(gtfs_trip).unwrap(), date).unwrap();
@@ -422,10 +499,7 @@ impl Resp {
 
 fn dechunk(mut body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = body.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = body.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&body[..pos]).unwrap().trim();
         let size = usize::from_str_radix(size_str.split(';').next().unwrap(), 16).unwrap();
         body = &body[pos + 2..];

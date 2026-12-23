@@ -62,12 +62,18 @@ impl ViewStopRt {
 
     #[inline]
     pub fn rt_arr(self, sched: SchedEpoch) -> Option<RtEpoch> {
+        if self.is_unavailable() {
+            return None;
+        }
         let d = self.arr_delay_sec.or(self.dep_delay_sec)?;
         sched.apply_delay_sec(d)
     }
 
     #[inline]
     pub fn rt_dep(self, sched: SchedEpoch) -> Option<RtEpoch> {
+        if self.is_unavailable() {
+            return None;
+        }
         let d = self.dep_delay_sec.or(self.arr_delay_sec)?;
         sched.apply_delay_sec(d)
     }
@@ -565,6 +571,7 @@ impl SyntheticTimetable {
 
     /// Computes Floyd-Warshall-like transitive footpath closure so per-hub
     /// overrides breaking triangle inequality are fully resolved.
+    #[allow(clippy::needless_range_loop)]
     pub fn close_footpaths(&mut self) {
         let n = self.stops.len();
         let mut dist: Vec<Vec<Option<ViewFootpath>>> = vec![vec![None; n]; n];
@@ -925,5 +932,40 @@ impl TimetableView for SyntheticTimetable {
         if let Some(list) = self.stop_routes.get(stop as usize) {
             out.extend_from_slice(list);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_stop_rt_returns_none_when_unavailable() {
+        let sched = SchedEpoch::from_utc(1_766_398_800);
+        for state in [RealtimeState::Cancelled, RealtimeState::Skipped] {
+            let rt = ViewStopRt {
+                state,
+                arr_delay_sec: Some(240),
+                dep_delay_sec: Some(300),
+                track_changed: false,
+            };
+            assert_eq!(rt.rt_arr(sched), None);
+            assert_eq!(rt.rt_dep(sched), None);
+        }
+        let delayed = ViewStopRt {
+            state: RealtimeState::Delayed(240),
+            arr_delay_sec: Some(240),
+            dep_delay_sec: None,
+            track_changed: false,
+        };
+        assert_eq!(
+            delayed.rt_dep(sched),
+            Some(RtEpoch::from_utc(1_766_398_800 + 240))
+        );
+        assert_eq!(
+            delayed.rt_arr(sched),
+            Some(RtEpoch::from_utc(1_766_398_800 + 240))
+        );
     }
 }

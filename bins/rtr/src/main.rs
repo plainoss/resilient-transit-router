@@ -240,6 +240,21 @@ struct Args {
     #[arg(long, env = "RTR_LIVE_MAX_BATCHES", default_value_t = 4)]
     live_max_batches: usize,
 
+    /// Far-tier inference horizon in seconds (default `129600` = 36h): next-day trips are
+    /// inferred on a slower cadence so their itineraries also get forecasts. `0` disables.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_LIVE_FAR_LOOKAHEAD_SECS", default_value_t = 129_600)]
+    live_far_lookahead_secs: i64,
+
+    /// Minimum seconds between far-tier inference passes (default `900`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_LIVE_FAR_INTERVAL_SECS", default_value_t = 900)]
+    live_far_interval_secs: u64,
+
+    /// Maximum sequential batches per far-tier pass (default `16`).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_LIVE_FAR_MAX_BATCHES", default_value_t = 16)]
+    live_far_max_batches: usize,
     /// Path to German holidays/school-break JSON (defaults to `<data-dir>/calendar_ferien_de.json`).
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_CALENDAR_JSON")]
@@ -441,6 +456,13 @@ async fn run(args: Args) -> Result<(), String> {
     let rt_fallback_first = rt_fallback_urls.first().cloned();
     #[cfg(not(feature = "control"))]
     let rt_fallback_first: Option<String> = None;
+    #[cfg(feature = "control")]
+    let forecast_horizon_sec = args
+        .live_lookahead_secs
+        .max(args.live_far_lookahead_secs)
+        .max(60);
+    #[cfg(not(feature = "control"))]
+    let forecast_horizon_sec = rtr_serve::config::DEFAULT_FORECAST_HORIZON_SEC;
 
     let transfer_times_path = args.transfer_times.clone().or_else(|| {
         args.data_dir
@@ -477,6 +499,7 @@ async fn run(args: Args) -> Result<(), String> {
         transfer_times_path,
         calendar_json_path: calendar_json_for_config.clone(),
         rt_fallback_url: rt_fallback_first,
+        forecast_horizon_sec,
         ..ServeConfig::default()
     };
     #[cfg(feature = "control")]
@@ -524,6 +547,9 @@ async fn run(args: Args) -> Result<(), String> {
             live_lookahead_secs: args.live_lookahead_secs,
             live_max_stops_per_trip: args.live_max_stops_per_trip,
             live_max_batches: args.live_max_batches,
+            live_far_lookahead_secs: args.live_far_lookahead_secs,
+            live_far_interval_secs: args.live_far_interval_secs,
+            live_far_max_batches: args.live_far_max_batches,
             calendar_json,
             enable_recalibrator: args.enable_recalibrator,
         },

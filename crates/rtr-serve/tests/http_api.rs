@@ -13,7 +13,8 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use rtr_core::{QueryRequest, RiskProfile, SchedEpoch, TicketMode, WalkPace};
+use rtr_core::{QueryRequest, RiskProfile, SchedEpoch, StudentNu, TicketMode, WalkPace};
+use rtr_routing::{ForecastAvailability, ForecastSnapshotMeta, InMemoryForecastSource};
 use rtr_serve::{FileRtSource, RtFrameSource, ServeConfig, refresh_once};
 use serde_json::Value;
 
@@ -409,6 +410,76 @@ async fn route_get_stamps_replay_manifest_with_six_inputs() {
 }
 
 #[tokio::test]
+async fn transfer_fallbacks_are_self_consistent_and_share_one_reference_arrival() {
+    let h = Harness::default().await;
+    let tt = build_transfer_timetable();
+    // Incoming train is often late (30% > 15 min), outgoing trains are reliable.
+    let mut src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+        availability: ForecastAvailability::Available,
+        generated_at: None,
+        bundle_sha256: Some("transfer".to_string()),
+        copula_nu: StudentNu::new(4.5).unwrap(),
+    });
+    src.insert(juid_of(&tt, "t_in"), 2, stop_forecast(0.0, 0.30, 8.0, 25.0));
+    for t in ["t_out1", "t_out2", "t_out3"] {
+        src.insert(juid_of(&tt, t), 2, stop_forecast(0.0, 0.02, 1.0, 6.0));
+    }
+    h.state.world.install_timetable(Arc::new(tt));
+    install_forecast(&h.state, src);
+
+    let path = format!(
+        "/api/route?from=aaaa&to=cccc&min_dep={}&max_dep={}&mode=flex",
+        at(9, 55),
+        at(10, 5)
+    );
+    let j = h.get(&path).await.json();
+    let its = j["itineraries"].as_array().unwrap();
+    let it = its
+        .iter()
+        .find(|i| i["legs"][1]["sched_dep"].as_i64() == Some(at(10, 38)))
+        .unwrap_or_else(|| panic!("itinerary via the 10:38 train missing: {j}"));
+    let tn = &it["transfer_nodes"][0];
+    let catch = tn["catch_prob"].as_f64().unwrap();
+    assert!(catch < 0.9, "scenario must be miss-prone, catch={catch}");
+    let fbs = tn["fallbacks"].as_array().unwrap();
+    assert!(!fbs.is_empty(), "no fallback offered: {tn}");
+
+    // 1. Per transfer: P(catch) + sum of the fallbacks' conditional shares == 1.
+    let sum_trigger: f64 = fbs
+        .iter()
+        .map(|f| f["trigger_prob"].as_f64().unwrap())
+        .sum();
+    assert!(
+        (catch + sum_trigger - 1.0).abs() < 1e-6,
+        "catch {catch} + sum(trigger) {sum_trigger} must be 1: {tn}"
+    );
+
+    // 2. For the first transfer the overall share equals the conditional one up to the (1%)
+    //    chance that the origin train is cancelled and the transfer is never reached.
+    for f in fbs {
+        let trig = f["trigger_prob"].as_f64().unwrap();
+        let joint = f["joint_prob"].as_f64().unwrap();
+        assert!(joint <= trig + 1e-12 && joint >= 0.0);
+    }
+
+    // 3. One reference arrival: "+N m later" is scheduled fallback arrival minus the scheduled
+    //    plan arrival, and the expected variant is measured against the same plan arrival
+    //    (not against the itinerary-level Monte-Carlo mean).
+    let plan_arr = it["arr_min"].as_i64().unwrap();
+    let plan_eff_arr = it["effective_arr_min"].as_f64().unwrap_or(plan_arr as f64);
+    for f in fbs {
+        let sched = f["scheduled_final_arr_min"].as_i64().unwrap();
+        assert_eq!(f["later_than_plan_min"].as_i64().unwrap(), sched - plan_arr);
+        let exp_added = f["expected_added_delay_min"].as_f64().unwrap();
+        let exp_arr = f["expected_final_arr_min"].as_f64().unwrap();
+        assert!((exp_added - (exp_arr - plan_eff_arr)).abs() < 1e-6, "{f}");
+    }
+    // The first fallback is the 11:08 train: 30 minutes later than the planned 11:38 arrival.
+    assert_eq!(fbs[0]["later_than_plan_min"], 30);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn route_with_forecast_reports_real_metrics() {
     let h = Harness::default().await;
     fresh_forecast(&h);
@@ -426,6 +497,125 @@ async fn route_with_forecast_reports_real_metrics() {
         its.iter()
             .all(|i| i["metrics"]["p90_duration_min"].is_number())
     );
+    h.stop().await;
+}
+
+/// Forecast snapshot that is `Available` but covers no stop event at all (e.g. every trip is
+/// outside the live inference window).
+fn empty_available_forecast(h: &Harness) {
+    install_forecast(
+        &h.state,
+        InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: None,
+            bundle_sha256: Some("empty".to_string()),
+            copula_nu: StudentNu::new(4.5).unwrap(),
+        }),
+    );
+}
+
+fn forecast_status_of(j: &Value) -> Vec<(String, Option<i64>, Vec<Option<String>>)> {
+    j["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| {
+            (
+                it["forecast_status"].as_str().unwrap().to_string(),
+                it["forecast_opens_in_min"].as_i64(),
+                it["legs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|l| l["forecast_reason"].as_str().map(str::to_string))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn forecast_status_explains_why_an_itinerary_has_no_forecast() {
+    // Fixture (Europe/Berlin day 2026-12-22): ICE 22 11:20-14:40, RE 70 11:30-16:00,
+    // ICE 11 11:50-15:16 (UTC offsets are irrelevant: the epochs are UTC).
+    // 1. Fully covered => `full`, no per-leg reason.
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+    let st = forecast_status_of(&h.get(&h.route_path("")).await.json());
+    assert!(!st.is_empty());
+    for (status, opens, reasons) in &st {
+        assert_eq!(status, "full");
+        assert_eq!(*opens, None);
+        assert!(reasons.iter().all(Option::is_none));
+    }
+
+    // 2. Forecast model available but nothing inferred for these trips; they depart within the
+    //    (default 36 h) horizon => `not_covered`, never a silent "No forecast".
+    empty_available_forecast(&h);
+    let st = forecast_status_of(&h.get(&h.route_path("")).await.json());
+    for (status, opens, reasons) in &st {
+        assert_eq!(status, "not_covered");
+        assert_eq!(*opens, None);
+        assert!(reasons.iter().all(|r| r.as_deref() == Some("not_covered")));
+    }
+
+    // 3. Clock moves past the trips' arrival => `completed` / `in_progress` (ICE 22 arrived 14:40,
+    //    ICE 11 15:16 and RE 70 16:00 are still running at 15:00).
+    h.clock.set(at(15, 0));
+    empty_available_forecast(&h);
+    let j = h.get(&h.route_path("")).await.json();
+    for it in j["itineraries"].as_array().unwrap() {
+        let line = it["legs"][0]["line_name"].as_str().unwrap();
+        let status = it["forecast_status"].as_str().unwrap();
+        let reason = it["legs"][0]["forecast_reason"].as_str().unwrap();
+        match line {
+            "ICE 22" => assert_eq!((status, reason), ("completed", "completed")),
+            "ICE 11" | "RE 70" => assert_eq!((status, reason), ("in_progress", "not_covered")),
+            other => panic!("unexpected line {other}"),
+        }
+    }
+    h.stop().await;
+
+    // 4. Departing beyond the forecast horizon => `beyond_horizon` + minutes until it opens.
+    let h = Harness::start(HarnessOpts {
+        config: ServeConfig {
+            forecast_horizon_sec: 3600,
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    empty_available_forecast(&h);
+    let j = h.get(&h.route_path("")).await.json();
+    let now = at(9, 0);
+    for it in j["itineraries"].as_array().unwrap() {
+        assert_eq!(it["forecast_status"], "beyond_horizon");
+        let alight = it["legs"][0]["sched_arr"].as_i64().unwrap();
+        let expect = (alight - 3600 - now + 59) / 60;
+        assert_eq!(it["forecast_opens_in_min"].as_i64().unwrap(), expect);
+        assert_eq!(it["legs"][0]["forecast_reason"], "beyond_horizon");
+    }
+    h.stop().await;
+
+    // 5. No model at all => `model_unavailable` (distinct from the time-based reasons).
+    let h = Harness::start(HarnessOpts {
+        config: ServeConfig {
+            allow_no_forecast: true,
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    let st = forecast_status_of(&h.get(&h.route_path("")).await.json());
+    assert!(!st.is_empty());
+    for (status, _, reasons) in &st {
+        assert_eq!(status, "model_unavailable");
+        assert!(
+            reasons
+                .iter()
+                .all(|r| r.as_deref() == Some("model_unavailable"))
+        );
+    }
     h.stop().await;
 }
 
@@ -473,6 +663,10 @@ async fn route_post_typed_query_request_and_rt_delay_does_not_rewrite_schedule()
         risk: RiskProfile::Balanced,
         theta: 0.025,
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let body = serde_json::to_string(&req).unwrap();
     let r = http(h.public, "POST", "/api/route", Some(&body), &[]).await;
@@ -549,6 +743,10 @@ async fn route_invalid_requests_are_400_or_404() {
         risk: RiskProfile::Balanced,
         theta: 0.025,
         include_alternatives: true,
+        miss_penalty_min: None,
+        deadline_min: None,
+        limit: None,
+        sim: Vec::new(),
     };
     let mut same_od = base.clone();
     same_od.destination = fra.clone();
@@ -648,6 +846,51 @@ async fn route_get_resolves_hhmm_in_origin_timezone() {
             .status,
         400
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn route_date_param_pins_service_day_anchor_past_midnight() {
+    let h = Harness::default().await;
+    // Baseline: no `date` -> the anchor follows the calendar day of `min_dep` (2026-12-22).
+    let base = h.get(&h.route_path("")).await;
+    assert_eq!(base.status, 200, "{}", base.body);
+    let bj = base.json();
+    assert_eq!(bj["date"], "2026-12-22");
+    let base_deps: Vec<i64> = bj["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dep_min"].as_i64().unwrap())
+        .collect();
+    assert!(!base_deps.is_empty());
+    assert!(
+        base_deps.iter().all(|d| (0..1440).contains(d)),
+        "{base_deps:?}"
+    );
+
+    // Same window, but pinned to the previous service day: a paging client that asked for
+    // service day 2026-12-21 and a window past its local midnight must get `dep_min`
+    // relative to 2026-12-21 (i.e. shifted by exactly one day), not re-anchored.
+    let pinned = h.get(&h.route_path("&date=2026-12-21")).await;
+    assert_eq!(pinned.status, 200, "{}", pinned.body);
+    let pj = pinned.json();
+    assert_eq!(pj["date"], "2026-12-21");
+    let pinned_deps: Vec<i64> = pj["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dep_min"].as_i64().unwrap())
+        .collect();
+    let mut shifted: Vec<i64> = base_deps.iter().map(|d| d + 1440).collect();
+    shifted.sort_unstable();
+    let mut got = pinned_deps.clone();
+    got.sort_unstable();
+    assert_eq!(got, shifted);
+    let it = &pj["itineraries"][0];
+    assert_eq!(it["scheduled_dep_min"], it["dep_min"]);
+    assert!(it["dep_min"].as_i64().unwrap() >= 1440);
+    assert!(it["arr_min"].as_i64().unwrap() > it["dep_min"].as_i64().unwrap());
     h.stop().await;
 }
 
@@ -2330,5 +2573,477 @@ async fn hub_walks_override_changes_feasibility_catch_prob_and_never_leaks() {
     let r_big = h.get(&format!("{base_path}&hub_walks={key}=500")).await;
     assert_eq!(r_big.status, 200);
     assert_eq!(r_big.json()["active_hub_walks"]["mannheim hbf"], 60.0);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn b_rt1_http_route_exposes_dep_and_arr_delay_sec_with_or_fallback() {
+    use prost::Message;
+    use rtr_ingest::{
+        FeedEntity, FeedHeader, FeedMessage, StopTimeEvent, StopTimeUpdate, TripDescriptor,
+        TripUpdate,
+    };
+
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+    // Stop 1 (boarding) has ONLY arrival delay (+240s); Stop 2 (alighting) has ONLY departure delay (+300s).
+    let frame = FeedMessage {
+        header: FeedHeader {
+            gtfs_realtime_version: "2.0".to_string(),
+            incrementality: None,
+            timestamp: Some(u64::try_from(at(9, 0)).unwrap()),
+        },
+        entity: vec![FeedEntity {
+            id: "e-b-rt1".to_string(),
+            is_deleted: None,
+            trip_update: Some(TripUpdate {
+                trip: TripDescriptor {
+                    trip_id: Some("t_ice22".to_string()),
+                    start_time: None,
+                    start_date: Some("20261222".to_string()),
+                    schedule_relationship: None,
+                    route_id: None,
+                },
+                stop_time_update: vec![
+                    StopTimeUpdate {
+                        stop_sequence: Some(1),
+                        arrival: Some(StopTimeEvent {
+                            delay: Some(240),
+                            time: None,
+                            uncertainty: None,
+                        }),
+                        departure: None,
+                        stop_id: None,
+                        schedule_relationship: None,
+                    },
+                    StopTimeUpdate {
+                        stop_sequence: Some(2),
+                        arrival: None,
+                        departure: Some(StopTimeEvent {
+                            delay: Some(300),
+                            time: None,
+                            uncertainty: None,
+                        }),
+                        stop_id: None,
+                        schedule_relationship: None,
+                    },
+                ],
+                timestamp: Some(u64::try_from(at(9, 0)).unwrap()),
+                delay: None,
+            }),
+        }],
+    }
+    .encode_to_vec();
+    let rt_path = h.dir.path().join("rt_brt1.pb");
+    std::fs::write(&rt_path, frame).unwrap();
+    let src: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(&rt_path));
+    refresh_once(&h.state, &src).await.unwrap();
+
+    let r = h.get(&h.route_path("")).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let ice22 = j["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["legs"][0]["trip_id"] == "t_ice22")
+        .unwrap();
+    let leg = &ice22["legs"][0];
+    assert!(leg["rt_dep"].is_number());
+    assert_eq!(leg["dep_delay_sec"], 240);
+    assert!(leg["rt_arr"].is_number());
+    assert_eq!(leg["arr_delay_sec"], 300);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn b_spa1_wires_miss_penalty_deadline_and_stateless_sim() {
+    let h = Harness::default().await;
+    // Use build_transfer_timetable so miss_penalty has an actual missed-transfer effect too,
+    // plus start with default FRA->MUC harness for deadline + sim checks.
+    fresh_forecast(&h);
+
+    // 1. Baseline without deadline/sim.
+    let base = h.get(&h.route_path("")).await.json();
+    assert!(base["deadline_min"].is_null());
+    assert_eq!(base["live"]["simulated_trip_ids"], serde_json::json!([]));
+    let base_ice22 = base["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_ice22")
+        .unwrap()
+        .clone();
+    assert!(base_ice22["metrics"]["prob_arrive_by_deadline"].is_null());
+    assert_eq!(base["best_tradeoff_id"], base_ice22["id"]);
+
+    // 2. Deadline 16:00 Berlin (= 960 min, since at(14, 40) UTC is 15:40 Europe/Berlin)
+    //    + miss_penalty=60: ICE 22 arrives 15:40 + 5m => high deadline prob;
+    //    ICE 11 arrives 16:16 => ~0 deadline prob.
+    let with_dl = h
+        .get(&h.route_path("&date=2026-12-22&deadline=16:00&miss_penalty=60"))
+        .await;
+    assert_eq!(with_dl.status, 200, "{}", with_dl.body);
+    let dj = with_dl.json();
+    assert_eq!(dj["deadline_min"], 960);
+    assert_eq!(dj["miss_penalty_min"], 60.0);
+    let dl_ice22 = dj["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_ice22")
+        .unwrap();
+    let dl_ice11 = dj["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_ice11")
+        .unwrap();
+    assert!(
+        dl_ice22["metrics"]["prob_arrive_by_deadline"]
+            .as_f64()
+            .unwrap()
+            > 0.7
+    );
+    assert!(
+        dl_ice11["metrics"]["prob_arrive_by_deadline"]
+            .as_f64()
+            .unwrap()
+            < 0.05
+    );
+
+    // 3. Stateless sim delay (+30m on t_ice22 => 15:40 + 30m = 16:10 > 16:00 deadline).
+    let with_sim = h
+        .get(&h.route_path("&date=2026-12-22&deadline=16:00&sim=t_ice22:30"))
+        .await;
+    assert_eq!(with_sim.status, 200, "{}", with_sim.body);
+    let sj = with_sim.json();
+    assert_eq!(
+        sj["live"]["simulated_trip_ids"],
+        serde_json::json!(["t_ice22"])
+    );
+    let sim_ice22 = sj["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_ice22")
+        .unwrap();
+    assert_eq!(sim_ice22["legs"][0]["dep_delay_sec"], 1800);
+    assert_eq!(sim_ice22["legs"][0]["arr_delay_sec"], 1800);
+    assert!(
+        sim_ice22["metrics"]["prob_arrive_by_deadline"]
+            .as_f64()
+            .unwrap()
+            < 0.05
+    );
+
+    // 4. Stateless sim cancellation + repeated `sim=` query params.
+    let with_cancel = h
+        .get(&h.route_path("&sim=t_ice22:cancel&sim=t_re70:15"))
+        .await;
+    assert_eq!(with_cancel.status, 200, "{}", with_cancel.body);
+    let cj = with_cancel.json();
+    assert_eq!(
+        cj["live"]["simulated_trip_ids"],
+        serde_json::json!(["t_ice22", "t_re70"])
+    );
+    let can_ice22 = cj["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_ice22")
+        .unwrap();
+    assert_eq!(can_ice22["is_canceled"], true);
+    assert_ne!(cj["best_tradeoff_id"], can_ice22["id"]);
+
+    // 5. Stateless: plain request immediately afterward sees zero simulation leakage.
+    let after = h.get(&h.route_path("")).await.json();
+    assert_eq!(after["live"]["simulated_trip_ids"], serde_json::json!([]));
+    assert_eq!(after["best_tradeoff_id"], base_ice22["id"]);
+    let after_ice22 = after["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_ice22")
+        .unwrap();
+    assert_eq!(after_ice22["is_canceled"], false);
+    assert!(after_ice22["legs"][0]["dep_delay_sec"].is_null());
+
+    // 6. POST /api/route parity (including structured SimAdjustment and backward-compatible JSON).
+    let post_req = QueryRequest {
+        origin: h.fra.clone().unwrap(),
+        destination: h.muc.clone().unwrap(),
+        min_dep: SchedEpoch::from_utc(at(10, 0)),
+        max_dep: SchedEpoch::from_utc(at(13, 0)),
+        mode: TicketMode::Flex,
+        walk_pace: WalkPace::Normal,
+        max_transfers: 2,
+        risk: RiskProfile::Balanced,
+        theta: 0.025,
+        include_alternatives: true,
+        miss_penalty_min: Some(45.0),
+        deadline_min: Some(960),
+        limit: Some(10),
+        sim: vec![rtr_core::dto::SimAdjustment {
+            trip_id: "t_ice22".to_string(),
+            delay_min: Some(30),
+            cancel: false,
+        }],
+    };
+    let post_resp = http(
+        h.public,
+        "POST",
+        "/api/route",
+        Some(&serde_json::to_string(&post_req).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(post_resp.status, 200, "{}", post_resp.body);
+    let pj = post_resp.json();
+    assert_eq!(pj["miss_penalty_min"], 45.0);
+    assert_eq!(pj["deadline_min"], 960);
+    assert_eq!(
+        pj["live"]["simulated_trip_ids"],
+        serde_json::json!(["t_ice22"])
+    );
+
+    // 7. Validation: malformed miss_penalty, deadline, sim, limit return 400.
+    for bad in [
+        "&miss_penalty=-1",
+        "&miss_penalty=300",
+        "&miss_penalty=NaN",
+        "&deadline=bad",
+        "&deadline=35:00",
+        "&sim=bad",
+        "&sim=t_ice22:999",
+        "&sim=:15",
+        "&limit=0",
+        "&limit=201",
+        "&limit=abc",
+    ] {
+        let r = h.get(&h.route_path(bad)).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn b_cap1_b_dup1_and_b_alt1_cap_dedup_and_winner_consistency() {
+    use chrono::NaiveDate;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId, StopId,
+        TripId, TzId,
+    };
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("fv_free").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "ab".repeat(32),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let stop = |id: &str, name: &str, lat: f64, lon: f64| RawStop {
+        feed,
+        id: StopId::new(id).unwrap(),
+        name: name.to_string(),
+        lat,
+        lon,
+        kind: LocationKind::Platform,
+        parent_id: None,
+        tz: tz.clone(),
+        level: LevelTag::Surface,
+        platform_code: None,
+        global_ref: None,
+    };
+    let s_o = b.add_stop(stop("2or8", "Origin", 50.1071, 8.6638)).unwrap();
+    let s_d = b.add_stop(stop("11vv", "Dest", 48.1402, 11.5583)).unwrap();
+    let op = OperatorUid::from_parts(
+        &FeedId::new("fv_free").unwrap(),
+        &AgencyId::new("DB").unwrap(),
+    )
+    .unwrap();
+    let line = b
+        .add_line(RawLine {
+            feed,
+            id: RouteId::new("ice").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op.clone()),
+            agency_name: None,
+            short_name: "ICE 10".to_string(),
+            long_name: "ICE 10".to_string(),
+            route_type: 101,
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+        })
+        .unwrap();
+    let line_nj = b
+        .add_line(RawLine {
+            feed,
+            id: RouteId::new("nj").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op),
+            agency_name: None,
+            short_name: "NJ".to_string(),
+            long_name: "NJ".to_string(),
+            route_type: 105,
+            service_class: "NJ".to_string(),
+            is_long_distance: true,
+        })
+        .unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let st = |t: i64, seq: u32, p: bool, d: bool| StopTime {
+        arr: SchedEpoch::from_utc(t),
+        dep: SchedEpoch::from_utc(t),
+        seq,
+        pickup: p,
+        drop_off: d,
+    };
+    // 55 distinct departures (09:00 .. 11:42 every 3m) + 1 duplicate display NJ pair at 09:01.
+    for i in 0..55i64 {
+        let dep = at(9, 0) + i * 180;
+        let arr = dep + (90 + (i % 5) * 3) * 60;
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new(format!("t_{i}")).unwrap(),
+            service_date: date,
+            short_name: "ICE 10".to_string(),
+            headsign: "Dest".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (s_o, st(dep, 1, true, false)),
+                (s_d, st(arr, 2, false, true)),
+            ],
+        });
+    }
+    for dup_tid in ["t_nj_a", "t_nj_b"] {
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line_nj,
+            id: TripId::new(dup_tid).unwrap(),
+            service_date: date,
+            short_name: "NJ".to_string(),
+            headsign: "Dest".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (s_o, st(at(9, 1), 1, true, false)),
+                (s_d, st(at(11, 0), 2, false, true)),
+            ],
+        });
+    }
+    let tt = b.build().unwrap();
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        ..HarnessOpts::default()
+    })
+    .await;
+    let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+        availability: ForecastAvailability::Available,
+        generated_at: None,
+        bundle_sha256: Some("cap-test".to_string()),
+        copula_nu: StudentNu::new(4.5).unwrap(),
+    });
+    for i in 0..55 {
+        // Give later/slower trains slightly different reliability vs duration so winners differ!
+        let p_gt15 = if i == 0 { 0.30 } else { 0.02 };
+        let exp = if i == 0 { 2.0 } else { 8.0 };
+        fc_src.insert(
+            juid_of(&tt, &format!("t_{i}")),
+            2,
+            stop_forecast(0.01, p_gt15, exp, exp + 8.0),
+        );
+    }
+    fc_src.insert(
+        juid_of(&tt, "t_nj_a"),
+        2,
+        stop_forecast(0.01, 0.05, 4.0, 12.0),
+    );
+    fc_src.insert(
+        juid_of(&tt, "t_nj_b"),
+        2,
+        stop_forecast(0.01, 0.05, 4.0, 12.0),
+    );
+    h.state.world.install_timetable(Arc::new(tt));
+    install_forecast(&h.state, fc_src);
+
+    let q = format!(
+        "/api/route?from=2or8&to=11vv&min_dep={}&max_dep={}",
+        at(8, 55),
+        at(12, 0)
+    );
+    // B-DUP1 + B-CAP1 default (40 cap out of 56 unique display candidates).
+    let r_def_resp = h.get(&q).await;
+    assert_eq!(r_def_resp.status, 200, "{}", r_def_resp.body);
+    let r_def = r_def_resp.json();
+    assert_eq!(r_def["itineraries"].as_array().unwrap().len(), 40);
+    assert_eq!(r_def["truncated"], true);
+    assert_eq!(r_def["total_candidates"], 56);
+
+    // B-CAP1 limit=100 returns all 56 unique candidates (and NJ appears ONCE, not twice!).
+    let r_100_resp = h.get(&format!("{q}&limit=100")).await;
+    assert_eq!(r_100_resp.status, 200, "{}", r_100_resp.body);
+    let r_100 = r_100_resp.json();
+    let itins_100 = r_100["itineraries"].as_array().unwrap();
+    assert_eq!(itins_100.len(), 56);
+    assert_eq!(r_100["truncated"], false);
+    assert_eq!(r_100["total_candidates"], 56);
+    let nj_count = itins_100
+        .iter()
+        .filter(|i| i["legs"][0]["route_short"] == "NJ")
+        .count();
+    assert_eq!(nj_count, 1, "B-DUP1 must collapse duplicate NJ trip");
+
+    // B-ALT1: alternatives=false leaves zero dangling winner IDs.
+    let r_one = h.get(&format!("{q}&alternatives=false")).await.json();
+    let one_itins = r_one["itineraries"].as_array().unwrap();
+    assert_eq!(one_itins.len(), 1);
+    assert_eq!(r_one["truncated"], false);
+    let kept_id = one_itins[0]["id"].as_str().unwrap();
+    for field in [
+        "best_tradeoff_id",
+        "best_reliable_id",
+        "best_mean_id",
+        "best_cvar90_id",
+        "best_p90_id",
+    ] {
+        assert_eq!(
+            r_one[field].as_str(),
+            Some(kept_id),
+            "{field} must not dangle when alternatives=false"
+        );
+    }
+
+    // Also when limit=2 omits other winners, no winner ID may dangle outside `itineraries`.
+    let r_2 = h.get(&format!("{q}&limit=2")).await.json();
+    let ids_2: std::collections::HashSet<&str> = r_2["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids_2.len(), 2);
+    assert_eq!(r_2["truncated"], true);
+    for field in [
+        "best_tradeoff_id",
+        "best_reliable_id",
+        "best_mean_id",
+        "best_cvar90_id",
+        "best_p90_id",
+    ] {
+        if let Some(wid) = r_2[field].as_str() {
+            assert!(
+                ids_2.contains(wid),
+                "{field}={wid} omitted from itineraries"
+            );
+        }
+    }
     h.stop().await;
 }
