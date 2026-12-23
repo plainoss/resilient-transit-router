@@ -44,6 +44,16 @@ test('forecastLabel falls back to the generic text only for servers without fore
   assert.equal(forecastLabel({ metrics: { has_forecast: true } }).hasMetrics, true);
 });
 
+test('forecastLabel treats metrics.has_forecast === true as hasMetrics even if forecast_status is partial or withheld', () => {
+  for (const s of ['partial', 'completed', 'beyond_horizon', 'in_progress', 'not_covered', 'model_unavailable']) {
+    const l = forecastLabel({ forecast_status: s, metrics: { has_forecast: true } });
+    assert.equal(l.hasMetrics, true, s);
+    assert.equal(l.status, 'full', s);
+    assert.doesNotMatch(l.long, /not shown/i, s);
+    assert.notEqual(l.short, 'Partial forecast', s);
+  }
+});
+
 test('legNoLiveText does not claim an average for legs without an ML forecast', () => {
   assert.equal(legNoLiveText({ is_ml_forecast: true }, 0), 'No live · on time avg');
   assert.equal(legNoLiveText({ is_ml_forecast: true }, 3), 'No live · +3m avg');

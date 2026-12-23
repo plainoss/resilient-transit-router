@@ -27,6 +27,9 @@ type ForecastLabelInput = Pick<ResilientItinerary, 'forecast_status' | 'forecast
 };
 
 export function forecastLabel(it: ForecastLabelInput): ForecastLabel {
+  if (it.metrics?.has_forecast === true) {
+    return { status: 'full', hasMetrics: true, short: 'Forecast', long: 'Live forecast available.' };
+  }
   const status = it.forecast_status;
   switch (status) {
     case 'full':

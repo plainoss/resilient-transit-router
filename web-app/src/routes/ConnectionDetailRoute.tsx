@@ -648,7 +648,7 @@ export function ConnectionDetailRoute() {
                     )}
                   </div>
 
-                  {!it.is_canceled && !fcLabel.hasMetrics && it.transfers > 0 && (
+                  {!it.is_canceled && !fcLabel.hasMetrics && !it.metrics?.has_forecast && it.transfers > 0 && (
                     <div className="forecast-note" role="note" data-forecast-status={fcLabel.status}>
                       <IconWarning size={14} />
                       <span>{fcLabel.long}</span>
