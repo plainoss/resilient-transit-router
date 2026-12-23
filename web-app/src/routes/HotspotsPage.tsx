@@ -75,7 +75,7 @@ export function HotspotsPage() {
           <p className="muted">
             {minEventsUsed != null && minEventsUsed < 2000
               ? `Stations ranked by incremental delay added per train (n ≥ ${minEventsUsed.toLocaleString()} events, live rolling window).`
-              : 'Stations ranked by incremental delay added per train (n ≥ 2,000 events, DB IRIS archive). Spillover (ρ) measures multi-train delay propagation.'}
+              : 'Stations ranked by incremental delay added per train (n ≥ 2,000 events, DB IRIS archive).'}
           </p>
         </div>
 
@@ -156,14 +156,13 @@ export function HotspotsPage() {
                   <th className="num-col">&gt;5m late</th>
                   <th className="num-col">&gt;15m late</th>
                   <th className="num-col">Cancel rate</th>
-                  <th className="num-col">Spillover</th>
                   <th className="num-col">Events</th>
                 </tr>
               </thead>
               <tbody>
                 {Array.from({ length: 8 }).map((_, i) => (
                   <tr key={i}>
-                    <td colSpan={9}>
+                    <td colSpan={8}>
                       <div className="skeleton-line skeleton-row" />
                     </td>
                   </tr>
@@ -211,9 +210,9 @@ export function HotspotsPage() {
                       <strong style={cr >= 6 ? { color: 'var(--bad)' } : undefined}>{cr.toFixed(1)}%</strong>
                     </div>
                     <div>
-                      <span className="muted">Spillover</span>
+                      <span className="muted">Events</span>
                       <strong>
-                        {r.rho.toFixed(2)} · {r.n_events >= 1000 ? `${(r.n_events / 1000).toFixed(1)}k` : r.n_events}
+                        {r.n_events >= 1000 ? `${(r.n_events / 1000).toFixed(1)}k` : r.n_events}
                       </strong>
                     </div>
                   </div>
@@ -254,9 +253,6 @@ export function HotspotsPage() {
                       {sortBy === 'cancel_rate' && <IconExpandMore size={15} />}
                     </button>
                   </th>
-                  <th className="num-col" title="Multi-train spillover correlation (ρ)">
-                    Spillover
-                  </th>
                   <th className="num-col">Events</th>
                 </tr>
               </thead>
@@ -287,7 +283,6 @@ export function HotspotsPage() {
                       <td className="num-col" style={cr >= 6 ? { color: 'var(--bad)', fontWeight: 600 } : undefined}>
                         {cr.toFixed(2)}%
                       </td>
-                      <td className="num-col">{r.rho.toFixed(2)}</td>
                       <td className="num-col muted">{r.n_events.toLocaleString()}</td>
                     </tr>
                   );
