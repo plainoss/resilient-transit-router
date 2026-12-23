@@ -106,6 +106,10 @@ impl AppState {
             .map_err(|e| ServeError::Pool(e.to_string()))?;
         let started_at = clock.now_epoch_sec();
         let world = World::new(config.rt_freeze_threshold_sec, started_at);
+        world.set_rt_merge_mode(config.merge_mode());
+        world.set_rt_openboards_enabled(config.rt_openboards_enabled);
+        world.set_rt_openboards_feed_id(config.rt_openboards_feed_id.clone());
+        world.set_rt_siri_configured(config.rt_siri_url.is_some());
         let shadow = Arc::new(ShadowForecastSlots::new(world.forecast_slot()));
         let routing_config = Arc::new(config.routing.clone());
         let gate = Semaphore::new(config.max_concurrent_routes.max(1));

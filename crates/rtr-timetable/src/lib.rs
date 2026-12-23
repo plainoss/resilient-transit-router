@@ -32,5 +32,8 @@ pub use model::{
     Block, Cluster, Coupling, CouplingKind, FeedInfo, Footpath, FootpathKind, InterLevelEdge, Line,
     LocationKind, Route, Stop, StopTime, TransferPolicy, Trip,
 };
-pub use rt_overlay::{AddedTrip, AddedTripSignature, FeedRtMeta, RtOverlay, StopEventRt, TripRt};
+pub use rt_overlay::{
+    AddedTrip, AddedTripSignature, FeedRtMeta, RtOverlay, StopEventRt, StopProvenance, TripRt,
+    merge_open_rt_overlays, merge_rt_overlays,
+};
 pub use timetable::{BuildReport, RouteStop, Timetable};

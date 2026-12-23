@@ -28,6 +28,12 @@ function formatFeedAge(feedTs?: number, nowMs: number = Date.now()): string {
 function formatFeedSource(src?: string): string {
   if (!src) return '';
   if (src === 'live:realtime.gtfs.de') return 'GTFS-RT feed';
+  if (src === 'live:openboards+siri+gtfs-rt') return 'OpenBoards + SIRI + GTFS-RT';
+  if (src === 'live:openboards+siri') return 'OpenBoards + SIRI';
+  if (src === 'live:openboards+gtfs-rt') return 'OpenBoards + GTFS-RT';
+  if (src === 'live:openboards') return 'DB OpenBoards';
+  if (src === 'live:siri+gtfs-rt') return 'SIRI + GTFS-RT';
+  if (src === 'live:siri-hasaname') return 'SIRI-ET (has-a.name)';
   if (src.startsWith('live:mobilithek:delfi:')) return 'DELFI-RT';
   if (src.startsWith('live:')) return src.slice(5);
   return src;

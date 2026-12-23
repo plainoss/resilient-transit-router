@@ -70,7 +70,24 @@ If `DELFI-Timetable GTFS` is unavailable locally, `scripts/update_gtfs.py` (with
 
 ---
 
-## 4. Verification & Offline Replay
+## 4. Optional DB OpenBoards v1 (`commercial_gated`, default OFF)
+
+DB OpenBoards v1 (`--openboards-enabled` / `RTR_OPENBOARDS_ENABLED=true`) adds a layered real-time primary lane isolated strictly inside `GatedPayload<T>` (see [`DATA_LICENSES.md`](../DATA_LICENSES.md) for WBT restrictions):
+
+- **Credentials (env-only):** set `DB_OPENBOARDS_API_KEY` and `DB_OPENBOARDS_CLIENT_ID` in `.env` (`chmod 0600`). There are **no CLI flags** for these credentials, **no fallback** to `DB_API_KEY` / `DB_CLIENT_ID`, and values are never echoed in logs.
+- **ML / Archive isolation:** OpenBoards never calls `BronzeObserver` (open archive). By default (`RTR_OPENBOARDS_ALLOW_ML_FEATURES=false`), all ML inference, `rt_history`, WAL settlement, and live scoring read strictly from `World::open_overlay()` (open feeds only).
+- **Rate limits & merge mode:**
+  - `RTR_OPENBOARDS_MAX_RPM` (`40`, clamped `5..=55`), `RTR_OPENBOARDS_BURST` (`5`, clamped `1..=10`)
+  - `RTR_OPENBOARDS_TIER1_POLL_SECS` (`75`, `DIRECT` strictly 1 EVA/POST), `RTR_OPENBOARDS_TIER2_POLL_SECS` (`240`, round-robin `NONE` batch)
+  - `RTR_OPENBOARDS_LOOKAHEAD_MIN` (`45`)
+  - `RTR_OPENBOARDS_MERGE_MODE` (`layered` | `failover` | `primary-only`, default `layered`)
+  - `RTR_OPENBOARDS_STATIONS_FILE` (default `data/openboards_hubs.json`)
+
+## 5. Optional SIRI-ET (`has-a.name`, `CC BY 4.0`)
+
+Configuration flags `--rt-siri-url` (`RTR_RT_SIRI_URL`), `--rt-siri-allow-http-host` (`RTR_RT_SIRI_ALLOW_HTTP_HOST`), and `--rt-siri-poll-secs` (`RTR_RT_SIRI_POLL_SECS`, default `60`) are wired onto `ServeConfig` with host-scoped HTTP allowlisting (never a global TLS bypass). The background `siri_rt` poller task is staged behind the `World::set_rt_siri_configured(false)` hook point until `eu_xml.rs` integration lands.
+
+## 6. Verification & Offline Replay
 
 - **Live probe:** `python3 scripts/check_health.py --url http://127.0.0.1:8080/readyz` (verifies `ready`, `degraded_reason`, `forecast.availability.status`, `forecast.age_sec`, and `rt.matched_trips`).
 - **Offline `.pb` replay:** unset `RTR_RT_URL` and pass `--rt-file data/live/realtime-free.pb` (`RTR_RT_FILE`). `--rt-file` and `--rt-url` are mutually exclusive.

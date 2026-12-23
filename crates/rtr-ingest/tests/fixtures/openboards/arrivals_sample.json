@@ -1,0 +1,408 @@
+{
+  "meta": {
+    "consideredStopPlaces": [
+      "8000105"
+    ]
+  },
+  "arrivals": [
+    {
+      "arrivalId": "8000105_A_1",
+      "evaNumber": "8000105",
+      "journeyId": "20261223-5ef8b7b7-e9bd-376a-9451-8641cddc0701",
+      "journeyInfo": {
+        "destination": {
+          "evaNumber": "8000105"
+        },
+        "headerAdministrationId": "8005A4",
+        "headerJourneyNumber": 15632,
+        "origin": {
+          "evaNumber": "8000362"
+        },
+        "scheduledStartTime": "2026-12-23T20:13:00+01:00",
+        "transportAtStart": {
+          "administrationId": "8005A4",
+          "category": "RB",
+          "categoryInternal": "NRB",
+          "dfid": "de:rmv:00001265:001:15632|2013",
+          "dtid": "de:rmv:00001265:001",
+          "journeyDescription": "RB61",
+          "journeyNumber": 15632,
+          "line": {
+            "name": "RB61"
+          },
+          "operationalJourneyNumber": "15632",
+          "type": "REGIONAL_TRAIN"
+        },
+        "type": "REGULAR"
+      },
+      "messages": [
+        5,
+        6
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:17:18",
+        "name": "12"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:17:18",
+        "name": "12"
+      },
+      "time": "2026-12-23T21:00:00+01:00",
+      "timeSchedule": "2026-12-23T21:00:00+01:00",
+      "timeType": "PREVIEW",
+      "transport": {
+        "administrationId": "8005A4",
+        "category": "RB",
+        "categoryInternal": "NRB",
+        "dfid": "de:rmv:00001265:001:15632|2013",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000105"
+            }
+          ]
+        },
+        "dtid": "de:rmv:00001265:001",
+        "journeyDescription": "RB61",
+        "journeyNumber": 15632,
+        "line": {
+          "name": "RB61"
+        },
+        "operationalJourneyNumber": "15632",
+        "type": "REGIONAL_TRAIN",
+        "via": [
+          {
+            "displayPriority": 1,
+            "evaNumber": "8004246"
+          },
+          {
+            "displayPriority": 2,
+            "evaNumber": "8001236"
+          },
+          {
+            "displayPriority": 3,
+            "evaNumber": "8000285"
+          }
+        ]
+      },
+      "vehicleSequenceAvailable": true
+    },
+    {
+      "arrivalId": "8000105_A_1",
+      "evaNumber": "8000105",
+      "journeyId": "20261223-d06013ed-1062-3540-88c2-878da3db75db",
+      "journeyInfo": {
+        "destination": {
+          "evaNumber": "8000105"
+        },
+        "headerAdministrationId": "800574",
+        "headerJourneyNumber": 4678,
+        "origin": {
+          "evaNumber": "8000244"
+        },
+        "scheduledStartTime": "2026-12-23T19:16:00+01:00",
+        "transportAtStart": {
+          "administrationId": "800574",
+          "category": "RE",
+          "categoryInternal": "NRE",
+          "dfid": "de:rmv:00001307::4678|1916",
+          "dtid": "de:rmv:00001307:",
+          "journeyDescription": "RE60",
+          "journeyNumber": 4678,
+          "line": {
+            "name": "RE60"
+          },
+          "operationalJourneyNumber": "4678",
+          "type": "REGIONAL_TRAIN"
+        },
+        "type": "REGULAR"
+      },
+      "messages": [
+        5,
+        6,
+        7
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:16:12",
+        "name": "10"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:16:12",
+        "name": "10"
+      },
+      "time": "2026-12-23T20:33:51+01:00",
+      "timeSchedule": "2026-12-23T20:25:00+01:00",
+      "timeType": "REAL",
+      "transport": {
+        "administrationId": "800574",
+        "category": "RE",
+        "categoryInternal": "NRE",
+        "dfid": "de:rmv:00001307::4678|1916",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000105"
+            }
+          ]
+        },
+        "dtid": "de:rmv:00001307:",
+        "journeyDescription": "RE60",
+        "journeyNumber": 4678,
+        "line": {
+          "name": "RE60"
+        },
+        "operationalJourneyNumber": "4678",
+        "type": "REGIONAL_TRAIN",
+        "via": [
+          {
+            "displayPriority": 1,
+            "evaNumber": "8000068"
+          },
+          {
+            "displayPriority": 2,
+            "evaNumber": "8000377"
+          },
+          {
+            "displayPriority": 3,
+            "evaNumber": "8000631"
+          }
+        ]
+      },
+      "vehicleSequenceAvailable": true
+    },
+    {
+      "arrivalId": "8000105_A_1",
+      "evaNumber": "8000105",
+      "journeyId": "20261223-66ad3464-36d6-3cbd-a192-828bf2f2f9db",
+      "journeyInfo": {
+        "destination": {
+          "evaNumber": "8000105"
+        },
+        "headerAdministrationId": "8005KG",
+        "headerJourneyNumber": 4535,
+        "origin": {
+          "evaNumber": "8000020"
+        },
+        "scheduledStartTime": "2026-12-23T18:42:00+01:00",
+        "transportAtStart": {
+          "administrationId": "8005KG",
+          "category": "RE",
+          "categoryInternal": "NRE",
+          "dfid": "de:rmv:00001301::4535|1842",
+          "dtid": "de:rmv:00001301:",
+          "journeyDescription": "RE50",
+          "journeyNumber": 4535,
+          "line": {
+            "name": "RE50"
+          },
+          "operationalJourneyNumber": "4535",
+          "type": "REGIONAL_TRAIN"
+        },
+        "type": "REGULAR"
+      },
+      "messages": [
+        5,
+        6
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:17:18",
+        "name": "12"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:15:2",
+        "name": "9"
+      },
+      "time": "2026-12-23T20:36:00+01:00",
+      "timeSchedule": "2026-12-23T20:34:00+01:00",
+      "timeType": "PREVIEW",
+      "transport": {
+        "administrationId": "8005KG",
+        "category": "RE",
+        "categoryInternal": "NRE",
+        "dfid": "de:rmv:00001301::4535|1842",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000105"
+            }
+          ]
+        },
+        "dtid": "de:rmv:00001301:",
+        "journeyDescription": "RE50",
+        "journeyNumber": 4535,
+        "line": {
+          "name": "RE50"
+        },
+        "operationalJourneyNumber": "4535",
+        "type": "REGIONAL_TRAIN",
+        "via": [
+          {
+            "displayPriority": 1,
+            "evaNumber": "8002041"
+          },
+          {
+            "displayPriority": 2,
+            "evaNumber": "8000150"
+          },
+          {
+            "displayPriority": 3,
+            "evaNumber": "8000115"
+          }
+        ]
+      },
+      "vehicleSequenceAvailable": true
+    }
+  ],
+  "messages": {
+    "attributes": [
+      {
+        "code": "G",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Fahrradmitnahme begrenzt möglich"
+          }
+        ],
+        "messageID": 5
+      },
+      {
+        "code": "EH",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Fahrzeuggebundene Einstiegshilfe vorhanden"
+          }
+        ],
+        "messageID": 6
+      }
+    ],
+    "risQualityDeviations": [
+      {
+        "code": "82",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Mehrere Wagen fehlen"
+          }
+        ],
+        "messageID": 7
+      }
+    ]
+  },
+  "stations": [
+    {
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Frankfurt (Main) Hbf"
+        }
+      ],
+      "stada": "1866"
+    }
+  ],
+  "stopPlaces": [
+    {
+      "evaNumber": "8000105",
+      "ifopt": "de:06412:10",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Frankfurt(Main)Hbf"
+        }
+      ],
+      "stada": "1866"
+    },
+    {
+      "evaNumber": "8000244",
+      "ifopt": "de:08222:2417",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Mannheim Hbf"
+        }
+      ],
+      "stada": "3925"
+    },
+    {
+      "evaNumber": "8000020",
+      "ifopt": "de:06632:202026",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Bad Hersfeld"
+        }
+      ],
+      "stada": "282"
+    },
+    {
+      "evaNumber": "8000362",
+      "ifopt": "de:06432:8456",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Dieburg"
+        }
+      ],
+      "stada": "1194"
+    }
+  ],
+  "administrations": [
+    {
+      "administrationId": "800574",
+      "operatorCode": "DB",
+      "operatorName": "DB Regio AG Mitte",
+      "transportCompanies": [
+        {
+          "language": "deu",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://www.bahn.de"
+        },
+        {
+          "language": "eng",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://int.bahn.de/en"
+        }
+      ]
+    },
+    {
+      "administrationId": "8005KG",
+      "operatorCode": "DB",
+      "operatorName": "DB Regio AG Mitte",
+      "transportCompanies": [
+        {
+          "language": "deu",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://www.bahn.de"
+        },
+        {
+          "language": "eng",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://int.bahn.de/en"
+        }
+      ]
+    },
+    {
+      "administrationId": "8005A4",
+      "operatorCode": "DB",
+      "operatorName": "DB Regio AG Mitte",
+      "transportCompanies": [
+        {
+          "language": "deu",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://www.bahn.de"
+        },
+        {
+          "language": "eng",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://int.bahn.de/en"
+        }
+      ]
+    }
+  ]
+}

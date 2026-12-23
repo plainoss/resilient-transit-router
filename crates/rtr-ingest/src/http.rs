@@ -16,7 +16,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,8 +40,14 @@ use crate::health::HealthCounters;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default overall per-attempt request timeout.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Recommended per-attempt request timeout for slow EU SIRI-ET feeds (e.g. `has-a.name`).
+pub const DEFAULT_SIRI_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default hard maximum response body size (`64 MiB`).
 pub const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Recommended maximum wire response body size for large SIRI-ET feeds (`96 MiB`).
+pub const DEFAULT_SIRI_MAX_BYTES: usize = 96 * 1024 * 1024;
+/// Recommended maximum decompressed XML size cap for SIRI-ET feeds (`32 MiB`).
+pub const DEFAULT_SIRI_MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 /// Default number of retries after the initial attempt.
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 /// Default exponential backoff base duration.
@@ -107,8 +115,22 @@ pub struct HttpFeedConfig {
     pub max_retries: u32,
     pub base_backoff: Duration,
     /// Allows plaintext `http://` only for loopback hosts (`localhost`,
-    /// `127.0.0.0/8`, `::1`). Non-loopback plaintext HTTP is always rejected.
+    /// `127.0.0.0/8`, `::1`). Non-loopback plaintext HTTP is always rejected
+    /// unless the exact host is listed in `allow_insecure_http_hosts`.
     pub allow_http_loopback: bool,
+    /// Explicit host-scoped allowlist permitting plaintext `http://` for the
+    /// named hosts (e.g. `has-a.name` over IPv6 HTTP).
+    ///
+    /// Entries must be bare lowercase-normalizable hostnames, IPv4 literals, or
+    /// IPv6 literals — **no** schemes, ports, paths, userinfo, or wildcards.
+    /// Defaults to empty. The exact same allowlist is enforced on initial URL
+    /// validation (primary + fallbacks) and on every redirect hop.
+    pub allow_insecure_http_hosts: Vec<String>,
+    /// Optional separate hard cap on decompressed gzip payload bytes (protects
+    /// against gzip bombs when `max_bytes` is raised for large feeds or when
+    /// wire size and expanded XML caps differ). Defaults to `None`, which reuses
+    /// `max_bytes`.
+    pub max_decompressed_bytes: Option<usize>,
     /// Optional ordered fallback URLs tried if the primary URL fails after
     /// retries (`429`, `5xx`, or transient network error — never on `304`).
     pub fallback_urls: Vec<String>,
@@ -132,10 +154,40 @@ impl HttpFeedConfig {
             max_retries: DEFAULT_MAX_RETRIES,
             base_backoff: DEFAULT_BASE_BACKOFF,
             allow_http_loopback: true,
+            allow_insecure_http_hosts: Vec::new(),
+            max_decompressed_bytes: None,
             fallback_urls: Vec::new(),
             client_cert_path: None,
             client_key_path: None,
         }
+    }
+
+    /// Sets the per-feed overall request timeout.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Sets the per-feed hard maximum wire response body size in bytes.
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Sets an explicit hard maximum decompressed gzip payload size in bytes.
+    pub fn with_max_decompressed_bytes(mut self, max_decompressed_bytes: usize) -> Self {
+        self.max_decompressed_bytes = Some(max_decompressed_bytes);
+        self
+    }
+
+    /// Adds explicit bare hostnames / IP literals permitted to use plaintext
+    /// `http://` (no schemes, ports, paths, userinfo, or wildcards).
+    pub fn with_allow_insecure_http_hosts(
+        mut self,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allow_insecure_http_hosts = hosts.into_iter().map(Into::into).collect();
+        self
     }
 
     /// Sets ordered fallback URLs validated with the same HTTPS/loopback policy
@@ -218,6 +270,143 @@ pub enum GtfsRefreshOutcome {
     },
 }
 
+impl HttpFetchError {
+    /// Returns `true` when the error looks like a network, DNS, timeout, or
+    /// IPv6 reachability failure (allowing callers to auto-degrade IPv6-only
+    /// feeds such as `has-a.name` on IPv4-only hosts).
+    pub fn is_connectivity_or_ipv6_error(&self) -> bool {
+        is_connectivity_or_ipv6_error(self)
+    }
+}
+
+/// Returns `true` if `err` represents a transient connectivity, DNS, timeout,
+/// or IPv6 reachability failure rather than a policy, HTTP status, size, or
+/// payload parsing error.
+pub fn is_connectivity_or_ipv6_error(err: &HttpFetchError) -> bool {
+    let HttpFetchError::Request { reason, .. } = err else {
+        return false;
+    };
+    let lower = reason.to_ascii_lowercase();
+    [
+        "network is unreachable",
+        "no route to host",
+        "address family not supported",
+        "cannot assign requested address",
+        "failed to lookup address",
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "connection refused",
+        "connection reset",
+        "connection aborted",
+        "broken pipe",
+        "timed out",
+        "timeout",
+        "error sending request",
+        "enetunreach",
+        "ehostunreach",
+        "eafnosupport",
+        "eaddrnotavail",
+        "enonet",
+        "connect error",
+        "tcp connect",
+        "dns error",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AllowedInsecureHost {
+    Domain(String),
+    Ipv4(Ipv4Addr),
+    Ipv6(Ipv6Addr),
+}
+
+impl AllowedInsecureHost {
+    fn matches(&self, host: Option<Host<&str>>) -> bool {
+        match (self, host) {
+            (Self::Domain(allowed), Some(Host::Domain(actual))) => {
+                actual.eq_ignore_ascii_case(allowed)
+            }
+            (Self::Ipv4(allowed), Some(Host::Ipv4(actual))) => *allowed == actual,
+            (Self::Ipv6(allowed), Some(Host::Ipv6(actual))) => *allowed == actual,
+            _ => false,
+        }
+    }
+}
+
+fn normalize_insecure_http_host(raw: &str) -> Result<AllowedInsecureHost, HttpFetchError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HttpFetchError::InvalidConfig {
+            reason: "allow_insecure_http_hosts entry must not be empty".to_string(),
+        });
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains('*')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(HttpFetchError::InvalidConfig {
+            reason: format!(
+                "allow_insecure_http_hosts entry {trimmed:?} must be a bare host (no scheme, path, query, userinfo, or wildcard)"
+            ),
+        });
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let addr = inner
+            .parse::<Ipv6Addr>()
+            .map_err(|_| HttpFetchError::InvalidConfig {
+                reason: format!(
+                    "allow_insecure_http_hosts entry {trimmed:?} is not a valid bare IPv6 literal"
+                ),
+            })?;
+        return Ok(AllowedInsecureHost::Ipv6(addr));
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return Err(HttpFetchError::InvalidConfig {
+            reason: format!(
+                "allow_insecure_http_hosts entry {trimmed:?} must not include ports or malformed brackets"
+            ),
+        });
+    }
+    if trimmed.contains(':') {
+        let addr = trimmed.parse::<Ipv6Addr>().map_err(|_| HttpFetchError::InvalidConfig {
+            reason: format!(
+                "allow_insecure_http_hosts entry {trimmed:?} must not include a port (bare host or IPv6 literal only)"
+            ),
+        })?;
+        return Ok(AllowedInsecureHost::Ipv6(addr));
+    }
+    if let Ok(addr) = trimmed.parse::<Ipv4Addr>() {
+        return Ok(AllowedInsecureHost::Ipv4(addr));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.ends_with('.') || lower.contains("..") {
+        return Err(HttpFetchError::InvalidConfig {
+            reason: format!("allow_insecure_http_hosts entry {trimmed:?} is not a valid hostname"),
+        });
+    }
+    Ok(AllowedInsecureHost::Domain(lower))
+}
+
+fn parse_allowed_insecure_http_hosts(
+    raw_hosts: &[String],
+) -> Result<Arc<[AllowedInsecureHost]>, HttpFetchError> {
+    let mut parsed = Vec::with_capacity(raw_hosts.len());
+    for raw in raw_hosts {
+        let norm = normalize_insecure_http_host(raw)?;
+        if !parsed.contains(&norm) {
+            parsed.push(norm);
+        }
+    }
+    Ok(Arc::from(parsed))
+}
+
 /// Production conditional-GET HTTP client for a single feed endpoint.
 #[derive(Debug)]
 pub struct HttpConditionalFetcher {
@@ -235,17 +424,32 @@ pub struct HttpConditionalFetcher {
 }
 
 impl HttpConditionalFetcher {
-    /// Validates `config`, enforces HTTPS/loopback policy, and builds a
-    /// rustls-backed `reqwest::Client`.
+    /// Validates `config`, enforces HTTPS / loopback / host-scoped allowlist
+    /// policy, and builds a rustls-backed `reqwest::Client`.
     pub fn new(config: HttpFeedConfig) -> Result<Self, HttpFetchError> {
-        let parsed_url = validate_feed_url(&config.url, config.allow_http_loopback)?;
+        let allowed_insecure_hosts =
+            parse_allowed_insecure_http_hosts(&config.allow_insecure_http_hosts)?;
+        let parsed_url = validate_feed_url(
+            &config.url,
+            config.allow_http_loopback,
+            &allowed_insecure_hosts,
+        )?;
         let mut parsed_fallback_urls = Vec::with_capacity(config.fallback_urls.len());
         for fb in &config.fallback_urls {
-            parsed_fallback_urls.push(validate_feed_url(fb, config.allow_http_loopback)?);
+            parsed_fallback_urls.push(validate_feed_url(
+                fb,
+                config.allow_http_loopback,
+                &allowed_insecure_hosts,
+            )?);
         }
         if config.max_bytes == 0 {
             return Err(HttpFetchError::InvalidConfig {
                 reason: "max_bytes must be > 0".to_string(),
+            });
+        }
+        if config.max_decompressed_bytes == Some(0) {
+            return Err(HttpFetchError::InvalidConfig {
+                reason: "max_decompressed_bytes must be > 0".to_string(),
             });
         }
         if config.connect_timeout.is_zero() {
@@ -293,7 +497,11 @@ impl HttpConditionalFetcher {
         let mut primary_builder = Client::builder()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
-            .redirect(make_redirect_policy(allow_http_loopback, primary_origin));
+            .redirect(make_redirect_policy(
+                allow_http_loopback,
+                Arc::clone(&allowed_insecure_hosts),
+                primary_origin,
+            ));
         if let Some(id) = identity {
             primary_builder = primary_builder.identity(id);
         }
@@ -306,7 +514,11 @@ impl HttpConditionalFetcher {
                 Client::builder()
                     .connect_timeout(config.connect_timeout)
                     .timeout(config.request_timeout)
-                    .redirect(make_redirect_policy(allow_http_loopback, None))
+                    .redirect(make_redirect_policy(
+                        allow_http_loopback,
+                        Arc::clone(&allowed_insecure_hosts),
+                        None,
+                    ))
                     .build()
                     .map_err(|e| HttpFetchError::ClientBuild(e.to_string()))?,
             )
@@ -614,8 +826,12 @@ impl HttpConditionalFetcher {
 
             let should_gunzip =
                 is_gzip_header || (allow_gzip_magic && raw_bytes.starts_with(GZIP_MAGIC));
+            let max_decompressed = self
+                .config
+                .max_decompressed_bytes
+                .unwrap_or(self.config.max_bytes);
             let bytes = if should_gunzip {
-                decompress_gzip_capped(&raw_bytes, self.config.max_bytes, redacted_url)?
+                decompress_gzip_capped(&raw_bytes, max_decompressed, redacted_url)?
             } else {
                 raw_bytes
             };
@@ -798,10 +1014,11 @@ impl HttpGtfsFetcher {
 fn is_redirect_target_allowed(
     target: &Url,
     allow_http_loopback: bool,
+    allowed_insecure_http_hosts: &[AllowedInsecureHost],
     same_origin: Option<&url::Origin>,
 ) -> Result<(), &'static str> {
-    if !is_url_allowed(target, allow_http_loopback) {
-        return Err("redirect to insecure non-loopback HTTP URL rejected");
+    if !is_url_allowed(target, allow_http_loopback, allowed_insecure_http_hosts) {
+        return Err("redirect to insecure non-allowlisted HTTP URL rejected");
     }
     if let Some(origin) = same_origin
         && target.origin() != *origin
@@ -813,15 +1030,19 @@ fn is_redirect_target_allowed(
 
 fn make_redirect_policy(
     allow_http_loopback: bool,
+    allowed_insecure_http_hosts: Arc<[AllowedInsecureHost]>,
     same_origin: Option<url::Origin>,
 ) -> RedirectPolicy {
     RedirectPolicy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECT_HOPS {
             return attempt.error("too many redirects");
         }
-        if let Err(reason) =
-            is_redirect_target_allowed(attempt.url(), allow_http_loopback, same_origin.as_ref())
-        {
+        if let Err(reason) = is_redirect_target_allowed(
+            attempt.url(),
+            allow_http_loopback,
+            &allowed_insecure_http_hosts,
+            same_origin.as_ref(),
+        ) {
             return attempt.error(reason);
         }
         attempt.follow()
@@ -885,13 +1106,17 @@ fn load_client_identity(cert_path: &Path, key_path: &Path) -> Result<Identity, H
     })
 }
 
-fn validate_feed_url(raw_url: &str, allow_http_loopback: bool) -> Result<Url, HttpFetchError> {
+fn validate_feed_url(
+    raw_url: &str,
+    allow_http_loopback: bool,
+    allowed_insecure_http_hosts: &[AllowedInsecureHost],
+) -> Result<Url, HttpFetchError> {
     let redacted = redact_url_for_log(raw_url);
     let parsed = Url::parse(raw_url).map_err(|e| HttpFetchError::InvalidUrl {
         url: redacted.clone(),
         reason: e.to_string(),
     })?;
-    if !is_url_allowed(&parsed, allow_http_loopback) {
+    if !is_url_allowed(&parsed, allow_http_loopback, allowed_insecure_http_hosts) {
         return Err(HttpFetchError::InsecureUrl { url: redacted });
     }
     Ok(parsed)
@@ -976,10 +1201,19 @@ fn decompress_gzip_capped(
     Ok(out)
 }
 
-fn is_url_allowed(url: &Url, allow_http_loopback: bool) -> bool {
+fn is_url_allowed(
+    url: &Url,
+    allow_http_loopback: bool,
+    allowed_insecure_http_hosts: &[AllowedInsecureHost],
+) -> bool {
     match url.scheme() {
         "https" => url.host().is_some(),
-        "http" if allow_http_loopback => is_loopback_host(url.host()),
+        "http" => {
+            (allow_http_loopback && is_loopback_host(url.host()))
+                || allowed_insecure_http_hosts
+                    .iter()
+                    .any(|allowed| allowed.matches(url.host()))
+        }
         _ => false,
     }
 }
@@ -1904,19 +2138,241 @@ mod tests {
 
         // Same-origin redirect is permitted.
         let same = Url::parse("https://api.mobilithek.info/v2/feed.pb").unwrap();
-        assert!(is_redirect_target_allowed(&same, true, Some(&origin)).is_ok());
+        assert!(is_redirect_target_allowed(&same, true, &[], Some(&origin)).is_ok());
 
         // Different host, port, or scheme must be rejected when mTLS origin is pinned.
         let diff_host = Url::parse("https://other.example/feed.pb").unwrap();
         let diff_port = Url::parse("https://api.mobilithek.info:8443/feed.pb").unwrap();
         let diff_scheme = Url::parse("http://api.mobilithek.info/feed.pb").unwrap();
-        assert!(is_redirect_target_allowed(&diff_host, true, Some(&origin)).is_err());
-        assert!(is_redirect_target_allowed(&diff_port, true, Some(&origin)).is_err());
-        assert!(is_redirect_target_allowed(&diff_scheme, true, Some(&origin)).is_err());
+        assert!(is_redirect_target_allowed(&diff_host, true, &[], Some(&origin)).is_err());
+        assert!(is_redirect_target_allowed(&diff_port, true, &[], Some(&origin)).is_err());
+        assert!(is_redirect_target_allowed(&diff_scheme, true, &[], Some(&origin)).is_err());
 
         // Fallback client (same_origin = None) still allows cross-origin HTTPS,
         // while rejecting insecure non-loopback HTTP.
-        assert!(is_redirect_target_allowed(&diff_host, true, None).is_ok());
-        assert!(is_redirect_target_allowed(&diff_scheme, true, None).is_err());
+        assert!(is_redirect_target_allowed(&diff_host, true, &[], None).is_ok());
+        assert!(is_redirect_target_allowed(&diff_scheme, true, &[], None).is_err());
+    }
+
+    #[test]
+    fn host_scoped_insecure_http_allowlist_validates_and_matches_strictly() {
+        // Empty by default.
+        let default_cfg = HttpFeedConfig::new("http://has-a.name/siri.xml", "rtr-test/1.0");
+        assert!(default_cfg.allow_insecure_http_hosts.is_empty());
+        assert!(matches!(
+            HttpConditionalFetcher::new(default_cfg).unwrap_err(),
+            HttpFetchError::InsecureUrl { .. }
+        ));
+
+        // Explicit allowlist (mixed case) allows exact host, rejects other hosts.
+        let allowed_cfg = HttpFeedConfig::new("http://has-a.name/siri.xml", "rtr-test/1.0")
+            .with_allow_insecure_http_hosts(["HAS-A.NAME"]);
+        assert!(HttpConditionalFetcher::new(allowed_cfg).is_ok());
+
+        let other_host_cfg = HttpFeedConfig::new("http://other.example/siri.xml", "rtr-test/1.0")
+            .with_allow_insecure_http_hosts(["has-a.name"]);
+        assert!(matches!(
+            HttpConditionalFetcher::new(other_host_cfg).unwrap_err(),
+            HttpFetchError::InsecureUrl { .. }
+        ));
+
+        // Subdomain must NOT match bare host.
+        let sub_cfg = HttpFeedConfig::new("http://sub.has-a.name/siri.xml", "rtr-test/1.0")
+            .with_allow_insecure_http_hosts(["has-a.name"]);
+        assert!(matches!(
+            HttpConditionalFetcher::new(sub_cfg).unwrap_err(),
+            HttpFetchError::InsecureUrl { .. }
+        ));
+
+        // Fallback URLs obey the exact same host-scoped allowlist.
+        let bad_fb = HttpFeedConfig::new("http://has-a.name/siri.xml", "rtr-test/1.0")
+            .with_allow_insecure_http_hosts(["has-a.name"])
+            .with_fallback_urls(["http://unlisted.example/siri.xml"]);
+        assert!(matches!(
+            HttpConditionalFetcher::new(bad_fb).unwrap_err(),
+            HttpFetchError::InsecureUrl { .. }
+        ));
+
+        // Bare IPv6 literal (plain and bracketed) works.
+        let v6_plain = HttpFeedConfig::new("http://[2001:db8::1]/siri.xml", "rtr-test/1.0")
+            .with_allow_insecure_http_hosts(["2001:db8::1"]);
+        assert!(HttpConditionalFetcher::new(v6_plain).is_ok());
+        let v6_bracket = HttpFeedConfig::new("http://[2001:db8::1]/siri.xml", "rtr-test/1.0")
+            .with_allow_insecure_http_hosts(["[2001:db8::1]"]);
+        assert!(HttpConditionalFetcher::new(v6_bracket).is_ok());
+
+        // Reject wildcards, schemes, ports, paths, userinfo, and empty entries.
+        for bad in [
+            "",
+            "   ",
+            "*",
+            "*.has-a.name",
+            "http://has-a.name",
+            "has-a.name:80",
+            "has-a.name/path",
+            "user@has-a.name",
+            "has-a.name?a=1",
+            "[2001:db8::1]:80",
+            ".has-a.name",
+            "has-a.name.",
+        ] {
+            let cfg = HttpFeedConfig::new("https://has-a.name/siri.xml", "rtr-test/1.0")
+                .with_allow_insecure_http_hosts([bad]);
+            assert!(
+                matches!(
+                    HttpConditionalFetcher::new(cfg).unwrap_err(),
+                    HttpFetchError::InvalidConfig { .. }
+                ),
+                "expected InvalidConfig for allow_insecure_http_hosts entry {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_policy_enforces_host_scoped_insecure_http_allowlist() {
+        let allowlist = parse_allowed_insecure_http_hosts(&["has-a.name".to_string()]).unwrap();
+        let allowed_target = Url::parse("http://has-a.name/v2/siri.xml").unwrap();
+        let disallowed_target = Url::parse("http://evil.example/siri.xml").unwrap();
+        let sub_target = Url::parse("http://cdn.has-a.name/siri.xml").unwrap();
+        assert!(is_redirect_target_allowed(&allowed_target, false, &allowlist, None).is_ok());
+        assert!(is_redirect_target_allowed(&disallowed_target, false, &allowlist, None).is_err());
+        assert!(is_redirect_target_allowed(&sub_target, false, &allowlist, None).is_err());
+
+        // Even with allowlisted host, mTLS origin pinning still rejects scheme downgrade.
+        let https_origin = Url::parse("https://has-a.name/siri.xml").unwrap().origin();
+        assert!(
+            is_redirect_target_allowed(&allowed_target, false, &allowlist, Some(&https_origin))
+                .is_err()
+        );
+
+        // End-to-end redirect hop rejection over real TCP listener.
+        let (url, _) = spawn_test_server(vec![ScriptedResponse {
+            status_line: "302 Found",
+            headers: vec![("Location", "http://unlisted.example/steal")],
+            body: Vec::new(),
+        }])
+        .await;
+        let cfg =
+            HttpFeedConfig::new(url, "rtr-test/1.0").with_allow_insecure_http_hosts(["has-a.name"]);
+        let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
+        let err = fetcher.fetch().await.unwrap_err();
+        assert!(
+            matches!(err, HttpFetchError::Request { .. }),
+            "got: {err:?}"
+        );
+        assert!(!err.is_connectivity_or_ipv6_error());
+    }
+
+    #[tokio::test]
+    async fn gzip_decompression_cap_works_independently_of_max_bytes() {
+        let plain = vec![b'X'; 4096];
+        let gz = gzip_bytes(&plain);
+        assert!(gz.len() < 200, "fixture should compress well");
+
+        let (url, _) = spawn_test_server(vec![
+            // Large wire limit, tight decompressed limit -> must reject bomb.
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("Content-Encoding", "gzip")],
+                body: gz.clone(),
+            },
+            // Tight wire limit, sufficient decompressed limit -> must succeed.
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("Content-Encoding", "gzip")],
+                body: gz,
+            },
+        ])
+        .await;
+
+        let cfg_bomb = HttpFeedConfig::new(url.clone(), "rtr-test/1.0")
+            .with_max_bytes(1024 * 1024)
+            .with_max_decompressed_bytes(1024);
+        let mut f1 = HttpConditionalFetcher::new(cfg_bomb).unwrap();
+        let err = f1.fetch().await.unwrap_err();
+        assert!(matches!(
+            err,
+            HttpFetchError::TooLarge {
+                max_bytes: 1024,
+                ..
+            }
+        ));
+
+        let cfg_ok = HttpFeedConfig::new(url.clone(), "rtr-test/1.0")
+            .with_max_bytes(512)
+            .with_max_decompressed_bytes(8192);
+        let mut f2 = HttpConditionalFetcher::new(cfg_ok).unwrap();
+        match f2.fetch().await.unwrap() {
+            HttpFetchOutcome::Body { bytes, .. } => assert_eq!(bytes.len(), 4096),
+            other => panic!("expected Body, got {other:?}"),
+        }
+
+        let cfg_zero = HttpFeedConfig::new(url, "rtr-test/1.0").with_max_decompressed_bytes(0);
+        assert!(matches!(
+            HttpConditionalFetcher::new(cfg_zero).unwrap_err(),
+            HttpFetchError::InvalidConfig { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn per_feed_request_timeout_and_siri_defaults_honored() {
+        const {
+            assert!(DEFAULT_MAX_BYTES == 64 * 1024 * 1024);
+            assert!(DEFAULT_SIRI_MAX_BYTES >= 96 * 1024 * 1024);
+            assert!(DEFAULT_SIRI_REQUEST_TIMEOUT.as_secs() >= 45);
+            assert!(DEFAULT_SIRI_MAX_DECOMPRESSED_BYTES == 32 * 1024 * 1024);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let mut cfg = HttpFeedConfig::new(
+            format!("http://127.0.0.1:{}/slow", addr.port()),
+            "rtr-test/1.0",
+        )
+        .with_request_timeout(Duration::from_millis(80));
+        cfg.max_retries = 0;
+        let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
+        let err = fetcher.fetch().await.unwrap_err();
+        assert!(matches!(err, HttpFetchError::Request { .. }));
+        assert!(err.is_connectivity_or_ipv6_error());
+    }
+
+    #[test]
+    fn connectivity_or_ipv6_error_classifier() {
+        let v6 = HttpFetchError::Request {
+            url: "http://has-a.name/siri".into(),
+            reason:
+                "error sending request: tcp connect error: Network is unreachable (os error 101)"
+                    .into(),
+        };
+        let dns = HttpFetchError::Request {
+            url: "http://has-a.name/siri".into(),
+            reason: "dns error: failed to lookup address information".into(),
+        };
+        let policy = HttpFetchError::InsecureUrl {
+            url: "http://example.com".into(),
+        };
+        let status = HttpFetchError::HttpStatus {
+            url: "http://has-a.name/siri".into(),
+            status: 404,
+        };
+        assert!(is_connectivity_or_ipv6_error(&v6));
+        assert!(v6.is_connectivity_or_ipv6_error());
+        assert!(is_connectivity_or_ipv6_error(&dns));
+        assert!(!is_connectivity_or_ipv6_error(&policy));
+        assert!(!is_connectivity_or_ipv6_error(&status));
     }
 }

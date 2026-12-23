@@ -1,0 +1,837 @@
+//! Commercial-gated DB OpenBoards v1 polling loop (`#[cfg(feature = "control")]`).
+//!
+//! # License isolation invariant
+//! - Credentials (`DB_OPENBOARDS_API_KEY`, `DB_OPENBOARDS_CLIENT_ID`) are read
+//!   **strictly from environment variables** (no CLI flags, no fallback to
+//!   `DB_API_KEY`/`DB_CLIENT_ID`, never echoed in logs or errors).
+//! - Decoded overlays stay inside `GatedPayload<RtOverlay>` and are published
+//!   exclusively via `state.world.publish_gated_overlay(...)`.
+//! - **Zero** calls to `BronzeObserver`, `RtFrameObserver`, or any open archive.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use rtr_core::{FeedId, GatedPayload};
+use rtr_ingest::{
+    BoardDirection, HARD_CAP_BURST, HARD_CAP_REQ_PER_MIN, HealthCounters, OpenBoardsApiKey,
+    OpenBoardsClient, OpenBoardsClientId, OpenBoardsConfig, OpenBoardsError, OpenBoardsFetchResult,
+    OpenBoardsMetricsSnapshot, StationCrosswalk, TieredStopResolver, TripMatcher,
+    decode_openboards_into_overlay,
+};
+use rtr_serve::{AppState, AuditEvent, RefreshOutcome};
+use rtr_timetable::Timetable;
+
+use crate::http_rt::redact_url_for_log;
+
+const ENV_API_KEY: &str = "DB_OPENBOARDS_API_KEY";
+const ENV_CLIENT_ID: &str = "DB_OPENBOARDS_CLIENT_ID";
+pub const DEFAULT_TIER2_BATCH_SIZE: usize = 3;
+const DEFAULT_LOOKBACK_MIN: u32 = 5;
+
+/// Secret-redacting DB OpenBoards credentials loaded strictly from env vars.
+#[derive(Clone)]
+pub struct OpenBoardsCredentials {
+    api_key: OpenBoardsApiKey,
+    client_id: OpenBoardsClientId,
+}
+
+impl std::fmt::Debug for OpenBoardsCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenBoardsCredentials")
+            .field("api_key", &self.api_key)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
+}
+
+impl OpenBoardsCredentials {
+    /// Reads `DB_OPENBOARDS_API_KEY` and `DB_OPENBOARDS_CLIENT_ID` strictly from
+    /// process environment variables. Never falls back to `DB_API_KEY` or
+    /// `DB_CLIENT_ID` and never echoes credential values.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let api_key = lookup(ENV_API_KEY)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "--openboards-enabled requires non-empty environment variable {ENV_API_KEY} (no fallback to DB_API_KEY)"
+                )
+            })?;
+        let client_id = lookup(ENV_CLIENT_ID)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "--openboards-enabled requires non-empty environment variable {ENV_CLIENT_ID} (no fallback to DB_CLIENT_ID)"
+                )
+            })?;
+        Ok(Self {
+            api_key: OpenBoardsApiKey::new(api_key),
+            client_id: OpenBoardsClientId::new(client_id),
+        })
+    }
+}
+
+/// Runtime configuration for [`OpenBoardsRtSource`].
+#[derive(Debug, Clone)]
+pub struct OpenBoardsRtConfig {
+    pub base_url: String,
+    pub stations_file: PathBuf,
+    pub stations_csv_file: Option<PathBuf>,
+    pub feed_id: String,
+    pub max_rpm: u32,
+    pub burst: u32,
+    pub lookahead_min: u32,
+    pub tier1_poll: Duration,
+    pub tier2_poll: Duration,
+    pub tier2_batch_size: usize,
+    pub allow_http_loopback: bool,
+}
+
+impl OpenBoardsRtConfig {
+    pub fn clamped_max_rpm(&self) -> u32 {
+        self.max_rpm.clamp(5, HARD_CAP_REQ_PER_MIN)
+    }
+
+    pub fn clamped_burst(&self) -> u32 {
+        self.burst.clamp(1, HARD_CAP_BURST)
+    }
+
+    pub fn clamped_lookahead_min(&self) -> u32 {
+        self.lookahead_min.clamp(1, 60)
+    }
+}
+
+struct OpenBoardsRtInner {
+    client: OpenBoardsClient,
+    rt: Option<tokio::runtime::Runtime>,
+    crosswalk: StationCrosswalk,
+    cached_epoch: Option<u64>,
+    resolver: Option<TieredStopResolver>,
+    matcher: Option<TripMatcher>,
+    tier1_evas: Vec<String>,
+    tier2_evas: Vec<String>,
+    tier2_cursor: usize,
+    last_tier2_poll: Option<Instant>,
+    prev_client_metrics: OpenBoardsMetricsSnapshot,
+    lane_health: Option<HealthCounters>,
+}
+
+impl Drop for OpenBoardsRtInner {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// Dedicated current-thread Tokio OpenBoards poller feeding `World`'s
+/// commercial-gated overlay lane exclusively.
+pub struct OpenBoardsRtSource {
+    feed_id: String,
+    redacted_base_url: String,
+    tier1_poll: Duration,
+    tier2_poll: Duration,
+    tier2_batch_size: usize,
+    inner: Mutex<OpenBoardsRtInner>,
+}
+
+impl std::fmt::Debug for OpenBoardsRtSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenBoardsRtSource")
+            .field("feed_id", &self.feed_id)
+            .field("base_url", &self.redacted_base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenBoardsRtSource {
+    pub fn new(cfg: OpenBoardsRtConfig, creds: OpenBoardsCredentials) -> Result<Self, String> {
+        let mut crosswalk = StationCrosswalk::load_hubs_json_file(&cfg.stations_file)
+            .map_err(|e| format!("failed to load OpenBoards stations catalog: {e}"))?;
+        if let Some(csv_path) = cfg.stations_csv_file.as_deref() {
+            if csv_path.is_file() {
+                match crosswalk.load_stations_csv_db_id(csv_path) {
+                    Ok(loaded) => {
+                        tracing::info!(
+                            path = %csv_path.display(),
+                            loaded_stations = loaded,
+                            "loaded stations.csv (db_id join) into OpenBoards crosswalk"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %csv_path.display(),
+                            error = %e,
+                            "failed to load stations.csv into OpenBoards crosswalk; continuing with hubs catalog"
+                        );
+                    }
+                }
+            } else {
+                tracing::debug!(
+                    path = %csv_path.display(),
+                    "optional stations.csv not present for OpenBoards crosswalk"
+                );
+            }
+        }
+        let tier1_evas: Vec<String> = crosswalk
+            .tier_hubs(1)
+            .into_iter()
+            .map(|h| h.eva.clone())
+            .collect();
+        let tier2_evas: Vec<String> = crosswalk
+            .tier_hubs(2)
+            .into_iter()
+            .map(|h| h.eva.clone())
+            .collect();
+        if tier1_evas.is_empty() && tier2_evas.is_empty() {
+            return Err("OpenBoards stations catalog contains zero hubs".to_string());
+        }
+
+        let redacted_base_url = redact_url_for_log(&cfg.base_url);
+        let mut ob_cfg = OpenBoardsConfig::new(creds.api_key, creds.client_id);
+        ob_cfg.base_url = cfg.base_url.trim().to_string();
+        ob_cfg.max_req_per_min = cfg.clamped_max_rpm();
+        ob_cfg.max_burst = cfg.clamped_burst();
+        ob_cfg.lookback_min = DEFAULT_LOOKBACK_MIN;
+        ob_cfg.lookahead_min = cfg.clamped_lookahead_min();
+        ob_cfg.allow_http_loopback = cfg.allow_http_loopback;
+
+        let client = OpenBoardsClient::new(ob_cfg).map_err(|e| e.to_string())?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|e| format!("failed to build OpenBoards RT runtime: {e}"))?;
+
+        Ok(Self {
+            feed_id: cfg.feed_id,
+            redacted_base_url,
+            tier1_poll: cfg.tier1_poll.max(Duration::from_secs(1)),
+            tier2_poll: cfg.tier2_poll.max(Duration::from_secs(1)),
+            tier2_batch_size: cfg.tier2_batch_size.max(1),
+            inner: Mutex::new(OpenBoardsRtInner {
+                client,
+                rt: Some(rt),
+                crosswalk,
+                cached_epoch: None,
+                resolver: None,
+                matcher: None,
+                tier1_evas,
+                tier2_evas,
+                tier2_cursor: 0,
+                last_tier2_poll: None,
+                prev_client_metrics: OpenBoardsMetricsSnapshot::default(),
+                lane_health: None,
+            }),
+        })
+    }
+
+    pub fn feed_id(&self) -> &str {
+        &self.feed_id
+    }
+
+    pub fn redacted_base_url(&self) -> &str {
+        &self.redacted_base_url
+    }
+
+    pub fn tier1_poll(&self) -> Duration {
+        self.tier1_poll
+    }
+
+    pub fn hub_counts(&self) -> (usize, usize) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (guard.tier1_evas.len(), guard.tier2_evas.len())
+    }
+
+    /// Executes one blocking sweep (Tier 1 `DIRECT` 1 EVA/POST + optional
+    /// round-robin Tier 2 `NONE` batch), updates `World` observability counters,
+    /// and publishes strictly via `state.world.publish_gated_overlay(...)`.
+    pub fn poll_once_blocking(&self, state: &AppState) -> Result<Option<RefreshOutcome>, String> {
+        let epoch = state.world.epoch();
+        if epoch & 1 == 1 {
+            return Err("timetable swap in flight".to_string());
+        }
+        let tt = state
+            .world
+            .timetable()
+            .ok_or_else(|| "timetable not loaded".to_string())?;
+        let now = state.now();
+        let started = Instant::now();
+
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let inner = &mut *guard;
+        let runtime = inner
+            .rt
+            .as_ref()
+            .ok_or_else(|| "OpenBoards RT runtime already shut down".to_string())?;
+
+        let mut batches: Vec<GatedPayload<OpenBoardsFetchResult>> = Vec::new();
+        let mut last_err: Option<String> = None;
+        let mut circuit_tripped = false;
+
+        // Tier 1: strictly 1 EVA per POST with `boardConfigurations: ["DIRECT"]`.
+        for eva in &inner.tier1_evas {
+            match runtime.block_on(inner.client.fetch_hub_direct_pair(eva, now)) {
+                Ok(mut pair) => batches.append(&mut pair),
+                Err(OpenBoardsError::CircuitOpen { retry_after }) => {
+                    circuit_tripped = true;
+                    last_err = Some(format!(
+                        "OpenBoards circuit breaker open (retry after {}s)",
+                        retry_after.as_secs()
+                    ));
+                    break;
+                }
+                Err(OpenBoardsError::Unauthorized { status }) => {
+                    circuit_tripped = true;
+                    last_err = Some(format!("OpenBoards auth rejected (HTTP {status})"));
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        feed_id = %self.feed_id,
+                        eva = %eva,
+                        error = %err,
+                        "OpenBoards Tier-1 hub poll failed"
+                    );
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+
+        // Tier 2: slower round-robin `NONE` batch (single-level hubs only).
+        let tier2_due = !circuit_tripped
+            && !inner.tier2_evas.is_empty()
+            && inner
+                .last_tier2_poll
+                .is_none_or(|prev| prev.elapsed() >= self.tier2_poll);
+        if tier2_due {
+            let batch_evas = next_round_robin_batch(
+                &inner.tier2_evas,
+                &mut inner.tier2_cursor,
+                self.tier2_batch_size,
+            );
+            let eva_refs: Vec<&str> = batch_evas.iter().map(String::as_str).collect();
+            inner.last_tier2_poll = Some(Instant::now());
+            for dir in [BoardDirection::Departure, BoardDirection::Arrival] {
+                match runtime.block_on(inner.client.fetch_tier2_batch_none(dir, &eva_refs, now)) {
+                    Ok(res) => batches.push(res),
+                    Err(OpenBoardsError::CircuitOpen { retry_after }) => {
+                        last_err = Some(format!(
+                            "OpenBoards circuit breaker open (retry after {}s)",
+                            retry_after.as_secs()
+                        ));
+                        break;
+                    }
+                    Err(OpenBoardsError::Unauthorized { status }) => {
+                        last_err = Some(format!("OpenBoards auth rejected (HTTP {status})"));
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            feed_id = %self.feed_id,
+                            direction = ?dir,
+                            error = %err,
+                            "OpenBoards Tier-2 batch poll failed"
+                        );
+                        if last_err.is_none() {
+                            last_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sync client-side telemetry deltas into World observability counters.
+        let next_metrics = inner.client.metrics_snapshot();
+        sync_client_metrics(state, &mut inner.prev_client_metrics, next_metrics);
+
+        if batches.is_empty() {
+            return match last_err {
+                Some(msg) => Err(msg),
+                None => Ok(None),
+            };
+        }
+
+        // Rebuild epoch-scoped resolver & matcher whenever Timetable epoch changes.
+        rebuild_indexes_if_needed(inner, epoch, &tt);
+        let Some(resolver) = inner.resolver.as_ref() else {
+            return Err("OpenBoards stop resolver unavailable".to_string());
+        };
+        let Some(matcher) = inner.matcher.as_ref() else {
+            return Err("OpenBoards trip matcher unavailable".to_string());
+        };
+
+        let feed_id = FeedId::new(&self.feed_id).map_err(|e| e.to_string())?;
+        // Maintain strictly lane-local HealthCounters so sibling open feeds are
+        // never copied into `lanes.gated` and cannot resurrect cleared lanes.
+        let health = inner
+            .lane_health
+            .get_or_insert_with(|| HealthCounters::new(state.config.rt_freeze_threshold_sec));
+        let prev_hash = health
+            .feed_state(&feed_id)
+            .map(|s| s.last_payload_sha256.clone());
+        if let Some(today) = rtr_serve::berlin_date(now) {
+            health.reset_daily_counters_if_new_day(&today.format("%Y-%m-%d").to_string());
+        }
+        let generation = state.world.next_overlay_generation();
+
+        let gated_decoded = decode_openboards_into_overlay(
+            &batches,
+            feed_id,
+            now,
+            &tt,
+            &mut inner.crosswalk,
+            resolver,
+            matcher,
+            health,
+            generation,
+        );
+        let health_snapshot = health.clone();
+        // Drop borrow on guard fields before locking/releasing.
+        let stats = gated_decoded.inner().stats;
+        let canonical_sha = gated_decoded.inner().canonical_sha256.clone();
+        let changed = prev_hash.as_deref() != Some(canonical_sha.as_str());
+        let entity_count = stats.deduped_entries;
+        let matched_trips = stats.matched_trips;
+        let cancels = stats.trip_cancels.saturating_add(stats.stop_skips);
+        let poll_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // Keep payload strictly inside GatedPayload boundary.
+        let gated_overlay =
+            GatedPayload::new_commercial_gated(gated_decoded.inner().overlay.clone());
+
+        if !state
+            .world
+            .publish_gated_overlay(epoch, gated_overlay, health_snapshot)
+        {
+            return Err("discarded: timetable reloaded during OpenBoards decode".to_string());
+        }
+        state.world.set_openboards_stats(
+            matched_trips,
+            stats.platform_swaps,
+            cancels,
+            poll_duration_ms,
+            now.get(),
+        );
+        if changed {
+            state.notify_world_updated();
+        }
+        Ok(Some(RefreshOutcome {
+            changed,
+            entity_count,
+            matched_trips,
+            overlay_generation: generation,
+        }))
+    }
+}
+
+fn next_round_robin_batch(evas: &[String], cursor: &mut usize, batch_size: usize) -> Vec<String> {
+    let n = evas.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let take = batch_size.min(n);
+    let mut out = Vec::with_capacity(take);
+    for _ in 0..take {
+        let idx = *cursor % n;
+        if let Some(eva) = evas.get(idx) {
+            out.push(eva.clone());
+        }
+        *cursor = (*cursor).wrapping_add(1) % n;
+    }
+    out
+}
+
+fn rebuild_indexes_if_needed(inner: &mut OpenBoardsRtInner, epoch: u64, tt: &Timetable) {
+    if inner.cached_epoch == Some(epoch) && inner.resolver.is_some() && inner.matcher.is_some() {
+        return;
+    }
+    inner.resolver = Some(TieredStopResolver::build(tt, &inner.crosswalk));
+    inner.matcher = Some(TripMatcher::build(tt));
+    inner.cached_epoch = Some(epoch);
+}
+
+fn sync_client_metrics(
+    state: &AppState,
+    prev: &mut OpenBoardsMetricsSnapshot,
+    next: OpenBoardsMetricsSnapshot,
+) {
+    for _ in 0..next.requests_total.saturating_sub(prev.requests_total) {
+        state.world.record_openboards_request();
+    }
+    for _ in 0..next.errors_total.saturating_sub(prev.errors_total) {
+        state.world.record_openboards_error();
+    }
+    for _ in 0..next
+        .rate_limited_429_total
+        .saturating_sub(prev.rate_limited_429_total)
+    {
+        state.world.record_openboards_429();
+    }
+    for _ in 0..next
+        .truncations_total
+        .saturating_sub(prev.truncations_total)
+    {
+        state.world.record_openboards_truncation();
+    }
+    state.world.set_openboards_circuit_open(next.circuit_open);
+    *prev = next;
+}
+
+/// Runs one OpenBoards sweep on `spawn_blocking` and records audit events.
+/// Never invokes any open archive observer (`BronzeObserver`).
+pub async fn refresh_openboards_once(
+    state: &Arc<AppState>,
+    source: &Arc<OpenBoardsRtSource>,
+) -> Result<Option<RefreshOutcome>, String> {
+    let st = Arc::clone(state);
+    let src = Arc::clone(source);
+    let result = tokio::task::spawn_blocking(move || src.poll_once_blocking(&st))
+        .await
+        .map_err(|e| format!("openboards task failed: {e}"))
+        .and_then(|r| r);
+    match &result {
+        Ok(Some(o)) => {
+            state.audit.emit(AuditEvent::RefreshApplied {
+                changed: o.changed,
+                entity_count: o.entity_count,
+                matched_trips: o.matched_trips,
+                overlay_generation: o.overlay_generation,
+            });
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            state.audit.emit(AuditEvent::RefreshFailed {
+                reason: reason.clone(),
+            });
+        }
+    }
+    result
+}
+
+/// Background polling loop for DB OpenBoards v1.
+pub async fn run_openboards_refresh_loop(state: Arc<AppState>, source: Arc<OpenBoardsRtSource>) {
+    let mut interval = tokio::time::interval(source.tier1_poll().max(Duration::from_secs(1)));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if let Err(reason) = refresh_openboards_once(&state, &source).await {
+            tracing::warn!(
+                feed_id = %source.feed_id(),
+                base_url = %source.redacted_base_url(),
+                %reason,
+                "OpenBoards RT refresh failed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use rtr_core::{
+        Clock, ClusterEpoch, EpochSec, LevelTag, OpenLicense, RouteId, SchedEpoch, StopId, TripId,
+        TzId,
+    };
+    use rtr_serve::{AuditBus, ServeConfig};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+    use std::io::{BufRead, BufReader, Read as _, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    struct FixedClock(AtomicI64);
+
+    impl Clock for FixedClock {
+        fn now_epoch_sec(&self) -> EpochSec {
+            EpochSec::new(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    #[test]
+    fn credentials_strict_env_no_fallback_no_secret_echo() {
+        let secret = "super-secret-token-xyz";
+        let err = OpenBoardsCredentials::from_lookup(|name| match name {
+            "DB_API_KEY" | "DB_CLIENT_ID" => Some(secret.to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.contains(ENV_API_KEY), "got: {err}");
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+
+        let err2 = OpenBoardsCredentials::from_lookup(|name| match name {
+            ENV_API_KEY => Some(secret.to_string()),
+            ENV_CLIENT_ID => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err2.contains(ENV_CLIENT_ID), "got: {err2}");
+        assert!(!err2.contains(secret), "secret leaked in error: {err2}");
+
+        let ok = OpenBoardsCredentials::from_lookup(|name| match name {
+            ENV_API_KEY => Some(secret.to_string()),
+            ENV_CLIENT_ID => Some("cid-123".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let dbg = format!("{ok:?}");
+        assert!(!dbg.contains(secret));
+        assert!(!dbg.contains("cid-123"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn round_robin_batch_wraps_fairly() {
+        let evas = vec!["1".into(), "2".into(), "3".into(), "4".into()];
+        let mut cur = 0;
+        assert_eq!(
+            next_round_robin_batch(&evas, &mut cur, 3),
+            vec!["1", "2", "3"]
+        );
+        assert_eq!(
+            next_round_robin_batch(&evas, &mut cur, 3),
+            vec!["4", "1", "2"]
+        );
+        assert_eq!(
+            next_round_robin_batch(&evas, &mut cur, 3),
+            vec!["3", "4", "1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_publishes_gated_overlay_only_and_leaves_open_overlay_clean() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                let mut is_dep = false;
+                let mut first = true;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap();
+                    if first {
+                        is_dep = line.contains("/departures");
+                        first = false;
+                    }
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some(val) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut req_body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut req_body);
+                }
+                let body = if is_dep {
+                    r#"{"departures":[{"journeyId":"j1","evaNumber":"8000105","time":"2026-12-23T12:05:00Z","timeSchedule":"2026-12-23T12:00:00Z","timeType":"REAL","transport":{"category":"ICE","journeyNumber":41,"type":"HIGH_SPEED_TRAIN"},"platform":{"name":"7"},"platformSchedule":{"name":"6"}}],"stopPlaces":[{"evaNumber":"8000105","ifopt":"de:06412:10","localizedNames":[{"name":"Frankfurt(Main)Hbf"}]}]}"#
+                } else {
+                    r#"{"arrivals":[],"stopPlaces":[]}"#
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 23)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("S1").unwrap(),
+                name: "Frankfurt(Main)Hbf".into(),
+                lat: 50.107,
+                lon: 8.663,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("6".into()),
+                global_ref: Some("de:06412:10:0:6".into()),
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("S2").unwrap(),
+                name: "München Hbf".into(),
+                lat: 48.140,
+                lon: 11.558,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("11".into()),
+                global_ref: Some("de:09162:6:0:11".into()),
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("R1").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: None,
+                short_name: "ICE 41".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        b.add_trip(RawTrip {
+            feed: fv,
+            line_key: line,
+            id: TripId::new("T1").unwrap(),
+            service_date: d,
+            short_name: "ICE 41".into(),
+            headsign: "München".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(ts),
+                        dep: SchedEpoch::from_utc(ts),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(ts + 3600),
+                        dep: SchedEpoch::from_utc(ts + 3600),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = Arc::new(b.build().unwrap());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rtr_ob_rt_test_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &tmp,
+            r#"{"hubs":[{"eva":"8000105","name":"Frankfurt(Main)Hbf","lat":50.107,"lon":8.663,"tier":1,"hub_key":"frankfurt_hbf","ifopt_prefix":"de:06412:10"}]}"#,
+        )
+        .unwrap();
+
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock(AtomicI64::new(ts)));
+        let (audit, audit_task) = AuditBus::spawn(16, Arc::clone(&clock), None);
+        let cfg = ServeConfig {
+            rt_openboards_enabled: true,
+            allow_no_forecast: true,
+            ..ServeConfig::default()
+        };
+        let state = AppState::new(cfg, clock, audit, None).unwrap();
+        state.world.set_rt_openboards_enabled(true);
+        state.world.install_timetable(tt);
+
+        let creds = OpenBoardsCredentials::from_lookup(|name| match name {
+            ENV_API_KEY => Some("k".into()),
+            ENV_CLIENT_ID => Some("c".into()),
+            _ => None,
+        })
+        .unwrap();
+        let src = OpenBoardsRtSource::new(
+            OpenBoardsRtConfig {
+                base_url: format!("http://{addr}/open-boards/v1"),
+                stations_file: tmp.clone(),
+                stations_csv_file: None,
+                feed_id: "openboards".into(),
+                max_rpm: 40,
+                burst: 5,
+                lookahead_min: 45,
+                tier1_poll: Duration::from_secs(75),
+                tier2_poll: Duration::from_secs(240),
+                tier2_batch_size: 3,
+                allow_http_loopback: true,
+            },
+            creds,
+        )
+        .unwrap();
+
+        let st = Arc::clone(&state);
+        let outcome = tokio::task::spawn_blocking(move || {
+            let out = src.poll_once_blocking(&st);
+            drop(src);
+            out
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("outcome");
+        assert_eq!(outcome.matched_trips, 1);
+        assert!(state.world.rt_commercial_gated_active());
+        assert!(state.world.overlay().contains_commercial_gated());
+        assert!(
+            !state.world.open_overlay().contains_commercial_gated(),
+            "open_overlay must NEVER contain commercial_gated data"
+        );
+        let obs = state.world.rt_sources_snapshot();
+        assert_eq!(obs.openboards_requests, 2);
+        assert_eq!(obs.openboards_matched_trips, 1);
+        assert_eq!(obs.openboards_platform_swaps, 1);
+        assert!(!obs.openboards_circuit_open);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        drop(state);
+        audit_task.abort();
+        let _ = audit_task.await;
+    }
+}
