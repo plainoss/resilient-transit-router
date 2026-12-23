@@ -628,6 +628,18 @@ test('liveBadgeState shows Scheduled / Forecast only on future dates instead of 
   assert.equal(sched.kind, 'scheduled');
   assert.equal(sched.fullLabel, 'Scheduled');
 
+  const pastEmpty = liveBadgeState({
+    live: { ...futureNone, date_str: '2026-12-23' },
+    routeDate: '2026-12-23',
+    hasForecast: false,
+    sims: 0,
+    nowMs: Date.UTC(2026, 11, 24, 0, 20, 0),
+    todayISO: '2026-12-24',
+  });
+  assert.equal(pastEmpty.kind, 'scheduled');
+  assert.equal(pastEmpty.fullLabel, 'Scheduled');
+  assert.match(pastEmpty.popoverSummary, /Past schedule/);
+
   const fcOnly = liveBadgeState({
     live: futureNone,
     routeDate: '2026-12-24',
@@ -776,4 +788,35 @@ test('detailVerdict avoids crowning single-row refetches and low-reliability Par
   assert.equal(detailVerdict(best, list, false, '')?.text, 'Best trade-off · fastest overall');
   assert.equal(detailVerdict(riskyPareto, list, false, ''), null);
   assert.equal(detailVerdict(safePareto, list, false, '')?.text, 'Top trade-off');
+});
+
+test('buildCascadeScenarios aligns direct single-leg Plan A expArrMin with hero expected_arr_min', () => {
+  const it = makeItinerary({
+    id: 'it_451fda68d9c1',
+    dep_min: 541,
+    scheduled_arr_min: 806,
+    scheduled_duration_min: 265,
+    transfers: 0,
+    legs: [
+      makeLeg({
+        route_short: 'ICE 25',
+        dep_min: 541,
+        arr_min: 806,
+        live_delay_min: null,
+        live_arr_delay_min: null,
+        expected_arr_delay_min: 6.98375,
+      }),
+    ],
+    transfer_nodes: [],
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 812.3366,
+      expected_duration_min: 271.3366,
+      prob_no_missed_transfer: 1,
+    },
+  });
+  const scens = buildCascadeScenarios(it);
+  assert.equal(scens[0].id, 'A');
+  assert.equal(scens[0].expArrMin, 812);
 });
