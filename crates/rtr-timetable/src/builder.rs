@@ -998,9 +998,12 @@ fn build_clusters(
 }
 
 /// Replaces generic cluster display names (e.g. `"Hauptbahnhof"`,
-/// `"Hauptbahnhof (tief)"`, `"Hbf"` without a city prefix) with the
-/// highest-departure non-generic served member stop name (aggregated across
-/// member stops sharing the exact name).
+/// `"Hauptbahnhof (tief)"`, `"Hbf"` without a city prefix) or ugly
+/// sub-hub/bus/tief/S+U anchor names (e.g. `"Hamburg, HBF/Kirchenallee"`,
+/// `"S+U Berlin Hauptbahnhof"`, `"Frankfurt (Main) Hauptbahnhof tief"`,
+/// `"Leipzig Hbf (tief)"`, `"S Ostkreuz Bhf (Berlin)"`) with the cleanest
+/// highest-departure served member stop name (aggregated across member stops
+/// sharing the exact name).
 ///
 /// Display name ONLY: never modifies `Cluster::id`, `Cluster::anchor`, or
 /// `Cluster::members`.
@@ -1012,7 +1015,9 @@ fn refine_generic_cluster_names(
     stop_routes: &[RouteStop],
 ) {
     for cl in clusters.iter_mut() {
-        if !crate::station_search::is_generic_station_name(&cl.name) {
+        let cl_generic = crate::station_search::is_generic_station_name(&cl.name);
+        let cl_penalty = crate::station_search::display_name_sub_hub_penalty(&cl.name);
+        if !cl_generic && cl_penalty == 0 {
             continue;
         }
         let mut deps_by_name: HashMap<&str, u32> = HashMap::new();
@@ -1042,24 +1047,31 @@ fn refine_generic_cluster_names(
                 *entry = entry.saturating_add(stop_deps);
             }
         }
-        let best = deps_by_name.into_iter().max_by(|(na, da), (nb, db)| {
-            da.cmp(db)
-                .then_with(|| {
-                    let norm_a = crate::station_search::norm_station(na);
-                    let norm_b = crate::station_search::norm_station(nb);
-                    let a_level = norm_a
-                        .split_whitespace()
-                        .any(|t| t == "tief" || t == "oben");
-                    let b_level = norm_b
-                        .split_whitespace()
-                        .any(|t| t == "tief" || t == "oben");
-                    b_level.cmp(&a_level)
-                })
-                .then_with(|| nb.cmp(na))
-        });
-        if let Some((name, _)) = best {
+        let best = deps_by_name
+            .into_iter()
+            .filter_map(|(name, deps)| {
+                let pen = crate::station_search::display_name_sub_hub_penalty(name);
+                let junk = crate::station_search::has_display_qualifier_junk(name);
+                if !cl_generic && (pen >= cl_penalty || junk) {
+                    return None;
+                }
+                let norm = crate::station_search::norm_station(name);
+                let has_hbf = norm.split_whitespace().any(|t| t == "hbf");
+                let has_level = norm.split_whitespace().any(|t| t == "tief" || t == "oben");
+                Some((name, deps, pen, junk, has_hbf, has_level))
+            })
+            .max_by(|a, b| {
+                b.2.cmp(&a.2) // strictly lower sub-hub penalty wins
+                    .then_with(|| (!a.3).cmp(&(!b.3))) // avoid Gl./(FlixTrain)/(S-Bahn)/Central Station
+                    .then_with(|| a.1.cmp(&b.1)) // higher aggregated departures
+                    .then_with(|| a.4.cmp(&b.4)) // prefer hbf token
+                    .then_with(|| b.5.cmp(&a.5)) // avoid tief/oben
+                    .then_with(|| b.0.cmp(a.0)) // lexicographically smaller name
+            });
+        if let Some((name, _, _, _, _, _)) = best {
             cl.name = name.to_string();
-        } else if let Some(city) = ifopt_generic_hub_city(cl.id.anchor_id().as_str()) {
+        } else if cl_generic && let Some(city) = ifopt_generic_hub_city(cl.id.anchor_id().as_str())
+        {
             cl.name = format!("{city} {}", cl.name.trim());
         }
     }
@@ -2017,5 +2029,254 @@ mod tests {
         assert!(tt.inter_level_from(s_far).is_empty());
         assert!(tt.inter_level_from(s_nord).is_empty());
         assert!(tt.inter_level_from(s_tb).is_empty());
+    }
+
+    #[test]
+    fn refine_cluster_display_names_prefers_clean_served_members_without_touching_ids() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("R1").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "RE 1".into(),
+                long_name: "RE 1".into(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+
+        let mk_station = |b: &mut TimetableBuilder, id: &str, name: &str, lat: f64, lon: f64| {
+            b.add_stop(RawStop {
+                feed,
+                id: StopId::new(id).unwrap(),
+                name: name.to_string(),
+                lat,
+                lon,
+                kind: LocationKind::Station,
+                parent_id: None,
+                tz: tz.clone(),
+                level: if name_has_tief(name) {
+                    LevelTag::Tief
+                } else {
+                    LevelTag::Surface
+                },
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap()
+        };
+        let mk_child =
+            |b: &mut TimetableBuilder, id: &str, name: &str, parent: &str, lat: f64, lon: f64| {
+                b.add_stop(RawStop {
+                    feed,
+                    id: StopId::new(id).unwrap(),
+                    name: name.to_string(),
+                    lat,
+                    lon,
+                    kind: LocationKind::Platform,
+                    parent_id: Some(StopId::new(parent).unwrap()),
+                    tz: tz.clone(),
+                    level: if name_has_tief(name) {
+                        LevelTag::Tief
+                    } else {
+                        LevelTag::Surface
+                    },
+                    platform_code: None,
+                    global_ref: None,
+                })
+                .unwrap()
+            };
+        let mut trip_seq = 0usize;
+        let mut serve = |b: &mut TimetableBuilder, from: u32, to: u32, n: usize| {
+            for _ in 0..n {
+                trip_seq += 1;
+                b.add_trip(RawTrip {
+                    feed,
+                    line_key: line,
+                    id: TripId::new(format!("T_{trip_seq}")).unwrap(),
+                    service_date: d,
+                    short_name: "RE 1".into(),
+                    headsign: String::new(),
+                    block_id: None,
+                    direction_id: Some(0),
+                    stop_times: vec![
+                        (
+                            from,
+                            StopTime {
+                                arr: SchedEpoch::from_utc(1_000 + trip_seq as i64 * 60),
+                                dep: SchedEpoch::from_utc(1_000 + trip_seq as i64 * 60),
+                                seq: 1,
+                                pickup: true,
+                                drop_off: true,
+                            },
+                        ),
+                        (
+                            to,
+                            StopTime {
+                                arr: SchedEpoch::from_utc(3_600 + trip_seq as i64 * 60),
+                                dep: SchedEpoch::from_utc(3_600 + trip_seq as i64 * 60),
+                                seq: 2,
+                                pickup: true,
+                                drop_off: true,
+                            },
+                        ),
+                    ],
+                });
+            }
+        };
+
+        // 1. Hamburg: ugly bus anchor "Hamburg, HBF/Kirchenallee" -> "Hamburg Hbf"
+        let hh_a = mk_station(&mut b, "88lx", "Hamburg, HBF/Kirchenallee", 53.553, 10.007);
+        let hh_clean = mk_child(&mut b, "88lx_p1", "Hamburg Hbf", "88lx", 53.553, 10.007);
+        let hh_junk = mk_child(
+            &mut b,
+            "88lx_p2",
+            "Hamburg Hbf (FlixTrain)",
+            "88lx",
+            53.553,
+            10.007,
+        );
+
+        // 2. Berlin: "S+U Berlin Hauptbahnhof" -> "Berlin Hbf"
+        let ber_a = mk_station(&mut b, "4030", "S+U Berlin Hauptbahnhof", 52.525, 13.369);
+        let ber_clean = mk_child(&mut b, "4030_p1", "Berlin Hbf", "4030", 52.525, 13.369);
+        let ber_junk = mk_child(
+            &mut b,
+            "4030_p2",
+            "Berlin Central Station",
+            "4030",
+            52.525,
+            13.369,
+        );
+
+        // 3. Frankfurt: "Frankfurt (Main) Hauptbahnhof tief" -> "Frankfurt(Main)Hbf"
+        let fra_a = mk_station(
+            &mut b,
+            "1ok1",
+            "Frankfurt (Main) Hauptbahnhof tief",
+            50.107,
+            8.663,
+        );
+        let fra_clean = mk_child(
+            &mut b,
+            "1ok1_p1",
+            "Frankfurt(Main)Hbf",
+            "1ok1",
+            50.107,
+            8.663,
+        );
+        let fra_clean2 = mk_child(
+            &mut b,
+            "1ok1_p2",
+            "Frankfurt(Main)Hbf",
+            "1ok1",
+            50.107,
+            8.663,
+        );
+        let fra_other = mk_child(
+            &mut b,
+            "1ok1_p3",
+            "Frankfurt (Main) Hauptbahnhof",
+            "1ok1",
+            50.107,
+            8.663,
+        );
+
+        // 4. Leipzig: "Leipzig Hbf (tief)" -> "Leipzig Hbf"
+        let lej_a = mk_station(&mut b, "1a18", "Leipzig Hbf (tief)", 51.345, 12.382);
+        let lej_clean = mk_child(&mut b, "1a18_p1", "Leipzig Hbf", "1a18", 51.345, 12.382);
+
+        // 5. Berlin Ostkreuz: "S Ostkreuz Bhf (Berlin)" -> "Berlin Ostkreuz"
+        let okz_a = mk_station(&mut b, "xwp", "S Ostkreuz Bhf (Berlin)", 52.503, 13.469);
+        let okz_clean = mk_child(&mut b, "xwp_p1", "Berlin Ostkreuz", "xwp", 52.503, 13.469);
+        let okz_junk = mk_child(
+            &mut b,
+            "xwp_p2",
+            "Berlin Ostkreuz (S-Bahn)",
+            "xwp",
+            52.503,
+            13.469,
+        );
+
+        // 6. Standalone tief-only cluster stays "Some City Hbf (tief)"
+        let solo_tief = mk_station(&mut b, "tief_only", "Some City Hbf (tief)", 49.0, 9.0);
+        let solo_tief_p = mk_child(
+            &mut b,
+            "tief_only_p1",
+            "Some City Hbf (tief)",
+            "tief_only",
+            49.0,
+            9.0,
+        );
+
+        // 7. Only junk cleaner member keeps anchor name (never displays Gl./(FlixTrain))
+        let only_junk_a = mk_station(&mut b, "junk_a", "Teststadt, HBF/Kirchenallee", 48.0, 10.0);
+        let only_junk_p = mk_child(
+            &mut b,
+            "junk_a_p1",
+            "Teststadt Hbf (Gl. 1)",
+            "junk_a",
+            48.0,
+            10.0,
+        );
+
+        // Serve all stops so departure aggregation picks clean high-departure names.
+        serve(&mut b, hh_a, ber_a, 10);
+        serve(&mut b, hh_clean, ber_clean, 2);
+        serve(&mut b, hh_junk, ber_junk, 20);
+        serve(&mut b, fra_clean, lej_clean, 3);
+        serve(&mut b, fra_clean2, lej_clean, 3);
+        serve(&mut b, fra_other, lej_clean, 1);
+        serve(&mut b, fra_a, lej_a, 10);
+        serve(&mut b, okz_clean, solo_tief_p, 2);
+        serve(&mut b, okz_junk, solo_tief_p, 20);
+        serve(&mut b, okz_a, solo_tief, 10);
+        serve(&mut b, only_junk_a, only_junk_p, 5);
+
+        let tt = b.build().unwrap();
+
+        let check = |anchor_id: &str, expected_name: &str, expected_members: usize| {
+            let sidx = tt.stop_idx_str(anchor_id).unwrap();
+            let cidx = tt.cluster_of(sidx).unwrap();
+            let cl = tt.cluster(cidx).unwrap();
+            assert_eq!(cl.id.canonical_key(), format!("e1:{anchor_id}"));
+            assert_eq!(cl.anchor, sidx);
+            assert_eq!(cl.members.len(), expected_members);
+            assert_eq!(cl.name, expected_name, "anchor={anchor_id}");
+        };
+
+        check("88lx", "Hamburg Hbf", 3);
+        check("4030", "Berlin Hbf", 3);
+        check("1ok1", "Frankfurt(Main)Hbf", 4);
+        check("1a18", "Leipzig Hbf", 2);
+        check("xwp", "Berlin Ostkreuz", 3);
+        check("tief_only", "Some City Hbf (tief)", 2);
+        check("junk_a", "Teststadt, HBF/Kirchenallee", 2);
+
+        // Aliases remain searchable via StationSearchIndex / search_hubs.
+        let idx = crate::station_search::StationSearchIndex::build(&tt);
+        assert_eq!(idx.search("Hamburg", 1)[0].name, "Hamburg Hbf");
+        assert_eq!(
+            idx.search("Hamburg, HBF/Kirchenallee", 1)[0].name,
+            "Hamburg Hbf"
+        );
+        assert_eq!(idx.search("Berlin", 1)[0].name, "Berlin Hbf");
+        assert_eq!(idx.search("Frankfurt", 1)[0].name, "Frankfurt(Main)Hbf");
+        assert_eq!(idx.search("Leipzig", 1)[0].name, "Leipzig Hbf");
+        assert_eq!(idx.search("Ostkreuz", 1)[0].name, "Berlin Ostkreuz");
     }
 }
