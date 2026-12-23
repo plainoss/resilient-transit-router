@@ -24,7 +24,8 @@ use rtr_archive::{ArchiveWriter, ZstdNdjsonCodec};
 use rtr_ml::rtr_core::{
     AgencyId, Clock, ClusterEpoch, ClusterId, EpochSec, FactorVec, JourneyUidKey, JourneyUidV2,
     MAX_OBS_UPSTREAM_WEIGHT, MIN_LEAD_SEC, OpenLicense, OpenPayload, OperatorUid, RTRM_ALIGNMENT,
-    RTRM_HEADER_SIZE, RtrmHeader, SETTLE_LAG_SEC, SettledAt, StopId, TripId, sha256_hex,
+    RTRM_HEADER_SIZE, RealtimeState, RtrmHeader, SETTLE_LAG_SEC, SettledAt, StopId, TripId,
+    sha256_hex,
 };
 use rtr_ml::{
     CalibRecord, CancelCalibRecord, CancelCalibrator, CausalRecalibrator,
@@ -38,7 +39,7 @@ use rtr_serve::rtr_routing::{
     InMemoryForecastSource, NUM_DELAY_BINS, StopEventForecast,
 };
 use rtr_serve::rtr_timetable::{
-    ClusterIdx, LineIdx, RouteIdx, RtOverlay, Timetable, TripIdx, haversine_m,
+    ClusterIdx, LineIdx, RouteIdx, RtOverlay, Timetable, TripIdx, TripRt, haversine_m,
 };
 use rtr_serve::{
     AppState, ForecastSnapshot, ModelReloadReport, ModelReloader, RtFrameObserver,
@@ -80,6 +81,9 @@ const DEGENERATE_STD_EPS: f32 = 1e-3;
 const TRAINED_MAX_HORIZON_MIN: f64 = 210.0;
 const PRIOR_RAMP_START_MIN: f64 = 30.0;
 const PRIOR_RAMP_END_MIN: f64 = 120.0;
+const LIVE_ANCHOR_MIN_DELAY_MIN: f64 = 10.0;
+const LIVE_ANCHOR_RECOVERY_FRAC: f64 = 0.20;
+const LIVE_ANCHOR_MAX_RECOVERY_MIN: f64 = 15.0;
 const OBS_WEIGHT_MAX_EXCLUSIVE: f32 = MAX_OBS_UPSTREAM_WEIGHT - 0.01;
 const MIN_PROB_CLAMP: f64 = 1e-6;
 
@@ -2928,6 +2932,8 @@ struct NodeMeta {
     sched_arr_sec: i64,
     obs_upstream_weight: f32,
     h_arr_min_raw: f64,
+    live_delay_min: Option<f64>,
+    anchor_run_min: f64,
     has_ris_snapshot: bool,
     has_obs_upstream: bool,
     is_long_distance: bool,
@@ -3439,6 +3445,7 @@ struct UpstreamState {
     platform_changed_upstream: bool,
     obs_count: usize,
     last_ris_delay: Option<f64>,
+    last_ris_pos: Option<usize>,
 }
 
 struct TripUpstreamBundle {
@@ -3528,6 +3535,7 @@ fn compute_trip_upstream(
     let mut elapsed_stops = 0usize;
     let mut plat_chg_up = false;
     let mut last_ris_delay: Option<f64> = None;
+    let mut last_ris_pos: Option<usize> = None;
 
     for (pos, st) in stop_times.iter().enumerate() {
         let has_obs = last_obs_pos.is_some();
@@ -3575,6 +3583,7 @@ fn compute_trip_upstream(
             platform_changed_upstream: plat_chg_up,
             obs_count: obs_hist.len(),
             last_ris_delay,
+            last_ris_pos,
         });
 
         // Advance causal running state with stop `pos` for downstream stops (> pos).
@@ -3593,6 +3602,7 @@ fn compute_trip_upstream(
             .map(|d| f64::from(d) / 60.0);
         if let Some(d_any) = arr_d.or(dep_d) {
             last_ris_delay = Some(d_any);
+            last_ris_pos = Some(pos);
         }
         if is_plat_chg_vec.get(pos).copied().unwrap_or(false) {
             plat_chg_up = true;
@@ -4210,7 +4220,7 @@ fn materialize_batch(
         let stop_times = tt.stop_times_of_trip(tidx);
         let first_dep_sec = stop_times.first().map(|s| s.dep.get());
         let total_stops = stop_times.len();
-        let has_ris_snapshot = overlay.trip_rt(tidx).is_some();
+        let has_ris_snapshot = overlay.trip_rt(tidx).is_some_and(trip_rt_has_delay_obs);
 
         let TripUpstreamBundle {
             upstream,
@@ -4239,6 +4249,9 @@ fn materialize_batch(
             let h_arr_min_raw = ((st.arr.get() - now_s) as f64 / 60.0).max(0.0);
             let mut has_obs_upstream_node = false;
             let mut is_canceled_node = false;
+            let mut has_delay_obs_node = false;
+            let mut live_delay_min: Option<f64> = None;
+            let mut anchor_run_min = 0.0f64;
 
             if let Some(sc) = scaler {
                 col_vals.fill(None);
@@ -4257,6 +4270,15 @@ fn materialize_batch(
                         .or_else(|| overlay.dep_delay_sec(tidx, pos))
                         .map(|d| f64::from(d) / 60.0)
                         .or_else(|| up.and_then(|u| u.last_ris_delay))
+                };
+                has_delay_obs_node = d_ris_opt.is_some();
+                live_delay_min = d_ris_opt;
+                let ref_pos = up.and_then(|u| u.last_obs_pos.or(u.last_ris_pos));
+                anchor_run_min = match ref_pos.and_then(|p| stop_times.get(p)) {
+                    Some(p_st) => ((st.arr.get() - p_st.dep.get()).max(0) as f64) / 60.0,
+                    None => {
+                        first_dep_sec.map_or(0.0, |fd| ((st.arr.get() - fd).max(0) as f64) / 60.0)
+                    }
                 };
                 if let (Some(xnr), Some(xmr)) = (
                     x_num.get_mut(num_start..num_start.saturating_add(n_num)),
@@ -5047,6 +5069,23 @@ fn materialize_batch(
             let tod = (local_dep.rem_euclid(86_400) / 3600).min(max_tod);
             x_cat.push(cat_idx);
             x_cat.push(owner_idx);
+            if scaler.is_none() {
+                let trip_unavail = overlay
+                    .trip_rt(tidx)
+                    .is_some_and(|t| t.state.is_unavailable());
+                let ev_unavail = overlay.stop_event(tidx, pos).is_unavailable();
+                is_canceled_node = trip_unavail || ev_unavail;
+                if !is_canceled_node {
+                    let direct_d = overlay
+                        .arr_delay_sec(tidx, pos)
+                        .or_else(|| overlay.dep_delay_sec(tidx, pos))
+                        .map(|d| f64::from(d) / 60.0);
+                    has_delay_obs_node = direct_d.is_some();
+                    live_delay_min = direct_d;
+                    anchor_run_min =
+                        first_dep_sec.map_or(0.0, |fd| ((st.arr.get() - fd).max(0) as f64) / 60.0);
+                }
+            }
             owner_total_count = owner_total_count.saturating_add(1);
             if owner_is_unk {
                 owner_unk_count = owner_unk_count.saturating_add(1);
@@ -5065,7 +5104,9 @@ fn materialize_batch(
                 sched_arr_sec: st.arr.get(),
                 obs_upstream_weight: obs_weight,
                 h_arr_min_raw,
-                has_ris_snapshot,
+                live_delay_min,
+                anchor_run_min,
+                has_ris_snapshot: has_ris_snapshot && has_delay_obs_node,
                 has_obs_upstream: has_obs_upstream_node,
                 is_long_distance,
                 is_canceled_ris: is_canceled_node,
@@ -5371,6 +5412,108 @@ fn apply_recalibration(
         cvar90: cvar90_adj,
         p_cancel: p_cancel_adj,
         pmf15,
+        p_gt5,
+        p_gt15,
+    }
+}
+
+/// Returns `true` when `tr` carries at least one actual delay observation
+/// (trip-level fallback delay or a non-unavailable, non-`NoData` stop event
+/// with an arrival or departure delay). Track-only / platform-only updates
+/// with `state = NoData` (or `TrackChanged`) and no delay values return `false`.
+fn trip_rt_has_delay_obs(tr: &TripRt) -> bool {
+    if tr.state.is_unavailable() {
+        return false;
+    }
+    if tr.trip_delay_sec.is_some() {
+        return true;
+    }
+    tr.stop_events.iter().any(|ev| {
+        !ev.is_unavailable()
+            && ev.state != RealtimeState::NoData
+            && (ev.arr_delay_sec.is_some() || ev.dep_delay_sec.is_some())
+    })
+}
+
+/// Conservative lower-bound guard against impossible live-delay recovery
+/// (e.g., Hurdle-MoLN `w0` putting large mass in bin 0 `<= 0.5m` for a train
+/// already `+57m` late on a 17 min segment).
+///
+/// Leaves unanchored legs (`None`), canceled stops, and normal delays
+/// (`< 10m`) completely untouched. When active, shifts mass in bins strictly
+/// below `floor_min = max(0, d_obs - min(15m, 0.20 * run_min))` into the bin
+/// covering `floor_min`, conserving probability mass `= 1.0`, and recomputes
+/// `expected`, `p50..p95`, `cvar90`, `p_gt5`, and `p_gt15` consistently.
+fn apply_live_delay_anchor_guard(
+    fc: RecalibratedForecast,
+    live_delay_min: Option<f64>,
+    anchor_run_min: f64,
+    is_canceled_ris: bool,
+) -> RecalibratedForecast {
+    if is_canceled_ris {
+        return fc;
+    }
+    let Some(d_obs) = live_delay_min.filter(|v| v.is_finite()) else {
+        return fc;
+    };
+    if d_obs < LIVE_ANCHOR_MIN_DELAY_MIN {
+        return fc;
+    }
+    let run_min = if anchor_run_min.is_finite() {
+        anchor_run_min.max(0.0)
+    } else {
+        0.0
+    };
+    let max_recovery = (LIVE_ANCHOR_RECOVERY_FRAC * run_min).min(LIVE_ANCHOR_MAX_RECOVERY_MIN);
+    let floor_min = (d_obs - max_recovery).max(0.0);
+    let bin0_hi = DELAY_BIN_BOUNDS_MIN.first().map_or(0.5, |&(_, hi)| hi);
+    if floor_min <= bin0_hi {
+        return fc;
+    }
+    let floor_bin = DELAY_BIN_BOUNDS_MIN
+        .iter()
+        .position(|&(_, hi)| hi > floor_min)
+        .unwrap_or(NUM_DELAY_BINS - 1);
+    if floor_bin == 0 {
+        return fc;
+    }
+    let mut anchored = fc.pmf15;
+    let mut moved = 0.0f64;
+    for slot in anchored.iter_mut().take(floor_bin) {
+        let v = f64::from(*slot);
+        if v.is_finite() && v > 0.0 {
+            moved += v;
+        }
+        *slot = 0.0;
+    }
+    if moved <= 0.0 {
+        return fc;
+    }
+    if let Some(dst) = anchored.get_mut(floor_bin) {
+        let cur = if dst.is_finite() {
+            f64::from(*dst).max(0.0)
+        } else {
+            0.0
+        };
+        *dst = (cur + moved) as f32;
+    }
+    normalize_pmf15(&mut anchored);
+    let (p_gt5, p_gt15) = tail_probs_from_pmf15(&anchored);
+    let expected = pmf15_mean(&anchored).max(floor_min);
+    let p50 = pmf15_quantile(&anchored, 0.50).max(floor_min);
+    let p80 = pmf15_quantile(&anchored, 0.80).max(p50);
+    let p90 = pmf15_quantile(&anchored, 0.90).max(p80);
+    let p95 = pmf15_quantile(&anchored, 0.95).max(p90);
+    let cvar90 = pmf15_cvar90(&anchored).max(p95);
+    RecalibratedForecast {
+        expected,
+        p50,
+        p80,
+        p90,
+        p95,
+        cvar90,
+        p_cancel: fc.p_cancel,
+        pmf15: anchored,
         p_gt5,
         p_gt15,
     }
@@ -5682,6 +5825,14 @@ fn infer_snapshot_tiered(
                 }
             };
 
+            let guarded = apply_unanchored_prior_guard(
+                recal,
+                meta.has_ris_snapshot,
+                meta.has_obs_upstream,
+                meta.is_canceled_ris,
+                meta.is_long_distance,
+                meta.h_arr_min_raw,
+            );
             let RecalibratedForecast {
                 expected,
                 p50,
@@ -5693,13 +5844,11 @@ fn infer_snapshot_tiered(
                 pmf15,
                 p_gt5,
                 p_gt15,
-            } = apply_unanchored_prior_guard(
-                recal,
-                meta.has_ris_snapshot,
-                meta.has_obs_upstream,
+            } = apply_live_delay_anchor_guard(
+                guarded,
+                meta.live_delay_min,
+                meta.anchor_run_min,
                 meta.is_canceled_ris,
-                meta.is_long_distance,
-                meta.h_arr_min_raw,
             );
 
             let mut f_arr = [0.0f32; FactorVec::DIM];
@@ -8800,5 +8949,622 @@ mod tests {
         drop(state);
         audit_task.abort();
         let _ = audit_task.await;
+    }
+
+    #[test]
+    fn live_delay_anchor_guard_clamps_impossible_recovery_and_preserves_invariants() {
+        // 1. Collapsed ICE 10 (#186: live +57m on 17m segment, pmf[0]=0.546 -> exp=+1.4m).
+        let mut collapsed_pmf = [0.0f32; NUM_DELAY_BINS];
+        collapsed_pmf[0] = 0.546;
+        collapsed_pmf[1] = 0.150;
+        collapsed_pmf[2] = 0.100;
+        collapsed_pmf[3] = 0.080;
+        collapsed_pmf[4] = 0.050;
+        collapsed_pmf[5] = 0.040;
+        collapsed_pmf[6] = 0.020;
+        collapsed_pmf[7] = 0.010;
+        collapsed_pmf[8] = 0.004;
+        let collapsed = RecalibratedForecast {
+            expected: 4.3,
+            p50: 0.0,
+            p80: 2.5,
+            p90: 4.2,
+            p95: 6.1,
+            cvar90: 9.0,
+            p_cancel: 0.01,
+            pmf15: collapsed_pmf,
+            p_gt5: 0.074,
+            p_gt15: 0.004,
+        };
+        let out = apply_live_delay_anchor_guard(collapsed, Some(57.0), 17.0, false);
+        let floor = 57.0 - 0.20 * 17.0; // 53.6m (bin 11: [45, 60])
+        assert_eq!(out.pmf15[0], 0.0);
+        for (i, &(_, hi)) in DELAY_BIN_BOUNDS_MIN.iter().enumerate() {
+            if hi <= floor {
+                assert_eq!(out.pmf15[i], 0.0, "bin {i} (hi={hi}) must be zeroed");
+            }
+        }
+        let sum: f64 = out.pmf15.iter().map(|&v| f64::from(v)).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "pmf sum={sum}");
+        assert!(out.expected >= floor, "expected={} < {floor}", out.expected);
+        assert!(out.p50 >= floor && out.p50 <= out.p80 && out.p80 <= out.p90);
+        assert!(out.p90 <= out.p95 && out.p95 <= out.cvar90);
+        assert!((out.p_gt5 - 1.0).abs() < 1e-5);
+        assert!((out.p_gt15 - 1.0).abs() < 1e-5);
+        assert_eq!(out.p_cancel, collapsed.p_cancel);
+
+        // 2. Real bimodal live ICE 10 (pmf[0]=0.168, continuous lobe around 57m).
+        let bimodal_pmf: [f32; NUM_DELAY_BINS] = [
+            0.16837397,
+            0.0003476675,
+            0.000564694,
+            0.0006372767,
+            0.0011577095,
+            0.0020646628,
+            0.004788075,
+            0.014778996,
+            0.025889339,
+            0.08957908,
+            0.19804566,
+            0.18961522,
+            0.21078378,
+            0.07137364,
+            0.022000208,
+        ];
+        let bimodal = RecalibratedForecast {
+            expected: 46.5,
+            p50: 47.0,
+            p80: 70.0,
+            p90: 85.0,
+            p95: 98.0,
+            cvar90: 105.0,
+            p_cancel: 0.02,
+            pmf15: bimodal_pmf,
+            p_gt5: 0.829,
+            p_gt15: 0.807,
+        };
+        let bi_out = apply_live_delay_anchor_guard(bimodal, Some(57.0), 17.0, false);
+        assert_eq!(bi_out.pmf15[0], 0.0);
+        let bi_sum: f64 = bi_out.pmf15.iter().map(|&v| f64::from(v)).sum();
+        assert!((bi_sum - 1.0).abs() < 1e-5);
+        assert!(bi_out.expected >= floor && bi_out.expected < 75.0);
+        assert!(bi_out.p50 <= bi_out.p80 && bi_out.p80 <= bi_out.p90);
+        assert!(bi_out.p90 <= bi_out.p95 && bi_out.p95 <= bi_out.cvar90);
+
+        // 3. Long hop caps max recovery at 15.0m (57 - 15 = 42.0m -> bin 10: [30, 45]).
+        let long_out = apply_live_delay_anchor_guard(bimodal, Some(57.0), 180.0, false);
+        assert_eq!(long_out.pmf15[0], 0.0);
+        assert_eq!(long_out.pmf15[9], 0.0);
+        assert!(long_out.pmf15[10] > 0.0);
+        assert!(long_out.expected >= 42.0);
+
+        // 4. Untouched cases: None, normal delay < 10m, canceled stop, and floor == 0.
+        assert_eq!(
+            apply_live_delay_anchor_guard(collapsed, None, 17.0, false),
+            collapsed
+        );
+        assert_eq!(
+            apply_live_delay_anchor_guard(collapsed, Some(9.9), 17.0, false),
+            collapsed
+        );
+        assert_eq!(
+            apply_live_delay_anchor_guard(collapsed, Some(57.0), 17.0, true),
+            collapsed
+        );
+        assert_eq!(
+            apply_live_delay_anchor_guard(collapsed, Some(10.0), 60.0, false),
+            collapsed
+        );
+
+        // 5. Extreme delay > 180m places all mass in the top bin with exact conservation.
+        let ext = apply_live_delay_anchor_guard(collapsed, Some(200.0), 30.0, false);
+        assert_eq!(ext.pmf15[NUM_DELAY_BINS - 1], 1.0);
+        assert!(ext.expected >= 194.0);
+        assert!(ext.p50 <= ext.p80 && ext.p80 <= ext.p90);
+        assert!(ext.p90 <= ext.p95 && ext.p95 <= ext.cvar90);
+    }
+
+    #[test]
+    fn materialize_batch_live_anchor_uses_upstream_run_min() {
+        let now = 1_798_000_000i64;
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ab".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s0 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08111:1").unwrap(),
+                name: "Oberhausen Hbf".into(),
+                lat: 51.475,
+                lon: 6.852,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08111:2").unwrap(),
+                name: "Düsseldorf Hbf".into(),
+                lat: 51.220,
+                lon: 6.794,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08111:3").unwrap(),
+                name: "Köln Hbf".into(),
+                lat: 50.943,
+                lon: 6.958,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ICE10").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB Fernverkehr".into()),
+                operator_uid: None,
+                short_name: "ICE 10".into(),
+                long_name: "ICE 10".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("ice10_trip").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
+            short_name: "ICE 10".into(),
+            headsign: "Köln Hbf".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s0,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now - 65 * 60),
+                        dep: SchedEpoch::from_utc(now - 62 * 60),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now - 45 * 60), // 17m after s0 dep
+                        dep: SchedEpoch::from_utc(now - 42 * 60),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 10 * 60), // 72m after s0 dep
+                        dep: SchedEpoch::from_utc(now + 12 * 60),
+                        seq: 3,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let tidx = TripIdx(0);
+        let mut overlay = RtOverlay::empty();
+        overlay.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(59 * 60),
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: Some(59 * 60),
+                        dep_delay_sec: Some(59 * 60),
+                        state: RealtimeState::Delayed(59 * 60),
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: Some(57 * 60),
+                        dep_delay_sec: Some(57 * 60),
+                        state: RealtimeState::Delayed(57 * 60),
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: Some(55 * 60),
+                        dep_delay_sec: Some(55 * 60),
+                        state: RealtimeState::Delayed(55 * 60),
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                ],
+                update_ts: Some(EpochSec::new(now)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut spec = tiny_spec();
+        spec.n_num_features = 2;
+        spec.n_mask_features = 1;
+        let json = r#"{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{"num_cols":["d_ris","has_ris_snapshot"],"mask_cols":["d_ris"],"mean":[0.0,0.0],"std":[1.0,1.0],"impute_vals":[0.0,0.0],"x_mask_missing_is_one":false}}"#;
+        let scaler = EmbeddedScaler::from_manifest_json(json.as_bytes(), &spec)
+            .unwrap()
+            .unwrap();
+        let batches = build_input_batches_tiered(
+            &tt,
+            &overlay,
+            &spec,
+            Some(&scaler),
+            EpochSec::new(now),
+            InferWindow::near(EpochSec::new(now), 6 * 3600),
+            48,
+            1000,
+            1,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(batches.len(), 1);
+        let meta = &batches[0].node_meta;
+        assert_eq!(meta.len(), 3);
+        assert_eq!(meta[1].live_delay_min, Some(57.0));
+        assert!((meta[1].anchor_run_min - 17.0).abs() < 1e-6);
+        assert!(meta[1].has_ris_snapshot);
+        assert_eq!(meta[2].live_delay_min, Some(55.0));
+        // Elapsed stop s1 has eff_dep = now - 42m + 57m = now + 15m > now, so last_obs_pos is s0!
+        assert!((meta[2].anchor_run_min - 72.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn track_only_no_data_trip_triggers_unanchored_prior_guard() {
+        let now = 1_798_000_000i64;
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "cd".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s0 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08222:1").unwrap(),
+                name: "Mannheim Hbf".into(),
+                lat: 49.479,
+                lon: 8.469,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08111:1").unwrap(),
+                name: "Stuttgart Hbf".into(),
+                lat: 48.784,
+                lon: 9.182,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ICE22").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB Fernverkehr".into()),
+                operator_uid: None,
+                short_name: "ICE 22".into(),
+                long_name: "ICE 22".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("13bw8_nodata").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "ICE 22".into(),
+            headsign: "Stuttgart Hbf".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s0,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 600 * 60),
+                        dep: SchedEpoch::from_utc(now + 602 * 60),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 640 * 60),
+                        dep: SchedEpoch::from_utc(now + 642 * 60),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("trkchg_only").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "ICE 22".into(),
+            headsign: "Stuttgart Hbf".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s0,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 660 * 60),
+                        dep: SchedEpoch::from_utc(now + 662 * 60),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 700 * 60),
+                        dep: SchedEpoch::from_utc(now + 702 * 60),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("real_obs_later").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "ICE 22".into(),
+            headsign: "Stuttgart Hbf".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s0,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 720 * 60),
+                        dep: SchedEpoch::from_utc(now + 722 * 60),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 760 * 60),
+                        dep: SchedEpoch::from_utc(now + 762 * 60),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let t_nodata = (0..tt.n_trips())
+            .map(|i| TripIdx(i as u32))
+            .find(|&t| tt.trip(t).unwrap().gtfs_id.as_str() == "13bw8_nodata")
+            .unwrap();
+        let t_trkchg = (0..tt.n_trips())
+            .map(|i| TripIdx(i as u32))
+            .find(|&t| tt.trip(t).unwrap().gtfs_id.as_str() == "trkchg_only")
+            .unwrap();
+        let t_obs = (0..tt.n_trips())
+            .map(|i| TripIdx(i as u32))
+            .find(|&t| tt.trip(t).unwrap().gtfs_id.as_str() == "real_obs_later")
+            .unwrap();
+        let mut overlay = RtOverlay::empty();
+        // Track-only NoData update (mirrors ICE 22 13bw8 with dep_trk="5", rt_state="no_data").
+        overlay.set_trip(
+            t_nodata,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::NoData,
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::NoData,
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(now)),
+                track_overrides: vec![(0, "5".to_string())],
+            },
+        );
+        // TrackChanged-only update with zero delay observations.
+        overlay.set_trip(
+            t_trkchg,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::TrackChanged,
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::TrackChanged,
+                        track_changed: true,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(now)),
+                track_overrides: vec![(0, "7".to_string())],
+            },
+        );
+        // Delay observation only at stop 1 (stop 0 is NoData).
+        overlay.set_trip(
+            t_obs,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Scheduled,
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt {
+                        arr_delay_sec: Some(0),
+                        dep_delay_sec: Some(0),
+                        state: RealtimeState::Scheduled,
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                ],
+                update_ts: Some(EpochSec::new(now)),
+                track_overrides: vec![(0, "4".to_string())],
+            },
+        );
+
+        let mut spec = tiny_spec();
+        spec.n_num_features = 2;
+        spec.n_mask_features = 1;
+        let json = r#"{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{"num_cols":["d_ris","has_ris_snapshot"],"mask_cols":["d_ris"],"mean":[0.0,0.0],"std":[1.0,1.0],"impute_vals":[0.0,0.0],"x_mask_missing_is_one":false}}"#;
+        let scaler = EmbeddedScaler::from_manifest_json(json.as_bytes(), &spec)
+            .unwrap()
+            .unwrap();
+        let batches = build_input_batches_tiered(
+            &tt,
+            &overlay,
+            &spec,
+            Some(&scaler),
+            EpochSec::new(now),
+            InferWindow::far(EpochSec::new(now), 6 * 3600, 36 * 3600),
+            48,
+            1000,
+            1,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(batches.len(), 1);
+        let owned = &batches[0];
+        let meta_for = |tid: &str, pos: usize| {
+            owned
+                .node_meta
+                .iter()
+                .find(|m| m.gtfs_trip_id == tid && m.pos == pos)
+                .unwrap()
+        };
+
+        let nd0 = meta_for("13bw8_nodata", 0);
+        let nd1 = meta_for("13bw8_nodata", 1);
+        assert!(!nd0.has_ris_snapshot);
+        assert!(!nd1.has_ris_snapshot);
+        assert!(!nd1.has_obs_upstream);
+        assert!(nd1.is_long_distance);
+        // Feature column 1 ("has_ris_snapshot") must be 0.0 for track-only NoData trip.
+        let nd0_idx = owned
+            .node_meta
+            .iter()
+            .position(|m| m.gtfs_trip_id == "13bw8_nodata" && m.pos == 0)
+            .unwrap();
+        assert_eq!(owned.x_num[nd0_idx * 2 + 1], 0.0);
+
+        let tc1 = meta_for("trkchg_only", 1);
+        assert!(!tc1.has_ris_snapshot);
+
+        // Collapsed forecast (exp=1.09m, p>15=0.41%) must now be lifted to FV prior.
+        let mut collapsed_pmf = [0.0f32; NUM_DELAY_BINS];
+        collapsed_pmf[0] = 0.70;
+        collapsed_pmf[1] = 0.19;
+        collapsed_pmf[2] = 0.0659;
+        collapsed_pmf[5] = 0.04;
+        collapsed_pmf[8] = 0.0041;
+        let collapsed = RecalibratedForecast {
+            expected: 1.09,
+            p50: 0.0,
+            p80: 1.5,
+            p90: 2.5,
+            p95: 4.5,
+            cvar90: 6.0,
+            p_cancel: 0.02,
+            pmf15: collapsed_pmf,
+            p_gt5: 0.0441,
+            p_gt15: 0.0041,
+        };
+        let guarded = apply_unanchored_prior_guard(
+            collapsed,
+            nd1.has_ris_snapshot,
+            nd1.has_obs_upstream,
+            nd1.is_canceled_ris,
+            nd1.is_long_distance,
+            nd1.h_arr_min_raw,
+        );
+        let (_, fv_gt15) = tail_probs_from_pmf15(&FV_UNANCHORED_PMF15);
+        assert!((guarded.expected - pmf15_mean(&FV_UNANCHORED_PMF15)).abs() < 0.05);
+        assert!((guarded.p_gt15 - fv_gt15).abs() < 1e-4);
+
+        // Trip with actual delay obs only at stop 1: stop 0 stays unanchored, stop 1 is anchored.
+        let obs0 = meta_for("real_obs_later", 0);
+        let obs1 = meta_for("real_obs_later", 1);
+        assert!(!obs0.has_ris_snapshot);
+        assert!(obs1.has_ris_snapshot);
+        let obs1_guarded = apply_unanchored_prior_guard(
+            collapsed,
+            obs1.has_ris_snapshot,
+            obs1.has_obs_upstream,
+            obs1.is_canceled_ris,
+            obs1.is_long_distance,
+            obs1.h_arr_min_raw,
+        );
+        assert_eq!(obs1_guarded, collapsed);
     }
 }
