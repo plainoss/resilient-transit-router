@@ -2631,6 +2631,10 @@ fn run_inference_worker(
         }
     }
 
+    if params.far_enabled() {
+        state.world.set_far_tier_ready(false);
+    }
+
     while let Some(mut ran_gen) = signal.wait_for_work() {
         loop {
             if signal.shutdown.load(Ordering::SeqCst) {
@@ -2856,6 +2860,7 @@ fn run_inference_worker(
                             Ok(Some((far_source, stats, _))) => {
                                 let absorbed = forecast_retention.absorb(&far_source, now);
                                 last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
+                                state.world.set_far_tier_ready(true);
                                 tracing::info!(
                                     role = "champion",
                                     tier = "far",
@@ -2870,6 +2875,7 @@ fn run_inference_worker(
                             }
                             Ok(None) => {
                                 last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
+                                state.world.set_far_tier_ready(true);
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -2880,6 +2886,7 @@ fn run_inference_worker(
                                 );
                                 // Back off one interval instead of retrying every cycle.
                                 last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
+                                state.world.set_far_tier_ready(true);
                             }
                         }
                     }
