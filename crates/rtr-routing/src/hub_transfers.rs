@@ -1,5 +1,6 @@
 //! Normalized hub transfer walk rules (`data/transfer_times.json`) compiled
-//! against a [`Timetable`]'s cluster table for O(1) routing and API lookups.
+//! against a [`Timetable`]'s cluster table for zero-allocation O(1) routing
+//! and API lookups.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -30,18 +31,35 @@ impl HubTransferRule {
     pub fn resolve(&self, from_zone: &str, to_zone: &str) -> (u32, u32) {
         let fz = from_zone.trim().to_ascii_lowercase();
         let tz = to_zone.trim().to_ascii_lowercase();
+        self.resolve_norm(&fz, &tz)
+    }
+
+    fn resolve_norm(&self, fz: &str, tz: &str) -> (u32, u32) {
         if fz == tz {
-            if let Some(&pair) = self.zone_same_sec.get(&fz) {
+            if let Some(&pair) = self.zone_same_sec.get(fz) {
                 return pair;
             }
             return (self.same_zone_sec, self.same_zone_floor_sec);
         }
-        for zp in &self.zone_pairs {
-            let pf = zp.from_zone.trim().to_ascii_lowercase();
-            let pt = zp.to_zone.trim().to_ascii_lowercase();
-            if (pf == fz && pt == tz) || (pf == tz && pt == fz) {
-                return (zp.walk_sec, zp.floor_sec);
-            }
+        let lookup_pair = |a: &str, b: &str| -> Option<(u32, u32)> {
+            self.zone_pairs.iter().find_map(|zp| {
+                let pf = zp.from_zone.trim().to_ascii_lowercase();
+                let pt = zp.to_zone.trim().to_ascii_lowercase();
+                ((pf == a && pt == b) || (pf == b && pt == a))
+                    .then_some((zp.walk_sec, zp.floor_sec))
+            })
+        };
+        if let Some(pair) = lookup_pair(fz, tz) {
+            return pair;
+        }
+        // Fallback for hubs like Berlin Hbf that define `oben <-> tief` without
+        // an explicit `main` alias: treat `main` as `oben` when only `oben`/`tief` exist.
+        let mf = if fz == "main" { "oben" } else { fz };
+        let mt = if tz == "main" { "oben" } else { tz };
+        if (mf != fz || mt != tz)
+            && let Some(pair) = lookup_pair(mf, mt)
+        {
+            return pair;
         }
         (self.same_zone_sec, self.same_zone_floor_sec)
     }
@@ -94,38 +112,90 @@ impl HubTransferRules {
         self.hubs.values().map(HubTransferRule::min_walk_sec).min()
     }
 
-    /// Compiles hub rules against a concrete [`Timetable`]'s cluster names.
+    /// Compiles hub rules against a concrete [`Timetable`]'s cluster names
+    /// into integer-keyed zone tables so hot-path routing lookups never allocate
+    /// or lowercase strings.
     pub fn compile_for(&self, tt: &Timetable) -> CompiledHubTransfers {
-        let mut by_cluster: HashMap<u32, HubTransferRule> = HashMap::new();
+        let mut by_cluster: HashMap<u32, CompiledClusterRule> = HashMap::new();
+        let mut stop_zone: HashMap<u32, u8> = HashMap::new();
         let mut min_walk_sec: Option<u32> = None;
+
         for (ci, cl) in tt.clusters().iter().enumerate() {
-            if let Some(rule) = self.get(&cl.name) {
-                let rw = rule.min_walk_sec();
-                min_walk_sec = Some(min_walk_sec.map_or(rw, |cur| cur.min(rw)));
-                by_cluster.insert(ci as u32, rule.clone());
-            } else {
-                // Also match against the cluster anchor stop name in case cluster
-                // naming differs from the primary station label.
-                if let Some(anchor) = tt.stop(cl.anchor)
-                    && let Some(rule) = self.get(&anchor.name)
-                {
-                    let rw = rule.min_walk_sec();
-                    min_walk_sec = Some(min_walk_sec.map_or(rw, |cur| cur.min(rw)));
-                    by_cluster.insert(ci as u32, rule.clone());
+            let matched = self
+                .get(&cl.name)
+                .or_else(|| tt.stop(cl.anchor).and_then(|anchor| self.get(&anchor.name)));
+            let Some(rule) = matched else {
+                continue;
+            };
+            let rw = rule.min_walk_sec();
+            min_walk_sec = Some(min_walk_sec.map_or(rw, |cur| cur.min(rw)));
+
+            // Assign compact integer zone ids per matched cluster (usually 1..4 zones).
+            let mut zone_names: Vec<String> = Vec::new();
+            let mut intern = |z: &str| -> u8 {
+                let low = z.trim().to_ascii_lowercase();
+                if let Some(idx) = zone_names.iter().position(|n| n == &low) {
+                    idx as u8
+                } else {
+                    let idx = zone_names.len().min(u8::MAX as usize) as u8;
+                    if zone_names.len() < u8::MAX as usize {
+                        zone_names.push(low);
+                    }
+                    idx
+                }
+            };
+            for &member in &cl.members {
+                if let Some(st) = tt.stop(member) {
+                    let z = detect_station_zone_with_platform(
+                        &st.name,
+                        st.level,
+                        st.platform_code.as_deref(),
+                    );
+                    let zid = intern(z);
+                    stop_zone.insert(member.0, zid);
                 }
             }
+            let n_zones = zone_names.len();
+            let mut matrix =
+                vec![(rule.same_zone_sec, rule.same_zone_floor_sec); n_zones * n_zones];
+            for (fi, fz) in zone_names.iter().enumerate() {
+                for (ti, tz) in zone_names.iter().enumerate() {
+                    if let Some(slot) = matrix.get_mut(fi * n_zones + ti) {
+                        *slot = rule.resolve_norm(fz, tz);
+                    }
+                }
+            }
+            by_cluster.insert(
+                ci as u32,
+                CompiledClusterRule {
+                    fallback: (rule.same_zone_sec, rule.same_zone_floor_sec),
+                    n_zones,
+                    matrix,
+                    raw: rule.clone(),
+                },
+            );
         }
         CompiledHubTransfers {
             by_cluster,
+            stop_zone,
             min_walk_sec,
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompiledClusterRule {
+    fallback: (u32, u32),
+    n_zones: usize,
+    matrix: Vec<(u32, u32)>,
+    raw: HubTransferRule,
+}
+
 /// Precompiled per-`ClusterIdx` hub transfer overrides for zero-allocation routing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompiledHubTransfers {
-    by_cluster: HashMap<u32, HubTransferRule>,
+    by_cluster: HashMap<u32, CompiledClusterRule>,
+    stop_zone: HashMap<u32, u8>,
     min_walk_sec: Option<u32>,
 }
 
@@ -143,7 +213,8 @@ impl CompiledHubTransfers {
     }
 
     /// Resolves `(walk_sec, floor_sec)` if `from_stop` and `to_stop` belong to
-    /// the same cluster matching a configured hub rule.
+    /// the same cluster matching a configured hub rule (zero heap allocations).
+    #[inline]
     pub fn resolve_same_cluster(
         &self,
         tt: &Timetable,
@@ -159,11 +230,14 @@ impl CompiledHubTransfers {
             return None;
         }
         let rule = self.by_cluster.get(&fc.0)?;
-        let fs = tt.stop(from_stop)?;
-        let ts = tt.stop(to_stop)?;
-        let fz = detect_station_zone(&fs.name, fs.level);
-        let tz = detect_station_zone(&ts.name, ts.level);
-        Some(rule.resolve(fz, tz))
+        if let (Some(&fz), Some(&tz)) = (
+            self.stop_zone.get(&from_stop.0),
+            self.stop_zone.get(&to_stop.0),
+        ) {
+            let idx = (fz as usize) * rule.n_zones + (tz as usize);
+            return Some(rule.matrix.get(idx).copied().unwrap_or(rule.fallback));
+        }
+        Some(rule.fallback)
     }
 
     /// Resolves `(walk_sec, floor_sec)` for a transfer by cluster id and zone labels.
@@ -174,7 +248,7 @@ impl CompiledHubTransfers {
         to_zone: &str,
     ) -> Option<(u32, u32)> {
         let rule = self.by_cluster.get(&cluster.0)?;
-        Some(rule.resolve(from_zone, to_zone))
+        Some(rule.raw.resolve(from_zone, to_zone))
     }
 }
 
@@ -220,31 +294,77 @@ pub fn normalize_hub_name(raw: &str) -> String {
     tokens.join(" ")
 }
 
-/// Detects the station transfer zone matching `data/transfer_times.json` zone keys.
-pub fn detect_station_zone(stop_name: &str, level: LevelTag) -> &'static str {
+fn has_word(lower: &str, needle: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == needle)
+}
+
+fn parse_track_number(platform_code: Option<&str>) -> Option<u32> {
+    let raw = platform_code?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let digits: String = raw
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+/// Detects the station transfer zone matching `data/transfer_times.json` zone keys
+/// (including level tags, word-bounded level qualifiers, and platform-range wings).
+pub fn detect_station_zone_with_platform(
+    stop_name: &str,
+    level: LevelTag,
+    platform_code: Option<&str>,
+) -> &'static str {
     let lower = stop_name.to_ascii_lowercase();
-    if lower.contains("albtalbahnhof") {
+    if has_word(&lower, "albtalbahnhof") {
         return "Albtalbahnhof";
     }
-    if lower.contains("vorplatz") {
+    if has_word(&lower, "vorplatz") {
         return "Vorplatz";
     }
     if lower.contains("s-bahn") || lower.contains("s bahn") {
         return "S-Bahn";
     }
+    if let Some(trk) = parse_track_number(platform_code) {
+        if lower.contains("münchen") || lower.contains("muenchen") {
+            if (5..=10).contains(&trk) {
+                return "Gl.5-10";
+            }
+            if (27..=36).contains(&trk) {
+                return "Gl.27-36";
+            }
+        }
+        if lower.contains("deutz") && (11..=12).contains(&trk) {
+            return "Gl.11-12";
+        }
+    }
     match level {
         LevelTag::Tief => "tief",
         LevelTag::Oben => "oben",
         _ => {
-            if lower.contains("tief") {
+            if has_word(&lower, "tief") {
                 "tief"
-            } else if lower.contains("oben") {
+            } else if has_word(&lower, "oben") {
                 "oben"
             } else {
                 "main"
             }
         }
     }
+}
+
+/// Convenience wrapper without platform code.
+pub fn detect_station_zone(stop_name: &str, level: LevelTag) -> &'static str {
+    detect_station_zone_with_platform(stop_name, level, None)
 }
 
 #[cfg(test)]
@@ -277,10 +397,43 @@ mod tests {
             normalize_hub_name("Frankfurt am Main Flughafen Fernbahnhof"),
             normalize_hub_name("Frankfurt (Main) Flughafen Fernbahnhof")
         );
+        // Must not falsely collapse distinct suburban stations onto Hbf.
+        assert_ne!(
+            normalize_hub_name("Mannheim-Friedrichsfeld"),
+            normalize_hub_name("Mannheim Hbf")
+        );
+        assert_ne!(
+            normalize_hub_name("Stuttgart"),
+            normalize_hub_name("Stuttgart Hauptbahnhof")
+        );
     }
 
     #[test]
-    fn hub_rule_resolves_zone_pairs_and_same_zone() {
+    fn detect_zone_handles_word_boundaries_and_platform_ranges() {
+        assert_eq!(
+            detect_station_zone("Stuttgart Tiefgarage", LevelTag::Surface),
+            "main"
+        );
+        assert_eq!(
+            detect_station_zone("Stuttgart Hauptbahnhof (tief)", LevelTag::Surface),
+            "tief"
+        );
+        assert_eq!(
+            detect_station_zone_with_platform("München Hbf", LevelTag::Surface, Some("7")),
+            "Gl.5-10"
+        );
+        assert_eq!(
+            detect_station_zone_with_platform("München Hbf", LevelTag::Surface, Some("31")),
+            "Gl.27-36"
+        );
+        assert_eq!(
+            detect_station_zone_with_platform("Köln Messe/Deutz", LevelTag::Surface, Some("11")),
+            "Gl.11-12"
+        );
+    }
+
+    #[test]
+    fn hub_rule_resolves_zone_pairs_and_berlin_main_oben_alias() {
         let rule = HubTransferRule {
             same_zone_sec: 420,
             same_zone_floor_sec: 240,
@@ -296,5 +449,19 @@ mod tests {
         assert_eq!(rule.resolve("tief", "tief"), (180, 120));
         assert_eq!(rule.resolve("main", "tief"), (720, 420));
         assert_eq!(rule.resolve("tief", "main"), (720, 420));
+
+        let berlin = HubTransferRule {
+            same_zone_sec: 360,
+            same_zone_floor_sec: 180,
+            zone_same_sec: BTreeMap::new(),
+            zone_pairs: vec![HubZonePairRule {
+                from_zone: "oben".to_string(),
+                to_zone: "tief".to_string(),
+                walk_sec: 540,
+                floor_sec: 300,
+            }],
+        };
+        assert_eq!(berlin.resolve("main", "tief"), (540, 300));
+        assert_eq!(berlin.resolve("tief", "main"), (540, 300));
     }
 }

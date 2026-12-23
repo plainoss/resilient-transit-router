@@ -406,7 +406,10 @@ fn clean_platform_label(raw: Option<&str>) -> Option<String> {
     }
     // DELFI occasionally emits raw IFOPT identifiers (e.g. "de:07334:35001:4:2")
     // in platform_code; suppress them so the UI never displays "Gl. de:...".
-    if s.starts_with("de:") && s.matches(':').count() >= 2 {
+    if s.len() >= 3
+        && s.get(0..3).is_some_and(|p| p.eq_ignore_ascii_case("de:"))
+        && s.matches(':').count() >= 2
+    {
         return None;
     }
     Some(s.to_string())
@@ -680,12 +683,8 @@ pub async fn trip(
         let expected_delay_min = fc_exp.or(live_delay_min);
 
         let pos_u32 = u32::try_from(pos).unwrap_or(u32::MAX);
-        let track = clean_platform_label(
-            snapshot
-                .overlay
-                .live_track_at(trip_idx, pos_u32)
-                .or(stop.platform_code.as_deref()),
-        );
+        let track = clean_platform_label(snapshot.overlay.live_track_at(trip_idx, pos_u32))
+            .or_else(|| clean_platform_label(stop.platform_code.as_deref()));
         let segment = if pos < seg_start {
             "upstream"
         } else if pos > seg_end {
@@ -1172,9 +1171,17 @@ fn pmf_prob_in_range(pmf15: &[f32], min_d_min: i64, max_d_min: i64) -> f64 {
         let p = f64::from(raw_p) / total;
         let hi = i64::from(upper_i32);
         let frac = if i == 0 {
-            if min_d_min <= 0 { 1.0 } else { 0.0 }
+            if min_d_min <= 0 && max_d_min >= 0 {
+                1.0
+            } else {
+                0.0
+            }
         } else if i + 1 == DELAY_BIN_UPPER.len() {
-            if max_d_min >= 131 { 1.0 } else { 0.0 }
+            if min_d_min <= 131 && max_d_min >= 131 {
+                1.0
+            } else {
+                0.0
+            }
         } else {
             let prev_hi = DELAY_BIN_UPPER.get(i - 1).copied().map_or(0, i64::from);
             let lo = prev_hi + 1;
@@ -1208,7 +1215,7 @@ fn lookup_leg_tracks_and_upstream(
         if st.seq == board_seq && board_pos.is_none() {
             board_pos = Some(pos);
         }
-        if st.seq == alight_seq {
+        if st.seq == alight_seq && board_pos.is_some_and(|bp| pos > bp) {
             alight_pos = Some(pos);
         }
     }
@@ -1217,11 +1224,8 @@ fn lookup_leg_tracks_and_upstream(
         let stop_idx = *stops.get(pos)?;
         let stop = tt.stop(stop_idx)?;
         let pos_u32 = u32::try_from(pos).ok()?;
-        clean_platform_label(
-            overlay
-                .live_track_at(trip_idx, pos_u32)
-                .or(stop.platform_code.as_deref()),
-        )
+        clean_platform_label(overlay.live_track_at(trip_idx, pos_u32))
+            .or_else(|| clean_platform_label(stop.platform_code.as_deref()))
     };
     let dep_track = track_at(board_pos);
     let arr_track = track_at(alight_pos);
@@ -1373,7 +1377,7 @@ fn build_transfer_fallbacks(
         let al_eff_dep_min =
             (al.rt_dep.map_or(al.sched_dep.get(), RtEpoch::get) - day_anchor) as f64 / 60.0;
         let max_trigger_delay_min = if is_last {
-            999
+            999.max(cursor_min)
         } else {
             let reach = (al_eff_dep_min.floor() as i64) - min_transfer_min - prev_sched_arr_min;
             reach.max(cursor_min)
@@ -1577,13 +1581,23 @@ fn build_itinerary_views(
                 } else {
                     next.transfer_walk_before_sec
                 };
-                let min_transfer_min = (f64::from(raw_walk_sec) / 60.0).round() as i64;
-                let floor_walk_min = hub_transfers.and_then(|ht| {
-                    let fs = tt.stop_idx_str(&prev.to_stop)?;
-                    let ts = tt.stop_idx_str(&next.from_stop)?;
-                    let (_, floor_sec) = ht.resolve_same_cluster(tt, fs, ts)?;
-                    Some((f64::from(floor_sec) / 60.0).round() as i64)
-                });
+                let default_walk_min = (f64::from(raw_walk_sec) / 60.0).round() as i64;
+                let scaled_walk_sec = if next.is_stay_seated_from_prev || raw_walk_sec == 0 {
+                    0
+                } else {
+                    rtr_routing::scale_intermediate_transfer_sec(raw_walk_sec, route.walk_pace, 1.0)
+                };
+                let min_transfer_min = (f64::from(scaled_walk_sec) / 60.0).round() as i64;
+                let floor_walk_min = if next.is_stay_seated_from_prev {
+                    None
+                } else {
+                    hub_transfers.and_then(|ht| {
+                        let fs = tt.stop_idx_str(&prev.to_stop)?;
+                        let ts = tt.stop_idx_str(&next.from_stop)?;
+                        let (_, floor_sec) = ht.resolve_same_cluster(tt, fs, ts)?;
+                        Some((f64::from(floor_sec) / 60.0).round() as i64)
+                    })
+                };
                 let max_catch_delay_min = (effective_buffer_min.unwrap_or(scheduled_buffer_min)
                     - min_transfer_min)
                     .max(0);
@@ -1631,7 +1645,7 @@ fn build_itinerary_views(
                     scheduled_buffer_min,
                     effective_buffer_min,
                     min_transfer_min,
-                    default_walk_min: min_transfer_min,
+                    default_walk_min,
                     floor_walk_min,
                     max_catch_delay_min,
                     catch_prob,
@@ -2231,15 +2245,21 @@ mod tests {
         assert_eq!(clean_platform_label(Some("4")), Some("4".to_string()));
         assert_eq!(clean_platform_label(Some("  ")), None);
         assert_eq!(clean_platform_label(Some("de:07334:35001:4:2")), None);
+        assert_eq!(clean_platform_label(Some("DE:07334:35001:4:2")), None);
         assert_eq!(clean_platform_label(None), None);
 
         let mut pmf = [0.0f32; 15];
         pmf[0] = 0.25; // <=0m
-        pmf[3] = 0.50; // 3-4m
+        pmf[3] = 0.35; // 3-4m
         pmf[6] = 0.25; // 10-13m
+        pmf[14] = 0.15; // >130m
+        assert!((pmf_prob_in_range(&pmf, -10, -5)).abs() < 1e-6);
         assert!((pmf_prob_in_range(&pmf, 0, 0) - 0.25).abs() < 1e-6);
-        assert!((pmf_prob_in_range(&pmf, 3, 4) - 0.50).abs() < 1e-6);
-        assert!((pmf_prob_in_range(&pmf, 10, 999) - 0.25).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 3, 4) - 0.35).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 10, 999) - 0.40).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 141, 200)).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 201, 999)).abs() < 1e-6);
+        assert!((pmf_prob_in_range(&pmf, 10, 140) - 0.40).abs() < 1e-6);
         assert!((pmf_prob_in_range(&pmf, 0, 999) - 1.0).abs() < 1e-6);
     }
 }

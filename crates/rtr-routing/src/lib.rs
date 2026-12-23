@@ -35,7 +35,7 @@ pub use forecast::{
 };
 pub use hub_transfers::{
     CompiledHubTransfers, HubTransferRule, HubTransferRules, HubZonePairRule, detect_station_zone,
-    normalize_hub_name,
+    detect_station_zone_with_platform, normalize_hub_name,
 };
 pub use meat::{
     ItineraryMetrics, LegSummary, ResilientItinerary, RouteResponse, RoutingConfig,

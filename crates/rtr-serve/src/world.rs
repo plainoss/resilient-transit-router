@@ -330,12 +330,13 @@ impl World {
     }
 
     pub fn set_transfer_times(&self, config: TransferTimesConfig) {
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // odd: swap in flight
         let hubs = config.hub_count() as u64;
         let rules = config.to_hub_transfer_rules();
-        if let Some(tt) = self.timetable.load_full() {
-            let compiled = Arc::new(rules.compile_for(&tt));
-            self.hub_transfers.store(Some(compiled));
-        }
         *self
             .observability
             .transfer_times
@@ -344,6 +345,12 @@ impl World {
         self.observability
             .transfer_times_loaded_hubs
             .store(hubs, Ordering::Release);
+        let compiled = self
+            .timetable
+            .load_full()
+            .map(|tt| Arc::new(rules.compile_for(&tt)));
+        self.hub_transfers.store(compiled);
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // even: stable
     }
 
     pub fn transfer_times(&self) -> Option<Arc<TransferTimesConfig>> {
