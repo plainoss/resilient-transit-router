@@ -431,12 +431,14 @@ impl ArchiveCodec for ParquetCodec {
                     "rtr_archive_decode_{}_{nonce}.parquet",
                     std::process::id()
                 ));
-                match fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate)
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true).write(true).create_new(true);
+                #[cfg(unix)]
                 {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&candidate) {
                     Ok(f) => break (candidate, f),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
                         attempt += 1;
@@ -445,7 +447,10 @@ impl ArchiveCodec for ParquetCodec {
                 }
             }
         };
-        let _guard = TempParquetGuard(tmp_path);
+        let _guard = TempParquetGuard(tmp_path.clone());
+        // Unlink immediately on Unix so even SIGKILL cannot leak the ephemeral file.
+        #[cfg(unix)]
+        let _ = fs::remove_file(&tmp_path);
         tmp_file.write_all(bytes)?;
         tmp_file.flush()?;
         use std::io::Seek;
@@ -988,5 +993,65 @@ mod tests {
         assert_eq!(ParquetCodec::arrow_schema().fields().len(), 18);
         let decoded = codec.decode(&bytes).unwrap();
         assert_eq!(decoded, recs);
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn parquet_codec_decodes_legacy_17_col_without_source_id() {
+        use std::sync::Arc;
+
+        use arrow_array::{
+            ArrayRef, BooleanArray, Int8Array, Int32Array, Int64Array, RecordBatch, StringArray,
+        };
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        let fields: Vec<Field> = SILVER_SCHEMA
+            .iter()
+            .map(|f| {
+                let dt = match f.dtype {
+                    rtr_core::FieldDtype::I32 => DataType::Int32,
+                    rtr_core::FieldDtype::I64 => DataType::Int64,
+                    rtr_core::FieldDtype::I8 => DataType::Int8,
+                    rtr_core::FieldDtype::Bool => DataType::Boolean,
+                    rtr_core::FieldDtype::Utf8 => DataType::Utf8,
+                    rtr_core::FieldDtype::F32 => DataType::Float32,
+                    rtr_core::FieldDtype::F16 => DataType::Float16,
+                };
+                Field::new(f.name, dt, f.nullable)
+            })
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        assert_eq!(schema.fields().len(), 17);
+
+        let rec = sample_record_with_source("cc_by_sa_4", None);
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from(vec![rec.pred_sec])),
+            Arc::new(Int32Array::from(vec![rec.actual_sec])),
+            Arc::new(Int8Array::from(vec![rec.delay_mod60_sec])),
+            Arc::new(Int32Array::from(vec![rec.obs_age_sec])),
+            Arc::new(BooleanArray::from(vec![rec.is_no_data])),
+            Arc::new(StringArray::from(vec![rec.journey_uid.as_str()])),
+            Arc::new(StringArray::from(vec![rec.operator_uid.as_str()])),
+            Arc::new(StringArray::from(vec![rec.split_role.as_str()])),
+            Arc::new(StringArray::from(vec![rec.lineage_parent_uid.as_deref()])),
+            Arc::new(StringArray::from(vec![rec.split_group_id.as_deref()])),
+            Arc::new(StringArray::from(vec![rec.level_tag.as_str()])),
+            Arc::new(StringArray::from(vec![rec.stop_cluster_id.as_str()])),
+            Arc::new(StringArray::from(vec![rec.ifopt_id.as_deref()])),
+            Arc::new(StringArray::from(vec![rec.license_tag.as_str()])),
+            Arc::new(Int64Array::from(vec![rec.source_frame_ts_ms])),
+            Arc::new(Int32Array::from(vec![rec.stop_sequence])),
+            Arc::new(StringArray::from(vec![rec.event_kind.as_str()])),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let decoded = ParquetCodec::default().decode(&buf).unwrap();
+        assert_eq!(decoded, vec![rec]);
     }
 }
