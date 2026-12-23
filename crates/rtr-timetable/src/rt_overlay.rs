@@ -51,13 +51,14 @@ pub const INTERIOR_DIP_MAX_SCHED_DWELL_SEC: i64 = 300;
 /// untouched. At the final terminus stop (`n - 1`) with `sched_dep <= sched_arr`
 /// (no onward departure), clears a bogus `dep_delay_sec` that diverges from
 /// `arr_delay_sec` by `>= 15 min` (e.g. return-trip delay leaking onto Basel SBB).
-/// Full-stop interior dips require both neighbors active and scheduled dwell
-/// `<= 5 min`. Single-half arrival dips require an active non-unavailable `prev`
-/// stop (so partial-cancellation restart stops after `Skipped`/`Cancelled`
-/// upstream stops are preserved); single-half departure dips require an active
-/// non-unavailable `next` stop. On longer dwells (`> 5 min`), single-half dips
-/// trigger only when the intra-stop gap greatly exceeds `dwell_sec` (arrival
-/// dip: `dep - arr >= dwell_sec + 15 min`; departure dip: `arr - dep > dwell_sec`,
+/// Full-stop interior dips require both immediate neighbors active and scheduled
+/// dwell `<= 5 min`. Single-half arrival dips compare against the nearest prior
+/// observed delay (scanning across `NoData` stops, stopping immediately at any
+/// `Skipped`/`Cancelled` stop so partial-cancellation restart stops are
+/// preserved); single-half departure dips symmetrically use the nearest next
+/// observed delay. On longer dwells (`> 5 min`), single-half dips trigger only
+/// when the intra-stop gap greatly exceeds `dwell_sec` (arrival dip:
+/// `dep - arr >= dwell_sec + 15 min`; departure dip: `arr - dep > dwell_sec`,
 /// i.e. impossible `rt_dep < rt_arr`).
 pub fn suppress_bogus_interior_dips(
     stop_events: &mut [StopEventRt],
@@ -70,6 +71,34 @@ pub fn suppress_bogus_interior_dips(
     // Read neighbors from an immutable snapshot so repairing stop `i` cannot
     // cascade into stop `i + 1`.
     let snap = stop_events.to_vec();
+    // Precompute nearest prior/next observed delays skipping `NoData` stops
+    // (and resetting at unavailable `Skipped`/`Cancelled` boundaries).
+    let mut nearest_prev: Vec<Option<i32>> = Vec::with_capacity(n);
+    let mut prev_obs: Option<i32> = None;
+    for &ev in &snap {
+        nearest_prev.push(prev_obs);
+        if ev.is_unavailable() {
+            prev_obs = None;
+        } else if ev.state != RealtimeState::NoData
+            && let Some(d) = ev.dep_delay_sec.or(ev.arr_delay_sec)
+        {
+            prev_obs = Some(d);
+        }
+    }
+    let mut nearest_next: Vec<Option<i32>> = vec![None; n];
+    let mut next_obs: Option<i32> = None;
+    for (idx, &ev) in snap.iter().enumerate().rev() {
+        if let Some(slot) = nearest_next.get_mut(idx) {
+            *slot = next_obs;
+        }
+        if ev.is_unavailable() {
+            next_obs = None;
+        } else if ev.state != RealtimeState::NoData
+            && let Some(d) = ev.arr_delay_sec.or(ev.dep_delay_sec)
+        {
+            next_obs = Some(d);
+        }
+    }
     let mut suppressed = 0u64;
 
     for pos in 1..(n - 1) {
@@ -94,6 +123,8 @@ pub fn suppress_bogus_interior_dips(
         let next_d = next_active
             .then(|| next.arr_delay_sec.or(next.dep_delay_sec))
             .flatten();
+        let prev_obs_d = nearest_prev.get(pos).copied().flatten();
+        let next_obs_d = nearest_next.get(pos).copied().flatten();
 
         let Some(slot) = stop_events.get_mut(pos) else {
             continue;
@@ -145,7 +176,7 @@ pub fn suppress_bogus_interior_dips(
             let dep_gap_sec = i64::from(a).saturating_sub(i64::from(d));
             let dep_exceeds_dwell = is_short_dwell || dep_gap_sec > dwell_sec;
 
-            if let Some(pd) = prev_d
+            if let Some(pd) = prev_obs_d
                 && pd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
                 && d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
                 && pd.saturating_sub(a) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
@@ -153,7 +184,7 @@ pub fn suppress_bogus_interior_dips(
             {
                 arr_d = Some(((i64::from(pd) + i64::from(d)) / 2) as i32);
                 changed = true;
-            } else if let Some(nd) = next_d
+            } else if let Some(nd) = next_obs_d
                 && a >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
                 && nd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
                 && dep_gap_sec >= i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
@@ -2642,5 +2673,75 @@ mod tests {
         ];
         assert_eq!(suppress_bogus_interior_dips(&mut ev_ok, sched_stops), 0);
         assert_eq!(ev_ok[3].dep_delay_sec, Some(300));
+    }
+
+    #[test]
+    fn repairs_half_dip_across_no_data_neighbor_and_preserves_legitimate_hold() {
+        let sched = |dwell: i64| -> Vec<StopTime> {
+            (0..4)
+                .map(|i| {
+                    let arr = 1_766_398_800 + (i as i64) * 600;
+                    StopTime {
+                        arr: SchedEpoch::from_utc(arr),
+                        dep: SchedEpoch::from_utc(arr + dwell),
+                        seq: i as u32,
+                        pickup: true,
+                        drop_off: true,
+                    }
+                })
+                .collect()
+        };
+
+        // 1. ICE 10 (17p8r / dz9q) live Pass 7 shape:
+        //    Potsdam 85/85 -> Berlin Zoo None/None -> Berlin Hbf 12/85 (4m dwell) -> Ostbahnhof 85.
+        let mut ev_hbf = vec![
+            StopEventRt::from_delays(Some(5100), Some(5100)),
+            StopEventRt::NO_DATA,
+            StopEventRt::from_delays(Some(720), Some(5100)),
+            StopEventRt::from_delays(Some(5100), None),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_hbf, &sched(240)), 1);
+        assert_eq!(ev_hbf[2].arr_delay_sec, Some(5100));
+        assert_eq!(ev_hbf[2].dep_delay_sec, Some(5100));
+
+        // 2. Mirror departure dip across a NoData next neighbor.
+        let mut ev_dep = vec![
+            StopEventRt::from_delays(Some(3600), Some(3600)),
+            StopEventRt::from_delays(Some(3600), Some(300)),
+            StopEventRt::NO_DATA,
+            StopEventRt::from_delays(Some(3600), None),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_dep, &sched(240)), 1);
+        assert_eq!(ev_dep[1].arr_delay_sec, Some(3600));
+        assert_eq!(ev_dep[1].dep_delay_sec, Some(3600));
+
+        // 3. Legitimate hold (ICE 10 xkyz):
+        //    Braunschweig 65/67 -> Hannover Hbf 67/89 (3m dwell) -> Bielefeld 89/90 -> untouched!
+        let mut ev_hold = vec![
+            StopEventRt::from_delays(Some(3900), Some(4020)),
+            StopEventRt::from_delays(Some(4020), Some(5340)),
+            StopEventRt::from_delays(Some(5340), Some(5400)),
+            StopEventRt::from_delays(Some(5400), None),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_hold, &sched(180)), 0);
+        assert_eq!(ev_hold[1].arr_delay_sec, Some(4020));
+        assert_eq!(ev_hold[1].dep_delay_sec, Some(5340));
+
+        // 4. Must NOT scan past a Skipped/Cancelled boundary:
+        //    seq 0 delayed -> seq 1 Skipped -> seq 2 12/85 -> seq 3 85 -> untouched!
+        let mut ev_skip = vec![
+            StopEventRt::from_delays(Some(5100), Some(5100)),
+            StopEventRt {
+                arr_delay_sec: None,
+                dep_delay_sec: None,
+                state: RealtimeState::Skipped,
+                track_changed: false,
+                uncertainty_sec: None,
+            },
+            StopEventRt::from_delays(Some(720), Some(5100)),
+            StopEventRt::from_delays(Some(5100), None),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_skip, &sched(240)), 0);
+        assert_eq!(ev_skip[2].arr_delay_sec, Some(720));
     }
 }
