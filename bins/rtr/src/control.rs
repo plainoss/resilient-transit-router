@@ -5425,7 +5425,10 @@ fn apply_unanchored_prior_guard(
     };
     let prior_mean = pmf15_mean(prior_pmf);
     let (_, prior_gt15) = tail_probs_from_pmf15(prior_pmf);
-    if fc.expected >= prior_mean && fc.p_gt15 >= prior_gt15 {
+    let fc_pmf_mean = pmf15_mean(&fc.pmf15);
+    // Only blend when both mean and >15m tail fall below the prior so the convex
+    // combination can never decrease `pmf15_mean` or `p_gt15`.
+    if fc.expected >= prior_mean || fc_pmf_mean >= prior_mean || fc.p_gt15 >= prior_gt15 {
         return fc;
     }
     let mut blended = [0.0f32; NUM_DELAY_BINS];
@@ -7628,7 +7631,49 @@ mod tests {
             high
         );
 
-        // 5. Live RT snapshot, upstream-observed, and canceled legs are 100% untouched.
+        // 5. High-mean / tight-spread and low-mean / heavy-tail unanchored predictions
+        //    must NOT be replaced or dragged down by the prior.
+        let mut tight_high_pmf = [0.0f32; NUM_DELAY_BINS];
+        tight_high_pmf[6] = 0.95; // [7, 10]
+        tight_high_pmf[8] = 0.05; // [15, 20]
+        let tight_high = RecalibratedForecast {
+            expected: 10.0,
+            p50: 8.5,
+            p80: 9.5,
+            p90: 9.8,
+            p95: 15.0,
+            cvar90: 17.5,
+            p_cancel: 0.02,
+            pmf15: tight_high_pmf,
+            p_gt5: 1.0,
+            p_gt15: 0.05,
+        };
+        assert_eq!(
+            apply_unanchored_prior_guard(tight_high, false, false, false, true, 600.0),
+            tight_high
+        );
+
+        let mut heavy_tail_pmf = [0.0f32; NUM_DELAY_BINS];
+        heavy_tail_pmf[0] = 0.82;
+        heavy_tail_pmf[8] = 0.18; // P(>15m)=0.18 > FV prior 0.16, mean ~3.15 < 6.98
+        let heavy_tail = RecalibratedForecast {
+            expected: 3.15,
+            p50: 0.0,
+            p80: 0.0,
+            p90: 17.2,
+            p95: 18.6,
+            cvar90: 18.9,
+            p_cancel: 0.02,
+            pmf15: heavy_tail_pmf,
+            p_gt5: 0.18,
+            p_gt15: 0.18,
+        };
+        assert_eq!(
+            apply_unanchored_prior_guard(heavy_tail, false, false, false, true, 600.0),
+            heavy_tail
+        );
+
+        // 6. Live RT snapshot, upstream-observed, and canceled legs are 100% untouched.
         assert_eq!(
             apply_unanchored_prior_guard(collapsed, true, false, false, true, 600.0),
             collapsed
