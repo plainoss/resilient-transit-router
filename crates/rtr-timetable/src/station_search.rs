@@ -208,6 +208,49 @@ fn is_su_prefixed(norm: &str) -> bool {
     norm.starts_with("s u ") || norm.starts_with("u s ")
 }
 
+/// Display-name penalty for sub-level (`tief`), bus-bay (`zob`, `kirchenallee`,
+/// `bus*`), `S+U` / `U+S`, or standalone leading `S ` / `U ` transit-mode
+/// prefixes when selecting a clean human-readable cluster display name.
+pub(crate) fn display_name_sub_hub_penalty(raw: &str) -> i32 {
+    let norm = norm_station(raw);
+    let mut penalty = 0i32;
+    if has_token(&norm, "tief") {
+        penalty += 100;
+    }
+    let is_kirchenallee_or_bus = has_token(&norm, "kirchenallee")
+        || has_token(&norm, "bus")
+        || has_token(&norm, "bussteig")
+        || has_token(&norm, "busbf")
+        || has_token(&norm, "busbahnhof");
+    if is_kirchenallee_or_bus {
+        penalty += 120;
+    } else if has_token(&norm, "zob") {
+        penalty += 35;
+    }
+    if is_su_prefixed(&norm) {
+        penalty += 80;
+    } else if strip_su_prefix(&norm) != norm {
+        penalty += 40;
+    }
+    penalty
+}
+
+/// True when a display name contains platform/mode/operator qualifier suffixes
+/// that should be avoided as a cluster headline (`Gl.`, `(FlixTrain)`, `(S-Bahn)`,
+/// `Central Station`).
+pub(crate) fn has_display_qualifier_junk(raw: &str) -> bool {
+    let norm = norm_station(raw);
+    let low = raw.to_ascii_lowercase();
+    has_token(&norm, "gl")
+        || has_token(&norm, "gleis")
+        || has_token(&norm, "flixtrain")
+        || norm.contains("s bahn")
+        || norm.contains("central station")
+        || low.contains("(gl.")
+        || low.contains("(flixtrain)")
+        || low.contains("(s-bahn)")
+}
+
 /// Penalty for sub-level (`tief`), bus-bay (`zob`, `kirchenallee`, `bus*`), or
 /// `S+U` satellite cluster names when the user did NOT ask for them explicitly.
 fn sub_hub_penalty(q_norm: &str, hay_norm: &str) -> i32 {
