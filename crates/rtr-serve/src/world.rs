@@ -607,7 +607,14 @@ impl World {
             .unwrap_or_default();
         self.hub_transfers.store(compiled);
         self.static_corridors.store(Arc::new(corridors));
-        self.overlay_bundle.load().corridor_cache.clear();
+        let cur_bundle = self.overlay_bundle.load_full();
+        self.overlay_bundle.store(Arc::new(OverlayBundle {
+            overlay: Arc::clone(&cur_bundle.overlay),
+            extra_routes: Arc::clone(&cur_bundle.extra_routes),
+            route_max_pos_delay: Arc::clone(&cur_bundle.route_max_pos_delay),
+            cancelled_trips: cur_bundle.cancelled_trips,
+            corridor_cache: Arc::new(CorridorCache::default()),
+        }));
         self.swap_epoch.fetch_add(1, Ordering::SeqCst); // even: stable
     }
 

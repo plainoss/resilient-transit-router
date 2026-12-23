@@ -257,14 +257,16 @@ pub async fn stations(
     State(state): Shared,
     Query(params): Query<StationParams>,
 ) -> Result<Response, ApiError> {
-    let tt = state
-        .world
-        .timetable()
-        .ok_or_else(|| ApiError::Unavailable("timetable not loaded".to_string()))?;
     let limit = params.limit.unwrap_or(12).clamp(1, 50);
     let suggestions = match state.world.station_index() {
-        Some(idx) => idx.search(&tt, &params.q, limit),
-        None => search_hubs(&tt, &params.q, limit),
+        Some(idx) => idx.search(&params.q, limit),
+        None => {
+            let tt = state
+                .world
+                .timetable()
+                .ok_or_else(|| ApiError::Unavailable("timetable not loaded".to_string()))?;
+            search_hubs(&tt, &params.q, limit)
+        }
     };
     let hits: Vec<StationResponseItem> = suggestions
         .into_iter()

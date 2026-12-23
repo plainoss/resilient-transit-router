@@ -217,6 +217,7 @@ pub struct StationSearchIndex {
 
 #[derive(Debug, Clone)]
 struct IndexedStation {
+    cluster_id: ClusterId,
     cluster: ClusterIdx,
     anchor_stop_id: StopId,
     name: String,
@@ -263,6 +264,7 @@ impl StationSearchIndex {
             let dep_bonus = ((f64::from(deps) + 1.0).log10() * 700.0).round() as i32;
             top.push((deps, served, cidx));
             entries.push(IndexedStation {
+                cluster_id: cl.id.clone(),
                 cluster: cidx,
                 anchor_stop_id: anchor.id.clone(),
                 name: cl.name.clone(),
@@ -276,13 +278,12 @@ impl StationSearchIndex {
         top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
         let top_empty = top
             .into_iter()
-            .take(50)
             .filter_map(|(deps, served, cidx)| to_suggestion(tt, cidx, deps, served))
             .collect();
         Self { entries, top_empty }
     }
 
-    pub fn search(&self, tt: &Timetable, query: &str, limit: usize) -> Vec<StationSuggestion> {
+    pub fn search(&self, query: &str, limit: usize) -> Vec<StationSuggestion> {
         if limit == 0 {
             return Vec::new();
         }
@@ -312,7 +313,7 @@ impl StationSearchIndex {
         if scored.is_empty()
             && let Some(stripped) = strip_parenthetical_qualifiers(query)
         {
-            return self.search(tt, &stripped, limit);
+            return self.search(&stripped, limit);
         }
         scored
             .into_iter()
@@ -320,7 +321,7 @@ impl StationSearchIndex {
             .map(|(_, _, idx)| {
                 let e = &self.entries[idx];
                 StationSuggestion {
-                    cluster_id: ClusterId::new(tt.cluster_epoch(), e.anchor_stop_id.clone()),
+                    cluster_id: e.cluster_id.clone(),
                     cluster: e.cluster,
                     anchor_stop_id: e.anchor_stop_id.clone(),
                     name: e.name.clone(),

@@ -330,6 +330,9 @@ pub fn compute_backward_corridor_bound_with_static<T: TimetableView>(
 ) -> BackwardCorridorBound {
     let n_stops = static_graph.n_stops;
     let mode = static_graph.mode;
+    if n_stops != view.n_stops() {
+        return compute_backward_corridor_bound(view, dest_cluster, mode, config);
+    }
     let mut rt_edges: Vec<(u32, u32, u32)> = Vec::new();
     let mut rt_deg: Vec<u32> = vec![0u32; n_stops];
     let mut st_buf = Vec::new();
