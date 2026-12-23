@@ -5,7 +5,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use rtr_core::sha256_hex;
-use rtr_routing::RoutingConfig;
+use rtr_routing::{
+    HubTransferRule, HubTransferRules, HubZonePairRule, RoutingConfig, normalize_hub_name,
+};
 use serde::{Deserialize, Serialize};
 
 /// The four static configs stamped into every `ReplayManifest`
@@ -102,12 +104,51 @@ impl TransferTimesConfig {
         self.hubs.len()
     }
 
-    /// Returns `same_zone_min * 60` (seconds) for the given hub key (case-insensitive).
+    /// Returns `same_zone_min * 60` (seconds) for the given hub key (normalized match).
     pub fn same_zone_override_sec(&self, hub_key: &str) -> Option<u32> {
-        let key = hub_key.trim().to_ascii_lowercase();
+        let key = normalize_hub_name(hub_key);
         self.hubs
-            .get(&key)
-            .map(|h| h.same_zone_min.saturating_mul(60))
+            .iter()
+            .find(|(k, _)| normalize_hub_name(k) == key)
+            .map(|(_, h)| h.same_zone_min.saturating_mul(60))
+    }
+
+    /// Converts parsed `transfer_times.json` hub rules into normalized
+    /// [`HubTransferRules`] for compilation against a [`rtr_timetable::Timetable`].
+    pub fn to_hub_transfer_rules(&self) -> HubTransferRules {
+        let mut out = HubTransferRules::new();
+        for (hub_name, entry) in &self.hubs {
+            let zone_same_sec: BTreeMap<String, (u32, u32)> = entry
+                .zone_same_min
+                .iter()
+                .map(|(z, &[w, f])| {
+                    (
+                        z.trim().to_ascii_lowercase(),
+                        (w.saturating_mul(60), f.saturating_mul(60)),
+                    )
+                })
+                .collect();
+            let zone_pairs: Vec<HubZonePairRule> = entry
+                .zone_pairs
+                .iter()
+                .map(|zp| HubZonePairRule {
+                    from_zone: zp.from_zone.trim().to_ascii_lowercase(),
+                    to_zone: zp.to_zone.trim().to_ascii_lowercase(),
+                    walk_sec: zp.walk_min.saturating_mul(60),
+                    floor_sec: zp.floor_min.saturating_mul(60),
+                })
+                .collect();
+            out.insert(
+                hub_name,
+                HubTransferRule {
+                    same_zone_sec: entry.same_zone_min.saturating_mul(60),
+                    same_zone_floor_sec: entry.same_zone_floor_min.saturating_mul(60),
+                    zone_same_sec,
+                    zone_pairs,
+                },
+            );
+        }
+        out
     }
 }
 

@@ -8,6 +8,7 @@ pub mod copula;
 pub mod corridor;
 pub mod error;
 pub mod forecast;
+pub mod hub_transfers;
 pub mod meat;
 pub mod oracle;
 pub mod pool;
@@ -31,6 +32,10 @@ pub use forecast::{
     DELAY_BIN_BOUNDS_MIN, DELAY_BIN_UPPER_MIN, ForecastAvailability, ForecastSnapshotMeta,
     ForecastSource, InMemoryForecastSource, MAX_FORECAST_AGE_SEC, MOLN_MAX_RECOVERY_SEC,
     MolnParams, NUM_DELAY_BINS, NoForecastSource, StopEventForecast,
+};
+pub use hub_transfers::{
+    CompiledHubTransfers, HubTransferRule, HubTransferRules, HubZonePairRule, detect_station_zone,
+    normalize_hub_name,
 };
 pub use meat::{
     ItineraryMetrics, LegSummary, ResilientItinerary, RouteResponse, RoutingConfig,

@@ -263,7 +263,8 @@ impl ShadowForecastSlots {
         let slots = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let view = TimetableRtView::new(&job.snapshot.timetable, &job.snapshot.overlay);
+            let view = TimetableRtView::new(&job.snapshot.timetable, &job.snapshot.overlay)
+                .with_hub_transfers(job.snapshot.hub_transfers.as_deref());
             let result = route_query_in_pool(
                 &job.pool,
                 &view,

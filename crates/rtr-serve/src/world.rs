@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtr_core::EpochSec;
 use rtr_ingest::HealthCounters;
+use rtr_routing::CompiledHubTransfers;
 use rtr_timetable::{RtOverlay, Timetable};
 use serde::Serialize;
 
@@ -127,12 +128,13 @@ pub enum SnapshotError {
     Busy,
 }
 
-/// Consistent clone of all three inner `Arc`s taken at request entry.
+/// Consistent clone of all three inner `Arc`s (plus compiled hub transfers) taken at request entry.
 #[derive(Debug, Clone)]
 pub struct WorldSnapshot {
     pub timetable: Arc<Timetable>,
     pub overlay: Arc<RtOverlay>,
     pub forecast: Arc<ForecastSnapshot>,
+    pub hub_transfers: Option<Arc<CompiledHubTransfers>>,
     pub generations: Generations,
 }
 
@@ -141,6 +143,7 @@ pub struct World {
     timetable: ArcSwapOption<Timetable>,
     overlay: ArcSwap<RtOverlay>,
     forecast: Arc<ArcSwap<ForecastSnapshot>>,
+    hub_transfers: ArcSwapOption<CompiledHubTransfers>,
     health: ArcSwap<HealthCounters>,
     rt_freeze_threshold_sec: i64,
     swap_epoch: AtomicU64,
@@ -170,6 +173,7 @@ impl World {
             timetable: ArcSwapOption::from(None),
             overlay: ArcSwap::from_pointee(RtOverlay::empty()),
             forecast: Arc::new(ArcSwap::from_pointee(ForecastSnapshot::none(0, now))),
+            hub_transfers: ArcSwapOption::from(None),
             health: ArcSwap::from_pointee(HealthCounters::new(rt_freeze_threshold_sec)),
             rt_freeze_threshold_sec,
             swap_epoch: AtomicU64::new(0),
@@ -327,6 +331,11 @@ impl World {
 
     pub fn set_transfer_times(&self, config: TransferTimesConfig) {
         let hubs = config.hub_count() as u64;
+        let rules = config.to_hub_transfer_rules();
+        if let Some(tt) = self.timetable.load_full() {
+            let compiled = Arc::new(rules.compile_for(&tt));
+            self.hub_transfers.store(Some(compiled));
+        }
         *self
             .observability
             .transfer_times
@@ -460,6 +469,10 @@ impl World {
             .unwrap_or_else(PoisonError::into_inner);
         self.swap_epoch.fetch_add(1, Ordering::SeqCst); // odd: swap in flight
         let generation = self.tt_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let compiled_hubs = self
+            .transfer_times()
+            .map(|cfg| Arc::new(cfg.to_hub_transfer_rules().compile_for(&tt)));
+        self.hub_transfers.store(compiled_hubs);
         self.timetable.store(Some(tt));
         let mut empty = RtOverlay::empty();
         empty.generation = self.next_overlay_generation();
@@ -504,6 +517,7 @@ impl World {
             };
             let overlay = self.overlay.load_full();
             let forecast = self.forecast.load_full();
+            let hub_transfers = self.hub_transfers.load_full();
             let tt_generation = self.tt_generation.load(Ordering::SeqCst);
             if self.swap_epoch.load(Ordering::SeqCst) != e1 {
                 continue;
@@ -517,6 +531,7 @@ impl World {
                 timetable,
                 overlay,
                 forecast,
+                hub_transfers,
                 generations,
             });
         }

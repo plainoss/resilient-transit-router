@@ -1814,3 +1814,248 @@ async fn trip_cross_midnight_date_fallback_and_partial_rt_effective_consistency(
     assert_eq!(eff_dep, ice22["scheduled_dep_min"].as_f64().unwrap() + 6.0);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn detail_page_full_parity_multi_transfer_pmf_tracks_hub_walks_and_fallbacks() {
+    use chrono::NaiveDate;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId, SchedEpoch,
+        StopId, TripId, TzId,
+    };
+    use rtr_routing::{ForecastAvailability, ForecastSnapshotMeta, InMemoryForecastSource};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("delfi").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "cd".repeat(32),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let mk = |b: &mut TimetableBuilder,
+              id: &str,
+              name: &str,
+              lat: f64,
+              lon: f64,
+              plat: Option<&str>,
+              level: LevelTag| {
+        b.add_stop(RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.to_string(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level,
+            platform_code: plat.map(ToOwned::to_owned),
+            global_ref: None,
+        })
+        .unwrap()
+    };
+    let s_sch = mk(
+        &mut b,
+        "sch",
+        "Schifferstadt",
+        49.3897,
+        8.3746,
+        Some("de:07338:100:1:2"),
+        LevelTag::Surface,
+    );
+    let s_ma = mk(
+        &mut b,
+        "ma",
+        "Mannheim, Hauptbahnhof",
+        49.4793,
+        8.4689,
+        Some("4"),
+        LevelTag::Surface,
+    );
+    let s_st = mk(
+        &mut b,
+        "st",
+        "Stuttgart Hauptbahnhof",
+        48.7840,
+        9.1816,
+        Some("7"),
+        LevelTag::Surface,
+    );
+    let s_bo = mk(
+        &mut b,
+        "bo",
+        "Bondorf",
+        48.5186,
+        8.8364,
+        Some("2"),
+        LevelTag::Surface,
+    );
+    let op = OperatorUid::from_parts(
+        &FeedId::new("delfi").unwrap(),
+        &AgencyId::new("DB").unwrap(),
+    )
+    .unwrap();
+    let mut add_line = |id: &str, short: &str, class: &str, rtype: u16, ld: bool| {
+        b.add_line(RawLine {
+            feed,
+            id: RouteId::new(id).unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op.clone()),
+            agency_name: None,
+            short_name: short.to_string(),
+            long_name: short.to_string(),
+            route_type: rtype,
+            service_class: class.to_string(),
+            is_long_distance: ld,
+        })
+        .unwrap()
+    };
+    let l_s3 = add_line("ls3", "S3", "S", 109, false);
+    let l_ice = add_line("lice", "ICE", "ICE", 101, true);
+    let l_mex = add_line("lmex", "MEX14", "RE", 106, false);
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let st_ev = |t: i64, seq: u32, p: bool, d: bool| StopTime {
+        arr: SchedEpoch::from_utc(t),
+        dep: SchedEpoch::from_utc(t),
+        seq,
+        pickup: p,
+        drop_off: d,
+    };
+    // Primary 2-transfer itinerary: S3 (08:00-08:15) -> ICE 591 (08:25-09:05) -> MEX14 (09:20-09:50)
+    // Later Plan B itinerary: S3b (08:30-08:45) -> ICE 593 (08:55-09:35) -> MEX14b (09:50-10:20)
+    for (line, tid, short, a, d_t, b_s, a_t) in [
+        (l_s3, "t_s3_1", "038331", s_sch, at(8, 0), s_ma, at(8, 15)),
+        (l_ice, "t_ice_1", "000591", s_ma, at(8, 25), s_st, at(9, 5)),
+        (l_mex, "t_mex_1", "017631", s_st, at(9, 20), s_bo, at(9, 50)),
+        (l_s3, "t_s3_2", "038333", s_sch, at(8, 30), s_ma, at(8, 45)),
+        (l_ice, "t_ice_2", "000593", s_ma, at(8, 55), s_st, at(9, 35)),
+        (
+            l_mex,
+            "t_mex_2",
+            "017633",
+            s_st,
+            at(9, 50),
+            s_bo,
+            at(10, 20),
+        ),
+    ] {
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new(tid).unwrap(),
+            service_date: date,
+            short_name: short.to_string(),
+            headsign: "Dest".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (a, st_ev(d_t, 1, true, false)),
+                (b_s, st_ev(a_t, 2, false, true)),
+            ],
+        });
+    }
+    let tt = b.build().unwrap();
+    let h = Harness::default().await;
+    let tt_cfg = rtr_serve::parse_transfer_times_json(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/transfer_times.json"),
+    )
+    .unwrap();
+    h.state.world.set_transfer_times(tt_cfg);
+    h.state.world.install_timetable(std::sync::Arc::new(tt));
+    let snap = h.state.world.snapshot().unwrap();
+    assert!(
+        snap.hub_transfers
+            .as_ref()
+            .is_some_and(|ht| ht.matched_clusters() >= 2),
+        "expected Mannheim and Stuttgart DELFI hub names to match transfer_times.json"
+    );
+
+    use rtr_core::Clock as _;
+    let now = h.clock.now_epoch_sec();
+    let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+        availability: ForecastAvailability::Available,
+        generated_at: Some(now),
+        bundle_sha256: Some("b".repeat(64)),
+        copula_nu: rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+    });
+    for tid in [
+        "t_s3_1", "t_ice_1", "t_mex_1", "t_s3_2", "t_ice_2", "t_mex_2",
+    ] {
+        let uid = juid_of(&snap.timetable, tid);
+        fc_src.insert(uid, 2, stop_forecast(0.02, 0.15, 2.0, 12.0));
+    }
+    h.state
+        .world
+        .publish_forecast(rtr_serve::ForecastSnapshot::new(
+            h.state.world.next_forecast_generation(),
+            now,
+            "test-fc",
+            Arc::new(fc_src),
+        ));
+
+    let origin_c = snap
+        .timetable
+        .cluster_id_of(rtr_timetable::StopIdx(s_sch))
+        .unwrap()
+        .canonical_key();
+    let dest_c = snap
+        .timetable
+        .cluster_id_of(rtr_timetable::StopIdx(s_bo))
+        .unwrap()
+        .canonical_key();
+    let path = format!(
+        "/api/route?from={origin_c}&to={dest_c}&min_dep={}&max_dep={}&mode=flex",
+        at(7, 50),
+        at(8, 45)
+    );
+    let resp = h.get(&path).await;
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let j = resp.json();
+    let its = j["itineraries"].as_array().unwrap();
+    assert!(its.len() >= 2, "expected primary + Plan B itineraries: {j}");
+
+    let primary = its
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_s3_1")
+        .expect("primary itinerary");
+    // Regional S3 / MEX14 labels vs LD ICE 591 label.
+    assert_eq!(primary["legs"][0]["route_short"], "S3");
+    assert_eq!(primary["legs"][1]["route_short"], "ICE 591");
+    assert_eq!(primary["legs"][2]["route_short"], "MEX14");
+    // Raw IFOPT suppressed on Schifferstadt, real tracks preserved on Mannheim/Stuttgart/Bondorf.
+    assert!(primary["legs"][0]["dep_track"].is_null());
+    assert_eq!(primary["legs"][0]["arr_track"], "4");
+    assert_eq!(primary["legs"][1]["dep_track"], "4");
+    assert_eq!(primary["legs"][1]["arr_track"], "7");
+    assert_eq!(primary["legs"][2]["dep_track"], "7");
+    assert_eq!(primary["legs"][2]["arr_track"], "2");
+    // 15-bin arr_delay_pmf populated on every forecasted leg.
+    for lg in primary["legs"].as_array().unwrap() {
+        assert_eq!(lg["arr_delay_pmf"].as_array().unwrap().len(), 15);
+    }
+    // 2-transfer catch_prob populated on BOTH transfers + hub walks == 7m + fallbacks populated!
+    let tns = primary["transfer_nodes"].as_array().unwrap();
+    assert_eq!(tns.len(), 2);
+    for tn in tns {
+        assert!(tn["catch_prob"].is_number(), "missing catch_prob: {tn}");
+        assert_eq!(tn["min_transfer_min"], 7, "expected 7m hub walk: {tn}");
+        assert_eq!(tn["floor_walk_min"], 4, "expected 4m hub floor: {tn}");
+        assert!(
+            !tn["fallbacks"].as_array().unwrap().is_empty(),
+            "expected Plan B fallback on {tn}"
+        );
+    }
+    assert!(
+        !primary["origin_cancel_fallbacks"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected origin_cancel_fallbacks on primary"
+    );
+    h.stop().await;
+}
