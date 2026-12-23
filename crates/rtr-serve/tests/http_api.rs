@@ -2059,3 +2059,276 @@ async fn detail_page_full_parity_multi_transfer_pmf_tracks_hub_walks_and_fallbac
     );
     h.stop().await;
 }
+
+/// `hub_walks=<override_key>=<minutes>` per-request transfer-walk overrides flow through
+/// RAPTOR feasibility, MC catch probability, and the `transfer_nodes` API view without
+/// leaking into later requests or shared caches.
+#[tokio::test]
+async fn hub_walks_override_changes_feasibility_catch_prob_and_never_leaks() {
+    use chrono::NaiveDate;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId, SchedEpoch,
+        StopId, TripId, TzId,
+    };
+    use rtr_routing::{ForecastAvailability, ForecastSnapshotMeta, InMemoryForecastSource};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("delfi").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "cd".repeat(32),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let mut mk = |id: &str, name: &str, lat: f64, lon: f64| {
+        b.add_stop(RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.to_string(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap()
+    };
+    let s_sch = mk("sch", "Schifferstadt", 49.3897, 8.3746);
+    let s_ma = mk("ma", "Mannheim, Hauptbahnhof", 49.4793, 8.4689);
+    let s_st = mk("st", "Stuttgart Hauptbahnhof", 48.7840, 9.1816);
+    let op = OperatorUid::from_parts(
+        &FeedId::new("delfi").unwrap(),
+        &AgencyId::new("DB").unwrap(),
+    )
+    .unwrap();
+    let mut add_line = |id: &str, short: &str, class: &str, rtype: u16, ld: bool| {
+        b.add_line(RawLine {
+            feed,
+            id: RouteId::new(id).unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op.clone()),
+            agency_name: None,
+            short_name: short.to_string(),
+            long_name: short.to_string(),
+            route_type: rtype,
+            service_class: class.to_string(),
+            is_long_distance: ld,
+        })
+        .unwrap()
+    };
+    let l_s3 = add_line("ls3", "S3", "S", 109, false);
+    let l_ice = add_line("lice", "ICE", "ICE", 101, true);
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let ev = |t: i64, seq: u32, p: bool, d: bool| StopTime {
+        arr: SchedEpoch::from_utc(t),
+        dep: SchedEpoch::from_utc(t),
+        seq,
+        pickup: p,
+        drop_off: d,
+    };
+    // Pair A: 8 min gap at Mannheim (tight vs the default 7 min hub walk).
+    // Pair B: 12 min gap (comfortable at 7 min, zero slack for a 12 min walk).
+    for (line, tid, short, a, d_t, c, a_t) in [
+        (l_s3, "ta_s3", "038331", s_sch, at(8, 0), s_ma, at(8, 15)),
+        (l_ice, "ta_ice", "000591", s_ma, at(8, 23), s_st, at(9, 3)),
+        (l_s3, "tb_s3", "038333", s_sch, at(8, 30), s_ma, at(8, 45)),
+        (l_ice, "tb_ice", "000593", s_ma, at(8, 57), s_st, at(9, 37)),
+    ] {
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new(tid).unwrap(),
+            service_date: date,
+            short_name: short.to_string(),
+            headsign: "Dest".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![(a, ev(d_t, 1, true, false)), (c, ev(a_t, 2, false, true))],
+        });
+    }
+    let tt = b.build().unwrap();
+    let h = Harness::default().await;
+    let tt_cfg = rtr_serve::parse_transfer_times_json(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/transfer_times.json"),
+    )
+    .unwrap();
+    h.state.world.set_transfer_times(tt_cfg);
+    h.state.world.install_timetable(Arc::new(tt));
+    let snap = h.state.world.snapshot().unwrap();
+
+    use rtr_core::Clock as _;
+    let now = h.clock.now_epoch_sec();
+    let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+        availability: ForecastAvailability::Available,
+        generated_at: Some(now),
+        bundle_sha256: Some("b".repeat(64)),
+        copula_nu: rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+    });
+    for tid in ["ta_s3", "ta_ice", "tb_s3", "tb_ice"] {
+        fc_src.insert(
+            juid_of(&snap.timetable, tid),
+            2,
+            stop_forecast(0.02, 0.15, 2.0, 12.0),
+        );
+    }
+    h.state
+        .world
+        .publish_forecast(rtr_serve::ForecastSnapshot::new(
+            h.state.world.next_forecast_generation(),
+            now,
+            "test-fc",
+            Arc::new(fc_src),
+        ));
+    let origin_c = snap
+        .timetable
+        .cluster_id_of(rtr_timetable::StopIdx(s_sch))
+        .unwrap()
+        .canonical_key();
+    let dest_c = snap
+        .timetable
+        .cluster_id_of(rtr_timetable::StopIdx(s_st))
+        .unwrap()
+        .canonical_key();
+    let base_path = format!(
+        "/api/route?from={origin_c}&to={dest_c}&min_dep={}&max_dep={}&mode=flex",
+        at(7, 50),
+        at(8, 45)
+    );
+
+    // First TransferNode of the itinerary boarding `trip` as first leg (None if absent).
+    let node = |j: &Value, trip: &str| -> Option<Value> {
+        j["itineraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["legs"][0]["trip_id"] == trip && i["legs"][1]["trip_id"].is_string())
+            .and_then(|i| {
+                i["legs"][1]["trip_id"]
+                    .as_str()
+                    .filter(|t| t.ends_with(&trip.replace("_s3", "_ice")))?;
+                Some(i["transfer_nodes"][0].clone())
+            })
+    };
+    let catch = |n: &Value| n["catch_prob"].as_f64().expect("catch_prob");
+
+    // ---- default request -------------------------------------------------------------
+    let r0 = h.get(&base_path).await;
+    assert_eq!(r0.status, 200, "{}", r0.body);
+    let j0 = r0.json();
+    assert_eq!(j0["active_hub_walks"], serde_json::json!({}));
+    let a0 = node(&j0, "ta_s3").expect("pair A feasible at 7m");
+    let b0 = node(&j0, "tb_s3").expect("pair B feasible at 7m");
+    for n in [&a0, &b0] {
+        assert_eq!(n["min_transfer_min"], 7);
+        assert_eq!(n["default_walk_min"], 7);
+        assert_eq!(n["is_user_override"], false);
+        assert_eq!(n["override_key"], "mannheim hbf", "{n}");
+    }
+    let key = a0["override_key"].as_str().unwrap().replace(' ', "%20");
+    let (ca0, cb0) = (catch(&a0), catch(&b0));
+    let stamp0 = r0.headers["x-rtr-replay-manifest"].clone();
+
+    // ---- 3 min override: tight transfer becomes safer -------------------------------
+    let r3 = h.get(&format!("{base_path}&hub_walks={key}=3")).await;
+    assert_eq!(r3.status, 200, "{}", r3.body);
+    let j3 = r3.json();
+    assert_eq!(j3["active_hub_walks"]["mannheim hbf"], 3.0);
+    let a3 = node(&j3, "ta_s3").expect("pair A at 3m");
+    assert_eq!(a3["min_transfer_min"], 3);
+    assert_eq!(a3["default_walk_min"], 7);
+    assert_eq!(a3["is_user_override"], true);
+    assert_eq!(a3["override_key"], "mannheim hbf");
+    assert!(
+        catch(&a3) > ca0 + 0.02,
+        "3m walk must raise catch prob on the 8 min gap: {} vs {ca0}",
+        catch(&a3)
+    );
+    let b3 = node(&j3, "tb_s3").expect("pair B at 3m");
+    assert!(catch(&b3) >= cb0 - 1e-9, "3m never lowers a roomy transfer");
+    // buffer math the SPA shows: live gap (8) - walk (3) = +5.
+    assert_eq!(a3["scheduled_buffer_min"].as_i64().unwrap() - 3, 5);
+    // Same overrides through the SPA `station_id` fallback key (plain stop id).
+    let r3s = h.get(&format!("{base_path}&hub_walks=ma=3")).await;
+    assert_eq!(r3s.status, 200);
+    let a3s = node(&r3s.json(), "ta_s3").unwrap();
+    assert_eq!(a3s["min_transfer_min"], 3);
+    assert_eq!(catch(&a3s), catch(&a3));
+    assert_eq!(a3s["override_key"], "mannheim hbf");
+
+    // ---- 12 min override: roomy transfer gets riskier; 8 min gap is infeasible -------
+    let r12 = h.get(&format!("{base_path}&hub_walks={key}=12")).await;
+    assert_eq!(r12.status, 200, "{}", r12.body);
+    let j12 = r12.json();
+    let b12 = node(&j12, "tb_s3").expect("pair B at 12m (exactly feasible)");
+    assert_eq!(b12["min_transfer_min"], 12);
+    assert_eq!(b12["is_user_override"], true);
+    assert!(
+        catch(&b12) < cb0 - 0.02,
+        "12m walk must lower catch prob on the 12 min gap: {} vs {cb0}",
+        catch(&b12)
+    );
+    assert!(
+        node(&j12, "ta_s3").is_none(),
+        "8 min gap is RAPTOR-infeasible with a 12 min walk"
+    );
+
+    // ---- no leakage into the next plain request / shared caches ---------------------
+    let r_after = h.get(&base_path).await;
+    assert_eq!(r_after.status, 200);
+    let j_after = r_after.json();
+    assert_eq!(j_after["active_hub_walks"], serde_json::json!({}));
+    let a_after = node(&j_after, "ta_s3").expect("pair A feasible again at 7m");
+    assert_eq!(a_after["min_transfer_min"], 7);
+    assert_eq!(a_after["is_user_override"], false);
+    assert_eq!(catch(&a_after), ca0);
+    assert_eq!(catch(&node(&j_after, "tb_s3").unwrap()), cb0);
+    assert_eq!(
+        r_after.headers["x-rtr-replay-manifest"], stamp0,
+        "snapshot-level replay stamp unchanged by earlier override requests"
+    );
+    // Replay: the same override request is bit-for-bit deterministic.
+    let r3b = h.get(&format!("{base_path}&hub_walks={key}=3")).await;
+    let a3b = node(&r3b.json(), "ta_s3").unwrap();
+    assert_eq!(catch(&a3b), catch(&a3));
+
+    // ---- malformed / unknown input ---------------------------------------------------
+    for bad in [
+        "mannheim%20hbf=abc",
+        "mannheim%20hbf=-2",
+        "mannheim%20hbf=NaN",
+    ] {
+        let r = h.get(&format!("{base_path}&hub_walks={bad}")).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+    }
+    let many = (0..40)
+        .map(|i| format!("k{i}=3"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        h.get(&format!("{base_path}&hub_walks={many}")).await.status,
+        400
+    );
+    // Ignored: no '=', empty key, unknown key; plus whitespace tolerance.
+    let r_ign = h
+        .get(&format!(
+            "{base_path}&hub_walks=garbage,=4,%20nowhere%20=5,%20mannheim%20hbf%20=%203%20"
+        ))
+        .await;
+    assert_eq!(r_ign.status, 200, "{}", r_ign.body);
+    let j_ign = r_ign.json();
+    assert_eq!(j_ign["active_hub_walks"].as_object().unwrap().len(), 1);
+    assert_eq!(node(&j_ign, "ta_s3").unwrap()["min_transfer_min"], 3);
+    // Oversized minutes are clamped to 60 (=> nothing feasible, but still a valid 200).
+    let r_big = h.get(&format!("{base_path}&hub_walks={key}=500")).await;
+    assert_eq!(r_big.status, 200);
+    assert_eq!(r_big.json()["active_hub_walks"]["mannheim hbf"], 60.0);
+    h.stop().await;
+}

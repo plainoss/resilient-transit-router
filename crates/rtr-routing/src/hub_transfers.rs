@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use rtr_core::LevelTag;
+use rtr_core::{ClusterEpoch, ClusterId, LevelTag, StopId};
 use rtr_timetable::{ClusterIdx, StopIdx, Timetable};
 
 /// Directed/undirected zone-pair transfer walk override within a hub.
@@ -117,16 +117,24 @@ impl HubTransferRules {
     /// or lowercase strings.
     pub fn compile_for(&self, tt: &Timetable) -> CompiledHubTransfers {
         let mut by_cluster: HashMap<u32, CompiledClusterRule> = HashMap::new();
+        let mut by_key: HashMap<String, Vec<u32>> = HashMap::new();
         let mut stop_zone: HashMap<u32, u8> = HashMap::new();
         let mut min_walk_sec: Option<u32> = None;
 
         for (ci, cl) in tt.clusters().iter().enumerate() {
             let matched = self
                 .get(&cl.name)
-                .or_else(|| tt.stop(cl.anchor).and_then(|anchor| self.get(&anchor.name)));
-            let Some(rule) = matched else {
+                .map(|r| (normalize_hub_name(&cl.name), r))
+                .or_else(|| {
+                    tt.stop(cl.anchor).and_then(|anchor| {
+                        self.get(&anchor.name)
+                            .map(|r| (normalize_hub_name(&anchor.name), r))
+                    })
+                });
+            let Some((hub_key, rule)) = matched else {
                 continue;
             };
+            by_key.entry(hub_key.clone()).or_default().push(ci as u32);
             let rw = rule.min_walk_sec();
             min_walk_sec = Some(min_walk_sec.map_or(rw, |cur| cur.min(rw)));
 
@@ -172,11 +180,13 @@ impl HubTransferRules {
                     n_zones,
                     matrix,
                     raw: rule.clone(),
+                    hub_key,
                 },
             );
         }
         CompiledHubTransfers {
             by_cluster,
+            by_key,
             stop_zone,
             min_walk_sec,
         }
@@ -189,12 +199,16 @@ struct CompiledClusterRule {
     n_zones: usize,
     matrix: Vec<(u32, u32)>,
     raw: HubTransferRule,
+    /// Normalized hub key (`normalize_hub_name`) of the matched rule.
+    hub_key: String,
 }
 
 /// Precompiled per-`ClusterIdx` hub transfer overrides for zero-allocation routing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompiledHubTransfers {
     by_cluster: HashMap<u32, CompiledClusterRule>,
+    /// `normalized hub key -> matched ClusterIdx values` (usually 1..2 clusters).
+    by_key: HashMap<String, Vec<u32>>,
     stop_zone: HashMap<u32, u8>,
     min_walk_sec: Option<u32>,
 }
@@ -240,6 +254,16 @@ impl CompiledHubTransfers {
         Some(rule.fallback)
     }
 
+    /// Normalized hub key (`normalize_hub_name`) of the hub rule matched by `cluster`.
+    pub fn hub_key_of(&self, cluster: ClusterIdx) -> Option<&str> {
+        self.by_cluster.get(&cluster.0).map(|r| r.hub_key.as_str())
+    }
+
+    /// Clusters matched by the normalized hub key `key` (empty if unknown).
+    pub fn clusters_for_hub_key(&self, key: &str) -> &[u32] {
+        self.by_key.get(key).map_or(&[], Vec::as_slice)
+    }
+
     /// Resolves `(walk_sec, floor_sec)` for a transfer by cluster id and zone labels.
     pub fn resolve_cluster(
         &self,
@@ -249,6 +273,136 @@ impl CompiledHubTransfers {
     ) -> Option<(u32, u32)> {
         let rule = self.by_cluster.get(&cluster.0)?;
         Some(rule.raw.resolve(from_zone, to_zone))
+    }
+}
+
+/// Inclusive bounds (minutes) for a per-request user transfer walk override.
+pub const USER_HUB_WALK_MIN_MINUTES: u32 = 1;
+/// See [`USER_HUB_WALK_MIN_MINUTES`].
+pub const USER_HUB_WALK_MAX_MINUTES: u32 = 60;
+
+/// Stable public `override_key` for transfers inside `cluster`.
+///
+/// * Hub clusters matched by a `transfer_times.json` rule use the normalized hub key
+///   ([`normalize_hub_name`], e.g. `"mannheim hbf"`), shared by all clusters of that hub.
+/// * Every other cluster uses its anchor stop id (immutable GTFS `StopId`), which is
+///   also resolvable as a plain stop id (the SPA's `station_id` fallback).
+pub fn override_key_for_cluster(
+    tt: &Timetable,
+    hubs: Option<&CompiledHubTransfers>,
+    cluster: ClusterIdx,
+) -> Option<String> {
+    if let Some(k) = hubs.and_then(|h| h.hub_key_of(cluster)) {
+        return Some(k.to_string());
+    }
+    let cl = tt.cluster(cluster)?;
+    Some(tt.stop(cl.anchor)?.id.to_string())
+}
+
+/// Per-request user transfer-walk overrides resolved onto timetable clusters.
+///
+/// A tiny overlay (a handful of clusters) consulted by `TimetableRtView` on top of the
+/// timetable-wide [`CompiledHubTransfers`]; it never mutates shared state. All stored
+/// walk values are **base** seconds (before `WalkPace` / K-sweep scaling).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserHubWalks {
+    by_cluster: HashMap<u32, u32>,
+    /// Canonical `override_key -> base seconds` that actually resolved (echoed as
+    /// `active_hub_walks`).
+    applied: BTreeMap<String, u32>,
+    min_sec: Option<u32>,
+}
+
+impl UserHubWalks {
+    /// Resolves requested `(key, base_seconds)` pairs against `tt`.
+    ///
+    /// Key resolution order: normalized hub key (also tolerating the `" hbf"` suffix being
+    /// omitted, e.g. `mannheim`), plain stop id (cluster of that stop), canonical
+    /// `e<epoch>:<anchor>` cluster id. Unresolvable keys are ignored. Seconds are clamped to
+    /// `[60 s, 3600 s]`; later duplicates of the same cluster win.
+    pub fn resolve(
+        tt: &Timetable,
+        hubs: Option<&CompiledHubTransfers>,
+        requested: &[(String, u32)],
+    ) -> Self {
+        let mut out = Self::default();
+        for (raw_key, sec) in requested {
+            let sec = (*sec).clamp(
+                USER_HUB_WALK_MIN_MINUTES * 60,
+                USER_HUB_WALK_MAX_MINUTES * 60,
+            );
+            let key = raw_key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let mut clusters: Vec<u32> = Vec::new();
+            if let Some(h) = hubs {
+                let norm = normalize_hub_name(key);
+                let mut found = h.clusters_for_hub_key(&norm);
+                let alias;
+                if found.is_empty() && !norm.is_empty() && !norm.ends_with(" hbf") {
+                    alias = format!("{norm} hbf");
+                    found = h.clusters_for_hub_key(&alias);
+                }
+                clusters.extend_from_slice(found);
+            }
+            if clusters.is_empty()
+                && let Some(c) = tt.stop_idx_str(key).and_then(|s| tt.cluster_of(s))
+            {
+                clusters.push(c.0);
+            }
+            if clusters.is_empty()
+                && let Some((epoch_part, anchor)) = key.split_once(':')
+                && let Some(epoch) = epoch_part
+                    .strip_prefix('e')
+                    .and_then(|n| n.parse::<u32>().ok())
+                && let Ok(anchor) = StopId::new(anchor)
+                && let Some(c) = tt.cluster_idx(&ClusterId::new(ClusterEpoch(epoch), anchor))
+            {
+                clusters.push(c.0);
+            }
+            for c in clusters {
+                out.by_cluster.insert(c, sec);
+                if let Some(ok) = override_key_for_cluster(tt, hubs, ClusterIdx(c)) {
+                    out.applied.insert(ok, sec);
+                }
+            }
+        }
+        out.min_sec = out.by_cluster.values().copied().min();
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_cluster.is_empty()
+    }
+
+    /// Smallest override (base seconds) across all overridden clusters.
+    pub fn min_walk_sec(&self) -> Option<u32> {
+        self.min_sec
+    }
+
+    /// Canonical `override_key -> base seconds` actually applied.
+    pub fn applied(&self) -> &BTreeMap<String, u32> {
+        &self.applied
+    }
+
+    /// Overridden clusters (unordered).
+    pub fn clusters(&self) -> impl Iterator<Item = ClusterIdx> + '_ {
+        self.by_cluster.keys().map(|&c| ClusterIdx(c))
+    }
+
+    /// Base override seconds for a transfer between two stops of one overridden cluster.
+    #[inline]
+    pub fn walk_sec(&self, tt: &Timetable, from_stop: StopIdx, to_stop: StopIdx) -> Option<u32> {
+        if self.by_cluster.is_empty() {
+            return None;
+        }
+        let fc = tt.cluster_of(from_stop)?;
+        let tc = tt.cluster_of(to_stop)?;
+        if fc != tc {
+            return None;
+        }
+        self.by_cluster.get(&fc.0).copied()
     }
 }
 

@@ -212,6 +212,27 @@ pub trait TimetableView: Sync {
     /// `TransferPolicy` overrides (used by the admissible backward bound).
     fn min_policy_transfer_sec(&self) -> u32;
 
+    /// Per-request user walk override (base seconds) that applies to an intermediate
+    /// transfer between `from_stop` and `to_stop`, if any. Views without user overrides
+    /// return `None`.
+    #[inline]
+    fn user_override_transfer_sec(&self, _from_stop: u32, _to_stop: u32) -> Option<u32> {
+        None
+    }
+
+    /// Base transfer seconds ignoring any per-request user override (what the transfer
+    /// would be by default). Equals [`Self::base_transfer_sec`] when no override applies.
+    #[inline]
+    fn default_transfer_sec(&self, from_stop: u32, to_stop: u32) -> u32 {
+        self.base_transfer_sec(from_stop, to_stop)
+    }
+
+    /// Visits every stop whose outgoing horizontal footpaths carry a per-request user
+    /// override. The cached static corridor graph is built WITHOUT overrides, so the
+    /// corridor layer re-adds these (possibly shorter) footpath edges to stay admissible.
+    #[inline]
+    fn visit_user_override_stops(&self, _f: &mut dyn FnMut(u32)) {}
+
     /// Optional stay-seated continuation trip index (`block_id`).
     fn stay_seated_next(&self, trip: u32) -> Option<u32>;
 

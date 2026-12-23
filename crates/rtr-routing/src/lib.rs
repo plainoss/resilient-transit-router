@@ -37,8 +37,9 @@ pub use forecast::{
     MolnParams, NUM_DELAY_BINS, NoForecastSource, StopEventForecast,
 };
 pub use hub_transfers::{
-    CompiledHubTransfers, HubTransferRule, HubTransferRules, HubZonePairRule, detect_station_zone,
-    detect_station_zone_with_platform, normalize_hub_name,
+    CompiledHubTransfers, HubTransferRule, HubTransferRules, HubZonePairRule,
+    USER_HUB_WALK_MAX_MINUTES, USER_HUB_WALK_MIN_MINUTES, UserHubWalks, detect_station_zone,
+    detect_station_zone_with_platform, normalize_hub_name, override_key_for_cluster,
 };
 pub use meat::{
     ItineraryMetrics, LegSummary, ResilientItinerary, RouteResponse, RoutingConfig,

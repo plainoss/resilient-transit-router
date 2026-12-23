@@ -117,7 +117,25 @@ pub struct CandidateTransitLeg {
     /// multiplied by `k_sweep_scale`.
     #[serde(default)]
     pub base_transfer_walk_before_sec: u32,
+    /// `true` when the transfer before this leg uses a per-request user walk override
+    /// (`hub_walks`); `base_transfer_walk_before_sec` is then the user's deliberate walk.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_user_override: bool,
+    /// Default (non-overridden) base transfer walk seconds for a user-overridden transfer
+    /// (`0` when `is_user_override` is `false`), so APIs can report `default_walk_min`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub default_transfer_walk_before_sec: u32,
     pub run_key: TransitRunKey,
+}
+
+#[inline]
+pub(crate) fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[inline]
+pub(crate) fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl CandidateTransitLeg {
@@ -942,6 +960,16 @@ fn materialize_raw_candidate<T: TimetableView>(
         }
         let board_sid = view.stop_id(board_st.stop)?.clone();
         let alight_sid = view.stop_id(alight_st.stop)?.clone();
+        let prev_alight_stop = legs.last().map(|l: &CandidateTransitLeg| l.alight_stop_idx);
+        let (is_user_override, default_transfer_walk_before_sec) =
+            match prev_alight_stop.filter(|_| ci > 0 && !is_stay_seated && base_walk > 0) {
+                Some(prev)
+                    if view.user_override_transfer_sec(prev, board_st.stop) == Some(base_walk) =>
+                {
+                    (true, view.default_transfer_sec(prev, board_st.stop))
+                }
+                _ => (false, 0),
+            };
         let run_key = TransitRunKey::try_new(
             LegKind::Transit,
             meta.operator_uid.clone(),
@@ -998,6 +1026,8 @@ fn materialize_raw_candidate<T: TimetableView>(
                 scale_intermediate_transfer_sec(base_walk, walk_pace, raw.k_sweep_scale)
             },
             base_transfer_walk_before_sec: base_walk,
+            is_user_override,
+            default_transfer_walk_before_sec,
             run_key,
         });
     }

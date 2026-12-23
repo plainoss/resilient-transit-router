@@ -479,6 +479,8 @@ mod tests {
             is_stay_seated_from_prev: false,
             transfer_walk_before_sec: 0,
             base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
             run_key,
         };
         Ok(CandidateItinerary {

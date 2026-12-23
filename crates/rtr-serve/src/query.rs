@@ -6,7 +6,8 @@
 //! name), `date` (`YYYY-MM-DD`, origin-local), `min_dep` / `max_dep`
 //! (`HH:MM` origin-local, `00..=29` hours, or UTC epoch seconds), `mode`
 //! (`flex|regional|sparpreis`), `walk_pace`, `max_transfers`, `risk`
-//! (`balanced|mean|p90`), `theta`, `alternatives` (`include_alternatives`).
+//! (`balanced|mean|p90`), `theta`, `alternatives` (`include_alternatives`),
+//! `hub_walks` (per-request transfer-walk overrides, see [`parse_hub_walks`]).
 
 use chrono::NaiveDate;
 use rtr_core::{
@@ -17,6 +18,8 @@ use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_timetable::Timetable;
 use rtr_timetable::station_search::resolve_query_stops;
 use serde::Deserialize;
+
+use rtr_routing::{USER_HUB_WALK_MAX_MINUTES, USER_HUB_WALK_MIN_MINUTES};
 
 use crate::config::{MAX_ROUTE_WINDOW_SEC, MAX_TRANSFERS_CAP};
 use crate::error::ApiError;
@@ -43,7 +46,8 @@ pub struct RouteParams {
     pub alternatives: Option<String>,
     /// Legacy SPA parameter accepted for compatibility (not yet modeled in v2 routing).
     pub miss_penalty: Option<String>,
-    /// Legacy SPA parameter accepted for compatibility.
+    /// Per-request user transfer-walk overrides: `key=minutes[,key=minutes...]` (see
+    /// [`parse_hub_walks`]); keys are the `override_key` of `transfer_nodes`.
     pub hub_walks: Option<String>,
     /// Legacy SPA parameter accepted for compatibility.
     pub sim: Option<String>,
@@ -247,6 +251,62 @@ pub fn build_query_request(
     Ok(req)
 }
 
+/// Maximum number of `key=minutes` entries accepted in one `hub_walks` parameter.
+pub const MAX_HUB_WALK_ENTRIES: usize = 32;
+
+/// Parses `hub_walks=<key>=<minutes>,<key2>=<minutes>` into `(key, base_seconds)` pairs.
+///
+/// * whitespace around keys, values, and commas is tolerated; empty entries are skipped;
+/// * entries without `=` or with an empty key are malformed and **ignored**;
+/// * a value that is not a finite non-negative number (`abc`, `-3`, `NaN`) is clearly
+///   invalid and yields `400`;
+/// * valid minutes are clamped to `[1, 60]` (so `0` becomes 1 min and `500` becomes 60 min);
+/// * more than [`MAX_HUB_WALK_ENTRIES`] entries yields `400`.
+///
+/// The key may itself contain `=`; the LAST `=` separates key from minutes.
+pub fn parse_hub_walks(raw: Option<&str>) -> Result<Vec<(String, u32)>, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        seen += 1;
+        if seen > MAX_HUB_WALK_ENTRIES {
+            return Err(ApiError::BadRequest(format!(
+                "hub_walks accepts at most {MAX_HUB_WALK_ENTRIES} entries"
+            )));
+        }
+        let Some((key, value)) = entry.rsplit_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() {
+            continue;
+        }
+        let minutes: f64 = value.parse().map_err(|_| {
+            ApiError::BadRequest(format!(
+                "invalid hub_walks minutes {value:?} for key {key:?}: expected a number"
+            ))
+        })?;
+        if !minutes.is_finite() || minutes < 0.0 {
+            return Err(ApiError::BadRequest(format!(
+                "invalid hub_walks minutes {value:?} for key {key:?}: must be a finite number >= 0"
+            )));
+        }
+        let minutes = minutes.clamp(
+            f64::from(USER_HUB_WALK_MIN_MINUTES),
+            f64::from(USER_HUB_WALK_MAX_MINUTES),
+        );
+        out.push((key.to_string(), (minutes * 60.0).round() as u32));
+    }
+    Ok(out)
+}
+
 /// Serve-level guards shared by `GET` and `POST` (beyond
 /// [`QueryRequest::validate`]).
 pub fn guard_request(req: &QueryRequest) -> Result<(), ApiError> {
@@ -264,4 +324,55 @@ pub fn guard_request(req: &QueryRequest) -> Result<(), ApiError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_walks_parse_tolerates_whitespace_and_ignores_malformed_pairs() {
+        assert!(parse_hub_walks(None).unwrap().is_empty());
+        assert!(parse_hub_walks(Some("  ")).unwrap().is_empty());
+        let got = parse_hub_walks(Some(
+            " mannheim hbf = 3 , ,stuttgart hbf=12.5, no_equals, =4, de:08222:1:1:2=7 ",
+        ))
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("mannheim hbf".to_string(), 180),
+                ("stuttgart hbf".to_string(), 750),
+                ("de:08222:1:1:2".to_string(), 420),
+            ]
+        );
+    }
+
+    #[test]
+    fn hub_walks_parse_clamps_range_and_rejects_clearly_invalid_numbers() {
+        let got = parse_hub_walks(Some("a=0,b=500,c=1")).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("a".to_string(), 60),
+                ("b".to_string(), 3600),
+                ("c".to_string(), 60)
+            ]
+        );
+        for bad in ["a=abc", "a=-3", "a=NaN", "a=inf", "a="] {
+            assert!(
+                matches!(parse_hub_walks(Some(bad)), Err(ApiError::BadRequest(_))),
+                "{bad} must be a 400"
+            );
+        }
+        let many = (0..=MAX_HUB_WALK_ENTRIES)
+            .map(|i| format!("k{i}=3"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(matches!(
+            parse_hub_walks(Some(&many)),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
 }

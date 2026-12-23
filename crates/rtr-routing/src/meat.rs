@@ -23,6 +23,7 @@ use crate::forecast::{ForecastAvailability, ForecastSource, StopEventForecast};
 use crate::pool::RoutingPool;
 use crate::raptor::{
     CandidateItinerary, RaptorConfig, discover_candidates, discover_candidates_with_corridor,
+    is_false, is_zero_u32, scale_intermediate_transfer_sec,
 };
 use crate::rng::{AntitheticTrialRng, DEFAULT_MC_TRIALS, DeterministicRng, RngSeedRecord};
 use crate::timetable_view::TimetableView;
@@ -72,6 +73,12 @@ pub struct LegSummary {
     pub transfer_walk_before_sec: u32,
     #[serde(default)]
     pub base_transfer_walk_before_sec: u32,
+    /// Transfer before this leg uses a per-request user walk override (`hub_walks`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_user_override: bool,
+    /// Default (non-overridden) base walk seconds when `is_user_override` (else `0`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub default_transfer_walk_before_sec: u32,
     #[serde(default)]
     pub board_seq: u32,
     #[serde(default)]
@@ -281,15 +288,34 @@ fn rescore_candidate(
                 .map_or(sched_arr_min - 15.0, |rt| rt.max(sched_arr_min - 15.0));
             let walk_params = if i > 0 && !leg.is_stay_seated_from_prev {
                 let base_walk_min = f64::from(leg.base_transfer_walk_before_sec) / 60.0;
-                walk_triangular_params_with_platform(
-                    base_walk_min.max(1.0),
-                    (base_walk_min * 0.7).max(1.5),
-                    false,
-                    req.walk_pace,
-                    false,
-                    false,
-                    None,
-                )
+                if leg.is_user_override {
+                    // Deliberate user walk: pace applied once to the base walk, no hub
+                    // platform-delta inflation (copula `is_user_override` branch).
+                    let eff_walk_min = f64::from(scale_intermediate_transfer_sec(
+                        leg.base_transfer_walk_before_sec,
+                        req.walk_pace,
+                        1.0,
+                    )) / 60.0;
+                    walk_triangular_params_with_platform(
+                        eff_walk_min,
+                        (eff_walk_min * 0.7).max(1.5),
+                        true,
+                        req.walk_pace,
+                        false,
+                        false,
+                        None,
+                    )
+                } else {
+                    walk_triangular_params_with_platform(
+                        base_walk_min.max(1.0),
+                        (base_walk_min * 0.7).max(1.5),
+                        false,
+                        req.walk_pace,
+                        false,
+                        false,
+                        None,
+                    )
+                }
             } else {
                 (0.0, 0.0, 0.0)
             };
@@ -577,6 +603,8 @@ pub fn score_candidates<F: ForecastSource>(
                 is_stay_seated_from_prev: l.is_stay_seated_from_prev,
                 transfer_walk_before_sec: l.transfer_walk_before_sec,
                 base_transfer_walk_before_sec: l.base_transfer_walk_before_sec,
+                is_user_override: l.is_user_override,
+                default_transfer_walk_before_sec: l.default_transfer_walk_before_sec,
                 board_seq: l.board_seq,
                 alight_seq: l.alight_seq,
                 board_stop_idx: l.board_stop_idx,
@@ -779,6 +807,8 @@ mod tests {
             is_stay_seated_from_prev: false,
             transfer_walk_before_sec: scaled_walk_sec,
             base_transfer_walk_before_sec: base_walk_sec,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
             run_key: key,
         }
     }
