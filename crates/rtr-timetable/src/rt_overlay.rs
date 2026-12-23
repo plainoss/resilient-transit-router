@@ -622,6 +622,11 @@ fn default_feed_provenance(ov: &RtOverlay) -> Option<(Option<FeedId>, Option<Str
     }
 }
 
+fn is_primary_stale(base_ts: Option<EpochSec>, primary_ts: Option<EpochSec>) -> bool {
+    matches!((base_ts, primary_ts), (Some(bt), Some(pt)) if pt < bt)
+        || (base_ts.is_some() && primary_ts.is_none())
+}
+
 fn expand_trip_stops(tr: &TripRt, n_stops: usize) -> Vec<StopEventRt> {
     if tr.state.is_unavailable() {
         return vec![
@@ -635,31 +640,47 @@ fn expand_trip_stops(tr: &TripRt, n_stops: usize) -> Vec<StopEventRt> {
             n_stops
         ];
     }
-    if !tr.stop_events.is_empty() {
-        let mut expanded = tr.stop_events.clone();
-        if expanded.len() < n_stops {
-            expanded.resize(n_stops, StopEventRt::NO_DATA);
-        }
-        return expanded;
-    }
-    if let Some(d) = tr.trip_delay_sec {
-        let state = if tr.state == RealtimeState::NoData {
-            StopEventRt::from_delays(Some(d), Some(d)).state
-        } else {
-            tr.state
-        };
-        return vec![
+    let fallback_ev = match tr.trip_delay_sec {
+        Some(d) => {
+            let state = if tr.state == RealtimeState::NoData {
+                StopEventRt::from_delays(Some(d), Some(d)).state
+            } else {
+                tr.state
+            };
             StopEventRt {
                 arr_delay_sec: Some(d),
                 dep_delay_sec: Some(d),
                 state,
                 track_changed: false,
                 uncertainty_sec: None,
-            };
-            n_stops
-        ];
+            }
+        }
+        None => StopEventRt {
+            arr_delay_sec: None,
+            dep_delay_sec: None,
+            state: tr.state,
+            track_changed: tr.state == RealtimeState::TrackChanged,
+            uncertainty_sec: None,
+        },
+    };
+    if !tr.stop_events.is_empty() {
+        let mut expanded = tr.stop_events.clone();
+        if let Some(d) = tr.trip_delay_sec {
+            // Preserve trip-level delay fallback on non-NoData/non-unavailable stops
+            // before merge_trip_rt clears trip_delay_sec.
+            for ev in &mut expanded {
+                if !ev.is_unavailable() && ev.state != RealtimeState::NoData {
+                    ev.arr_delay_sec = ev.arr_delay_sec.or(Some(d));
+                    ev.dep_delay_sec = ev.dep_delay_sec.or(Some(d));
+                }
+            }
+        }
+        if expanded.len() < n_stops {
+            expanded.resize(n_stops, fallback_ev);
+        }
+        return expanded;
     }
-    vec![StopEventRt::NO_DATA; n_stops]
+    vec![fallback_ev; n_stops]
 }
 
 fn choose_stop_winner(
@@ -768,21 +789,47 @@ fn derive_trip_state(
     }
 }
 
-fn merge_track_overrides(base: &[(u32, String)], primary: &[(u32, String)]) -> Vec<(u32, String)> {
-    let mut map: BTreeMap<u32, String> = BTreeMap::new();
+fn merge_track_overrides(
+    base: &[(u32, String)],
+    base_update_ts: Option<EpochSec>,
+    base_provs: Option<&[StopProvenance]>,
+    primary: &[(u32, String)],
+    primary_update_ts: Option<EpochSec>,
+    primary_provs: Option<&[StopProvenance]>,
+) -> Vec<(u32, String)> {
+    let mut base_map: BTreeMap<u32, String> = BTreeMap::new();
     for (pos, track) in base {
         let trimmed = track.trim();
         if !trimmed.is_empty() {
-            map.insert(*pos, trimmed.to_string());
+            base_map.insert(*pos, trimmed.to_string());
         }
     }
+    let mut primary_map: BTreeMap<u32, String> = BTreeMap::new();
     for (pos, track) in primary {
         let trimmed = track.trim();
         if !trimmed.is_empty() {
-            map.insert(*pos, trimmed.to_string());
+            primary_map.insert(*pos, trimmed.to_string());
         }
     }
-    map.into_iter().collect()
+    for (pos, p_track) in primary_map {
+        let Some(existing) = base_map.get_mut(&pos) else {
+            base_map.insert(pos, p_track);
+            continue;
+        };
+        let p_idx = pos as usize;
+        let base_ts = base_provs
+            .and_then(|v| v.get(p_idx))
+            .and_then(|p| p.obs_ts)
+            .or(base_update_ts);
+        let primary_ts = primary_provs
+            .and_then(|v| v.get(p_idx))
+            .and_then(|p| p.obs_ts)
+            .or(primary_update_ts);
+        if !is_primary_stale(base_ts, primary_ts) {
+            *existing = p_track;
+        }
+    }
+    base_map.into_iter().collect()
 }
 
 fn merge_feed_meta(base: &[FeedRtMeta], primary: &[FeedRtMeta]) -> Vec<FeedRtMeta> {
@@ -844,7 +891,14 @@ fn merge_trip_rt(
     primary_provs: Option<&[StopProvenance]>,
     primary_default: Option<&(Option<FeedId>, Option<String>)>,
 ) -> (TripRt, Option<Vec<StopProvenance>>) {
-    let track_overrides = merge_track_overrides(&base_rt.track_overrides, &primary_rt.track_overrides);
+    let track_overrides = merge_track_overrides(
+        &base_rt.track_overrides,
+        base_rt.update_ts,
+        base_provs,
+        &primary_rt.track_overrides,
+        primary_rt.update_ts,
+        primary_provs,
+    );
     let update_ts = match (base_rt.update_ts, primary_rt.update_ts) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
@@ -904,32 +958,42 @@ fn merge_trip_rt(
             .or(primary_rt.update_ts);
 
         let winner = choose_stop_winner(base_ev.state, base_ts, primary_ev.state, primary_ts);
+        let primary_is_stale = is_primary_stale(base_ts, primary_ts);
         let mut ev = match winner {
             StopWinner::Primary => {
                 let mut chosen = primary_ev;
-                // A platform-change-only event must not erase active delays on the stop.
-                if chosen.state == RealtimeState::TrackChanged
-                    && chosen.arr_delay_sec.is_none()
-                    && chosen.dep_delay_sec.is_none()
+                // Preserve missing half-event delays, uncertainty, and track_changed
+                // from an active base stop so /departures- or /arrivals-only updates
+                // never erase the complementary half-event.
+                if !chosen.is_unavailable()
                     && !base_ev.is_unavailable()
                     && base_ev.state != RealtimeState::NoData
                 {
-                    chosen.arr_delay_sec = base_ev.arr_delay_sec;
-                    chosen.dep_delay_sec = base_ev.dep_delay_sec;
-                    chosen.state = base_ev.state;
-                    chosen.track_changed = true;
-                    if chosen.uncertainty_sec.is_none() {
-                        chosen.uncertainty_sec = base_ev.uncertainty_sec;
+                    let is_track_only = chosen.state == RealtimeState::TrackChanged
+                        && primary_ev.arr_delay_sec.is_none()
+                        && primary_ev.dep_delay_sec.is_none();
+                    chosen.arr_delay_sec = chosen.arr_delay_sec.or(base_ev.arr_delay_sec);
+                    chosen.dep_delay_sec = chosen.dep_delay_sec.or(base_ev.dep_delay_sec);
+                    chosen.uncertainty_sec = chosen.uncertainty_sec.or(base_ev.uncertainty_sec);
+                    chosen.track_changed |= base_ev.track_changed;
+                    if is_track_only {
+                        chosen.state = base_ev.state;
+                        chosen.track_changed = true;
                     }
                 }
                 chosen
             }
             StopWinner::Base => {
                 let mut chosen = base_ev;
-                let primary_is_stale =
-                    matches!((base_ts, primary_ts), (Some(bt), Some(pt)) if pt < bt);
-                if !chosen.is_unavailable() && primary_ev.track_changed && !primary_is_stale {
-                    chosen.track_changed = true;
+                if !chosen.is_unavailable()
+                    && !primary_ev.is_unavailable()
+                    && primary_ev.state != RealtimeState::NoData
+                    && !primary_is_stale
+                {
+                    chosen.arr_delay_sec = chosen.arr_delay_sec.or(primary_ev.arr_delay_sec);
+                    chosen.dep_delay_sec = chosen.dep_delay_sec.or(primary_ev.dep_delay_sec);
+                    chosen.uncertainty_sec = chosen.uncertainty_sec.or(primary_ev.uncertainty_sec);
+                    chosen.track_changed |= primary_ev.track_changed;
                 }
                 chosen
             }
@@ -1024,7 +1088,10 @@ fn merge_trip_rt(
 ///    so every upstream feed hash and `license_tag` is retained.
 /// 5. **Handles both open-only merges (`gtfs.de` + `siri`) and gated overlays
 ///    (`open_base` + `openboards`).** For open-only pipelines, prefer
-///    [`merge_open_rt_overlays`].
+///    [`merge_open_rt_overlays`]. Trips present in only one overlay preserve
+///    that overlay's existing `stop_provenance` without allocating defaults
+///    (license gating stays enforced via `feed_meta`); producers needing
+///    per-stop provenance on untouched trips should populate it directly.
 pub fn merge_rt_overlays(
     tt: &Timetable,
     base: &RtOverlay,
@@ -1728,5 +1795,231 @@ mod tests {
             },
         );
         assert!(ov_prov.contains_commercial_gated());
+    }
+
+    #[test]
+    fn merge_preserves_half_event_delays_and_uncertainty_and_track_changed() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        let mut base = RtOverlay::empty();
+        base.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(120),
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: Some(120),
+                        dep_delay_sec: Some(120),
+                        state: RealtimeState::Delayed(120),
+                        track_changed: true,
+                        uncertainty_sec: Some(30),
+                    },
+                    StopEventRt::from_delays(Some(100), Some(110)),
+                    StopEventRt::from_delays(Some(90), None),
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+
+        let mut primary = RtOverlay::empty();
+        primary.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(180),
+                stop_events: vec![
+                    // /departures-only update: must retain base arrival, uncertainty, track_changed.
+                    StopEventRt::from_delays(None, Some(180)),
+                    // /arrivals-only update: must retain base departure.
+                    StopEventRt::from_delays(Some(150), None),
+                    // Non-stale complementary half-event when base wins (older primary below tests stale).
+                    StopEventRt::from_delays(None, Some(200)),
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1100)),
+                track_overrides: Vec::new(),
+            },
+        );
+
+        let merged = merge_rt_overlays(&tt, &base, &primary, 2);
+        assert_eq!(merged.arr_delay_sec(tidx, 0), Some(120));
+        assert_eq!(merged.dep_delay_sec(tidx, 0), Some(180));
+        let ev0 = merged.stop_event(tidx, 0);
+        assert!(ev0.track_changed);
+        assert_eq!(ev0.uncertainty_sec, Some(30));
+
+        assert_eq!(merged.arr_delay_sec(tidx, 1), Some(150));
+        assert_eq!(merged.dep_delay_sec(tidx, 1), Some(110));
+
+        assert_eq!(merged.arr_delay_sec(tidx, 2), Some(90));
+        assert_eq!(merged.dep_delay_sec(tidx, 2), Some(200));
+
+        // Base wins when primary is stale; stale half-event must NOT backfill.
+        let mut stale_primary = RtOverlay::empty();
+        stale_primary.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(999),
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(None, Some(999)),
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(900)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let kept = merge_rt_overlays(&tt, &base, &stale_primary, 3);
+        assert_eq!(kept.arr_delay_sec(tidx, 2), Some(90));
+        assert_eq!(kept.dep_delay_sec(tidx, 2), None);
+    }
+
+    #[test]
+    fn merge_track_overrides_respects_per_stop_freshness() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        let mut base = RtOverlay::empty();
+        base.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(60),
+                state: RealtimeState::Delayed(60),
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(2000)),
+                track_overrides: vec![(1, "4".to_string()), (2, "9".to_string())],
+            },
+        );
+        // Primary is older overall (1500 < 2000), except stop 2 has fresher obs_ts (2500).
+        let mut primary = RtOverlay::empty();
+        primary.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(120),
+                state: RealtimeState::Delayed(120),
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(1500)),
+                track_overrides: vec![
+                    (1, "STALE_11".to_string()),
+                    (2, "7".to_string()),
+                    (3, "12".to_string()),
+                ],
+            },
+        );
+        primary.set_stop_provenance(
+            tidx,
+            2,
+            StopProvenance {
+                obs_ts: Some(EpochSec::new(2500)),
+                source_id: None,
+                license_tag: None,
+            },
+        );
+
+        let merged = merge_rt_overlays(&tt, &base, &primary, 4);
+        assert_eq!(merged.live_track_at(tidx, 1), Some("4"));
+        assert_eq!(merged.live_track_at(tidx, 2), Some("7"));
+        assert_eq!(merged.live_track_at(tidx, 3), Some("12"));
+
+        // Untimestamped primary must NOT overwrite timestamped base track override.
+        let mut unts_primary = RtOverlay::empty();
+        unts_primary.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(120),
+                state: RealtimeState::Delayed(120),
+                stop_events: Vec::new(),
+                update_ts: None,
+                track_overrides: vec![(1, "UNTS".to_string())],
+            },
+        );
+        let kept = merge_rt_overlays(&tt, &base, &unts_primary, 5);
+        assert_eq!(kept.live_track_at(tidx, 1), Some("4"));
+    }
+
+    #[test]
+    fn merge_expands_short_stop_events_and_scheduled_state_without_delay() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        // 1. Short stop_events (len=2 < 4) with trip_delay_sec=300 preserves +300 on stops 2..4
+        //    and backfills missing dep half on stop 0.
+        let mut base_short = RtOverlay::empty();
+        base_short.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(300),
+                state: RealtimeState::Delayed(300),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(240), None),
+                    StopEventRt::from_delays(Some(270), Some(280)),
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut primary = RtOverlay::empty();
+        primary.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(420),
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(Some(420), Some(420)),
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1100)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let merged = merge_rt_overlays(&tt, &base_short, &primary, 2);
+        assert_eq!(merged.arr_delay_sec(tidx, 0), Some(240));
+        assert_eq!(merged.dep_delay_sec(tidx, 0), Some(300));
+        assert_eq!(merged.arr_delay_sec(tidx, 1), Some(270));
+        assert_eq!(merged.dep_delay_sec(tidx, 1), Some(280));
+        assert_eq!(merged.arr_delay_sec(tidx, 2), Some(420));
+        assert_eq!(merged.arr_delay_sec(tidx, 3), Some(300));
+        assert_eq!(merged.dep_delay_sec(tidx, 3), Some(300));
+
+        // 2. Empty stop_events + trip_delay_sec: None + state: Scheduled preserves Scheduled.
+        let mut base_sched = RtOverlay::empty();
+        base_sched.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Scheduled,
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut primary_one = RtOverlay::empty();
+        primary_one.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(60),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(60), Some(60)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1100)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let merged_sched = merge_rt_overlays(&tt, &base_sched, &primary_one, 3);
+        assert_eq!(merged_sched.stop_event(tidx, 0).state, RealtimeState::Delayed(60));
+        assert_eq!(merged_sched.stop_event(tidx, 1).state, RealtimeState::Scheduled);
+        assert_eq!(merged_sched.stop_event(tidx, 3).state, RealtimeState::Scheduled);
     }
 }
