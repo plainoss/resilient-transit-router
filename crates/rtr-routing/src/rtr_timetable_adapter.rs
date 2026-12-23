@@ -1601,6 +1601,10 @@ mod tests {
             risk: RiskProfile::Balanced,
             theta: 0.025,
             include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
         };
         let resp = route_query(
             &view,

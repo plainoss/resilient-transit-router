@@ -5,7 +5,7 @@
 //! routing runs on the dedicated [`rtr_routing::RoutingPool`] via
 //! `spawn_blocking` behind a bounded semaphore gate.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -16,6 +16,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
+use rtr_core::dto::SimAdjustment;
 use rtr_core::{
     AgencyId, ClusterEpoch, ClusterId, DegradedReason, EpochSec, FeedHealth, JourneyUidKey,
     JourneyUidV2, OperatorUid, QueryRequest, RealtimeState, RiskProfile, RtEpoch, SchedEpoch,
@@ -23,13 +24,13 @@ use rtr_core::{
 };
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_routing::{
-    CompiledHubTransfers, ForecastAvailability, ForecastSource, ResilientItinerary, RouteResponse,
-    TimetableRtView, UserHubWalks, compute_backward_corridor_bound,
-    compute_backward_corridor_bound_with_static, discover_candidates_with_corridor,
-    score_candidates,
+    CandidateItinerary, CompiledHubTransfers, ForecastAvailability, ForecastSource,
+    OverlayExtraRoutes, ResilientItinerary, RouteResponse, TimetableRtView, UserHubWalks,
+    compute_backward_corridor_bound, compute_backward_corridor_bound_with_static,
+    compute_route_delay_bounds, discover_candidates_with_corridor, score_candidates,
 };
 use rtr_timetable::station_search::{StationSuggestion, search_hubs};
-use rtr_timetable::{RtOverlay, Timetable, TripIdx};
+use rtr_timetable::{RtOverlay, StopEventRt, Timetable, TripIdx, TripRt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -39,7 +40,7 @@ use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request, parse_hub_walks};
 use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess, assess_for_snapshot};
 use crate::reload::berlin_date;
-use crate::shadow::{ShadowJob, prune_candidates_pre_mc};
+use crate::shadow::{MAX_PRE_MC_CANDIDATES, ShadowJob, prune_candidates_pre_mc};
 use crate::state::AppState;
 use crate::world::{Generations, SnapshotError, WorldSnapshot};
 
@@ -906,6 +907,7 @@ fn origin_date_and_anchor(
     tt: &Timetable,
     origin: &ClusterId,
     ref_epoch_sec: i64,
+    requested_date: Option<NaiveDate>,
 ) -> Result<(String, i64), ApiError> {
     use chrono::TimeZone;
     let tz = tt
@@ -914,14 +916,21 @@ fn origin_date_and_anchor(
         .and_then(|c| tt.stop_tz(c.anchor))
         .and_then(|id| parse_tz(id).ok())
         .unwrap_or(chrono_tz::UTC);
-    let date = chrono::DateTime::from_timestamp(ref_epoch_sec, 0)
-        .map(|dt| tz.from_utc_datetime(&dt.naive_utc()).date_naive())
-        .or_else(|| berlin_date(EpochSec::new(ref_epoch_sec)))
-        .ok_or_else(|| {
-            ApiError::Internal(format!(
-                "reference epoch {ref_epoch_sec} out of range for date resolution"
-            ))
-        })?;
+    // An explicit `date=` pins the service-day anchor, so a window that runs past local
+    // midnight (`min_dep=25:30`, up to 29:59) keeps `*_min` relative to that service day
+    // instead of silently re-anchoring on the calendar day of `min_dep`. This lets paging
+    // clients continue after midnight with consistent `dep_min` values.
+    let date = match requested_date {
+        Some(d) => d,
+        None => chrono::DateTime::from_timestamp(ref_epoch_sec, 0)
+            .map(|dt| tz.from_utc_datetime(&dt.naive_utc()).date_naive())
+            .or_else(|| berlin_date(EpochSec::new(ref_epoch_sec)))
+            .ok_or_else(|| {
+                ApiError::Internal(format!(
+                    "reference epoch {ref_epoch_sec} out of range for date resolution"
+                ))
+            })?,
+    };
     let day_anchor = service_day_anchor_utc(date, tz).ok_or_else(|| {
         ApiError::Internal(format!(
             "no valid local midnight for date {date} in timezone {tz}"
@@ -982,6 +991,12 @@ struct LegApiView {
     live_upstream_station: Option<String>,
     live_canceled: bool,
     is_ml_forecast: bool,
+    /// Why this leg has no ML forecast (`None` when it has one): `completed` (already ran —
+    /// outside the live inference window and no longer retained), `beyond_horizon` (alights
+    /// later than the inference lookahead), `not_covered` (inside the window but not inferred,
+    /// e.g. batch cap / first cycle after a restart) or `model_unavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forecast_reason: Option<&'static str>,
     is_telemetry_missing: bool,
     expected_dep_delay_min: Option<f64>,
     expected_arr_delay_min: Option<f64>,
@@ -1051,8 +1066,17 @@ struct FallbackOptionApiView {
     wait_added_min: f64,
     scheduled_final_arr_min: i64,
     expected_final_arr_min: f64,
+    /// Expected fallback arrival minus the *on-plan* arrival (live-adjusted when known), i.e.
+    /// how much later than Plan A the fallback is expected to arrive. Signed.
     expected_added_delay_min: f64,
+    /// Scheduled fallback arrival minus the scheduled Plan A arrival (whole service-day
+    /// minutes): the single "+Nm later" number the SPA shows everywhere. Signed.
+    later_than_plan_min: i64,
+    /// `P(this fallback is used | you reach this transfer)`; with the Plan A catch probability
+    /// the siblings of one transfer sum to 1 (up to cancellations).
     trigger_prob: f64,
+    /// `trigger_prob` × `P(reaching this transfer on plan)`; overall probability of the
+    /// scenario across the whole itinerary.
     joint_prob: f64,
     min_trigger_delay_min: i64,
     max_trigger_delay_min: i64,
@@ -1074,6 +1098,12 @@ struct TransferNodeApiView {
     to_station_name: String,
     scheduled_buffer_min: i64,
     effective_buffer_min: Option<i64>,
+    /// Gap the Monte Carlo actually plans with when the outgoing train has an announced live
+    /// departure delay: the delay is only partly credited (1-minute door-closing haircut plus a
+    /// 15% recovery discount), so this can be a couple of minutes below `effective_buffer_min`.
+    /// Omitted when it rounds to the announced gap (or there is no live departure delay).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credited_buffer_min: Option<i64>,
     min_transfer_min: i64,
     default_walk_min: i64,
     floor_walk_min: Option<i64>,
@@ -1128,6 +1158,14 @@ struct ItineraryApiView {
     is_canceled: bool,
     canceled_reason: Option<&'static str>,
     score: Option<f64>,
+    /// Truthful availability of ML forecasts for this itinerary: `full`, `partial` (some legs
+    /// uncovered), `completed` (every leg already ran), `in_progress` (running but uncovered),
+    /// `beyond_horizon` (too early — see `forecast_opens_in_min`), `not_covered`,
+    /// `model_unavailable`.
+    forecast_status: &'static str,
+    /// Minutes until the first leg enters the forecast horizon (`beyond_horizon` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forecast_opens_in_min: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -1142,11 +1180,13 @@ struct RouteApiResponse<'a> {
     forecast_availability: &'a ForecastAvailability,
     rng_record: &'a rtr_routing::RngSeedRecord,
     itineraries: Vec<ItineraryApiView>,
-    best_tradeoff_id: &'a Option<String>,
-    best_reliable_id: &'a Option<String>,
-    best_mean_id: &'a Option<String>,
-    best_cvar90_id: &'a Option<String>,
-    best_p90_id: &'a Option<String>,
+    best_tradeoff_id: Option<String>,
+    best_reliable_id: Option<String>,
+    best_mean_id: Option<String>,
+    best_cvar90_id: Option<String>,
+    best_p90_id: Option<String>,
+    truncated: bool,
+    total_candidates: usize,
     // Existing v2 envelope fields.
     degraded: bool,
     degraded_reason: DegradedReason,
@@ -1326,6 +1366,112 @@ fn build_fallback_legs(
         .collect()
 }
 
+/// Arrival (service-day minutes) if everything runs on plan: live-adjusted when the RT
+/// overlay already moved the itinerary, else scheduled. This is the single reference every
+/// "fallback arrives N minutes later" number is measured against.
+fn plan_arrival_min(it: &ResilientItinerary, day_anchor: i64) -> f64 {
+    let arr_eff = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
+    (arr_eff - day_anchor) as f64 / 60.0
+}
+
+/// Wall-clock context used to explain *why* a leg/itinerary has no ML forecast.
+#[derive(Debug, Clone, Copy)]
+struct ForecastCtx {
+    now_sec: i64,
+    /// Live inference lookahead: later stop events are never inferred.
+    horizon_sec: i64,
+    /// `route.forecast_availability.is_available()`.
+    model_available: bool,
+}
+
+fn leg_forecast_reason(l: &rtr_routing::LegSummary, ctx: ForecastCtx) -> Option<&'static str> {
+    if l.has_forecast {
+        return None;
+    }
+    if !ctx.model_available {
+        return Some("model_unavailable");
+    }
+    let arr = l.rt_arr.map_or(l.sched_arr.get(), RtEpoch::get);
+    Some(if arr <= ctx.now_sec {
+        "completed"
+    } else if arr > ctx.now_sec.saturating_add(ctx.horizon_sec) {
+        "beyond_horizon"
+    } else {
+        "not_covered"
+    })
+}
+
+/// `(forecast_status, forecast_opens_in_min)` for an itinerary (see
+/// [`ItineraryApiView::forecast_status`]).
+fn itinerary_forecast_status(
+    it: &ResilientItinerary,
+    ctx: ForecastCtx,
+) -> (&'static str, Option<i64>) {
+    let n_legs = it.legs.len();
+    let with_fc = it.legs.iter().filter(|l| l.has_forecast).count();
+    if n_legs > 0 && with_fc == n_legs {
+        return ("full", None);
+    }
+    if with_fc > 0 {
+        return ("partial", None);
+    }
+    if !ctx.model_available {
+        return ("model_unavailable", None);
+    }
+    let arr_eff = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
+    let dep_eff = it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get);
+    if arr_eff <= ctx.now_sec {
+        return ("completed", None);
+    }
+    // The first leg alights first: once it is inside the horizon, inference can cover it.
+    let first_alight = it.legs.first().map_or(arr_eff, |l| {
+        l.rt_arr.map_or(l.sched_arr.get(), RtEpoch::get)
+    });
+    let opens_at = first_alight.saturating_sub(ctx.horizon_sec);
+    if opens_at > ctx.now_sec {
+        let mins = (opens_at - ctx.now_sec + 59).div_euclid(60);
+        return ("beyond_horizon", Some(mins));
+    }
+    if dep_eff <= ctx.now_sec {
+        ("in_progress", None)
+    } else {
+        ("not_covered", None)
+    }
+}
+
+/// Re-distributes `miss` (the Monte Carlo probability of missing a transfer) over the
+/// fallback options in proportion to their delay-PMF mass; when the PMF carries no mass the
+/// next-catchable (first) option takes it all. Afterwards `probs` sums to `miss` (or to 0 when
+/// there is no fallback at all).
+fn rescale_to_miss_mass(probs: &mut [f64], miss: f64) {
+    let total: f64 = probs.iter().map(|p| p.max(0.0)).sum();
+    for (i, p) in probs.iter_mut().enumerate() {
+        *p = if total > 1e-9 {
+            miss * p.max(0.0) / total
+        } else if i == 0 {
+            miss
+        } else {
+            0.0
+        };
+    }
+}
+
+/// Onward catch probability of the sub-journey that starts on leg `li` of `alt`
+/// (product of its remaining transfers); `1.0` when it has none or no forecast.
+fn onward_catch_prob(alt: &ResilientItinerary, li: usize) -> f64 {
+    if alt.legs.len().saturating_sub(li) <= 1 {
+        1.0
+    } else if alt.metrics.has_forecast && !alt.metrics.transfer_catch_probs.is_empty() {
+        alt.metrics
+            .transfer_catch_probs
+            .iter()
+            .skip(li)
+            .fold(1.0f64, |acc, &p| acc * p.clamp(0.0, 1.0))
+    } else {
+        1.0
+    }
+}
+
 fn it_expected_final_arr_min(it: &ResilientItinerary, day_anchor: i64) -> f64 {
     if it.metrics.has_forecast
         && let Some(dur) = finite_opt(it.metrics.expected_duration_min)
@@ -1352,6 +1498,8 @@ fn build_transfer_fallbacks(
     min_transfer_min: i64,
     max_catch_delay_min: i64,
     day_anchor: i64,
+    catch_prob_here: Option<f64>,
+    reach_prob: f64,
 ) -> Vec<FallbackOptionApiView> {
     let transfer_cluster = tt
         .cluster_of(rtr_timetable::StopIdx(next.board_stop_idx))
@@ -1376,7 +1524,15 @@ fn build_transfer_fallbacks(
         }
         match best_by_trip.get_mut(&trip_idx) {
             Some(existing) => {
-                if alt.arr_sched < existing.1.arr_sched {
+                // Same train, several itineraries boarding it: prefer one whose onward
+                // connections are not doomed, then the earliest arrival.
+                let doomed = |a: &ResilientItinerary, l: usize| onward_catch_prob(a, l) < 0.05;
+                let better = match (doomed(alt, li), doomed(existing.1, existing.0)) {
+                    (false, true) => true,
+                    (true, false) => false,
+                    _ => alt.arr_sched < existing.1.arr_sched,
+                };
+                if better {
                     *existing = (li, alt);
                 }
             }
@@ -1400,7 +1556,8 @@ fn build_transfer_fallbacks(
     let next_eff_dep_min =
         (next.rt_dep.map_or(next.sched_dep.get(), RtEpoch::get) - day_anchor) as f64 / 60.0;
     let missed_route_short = format_train_label(&next.line_name, &next.service_class);
-    let base_exp_final_arr = it_expected_final_arr_min(it, day_anchor);
+    let plan_arr_min = plan_arrival_min(it, day_anchor);
+    let plan_sched_arr_min = (it.arr_sched.get() - day_anchor).div_euclid(60);
 
     let mut out = Vec::with_capacity(cands.len());
     let mut cursor_min = (max_catch_delay_min + 1).max(0);
@@ -1428,18 +1585,9 @@ fn build_transfer_fallbacks(
         } else {
             format!("If +{cursor_min}..{max_trigger_delay_min}m late")
         };
-        let catch_prob = if alt.legs.len().saturating_sub(*li) <= 1 {
-            1.0
-        } else if alt.metrics.has_forecast && !alt.metrics.transfer_catch_probs.is_empty() {
-            alt.metrics
-                .transfer_catch_probs
-                .iter()
-                .skip(*li)
-                .fold(1.0f64, |acc, &p| acc * p.clamp(0.0, 1.0))
-        } else {
-            1.0
-        };
+        let catch_prob = onward_catch_prob(alt, *li);
         let exp_final_arr = it_expected_final_arr_min(alt, day_anchor);
+        let sched_final_arr_min = (alt.arr_sched.get() - day_anchor).div_euclid(60);
         out.push(FallbackOptionApiView {
             trigger_label,
             next_trip_id: trip_id_string(tt, alt, *li, al.trip_idx),
@@ -1448,9 +1596,10 @@ fn build_transfer_fallbacks(
             next_live_dep_delay_min: al.dep_delay_sec.map(|s| f64::from(s) / 60.0),
             next_eff_dep_min: al_eff_dep_min,
             wait_added_min: (al_eff_dep_min - next_eff_dep_min).max(0.0),
-            scheduled_final_arr_min: (alt.arr_sched.get() - day_anchor).div_euclid(60),
+            scheduled_final_arr_min: sched_final_arr_min,
             expected_final_arr_min: exp_final_arr,
-            expected_added_delay_min: (exp_final_arr - base_exp_final_arr).max(0.0),
+            expected_added_delay_min: exp_final_arr - plan_arr_min,
+            later_than_plan_min: sched_final_arr_min - plan_sched_arr_min,
             trigger_prob,
             joint_prob: trigger_prob,
             min_trigger_delay_min: cursor_min,
@@ -1463,6 +1612,23 @@ fn build_transfer_fallbacks(
             fallback_legs: build_fallback_legs(tt, alt, *li, day_anchor),
         });
         cursor_min = max_trigger_delay_min.saturating_add(1);
+    }
+    // The delay PMF only says *how late* the incoming train is; the Monte Carlo catch
+    // probability additionally accounts for stochastic walking time, so "missed" mass can
+    // exceed what the PMF ranges alone cover. Re-distribute the MC miss mass over the
+    // fallbacks in proportion to their PMF mass so that, per transfer,
+    //   catch_prob + Σ trigger_prob ≈ 1,
+    // and scale by the probability of reaching this transfer on plan for the overall share.
+    if let Some(c) = catch_prob_here.filter(|c| c.is_finite()) {
+        let mut probs: Vec<f64> = out.iter().map(|f| f.trigger_prob).collect();
+        rescale_to_miss_mass(&mut probs, (1.0 - c).clamp(0.0, 1.0));
+        for (f, p) in out.iter_mut().zip(probs) {
+            f.trigger_prob = p;
+        }
+    }
+    let reach = reach_prob.clamp(0.0, 1.0);
+    for f in &mut out {
+        f.joint_prob = f.trigger_prob * reach;
     }
     out
 }
@@ -1506,7 +1672,8 @@ fn build_origin_cancel_fallbacks(
         (first.rt_dep.map_or(first.sched_dep.get(), RtEpoch::get) - day_anchor) as f64 / 60.0;
     let first_sched_dep_min = (first.sched_dep.get() - day_anchor).div_euclid(60);
     let missed_route_short = format_train_label(&first.line_name, &first.service_class);
-    let base_exp_final_arr = it_expected_final_arr_min(it, day_anchor);
+    let plan_arr_min = plan_arrival_min(it, day_anchor);
+    let plan_sched_arr_min = (it.arr_sched.get() - day_anchor).div_euclid(60);
     let p_cancel = if first.has_forecast {
         finite_opt(first.p_cancel).unwrap_or(0.0).clamp(0.0, 1.0)
     } else {
@@ -1521,6 +1688,7 @@ fn build_origin_cancel_fallbacks(
             let af_eff_dep_min =
                 (af.rt_dep.map_or(af.sched_dep.get(), RtEpoch::get) - day_anchor) as f64 / 60.0;
             let exp_final_arr = it_expected_final_arr_min(alt, day_anchor);
+            let sched_final_arr_min = (alt.arr_sched.get() - day_anchor).div_euclid(60);
             let catch_prob = if alt.metrics.has_forecast {
                 finite_opt(alt.metrics.prob_no_missed_transfer).unwrap_or(1.0)
             } else {
@@ -1534,9 +1702,10 @@ fn build_origin_cancel_fallbacks(
                 next_live_dep_delay_min: af.dep_delay_sec.map(|s| f64::from(s) / 60.0),
                 next_eff_dep_min: af_eff_dep_min,
                 wait_added_min: (af_eff_dep_min - first_eff_dep_min).max(0.0),
-                scheduled_final_arr_min: (alt.arr_sched.get() - day_anchor).div_euclid(60),
+                scheduled_final_arr_min: sched_final_arr_min,
                 expected_final_arr_min: exp_final_arr,
-                expected_added_delay_min: (exp_final_arr - base_exp_final_arr).max(0.0),
+                expected_added_delay_min: exp_final_arr - plan_arr_min,
+                later_than_plan_min: sched_final_arr_min - plan_sched_arr_min,
                 trigger_prob: p_cancel,
                 joint_prob: p_cancel,
                 min_trigger_delay_min: 0,
@@ -1562,6 +1731,7 @@ fn build_itinerary_views(
     keep_id: Option<&str>,
     day_anchor: i64,
     fastest_exp_dur: Option<f64>,
+    fctx: ForecastCtx,
 ) -> Vec<ItineraryApiView> {
     // Pre-index non-canceled legs by boarding cluster sorted by sched_dep so
     // fallback lookups run in O(log N) instead of O(I^2 * L^2).
@@ -1622,6 +1792,17 @@ fn build_itinerary_views(
 
             let mut scheduled_wait_min = 0.0f64;
             let mut transfer_nodes = Vec::with_capacity(it.legs.len().saturating_sub(1));
+            // Probability of arriving at the next transfer still on plan: origin train ran and
+            // every earlier transfer was caught. Turns per-transfer fallback shares into
+            // itinerary-wide scenario probabilities (see `build_transfer_fallbacks`).
+            let leg_runs_prob = |l: &rtr_routing::LegSummary| -> f64 {
+                if l.has_forecast {
+                    1.0 - finite_opt(l.p_cancel).unwrap_or(0.0).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            };
+            let mut reach_prob = it.legs.first().map_or(1.0, leg_runs_prob);
             for (ti, pair) in it.legs.windows(2).enumerate() {
                 let (Some(prev), Some(next)) = (pair.first(), pair.get(1)) else {
                     continue;
@@ -1687,7 +1868,22 @@ fn build_itinerary_views(
                         _ => None,
                     }
                 };
-                let max_catch_delay_min = (effective_buffer_min.unwrap_or(scheduled_buffer_min)
+                let credited_buffer_min = next.dep_delay_sec.and_then(|dep_delay_sec| {
+                    let credited_dep_min = rtr_routing::credited_live_dep_delay_min(
+                        (f64::from(dep_delay_sec) / 60.0).round() as i32,
+                    );
+                    let arr_eff = prev.rt_arr.map_or(prev.sched_arr.get(), RtEpoch::get);
+                    let gap_sec =
+                        next.sched_dep.get() as f64 + credited_dep_min * 60.0 - arr_eff as f64;
+                    let credited = (gap_sec / 60.0).round() as i64;
+                    (credited != effective_buffer_min.unwrap_or(scheduled_buffer_min))
+                        .then_some(credited)
+                });
+                // Slack the model grants before a missed transfer: uses the credited (not the
+                // announced) departure delay so it agrees with `catch_prob`.
+                let max_catch_delay_min = (credited_buffer_min
+                    .or(effective_buffer_min)
+                    .unwrap_or(scheduled_buffer_min)
                     - min_transfer_min)
                     .max(0);
                 let catch_prob = if it.metrics.has_forecast {
@@ -1717,7 +1913,10 @@ fn build_itinerary_views(
                     min_transfer_min,
                     max_catch_delay_min,
                     day_anchor,
+                    catch_prob,
+                    reach_prob,
                 );
+                reach_prob *= catch_prob.unwrap_or(1.0).clamp(0.0, 1.0) * leg_runs_prob(next);
                 let prev_to_name = resolve_display_stop_name(
                     tt,
                     Some(rtr_timetable::StopIdx(prev.alight_stop_idx)),
@@ -1737,6 +1936,7 @@ fn build_itinerary_views(
                     to_station_name: next_from_name,
                     scheduled_buffer_min,
                     effective_buffer_min,
+                    credited_buffer_min,
                     min_transfer_min,
                     default_walk_min,
                     floor_walk_min,
@@ -1862,6 +2062,7 @@ fn build_itinerary_views(
                         live_upstream_station,
                         live_canceled,
                         is_ml_forecast: l.has_forecast,
+                        forecast_reason: leg_forecast_reason(l, fctx),
                         is_telemetry_missing,
                         expected_dep_delay_min: live_dep_delay_min,
                         expected_arr_delay_min,
@@ -1908,7 +2109,7 @@ fn build_itinerary_views(
                 cvar90_arr_min,
                 delta_vs_fastest_min,
                 prob_within_fastest_20m: None,
-                prob_arrive_by_deadline: None,
+                prob_arrive_by_deadline: fc_opt(it.metrics.prob_arrive_by_deadline),
                 is_pareto_optimal: false,
                 is_fsd_dominated: false,
                 fsd_dominated_by: None,
@@ -1917,6 +2118,7 @@ fn build_itinerary_views(
 
             let is_canceled = it.legs.iter().any(|l| l.rt_state.is_unavailable());
             let canceled_reason = is_canceled.then_some("Canceled or skipped in live feed");
+            let (forecast_status, forecast_opens_in_min) = itinerary_forecast_status(it, fctx);
             ItineraryApiView {
                 id: it.id.clone(),
                 dep_sched: it.dep_sched,
@@ -1947,6 +2149,8 @@ fn build_itinerary_views(
                 is_canceled,
                 canceled_reason,
                 score: entropic_score_min,
+                forecast_status,
+                forecast_opens_in_min,
             }
         })
         .collect()
@@ -1966,19 +2170,30 @@ pub async fn route_post(State(state): Shared, body: Bytes) -> Response {
         let snapshot = snapshot_or_err(&state)?;
         let req: QueryRequest = serde_json::from_slice(&body)
             .map_err(|e| ApiError::BadRequest(format!("invalid QueryRequest JSON: {e}")))?;
-        execute_route(&state, snapshot, req, Vec::new()).await
+        execute_route(&state, snapshot, req, Vec::new(), None).await
     }
     .await;
     finish(&state, outcome)
 }
 
 /// `GET /api/route?from=&to=&...` — adapter mapped into [`QueryRequest`].
-pub async fn route_get(State(state): Shared, Query(params): Query<RouteParams>) -> Response {
+pub async fn route_get(
+    State(state): Shared,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Response {
     let outcome = async {
+        let params = RouteParams::from_pairs(&pairs);
         let snapshot = snapshot_or_err(&state)?;
         let req = build_query_request(&snapshot.timetable, &params, state.now())?;
         let hub_walks = parse_hub_walks(params.hub_walks.as_deref())?;
-        execute_route(&state, snapshot, req, hub_walks).await
+        // `build_query_request` already validated the format of `date`.
+        let requested_date = params
+            .date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok());
+        execute_route(&state, snapshot, req, hub_walks, requested_date).await
     }
     .await;
     finish(&state, outcome)
@@ -2002,11 +2217,238 @@ fn finish(state: &AppState, outcome: Result<Response, ApiError>) -> Response {
     }
 }
 
+struct SimulatedRt {
+    overlay: Arc<RtOverlay>,
+    extra_routes: Arc<OverlayExtraRoutes>,
+    route_max_pos_delay: Arc<Vec<i32>>,
+    route_max_neg_delay: Arc<Vec<i32>>,
+    cancelled_trips: u64,
+    simulated_trip_ids: Vec<String>,
+}
+
+fn build_simulated_rt(
+    snapshot: &WorldSnapshot,
+    sims: &[SimAdjustment],
+    now: EpochSec,
+) -> SimulatedRt {
+    let mut overlay = (*snapshot.overlay).clone();
+    let tt = &snapshot.timetable;
+    let mut simulated_trip_ids = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for adj in sims {
+        let mut matched_tidxs: Vec<TripIdx> = TripId::new(&adj.trip_id)
+            .ok()
+            .map(|tid| tt.trip_instances(&tid).to_vec())
+            .unwrap_or_default();
+        if matched_tidxs.is_empty()
+            && let Ok(juid) = JourneyUidV2::parse(&adj.trip_id)
+            && let Some(list) = snapshot.trips_by_juid.get(&juid)
+        {
+            matched_tidxs.extend_from_slice(list);
+        }
+
+        let mut matched_added = false;
+        for added in &mut overlay.added_trips {
+            if added.rt_trip_id.as_str() == adj.trip_id {
+                matched_added = true;
+                if adj.cancel {
+                    added.state = RealtimeState::Cancelled;
+                    for ev in &mut added.rt_events {
+                        *ev = StopEventRt {
+                            arr_delay_sec: None,
+                            dep_delay_sec: None,
+                            state: RealtimeState::Cancelled,
+                            track_changed: ev.track_changed,
+                            uncertainty_sec: None,
+                        };
+                    }
+                } else {
+                    let delay_sec = adj.delay_min.unwrap_or(0) * 60;
+                    let state = if delay_sec > 0 {
+                        RealtimeState::Delayed(delay_sec)
+                    } else if delay_sec < 0 {
+                        RealtimeState::Early(delay_sec)
+                    } else {
+                        RealtimeState::Scheduled
+                    };
+                    added.state = state;
+                    for ev in &mut added.rt_events {
+                        if !ev.is_unavailable() {
+                            ev.arr_delay_sec = Some(delay_sec);
+                            ev.dep_delay_sec = Some(delay_sec);
+                            ev.state = state;
+                        }
+                    }
+                }
+            }
+        }
+
+        if matched_tidxs.is_empty() && !matched_added {
+            continue;
+        }
+        if seen_ids.insert(adj.trip_id.clone()) {
+            simulated_trip_ids.push(adj.trip_id.clone());
+        }
+
+        for tidx in matched_tidxs {
+            let existing = overlay.trip_rt(tidx).cloned();
+            let track_overrides = existing
+                .as_ref()
+                .map(|tr| tr.track_overrides.clone())
+                .unwrap_or_default();
+            if adj.cancel {
+                overlay.set_trip(
+                    tidx,
+                    TripRt {
+                        trip_delay_sec: None,
+                        state: RealtimeState::Cancelled,
+                        stop_events: Vec::new(),
+                        update_ts: Some(now),
+                        track_overrides,
+                    },
+                );
+            } else {
+                let delay_sec = adj.delay_min.unwrap_or(0) * 60;
+                let state = if delay_sec > 0 {
+                    RealtimeState::Delayed(delay_sec)
+                } else if delay_sec < 0 {
+                    RealtimeState::Early(delay_sec)
+                } else {
+                    RealtimeState::Scheduled
+                };
+                let stop_events = match existing {
+                    Some(tr) if tr.stop_events.iter().any(|ev| ev.is_unavailable()) => tr
+                        .stop_events
+                        .into_iter()
+                        .map(|ev| {
+                            if ev.is_unavailable() {
+                                ev
+                            } else {
+                                StopEventRt {
+                                    arr_delay_sec: Some(delay_sec),
+                                    dep_delay_sec: Some(delay_sec),
+                                    state,
+                                    track_changed: ev.track_changed,
+                                    uncertainty_sec: ev.uncertainty_sec,
+                                }
+                            }
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                overlay.set_trip(
+                    tidx,
+                    TripRt {
+                        trip_delay_sec: Some(delay_sec),
+                        state,
+                        stop_events,
+                        update_ts: Some(now),
+                        track_overrides,
+                    },
+                );
+            }
+        }
+    }
+
+    overlay.rebuild_fast_index(tt.n_trips());
+    let extra_routes = OverlayExtraRoutes::build(tt, &overlay);
+    let (route_max_pos_delay, route_max_neg_delay) = compute_route_delay_bounds(tt, &overlay);
+    let cancelled_trips = overlay.count_cancelled();
+    SimulatedRt {
+        overlay: Arc::new(overlay),
+        extra_routes: Arc::new(extra_routes),
+        route_max_pos_delay: Arc::new(route_max_pos_delay),
+        route_max_neg_delay: Arc::new(route_max_neg_delay),
+        cancelled_trips,
+        simulated_trip_ids,
+    }
+}
+
+fn prune_candidates_pre_mc_to_cap(cands: &mut Vec<CandidateItinerary>, cap: usize) {
+    if cands.len() <= cap {
+        return;
+    }
+    let eff_dep = |c: &CandidateItinerary| {
+        if c.from_static_pass {
+            c.dep_sched.get()
+        } else {
+            c.dep_rt.map_or(c.dep_sched.get(), RtEpoch::get)
+        }
+    };
+    let eff_arr = |c: &CandidateItinerary| c.eff_arr_sec();
+    let eff_dur_min = |c: &CandidateItinerary| ((eff_arr(c) - eff_dep(c)) as f64 / 60.0).max(0.0);
+    let is_unavail = |c: &CandidateItinerary| c.legs.iter().any(|l| l.rt_state.is_unavailable());
+
+    let min_dur = cands
+        .iter()
+        .filter(|c| !is_unavail(c))
+        .map(eff_dur_min)
+        .min_by(f64::total_cmp)
+        .or_else(|| cands.iter().map(eff_dur_min).min_by(f64::total_cmp));
+    if let Some(min_dur) = min_dur {
+        let max_detour = min_dur * 2.5 + 45.0;
+        if cands.iter().any(|c| eff_dur_min(c) <= max_detour) {
+            cands.retain(|c| eff_dur_min(c) <= max_detour);
+        }
+    }
+    if cands.len() <= cap {
+        return;
+    }
+
+    cands.sort_by_key(|c| {
+        let unavail = is_unavail(c);
+        let arr = eff_arr(c);
+        let dep = eff_dep(c);
+        let dur = (arr - dep).max(0);
+        (unavail, arr, c.transfers, dur, dep)
+    });
+
+    let min_transfers = cands
+        .iter()
+        .filter(|c| !is_unavail(c))
+        .map(|c| c.transfers)
+        .min();
+
+    let reserve = cap.min(16);
+    let mut selected = vec![false; cands.len()];
+    let mut picked = 0usize;
+    if let Some(mt) = min_transfers {
+        for (i, c) in cands.iter().enumerate() {
+            if picked >= reserve {
+                break;
+            }
+            if !is_unavail(c) && c.transfers <= mt {
+                if let Some(slot) = selected.get_mut(i) {
+                    *slot = true;
+                }
+                picked += 1;
+            }
+        }
+    }
+    for sel in &mut selected {
+        if picked >= cap {
+            break;
+        }
+        if !*sel {
+            *sel = true;
+            picked += 1;
+        }
+    }
+    let mut idx = 0usize;
+    cands.retain(|_| {
+        let keep = selected.get(idx).copied().unwrap_or(false);
+        idx += 1;
+        keep
+    });
+}
+
 async fn execute_route(
     state: &Arc<AppState>,
     snapshot: WorldSnapshot,
     req: QueryRequest,
     requested_hub_walks: Vec<(String, u32)>,
+    requested_date: Option<NaiveDate>,
 ) -> Result<Response, ApiError> {
     guard_request(&req)?;
     if snapshot.timetable.cluster_idx(&req.origin).is_none() {
@@ -2021,6 +2463,12 @@ async fn execute_route(
             req.destination
         )));
     }
+    let (date, day_anchor) = origin_date_and_anchor(
+        &snapshot.timetable,
+        &req.origin,
+        req.min_dep.get(),
+        requested_date,
+    )?;
 
     // Backpressure: never queue unboundedly behind the routing pool.
     let permit = Arc::clone(&state.route_gate)
@@ -2039,6 +2487,34 @@ async fn execute_route(
     let has_user_walks = !user_walks.is_empty();
     let job_user_walks = Arc::clone(&user_walks);
 
+    const MAX_API_ITINERARIES: usize = 40;
+    let effective_limit = req.limit.unwrap_or(MAX_API_ITINERARIES);
+    let has_sim = !req.sim.is_empty();
+    let sim_rt = if has_sim {
+        Some(build_simulated_rt(&snapshot, &req.sim, now))
+    } else {
+        None
+    };
+    let effective_overlay = sim_rt
+        .as_ref()
+        .map_or_else(|| Arc::clone(&snapshot.overlay), |s| Arc::clone(&s.overlay));
+    let effective_extra = sim_rt.as_ref().map_or_else(
+        || Arc::clone(&snapshot.extra_routes),
+        |s| Arc::clone(&s.extra_routes),
+    );
+    let effective_pos = sim_rt.as_ref().map_or_else(
+        || Arc::clone(&snapshot.route_max_pos_delay),
+        |s| Arc::clone(&s.route_max_pos_delay),
+    );
+    let effective_neg = sim_rt.as_ref().map_or_else(
+        || Arc::clone(&snapshot.route_max_neg_delay),
+        |s| Arc::clone(&s.route_max_neg_delay),
+    );
+    let job_overlay = Arc::clone(&effective_overlay);
+    let job_extra = Arc::clone(&effective_extra);
+    let job_pos = Arc::clone(&effective_pos);
+    let job_neg = Arc::clone(&effective_neg);
+
     let job_state = Arc::clone(state);
     let job_snapshot = snapshot.clone();
     let job_req = req.clone();
@@ -2047,21 +2523,21 @@ async fn execute_route(
         let t_corr = Instant::now();
         let view = TimetableRtView::new_cached(
             &job_snapshot.timetable,
-            &job_snapshot.overlay,
+            &job_overlay,
             &job_snapshot.coupling_index,
-            &job_snapshot.extra_routes,
-            &job_snapshot.route_max_pos_delay,
-            &job_snapshot.route_max_neg_delay,
+            &job_extra,
+            &job_pos,
+            &job_neg,
         )
         .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
         .with_user_hub_walks(has_user_walks.then_some(&*job_user_walks))
         .with_trip_juids(Some(&job_snapshot.trip_juids));
         let dest_key = job_req.destination.canonical_key();
+        let bypass_corridor_cache = has_user_walks || has_sim;
         let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
-            // Requests WITH user walk overrides bypass `CorridorCache` entirely (neither read
-            // nor written): the cache key is `(destination, mode)` and a bound built with
-            // override-aware footpaths must never be served to override-free requests.
-            let cached = if has_user_walks {
+            // Requests WITH user walk overrides or stateless `sim` bypass `CorridorCache`
+            // entirely (neither read nor written): the cache key is `(destination, mode)`.
+            let cached = if bypass_corridor_cache {
                 None
             } else {
                 job_snapshot.corridor_cache.get(&dest_key, job_req.mode)
@@ -2070,20 +2546,22 @@ async fn execute_route(
                 Some(cached)
             } else {
                 let built = match job_snapshot.static_corridors.for_mode(job_req.mode) {
-                    Some(static_g) => Arc::new(compute_backward_corridor_bound_with_static(
-                        &view,
-                        &static_g,
-                        &job_req.destination,
-                        job_state.routing_config.raptor.corridor_config,
-                    )),
-                    None => Arc::new(compute_backward_corridor_bound(
+                    Some(static_g) if !has_sim => {
+                        Arc::new(compute_backward_corridor_bound_with_static(
+                            &view,
+                            &static_g,
+                            &job_req.destination,
+                            job_state.routing_config.raptor.corridor_config,
+                        ))
+                    }
+                    _ => Arc::new(compute_backward_corridor_bound(
                         &view,
                         &job_req.destination,
                         job_req.mode,
                         job_state.routing_config.raptor.corridor_config,
                     )),
                 };
-                if !has_user_walks {
+                if !bypass_corridor_cache {
                     job_snapshot
                         .corridor_cache
                         .insert(dest_key, job_req.mode, Arc::clone(&built));
@@ -2102,7 +2580,10 @@ async fn execute_route(
             n_pruned: usize,
         }
         let corridor_ms = t_corr.elapsed().as_secs_f64() * 1e3;
-        let routing_cfg = Arc::clone(&job_state.routing_config);
+        let mut routing_cfg = (*job_state.routing_config).clone();
+        if job_req.deadline_min.is_some() {
+            routing_cfg.day_anchor = Some(EpochSec::new(day_anchor));
+        }
         let forecast = Arc::clone(&job_snapshot.forecast);
         job_state
             .pool
@@ -2118,7 +2599,12 @@ async fn execute_route(
                 let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
                 let n_raw = cands.len();
                 let t_prune = Instant::now();
-                prune_candidates_pre_mc(&mut cands);
+                let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
+                if pre_mc_cap <= MAX_PRE_MC_CANDIDATES {
+                    prune_candidates_pre_mc(&mut cands);
+                } else {
+                    prune_candidates_pre_mc_to_cap(&mut cands, pre_mc_cap);
+                }
                 let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
                 let n_pruned = cands.len();
                 let t_mc = Instant::now();
@@ -2144,9 +2630,10 @@ async fn execute_route(
     // and is skipped when the route gate is saturated so it never contends with
     // live traffic.
     let champion_response = Arc::new(route);
-    if has_user_walks {
-        // The shadow challenger replays default-policy routing against the shared corridor
-        // cache; per-request user overrides are not comparable, so skip (not "busy").
+    if has_user_walks || has_sim || effective_limit > MAX_PRE_MC_CANDIDATES {
+        // The shadow challenger replays default-policy routing against the shared overlay,
+        // corridor cache, and 64-candidate cap; per-request overrides/simulations/expanded
+        // limits are not comparable, so skip (not "busy").
     } else if state.route_gate.available_permits() > 0 {
         state.shadow.spawn_comparison(ShadowJob {
             snapshot: snapshot.clone(),
@@ -2176,14 +2663,18 @@ async fn execute_route(
     let manifest = stamp(state, &snapshot, now, route.rng_record.replay_stamp())?;
     let a = assess_for_snapshot(state, Some(&snapshot), now);
     let route_degraded = !route.forecast_availability.is_available();
-    let (date, day_anchor) =
-        origin_date_and_anchor(&snapshot.timetable, &req.origin, req.min_dep.get())?;
     let live_source = if a.rt.matched_trips > 0 {
         "live:gtfs-rt"
     } else {
         "none"
     };
-    let live = build_live_overlay(&a, snapshot.cancelled_trips, date.clone(), live_source);
+    let live_cancelled = sim_rt
+        .as_ref()
+        .map_or(snapshot.cancelled_trips, |s| s.cancelled_trips);
+    let mut live = build_live_overlay(&a, live_cancelled, date.clone(), live_source);
+    if let Some(s) = sim_rt {
+        live.simulated_trip_ids = s.simulated_trip_ids;
+    }
     let mut flags = a.degraded_flags;
     if matches!(route.forecast_availability, ForecastAvailability::Missing)
         && !flags.contains(&"no_forecast_allowed")
@@ -2221,19 +2712,26 @@ async fn execute_route(
     let target_duration_bound_min = fastest_expected_duration_min.map(|d| d + 20.0);
     let mut itineraries = build_itinerary_views(
         &snapshot.timetable,
-        &snapshot.overlay,
+        &effective_overlay,
         &*snapshot.forecast,
         snapshot.hub_transfers.as_deref(),
         &route,
         keep_id.as_deref(),
         day_anchor,
         fastest_expected_duration_min,
+        ForecastCtx {
+            now_sec: now.get(),
+            horizon_sec: state.config.forecast_horizon_sec,
+            model_available: !route_degraded,
+        },
     );
     // Keep public /api/route payloads fast and focused: drop extreme detours
-    // (> 2.5x fastest + 45 min) and cap to MAX_API_ITINERARIES (40) while always
-    // retaining every `best_*` winner.
-    const MAX_API_ITINERARIES: usize = 40;
-    if req.include_alternatives && itineraries.len() > MAX_API_ITINERARIES {
+    // (> 2.5x fastest + 45 min) and cap to `effective_limit` (default 40) while
+    // always retaining every `best_*` winner when `effective_limit` permits.
+    let mut detour_dropped = 0usize;
+    let mut api_truncated = false;
+    if req.include_alternatives && itineraries.len() > effective_limit {
+        let before_detour = itineraries.len();
         let min_dur = itineraries
             .iter()
             .filter(|i| !i.is_canceled)
@@ -2252,19 +2750,23 @@ async fn execute_route(
             .into_iter()
             .filter(|i| is_winner(&i.id) || i.scheduled_duration_min <= max_detour)
             .collect();
-        kept.sort_by(|a, b| {
-            let aw = is_winner(&a.id);
-            let bw = is_winner(&b.id);
-            bw.cmp(&aw)
-                .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
-                .then_with(|| a.transfers.cmp(&b.transfers))
-                .then_with(|| {
-                    a.scheduled_duration_min
-                        .total_cmp(&b.scheduled_duration_min)
-                })
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        kept.truncate(MAX_API_ITINERARIES);
+        detour_dropped = before_detour.saturating_sub(kept.len());
+        if kept.len() > effective_limit {
+            api_truncated = true;
+            kept.sort_by(|a, b| {
+                let aw = is_winner(&a.id);
+                let bw = is_winner(&b.id);
+                bw.cmp(&aw)
+                    .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
+                    .then_with(|| a.transfers.cmp(&b.transfers))
+                    .then_with(|| {
+                        a.scheduled_duration_min
+                            .total_cmp(&b.scheduled_duration_min)
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            kept.truncate(effective_limit);
+        }
         kept.sort_by(|a, b| {
             a.scheduled_dep_min
                 .cmp(&b.scheduled_dep_min)
@@ -2273,9 +2775,49 @@ async fn execute_route(
         });
         itineraries = kept;
     }
-    let miss_penalty_min = state
-        .routing_config
+    let total_candidates = if req.include_alternatives {
+        phase_timings
+            .n_raw
+            .saturating_sub(detour_dropped)
+            .max(itineraries.len())
+    } else {
+        phase_timings.n_raw
+    };
+    let truncated =
+        req.include_alternatives && (api_truncated || phase_timings.n_raw > phase_timings.n_pruned);
+
+    let kept_ids: HashSet<&str> = itineraries.iter().map(|i| i.id.as_str()).collect();
+    let single_kept = if !req.include_alternatives && itineraries.len() == 1 {
+        itineraries.first().map(|i| i.id.clone())
+    } else {
+        None
+    };
+    let reconcile_winner = |orig: &Option<String>| -> Option<String> {
+        match orig {
+            Some(id) if kept_ids.contains(id.as_str()) => Some(id.clone()),
+            Some(_) => single_kept.clone(),
+            None => None,
+        }
+    };
+    let best_tradeoff_id = if let Some(ref k) = single_kept {
+        if route.best_tradeoff_id.is_some()
+            || itineraries.first().is_some_and(|i| i.metrics.has_forecast)
+        {
+            Some(k.clone())
+        } else {
+            None
+        }
+    } else {
+        reconcile_winner(&route.best_tradeoff_id)
+    };
+    let best_reliable_id = reconcile_winner(&route.best_reliable_id);
+    let best_mean_id = reconcile_winner(&route.best_mean_id);
+    let best_cvar90_id = reconcile_winner(&route.best_cvar90_id);
+    let best_p90_id = reconcile_winner(&route.best_p90_id);
+
+    let miss_penalty_min = req
         .miss_penalty_min
+        .or(state.routing_config.miss_penalty_min)
         .unwrap_or_else(|| f64::from(route.risk_profile.default_miss_penalty_min()));
     let walk_offset_min = match route.walk_pace {
         WalkPace::Fast => -2.0,
@@ -2299,11 +2841,13 @@ async fn execute_route(
         forecast_availability: &route.forecast_availability,
         rng_record: &route.rng_record,
         itineraries,
-        best_tradeoff_id: &route.best_tradeoff_id,
-        best_reliable_id: &route.best_reliable_id,
-        best_mean_id: &route.best_mean_id,
-        best_cvar90_id: &route.best_cvar90_id,
-        best_p90_id: &route.best_p90_id,
+        best_tradeoff_id,
+        best_reliable_id,
+        best_mean_id,
+        best_cvar90_id,
+        best_p90_id,
+        truncated,
+        total_candidates,
         degraded: route_degraded || a.degraded,
         degraded_reason: a.degraded_reason,
         degraded_flags: flags,
@@ -2316,7 +2860,7 @@ async fn execute_route(
         miss_penalty_min,
         walk_offset_min,
         active_hub_walks,
-        deadline_min: None,
+        deadline_min: req.deadline_min.map(i64::from),
         fastest_expected_duration_min,
         target_duration_bound_min,
         subgraph_trips: snapshot.timetable.n_trips(),
@@ -2398,6 +2942,30 @@ mod tests {
         assert_eq!(format_train_label("ICE 11", "ICE"), "ICE 11");
         assert_eq!(format_train_label("000695", ""), "000695");
         assert_eq!(format_train_label("", "ICE"), "");
+    }
+
+    #[test]
+    fn rescale_to_miss_mass_makes_fallback_shares_sum_to_miss_probability() {
+        // PMF ranges only cover 44% but the MC says 86% of trials miss (stochastic walk time):
+        // the shares keep their ratio and now sum to the MC miss probability.
+        let mut p = [0.40, 0.04, 0.0];
+        rescale_to_miss_mass(&mut p, 0.86);
+        assert!((p.iter().sum::<f64>() - 0.86).abs() < 1e-12);
+        assert!((p[0] / p[1] - 10.0).abs() < 1e-9);
+
+        // No PMF mass at all: the next-catchable fallback takes the whole miss mass.
+        let mut p = [0.0, 0.0, 0.0];
+        rescale_to_miss_mass(&mut p, 0.3);
+        assert_eq!(p, [0.3, 0.0, 0.0]);
+
+        // Catch probability 100%: nothing is attributed to any fallback.
+        let mut p = [0.2, 0.1];
+        rescale_to_miss_mass(&mut p, 0.0);
+        assert_eq!(p, [0.0, 0.0]);
+
+        // No fallback options: nothing to scale (and no panic).
+        let mut p: [f64; 0] = [];
+        rescale_to_miss_mass(&mut p, 0.5);
     }
 
     #[test]
