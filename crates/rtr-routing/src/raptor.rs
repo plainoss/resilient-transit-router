@@ -682,17 +682,22 @@ impl<'a, F: ForecastSource> ForecastRiskCache<'a, F> {
     }
 
     #[inline]
+    fn score_from_slice(slice: &[(u32, StopEventForecast)], alight_seq: u32) -> i64 {
+        slice
+            .binary_search_by_key(&alight_seq, |&(s, _)| s)
+            .ok()
+            .and_then(|idx| slice.get(idx))
+            .map(|(_, fc)| fc.risk_upper_bound_score())
+            .unwrap_or(0)
+    }
+
+    #[inline]
     fn risk_score<T: TimetableView>(&mut self, view: &T, trip: u32, alight_seq: u32) -> i64 {
         if !self.enabled || self.is_no_fc(trip) {
             return 0;
         }
         if let Some(slice) = self.events_by_trip.get(&trip) {
-            return slice
-                .binary_search_by_key(&alight_seq, |&(s, _)| s)
-                .ok()
-                .and_then(|idx| slice.get(idx))
-                .map(|(_, fc)| fc.risk_upper_bound_score())
-                .unwrap_or(0);
+            return Self::score_from_slice(slice, alight_seq);
         }
         if let Some(cached) = self.juid_by_trip.get(&trip) {
             return cached
@@ -708,12 +713,7 @@ impl<'a, F: ForecastSource> ForecastRiskCache<'a, F> {
         if let Some(res) = self.forecast.trip_events(&uid) {
             return match res {
                 Some(slice) => {
-                    let score = slice
-                        .binary_search_by_key(&alight_seq, |&(s, _)| s)
-                        .ok()
-                        .and_then(|idx| slice.get(idx))
-                        .map(|(_, fc)| fc.risk_upper_bound_score())
-                        .unwrap_or(0);
+                    let score = Self::score_from_slice(slice, alight_seq);
                     self.events_by_trip.insert(trip, slice);
                     score
                 }
@@ -1957,18 +1957,31 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
 
                         for ei in 0..scratch.eligible_buf.len() {
                             let ba = scratch.eligible_buf[ei];
-                            if !is_dest
-                                && round > 1
-                                && visited_cluster(
-                                    view,
-                                    &scratch.nodes,
-                                    stop_clusters,
-                                    origin_cluster,
-                                    board_cluster,
-                                    ba.label_idx,
-                                    target_cluster,
-                                )
-                            {
+                            let cycle_hit = if !is_dest {
+                                if round == 1 {
+                                    // Fast O(1) check for cross-cluster footpath U-turns
+                                    // (`O -> C1 --[footpath]--> C2 -> C1`).
+                                    target_cluster != NO_CLUSTER
+                                        && target_cluster
+                                            == stop_cluster_of(
+                                                stop_clusters,
+                                                scratch.nodes[ba.label_idx as usize].stop,
+                                            )
+                                } else {
+                                    visited_cluster(
+                                        view,
+                                        &scratch.nodes,
+                                        stop_clusters,
+                                        origin_cluster,
+                                        board_cluster,
+                                        ba.label_idx,
+                                        target_cluster,
+                                    )
+                                }
+                            } else {
+                                false
+                            };
+                            if cycle_hit {
                                 continue;
                             }
                             let earliest_arr = trip_min_arr;
