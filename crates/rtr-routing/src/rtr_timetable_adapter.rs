@@ -11,6 +11,7 @@ use rtr_core::{
 use rtr_timetable::idx::{RouteIdx, StopIdx, TripIdx};
 use rtr_timetable::{AddedTrip, CouplingKind, RtOverlay, Timetable};
 
+use crate::hub_transfers::CompiledHubTransfers;
 use crate::timetable_view::{
     ClusterAccess, TimetableView, ViewFootpath, ViewStopRt, ViewStopTime, ViewTripMeta,
 };
@@ -25,6 +26,7 @@ pub struct TimetableRtView<'a> {
     extra_trips: Vec<&'a AddedTrip>,
     extra_stop_routes: HashMap<u32, Vec<(u32, u32)>>,
     couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>>,
+    hub_transfers: Option<&'a CompiledHubTransfers>,
     min_policy_transfer_sec: u32,
 }
 
@@ -73,8 +75,44 @@ impl<'a> TimetableRtView<'a> {
             extra_trips,
             extra_stop_routes,
             couplings_by_trip_stop,
+            hub_transfers: None,
             min_policy_transfer_sec,
         }
+    }
+
+    /// Attaches precompiled hub transfer walk overrides (from `transfer_times.json`).
+    /// Keeps `min_policy_transfer_sec` admissible for backward corridor bounds.
+    pub fn with_hub_transfers(mut self, hub_transfers: Option<&'a CompiledHubTransfers>) -> Self {
+        self.hub_transfers = hub_transfers;
+        if let Some(ht) = hub_transfers
+            && let Some(m) = ht.min_walk_sec()
+        {
+            self.min_policy_transfer_sec = self.min_policy_transfer_sec.min(m);
+        }
+        self
+    }
+
+    #[inline]
+    fn override_hub_walk_sec(
+        &self,
+        from_stop: u32,
+        to_stop: u32,
+        kind: rtr_timetable::FootpathKind,
+        default_sec: u32,
+    ) -> u32 {
+        if let Some(ht) = self.hub_transfers
+            && matches!(
+                kind,
+                rtr_timetable::FootpathKind::SameCluster
+                    | rtr_timetable::FootpathKind::InterLevel
+                    | rtr_timetable::FootpathKind::GtfsTransfer
+            )
+            && let Some((walk_sec, _floor_sec)) =
+                ht.resolve_same_cluster(self.timetable, StopIdx(from_stop), StopIdx(to_stop))
+        {
+            return walk_sec;
+        }
+        default_sec
     }
 
     pub fn timetable(&self) -> &'a Timetable {
@@ -409,10 +447,12 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             };
             let stops = self.timetable.stops_of_trip(tidx);
             let service_date = t.service_date.format("%Y-%m-%d").to_string();
-            let line_name = if t.short_name.is_empty() {
+            let line_name = if !line.is_long_distance && !line.short_name.is_empty() {
                 line.short_name.clone()
-            } else {
+            } else if !t.short_name.is_empty() {
                 t.short_name.clone()
+            } else {
+                line.short_name.clone()
             };
             let juid = self.compute_juid(
                 &op,
@@ -497,7 +537,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             .iter()
             .map(|fp| ViewFootpath {
                 to_stop: fp.to.0,
-                walk_sec: fp.walk_sec,
+                walk_sec: self.override_hub_walk_sec(stop, fp.to.0, fp.kind, fp.walk_sec),
                 is_inter_level: matches!(fp.kind, rtr_timetable::FootpathKind::InterLevel),
                 step_free: fp.step_free,
             })
@@ -505,6 +545,12 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     }
 
     fn base_transfer_sec(&self, from_stop: u32, to_stop: u32) -> u32 {
+        if let Some(ht) = self.hub_transfers
+            && let Some((walk_sec, _floor_sec)) =
+                ht.resolve_same_cluster(self.timetable, StopIdx(from_stop), StopIdx(to_stop))
+        {
+            return walk_sec;
+        }
         self.timetable
             .min_change_sec(StopIdx(from_stop), StopIdx(to_stop))
             .unwrap_or_else(|| self.timetable.transfer_policy().same_cluster_sec)
@@ -705,7 +751,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         for fp in self.timetable.footpaths_from(StopIdx(stop)) {
             f(ViewFootpath {
                 to_stop: fp.to.0,
-                walk_sec: fp.walk_sec,
+                walk_sec: self.override_hub_walk_sec(stop, fp.to.0, fp.kind, fp.walk_sec),
                 is_inter_level: matches!(fp.kind, rtr_timetable::FootpathKind::InterLevel),
                 step_free: fp.step_free,
             });
@@ -759,7 +805,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         for fp in self.timetable.footpaths_from(StopIdx(stop)) {
             out.push(ViewFootpath {
                 to_stop: fp.to.0,
-                walk_sec: fp.walk_sec,
+                walk_sec: self.override_hub_walk_sec(stop, fp.to.0, fp.kind, fp.walk_sec),
                 is_inter_level: matches!(fp.kind, rtr_timetable::FootpathKind::InterLevel),
                 step_free: fp.step_free,
             });
@@ -1178,5 +1224,209 @@ mod tests {
         assert!(it.metrics.p50_duration_min.is_some_and(f64::is_finite));
         assert!(it.metrics.p90_duration_min.is_some_and(f64::is_finite));
         assert!(it.metrics.cvar90_duration_min.is_some_and(f64::is_finite));
+    }
+
+    #[test]
+    fn trip_meta_prefers_line_short_for_regional_and_trip_short_for_ld() {
+        use chrono::NaiveDate;
+        use rtr_core::{AgencyId, OpenLicense, OperatorUid, RouteId, StopId, TripId, TzId};
+        use rtr_timetable::{RawLine, RawStop, RawTrip, StopTime};
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let op = OperatorUid::from_parts(
+            &FeedId::new("delfi").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S1").unwrap(),
+                name: "Mannheim, Hauptbahnhof".to_string(),
+                lat: 49.4793,
+                lon: 8.4689,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("4".to_string()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S2").unwrap(),
+                name: "Stuttgart Hauptbahnhof".to_string(),
+                lat: 48.7840,
+                lon: 9.1816,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("7".to_string()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s3 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S3").unwrap(),
+                name: "Stuttgart Hauptbahnhof (tief)".to_string(),
+                lat: 48.7841,
+                lon: 9.1817,
+                kind: LocationKind::Platform,
+                parent_id: Some(StopId::new("S2").unwrap()),
+                tz,
+                level: LevelTag::Tief,
+                platform_code: Some("102".to_string()),
+                global_ref: None,
+            })
+            .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let dep = SchedEpoch::from_utc(1_766_390_400);
+        let arr = SchedEpoch::from_utc(1_766_392_200);
+
+        let l_reg = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("l_s3").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: Some(op.clone()),
+                agency_name: None,
+                short_name: "S3".to_string(),
+                long_name: "S3".to_string(),
+                route_type: 109,
+                service_class: "S".to_string(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_reg,
+            id: TripId::new("3529353361").unwrap(),
+            service_date: date,
+            short_name: "038331".to_string(),
+            headsign: "Karlsruhe".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s1,
+                    StopTime {
+                        seq: 1,
+                        arr: dep,
+                        dep,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        seq: 2,
+                        arr,
+                        dep: arr,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+
+        let l_ld = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("l_ice").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: Some(op),
+                agency_name: None,
+                short_name: "ICE".to_string(),
+                long_name: "ICE".to_string(),
+                route_type: 101,
+                service_class: "ICE".to_string(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_ld,
+            id: TripId::new("3529416374").unwrap(),
+            service_date: date,
+            short_name: "000591".to_string(),
+            headsign: "München".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s1,
+                    StopTime {
+                        seq: 1,
+                        arr: dep,
+                        dep,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        seq: 2,
+                        arr,
+                        dep: arr,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+
+        let tt = b.build().unwrap();
+        let rt = RtOverlay::empty();
+        let mut rules = crate::hub_transfers::HubTransferRules::new();
+        rules.insert(
+            "stuttgart hbf",
+            crate::hub_transfers::HubTransferRule {
+                same_zone_sec: 420,
+                same_zone_floor_sec: 240,
+                zone_same_sec: [("tief".to_string(), (180, 120))].into_iter().collect(),
+                zone_pairs: vec![crate::hub_transfers::HubZonePairRule {
+                    from_zone: "main".to_string(),
+                    to_zone: "tief".to_string(),
+                    walk_sec: 720,
+                    floor_sec: 420,
+                }],
+            },
+        );
+        rules.insert(
+            "mannheim hbf",
+            crate::hub_transfers::HubTransferRule {
+                same_zone_sec: 420,
+                same_zone_floor_sec: 240,
+                zone_same_sec: Default::default(),
+                zone_pairs: Vec::new(),
+            },
+        );
+        let compiled = rules.compile_for(&tt);
+        let view = TimetableRtView::new(&tt, &rt).with_hub_transfers(Some(&compiled));
+
+        // Regional uses line.short_name ("S3"), LD keeps trip.short_name ("000591").
+        assert_eq!(view.trip_meta(0).unwrap().line_name, "S3");
+        assert_eq!(view.trip_meta(1).unwrap().line_name, "000591");
+
+        // Hub transfer overrides match DELFI names and keep min_policy_transfer_sec admissible.
+        assert_eq!(view.base_transfer_sec(s2, s3), 720);
+        assert_eq!(view.base_transfer_sec(s3, s2), 720);
+        assert_eq!(view.min_policy_transfer_sec(), 120);
+        assert!(compiled.matched_clusters() >= 2);
     }
 }

@@ -67,6 +67,12 @@ pub struct LegSummary {
     pub track_changed: bool,
     pub is_stay_seated_from_prev: bool,
     pub transfer_walk_before_sec: u32,
+    #[serde(default)]
+    pub base_transfer_walk_before_sec: u32,
+    #[serde(default)]
+    pub board_seq: u32,
+    #[serde(default)]
+    pub alight_seq: u32,
     pub has_forecast: bool,
     pub p_cancel: Option<f64>,
     pub p_delay_gt5: Option<f64>,
@@ -89,6 +95,8 @@ pub struct ItineraryMetrics {
     pub cvar90_duration_min: Option<f64>,
     pub entropic_score_min: Option<f64>,
     pub prob_no_missed_transfer: Option<f64>,
+    #[serde(default)]
+    pub transfer_catch_probs: Vec<f64>,
     pub prob_origin_cancel: Option<f64>,
     pub prob_on_time_10m: Option<f64>,
     pub prob_on_time_15m: Option<f64>,
@@ -236,6 +244,9 @@ fn rescore_candidate(
     let mut prob_samples = Vec::with_capacity(pairs * 2);
     let mut origin_cancels = 0usize;
     let mut missed_transfer_trials = 0usize;
+    let n_transfers = cand.legs.len().saturating_sub(1);
+    let mut transfer_attempts = vec![0usize; n_transfers];
+    let mut transfer_misses = vec![0usize; n_transfers];
     let mut on_time_10 = 0usize;
     let mut on_time_15 = 0usize;
     let mut zug_lift_20 = 0usize;
@@ -280,22 +291,31 @@ fn rescore_candidate(
                 // Check intermediate transfer feasibility against previous arrival.
                 // Use unscaled `base_transfer_walk_before_sec` so `walk_pace` is applied
                 // exactly once and `k_sweep_scale` never distorts MC scoring.
-                if i > 0 && !leg.is_stay_seated_from_prev {
-                    let base_walk_min = f64::from(leg.base_transfer_walk_before_sec) / 60.0;
-                    let (w_min, w_mode, w_max) = walk_triangular_params_with_platform(
-                        base_walk_min.max(1.0),
-                        (base_walk_min * 0.7).max(1.5),
-                        false,
-                        req.walk_pace,
-                        false,
-                        false,
-                        None,
-                    );
-                    let walk = sample_triangular_with(|| trng.gen_u(), w_min, w_mode, w_max);
-                    let eff_dep_min = leg_sched_dep_min + live_dep_delay_min;
-                    if cur_arr_min + walk > eff_dep_min {
-                        trial_missed = true;
-                        miss_extra_penalty += miss_penalty_min.max(15.0);
+                if i > 0 {
+                    let ti = i - 1;
+                    if let Some(att) = transfer_attempts.get_mut(ti) {
+                        *att += 1;
+                    }
+                    if !leg.is_stay_seated_from_prev {
+                        let base_walk_min = f64::from(leg.base_transfer_walk_before_sec) / 60.0;
+                        let (w_min, w_mode, w_max) = walk_triangular_params_with_platform(
+                            base_walk_min.max(1.0),
+                            (base_walk_min * 0.7).max(1.5),
+                            false,
+                            req.walk_pace,
+                            false,
+                            false,
+                            None,
+                        );
+                        let walk = sample_triangular_with(|| trng.gen_u(), w_min, w_mode, w_max);
+                        let eff_dep_min = leg_sched_dep_min + live_dep_delay_min;
+                        if cur_arr_min + walk > eff_dep_min {
+                            trial_missed = true;
+                            if let Some(ms) = transfer_misses.get_mut(ti) {
+                                *ms += 1;
+                            }
+                            miss_extra_penalty += miss_penalty_min.max(15.0);
+                        }
                     }
                 }
 
@@ -405,6 +425,17 @@ fn rescore_candidate(
         cvar90_duration_min: Some(cvar90),
         entropic_score_min: Some(entropic),
         prob_no_missed_transfer: Some(1.0 - (missed_transfer_trials as f64 / total_n)),
+        transfer_catch_probs: transfer_attempts
+            .iter()
+            .zip(transfer_misses.iter())
+            .map(|(&att, &miss)| {
+                if att > 0 {
+                    (1.0 - (miss as f64 / att as f64)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect(),
         prob_origin_cancel: Some(origin_cancels as f64 / total_n),
         prob_on_time_10m: Some(on_time_10 as f64 / total_n),
         prob_on_time_15m: Some(on_time_15 as f64 / total_n),
@@ -480,6 +511,9 @@ pub fn score_candidates<F: ForecastSource>(
                     track_changed: l.track_changed,
                     is_stay_seated_from_prev: l.is_stay_seated_from_prev,
                     transfer_walk_before_sec: l.transfer_walk_before_sec,
+                    base_transfer_walk_before_sec: l.base_transfer_walk_before_sec,
+                    board_seq: l.board_seq,
+                    alight_seq: l.alight_seq,
                     has_forecast: fc.is_some(),
                     p_cancel: fc.map(|f| f.p_cancel),
                     p_delay_gt5: fc.map(|f| f.p_gt5),
@@ -897,5 +931,76 @@ mod tests {
             resp.itineraries[0].metrics.prob_no_missed_transfer,
             Some(0.0)
         );
+        assert_eq!(resp.itineraries[0].metrics.transfer_catch_probs, vec![0.0]);
+    }
+
+    #[test]
+    fn mc_records_per_transfer_catch_probs_for_multi_transfer() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("delfi").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "S3");
+        let u2 = make_uid(&op, "ICE 591");
+        let u3 = make_uid(&op, "MEX14");
+        // Leg 1 arrives at 3600; Transfer 0 has 360s gap with 600s base walk -> MUST miss (0.0).
+        // Leg 2 arrives at 7200; Transfer 1 has 1800s gap with 420s base walk -> MUST catch (1.0).
+        let leg1 = test_leg(&op, &u1, "a", "b", 0, 3600, None, 0, 0);
+        let leg2 = test_leg(&op, &u2, "b", "c", 3960, 7200, None, 600, 600);
+        let leg3 = test_leg(&op, &u3, "c", "d", 9000, 10800, None, 420, 420);
+        let cand = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(10800),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 2,
+            transit_keys: vec![
+                leg1.run_key.clone(),
+                leg2.run_key.clone(),
+                leg3.run_key.clone(),
+            ],
+            legs: vec![leg1, leg2, leg3],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let zero_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_src.insert(u1, 2, zero_fc.clone());
+        fc_src.insert(u2, 2, zero_fc.clone());
+        fc_src.insert(u3, 2, zero_fc);
+        let cfg = RoutingConfig {
+            mc_trials: 16,
+            ..RoutingConfig::default()
+        };
+        let resp = score_candidates(vec![cand], &fc_src, &make_req(), EpochSec::new(1000), &cfg);
+        let m = &resp.itineraries[0].metrics;
+        assert_eq!(m.transfer_catch_probs.len(), 2);
+        assert_eq!(m.transfer_catch_probs[0], 0.0);
+        assert_eq!(m.transfer_catch_probs[1], 1.0);
+        assert_eq!(m.prob_no_missed_transfer, Some(0.0));
     }
 }

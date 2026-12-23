@@ -782,7 +782,13 @@ fn materialize_itinerary<T: TimetableView>(
                 None
             },
             rt_state: if use_rt {
-                alight_rt.state
+                if alight_rt.state == RealtimeState::NoData
+                    && board_rt.state != RealtimeState::NoData
+                {
+                    board_rt.state
+                } else {
+                    alight_rt.state
+                }
             } else {
                 RealtimeState::Scheduled
             },
