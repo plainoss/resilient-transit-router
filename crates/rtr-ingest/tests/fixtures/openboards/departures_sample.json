@@ -1,0 +1,1132 @@
+{
+  "meta": {
+    "consideredStopPlaces": [
+      "8000105"
+    ]
+  },
+  "departures": [
+    {
+      "departureId": "8000105_D_1",
+      "evaNumber": "8000105",
+      "futureDisruptions": true,
+      "journeyId": "20261223-512330b2-e5c8-3211-9da7-9c66abb9335c",
+      "journeyInfo": {
+        "destination": {
+          "evaNumber": "8000260"
+        },
+        "headerAdministrationId": "800772",
+        "headerJourneyNumber": 4631,
+        "origin": {
+          "evaNumber": "8000105"
+        },
+        "scheduledStartTime": "2026-12-23T20:35:00+01:00",
+        "transportAtStart": {
+          "administrationId": "800772",
+          "category": "RE",
+          "categoryInternal": "NRE",
+          "dfid": "de:beg:RE55::4631|2035",
+          "dtid": "de:beg:RE55:",
+          "journeyDescription": "RE55",
+          "journeyNumber": 4631,
+          "line": {
+            "name": "RE55"
+          },
+          "operationalJourneyNumber": "4631",
+          "type": "REGIONAL_TRAIN"
+        },
+        "type": "REGULAR"
+      },
+      "messages": [
+        3,
+        4
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:15:3",
+        "name": "8"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:15:3",
+        "name": "8"
+      },
+      "time": "2026-12-23T20:35:00+01:00",
+      "timeSchedule": "2026-12-23T20:35:00+01:00",
+      "timeType": "PREVIEW",
+      "transport": {
+        "administrationId": "800772",
+        "category": "RE",
+        "categoryInternal": "NRE",
+        "dfid": "de:beg:RE55::4631|2035",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000260"
+            }
+          ]
+        },
+        "dtid": "de:beg:RE55:",
+        "journeyDescription": "RE55",
+        "journeyNumber": 4631,
+        "line": {
+          "name": "RE55"
+        },
+        "operationalJourneyNumber": "4631",
+        "type": "REGIONAL_TRAIN",
+        "via": [
+          {
+            "displayPriority": 1,
+            "evaNumber": "8002041"
+          },
+          {
+            "displayPriority": 2,
+            "evaNumber": "8000150"
+          },
+          {
+            "displayPriority": 3,
+            "evaNumber": "8000010"
+          }
+        ]
+      },
+      "vehicleSequenceAvailable": true
+    },
+    {
+      "departureId": "8000105_D_1",
+      "evaNumber": "8000105",
+      "journeyId": "20261223-c778bced-fb3d-30f7-be81-7cdb01ac27ec",
+      "journeyInfo": {
+        "destination": {
+          "evaNumber": "8000244"
+        },
+        "headerAdministrationId": "800574",
+        "headerJourneyNumber": 4681,
+        "origin": {
+          "evaNumber": "8000105"
+        },
+        "scheduledStartTime": "2026-12-23T20:34:00+01:00",
+        "transportAtStart": {
+          "administrationId": "800574",
+          "category": "RE",
+          "categoryInternal": "NRE",
+          "dfid": "de:rmv:00001307::4681|2034",
+          "dtid": "de:rmv:00001307:",
+          "journeyDescription": "RE60",
+          "journeyNumber": 4681,
+          "line": {
+            "name": "RE60"
+          },
+          "operationalJourneyNumber": "4681",
+          "type": "REGIONAL_TRAIN"
+        },
+        "type": "REGULAR"
+      },
+      "messages": [
+        5,
+        3
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:16:12",
+        "name": "10"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:16:12",
+        "name": "10"
+      },
+      "time": "2026-12-23T20:40:00+01:00",
+      "timeSchedule": "2026-12-23T20:34:00+01:00",
+      "timeType": "PREVIEW",
+      "transport": {
+        "administrationId": "800574",
+        "category": "RE",
+        "categoryInternal": "NRE",
+        "dfid": "de:rmv:00001307::4681|2034",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244"
+            }
+          ]
+        },
+        "dtid": "de:rmv:00001307:",
+        "journeyDescription": "RE60",
+        "journeyNumber": 4681,
+        "line": {
+          "name": "RE60"
+        },
+        "operationalJourneyNumber": "4681",
+        "type": "REGIONAL_TRAIN",
+        "via": [
+          {
+            "displayPriority": 1,
+            "evaNumber": "8000068"
+          },
+          {
+            "displayPriority": 2,
+            "evaNumber": "8000377"
+          },
+          {
+            "displayPriority": 3,
+            "evaNumber": "8000631"
+          }
+        ]
+      },
+      "vehicleSequenceAvailable": true
+    },
+    {
+      "cancelled": true,
+      "departureId": "8000105_D_1",
+      "evaNumber": "8000105",
+      "journeyId": "20261223-c38f49c2-2d3a-3c98-9950-cc11912b8975",
+      "journeyInfo": {
+        "destination": {
+          "cancelled": true,
+          "evaNumber": "8000276"
+        },
+        "headerAdministrationId": "R4RH",
+        "headerJourneyNumber": 25032,
+        "journeyCancelled": true,
+        "origin": {
+          "cancelled": true,
+          "evaNumber": "8000105"
+        },
+        "scheduledStartTime": "2026-12-23T20:53:00+01:00",
+        "transportAtStart": {
+          "administrationId": "R4RH",
+          "category": "VIA",
+          "categoryInternal": "DRB",
+          "journeyDescription": "RB10",
+          "journeyNumber": 25032,
+          "line": {
+            "name": "RB10"
+          },
+          "operationalJourneyNumber": "25032",
+          "type": "REGIONAL_TRAIN"
+        },
+        "type": "REGULAR"
+      },
+      "messages": [
+        6,
+        7,
+        3
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:22:17",
+        "name": "22"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:22:17",
+        "name": "22"
+      },
+      "time": "2026-12-23T20:53:00+01:00",
+      "timeSchedule": "2026-12-23T20:53:00+01:00",
+      "timeType": "SCHEDULE",
+      "transport": {
+        "administrationId": "R4RH",
+        "category": "VIA",
+        "categoryInternal": "DRB",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000276"
+            }
+          ]
+        },
+        "journeyDescription": "RB10",
+        "journeyNumber": 25032,
+        "line": {
+          "name": "RB10"
+        },
+        "operationalJourneyNumber": "25032",
+        "type": "REGIONAL_TRAIN",
+        "via": [
+          {
+            "cancelled": true,
+            "displayPriority": 2,
+            "evaNumber": "8000106"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 4,
+            "evaNumber": "8000615"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 1,
+            "evaNumber": "8000250"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 14,
+            "evaNumber": "8000288"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 15,
+            "evaNumber": "8006409"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 16,
+            "evaNumber": "8004418"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 7,
+            "evaNumber": "8001763"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 17,
+            "evaNumber": "8001818"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 18,
+            "evaNumber": "8002635"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 8,
+            "evaNumber": "8004635"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 9,
+            "evaNumber": "8002212"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 26,
+            "evaNumber": "8005213"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 10,
+            "evaNumber": "8000635"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 19,
+            "evaNumber": "8003751"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 20,
+            "evaNumber": "8003753"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 11,
+            "evaNumber": "8003216"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 21,
+            "evaNumber": "8005646"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 22,
+            "evaNumber": "8003241"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 23,
+            "evaNumber": "8003170"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 24,
+            "evaNumber": "8001983"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 25,
+            "evaNumber": "8004706"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 12,
+            "evaNumber": "8001130"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 13,
+            "evaNumber": "8004550"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 5,
+            "evaNumber": "8000278"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 3,
+            "evaNumber": "8000206"
+          },
+          {
+            "cancelled": true,
+            "displayPriority": 6,
+            "evaNumber": "8003341"
+          }
+        ]
+      }
+    },
+    {
+      "departureId": "8000105_D_1",
+      "evaNumber": "8000105",
+      "journeyId": "20261223-e899f216-f3f9-3ee6-abfb-169419564dc5",
+      "journeyInfo": {
+        "destination": {
+          "evaNumber": "8000244"
+        },
+        "headerAdministrationId": "800640",
+        "headerJourneyNumber": 4759,
+        "origin": {
+          "evaNumber": "8000105"
+        },
+        "scheduledStartTime": "2026-12-23T20:38:00+01:00",
+        "transportAtStart": {
+          "administrationId": "800640",
+          "category": "RE",
+          "categoryInternal": "NRE",
+          "dfid": "de:rlp:re14::4759|2038",
+          "dtid": "de:rlp:re14:",
+          "journeyDescription": "RE14",
+          "journeyNumber": 4759,
+          "line": {
+            "name": "RE14"
+          },
+          "operationalJourneyNumber": "4759",
+          "type": "REGIONAL_TRAIN"
+        },
+        "type": "REGULAR"
+      },
+      "messages": [
+        5,
+        6,
+        3
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:12:10",
+        "name": "3"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:12:13",
+        "name": "2"
+      },
+      "time": "2026-12-23T20:38:00+01:00",
+      "timeSchedule": "2026-12-23T20:38:00+01:00",
+      "timeType": "PREVIEW",
+      "transport": {
+        "administrationId": "800640",
+        "category": "RE",
+        "categoryInternal": "NRE",
+        "dfid": "de:rlp:re14::4759|2038",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244"
+            }
+          ]
+        },
+        "dtid": "de:rlp:re14:",
+        "journeyDescription": "RE14",
+        "journeyNumber": 4759,
+        "line": {
+          "name": "RE14"
+        },
+        "operationalJourneyNumber": "4759",
+        "type": "REGIONAL_TRAIN",
+        "via": [
+          {
+            "displayPriority": 1,
+            "evaNumber": "8000240"
+          },
+          {
+            "displayPriority": 2,
+            "evaNumber": "8000257"
+          },
+          {
+            "displayPriority": 3,
+            "evaNumber": "8000236"
+          }
+        ]
+      },
+      "vehicleSequenceAvailable": true
+    },
+    {
+      "departureId": "8000105_D_1",
+      "evaNumber": "8000105",
+      "journeyId": "20261223-18ea6ac0-57cd-3ecb-8ac5-7eabf042519d",
+      "journeyInfo": {
+        "destination": {
+          "evaNumber": "8000337"
+        },
+        "headerAdministrationId": "K4RB",
+        "headerJourneyNumber": 24730,
+        "origin": {
+          "evaNumber": "8000105"
+        },
+        "scheduledStartTime": "2026-12-23T20:49:00+01:00",
+        "transportAtStart": {
+          "administrationId": "K4RB",
+          "category": "HLB",
+          "categoryInternal": "DRB",
+          "journeyDescription": "RB41",
+          "journeyNumber": 24730,
+          "line": {
+            "name": "RB41"
+          },
+          "operationalJourneyNumber": "24730",
+          "type": "REGIONAL_TRAIN"
+        },
+        "type": "REGULAR"
+      },
+      "messages": [
+        6,
+        7,
+        9
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:19:24",
+        "name": "16"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:19:24",
+        "name": "16"
+      },
+      "time": "2026-12-23T20:49:00+01:00",
+      "timeSchedule": "2026-12-23T20:49:00+01:00",
+      "timeType": "PREVIEW",
+      "transport": {
+        "administrationId": "K4RB",
+        "category": "HLB",
+        "categoryInternal": "DRB",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000337"
+            }
+          ]
+        },
+        "journeyDescription": "RB41",
+        "journeyNumber": 24730,
+        "line": {
+          "name": "RB41"
+        },
+        "operationalJourneyNumber": "24730",
+        "type": "REGIONAL_TRAIN",
+        "via": [
+          {
+            "displayPriority": 2,
+            "evaNumber": "8002042"
+          },
+          {
+            "displayPriority": 3,
+            "evaNumber": "8000111"
+          },
+          {
+            "displayPriority": 1,
+            "evaNumber": "8000124"
+          }
+        ]
+      },
+      "travelsWith": [
+        {
+          "administrationId": "K4RB",
+          "category": "HLB",
+          "categoryInternal": "DRB",
+          "destination": {
+            "evaNumber": "8000074"
+          },
+          "journeyDescription": "RB42",
+          "journeyID": "20261223-d5ce8ad3-5a70-3a26-ad0e-536b0477fa32",
+          "journeyNumber": 24830,
+          "line": {
+            "name": "RB42"
+          },
+          "operationalJourneyNumber": "24830",
+          "separationAt": {
+            "evaNumber": "8000124"
+          },
+          "type": "REGIONAL_TRAIN"
+        }
+      ]
+    },
+    {
+      "continuationFor": [
+        {
+          "administrationId": "R4",
+          "category": "VIA",
+          "categoryInternal": "DRB",
+          "journeyDescription": "RB82",
+          "journeyID": "20261223-d8b2a2d8-24f6-3719-9ab5-5f91422b3a48",
+          "journeyNumber": 25186,
+          "line": {
+            "name": "RB82"
+          },
+          "operationalJourneyNumber": "25186",
+          "origin": {
+            "evaNumber": "8000369"
+          },
+          "type": "REGIONAL_TRAIN"
+        }
+      ],
+      "departureId": "8000105_D_1",
+      "evaNumber": "8000105",
+      "journeyId": "20261223-9adb8a0c-56eb-3421-99aa-b0d61c148240",
+      "journeyInfo": {
+        "destination": {
+          "evaNumber": "8000384"
+        },
+        "headerAdministrationId": "R4",
+        "headerJourneyNumber": 25137,
+        "origin": {
+          "evaNumber": "8000105"
+        },
+        "scheduledStartTime": "2026-12-23T20:38:00+01:00",
+        "transportAtStart": {
+          "administrationId": "R4",
+          "category": "VIA",
+          "categoryInternal": "DRE",
+          "journeyDescription": "RE85",
+          "journeyNumber": 25137,
+          "line": {
+            "name": "RE85"
+          },
+          "operationalJourneyNumber": "25137",
+          "type": "REGIONAL_TRAIN"
+        },
+        "type": "REGULAR"
+      },
+      "messages": [
+        6,
+        7,
+        8
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:16:16",
+        "name": "11"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:16:16",
+        "name": "11"
+      },
+      "time": "2026-12-23T20:41:00+01:00",
+      "timeSchedule": "2026-12-23T20:38:00+01:00",
+      "timeType": "PREVIEW",
+      "transport": {
+        "administrationId": "R4",
+        "category": "VIA",
+        "categoryInternal": "DRE",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000384"
+            }
+          ]
+        },
+        "journeyDescription": "RE85",
+        "journeyNumber": 25137,
+        "line": {
+          "name": "RE85"
+        },
+        "operationalJourneyNumber": "25137",
+        "type": "REGIONAL_TRAIN",
+        "via": [
+          {
+            "displayPriority": 1,
+            "evaNumber": "8002041"
+          },
+          {
+            "displayPriority": 3,
+            "evaNumber": "8002039"
+          },
+          {
+            "displayPriority": 2,
+            "evaNumber": "8000150"
+          }
+        ]
+      }
+    },
+    {
+      "departureId": "8000105_D_1",
+      "evaNumber": "8000105",
+      "journeyId": "20261223-ff0ff7d3-c9b9-331e-ae49-f01b03fdf03e-66043295-9794-39ec-be4c-50e398810792",
+      "journeyInfo": {
+        "destination": {
+          "evaNumber": "8000207"
+        },
+        "headerAdministrationId": "NZ",
+        "headerJourneyNumber": 2804,
+        "origin": {
+          "evaNumber": "8000261"
+        },
+        "scheduledStartTime": "2026-12-23T16:52:00+01:00",
+        "transportAtStart": {
+          "administrationId": "NZ",
+          "category": "ICE",
+          "categoryInternal": "ICE",
+          "journeyDescription": "ICE 2804",
+          "journeyNumber": 2804,
+          "operationalJourneyNumber": "2804",
+          "type": "HIGH_SPEED_TRAIN"
+        },
+        "type": "EXTRA"
+      },
+      "messages": [
+        13
+      ],
+      "platform": {
+        "ifopt": "de:06412:10:13:7",
+        "name": "4"
+      },
+      "platformSchedule": {
+        "ifopt": "de:06412:10:14:5",
+        "name": "6"
+      },
+      "time": "2026-12-23T20:56:00+01:00",
+      "timeSchedule": "2026-12-23T20:08:00+01:00",
+      "timeType": "PREVIEW",
+      "transport": {
+        "administrationId": "NZ",
+        "category": "ICE",
+        "categoryInternal": "ICE",
+        "direction": {},
+        "journeyDescription": "ICE 2804",
+        "journeyNumber": 2804,
+        "operationalJourneyNumber": "2804",
+        "type": "HIGH_SPEED_TRAIN",
+        "via": [
+          {
+            "displayPriority": 1,
+            "evaNumber": "8070003"
+          },
+          {
+            "displayPriority": 2,
+            "evaNumber": "8005556"
+          }
+        ]
+      },
+      "travelsWith": [
+        {
+          "administrationId": "80",
+          "category": "ICE",
+          "categoryInternal": "ICE",
+          "destination": {
+            "evaNumber": "8000207"
+          },
+          "journeyDescription": "ICE 528",
+          "journeyID": "20261223-ad73ccd5-98b8-32c0-8696-7650b85e782c",
+          "journeyNumber": 528,
+          "operationalJourneyNumber": "528",
+          "type": "HIGH_SPEED_TRAIN"
+        },
+        {
+          "administrationId": "NZ",
+          "category": "ICE",
+          "categoryInternal": "ICE",
+          "destination": {
+            "evaNumber": "8000207"
+          },
+          "journeyDescription": "ICE 2818",
+          "journeyID": "20261223-1a31edae-8630-35ab-be2b-9f4ceeae0440-fed5b141-5ff0-3b93-b0e5-449802851525",
+          "journeyNumber": 2818,
+          "operationalJourneyNumber": "2818",
+          "type": "HIGH_SPEED_TRAIN"
+        },
+        {
+          "administrationId": "NZ",
+          "category": "ICE",
+          "categoryInternal": "ICE",
+          "destination": {
+            "evaNumber": "8000207"
+          },
+          "journeyDescription": "ICE 2820",
+          "journeyID": "20261223-d6c2528c-2913-3813-8e08-ca23676cce5b-64ebe964-034d-33b0-a191-560e8dbf0d08",
+          "journeyNumber": 2820,
+          "operationalJourneyNumber": "2820",
+          "type": "HIGH_SPEED_TRAIN"
+        }
+      ]
+    }
+  ],
+  "messages": {
+    "attributes": [
+      {
+        "code": "FK",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Fahrradmitnahme begrenzt möglich"
+          }
+        ],
+        "messageID": 3
+      },
+      {
+        "code": "OG",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "bedingt rollstuhltaugliches WC"
+          }
+        ],
+        "messageID": 4
+      },
+      {
+        "code": "CK",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Komfort Check-in verfügbar - wenn möglich bitte einchecken"
+          }
+        ],
+        "messageID": 5
+      },
+      {
+        "code": "EH",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Fahrzeuggebundene Einstiegshilfe vorhanden"
+          }
+        ],
+        "messageID": 6
+      },
+      {
+        "code": "FR",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Fahrradmitnahme reservierungspflichtig"
+          }
+        ],
+        "messageID": 7
+      },
+      {
+        "code": "OG",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "bedingt rollstuhltaugliches WC"
+          }
+        ],
+        "messageID": 9
+      },
+      {
+        "code": "RG",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Barrierefreies Fahrzeug"
+          }
+        ],
+        "messageID": 8
+      }
+    ],
+    "risCauseCodes": [
+      {
+        "code": "68",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Hohes Fahrgastaufkommen verlängert Ein- und Ausstieg"
+          }
+        ],
+        "messageID": 8
+      },
+      {
+        "code": "48",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Verspätung aus vorheriger Fahrt"
+          }
+        ],
+        "messageID": 13
+      },
+      {
+        "code": "48",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Verspätung aus vorheriger Fahrt"
+          }
+        ],
+        "messageID": 9
+      }
+    ],
+    "risQualityDeviations": [
+      {
+        "code": "95",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Universaltoilette fehlt"
+          }
+        ],
+        "messageID": 6
+      },
+      {
+        "code": "82",
+        "descriptions": [
+          {
+            "language": "deu",
+            "text": "Mehrere Wagen fehlen"
+          }
+        ],
+        "messageID": 9
+      }
+    ]
+  },
+  "stations": [
+    {
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Frankfurt (Main) Hbf"
+        }
+      ],
+      "stada": "1866"
+    },
+    {
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "München Hbf"
+        }
+      ],
+      "stada": "4234"
+    }
+  ],
+  "stopPlaces": [
+    {
+      "evaNumber": "8000105",
+      "ifopt": "de:06412:10",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Frankfurt(Main)Hbf"
+        }
+      ],
+      "stada": "1866"
+    },
+    {
+      "evaNumber": "8000207",
+      "ifopt": "de:05315:11201",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Köln Hbf"
+        }
+      ],
+      "stada": "3320"
+    },
+    {
+      "evaNumber": "8000244",
+      "ifopt": "de:08222:2417",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Mannheim Hbf"
+        }
+      ],
+      "stada": "3925"
+    },
+    {
+      "evaNumber": "8000260",
+      "ifopt": "de:09663:177",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Würzburg Hbf"
+        }
+      ],
+      "stada": "6945"
+    },
+    {
+      "evaNumber": "8000261",
+      "ifopt": "de:09162:100",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "München Hbf"
+        }
+      ],
+      "stada": "4234"
+    },
+    {
+      "evaNumber": "8000276",
+      "ifopt": "de:07138:020040",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Neuwied"
+        }
+      ],
+      "stada": "4464"
+    },
+    {
+      "evaNumber": "8000337",
+      "ifopt": "de:06534:10011",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Marburg(Lahn)"
+        }
+      ],
+      "stada": "3943"
+    },
+    {
+      "evaNumber": "8000384",
+      "ifopt": "de:06432:11219",
+      "localizedNames": [
+        {
+          "language": "deu",
+          "name": "Groß-Umstadt Wiebelsbach"
+        }
+      ],
+      "stada": "6734"
+    }
+  ],
+  "administrations": [
+    {
+      "administrationId": "800574",
+      "operatorCode": "DB",
+      "operatorName": "DB Regio AG Mitte",
+      "transportCompanies": [
+        {
+          "language": "deu",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://www.bahn.de"
+        },
+        {
+          "language": "eng",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://int.bahn.de/en"
+        }
+      ]
+    },
+    {
+      "administrationId": "800640",
+      "operatorCode": "DB",
+      "operatorName": "DB Regio AG Mitte SÜWEX",
+      "transportCompanies": [
+        {
+          "language": "deu",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://www.bahn.de"
+        },
+        {
+          "language": "eng",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://int.bahn.de/en"
+        }
+      ]
+    },
+    {
+      "administrationId": "800772",
+      "operatorCode": "DB",
+      "operatorName": "DB Regio AG Bayern",
+      "transportCompanies": [
+        {
+          "language": "deu",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://www.bahn.de"
+        },
+        {
+          "language": "eng",
+          "name": "DB Regio AG",
+          "shortName": "DB Regio AG",
+          "website": "https://int.bahn.de/en"
+        }
+      ]
+    },
+    {
+      "administrationId": "K4RB",
+      "operatorCode": "HLB",
+      "operatorName": "HLB Hessenbahn GmbH",
+      "transportCompanies": [
+        {
+          "email": "mail@hlb-online.de",
+          "language": "deu",
+          "name": "HLB Hessenbahn GmbH",
+          "shortName": "HLB Hessenbahn GmbH",
+          "website": "https://www.hlb-online.de/"
+        },
+        {
+          "email": "mail@hlb-online.de",
+          "language": "eng",
+          "name": "HLB Hessenbahn GmbH",
+          "shortName": "HLB Hessenbahn GmbH",
+          "website": "https://www.hlb-online.de/"
+        }
+      ]
+    },
+    {
+      "administrationId": "NZ",
+      "operatorCode": "DB",
+      "operatorName": "DB Fernverkehr AG",
+      "transportCompanies": [
+        {
+          "language": "deu",
+          "name": "DB Fernverkehr AG",
+          "shortName": "DB Fernverkehr AG",
+          "website": "https://www.bahn.de"
+        },
+        {
+          "language": "eng",
+          "name": "DB Fernverkehr AG",
+          "shortName": "DB Fernverkehr AG",
+          "website": "https://int.bahn.de/en"
+        }
+      ]
+    },
+    {
+      "administrationId": "R4",
+      "operatorCode": "VIA",
+      "operatorName": "VIAS Rail GmbH",
+      "transportCompanies": [
+        {
+          "email": "service@vias-online.eu",
+          "language": "deu",
+          "name": "VIAS Rail GmbH",
+          "shortName": "VIAS Rail GmbH",
+          "website": "https://www.vias-online.de"
+        },
+        {
+          "email": "service@vias-online.eu",
+          "language": "eng",
+          "name": "VIAS Rail GmbH",
+          "shortName": "VIAS Rail GmbH",
+          "website": "https://www.vias-online.de"
+        }
+      ]
+    },
+    {
+      "administrationId": "R4RH",
+      "operatorCode": "VIA",
+      "operatorName": "VIAS GmbH",
+      "transportCompanies": [
+        {
+          "email": "service@vias-online.eu",
+          "language": "deu",
+          "name": "VIAS GmbH",
+          "shortName": "VIAS GmbH",
+          "website": "https://www.vias-online.de"
+        },
+        {
+          "email": "service@vias-online.eu",
+          "language": "eng",
+          "name": "VIAS GmbH",
+          "shortName": "VIAS GmbH",
+          "website": "https://www.vias-online.de"
+        }
+      ]
+    }
+  ]
+}

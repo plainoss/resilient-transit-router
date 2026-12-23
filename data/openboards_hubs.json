@@ -1,0 +1,520 @@
+{
+  "version": "1.0",
+  "description": "DB OpenBoards polling catalog: Tier 1 top-25 hubs aligned with data/hub_platforms.json + Tier 2 major German rail hubs. Joined strictly on stations.csv db_id (NOT uic).",
+  "id_source": "stations.csv:db_id",
+  "hubs": [
+    {
+      "eva": "8011160",
+      "name": "Berlin Hbf",
+      "lat": 52.525589,
+      "lon": 13.369548,
+      "tier": 1,
+      "hub_key": "berlin hbf",
+      "ifopt_prefix": "de:11000:900003201"
+    },
+    {
+      "eva": "8011162",
+      "name": "Berlin Ostkreuz",
+      "lat": 52.503035,
+      "lon": 13.469104,
+      "tier": 1,
+      "hub_key": "berlin ostkreuz",
+      "ifopt_prefix": "de:11000:900120003"
+    },
+    {
+      "eva": "8011113",
+      "name": "Berlin Südkreuz",
+      "lat": 52.475475,
+      "lon": 13.365571,
+      "tier": 1,
+      "hub_key": "berlin suedkreuz",
+      "ifopt_prefix": "de:11000:900058101"
+    },
+    {
+      "eva": "8000050",
+      "name": "Bremen Hbf",
+      "lat": 53.083477,
+      "lon": 8.813833,
+      "tier": 1,
+      "hub_key": "bremen hbf",
+      "ifopt_prefix": "de:04011:13927"
+    },
+    {
+      "eva": "8000080",
+      "name": "Dortmund Hbf",
+      "lat": 51.517898,
+      "lon": 7.459293,
+      "tier": 1,
+      "hub_key": "dortmund hbf",
+      "ifopt_prefix": "de:05913:131"
+    },
+    {
+      "eva": "8010085",
+      "name": "Dresden Hbf",
+      "lat": 51.040562,
+      "lon": 13.732038,
+      "tier": 1,
+      "hub_key": "dresden hbf",
+      "ifopt_prefix": "de:14612:28"
+    },
+    {
+      "eva": "8000085",
+      "name": "Düsseldorf Hbf",
+      "lat": 51.21996,
+      "lon": 6.794316,
+      "tier": 1,
+      "hub_key": "duesseldorf hbf",
+      "ifopt_prefix": "de:05111:18235"
+    },
+    {
+      "eva": "8010101",
+      "name": "Erfurt Hbf",
+      "lat": 50.972549,
+      "lon": 11.038501,
+      "tier": 1,
+      "hub_key": "erfurt hbf",
+      "ifopt_prefix": "de:16051:8010101"
+    },
+    {
+      "eva": "8000098",
+      "name": "Essen Hbf",
+      "lat": 51.451351,
+      "lon": 7.014795,
+      "tier": 1,
+      "hub_key": "essen hbf",
+      "ifopt_prefix": "de:05113:9289"
+    },
+    {
+      "eva": "8070003",
+      "name": "Frankfurt (M) Flughafen Fernbf",
+      "lat": 50.052906,
+      "lon": 8.569872,
+      "tier": 1,
+      "hub_key": "frankfurt am main flughafen fernbahnhof",
+      "ifopt_prefix": "de:06412:11511"
+    },
+    {
+      "eva": "8000105",
+      "name": "Frankfurt (Main) Hbf",
+      "lat": 50.107149,
+      "lon": 8.663785,
+      "tier": 1,
+      "hub_key": "frankfurt main hbf",
+      "ifopt_prefix": "de:06412:10"
+    },
+    {
+      "eva": "8002549",
+      "name": "Hamburg Hbf",
+      "lat": 53.552732,
+      "lon": 10.006908,
+      "tier": 1,
+      "hub_key": "hamburg hbf",
+      "ifopt_prefix": "de:02000:10950"
+    },
+    {
+      "eva": "8000152",
+      "name": "Hannover Hbf",
+      "lat": 52.376763,
+      "lon": 9.741016,
+      "tier": 1,
+      "hub_key": "hannover hbf",
+      "ifopt_prefix": "de:03241:31"
+    },
+    {
+      "eva": "8000191",
+      "name": "Karlsruhe Hbf",
+      "lat": 48.99351,
+      "lon": 8.401848,
+      "tier": 1,
+      "hub_key": "karlsruhe hbf",
+      "ifopt_prefix": "de:08212:90"
+    },
+    {
+      "eva": "8000207",
+      "name": "Köln Hbf",
+      "lat": 50.943029,
+      "lon": 6.958729,
+      "tier": 1,
+      "hub_key": "koeln hbf",
+      "ifopt_prefix": "de:05315:11201"
+    },
+    {
+      "eva": "8003368",
+      "name": "Köln Messe/Deutz",
+      "lat": 50.940871,
+      "lon": 6.975,
+      "tier": 1,
+      "hub_key": "koeln messe deutz"
+    },
+    {
+      "eva": "8010205",
+      "name": "Leipzig Hbf",
+      "lat": 51.346546,
+      "lon": 12.383333,
+      "tier": 1,
+      "hub_key": "leipzig hbf",
+      "ifopt_prefix": "de:14713:8010205"
+    },
+    {
+      "eva": "8000240",
+      "name": "Mainz Hbf",
+      "lat": 50.001112,
+      "lon": 8.258722,
+      "tier": 1,
+      "hub_key": "mainz hbf",
+      "ifopt_prefix": "de:07315:9037"
+    },
+    {
+      "eva": "8000244",
+      "name": "Mannheim Hbf",
+      "lat": 49.479296,
+      "lon": 8.469531,
+      "tier": 1,
+      "hub_key": "mannheim hbf",
+      "ifopt_prefix": "de:08222:2417"
+    },
+    {
+      "eva": "8000261",
+      "name": "München Hbf",
+      "lat": 48.140228,
+      "lon": 11.558338,
+      "tier": 1,
+      "hub_key": "muenchen hbf",
+      "ifopt_prefix": "de:09162:100"
+    },
+    {
+      "eva": "8000263",
+      "name": "Münster (Westf) Hbf",
+      "lat": 51.956563,
+      "lon": 7.635716,
+      "tier": 1,
+      "hub_key": "muenster westf hbf"
+    },
+    {
+      "eva": "8000284",
+      "name": "Nürnberg Hbf",
+      "lat": 49.445615,
+      "lon": 11.082989,
+      "tier": 1,
+      "hub_key": "nuernberg hbf",
+      "ifopt_prefix": "de:09564:510"
+    },
+    {
+      "eva": "8000096",
+      "name": "Stuttgart Hbf",
+      "lat": 48.784081,
+      "lon": 9.181636,
+      "tier": 1,
+      "hub_key": "stuttgart hbf",
+      "ifopt_prefix": "de:08111:6115"
+    },
+    {
+      "eva": "8000170",
+      "name": "Ulm Hbf",
+      "lat": 48.399432,
+      "lon": 9.982224,
+      "tier": 1,
+      "hub_key": "ulm hbf",
+      "ifopt_prefix": "de:08421:1008"
+    },
+    {
+      "eva": "8000260",
+      "name": "Würzburg Hbf",
+      "lat": 49.801794,
+      "lon": 9.935777,
+      "tier": 1,
+      "hub_key": "wuerzburg hbf",
+      "ifopt_prefix": "de:09663:177"
+    },
+    {
+      "eva": "8000001",
+      "name": "Aachen Hbf",
+      "lat": 50.767802,
+      "lon": 6.091495,
+      "tier": 2
+    },
+    {
+      "eva": "8000013",
+      "name": "Augsburg Hbf",
+      "lat": 48.365444,
+      "lon": 10.885568,
+      "tier": 2,
+      "ifopt_prefix": "de:09761:100"
+    },
+    {
+      "eva": "8000026",
+      "name": "Basel Badischer Bahnhof",
+      "lat": 47.567292,
+      "lon": 7.607804,
+      "tier": 2
+    },
+    {
+      "eva": "8011102",
+      "name": "Berlin Gesundbrunnen",
+      "lat": 52.548961,
+      "lon": 13.388515,
+      "tier": 2,
+      "ifopt_prefix": "de:11000:900007102"
+    },
+    {
+      "eva": "8010255",
+      "name": "Berlin Ostbahnhof",
+      "lat": 52.510972,
+      "lon": 13.434567,
+      "tier": 2,
+      "ifopt_prefix": "de:11000:900120005"
+    },
+    {
+      "eva": "8010404",
+      "name": "Berlin-Spandau",
+      "lat": 52.53447,
+      "lon": 13.19753,
+      "tier": 2,
+      "ifopt_prefix": "de:11000:900029101"
+    },
+    {
+      "eva": "8000036",
+      "name": "Bielefeld Hbf",
+      "lat": 52.029258,
+      "lon": 8.532722,
+      "tier": 2
+    },
+    {
+      "eva": "8000041",
+      "name": "Bochum Hbf",
+      "lat": 51.478651,
+      "lon": 7.224109,
+      "tier": 2
+    },
+    {
+      "eva": "8000044",
+      "name": "Bonn Hbf",
+      "lat": 50.732007,
+      "lon": 7.097136,
+      "tier": 2
+    },
+    {
+      "eva": "8000049",
+      "name": "Braunschweig Hbf",
+      "lat": 52.252236,
+      "lon": 10.539699,
+      "tier": 2
+    },
+    {
+      "eva": "8000068",
+      "name": "Darmstadt Hbf",
+      "lat": 49.872503,
+      "lon": 8.629635,
+      "tier": 2,
+      "ifopt_prefix": "de:06411:4734"
+    },
+    {
+      "eva": "8000086",
+      "name": "Duisburg Hbf",
+      "lat": 51.429786,
+      "lon": 6.775906,
+      "tier": 2,
+      "ifopt_prefix": "de:05112:16032"
+    },
+    {
+      "eva": "8000082",
+      "name": "Düsseldorf Flughafen",
+      "lat": 51.292008,
+      "lon": 6.786837,
+      "tier": 2
+    },
+    {
+      "eva": "8000107",
+      "name": "Freiburg (Breisgau) Hbf",
+      "lat": 47.99769,
+      "lon": 7.841594,
+      "tier": 2
+    },
+    {
+      "eva": "8000115",
+      "name": "Fulda",
+      "lat": 50.554722,
+      "lon": 9.68398,
+      "tier": 2,
+      "ifopt_prefix": "de:06631:11049"
+    },
+    {
+      "eva": "8000124",
+      "name": "Gießen",
+      "lat": 50.579056,
+      "lon": 8.661466,
+      "tier": 2,
+      "ifopt_prefix": "de:06531:11016"
+    },
+    {
+      "eva": "8000128",
+      "name": "Göttingen",
+      "lat": 51.536614,
+      "lon": 9.925682,
+      "tier": 2,
+      "ifopt_prefix": "de:03152:33817"
+    },
+    {
+      "eva": "8010159",
+      "name": "Halle (Saale) Hbf",
+      "lat": 51.477509,
+      "lon": 11.987088,
+      "tier": 2
+    },
+    {
+      "eva": "8002553",
+      "name": "Hamburg-Altona",
+      "lat": 53.552696,
+      "lon": 9.935174,
+      "tier": 2,
+      "ifopt_prefix": "de:02000:8002553"
+    },
+    {
+      "eva": "8002548",
+      "name": "Hamburg Dammtor",
+      "lat": 53.560751,
+      "lon": 9.989568,
+      "tier": 2,
+      "ifopt_prefix": "de:02000:8002548"
+    },
+    {
+      "eva": "8000147",
+      "name": "Hamburg-Harburg",
+      "lat": 53.456296,
+      "lon": 9.991591,
+      "tier": 2,
+      "ifopt_prefix": "de:02000:8000147"
+    },
+    {
+      "eva": "8000149",
+      "name": "Hamm (Westf)",
+      "lat": 51.678077,
+      "lon": 7.807823,
+      "tier": 2
+    },
+    {
+      "eva": "8000156",
+      "name": "Heidelberg Hbf",
+      "lat": 49.403779,
+      "lon": 8.675741,
+      "tier": 2,
+      "ifopt_prefix": "de:08221:1160"
+    },
+    {
+      "eva": "8000189",
+      "name": "Kaiserslautern Hbf",
+      "lat": 49.43614,
+      "lon": 7.768711,
+      "tier": 2,
+      "ifopt_prefix": "de:07312:9035"
+    },
+    {
+      "eva": "8003200",
+      "name": "Kassel-Wilhelmshöhe",
+      "lat": 51.313115,
+      "lon": 9.446898,
+      "tier": 2,
+      "ifopt_prefix": "de:06611:200007"
+    },
+    {
+      "eva": "8000199",
+      "name": "Kiel Hbf",
+      "lat": 54.314982,
+      "lon": 10.131975,
+      "tier": 2,
+      "ifopt_prefix": "de:01002:49079"
+    },
+    {
+      "eva": "8000206",
+      "name": "Koblenz Hbf",
+      "lat": 50.35108,
+      "lon": 7.588648,
+      "tier": 2,
+      "ifopt_prefix": "de:07111:010001"
+    },
+    {
+      "eva": "8010224",
+      "name": "Magdeburg Hbf",
+      "lat": 52.130351,
+      "lon": 11.62689,
+      "tier": 2,
+      "ifopt_prefix": "de:15003:8010224"
+    },
+    {
+      "eva": "8000262",
+      "name": "München Ost",
+      "lat": 48.127437,
+      "lon": 11.604975,
+      "tier": 2,
+      "ifopt_prefix": "de:09162:5"
+    },
+    {
+      "eva": "8004158",
+      "name": "München-Pasing",
+      "lat": 48.149892,
+      "lon": 11.461489,
+      "tier": 2,
+      "ifopt_prefix": "de:09162:10"
+    },
+    {
+      "eva": "8000286",
+      "name": "Oberhausen Hbf",
+      "lat": 51.475118,
+      "lon": 6.852036,
+      "tier": 2
+    },
+    {
+      "eva": "8000290",
+      "name": "Offenburg",
+      "lat": 48.476479,
+      "lon": 7.946724,
+      "tier": 2,
+      "ifopt_prefix": "de:08317:14506"
+    },
+    {
+      "eva": "8000294",
+      "name": "Osnabrück Hbf",
+      "lat": 52.272848,
+      "lon": 8.061777,
+      "tier": 2
+    },
+    {
+      "eva": "8000309",
+      "name": "Regensburg Hbf",
+      "lat": 49.011669,
+      "lon": 12.099615,
+      "tier": 2,
+      "ifopt_prefix": "de:09362:11090"
+    },
+    {
+      "eva": "8010304",
+      "name": "Rostock Hbf",
+      "lat": 54.078323,
+      "lon": 12.131706,
+      "tier": 2
+    },
+    {
+      "eva": "8000323",
+      "name": "Saarbrücken Hbf",
+      "lat": 49.241152,
+      "lon": 6.990985,
+      "tier": 2,
+      "ifopt_prefix": "de:10041:8000323"
+    },
+    {
+      "eva": "8005556",
+      "name": "Siegburg/Bonn",
+      "lat": 50.793916,
+      "lon": 7.203029,
+      "tier": 2,
+      "ifopt_prefix": "de:05382:55101"
+    },
+    {
+      "eva": "8000266",
+      "name": "Wuppertal Hbf",
+      "lat": 51.254334,
+      "lon": 7.149381,
+      "tier": 2
+    }
+  ]
+}
