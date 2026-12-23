@@ -3047,3 +3047,510 @@ async fn b_cap1_b_dup1_and_b_alt1_cap_dedup_and_winner_consistency() {
     }
     h.stop().await;
 }
+
+#[tokio::test]
+async fn b_fc1_partially_elapsed_multi_leg_itinerary_reports_full_forecast_status() {
+    let tt = build_transfer_timetable();
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        ..HarnessOpts::default()
+    })
+    .await;
+    // Clock at 10:35: leg 0 (`t_in`, 10:00-10:30) already alighted; leg 1 (`t_out1`, 10:38-11:38)
+    // is still in the future. Install forecast ONLY for future legs (`t_out1`, `t_out2`, `t_out3`).
+    h.clock.set(at(10, 35));
+    let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+        availability: ForecastAvailability::Available,
+        generated_at: None,
+        bundle_sha256: Some("b-fc1".to_string()),
+        copula_nu: StudentNu::new(4.5).unwrap(),
+    });
+    for t in ["t_out1", "t_out2", "t_out3"] {
+        fc_src.insert(juid_of(&tt, t), 2, stop_forecast(0.01, 0.05, 2.0, 10.0));
+    }
+    h.state.world.install_timetable(Arc::new(tt));
+    install_forecast(&h.state, fc_src);
+
+    let r = h
+        .get(&format!(
+            "/api/route?from=aaaa&to=cccc&min_dep={}&max_dep={}&mode=flex",
+            at(9, 55),
+            at(10, 10)
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let it = j["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_in")
+        .expect("partially elapsed itinerary missing");
+    assert_eq!(it["metrics"]["has_forecast"], true);
+    assert_eq!(it["forecast_status"], "full");
+    assert_eq!(it["legs"][0]["is_ml_forecast"], false);
+    assert_eq!(it["legs"][0]["forecast_reason"], "completed");
+    assert_eq!(it["legs"][1]["is_ml_forecast"], true);
+    assert!(it["legs"][1]["forecast_reason"].is_null());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn b_cancel1_canceled_itineraries_never_displace_viable_under_limit_and_dedup() {
+    use chrono::NaiveDate;
+    use prost::Message;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId, StopId,
+        TripId, TzId,
+    };
+    use rtr_ingest::{FeedEntity, FeedHeader, FeedMessage, TripDescriptor, TripUpdate};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("fv_free").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "ab".repeat(32),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let stop = |id: &str, name: &str, lat: f64, lon: f64| RawStop {
+        feed,
+        id: StopId::new(id).unwrap(),
+        name: name.to_string(),
+        lat,
+        lon,
+        kind: LocationKind::Platform,
+        parent_id: None,
+        tz: tz.clone(),
+        level: LevelTag::Surface,
+        platform_code: None,
+        global_ref: None,
+    };
+    let s_o = b.add_stop(stop("orig", "Origin", 49.4, 8.4)).unwrap();
+    let s_m1 = b.add_stop(stop("mid1", "Mid1", 49.2, 8.8)).unwrap();
+    let s_m2 = b.add_stop(stop("mid2", "Mid2", 49.0, 9.0)).unwrap();
+    let s_d = b.add_stop(stop("dest", "Dest", 48.5, 8.8)).unwrap();
+    let op = OperatorUid::from_parts(
+        &FeedId::new("fv_free").unwrap(),
+        &AgencyId::new("DB").unwrap(),
+    )
+    .unwrap();
+    let mk_line = |b: &mut TimetableBuilder, id: &str, short: &str| {
+        b.add_line(RawLine {
+            feed,
+            id: RouteId::new(id).unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op.clone()),
+            agency_name: None,
+            short_name: short.to_string(),
+            long_name: short.to_string(),
+            route_type: 106,
+            service_class: "RE".to_string(),
+            is_long_distance: false,
+        })
+        .unwrap()
+    };
+    let l_feed = mk_line(&mut b, "s3", "S3");
+    let l_hop = mk_line(&mut b, "s1", "S1");
+    let l_re = mk_line(&mut b, "re", "RE14");
+    let l_ok = mk_line(&mut b, "ok", "ICE");
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let st = |t: i64, seq: u32, p: bool, d: bool| StopTime {
+        arr: SchedEpoch::from_utc(t),
+        dep: SchedEpoch::from_utc(t),
+        seq,
+        pickup: p,
+        drop_off: d,
+    };
+
+    // Early 09:00..09:09 canceled itineraries (4 distinct canceled direct trains + 1 redundant
+    // intermediate hop variant hitting t_can_0). All arrive BEFORE the viable 09:20..09:40 trains!
+    for i in 0..4i64 {
+        let dep = at(9, 0) + i * 180;
+        let arr = dep + 45 * 60;
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_re,
+            id: TripId::new(format!("t_can_{i}")).unwrap(),
+            service_date: date,
+            short_name: format!("RE14_{i}"),
+            headsign: "Dest".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (s_o, st(dep, 1, true, false)),
+                (s_m1, st(dep + 15 * 60, 2, true, true)),
+                (s_d, st(arr, 3, false, true)),
+            ],
+        });
+    }
+    // Redundant intermediate hop S3 -> RE14_0 (same dep 09:00, arr 09:45, hitting t_can_0).
+    b.add_trip(RawTrip {
+        feed,
+        line_key: l_feed,
+        id: TripId::new("t_s3_dup").unwrap(),
+        service_date: date,
+        short_name: "S3".to_string(),
+        headsign: "Mid1".to_string(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (s_o, st(at(9, 0), 1, true, false)),
+            (s_m1, st(at(9, 10), 2, false, true)),
+        ],
+    });
+    // Distinct non-subsequence middle leg S1 (orig 09:00 -> mid2 09:12) -> t_can_extra (mid2 09:16 -> dest 09:45)
+    // sharing (09:00, 09:45) and canceled t_can_0? No, let's connect S1 -> t_can_0 via mid1!
+    // Even better: t_s1_alt (orig 09:00 -> mid2 09:12) and t_can_0 stops at mid2 too: already tested in unit tests.
+    // Here also add 5 viable trains departing LATER (09:20..09:40, arriving 10:20..10:40).
+    let _ = (s_m2, l_hop);
+    for i in 0..5i64 {
+        let dep = at(9, 20) + i * 300;
+        let arr = dep + 60 * 60;
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_ok,
+            id: TripId::new(format!("t_ok_{i}")).unwrap(),
+            service_date: date,
+            short_name: format!("ICE_{i}"),
+            headsign: "Dest".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (s_o, st(dep, 1, true, false)),
+                (s_d, st(arr, 2, false, true)),
+            ],
+        });
+    }
+
+    let tt = b.build().unwrap();
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        ..HarnessOpts::default()
+    })
+    .await;
+    let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+        availability: ForecastAvailability::Available,
+        generated_at: None,
+        bundle_sha256: Some("cancel-cap".to_string()),
+        copula_nu: StudentNu::new(4.5).unwrap(),
+    });
+    for i in 0..4 {
+        fc_src.insert(
+            juid_of(&tt, &format!("t_can_{i}")),
+            3,
+            stop_forecast(0.95, 0.05, 2.0, 8.0),
+        );
+    }
+    for i in 0..5 {
+        fc_src.insert(
+            juid_of(&tt, &format!("t_ok_{i}")),
+            2,
+            stop_forecast(0.01, 0.02, 1.0, 5.0),
+        );
+    }
+    h.state.world.install_timetable(Arc::new(tt));
+    install_forecast(&h.state, fc_src);
+
+    // Cancel t_can_0..t_can_3 via GTFS-RT.
+    let entities = (0..4)
+        .map(|i| FeedEntity {
+            id: format!("can-{i}"),
+            is_deleted: None,
+            trip_update: Some(TripUpdate {
+                trip: TripDescriptor {
+                    trip_id: Some(format!("t_can_{i}")),
+                    start_time: None,
+                    start_date: Some("20261222".to_string()),
+                    schedule_relationship: Some(3), // TRIP_REL_CANCELED
+                    route_id: None,
+                },
+                stop_time_update: Vec::new(),
+                timestamp: Some(u64::try_from(at(9, 0)).unwrap()),
+                delay: None,
+            }),
+        })
+        .collect();
+    let frame = FeedMessage {
+        header: FeedHeader {
+            gtfs_realtime_version: "2.0".to_string(),
+            incrementality: None,
+            timestamp: Some(u64::try_from(at(9, 0)).unwrap()),
+        },
+        entity: entities,
+    }
+    .encode_to_vec();
+    let rt_path = h.dir.path().join("rt_cancel_cap.pb");
+    std::fs::write(&rt_path, frame).unwrap();
+    let src: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(&rt_path));
+    refresh_once(&h.state, &src).await.unwrap();
+
+    let base_q = format!(
+        "/api/route?from=orig&to=dest&min_dep={}&max_dep={}",
+        at(8, 55),
+        at(9, 50)
+    );
+
+    // Under limit=5: ALL 5 viable non-canceled itineraries must survive; canceled rows must NOT
+    // displace any viable itinerary even though the canceled trains arrive earlier!
+    let r5 = h.get(&format!("{base_q}&limit=5")).await;
+    assert_eq!(r5.status, 200, "{}", r5.body);
+    let j5 = r5.json();
+    let itins5 = j5["itineraries"].as_array().unwrap();
+    assert_eq!(itins5.len(), 5);
+    assert_eq!(j5["truncated"], true);
+    assert!(
+        itins5.iter().all(|it| it["is_canceled"] == false),
+        "canceled itineraries displaced viable ones: {itins5:?}"
+    );
+
+    // Under limit=20: 5 viable + 4 deduplicated canceled = 9 total (S3 -> RE14_0 redundant hop
+    // pruned/deduped), and chronological ordering is preserved.
+    let r20 = h.get(&format!("{base_q}&limit=20")).await;
+    assert_eq!(r20.status, 200, "{}", r20.body);
+    let j20 = r20.json();
+    let itins20 = j20["itineraries"].as_array().unwrap();
+    assert_eq!(itins20.len(), 9);
+    assert_eq!(j20["truncated"], false);
+    assert_eq!(
+        itins20
+            .iter()
+            .filter(|it| it["is_canceled"] == false)
+            .count(),
+        5
+    );
+    assert_eq!(
+        itins20
+            .iter()
+            .filter(|it| it["is_canceled"] == true)
+            .count(),
+        4
+    );
+    let deps: Vec<i64> = itins20
+        .iter()
+        .map(|it| it["scheduled_dep_min"].as_i64().unwrap())
+        .collect();
+    assert!(
+        deps.windows(2).all(|w| w[0] <= w[1]),
+        "not sorted: {deps:?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn f3_b_cancel1_orders_viable_before_canceled_at_equal_dep_and_preserves_sim_cancel_under_limit()
+ {
+    use chrono::NaiveDate;
+    use prost::Message;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId, StopId,
+        TripId, TzId,
+    };
+    use rtr_ingest::{FeedEntity, FeedHeader, FeedMessage, TripDescriptor, TripUpdate};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("fv_free").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "ab".repeat(32),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let stop = |id: &str, name: &str, lat: f64, lon: f64| RawStop {
+        feed,
+        id: StopId::new(id).unwrap(),
+        name: name.to_string(),
+        lat,
+        lon,
+        kind: LocationKind::Platform,
+        parent_id: None,
+        tz: tz.clone(),
+        level: LevelTag::Surface,
+        platform_code: None,
+        global_ref: None,
+    };
+    let s_o = b.add_stop(stop("orig", "Origin", 49.4, 8.4)).unwrap();
+    let s_d = b.add_stop(stop("dest", "Dest", 48.5, 8.8)).unwrap();
+    let op = OperatorUid::from_parts(
+        &FeedId::new("fv_free").unwrap(),
+        &AgencyId::new("DB").unwrap(),
+    )
+    .unwrap();
+    let l_re = b
+        .add_line(RawLine {
+            feed,
+            id: RouteId::new("re").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op.clone()),
+            agency_name: None,
+            short_name: "RE14".to_string(),
+            long_name: "RE14".to_string(),
+            route_type: 106,
+            service_class: "RE".to_string(),
+            is_long_distance: false,
+        })
+        .unwrap();
+    let l_ok = b
+        .add_line(RawLine {
+            feed,
+            id: RouteId::new("ice").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op),
+            agency_name: None,
+            short_name: "ICE".to_string(),
+            long_name: "ICE".to_string(),
+            route_type: 101,
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+        })
+        .unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let st = |t: i64, seq: u32, p: bool, d: bool| StopTime {
+        arr: SchedEpoch::from_utc(t),
+        dep: SchedEpoch::from_utc(t),
+        seq,
+        pickup: p,
+        drop_off: d,
+    };
+
+    // Equal-departure pair at 09:00: `t_can_eq` arrives EARLIER (09:45) than `t_ok_0` (10:00),
+    // plus 69 additional viable trains departing 09:02..11:18 (71 total > 64 pre-MC cap and > 40 limit).
+    b.add_trip(RawTrip {
+        feed,
+        line_key: l_re,
+        id: TripId::new("t_can_eq").unwrap(),
+        service_date: date,
+        short_name: "RE14".to_string(),
+        headsign: "Dest".to_string(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (s_o, st(at(9, 0), 1, true, false)),
+            (s_d, st(at(9, 45), 2, false, true)),
+        ],
+    });
+    for i in 0..70i64 {
+        let dep = at(9, 0) + i * 120;
+        let arr = dep + 60 * 60;
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_ok,
+            id: TripId::new(format!("t_ok_{i}")).unwrap(),
+            service_date: date,
+            short_name: format!("ICE_{i}"),
+            headsign: "Dest".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (s_o, st(dep, 1, true, false)),
+                (s_d, st(arr, 2, false, true)),
+            ],
+        });
+    }
+
+    let tt = b.build().unwrap();
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        ..HarnessOpts::default()
+    })
+    .await;
+    let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+        availability: ForecastAvailability::Available,
+        generated_at: None,
+        bundle_sha256: Some("f3-test".to_string()),
+        copula_nu: StudentNu::new(4.5).unwrap(),
+    });
+    fc_src.insert(
+        juid_of(&tt, "t_can_eq"),
+        2,
+        stop_forecast(0.95, 0.05, 2.0, 8.0),
+    );
+    for i in 0..70 {
+        fc_src.insert(
+            juid_of(&tt, &format!("t_ok_{i}")),
+            2,
+            stop_forecast(0.01, 0.02, 1.0, 5.0),
+        );
+    }
+    h.state.world.install_timetable(Arc::new(tt));
+    install_forecast(&h.state, fc_src);
+
+    // Cancel `t_can_eq` in live GTFS-RT.
+    let frame = FeedMessage {
+        header: FeedHeader {
+            gtfs_realtime_version: "2.0".to_string(),
+            incrementality: None,
+            timestamp: Some(u64::try_from(at(9, 0)).unwrap()),
+        },
+        entity: vec![FeedEntity {
+            id: "can-eq".to_string(),
+            is_deleted: None,
+            trip_update: Some(TripUpdate {
+                trip: TripDescriptor {
+                    trip_id: Some("t_can_eq".to_string()),
+                    start_time: None,
+                    start_date: Some("20261222".to_string()),
+                    schedule_relationship: Some(3),
+                    route_id: None,
+                },
+                stop_time_update: Vec::new(),
+                timestamp: Some(u64::try_from(at(9, 0)).unwrap()),
+                delay: None,
+            }),
+        }],
+    }
+    .encode_to_vec();
+    let rt_path = h.dir.path().join("rt_f3_eq.pb");
+    std::fs::write(&rt_path, frame).unwrap();
+    let src: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(&rt_path));
+    refresh_once(&h.state, &src).await.unwrap();
+
+    // 1. Even when `itineraries.len() <= effective_limit` (limit=200), at shared departure 09:00
+    //    the viable `t_ok_0` MUST precede canceled `t_can_eq`!
+    let r_all = h
+        .get(&format!(
+            "/api/route?from=orig&to=dest&min_dep={}&max_dep={}&limit=200",
+            at(8, 55),
+            at(11, 30)
+        ))
+        .await;
+    assert_eq!(r_all.status, 200, "{}", r_all.body);
+    let j_all = r_all.json();
+    let itins_all = j_all["itineraries"].as_array().unwrap();
+    assert_eq!(itins_all.len(), 71);
+    assert_eq!(itins_all[0]["legs"][0]["trip_id"], "t_ok_0");
+    assert_eq!(itins_all[0]["is_canceled"], false);
+    assert_eq!(itins_all[1]["legs"][0]["trip_id"], "t_can_eq");
+    assert_eq!(itins_all[1]["is_canceled"], true);
+
+    // 2. Under default limit=40 (>64 raw candidates), `sim=t_ok_55:cancel` MUST preserve the
+    //    simulated-canceled itinerary `t_ok_55` instead of dropping it behind earlier viable rows!
+    let r_sim = h
+        .get(&format!(
+            "/api/route?from=orig&to=dest&min_dep={}&max_dep={}&sim=t_ok_55:cancel",
+            at(8, 55),
+            at(11, 30)
+        ))
+        .await;
+    assert_eq!(r_sim.status, 200, "{}", r_sim.body);
+    let j_sim = r_sim.json();
+    let itins_sim = j_sim["itineraries"].as_array().unwrap();
+    assert_eq!(itins_sim.len(), 40);
+    assert_eq!(j_sim["truncated"], true);
+    let sim_row = itins_sim
+        .iter()
+        .find(|it| it["legs"][0]["trip_id"] == "t_ok_55")
+        .expect("simulated canceled trip t_ok_55 must survive limit=40 truncation");
+    assert_eq!(sim_row["is_canceled"], true);
+    h.stop().await;
+}

@@ -13,6 +13,7 @@ import {
   transferRiskAssessment,
 } from '../utils';
 import type { CurvePoint } from '../utils';
+import { fbLaterMin, fmtLater } from '../forecast';
 import { IconCheck } from './Icons';
 
 interface UnifiedHistogramsProps {
@@ -93,6 +94,8 @@ export function UnifiedHistograms({
 
   // Panel 1: Continuous boundary-aware KDE arrival density
   const effArr = itinEffArr(it);
+  // Plan A arrival all "+Nm later" numbers are measured against (same as the scenario cards).
+  const planSchedArr = it.has_delayed_earlier_catch ? effArr : it.scheduled_arr_min;
   const arrCurve = buildArrivalDensityCurve(
     it.metrics?.arrival_density,
     peaks,
@@ -823,6 +826,11 @@ export function UnifiedHistograms({
                     </div>
                   )}
 
+                  <div className="outcome-caption muted">
+                    {`If you reach ${shortHubName(tn.station_name)}: share of outcomes · → arrival, vs Plan A ${fmtTime(
+                      planSchedArr
+                    )}${it.has_delayed_earlier_catch ? ' (live)' : ' (sched.)'}`}
+                  </div>
                   <div className="outcome-list" role="group" aria-label="Next train outcomes">
                     <button
                       type="button"
@@ -843,16 +851,22 @@ export function UnifiedHistograms({
                 </div>
                 <div className="outcome-right">
                   <strong style={{ color: 'var(--good)' }}>{tn.catch_prob != null ? pct(tn.catch_prob) : '—'}</strong>
-                  <span className="muted">→ {fmtTime(effArr)}</span>
+                  <span className="muted">→ {fmtTime(effArr)} · on plan</span>
                 </div>
               </button>
 
               {(tn.fallbacks || []).map((fb, fi) => {
                 const oid = fi + 1;
                 const cProb = fb.catch_prob ?? 1.0;
-                const jProb = fb.joint_prob ?? fb.trigger_prob ?? 0;
+                const condShare = fb.trigger_prob ?? 0;
+                const jProb = fb.joint_prob ?? condShare;
                 const jTxt = jProb > 0 && jProb < 0.005 ? '<1%' : pct(jProb);
-                const clr = cProb >= 0.85 ? 'var(--good)' : cProb >= 0.5 ? 'var(--mid)' : 'var(--bad)';
+                const condTxt = condShare > 0 && condShare < 0.005 ? '<1%' : pct(condShare);
+                // Show the overall (all-transfer) probability only when it differs from the share at
+                // this transfer (earlier transfers / cancellations), so the two are never confused.
+                const showOverall = Math.abs(jProb - condShare) >= 0.005;
+                const later = fbLaterMin(fb, planSchedArr);
+                const clr = condShare >= 0.5 ? 'var(--bad)' : condShare >= 0.15 ? 'var(--mid)' : 'var(--muted)';
                 const zMatch = delayCurve?.zones.find((z) => z.outcomeIdx === oid);
                 const zoneClr = zMatch?.tone ?? (fi === 0 ? 'var(--mid)' : 'var(--bad)');
                 const fbEffDep = fb.next_eff_dep_min ?? fb.next_dep_min;
@@ -887,15 +901,20 @@ export function UnifiedHistograms({
                           : `${fb.next_route_short} ${fmtTime(fb.next_dep_min)}`}
                       </strong>
                       <span className="muted">
-                        {rngTxt} · {jTxt} use
+                        {rngTxt}
+                        {showOverall ? ` · ${jTxt} overall` : ''}
                         {fb.is_crowded_fallback && (
                           <span className="itin-crowd-badge">Crowded fallback risk</span>
                         )}
                       </span>
                     </div>
                     <div className="outcome-right">
-                      <strong style={{ color: clr }}>{pct(cProb)}</strong>
-                      <span className="muted">→ {fmtTime(fb.expected_final_arr_min)}</span>
+                      <strong style={{ color: clr }}>{condTxt}</strong>
+                      <span className="muted">
+                        → {fmtTime(fb.scheduled_final_arr_min ?? fb.expected_final_arr_min)}
+                        {later != null ? ` (${fmtLater(later)})` : ''}
+                        {cProb < 0.995 ? ` · ${pct(cProb)} onward catch` : ''}
+                      </span>
                     </div>
                   </button>
                 );

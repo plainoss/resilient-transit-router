@@ -21,7 +21,8 @@ use crate::corridor::{BackwardCorridorBound, CorridorConfig, compute_backward_co
 use crate::error::{Result, RoutingError};
 use crate::forecast::{ForecastSource, StopEventForecast};
 use crate::timetable_view::{
-    ClusterAccess, TimetableView, TripStopTimes, ViewFootpath, ViewTripMeta, mode_allows_service,
+    ClusterAccess, TimetableView, TripStopTimes, ViewFootpath, ViewStopTime, ViewTripMeta,
+    mode_allows_service,
 };
 
 /// Default `ε`-slack (45 min) for stochastic-safe RAPTOR dominance.
@@ -1009,8 +1010,9 @@ fn materialize_raw_candidate<T: TimetableView>(
             dep_delay_sec,
             arr_delay_sec,
             rt_state: if use_rt {
-                if alight_rt.state == RealtimeState::NoData
-                    && board_rt.state != RealtimeState::NoData
+                if board_rt.is_unavailable()
+                    || (alight_rt.state == RealtimeState::NoData
+                        && board_rt.state != RealtimeState::NoData)
                 {
                     board_rt.state
                 } else {
@@ -3243,6 +3245,11 @@ fn deduplicate_display_candidates<T: TimetableView, F: ForecastSource>(
         }
     }
     let mut out: Vec<CandidateItinerary> = by_sig.into_values().chain(passthrough).collect();
+    sort_candidates_deterministic(&mut out);
+    out
+}
+
+fn sort_candidates_deterministic(out: &mut [CandidateItinerary]) {
     out.sort_by(|a, b| {
         (
             a.dep_sched.get(),
@@ -3258,6 +3265,916 @@ fn deduplicate_display_candidates<T: TimetableView, F: ForecastSource>(
             ))
             .then_with(|| cmp_transit_keys(&a.transit_keys, &b.transit_keys))
     });
+}
+
+/// Prunes overshoot-and-backtrack candidates where a non-final leg (`i < legs.len() - 1`)
+/// passes through a stop in the destination cluster strictly between its boarding and
+/// alighting stops where alighting (`drop_off`) is allowed and the stop event is not
+/// selectively skipped/unavailable in live RT.
+fn prune_overshoot_backtrack<T: TimetableView>(
+    view: &T,
+    is_dest_stop: &[bool],
+    dest_cluster: &rtr_core::ClusterId,
+    mut candidates: Vec<CandidateItinerary>,
+) -> Vec<CandidateItinerary> {
+    candidates.retain(|cand| {
+        if cand.legs.len() <= 1 {
+            return true;
+        }
+        let non_final_len = cand.legs.len() - 1;
+        for l in &cand.legs[..non_final_len] {
+            let trip_unavail = view.trip_state(l.trip_idx).is_unavailable();
+            let trip_has_rt = view.has_trip_rt(l.trip_idx);
+            let leg_state_unavail = l.rt_state.is_unavailable();
+            let mut has_overshoot = false;
+            view.with_trip_stop_times(l.trip_idx, |sts| {
+                let mut bp_opt: Option<usize> = None;
+                let mut leg_viable = !trip_unavail && !leg_state_unavail;
+                for pos in 0..sts.len() {
+                    let Some(st) = sts.get(pos) else {
+                        continue;
+                    };
+                    if bp_opt.is_none() {
+                        if st.stop == l.board_stop_idx
+                            && st.seq == l.board_seq
+                            && st.sched_dep == l.sched_dep
+                        {
+                            bp_opt = Some(pos);
+                            if leg_viable
+                                && trip_has_rt
+                                && view.trip_stop_rt(l.trip_idx, pos).is_unavailable()
+                            {
+                                leg_viable = false;
+                            }
+                        }
+                        continue;
+                    }
+                    if st.stop == l.alight_stop_idx
+                        && st.seq == l.alight_seq
+                        && st.sched_arr == l.sched_arr
+                    {
+                        break;
+                    }
+                    if !st.drop_off {
+                        continue;
+                    }
+                    let in_dest_cluster = is_dest_stop_at(is_dest_stop, st.stop)
+                        || view.cluster_of_stop(st.stop) == Some(dest_cluster);
+                    if !in_dest_cluster {
+                        continue;
+                    }
+                    if leg_viable
+                        && trip_has_rt
+                        && view.trip_stop_rt(l.trip_idx, pos).is_unavailable()
+                    {
+                        continue;
+                    }
+                    has_overshoot = true;
+                    break;
+                }
+            });
+            if has_overshoot {
+                return false;
+            }
+        }
+        true
+    });
+    candidates
+}
+
+#[inline]
+fn real_eff_arr_sec(cand: &CandidateItinerary) -> i64 {
+    cand.legs
+        .last()
+        .map_or_else(|| cand.eff_arr_sec(), CandidateTransitLeg::eff_arr_sec)
+}
+
+#[inline]
+fn leg_transfer_buf_sec(
+    prev: &CandidateTransitLeg,
+    next: &CandidateTransitLeg,
+    walk_pace: WalkPace,
+) -> i64 {
+    if next.is_stay_seated_from_prev {
+        return i64::MAX;
+    }
+    let paced_walk = if next.base_transfer_walk_before_sec > 0 {
+        scale_intermediate_transfer_sec(next.base_transfer_walk_before_sec, walk_pace, 1.0)
+    } else {
+        next.transfer_walk_before_sec
+    };
+    next.eff_dep_sec()
+        .saturating_sub(prev.eff_arr_sec())
+        .saturating_sub(i64::from(paced_walk))
+}
+
+#[inline]
+fn same_logical_trip(a: &CandidateTransitLeg, b: &CandidateTransitLeg) -> bool {
+    a.trip_idx == b.trip_idx
+        || (a.run_key.operator_uid() == b.run_key.operator_uid()
+            && a.run_key.journey_uid() == b.run_key.journey_uid())
+}
+
+#[inline]
+fn min_transfer_buf_sec(cand: &CandidateItinerary, walk_pace: WalkPace) -> i64 {
+    let mut min_buf = i64::MAX;
+    for pair in cand.legs.windows(2) {
+        if let (Some(prev), Some(next)) = (pair.first(), pair.get(1)) {
+            min_buf = min_buf.min(leg_transfer_buf_sec(prev, next, walk_pace));
+        }
+    }
+    min_buf
+}
+
+#[inline]
+fn total_transfer_walk_sec(cand: &CandidateItinerary, walk_pace: WalkPace) -> u32 {
+    cand.legs
+        .iter()
+        .skip(1)
+        .filter(|l| !l.is_stay_seated_from_prev)
+        .map(|l| {
+            if l.base_transfer_walk_before_sec > 0 {
+                scale_intermediate_transfer_sec(l.base_transfer_walk_before_sec, walk_pace, 1.0)
+            } else {
+                l.transfer_walk_before_sec
+            }
+        })
+        .sum()
+}
+
+#[inline]
+fn leg_subsumes(a: &CandidateTransitLeg, b: &CandidateTransitLeg) -> bool {
+    if a.run_key == b.run_key {
+        return true;
+    }
+    same_logical_trip(a, b) && a.board_seq <= b.board_seq && a.alight_seq >= b.alight_seq
+}
+
+fn shortcut_dominates(
+    a: &CandidateItinerary,
+    b: &CandidateItinerary,
+    walk_pace: WalkPace,
+    matched_buf: &mut Vec<usize>,
+) -> bool {
+    let a_len = a.legs.len();
+    let b_len = b.legs.len();
+    if a_len == 0 || a_len > b_len {
+        return false;
+    }
+    if a.from_static_pass && !b.from_static_pass {
+        return false;
+    }
+    if real_eff_arr_sec(a) > real_eff_arr_sec(b) {
+        return false;
+    }
+    if !b.from_static_pass && a.eff_arr_sec() > b.eff_arr_sec() {
+        return false;
+    }
+
+    if a_len == b_len {
+        if a.dep_sched != b.dep_sched || a.arr_sched != b.arr_sched {
+            return false;
+        }
+        let a_unavail = a.legs.iter().any(|l| l.rt_state.is_unavailable());
+        let b_unavail = b.legs.iter().any(|l| l.rt_state.is_unavailable());
+        if a_unavail && !b_unavail {
+            return false;
+        }
+        for (al, bl) in a.legs.iter().zip(b.legs.iter()) {
+            if !same_logical_trip(al, bl) {
+                return false;
+            }
+            if al.rt_state.is_unavailable() && !bl.rt_state.is_unavailable() {
+                return false;
+            }
+        }
+        if a.transfers > b.transfers {
+            return false;
+        }
+        if !b_unavail {
+            let a_rank = (
+                std::cmp::Reverse(min_transfer_buf_sec(a, walk_pace)),
+                total_transfer_walk_sec(a, walk_pace),
+                a.risk_upper_bound,
+                a.origin_access_sec.saturating_add(a.dest_access_sec),
+            );
+            let b_rank = (
+                std::cmp::Reverse(min_transfer_buf_sec(b, walk_pace)),
+                total_transfer_walk_sec(b, walk_pace),
+                b.risk_upper_bound,
+                b.origin_access_sec.saturating_add(b.dest_access_sec),
+            );
+            if a_rank > b_rank {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if a.dep_sched < b.dep_sched || a.arr_sched > b.arr_sched {
+        return false;
+    }
+    if a.risk_upper_bound > b.risk_upper_bound {
+        return false;
+    }
+
+    matched_buf.clear();
+    let mut b_pos = 0usize;
+    for a_leg in &a.legs {
+        let mut found = None;
+        while let Some(b_leg) = b.legs.get(b_pos) {
+            if leg_subsumes(a_leg, b_leg) {
+                found = Some(b_pos);
+                b_pos += 1;
+                break;
+            }
+            b_pos += 1;
+        }
+        let Some(idx) = found else {
+            return false;
+        };
+        if a_leg.rt_state.is_unavailable()
+            && b.legs
+                .get(idx)
+                .is_some_and(|bl| !bl.rt_state.is_unavailable())
+        {
+            return false;
+        }
+        matched_buf.push(idx);
+    }
+
+    for k in 0..(a_len - 1) {
+        let Some(&m_left) = matched_buf.get(k) else {
+            return false;
+        };
+        let Some(&m_right) = matched_buf.get(k + 1) else {
+            return false;
+        };
+        if m_right <= m_left + 1 {
+            continue;
+        }
+        let (Some(a_prev), Some(a_next), Some(b_next)) =
+            (a.legs.get(k), a.legs.get(k + 1), b.legs.get(m_right))
+        else {
+            return false;
+        };
+        if a_next.rt_state.is_unavailable() && b_next.rt_state.is_unavailable() {
+            continue;
+        }
+        let has_unavail_intermediate = b.legs[(m_left + 1)..m_right]
+            .iter()
+            .any(|l| l.rt_state.is_unavailable());
+        if has_unavail_intermediate && !a_next.rt_state.is_unavailable() {
+            continue;
+        }
+        let buf_a = leg_transfer_buf_sec(a_prev, a_next, walk_pace);
+        let mut min_buf_b = i64::MAX;
+        for j in m_left..m_right {
+            if let (Some(bp), Some(bn)) = (b.legs.get(j), b.legs.get(j + 1)) {
+                min_buf_b = min_buf_b.min(leg_transfer_buf_sec(bp, bn, walk_pace));
+            }
+        }
+        if buf_a < min_buf_b {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Reconstructs and collapses self-shortcuts when wide-window RAPTOR omitted the direct
+/// shortcut `X -> Y` (e.g. due to per-stop skyline / `eligible_buf` limits) and only
+/// emitted `X -> Z -> Y` with redundant intermediate leg(s) `(i+1..j)`.
+fn collapse_self_shortcuts<T: TimetableView, F: ForecastSource>(
+    view: &T,
+    forecast: &F,
+    origin_cluster: &rtr_core::ClusterId,
+    walk_pace: WalkPace,
+    candidates: Vec<CandidateItinerary>,
+) -> Vec<CandidateItinerary> {
+    if !candidates.iter().any(|c| c.legs.len() >= 3) {
+        return candidates;
+    }
+    let mut origin_clusters: std::collections::HashSet<&rtr_core::ClusterId> =
+        std::collections::HashSet::new();
+    origin_clusters.insert(origin_cluster);
+    let origin_access = view.cluster_access_stops(origin_cluster);
+    for oa in &origin_access {
+        if let Some(cid) = view.cluster_of_stop(oa.stop) {
+            origin_clusters.insert(cid);
+        }
+    }
+    let mut fc_cache = ForecastRiskCache::new(forecast, view.n_trips());
+    let mut fp_buf: Vec<ViewFootpath> = Vec::new();
+    let mut out = Vec::with_capacity(candidates.len());
+
+    for mut cand in candidates {
+        if cand.legs.len() < 3 {
+            out.push(cand);
+            continue;
+        }
+        let max_iters = cand.legs.len();
+        for _ in 0..max_iters {
+            let n_legs = cand.legs.len();
+            if n_legs < 3 {
+                break;
+            }
+            struct SplicePlan {
+                i: usize,
+                j: usize,
+                new_x_alight_stop_idx: u32,
+                new_x_alight_stop: StopId,
+                new_x_alight_stop_name: String,
+                new_x_alight_seq: u32,
+                new_x_sched_arr: SchedEpoch,
+                new_x_rt_arr: Option<RtEpoch>,
+                new_x_arr_delay_sec: Option<i32>,
+                new_x_rt_state: RealtimeState,
+                new_x_track_changed: bool,
+                new_x_run_key: TransitRunKey,
+                new_y_board_stop_idx: u32,
+                new_y_board_stop: StopId,
+                new_y_board_stop_name: String,
+                new_y_board_seq: u32,
+                new_y_sched_dep: SchedEpoch,
+                new_y_rt_dep: Option<RtEpoch>,
+                new_y_dep_delay_sec: Option<i32>,
+                new_y_rt_state: RealtimeState,
+                new_y_track_changed: bool,
+                new_y_stay_seated: bool,
+                new_y_walk_sec: u32,
+                new_y_base_walk_sec: u32,
+                new_y_is_user_override: bool,
+                new_y_default_walk_sec: u32,
+                new_y_run_key: TransitRunKey,
+                new_k_bps: u32,
+                new_risk: i64,
+                rank: (bool, usize, std::cmp::Reverse<i64>, u32, usize, usize),
+            }
+
+            let mut best_plan: Option<SplicePlan> = None;
+            let k_scale = f64::from(cand.k_sweep_scale_bps) / 10_000.0;
+
+            for i in 0..(n_legs - 2) {
+                for j in (i + 2)..n_legs {
+                    let (Some(x_leg), Some(y_leg)) = (cand.legs.get(i), cand.legs.get(j)) else {
+                        continue;
+                    };
+                    if same_logical_trip(x_leg, y_leg) {
+                        continue;
+                    }
+                    let mut min_buf_b = i64::MAX;
+                    for k in i..j {
+                        if let (Some(bp), Some(bn)) = (cand.legs.get(k), cand.legs.get(k + 1)) {
+                            min_buf_b = min_buf_b.min(leg_transfer_buf_sec(bp, bn, walk_pace));
+                        }
+                    }
+                    let has_unavail_intermediate = cand.legs[(i + 1)..j]
+                        .iter()
+                        .any(|l| l.rt_state.is_unavailable());
+
+                    // Clusters visited prior to `x_leg`'s alighting (must not U-turn into them
+                    // if choosing an earlier stop `xp < x_ap` along `x_leg`).
+                    let mut forbidden_clusters: std::collections::HashSet<&rtr_core::ClusterId> =
+                        origin_clusters.clone();
+                    for prev_l in &cand.legs[..i] {
+                        if let Some(c) = view.cluster_of_stop(prev_l.board_stop_idx) {
+                            forbidden_clusters.insert(c);
+                        }
+                        if let Some(c) = view.cluster_of_stop(prev_l.alight_stop_idx) {
+                            forbidden_clusters.insert(c);
+                        }
+                    }
+                    if let Some(c) = view.cluster_of_stop(x_leg.board_stop_idx) {
+                        forbidden_clusters.insert(c);
+                    }
+
+                    let mut x_stops: Vec<(usize, ViewStopTime)> = Vec::new();
+                    let mut x_bp_opt: Option<usize> = None;
+                    let mut x_ap_opt: Option<usize> = None;
+                    view.with_trip_stop_times(x_leg.trip_idx, |sts| {
+                        for pos in 0..sts.len() {
+                            let Some(st) = sts.get(pos) else {
+                                continue;
+                            };
+                            if x_bp_opt.is_none()
+                                && st.stop == x_leg.board_stop_idx
+                                && st.seq == x_leg.board_seq
+                                && st.sched_dep == x_leg.sched_dep
+                            {
+                                x_bp_opt = Some(pos);
+                                continue;
+                            }
+                            if x_bp_opt.is_some() {
+                                if st.drop_off {
+                                    x_stops.push((pos, st));
+                                }
+                                if st.stop == x_leg.alight_stop_idx
+                                    && st.seq == x_leg.alight_seq
+                                    && st.sched_arr == x_leg.sched_arr
+                                {
+                                    x_ap_opt = Some(pos);
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    let (Some(x_bp), Some(x_ap)) = (x_bp_opt, x_ap_opt) else {
+                        continue;
+                    };
+
+                    let mut y_stops: Vec<(usize, ViewStopTime)> = Vec::new();
+                    let mut y_ap_opt: Option<usize> = None;
+                    view.with_trip_stop_times(y_leg.trip_idx, |sts| {
+                        for pos in 0..sts.len() {
+                            let Some(st) = sts.get(pos) else {
+                                continue;
+                            };
+                            if st.stop == y_leg.alight_stop_idx
+                                && st.seq == y_leg.alight_seq
+                                && st.sched_arr == y_leg.sched_arr
+                            {
+                                y_ap_opt = Some(pos);
+                                break;
+                            }
+                            if st.pickup {
+                                y_stops.push((pos, st));
+                            }
+                        }
+                    });
+                    let Some(y_ap) = y_ap_opt else {
+                        continue;
+                    };
+                    if x_stops.is_empty() || y_stops.is_empty() {
+                        continue;
+                    }
+
+                    let x_trip_state = view.trip_state(x_leg.trip_idx);
+                    let x_trip_unavail = x_trip_state.is_unavailable();
+                    let x_has_rt = view.has_trip_rt(x_leg.trip_idx);
+                    let x_board_rt = if x_has_rt {
+                        view.trip_stop_rt(x_leg.trip_idx, x_bp)
+                    } else {
+                        crate::timetable_view::ViewStopRt::NO_DATA
+                    };
+
+                    let y_trip_state = view.trip_state(y_leg.trip_idx);
+                    let y_trip_unavail = y_trip_state.is_unavailable();
+                    let y_has_rt = view.has_trip_rt(y_leg.trip_idx);
+                    let y_alight_rt = if y_has_rt {
+                        view.trip_stop_rt(y_leg.trip_idx, y_ap)
+                    } else {
+                        crate::timetable_view::ViewStopRt::NO_DATA
+                    };
+                    let y_leg_unavail = y_leg.rt_state.is_unavailable();
+                    let x_leg_unavail = x_leg.rt_state.is_unavailable();
+
+                    let prefix_suffix_risk: i64 = cand
+                        .legs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(idx, _)| idx < i || idx > j)
+                        .map(|(_, l)| fc_cache.risk_score(view, l.trip_idx, l.alight_seq))
+                        .sum();
+                    let y_leg_risk = fc_cache.risk_score(view, y_leg.trip_idx, y_leg.alight_seq);
+
+                    for &(xp, x_st) in &x_stops {
+                        if xp < x_ap
+                            && let Some(xc) = view.cluster_of_stop(x_st.stop)
+                            && forbidden_clusters.contains(xc)
+                        {
+                            continue;
+                        }
+                        let x_rt = if x_has_rt {
+                            view.trip_stop_rt(x_leg.trip_idx, xp)
+                        } else {
+                            crate::timetable_view::ViewStopRt::NO_DATA
+                        };
+                        let x_new_unavail =
+                            x_trip_unavail || x_board_rt.is_unavailable() || x_rt.is_unavailable();
+                        if !x_leg_unavail && x_new_unavail {
+                            continue;
+                        }
+                        let x_arr_delay_sec = if x_has_rt && !x_rt.is_unavailable() {
+                            x_rt.arr_delay_sec.or(x_rt.dep_delay_sec)
+                        } else {
+                            None
+                        };
+                        let x_rt_arr =
+                            x_arr_delay_sec.and_then(|d| x_st.sched_arr.apply_delay_sec(d));
+                        let x_arr_delay_sec = x_rt_arr.and(x_arr_delay_sec);
+                        let x_eff_arr = x_rt_arr.map_or(x_st.sched_arr.get(), RtEpoch::get);
+                        if x_st.sched_arr < x_leg.sched_dep || x_eff_arr < x_leg.eff_dep_sec() {
+                            continue;
+                        }
+
+                        let x_leg_risk = fc_cache.risk_score(view, x_leg.trip_idx, x_st.seq);
+                        let new_risk = prefix_suffix_risk
+                            .saturating_add(x_leg_risk)
+                            .saturating_add(y_leg_risk);
+                        if new_risk > cand.risk_upper_bound {
+                            continue;
+                        }
+
+                        view.fill_footpaths_from(x_st.stop, &mut fp_buf);
+
+                        for &(yp, y_st) in &y_stops {
+                            if xp < x_ap
+                                && let Some(yc) = view.cluster_of_stop(y_st.stop)
+                                && forbidden_clusters.contains(yc)
+                            {
+                                continue;
+                            }
+                            let is_stay_seated = x_st.stop == y_st.stop
+                                && (view.stay_seated_next(x_leg.trip_idx) == Some(y_leg.trip_idx)
+                                    || view
+                                        .coupling_peers_at(x_leg.trip_idx, x_st.stop)
+                                        .contains(&y_leg.trip_idx));
+                            let base_walk = if is_stay_seated {
+                                0
+                            } else if x_st.stop == y_st.stop {
+                                view.base_transfer_sec(x_st.stop, x_st.stop)
+                            } else if let Some(fp) =
+                                fp_buf.iter().find(|fp| fp.to_stop == y_st.stop)
+                            {
+                                fp.walk_sec
+                            } else {
+                                continue;
+                            };
+
+                            let y_rt = if y_has_rt {
+                                view.trip_stop_rt(y_leg.trip_idx, yp)
+                            } else {
+                                crate::timetable_view::ViewStopRt::NO_DATA
+                            };
+                            let y_new_unavail = y_trip_unavail
+                                || y_rt.is_unavailable()
+                                || y_alight_rt.is_unavailable();
+                            if !y_leg_unavail && y_new_unavail {
+                                continue;
+                            }
+                            let y_dep_delay_sec = if y_has_rt && !y_rt.is_unavailable() {
+                                y_rt.dep_delay_sec.or(y_rt.arr_delay_sec)
+                            } else {
+                                None
+                            };
+                            let y_rt_dep =
+                                y_dep_delay_sec.and_then(|d| y_st.sched_dep.apply_delay_sec(d));
+                            let y_dep_delay_sec = y_rt_dep.and(y_dep_delay_sec);
+                            let y_eff_dep = y_rt_dep.map_or(y_st.sched_dep.get(), RtEpoch::get);
+                            if y_st.sched_dep > y_leg.sched_arr || y_eff_dep > y_leg.eff_arr_sec() {
+                                continue;
+                            }
+
+                            let walk_paced = if is_stay_seated {
+                                0
+                            } else {
+                                scale_intermediate_transfer_sec(base_walk, walk_pace, 1.0)
+                            };
+                            let walk_k_scaled = if is_stay_seated {
+                                0
+                            } else {
+                                scale_intermediate_transfer_sec(base_walk, walk_pace, k_scale)
+                            };
+                            let sched_gap =
+                                y_st.sched_dep.get().saturating_sub(x_st.sched_arr.get());
+                            let eff_gap = y_eff_dep.saturating_sub(x_eff_arr);
+                            let min_req_walk = walk_k_scaled.min(walk_paced);
+                            let buf_direct = if is_stay_seated {
+                                i64::MAX
+                            } else {
+                                eff_gap.saturating_sub(i64::from(walk_paced))
+                            };
+
+                            if cand.from_static_pass {
+                                if sched_gap < i64::from(min_req_walk) {
+                                    continue;
+                                }
+                            } else if eff_gap < i64::from(min_req_walk) {
+                                continue;
+                            }
+
+                            let matching_canceled_y = y_leg_unavail && y_new_unavail;
+                            if !matching_canceled_y
+                                && !has_unavail_intermediate
+                                && buf_direct < min_buf_b
+                            {
+                                continue;
+                            }
+                            if matching_canceled_y && !cand.from_static_pass && buf_direct < 0 {
+                                continue;
+                            }
+
+                            let Some(x_alight_sid) = view.stop_id(x_st.stop).cloned() else {
+                                continue;
+                            };
+                            let Some(y_board_sid) = view.stop_id(y_st.stop).cloned() else {
+                                continue;
+                            };
+                            let Ok(new_x_run_key) = TransitRunKey::try_new(
+                                LegKind::Transit,
+                                x_leg.run_key.operator_uid().clone(),
+                                x_leg.run_key.journey_uid().clone(),
+                                x_leg.board_stop.clone(),
+                                x_alight_sid.clone(),
+                                x_leg.sched_dep,
+                            ) else {
+                                continue;
+                            };
+                            let Ok(new_y_run_key) = TransitRunKey::try_new(
+                                LegKind::Transit,
+                                y_leg.run_key.operator_uid().clone(),
+                                y_leg.run_key.journey_uid().clone(),
+                                y_board_sid.clone(),
+                                y_leg.alight_stop.clone(),
+                                y_st.sched_dep,
+                            ) else {
+                                continue;
+                            };
+
+                            let new_x_rt_state = if x_board_rt.is_unavailable()
+                                || (x_rt.state == RealtimeState::NoData
+                                    && x_board_rt.state != RealtimeState::NoData)
+                            {
+                                x_board_rt.state
+                            } else {
+                                x_rt.state
+                            };
+                            let new_y_rt_state = if y_rt.is_unavailable()
+                                || (y_alight_rt.state == RealtimeState::NoData
+                                    && y_rt.state != RealtimeState::NoData)
+                            {
+                                y_rt.state
+                            } else {
+                                y_alight_rt.state
+                            };
+
+                            let (new_y_walk_sec, new_k_bps) = if is_stay_seated {
+                                (0, cand.k_sweep_scale_bps)
+                            } else if walk_k_scaled > walk_paced
+                                && (if cand.from_static_pass {
+                                    sched_gap < i64::from(walk_k_scaled)
+                                } else {
+                                    eff_gap < i64::from(walk_k_scaled)
+                                })
+                            {
+                                (walk_paced, 10_000)
+                            } else {
+                                (walk_k_scaled, cand.k_sweep_scale_bps)
+                            };
+
+                            let (new_y_is_user_override, new_y_default_walk_sec) =
+                                if !is_stay_seated
+                                    && base_walk > 0
+                                    && view.user_override_transfer_sec(x_st.stop, y_st.stop)
+                                        == Some(base_walk)
+                                {
+                                    (true, view.default_transfer_sec(x_st.stop, y_st.stop))
+                                } else {
+                                    (false, 0)
+                                };
+
+                            let removed_legs = j - i - 1;
+                            let rank = (
+                                x_new_unavail || y_new_unavail,
+                                usize::MAX - removed_legs,
+                                std::cmp::Reverse(buf_direct),
+                                walk_paced,
+                                xp,
+                                yp,
+                            );
+                            if best_plan.as_ref().is_none_or(|b| rank < b.rank) {
+                                best_plan = Some(SplicePlan {
+                                    i,
+                                    j,
+                                    new_x_alight_stop_idx: x_st.stop,
+                                    new_x_alight_stop: x_alight_sid,
+                                    new_x_alight_stop_name: view.stop_name(x_st.stop).to_string(),
+                                    new_x_alight_seq: x_st.seq,
+                                    new_x_sched_arr: x_st.sched_arr,
+                                    new_x_rt_arr: x_rt_arr,
+                                    new_x_arr_delay_sec: x_arr_delay_sec,
+                                    new_x_rt_state,
+                                    new_x_track_changed: x_has_rt
+                                        && (x_board_rt.track_changed || x_rt.track_changed),
+                                    new_x_run_key,
+                                    new_y_board_stop_idx: y_st.stop,
+                                    new_y_board_stop: y_board_sid,
+                                    new_y_board_stop_name: view.stop_name(y_st.stop).to_string(),
+                                    new_y_board_seq: y_st.seq,
+                                    new_y_sched_dep: y_st.sched_dep,
+                                    new_y_rt_dep: y_rt_dep,
+                                    new_y_dep_delay_sec: y_dep_delay_sec,
+                                    new_y_rt_state,
+                                    new_y_track_changed: y_has_rt
+                                        && (y_rt.track_changed || y_alight_rt.track_changed),
+                                    new_y_stay_seated: is_stay_seated,
+                                    new_y_walk_sec,
+                                    new_y_base_walk_sec: base_walk,
+                                    new_y_is_user_override,
+                                    new_y_default_walk_sec,
+                                    new_y_run_key,
+                                    new_k_bps,
+                                    new_risk,
+                                    rank,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(plan) = best_plan else {
+                break;
+            };
+            if let Some(xl) = cand.legs.get_mut(plan.i) {
+                xl.alight_stop_idx = plan.new_x_alight_stop_idx;
+                xl.alight_stop = plan.new_x_alight_stop;
+                xl.alight_stop_name = plan.new_x_alight_stop_name;
+                xl.alight_seq = plan.new_x_alight_seq;
+                xl.sched_arr = plan.new_x_sched_arr;
+                xl.rt_arr = plan.new_x_rt_arr;
+                xl.arr_delay_sec = plan.new_x_arr_delay_sec;
+                xl.rt_state = plan.new_x_rt_state;
+                xl.track_changed = plan.new_x_track_changed;
+                xl.run_key = plan.new_x_run_key.clone();
+            }
+            if let Some(yl) = cand.legs.get_mut(plan.j) {
+                yl.board_stop_idx = plan.new_y_board_stop_idx;
+                yl.board_stop = plan.new_y_board_stop;
+                yl.board_stop_name = plan.new_y_board_stop_name;
+                yl.board_seq = plan.new_y_board_seq;
+                yl.sched_dep = plan.new_y_sched_dep;
+                yl.rt_dep = plan.new_y_rt_dep;
+                yl.dep_delay_sec = plan.new_y_dep_delay_sec;
+                yl.rt_state = plan.new_y_rt_state;
+                yl.track_changed = plan.new_y_track_changed;
+                yl.is_stay_seated_from_prev = plan.new_y_stay_seated;
+                yl.transfer_walk_before_sec = plan.new_y_walk_sec;
+                yl.base_transfer_walk_before_sec = plan.new_y_base_walk_sec;
+                yl.is_user_override = plan.new_y_is_user_override;
+                yl.default_transfer_walk_before_sec = plan.new_y_default_walk_sec;
+                yl.run_key = plan.new_y_run_key.clone();
+            }
+            cand.legs.drain((plan.i + 1)..plan.j);
+            cand.transit_keys = cand.legs.iter().map(|l| l.run_key.clone()).collect();
+            cand.transfers = cand
+                .legs
+                .iter()
+                .skip(1)
+                .filter(|l| !l.is_stay_seated_from_prev)
+                .count() as u8;
+            cand.risk_upper_bound = plan.new_risk;
+            cand.k_sweep_scale_bps = plan.new_k_bps;
+        }
+        out.push(cand);
+    }
+    out
+}
+
+/// Prunes redundant intermediate-hop / same-trip-shortcut variants where a shorter
+/// (or equal-length same-trip-sequence) candidate `A` already connects the same
+/// subsequence of trips without worse departure, arrival, availability, risk bound,
+/// or transfer viability.
+fn prune_redundant_shortcuts(
+    mut candidates: Vec<CandidateItinerary>,
+    walk_pace: WalkPace,
+) -> Vec<CandidateItinerary> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    // Evaluate shorter leg-count candidates first so transitive shortcuts survive,
+    // and among equal leg-count candidates rank viable, safer, higher-buffer ones first.
+    candidates.sort_by(|a, b| {
+        let a_unavail = a.legs.iter().any(|l| l.rt_state.is_unavailable());
+        let b_unavail = b.legs.iter().any(|l| l.rt_state.is_unavailable());
+        a.legs
+            .len()
+            .cmp(&b.legs.len())
+            .then_with(|| a_unavail.cmp(&b_unavail))
+            .then_with(|| a.from_static_pass.cmp(&b.from_static_pass))
+            .then_with(|| real_eff_arr_sec(a).cmp(&real_eff_arr_sec(b)))
+            .then_with(|| a.eff_arr_sec().cmp(&b.eff_arr_sec()))
+            .then_with(|| a.dep_sched.get().cmp(&b.dep_sched.get()))
+            .then_with(|| a.arr_sched.get().cmp(&b.arr_sched.get()))
+            .then_with(|| a.transfers.cmp(&b.transfers))
+            .then_with(|| {
+                min_transfer_buf_sec(b, walk_pace).cmp(&min_transfer_buf_sec(a, walk_pace))
+            })
+            .then_with(|| {
+                total_transfer_walk_sec(a, walk_pace).cmp(&total_transfer_walk_sec(b, walk_pace))
+            })
+            .then_with(|| a.risk_upper_bound.cmp(&b.risk_upper_bound))
+            .then_with(|| cmp_transit_keys(&a.transit_keys, &b.transit_keys))
+    });
+    let mut kept: Vec<CandidateItinerary> = Vec::with_capacity(candidates.len());
+    let mut matched_buf: Vec<usize> = Vec::new();
+    for cand in candidates {
+        let dominated = kept
+            .iter()
+            .take_while(|a| a.legs.len() <= cand.legs.len())
+            .any(|a| shortcut_dominates(a, &cand, walk_pace, &mut matched_buf));
+        if !dominated {
+            kept.push(cand);
+        }
+    }
+    sort_candidates_deterministic(&mut kept);
+    kept
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CanceledLegSignature {
+    journey_uid: JourneyUidV2,
+    state_tag: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CanceledGroupKey {
+    dep_sched: i64,
+    arr_sched: i64,
+    canceled_legs: Vec<CanceledLegSignature>,
+}
+
+fn canceled_candidate_rank<F: ForecastSource>(
+    cand: &CandidateItinerary,
+    forecast: &F,
+    fc_enabled: bool,
+) -> (u8, usize, bool, bool, bool, i64, u32, i64, u32) {
+    let has_full_fc = fc_enabled
+        && cand.legs.iter().all(|l| {
+            forecast
+                .event_forecast(l.run_key.journey_uid(), l.alight_seq)
+                .is_some()
+        });
+    let has_any_rt = cand
+        .legs
+        .iter()
+        .any(|l| l.rt_dep.is_some() || l.rt_arr.is_some() || l.rt_state != RealtimeState::NoData);
+    let total_walk: u32 = cand.legs.iter().map(|l| l.transfer_walk_before_sec).sum();
+    (
+        cand.transfers,
+        cand.legs.len(),
+        cand.from_static_pass,
+        !has_full_fc,
+        !has_any_rt,
+        cand.eff_arr_sec(),
+        total_walk,
+        cand.risk_upper_bound,
+        cand.k_sweep_scale_bps,
+    )
+}
+
+/// Deduplicates canceled itineraries sharing the same `(dep_sched, arr_sched)` and
+/// the exact same canceled/skipped leg signature, retaining the simplest representative.
+fn deduplicate_canceled_candidates<F: ForecastSource>(
+    forecast: &F,
+    candidates: Vec<CandidateItinerary>,
+) -> Vec<CandidateItinerary> {
+    let fc_enabled = forecast.meta().availability.is_available();
+    let mut by_cancel: HashMap<CanceledGroupKey, CandidateItinerary> = HashMap::new();
+    let mut out: Vec<CandidateItinerary> = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let canceled_legs: Vec<CanceledLegSignature> = cand
+            .legs
+            .iter()
+            .filter(|l| l.rt_state.is_unavailable())
+            .map(|l| CanceledLegSignature {
+                journey_uid: l.run_key.journey_uid().clone(),
+                state_tag: match l.rt_state {
+                    RealtimeState::Cancelled => 1,
+                    RealtimeState::Skipped => 2,
+                    _ => 3,
+                },
+            })
+            .collect();
+        if canceled_legs.is_empty() {
+            out.push(cand);
+            continue;
+        }
+        let key = CanceledGroupKey {
+            dep_sched: cand.dep_sched.get(),
+            arr_sched: cand.arr_sched.get(),
+            canceled_legs,
+        };
+        match by_cancel.get(&key) {
+            None => {
+                by_cancel.insert(key, cand);
+            }
+            Some(existing) => {
+                let r_new = canceled_candidate_rank(&cand, forecast, fc_enabled);
+                let r_old = canceled_candidate_rank(existing, forecast, fc_enabled);
+                let replace = r_new < r_old
+                    || (r_new == r_old
+                        && cmp_transit_keys(&cand.transit_keys, &existing.transit_keys)
+                            == std::cmp::Ordering::Less);
+                if replace {
+                    by_cancel.insert(key, cand);
+                }
+            }
+        }
+    }
+    out.extend(by_cancel.into_values());
+    sort_candidates_deterministic(&mut out);
     out
 }
 
@@ -3634,7 +4551,15 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     }
 
     let deduped = deduplicate_candidates(all_candidates);
-    Ok(deduplicate_display_candidates(view, forecast, deduped))
+    let display_deduped = deduplicate_display_candidates(view, forecast, deduped);
+    let no_overshoot =
+        prune_overshoot_backtrack(view, &is_dest_stop, &req.destination, display_deduped);
+    let collapsed =
+        collapse_self_shortcuts(view, forecast, &req.origin, req.walk_pace, no_overshoot);
+    let re_deduped =
+        deduplicate_display_candidates(view, forecast, deduplicate_candidates(collapsed));
+    let shortcut_pruned = prune_redundant_shortcuts(re_deduped, req.walk_pace);
+    Ok(deduplicate_canceled_candidates(forecast, shortcut_pruned))
 }
 
 #[cfg(test)]
@@ -4837,5 +5762,1184 @@ mod tests {
         let cands = discover_candidates(&tt, &fc_src, &req, &RaptorConfig::default()).unwrap();
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].legs[0].run_key.journey_uid(), &uid_b);
+    }
+
+    #[test]
+    fn b_prune1_prunes_redundant_intermediate_hop_same_trip_shortcut() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("sch").unwrap();
+        let cm = SyntheticTimetable::cluster("ma").unwrap();
+        let cs = SyntheticTimetable::cluster("stutt").unwrap();
+        let cb = SyntheticTimetable::cluster("boeb").unwrap();
+        let cd = SyntheticTimetable::cluster("bond").unwrap();
+
+        let mk_uid = |line: &str, o: &ClusterId, d: &ClusterId| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "RE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: o.clone(),
+                dest_cluster: d.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        let mut tt = SyntheticTimetable::new().with_policy(120, 120);
+        let s_o = tt.add_stop(
+            StopId::new("sch").unwrap(),
+            "Schifferstadt",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_m = tt.add_stop(
+            StopId::new("ma").unwrap(),
+            "Mannheim",
+            cm.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_stutt = tt.add_stop(
+            StopId::new("stutt").unwrap(),
+            "Stuttgart",
+            cs.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_boeb = tt.add_stop(
+            StopId::new("boeb").unwrap(),
+            "Boeblingen",
+            cb.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("bond").unwrap(),
+            "Bondorf",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+
+        // S3: Schifferstadt 10:00 -> Mannheim 10:15
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "S3",
+                "S",
+                false,
+                op.clone(),
+                mk_uid("S3", &co, &cm),
+                false,
+            ),
+            vec![vst(s_o, 1, 10_000, 10_000), vst(s_m, 2, 10_900, 10_900)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // ICE 22: Mannheim 10:25 -> Stuttgart 11:05
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "ICE 22",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("ICE 22", &cm, &cs),
+                false,
+            ),
+            vec![vst(s_m, 1, 11_500, 11_500), vst(s_stutt, 2, 13_900, 13_900)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // S1: Stuttgart 11:15 -> Boeblingen 11:35 (pointless intermediate hop!)
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "S1",
+                "S",
+                false,
+                op.clone(),
+                mk_uid("S1", &cs, &cb),
+                false,
+            ),
+            vec![
+                vst(s_stutt, 1, 14_500, 14_500),
+                vst(s_boeb, 2, 15_700, 15_700),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // MEX14: Stuttgart 11:25 -> Boeblingen 11:45 -> Bondorf 12:10
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "MEX14",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("MEX14", &cs, &cd),
+                false,
+            ),
+            vec![
+                vst(s_stutt, 1, 15_100, 15_100),
+                vst(s_boeb, 2, 16_300, 16_300),
+                vst(s_d, 3, 17_800, 17_800),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(10_500),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 4,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands =
+            discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        assert_eq!(cands.len(), 1, "redundant S1 hop must be pruned: {cands:?}");
+        let lines: Vec<&str> = cands[0].legs.iter().map(|l| l.line_name.as_str()).collect();
+        assert_eq!(lines, vec!["S3", "ICE 22", "MEX14"]);
+    }
+
+    #[test]
+    fn b_prune1_and_b_cancel1_prunes_and_dedups_canceled_variants() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("sch").unwrap();
+        let cm = SyntheticTimetable::cluster("ma").unwrap();
+        let cs = SyntheticTimetable::cluster("stutt").unwrap();
+        let cb = SyntheticTimetable::cluster("boeb").unwrap();
+        let cd = SyntheticTimetable::cluster("bond").unwrap();
+
+        let mk_uid = |line: &str, o: &ClusterId, d: &ClusterId| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "RE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: o.clone(),
+                dest_cluster: d.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        let mut tt = SyntheticTimetable::new().with_policy(120, 120);
+        let s_o = tt.add_stop(
+            StopId::new("sch").unwrap(),
+            "Schifferstadt",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_m = tt.add_stop(
+            StopId::new("ma").unwrap(),
+            "Mannheim",
+            cm.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_stutt = tt.add_stop(
+            StopId::new("stutt").unwrap(),
+            "Stuttgart",
+            cs.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_boeb = tt.add_stop(
+            StopId::new("boeb").unwrap(),
+            "Boeblingen",
+            cb.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("bond").unwrap(),
+            "Bondorf",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "S3",
+                "S",
+                false,
+                op.clone(),
+                mk_uid("S3", &co, &cm),
+                false,
+            ),
+            vec![vst(s_o, 1, 10_000, 10_000), vst(s_m, 2, 10_900, 10_900)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "ICE 42",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("ICE 42", &cm, &cs),
+                false,
+            ),
+            vec![vst(s_m, 1, 11_500, 11_500), vst(s_stutt, 2, 13_900, 13_900)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // Distinct non-subsequence alternative middle leg (IC 99 Mannheim->Boeblingen)
+        // also hitting the same canceled RE14a with identical (dep_sched, arr_sched)!
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "IC 99",
+                "IC",
+                true,
+                op.clone(),
+                mk_uid("IC 99", &cm, &cb),
+                false,
+            ),
+            vec![vst(s_m, 1, 11_600, 11_600), vst(s_boeb, 2, 15_700, 15_700)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // Redundant S1 hop Stuttgart -> Boeblingen
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "S1",
+                "S",
+                false,
+                op.clone(),
+                mk_uid("S1", &cs, &cb),
+                false,
+            ),
+            vec![
+                vst(s_stutt, 1, 14_500, 14_500),
+                vst(s_boeb, 2, 15_700, 15_700),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // RE14a: CANCELED in live feed!
+        let cancel_rt = ViewStopRt {
+            state: RealtimeState::Cancelled,
+            arr_delay_sec: None,
+            dep_delay_sec: None,
+            track_changed: false,
+        };
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE14a",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE14a", &cs, &cd),
+                false,
+            ),
+            vec![
+                vst(s_stutt, 1, 15_100, 15_100),
+                vst(s_boeb, 2, 16_300, 16_300),
+                vst(s_d, 3, 17_800, 17_800),
+            ],
+            vec![cancel_rt, cancel_rt, cancel_rt],
+            RealtimeState::Cancelled,
+        );
+        // Another canceled train at a different arrival time (18_400) must be preserved.
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE14b",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE14b", &cs, &cd),
+                false,
+            ),
+            vec![vst(s_stutt, 1, 15_600, 15_600), vst(s_d, 2, 18_400, 18_400)],
+            vec![cancel_rt, cancel_rt],
+            RealtimeState::Cancelled,
+        );
+
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(10_500),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 4,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands =
+            discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        // Expect 2 canceled itineraries total: 1 for RE14a (17_800, 3 legs) and 1 for RE14b (18_400).
+        let re14a_cands: Vec<&CandidateItinerary> = cands
+            .iter()
+            .filter(|c| c.arr_sched.get() == 17_800)
+            .collect();
+        assert_eq!(
+            re14a_cands.len(),
+            1,
+            "expected S3->ICE42->RE14a to collapse S1 and IC99 variants: {re14a_cands:?}"
+        );
+        assert_eq!(re14a_cands[0].legs.len(), 3);
+        assert!(cands.iter().any(|c| c.arr_sched.get() == 18_400));
+    }
+
+    #[test]
+    fn b_prune1_prunes_overshoot_backtrack_but_preserves_skipped_dest_detour() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("rv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("stutt").unwrap();
+        let cd = SyntheticTimetable::cluster("bond").unwrap();
+        let ce = SyntheticTimetable::cluster("eut").unwrap();
+
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "RE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: co.clone(),
+                dest_cluster: cd.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        let build_tt = |skip_bondorf: bool| {
+            let mut tt = SyntheticTimetable::new().with_policy(120, 120);
+            let s_o = tt.add_stop(
+                StopId::new("stutt").unwrap(),
+                "Stuttgart",
+                co.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let s_d = tt.add_stop(
+                StopId::new("bond").unwrap(),
+                "Bondorf",
+                cd.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let s_e = tt.add_stop(
+                StopId::new("eut").unwrap(),
+                "Eutingen",
+                ce.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let d_rt = if skip_bondorf {
+                ViewStopRt {
+                    state: RealtimeState::Skipped,
+                    arr_delay_sec: None,
+                    dep_delay_sec: None,
+                    track_changed: false,
+                }
+            } else {
+                ViewStopRt::NO_DATA
+            };
+            // MEX14_fwd: Stuttgart 10:00 -> Bondorf 10:40 -> Eutingen 10:50
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    "MEX14_fwd",
+                    "RE",
+                    false,
+                    op.clone(),
+                    mk_uid("MEX14_fwd"),
+                    false,
+                ),
+                vec![
+                    vst(s_o, 1, 10_000, 10_000),
+                    vst(s_d, 2, 12_400, 12_400),
+                    vst(s_e, 3, 13_000, 13_000),
+                ],
+                vec![ViewStopRt::NO_DATA, d_rt, ViewStopRt::NO_DATA],
+                RealtimeState::Scheduled,
+            );
+            // MEX14_back: Eutingen 11:00 -> Bondorf 11:10 (only 30m after 10:40 -> within 45m slack!)
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    "MEX14_back",
+                    "RE",
+                    false,
+                    op.clone(),
+                    mk_uid("MEX14_back"),
+                    false,
+                ),
+                vec![vst(s_e, 1, 13_600, 13_600), vst(s_d, 2, 14_200, 14_200)],
+                Vec::new(),
+                RealtimeState::Scheduled,
+            );
+            tt
+        };
+
+        let req = QueryRequest {
+            origin: co.clone(),
+            destination: cd.clone(),
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(10_500),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 3,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+
+        // Case 1: Normal call at Bondorf -> overshoot+backtrack is pruned.
+        let tt_norm = build_tt(false);
+        let cands_norm =
+            discover_candidates(&tt_norm, &NoForecastSource, &req, &RaptorConfig::default())
+                .unwrap();
+        assert_eq!(cands_norm.len(), 1);
+        assert_eq!(cands_norm[0].legs.len(), 1);
+        assert_eq!(cands_norm[0].legs[0].line_name, "MEX14_fwd");
+
+        // Case 2: Bondorf is Skipped in live RT -> overshoot+backtrack MUST survive as live detour.
+        let tt_skip = build_tt(true);
+        let cands_skip =
+            discover_candidates(&tt_skip, &NoForecastSource, &req, &RaptorConfig::default())
+                .unwrap();
+        assert!(
+            cands_skip
+                .iter()
+                .any(|c| !c.from_static_pass && c.legs.len() == 2),
+            "skipped destination stop must allow overshoot+backtrack detour: {cands_skip:?}"
+        );
+    }
+
+    #[test]
+    fn b_prune1_preserves_safer_multi_transfer_and_rt_over_static_backups() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("o").unwrap();
+        let ch1 = SyntheticTimetable::cluster("h1").unwrap();
+        let ch2 = SyntheticTimetable::cluster("h2").unwrap();
+        let cd = SyntheticTimetable::cluster("d").unwrap();
+
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "ICE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: co.clone(),
+                dest_cluster: cd.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        // Scenario A: Direct X -> Y has a tighter transfer (120s gap on 120s walk -> 0s buffer,
+        // and in fact with 0.7x k-sweep or tight buffer vs Z's 600s buffers!)
+        // Wait: X arrives H1 at 10:00 (10_600). Y departs H1 at 10:03 (10_780, 180s gap) and
+        // takes a slow detour arriving H2 at 10:35 (12_700), D at 11:00 (14_200).
+        // Z departs H1 at 10:10 (11_200, 600s gap!) and arrives H2 at 10:25 (12_100, 600s gap to Y!).
+        // Both arrive D at 11:00, same dep_sched 10_000, yet B (X->Z->Y) has min buffer 480s > A's 60s!
+        let mut tt = SyntheticTimetable::new().with_policy(120, 120);
+        let s_o = tt.add_stop(
+            StopId::new("o").unwrap(),
+            "O",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_h1 = tt.add_stop(
+            StopId::new("h1").unwrap(),
+            "H1",
+            ch1.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_h2 = tt.add_stop(
+            StopId::new("h2").unwrap(),
+            "H2",
+            ch2.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("d").unwrap(),
+            "D",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("X", "ICE", true, op.clone(), mk_uid("X"), false),
+            vec![vst(s_o, 1, 10_000, 10_000), vst(s_h1, 2, 10_600, 10_600)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("Z", "ICE", true, op.clone(), mk_uid("Z"), false),
+            vec![vst(s_h1, 1, 11_200, 11_200), vst(s_h2, 2, 12_100, 12_100)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("Y", "ICE", true, op.clone(), mk_uid("Y"), false),
+            vec![
+                vst(s_h1, 1, 10_780, 10_780),
+                vst(s_h2, 2, 12_700, 12_700),
+                vst(s_d, 3, 14_200, 14_200),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // Non-subsequence backup Y2 (departs H1 at 10:15, arrives D at 14_500).
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("Y2", "ICE", true, op.clone(), mk_uid("Y2"), false),
+            vec![vst(s_h1, 1, 11_500, 11_500), vst(s_d, 2, 14_500, 14_500)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(10_500),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 3,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands =
+            discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.legs.len() == 2 && c.legs[1].line_name == "Y"),
+            "direct X->Y must survive"
+        );
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.legs.len() == 3 && c.legs[1].line_name == "Z"),
+            "safer X->Z->Y with strictly larger min buffer (480s vs 60s) must NOT be pruned: {cands:?}"
+        );
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.legs.len() == 2 && c.legs[1].line_name == "Y2"),
+            "non-subsequence X->Y2 must NOT be pruned"
+        );
+
+        // Also check directly: static-pass A (missed in RT) must NEVER prune RT-pass B!
+        let mut a_static = cands
+            .iter()
+            .find(|c| c.legs.len() == 2 && c.legs[1].line_name == "Y")
+            .unwrap()
+            .clone();
+        a_static.from_static_pass = true;
+        let mut b_rt = cands
+            .iter()
+            .find(|c| c.legs.len() == 3 && c.legs[1].line_name == "Z")
+            .unwrap()
+            .clone();
+        b_rt.from_static_pass = false;
+        let _ = ViewStopRt::NO_DATA;
+        let mut buf = Vec::new();
+        assert!(!shortcut_dominates(
+            &a_static,
+            &b_rt,
+            WalkPace::Normal,
+            &mut buf
+        ));
+    }
+
+    #[test]
+    fn f1_part_a_collapses_equal_length_same_trip_sequence_variants() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("stutt").unwrap();
+        let cv = SyntheticTimetable::cluster("vaih").unwrap();
+        let cb = SyntheticTimetable::cluster("boeb").unwrap();
+        let ch = SyntheticTimetable::cluster("herr").unwrap();
+        let cd = SyntheticTimetable::cluster("bond").unwrap();
+
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "RE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: co.clone(),
+                dest_cluster: cd.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        let mut tt = SyntheticTimetable::new().with_policy(120, 120);
+        let s_o = tt.add_stop(
+            StopId::new("stutt").unwrap(),
+            "Stuttgart",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_v = tt.add_stop(
+            StopId::new("vaih").unwrap(),
+            "Vaihingen",
+            cv.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_b = tt.add_stop(
+            StopId::new("boeb").unwrap(),
+            "Boeblingen",
+            cb.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_h = tt.add_stop(
+            StopId::new("herr").unwrap(),
+            "Herrenberg",
+            ch.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("bond").unwrap(),
+            "Bondorf",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+
+        // S1: Stuttgart 10:00 -> Vaihingen 10:15 -> Boeblingen 10:25 -> Herrenberg 10:38
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta("S1", "S", false, op.clone(), mk_uid("S1"), false),
+            vec![
+                vst(s_o, 1, 10_000, 10_000),
+                vst(s_v, 2, 10_900, 10_900),
+                vst(s_b, 3, 11_500, 11_500),
+                vst(s_h, 4, 12_280, 12_280),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // RE14a: Vaihingen 10:25 (600s gap) -> Boeblingen 10:30 (300s gap) -> Herrenberg 10:42 (240s gap) -> Bondorf 10:55
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE14a",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE14a"),
+                false,
+            ),
+            vec![
+                vst(s_v, 1, 11_500, 11_500),
+                vst(s_b, 2, 11_800, 11_800),
+                vst(s_h, 3, 12_520, 12_520),
+                vst(s_d, 4, 13_300, 13_300),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(10_500),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 3,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands =
+            discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        assert_eq!(
+            cands.len(),
+            1,
+            "same-trip-sequence variants must collapse to 1 row: {cands:?}"
+        );
+        assert_eq!(cands[0].legs.len(), 2);
+        assert_eq!(
+            cands[0].legs[0].alight_stop_name, "Vaihingen",
+            "should keep highest min-transfer-buffer stop"
+        );
+    }
+
+    #[test]
+    fn f1_part_b_collapses_self_shortcuts_when_direct_omitted_from_pool() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("sch").unwrap();
+        let cm = SyntheticTimetable::cluster("ma").unwrap();
+        let cs = SyntheticTimetable::cluster("stutt").unwrap();
+        let cb = SyntheticTimetable::cluster("boeb").unwrap();
+        let cd = SyntheticTimetable::cluster("bond").unwrap();
+
+        let mk_uid = |line: &str, o: &ClusterId, d: &ClusterId| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "RE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: o.clone(),
+                dest_cluster: d.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        let mut tt = SyntheticTimetable::new().with_policy(420, 420);
+        let s_o = tt.add_stop(
+            StopId::new("sch").unwrap(),
+            "Schifferstadt",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_m = tt.add_stop(
+            StopId::new("ma").unwrap(),
+            "Mannheim",
+            cm.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_stutt_surf = tt.add_stop(
+            StopId::new("stutt_surf").unwrap(),
+            "Stuttgart Hbf",
+            cs.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_stutt_tief = tt.add_stop(
+            StopId::new("stutt_tief").unwrap(),
+            "Stuttgart Hbf (tief)",
+            cs.clone(),
+            LevelTag::Tief,
+            120,
+            true,
+        );
+        let s_boeb = tt.add_stop(
+            StopId::new("boeb").unwrap(),
+            "Boeblingen",
+            cb.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("bond").unwrap(),
+            "Bondorf",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        tt.add_footpath(s_stutt_surf, s_stutt_tief, 720, true, true);
+        tt.close_footpaths();
+
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "S3",
+                "S",
+                false,
+                op.clone(),
+                mk_uid("S3", &co, &cm),
+                false,
+            ),
+            vec![vst(s_o, 1, 10_000, 10_000), vst(s_m, 2, 10_900, 10_900)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "ICE 22",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("ICE 22", &cm, &cs),
+                false,
+            ),
+            vec![
+                vst(s_m, 1, 11_500, 11_500),
+                vst(s_stutt_surf, 2, 13_900, 13_900),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "S1",
+                "S",
+                false,
+                op.clone(),
+                mk_uid("S1", &cs, &cb),
+                false,
+            ),
+            vec![
+                vst(s_stutt_tief, 1, 14_700, 14_700),
+                vst(s_boeb, 2, 15_900, 15_900),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "MEX14",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("MEX14", &cs, &cd),
+                false,
+            ),
+            vec![
+                vst(s_stutt_surf, 1, 14_800, 14_800),
+                vst(s_boeb, 2, 16_400, 16_400),
+                vst(s_d, 3, 17_800, 17_800),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+
+        let dest_map = HashMap::from([(s_d, 0u32)]);
+        let mut meta_cache = HashMap::new();
+        // Materialize ONLY the 4-leg S3 -> ICE 22 -> S1 -> MEX14 detour (simulating
+        // wide-window RAPTOR dropping the 3-leg direct shortcut from its pool).
+        let raw_4leg = RawDestCandidate {
+            chain: vec![(0, 0, 1), (1, 0, 1), (2, 0, 1), (3, 1, 2)],
+            leg_meta: vec![(0, false), (420, false), (720, false), (420, false)],
+            dest_stop: s_d,
+            origin_access_sec: 0,
+            eff_arr_sec: 17_800,
+            transfers: 3,
+            risk_upper_bound: 0,
+            from_static_pass: false,
+            k_sweep_scale_bps: 10_000,
+            k_sweep_scale: 1.0,
+        };
+        let cand_4leg =
+            materialize_raw_candidate(&tt, &raw_4leg, &dest_map, WalkPace::Normal, &mut meta_cache)
+                .unwrap();
+        assert_eq!(cand_4leg.legs.len(), 4);
+
+        let collapsed = collapse_self_shortcuts(
+            &tt,
+            &NoForecastSource,
+            &co,
+            WalkPace::Normal,
+            vec![cand_4leg],
+        );
+        let pruned = prune_redundant_shortcuts(deduplicate_candidates(collapsed), WalkPace::Normal);
+        assert_eq!(pruned.len(), 1);
+        let c = &pruned[0];
+        let lines: Vec<&str> = c.legs.iter().map(|l| l.line_name.as_str()).collect();
+        assert_eq!(lines, vec!["S3", "ICE 22", "MEX14"]);
+        assert_eq!(c.transfers, 2);
+        assert_eq!(c.legs[2].board_stop_idx, s_stutt_surf);
+        assert_eq!(c.legs[2].board_seq, 1);
+        assert_eq!(c.legs[2].sched_dep.get(), 14_800);
+        assert_eq!(c.legs[2].transfer_walk_before_sec, 420);
+        assert_eq!(c.transit_keys.len(), 3);
+
+        // Also ensure full discover_candidates yields only the clean 3-leg shortcut.
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(10_500),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 4,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands =
+            discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].legs.len(), 3);
+    }
+
+    #[test]
+    fn f2_prunes_unavailable_skipped_leg_overshoot_backtrack() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("rv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("stutt").unwrap();
+        let cd = SyntheticTimetable::cluster("bond").unwrap();
+        let ce = SyntheticTimetable::cluster("eut").unwrap();
+
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "RE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: co.clone(),
+                dest_cluster: cd.clone(),
+                service_date: "2026-12-22".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+
+        let mut tt = SyntheticTimetable::new().with_policy(120, 120);
+        let s_o = tt.add_stop(
+            StopId::new("stutt").unwrap(),
+            "Stuttgart",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("bond").unwrap(),
+            "Bondorf",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_e = tt.add_stop(
+            StopId::new("eut").unwrap(),
+            "Eutingen",
+            ce.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let skipped = ViewStopRt {
+            state: RealtimeState::Skipped,
+            arr_delay_sec: None,
+            dep_delay_sec: None,
+            track_changed: false,
+        };
+        let sched_rt = ViewStopRt {
+            state: RealtimeState::Scheduled,
+            arr_delay_sec: Some(0),
+            dep_delay_sec: Some(0),
+            track_changed: false,
+        };
+        // RE14a(8z7): Stuttgart (Skipped) -> Bondorf (Skipped) -> Eutingen (Scheduled)
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE14a",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE14a"),
+                false,
+            ),
+            vec![
+                vst(s_o, 1, 10_000, 10_000),
+                vst(s_d, 2, 12_400, 12_400),
+                vst(s_e, 3, 13_000, 13_000),
+            ],
+            vec![skipped, skipped, sched_rt],
+            RealtimeState::Scheduled,
+        );
+        // RE14b: Eutingen -> Bondorf (Scheduled)
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE14b",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE14b"),
+                false,
+            ),
+            vec![vst(s_e, 1, 13_600, 13_600), vst(s_d, 2, 14_200, 14_200)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(10_500),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 3,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands =
+            discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        assert!(
+            cands.iter().all(|c| c.legs.len() == 1),
+            "unavailable Skipped leg must NOT exempt Bondorf for overshoot-backtrack: {cands:?}"
+        );
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].legs[0].rt_state.is_unavailable());
     }
 }

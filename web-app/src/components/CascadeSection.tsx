@@ -10,6 +10,7 @@ import {
   productColors,
 } from '../utils';
 import type { CascadeScenario, CascadeSeg } from '../utils';
+import { uncoveredMass } from '../forecast';
 import { IconCheck } from './Icons';
 
 interface CascadeSectionProps {
@@ -201,6 +202,16 @@ export function CascadeSection({
               : `+${rareScens.length} rare (${rareSum > 0 && rareSum < 0.005 ? '<1%' : pct(rareSum)})`}
           </button>
         )}
+      </div>
+
+      <div className="cascade-note muted">
+        Percentages are overall odds for the whole connection; "later" = scheduled arrival minus Plan A's
+        {(() => {
+          const rest = uncoveredMass(scenarios.map((s) => s.probVal || 0));
+          const over = scenarios.reduce((a, s) => a + (s.probVal || 0), 0) - 1;
+          if (over > 0.03) return ' (scenarios overlap slightly: rounding or correlated delays).';
+          return rest >= 0.02 ? ` · other outcomes (cancellations etc.) ${pct(rest)}.` : '.';
+        })()}
       </div>
 
       {/* Card chip parity for quick jumping & histogram cross-highlighting */}

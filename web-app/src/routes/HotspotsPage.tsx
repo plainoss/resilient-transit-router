@@ -4,13 +4,15 @@ import type { BottleneckRow } from '../types';
 
 type HotspotSortKey = 'avg_added_delay' | 'avg_delay' | 'p_gt15' | 'cancel_rate';
 
+const BOTTLENECK_THRESHOLDS = [2000, 200, 50, 10, 1] as const;
+
 export function HotspotsPage() {
   const [rows, setRows] = useState<BottleneckRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<HotspotSortKey>('avg_added_delay');
-  const [isLiveFallback, setIsLiveFallback] = useState(false);
+  const [minEventsUsed, setMinEventsUsed] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const fetchRows = () => {
@@ -19,24 +21,24 @@ export function HotspotsPage() {
     abortRef.current = controller;
     setLoading(true);
     setErr(null);
-    setIsLiveFallback(false);
-    fetch('/api/bottlenecks?limit=50&min_events=2000', { signal: controller.signal })
-      .then(async (r) => {
+    setMinEventsUsed(null);
+    (async () => {
+      for (const minEvents of BOTTLENECK_THRESHOLDS) {
+        const r = await fetch(`/api/bottlenecks?limit=50&min_events=${minEvents}`, {
+          signal: controller.signal,
+        });
         if (!r.ok) throw new Error('load_failed');
         const d: BottleneckRow[] = await r.json();
         if (Array.isArray(d) && d.length > 0) {
-          return { rows: d, liveFallback: false };
+          return { rows: d, minEvents };
         }
-        const fb = await fetch('/api/bottlenecks?limit=50&min_events=1', { signal: controller.signal });
-        if (!fb.ok) throw new Error('load_failed');
-        const fbRows: BottleneckRow[] = await fb.json();
-        const next = Array.isArray(fbRows) ? fbRows : [];
-        return { rows: next, liveFallback: next.length > 0 };
-      })
-      .then(({ rows: nextRows, liveFallback }) => {
+      }
+      return { rows: [] as BottleneckRow[], minEvents: null as number | null };
+    })()
+      .then(({ rows: nextRows, minEvents }) => {
         if (controller.signal.aborted) return;
         setRows(nextRows);
-        setIsLiveFallback(liveFallback);
+        setMinEventsUsed(minEvents);
       })
       .catch((e: unknown) => {
         if (controller.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return;
@@ -71,8 +73,8 @@ export function HotspotsPage() {
         <div>
           <h2>German rail delay hotspots</h2>
           <p className="muted">
-            {isLiveFallback
-              ? 'Stations ranked by incremental delay added per train (live rolling window).'
+            {minEventsUsed != null && minEventsUsed < 2000
+              ? `Stations ranked by incremental delay added per train (n ≥ ${minEventsUsed.toLocaleString()} events, live rolling window).`
               : 'Stations ranked by incremental delay added per train (n ≥ 2,000 events, DB IRIS archive). Spillover (ρ) measures multi-train delay propagation.'}
           </p>
         </div>

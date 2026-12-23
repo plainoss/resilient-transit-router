@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { ResilientItinerary, RouteApiResponse } from '../types';
+import { forecastLabel } from '../forecast';
 import { fmtDur, fmtTime, isTopTier, itinEffDur, targetColor, targetProb } from '../utils';
 import { IconCheck, IconChevronRight } from './Icons';
 
@@ -239,7 +240,7 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
                   ? 'Direct'
                   : activeIt.metrics?.prob_no_missed_transfer != null
                   ? `${Math.round(activeIt.metrics.prob_no_missed_transfer * 100)}% on plan`
-                  : 'No forecast'}
+                  : forecastLabel(activeIt).short}
               </span>
             </div>
             <button type="button" className="btn btn-tonal btn-sm" onClick={() => onSelectDep(activeIt.id)}>

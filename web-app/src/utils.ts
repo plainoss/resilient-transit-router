@@ -10,6 +10,7 @@ import type {
   StylePreset,
   TransferNode,
 } from './types';
+import { fbLaterMin, fmtLater } from './forecast.ts';
 
 export const DEFAULT_FROM = 'Schifferstadt';
 export const DEFAULT_TO = 'Bondorf (b Herrenberg)';
@@ -141,6 +142,22 @@ export function todayLocalISO(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+/** Shifts a `YYYY-MM-DD` calendar date by `days` (timezone-independent). */
+export function addDaysISO(iso: string, days: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) return iso;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days));
+  return d.toISOString().slice(0, 10);
+}
+
+/** Short weekday label for a `YYYY-MM-DD` date, e.g. "Thu 24 Dec". */
+export function fmtDayLabel(iso: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) return iso;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+}
+
 export function currentLocalMin(): number {
   const d = new Date();
   return d.getHours() * 60 + d.getMinutes();
@@ -242,6 +259,31 @@ export function itinEffArr(it: ResilientItinerary): number {
 
 export function itinEffDur(it: ResilientItinerary): number {
   return it.effective_duration_min ?? it.scheduled_duration_min;
+}
+
+export function canceledTimeFlags(it: {
+  is_canceled?: boolean;
+  legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
+}): { strikeDep: boolean; strikeArr: boolean } {
+  if (!it.is_canceled) {
+    return { strikeDep: false, strikeArr: false };
+  }
+  const legs = it.legs || [];
+  const firstLeg = legs[0];
+  const strikeDep = legs.length === 0 || Boolean(firstLeg?.live_canceled || firstLeg?.is_canceled);
+  return { strikeDep, strikeArr: true };
+}
+
+export function compareItinerariesByTime(
+  a: Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'>,
+  b: Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'>
+): number {
+  return (
+    a.dep_min - b.dep_min ||
+    (a.is_canceled ? 1 : 0) - (b.is_canceled ? 1 : 0) ||
+    a.scheduled_arr_min - b.scheduled_arr_min ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
 }
 
 export type DelayTone = 'good' | 'mid' | 'bad';
@@ -376,8 +418,12 @@ export function legExpectedOverrun(lg: LegInfo): number {
 
 export function legResidualOverrun(lg: LegInfo): number {
   const full = legExpectedOverrun(lg);
-  if (!lg.is_delayed_earlier_catch) return full;
-  const liveShift = Math.max(0, lg.live_delay_min ?? lg.live_dep_delay_min ?? 0);
+  // Live arrival delay (or departure shift on delayed earlier catch) is already baked into
+  // `effective_buffer_min`; subtract it so it is never double-counted against `effective_buffer_min`.
+  const liveShift = Math.max(
+    0,
+    lg.live_delay_min ?? (lg.is_delayed_earlier_catch ? lg.live_dep_delay_min ?? 0 : 0)
+  );
   return Math.max(0, full - liveShift);
 }
 
@@ -393,6 +439,7 @@ export function hasUnabsorbedChronicTrain(it: ResilientItinerary): boolean {
     if (i >= tns.length) return false;
     const tn = tns[i];
     if (!tn || tn.is_delayed_earlier_catch) return false;
+    if (tn.catch_prob != null && tn.catch_prob >= 0.8) return false;
     const expDelay = legResidualOverrun(lg);
     const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
     const puf = buf - tn.min_transfer_min;
@@ -405,11 +452,13 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
   const nextLeg = it.legs?.[idx + 1];
   const cp = tn.catch_prob;
   const fb0 = tn.fallbacks?.[0];
-  const fbPenalty = fb0
-    ? Math.max(fb0.wait_added_min ?? 0, Math.round(fb0.expected_added_delay_min ?? 0))
-    : null;
+  // One definition everywhere: the next catchable train after a missed transfer, measured by
+  // how much later than Plan A's scheduled arrival you get there.
+  const planSchedArr = it.has_delayed_earlier_catch ? itinEffArr(it) : it.scheduled_arr_min;
+  const fbLater = fb0 ? fbLaterMin(fb0, planSchedArr) : null;
+  const fbPenalty = fbLater != null ? Math.max(0, fbLater) : null;
   const withFallback = (base: string) =>
-    fbPenalty != null && fbPenalty >= 20 ? `${base} · +${fbPenalty}m fallback` : base;
+    fbPenalty != null && fbPenalty >= 20 ? `${base} · fallback ${fmtLater(fbPenalty)}` : base;
 
   if (tn.is_delayed_earlier_catch) {
     const recMiss = tn.recovery_miss_prob ?? 0;
@@ -440,12 +489,6 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
   const liveArrDelay = (leg?.live_delay_min ?? 0) > 0 ? leg!.live_delay_min! : 0;
   const nextLiveDep = (nextLeg?.live_dep_delay_min ?? 0) > 0 ? nextLeg!.live_dep_delay_min! : 0;
   const netLiveOverrun = liveArrDelay - nextLiveDep;
-  if (liveArrDelay > 0 && netLiveOverrun > schedPuf) {
-    return {
-      level: 'bad' as const,
-      reason: `Likely miss · ${leg?.route_short || 'train'} live +${liveArrDelay}m breaks ${schedBuf}m gap`,
-    };
-  }
   const expDelay = leg ? legResidualOverrun(leg) : 0;
   const telemMissing = Boolean(leg?.is_telemetry_missing);
   const isLiveDriven = Boolean(
@@ -460,14 +503,23 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
         leg.live_upstream_delay_min != null)
   );
   const delayTag = telemMissing ? 'no live feed · hist. avg' : isLiveDriven ? 'live' : hasTelemetry ? 'est.' : 'hist. avg';
-  if (expDelay >= 12 && expDelay > puf - 1) {
+  // Only escalate to 'bad' via point-estimate heuristics when no MC forecast exists or MC catch_prob < 0.72.
+  const allowHeuristicBad = cp == null || cp < 0.72;
+  if (allowHeuristicBad && liveArrDelay > 0 && netLiveOverrun > schedPuf) {
+    return {
+      level: 'bad' as const,
+      reason: `Likely miss · ${leg?.route_short || 'train'} live +${liveArrDelay}m breaks ${schedBuf}m gap`,
+    };
+  }
+  if (allowHeuristicBad && expDelay >= 12 && expDelay > puf - 1) {
     return {
       level: 'bad' as const,
       reason: `${leg?.route_short || 'train'} ${delayTag} +${expDelay}m breaks ${buf}m gap`,
     };
   }
   if (cp == null) {
-    return { level: 'good' as const, reason: '' };
+    // No forecast: neither good nor bad (never rendered as a green "all clear").
+    return { level: 'none' as const, reason: '' };
   }
   if (cp < 0.35) {
     return { level: 'bad' as const, reason: withFallback('likely miss') };
@@ -478,19 +530,19 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
   if (cp < 0.72 && (fbPenalty == null || fbPenalty >= 45)) {
     return {
       level: 'bad' as const,
-      reason: fbPenalty != null ? `tight · +${fbPenalty}m fallback` : 'tight · no fallback',
+      reason: fbPenalty != null ? `tight · fallback ${fmtLater(fbPenalty)}` : 'tight · no fallback',
     };
   }
   if (cp < 0.72) {
     return {
       level: 'mid' as const,
-      reason: fbPenalty != null && fbPenalty > 0 ? `+${fbPenalty}m fallback` : 'tight transfer',
+      reason: fbPenalty != null && fbPenalty > 0 ? `fallback ${fmtLater(fbPenalty)}` : 'tight transfer',
     };
   }
   if (cp < 0.85) {
     return {
       level: 'mid' as const,
-      reason: fbPenalty != null && fbPenalty >= 45 ? `+${fbPenalty}m fallback` : 'moderate risk',
+      reason: fbPenalty != null && fbPenalty >= 45 ? `fallback ${fmtLater(fbPenalty)}` : 'moderate risk',
     };
   }
   if (expDelay >= 12 && expDelay <= puf) {
@@ -504,10 +556,25 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
 
 export function connectionOkColor(it: ResilientItinerary): string {
   const ok = it.transfers === 0 ? 1 : it.metrics?.prob_no_missed_transfer;
+  if (ok == null) {
+    const worstRisk = (it.transfer_nodes || []).some((tn, i) => transferRiskAssessment(it, tn, i).level === 'bad');
+    return worstRisk ? 'var(--bad)' : 'var(--muted)';
+  }
+  if (ok >= 0.8) return 'var(--good)';
   const worstRisk = (it.transfer_nodes || []).some((tn, i) => transferRiskAssessment(it, tn, i).level === 'bad');
-  if (worstRisk || (ok != null && ok < 0.5)) return 'var(--bad)';
-  if (ok != null && ok < 0.8) return 'var(--mid)';
-  return 'var(--good)';
+  if (worstRisk || ok < 0.5) return 'var(--bad)';
+  return 'var(--mid)';
+}
+
+/** Tonal pill class for a colour returned by [`connectionOkColor`]. */
+export function okToneClass(color: string): 'tone-bad' | 'tone-mid' | 'tone-good' | 'tone-neutral' {
+  return color === 'var(--bad)'
+    ? 'tone-bad'
+    : color === 'var(--mid)'
+    ? 'tone-mid'
+    : color === 'var(--muted)'
+    ? 'tone-neutral'
+    : 'tone-good';
 }
 
 export function computeWindowRanking(shown: ResilientItinerary[], wActive: boolean) {
@@ -643,7 +710,9 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
   const planEffDep = itinEffDep(it);
   const planEffArr = itinEffArr(it);
   const planSchedArr = it.has_delayed_earlier_catch ? planEffArr : it.scheduled_arr_min;
-  const planExpArr = Math.round(it.metrics?.expected_arr_min ?? planSchedArr);
+  // Plan A's own expected arrival: what you get if every transfer is caught (the itinerary-level
+  // Monte-Carlo mean already blends in the fallback outcomes and would double count them).
+  const planExpArr = Math.round(itinEstArrMin(it));
   const planEffDur = itinEffDur(it);
   const probNoMiss = it.transfers === 0 ? 1.0 : it.metrics?.prob_no_missed_transfer;
   const scens: CascadeScenario[] = [
@@ -697,8 +766,8 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         ocf.scheduled_final_arr_min ??
         (fSegs.length ? fSegs[fSegs.length - 1].b : Math.round(ocf.expected_final_arr_min));
       const expArrM = Math.round(ocf.expected_final_arr_min);
-      const slip = schedArrM - planSchedArr;
-      const slipTxt = slip < 0 ? `${Math.abs(slip)}m earlier` : slip === 0 ? 'Same arrival' : `+${slip}m later`;
+      const slip = fbLaterMin(ocf, planSchedArr) ?? schedArrM - planSchedArr;
+      const slipTxt = fmtLater(slip);
       const fWaits: CascadeWait[] = [{ a: planEffDep, b: fSegs[0].a, txt: `${Math.max(0, fSegs[0].a - planEffDep)}m wait`, err: true }];
       for (let j = 0; j + 1 < fSegs.length; j++) {
         fWaits.push({ a: fSegs[j].b, b: fSegs[j + 1].a, txt: `${Math.max(0, fSegs[j + 1].a - fSegs[j].b)}m` });
@@ -804,9 +873,8 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         fb.scheduled_final_arr_min ??
         (tailSegs.length ? tailSegs[tailSegs.length - 1].b : Math.round(fb.expected_final_arr_min));
       const expArrM = Math.round(fb.expected_final_arr_min);
-      const slip = schedArrM - planSchedArr;
-      const slipTxt =
-        slip < 0 ? `${Math.abs(slip)}m earlier` : slip === 0 ? 'Same arrival' : `+${slip}m later`;
+      const slip = fbLaterMin(fb, planSchedArr) ?? schedArrM - planSchedArr;
+      const slipTxt = fmtLater(slip);
       const headway = Math.max(0, fbEffDep - missTrainDep);
       const baseSub = fb.is_recovery_fallback
         ? `If ${fmtTime(fb.missed_dep_min ?? missTrainDep)} recovers`
@@ -814,7 +882,7 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         ? 'If plan canceled'
         : minD >= 10
         ? `If ≥+${minD}m late`
-        : `${headway}m later`;
+        : `departs ${headway}m after ${fb.missed_route_short || 'the missed train'}`;
       const subTxt = fb.is_crowded_fallback ? `${baseSub} · Crowded fallback risk` : baseSub;
       const expNote = Math.abs(expArrM - schedArrM) >= 2 ? `, ~${fmtTime(expArrM)} exp.` : '';
       scens.push({

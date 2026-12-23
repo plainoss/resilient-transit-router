@@ -1407,6 +1407,9 @@ fn itinerary_forecast_status(
     it: &ResilientItinerary,
     ctx: ForecastCtx,
 ) -> (&'static str, Option<i64>) {
+    if it.metrics.has_forecast {
+        return ("full", None);
+    }
     let n_legs = it.legs.len();
     let with_fc = it.legs.iter().filter(|l| l.has_forecast).count();
     if n_legs > 0 && with_fc == n_legs {
@@ -1436,6 +1439,56 @@ fn itinerary_forecast_status(
         ("in_progress", None)
     } else {
         ("not_covered", None)
+    }
+}
+
+/// Ensures `prob_no_missed_transfer + prob_origin_cancel + sum(joint_prob) <= 1.0`
+/// across transfer fallback nodes.
+///
+/// `reach_prob` multiplies per-transfer catch probabilities independently, while
+/// `prob_no_missed_transfer` comes from the correlated Student-`t` copula MC, so on
+/// positively correlated multi-transfer itineraries the raw `ti >= 1` joint sum can
+/// slightly exceed `1 - on_plan - origin_cancel - sum(T0)`. Scaling `ti >= 1` (and `T0`
+/// only when small-sample MC noise causes `origin_cancel + T0 > 1 - on_plan`) keeps
+/// `catch_prob + sum(trigger_prob) == 1` intact at every transfer node.
+fn cap_fallback_joint_probs(
+    transfer_nodes: &mut [TransferNodeApiView],
+    prob_no_missed_transfer: Option<f64>,
+    prob_origin_cancel: Option<f64>,
+) {
+    let Some(on_plan) = finite_opt(prob_no_missed_transfer) else {
+        return;
+    };
+    let on_plan = on_plan.clamp(0.0, 1.0);
+    let orig_cancel = finite_opt(prob_origin_cancel)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let t0_cap = (1.0 - on_plan - orig_cancel).max(0.0);
+
+    let Some((first, rest)) = transfer_nodes.split_first_mut() else {
+        return;
+    };
+    let t0_sum: f64 = first.fallbacks.iter().map(|f| f.joint_prob.max(0.0)).sum();
+    if t0_sum > t0_cap && t0_sum > 1e-12 {
+        let s0 = (t0_cap / t0_sum).clamp(0.0, 1.0);
+        for f in &mut first.fallbacks {
+            f.joint_prob = f.joint_prob.max(0.0) * s0;
+        }
+    }
+    let t0_used: f64 = first.fallbacks.iter().map(|f| f.joint_prob.max(0.0)).sum();
+    let later_cap = (1.0 - on_plan - orig_cancel - t0_used).max(0.0);
+    let later_sum: f64 = rest
+        .iter()
+        .flat_map(|tn| tn.fallbacks.iter())
+        .map(|f| f.joint_prob.max(0.0))
+        .sum();
+    if later_sum > later_cap && later_sum > 1e-12 {
+        let s_later = (later_cap / later_sum).clamp(0.0, 1.0);
+        for tn in rest {
+            for f in &mut tn.fallbacks {
+                f.joint_prob = f.joint_prob.max(0.0) * s_later;
+            }
+        }
     }
 }
 
@@ -1947,6 +2000,13 @@ fn build_itinerary_views(
                     fallbacks,
                 });
             }
+            if it.metrics.has_forecast {
+                cap_fallback_joint_probs(
+                    &mut transfer_nodes,
+                    it.metrics.prob_no_missed_transfer,
+                    it.metrics.prob_origin_cancel,
+                );
+            }
 
             let legs = it
                 .legs
@@ -2224,6 +2284,8 @@ struct SimulatedRt {
     route_max_neg_delay: Arc<Vec<i32>>,
     cancelled_trips: u64,
     simulated_trip_ids: Vec<String>,
+    simulated_trip_idxs: HashSet<u32>,
+    simulated_juids: HashSet<String>,
 }
 
 fn build_simulated_rt(
@@ -2235,6 +2297,9 @@ fn build_simulated_rt(
     let tt = &snapshot.timetable;
     let mut simulated_trip_ids = Vec::new();
     let mut seen_ids = HashSet::new();
+    let mut simulated_trip_idxs = HashSet::new();
+    let mut simulated_juids = HashSet::new();
+    let mut simulated_added_rt_ids = HashSet::new();
 
     for adj in sims {
         let mut matched_tidxs: Vec<TripIdx> = TripId::new(&adj.trip_id)
@@ -2246,12 +2311,14 @@ fn build_simulated_rt(
             && let Some(list) = snapshot.trips_by_juid.get(&juid)
         {
             matched_tidxs.extend_from_slice(list);
+            simulated_juids.insert(juid.to_string());
         }
 
         let mut matched_added = false;
         for added in &mut overlay.added_trips {
             if added.rt_trip_id.as_str() == adj.trip_id {
                 matched_added = true;
+                simulated_added_rt_ids.insert(added.rt_trip_id.as_str().to_string());
                 if adj.cancel {
                     added.state = RealtimeState::Cancelled;
                     for ev in &mut added.rt_events {
@@ -2292,6 +2359,7 @@ fn build_simulated_rt(
         }
 
         for tidx in matched_tidxs {
+            simulated_trip_idxs.insert(tidx.0);
             let existing = overlay.trip_rt(tidx).cloned();
             let track_overrides = existing
                 .as_ref()
@@ -2353,6 +2421,18 @@ fn build_simulated_rt(
 
     overlay.rebuild_fast_index(tt.n_trips());
     let extra_routes = OverlayExtraRoutes::build(tt, &overlay);
+    if !simulated_added_rt_ids.is_empty() {
+        let base_t = tt.n_trips() as u32;
+        for (ei, &raw_idx) in extra_routes.extra_trip_indices.iter().enumerate() {
+            if overlay
+                .added_trips
+                .get(raw_idx)
+                .is_some_and(|a| simulated_added_rt_ids.contains(a.rt_trip_id.as_str()))
+            {
+                simulated_trip_idxs.insert(base_t.saturating_add(ei as u32));
+            }
+        }
+    }
     let (route_max_pos_delay, route_max_neg_delay) = compute_route_delay_bounds(tt, &overlay);
     let cancelled_trips = overlay.count_cancelled();
     SimulatedRt {
@@ -2362,10 +2442,17 @@ fn build_simulated_rt(
         route_max_neg_delay: Arc::new(route_max_neg_delay),
         cancelled_trips,
         simulated_trip_ids,
+        simulated_trip_idxs,
+        simulated_juids,
     }
 }
 
-fn prune_candidates_pre_mc_to_cap(cands: &mut Vec<CandidateItinerary>, cap: usize) {
+fn prune_candidates_pre_mc_to_cap(
+    cands: &mut Vec<CandidateItinerary>,
+    cap: usize,
+    sim_trip_idxs: &HashSet<u32>,
+    sim_juids: &HashSet<String>,
+) {
     if cands.len() <= cap {
         return;
     }
@@ -2379,6 +2466,15 @@ fn prune_candidates_pre_mc_to_cap(cands: &mut Vec<CandidateItinerary>, cap: usiz
     let eff_arr = |c: &CandidateItinerary| c.eff_arr_sec();
     let eff_dur_min = |c: &CandidateItinerary| ((eff_arr(c) - eff_dep(c)) as f64 / 60.0).max(0.0);
     let is_unavail = |c: &CandidateItinerary| c.legs.iter().any(|l| l.rt_state.is_unavailable());
+    let touches_sim = |c: &CandidateItinerary| {
+        if sim_trip_idxs.is_empty() && sim_juids.is_empty() {
+            return false;
+        }
+        c.legs.iter().any(|l| {
+            sim_trip_idxs.contains(&l.trip_idx)
+                || sim_juids.contains(l.run_key.journey_uid().as_str())
+        })
+    };
 
     let min_dur = cands
         .iter()
@@ -2388,8 +2484,11 @@ fn prune_candidates_pre_mc_to_cap(cands: &mut Vec<CandidateItinerary>, cap: usiz
         .or_else(|| cands.iter().map(eff_dur_min).min_by(f64::total_cmp));
     if let Some(min_dur) = min_dur {
         let max_detour = min_dur * 2.5 + 45.0;
-        if cands.iter().any(|c| eff_dur_min(c) <= max_detour) {
-            cands.retain(|c| eff_dur_min(c) <= max_detour);
+        if cands
+            .iter()
+            .any(|c| touches_sim(c) || eff_dur_min(c) <= max_detour)
+        {
+            cands.retain(|c| touches_sim(c) || eff_dur_min(c) <= max_detour);
         }
     }
     if cands.len() <= cap {
@@ -2397,11 +2496,12 @@ fn prune_candidates_pre_mc_to_cap(cands: &mut Vec<CandidateItinerary>, cap: usiz
     }
 
     cands.sort_by_key(|c| {
-        let unavail = is_unavail(c);
+        let sim = touches_sim(c);
+        let unavail_deprio = is_unavail(c) && !sim;
         let arr = eff_arr(c);
         let dep = eff_dep(c);
         let dur = (arr - dep).max(0);
-        (unavail, arr, c.transfers, dur, dep)
+        (unavail_deprio, !sim, arr, c.transfers, dur, dep)
     });
 
     let min_transfers = cands
@@ -2413,12 +2513,23 @@ fn prune_candidates_pre_mc_to_cap(cands: &mut Vec<CandidateItinerary>, cap: usiz
     let reserve = cap.min(16);
     let mut selected = vec![false; cands.len()];
     let mut picked = 0usize;
+    for (i, c) in cands.iter().enumerate() {
+        if picked >= cap {
+            break;
+        }
+        if touches_sim(c) {
+            if let Some(slot) = selected.get_mut(i) {
+                *slot = true;
+            }
+            picked += 1;
+        }
+    }
     if let Some(mt) = min_transfers {
         for (i, c) in cands.iter().enumerate() {
             if picked >= reserve {
                 break;
             }
-            if !is_unavail(c) && c.transfers <= mt {
+            if !selected.get(i).copied().unwrap_or(false) && !is_unavail(c) && c.transfers <= mt {
                 if let Some(slot) = selected.get_mut(i) {
                     *slot = true;
                 }
@@ -2514,6 +2625,12 @@ async fn execute_route(
     let job_extra = Arc::clone(&effective_extra);
     let job_pos = Arc::clone(&effective_pos);
     let job_neg = Arc::clone(&effective_neg);
+    let job_sim_trip_idxs = sim_rt
+        .as_ref()
+        .map_or_else(HashSet::new, |s| s.simulated_trip_idxs.clone());
+    let job_sim_juids = sim_rt
+        .as_ref()
+        .map_or_else(HashSet::new, |s| s.simulated_juids.clone());
 
     let job_state = Arc::clone(state);
     let job_snapshot = snapshot.clone();
@@ -2600,10 +2717,16 @@ async fn execute_route(
                 let n_raw = cands.len();
                 let t_prune = Instant::now();
                 let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
-                if pre_mc_cap <= MAX_PRE_MC_CANDIDATES {
+                let has_resolved_sim = !job_sim_trip_idxs.is_empty() || !job_sim_juids.is_empty();
+                if pre_mc_cap <= MAX_PRE_MC_CANDIDATES && !has_resolved_sim {
                     prune_candidates_pre_mc(&mut cands);
                 } else {
-                    prune_candidates_pre_mc_to_cap(&mut cands, pre_mc_cap);
+                    prune_candidates_pre_mc_to_cap(
+                        &mut cands,
+                        pre_mc_cap,
+                        &job_sim_trip_idxs,
+                        &job_sim_juids,
+                    );
                 }
                 let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
                 let n_pruned = cands.len();
@@ -2727,7 +2850,22 @@ async fn execute_route(
     );
     // Keep public /api/route payloads fast and focused: drop extreme detours
     // (> 2.5x fastest + 45 min) and cap to `effective_limit` (default 40) while
-    // always retaining every `best_*` winner when `effective_limit` permits.
+    // always retaining viable non-canceled itineraries, simulated trips (`What-if`),
+    // and `best_*` winners ahead of non-simulated canceled rows.
+    let sim_set: HashSet<&str> = live.simulated_trip_ids.iter().map(String::as_str).collect();
+    let touches_sim = |it: &ItineraryApiView| -> bool {
+        if sim_set.is_empty() {
+            return false;
+        }
+        it.legs.iter().enumerate().any(|(li, l)| {
+            sim_set.contains(l.trip_id.as_str())
+                || sim_set.contains(l.raw_trip_id.as_str())
+                || it
+                    .transit_keys
+                    .get(li)
+                    .is_some_and(|k| sim_set.contains(k.journey_uid().as_str()))
+        })
+    };
     let mut detour_dropped = 0usize;
     let mut api_truncated = false;
     if req.include_alternatives && itineraries.len() > effective_limit {
@@ -2737,6 +2875,12 @@ async fn execute_route(
             .filter(|i| !i.is_canceled)
             .map(|i| i.scheduled_duration_min)
             .min_by(f64::total_cmp)
+            .or_else(|| {
+                itineraries
+                    .iter()
+                    .map(|i| i.scheduled_duration_min)
+                    .min_by(f64::total_cmp)
+            })
             .unwrap_or(0.0);
         let max_detour = min_dur * 2.5 + 45.0;
         let is_winner = |id: &str| {
@@ -2748,15 +2892,24 @@ async fn execute_route(
         };
         let mut kept: Vec<ItineraryApiView> = itineraries
             .into_iter()
-            .filter(|i| is_winner(&i.id) || i.scheduled_duration_min <= max_detour)
+            .filter(|i| {
+                is_winner(&i.id) || touches_sim(i) || i.scheduled_duration_min <= max_detour
+            })
             .collect();
         detour_dropped = before_detour.saturating_sub(kept.len());
         if kept.len() > effective_limit {
             api_truncated = true;
             kept.sort_by(|a, b| {
+                let a_sim = touches_sim(a);
+                let b_sim = touches_sim(b);
+                let a_deprio = a.is_canceled && !a_sim;
+                let b_deprio = b.is_canceled && !b_sim;
                 let aw = is_winner(&a.id);
                 let bw = is_winner(&b.id);
-                bw.cmp(&aw)
+                a_deprio
+                    .cmp(&b_deprio)
+                    .then_with(|| b_sim.cmp(&a_sim))
+                    .then_with(|| bw.cmp(&aw))
                     .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
                     .then_with(|| a.transfers.cmp(&b.transfers))
                     .then_with(|| {
@@ -2767,14 +2920,15 @@ async fn execute_route(
             });
             kept.truncate(effective_limit);
         }
-        kept.sort_by(|a, b| {
-            a.scheduled_dep_min
-                .cmp(&b.scheduled_dep_min)
-                .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
-                .then_with(|| a.id.cmp(&b.id))
-        });
         itineraries = kept;
     }
+    itineraries.sort_by(|a, b| {
+        a.scheduled_dep_min
+            .cmp(&b.scheduled_dep_min)
+            .then_with(|| a.is_canceled.cmp(&b.is_canceled))
+            .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let total_candidates = if req.include_alternatives {
         phase_timings
             .n_raw
@@ -3087,5 +3241,192 @@ mod tests {
         assert!((pmf_prob_in_range(&pmf, 201, 999)).abs() < 1e-6);
         assert!((pmf_prob_in_range(&pmf, 10, 140) - 0.40).abs() < 1e-6);
         assert!((pmf_prob_in_range(&pmf, 0, 999) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn b_fc1_partially_elapsed_itinerary_with_forecast_metrics_reports_full_status() {
+        use rtr_routing::{ItineraryMetrics, LegSummary};
+
+        let mk_leg = |arr_sec: i64, has_fc: bool| LegSummary {
+            trip_idx: 0,
+            line_name: "ICE 1".to_string(),
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+            from_stop: "a".to_string(),
+            from_name: "A".to_string(),
+            to_stop: "b".to_string(),
+            to_name: "B".to_string(),
+            sched_dep: SchedEpoch::from_utc(arr_sec - 1800),
+            sched_arr: SchedEpoch::from_utc(arr_sec),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::Scheduled,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            board_seq: 1,
+            alight_seq: 2,
+            board_stop_idx: 0,
+            alight_stop_idx: 1,
+            has_forecast: has_fc,
+            p_cancel: has_fc.then_some(0.01),
+            p_delay_gt5: has_fc.then_some(0.1),
+            p_delay_gt15: has_fc.then_some(0.02),
+            expected_delay_min: has_fc.then_some(1.5),
+        };
+        let now_sec = 20_000;
+        let ctx = ForecastCtx {
+            now_sec,
+            horizon_sec: 36 * 3600,
+            model_available: true,
+        };
+
+        // Past leg without forecast + future leg with forecast + metrics.has_forecast=true => "full".
+        let it_full = ResilientItinerary {
+            id: "it_partial_elapsed".to_string(),
+            dep_sched: SchedEpoch::from_utc(17_000),
+            arr_sched: SchedEpoch::from_utc(25_000),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: 17_000 / 60,
+            arr_min: 25_000 / 60,
+            scheduled_duration_min: 8000.0 / 60.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            from_static_pass: false,
+            transit_keys: Vec::new(),
+            legs: vec![mk_leg(19_000, false), mk_leg(25_000, true)],
+            metrics: ItineraryMetrics {
+                has_forecast: true,
+                ..ItineraryMetrics::default()
+            },
+            risk_upper_bound: 0,
+        };
+        assert_eq!(itinerary_forecast_status(&it_full, ctx), ("full", None));
+        assert_eq!(
+            leg_forecast_reason(it_full.legs.first().unwrap(), ctx),
+            Some("completed")
+        );
+        assert_eq!(leg_forecast_reason(it_full.legs.get(1).unwrap(), ctx), None);
+
+        // When metrics.has_forecast=false (uncovered future leg), status remains "partial".
+        let mut it_partial = it_full;
+        it_partial.metrics.has_forecast = false;
+        assert_eq!(
+            itinerary_forecast_status(&it_partial, ctx),
+            ("partial", None)
+        );
+    }
+
+    #[test]
+    fn cap_fallback_joint_probs_keeps_correlated_multi_transfer_sum_bounded() {
+        let mk_fb = |trigger_prob: f64, joint_prob: f64| FallbackOptionApiView {
+            trigger_label: "If late".to_string(),
+            next_trip_id: "t".to_string(),
+            next_route_short: "ICE".to_string(),
+            next_dep_min: 0,
+            next_live_dep_delay_min: None,
+            next_eff_dep_min: 0.0,
+            wait_added_min: 10.0,
+            scheduled_final_arr_min: 100,
+            expected_final_arr_min: 100.0,
+            expected_added_delay_min: 10.0,
+            later_than_plan_min: 10,
+            trigger_prob,
+            joint_prob,
+            min_trigger_delay_min: 1,
+            max_trigger_delay_min: 999,
+            catch_prob: 1.0,
+            expected_trigger_arr_min: 10.0,
+            missed_route_short: "ICE".to_string(),
+            missed_dep_min: 10,
+            walk_min: 5,
+            fallback_legs: Vec::new(),
+        };
+        let mk_node = |catch: f64, trig: f64, joint: f64| TransferNodeApiView {
+            station_id: "s".to_string(),
+            station_name: "S".to_string(),
+            from_station_id: "s".to_string(),
+            from_station_name: "S".to_string(),
+            to_station_id: "s".to_string(),
+            to_station_name: "S".to_string(),
+            scheduled_buffer_min: 5,
+            effective_buffer_min: None,
+            credited_buffer_min: None,
+            min_transfer_min: 5,
+            default_walk_min: 5,
+            floor_walk_min: None,
+            max_catch_delay_min: 0,
+            catch_prob: Some(catch),
+            is_user_override: false,
+            override_key: None,
+            fallbacks: vec![
+                mk_fb(trig * 0.7, joint * 0.7),
+                mk_fb(trig * 0.3, joint * 0.3),
+            ],
+        };
+
+        // Correlated multi-transfer numbers (`0.203` on_plan vs independent `0.2983 * 0.5552`,
+        // `0.001` orig_cancel): raw sum is 0.203 + 0.001 + 0.7010 + 0.1325 = 1.0375 > 1.0.
+        let t0_trig = 1.0 - 0.2983;
+        let t0_joint_raw = 0.999 * t0_trig;
+        let t1_trig = 1.0 - 0.5552;
+        let t1_joint_raw = 0.999 * 0.2983 * t1_trig;
+        let mut nodes = vec![
+            mk_node(0.2983, t0_trig, t0_joint_raw),
+            mk_node(0.5552, t1_trig, t1_joint_raw),
+        ];
+
+        cap_fallback_joint_probs(&mut nodes, Some(0.203), Some(0.001));
+
+        let t0_joint_sum: f64 = nodes
+            .first()
+            .unwrap()
+            .fallbacks
+            .iter()
+            .map(|f| f.joint_prob)
+            .sum();
+        let t1_joint_sum: f64 = nodes
+            .get(1)
+            .unwrap()
+            .fallbacks
+            .iter()
+            .map(|f| f.joint_prob)
+            .sum();
+        let total = 0.203 + 0.001 + t0_joint_sum + t1_joint_sum;
+        assert!(
+            total <= 1.0 + 1e-6,
+            "sum exceeded 1.0: total={total} (t0={t0_joint_sum}, t1={t1_joint_sum})"
+        );
+        // T0 joint_prob stays exact, and catch + sum(trigger) == 1 at both T0 and T1.
+        assert!((t0_joint_sum - t0_joint_raw).abs() < 1e-12);
+        let t0_trig_sum: f64 = nodes
+            .first()
+            .unwrap()
+            .fallbacks
+            .iter()
+            .map(|f| f.trigger_prob)
+            .sum();
+        let t1_trig_sum: f64 = nodes
+            .get(1)
+            .unwrap()
+            .fallbacks
+            .iter()
+            .map(|f| f.trigger_prob)
+            .sum();
+        assert!((0.2983 + t0_trig_sum - 1.0).abs() < 1e-12);
+        assert!((0.5552 + t1_trig_sum - 1.0).abs() < 1e-12);
+        assert!(
+            nodes
+                .iter()
+                .flat_map(|n| &n.fallbacks)
+                .all(|f| f.joint_prob >= 0.0)
+        );
     }
 }
