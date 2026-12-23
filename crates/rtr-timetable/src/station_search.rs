@@ -232,6 +232,13 @@ pub(crate) fn display_name_sub_hub_penalty(raw: &str) -> i32 {
     } else if strip_su_prefix(&norm) != norm {
         penalty += 40;
     }
+    let low = raw.to_ascii_lowercase();
+    let has_hbf_slash = low.contains("hbf/") || low.contains("hbf /");
+    let has_plaza =
+        has_token(&norm, "pl") || has_token(&norm, "platz") || has_token(&norm, "vorplatz");
+    if has_token(&norm, "hbf") && has_plaza && (has_hbf_slash || has_token(&norm, "vorplatz")) {
+        penalty += 25;
+    }
     penalty
 }
 

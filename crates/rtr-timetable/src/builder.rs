@@ -1017,7 +1017,8 @@ fn refine_generic_cluster_names(
     for cl in clusters.iter_mut() {
         let cl_generic = crate::station_search::is_generic_station_name(&cl.name);
         let cl_penalty = crate::station_search::display_name_sub_hub_penalty(&cl.name);
-        if !cl_generic && cl_penalty == 0 {
+        let cl_junk = crate::station_search::has_display_qualifier_junk(&cl.name);
+        if !cl_generic && cl_penalty == 0 && !cl_junk {
             continue;
         }
         let mut deps_by_name: HashMap<&str, u32> = HashMap::new();
@@ -1052,7 +1053,7 @@ fn refine_generic_cluster_names(
             .filter_map(|(name, deps)| {
                 let pen = crate::station_search::display_name_sub_hub_penalty(name);
                 let junk = crate::station_search::has_display_qualifier_junk(name);
-                if !cl_generic && (pen >= cl_penalty || junk) {
+                if !cl_generic && (junk || pen > cl_penalty || (pen == cl_penalty && !cl_junk)) {
                     return None;
                 }
                 let norm = crate::station_search::norm_station(name);
@@ -2234,6 +2235,20 @@ mod tests {
             10.0,
         );
 
+        // 8. Magdeburg: junk anchor "Magdeburg Gl. 8" -> "Magdeburg Hbf"
+        let mag_a = mk_station(&mut b, "41g7", "Magdeburg Gl. 8", 52.130, 11.627);
+        let mag_clean = mk_child(&mut b, "41g7_p1", "Magdeburg Hbf", "41g7", 52.130, 11.627);
+
+        // 9. Heilbronn: plaza suffix "Heilbronn Hbf/Willy-Brandt-Pl." -> "Heilbronn Hbf"
+        let hbn_a = mk_station(
+            &mut b,
+            "5qbv",
+            "Heilbronn Hbf/Willy-Brandt-Pl.",
+            49.143,
+            9.208,
+        );
+        let hbn_clean = mk_child(&mut b, "5qbv_p1", "Heilbronn Hbf", "5qbv", 49.143, 9.208);
+
         // Serve all stops so departure aggregation picks clean high-departure names.
         serve(&mut b, hh_a, ber_a, 10);
         serve(&mut b, hh_clean, ber_clean, 2);
@@ -2246,6 +2261,8 @@ mod tests {
         serve(&mut b, okz_junk, solo_tief_p, 20);
         serve(&mut b, okz_a, solo_tief, 10);
         serve(&mut b, only_junk_a, only_junk_p, 5);
+        serve(&mut b, mag_a, mag_clean, 5);
+        serve(&mut b, hbn_a, hbn_clean, 5);
 
         let tt = b.build().unwrap();
 
@@ -2266,6 +2283,8 @@ mod tests {
         check("xwp", "Berlin Ostkreuz", 3);
         check("tief_only", "Some City Hbf (tief)", 2);
         check("junk_a", "Teststadt, HBF/Kirchenallee", 2);
+        check("41g7", "Magdeburg Hbf", 2);
+        check("5qbv", "Heilbronn Hbf", 2);
 
         // Aliases remain searchable via StationSearchIndex / search_hubs.
         let idx = crate::station_search::StationSearchIndex::build(&tt);
@@ -2278,5 +2297,7 @@ mod tests {
         assert_eq!(idx.search("Frankfurt", 1)[0].name, "Frankfurt(Main)Hbf");
         assert_eq!(idx.search("Leipzig", 1)[0].name, "Leipzig Hbf");
         assert_eq!(idx.search("Ostkreuz", 1)[0].name, "Berlin Ostkreuz");
+        assert_eq!(idx.search("Magdeburg", 1)[0].name, "Magdeburg Hbf");
+        assert_eq!(idx.search("Heilbronn", 1)[0].name, "Heilbronn Hbf");
     }
 }
