@@ -3047,3 +3047,50 @@ async fn b_cap1_b_dup1_and_b_alt1_cap_dedup_and_winner_consistency() {
     }
     h.stop().await;
 }
+
+#[tokio::test]
+async fn b_fc1_partially_elapsed_multi_leg_itinerary_reports_full_forecast_status() {
+    let tt = build_transfer_timetable();
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        ..HarnessOpts::default()
+    })
+    .await;
+    // Clock at 10:35: leg 0 (`t_in`, 10:00-10:30) already alighted; leg 1 (`t_out1`, 10:38-11:38)
+    // is still in the future. Install forecast ONLY for future legs (`t_out1`, `t_out2`, `t_out3`).
+    h.clock.set(at(10, 35));
+    let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+        availability: ForecastAvailability::Available,
+        generated_at: None,
+        bundle_sha256: Some("b-fc1".to_string()),
+        copula_nu: StudentNu::new(4.5).unwrap(),
+    });
+    for t in ["t_out1", "t_out2", "t_out3"] {
+        fc_src.insert(juid_of(&tt, t), 2, stop_forecast(0.01, 0.05, 2.0, 10.0));
+    }
+    h.state.world.install_timetable(Arc::new(tt));
+    install_forecast(&h.state, fc_src);
+
+    let r = h
+        .get(&format!(
+            "/api/route?from=aaaa&to=cccc&min_dep={}&max_dep={}&mode=flex",
+            at(9, 55),
+            at(10, 10)
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let it = j["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_in")
+        .expect("partially elapsed itinerary missing");
+    assert_eq!(it["metrics"]["has_forecast"], true);
+    assert_eq!(it["forecast_status"], "full");
+    assert_eq!(it["legs"][0]["is_ml_forecast"], false);
+    assert_eq!(it["legs"][0]["forecast_reason"], "completed");
+    assert_eq!(it["legs"][1]["is_ml_forecast"], true);
+    assert!(it["legs"][1]["forecast_reason"].is_null());
+    h.stop().await;
+}

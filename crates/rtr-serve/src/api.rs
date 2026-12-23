@@ -1407,6 +1407,9 @@ fn itinerary_forecast_status(
     it: &ResilientItinerary,
     ctx: ForecastCtx,
 ) -> (&'static str, Option<i64>) {
+    if it.metrics.has_forecast {
+        return ("full", None);
+    }
     let n_legs = it.legs.len();
     let with_fc = it.legs.iter().filter(|l| l.has_forecast).count();
     if n_legs > 0 && with_fc == n_legs {
@@ -1436,6 +1439,56 @@ fn itinerary_forecast_status(
         ("in_progress", None)
     } else {
         ("not_covered", None)
+    }
+}
+
+/// Ensures `prob_no_missed_transfer + prob_origin_cancel + sum(joint_prob) <= 1.0`
+/// across transfer fallback nodes.
+///
+/// `reach_prob` multiplies per-transfer catch probabilities independently, while
+/// `prob_no_missed_transfer` comes from the correlated Student-`t` copula MC, so on
+/// positively correlated multi-transfer itineraries the raw `ti >= 1` joint sum can
+/// slightly exceed `1 - on_plan - origin_cancel - sum(T0)`. Scaling `ti >= 1` (and `T0`
+/// only when small-sample MC noise causes `origin_cancel + T0 > 1 - on_plan`) keeps
+/// `catch_prob + sum(trigger_prob) == 1` intact at every transfer node.
+fn cap_fallback_joint_probs(
+    transfer_nodes: &mut [TransferNodeApiView],
+    prob_no_missed_transfer: Option<f64>,
+    prob_origin_cancel: Option<f64>,
+) {
+    let Some(on_plan) = finite_opt(prob_no_missed_transfer) else {
+        return;
+    };
+    let on_plan = on_plan.clamp(0.0, 1.0);
+    let orig_cancel = finite_opt(prob_origin_cancel)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let t0_cap = (1.0 - on_plan - orig_cancel).max(0.0);
+
+    let Some((first, rest)) = transfer_nodes.split_first_mut() else {
+        return;
+    };
+    let t0_sum: f64 = first.fallbacks.iter().map(|f| f.joint_prob.max(0.0)).sum();
+    if t0_sum > t0_cap && t0_sum > 1e-12 {
+        let s0 = (t0_cap / t0_sum).clamp(0.0, 1.0);
+        for f in &mut first.fallbacks {
+            f.joint_prob = f.joint_prob.max(0.0) * s0;
+        }
+    }
+    let t0_used: f64 = first.fallbacks.iter().map(|f| f.joint_prob.max(0.0)).sum();
+    let later_cap = (1.0 - on_plan - orig_cancel - t0_used).max(0.0);
+    let later_sum: f64 = rest
+        .iter()
+        .flat_map(|tn| tn.fallbacks.iter())
+        .map(|f| f.joint_prob.max(0.0))
+        .sum();
+    if later_sum > later_cap && later_sum > 1e-12 {
+        let s_later = (later_cap / later_sum).clamp(0.0, 1.0);
+        for tn in rest {
+            for f in &mut tn.fallbacks {
+                f.joint_prob = f.joint_prob.max(0.0) * s_later;
+            }
+        }
     }
 }
 
@@ -1946,6 +1999,13 @@ fn build_itinerary_views(
                     override_key,
                     fallbacks,
                 });
+            }
+            if it.metrics.has_forecast {
+                cap_fallback_joint_probs(
+                    &mut transfer_nodes,
+                    it.metrics.prob_no_missed_transfer,
+                    it.metrics.prob_origin_cancel,
+                );
             }
 
             let legs = it
@@ -3087,5 +3147,192 @@ mod tests {
         assert!((pmf_prob_in_range(&pmf, 201, 999)).abs() < 1e-6);
         assert!((pmf_prob_in_range(&pmf, 10, 140) - 0.40).abs() < 1e-6);
         assert!((pmf_prob_in_range(&pmf, 0, 999) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn b_fc1_partially_elapsed_itinerary_with_forecast_metrics_reports_full_status() {
+        use rtr_routing::{ItineraryMetrics, LegSummary};
+
+        let mk_leg = |arr_sec: i64, has_fc: bool| LegSummary {
+            trip_idx: 0,
+            line_name: "ICE 1".to_string(),
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+            from_stop: "a".to_string(),
+            from_name: "A".to_string(),
+            to_stop: "b".to_string(),
+            to_name: "B".to_string(),
+            sched_dep: SchedEpoch::from_utc(arr_sec - 1800),
+            sched_arr: SchedEpoch::from_utc(arr_sec),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::Scheduled,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            board_seq: 1,
+            alight_seq: 2,
+            board_stop_idx: 0,
+            alight_stop_idx: 1,
+            has_forecast: has_fc,
+            p_cancel: has_fc.then_some(0.01),
+            p_delay_gt5: has_fc.then_some(0.1),
+            p_delay_gt15: has_fc.then_some(0.02),
+            expected_delay_min: has_fc.then_some(1.5),
+        };
+        let now_sec = 20_000;
+        let ctx = ForecastCtx {
+            now_sec,
+            horizon_sec: 36 * 3600,
+            model_available: true,
+        };
+
+        // Past leg without forecast + future leg with forecast + metrics.has_forecast=true => "full".
+        let it_full = ResilientItinerary {
+            id: "it_partial_elapsed".to_string(),
+            dep_sched: SchedEpoch::from_utc(17_000),
+            arr_sched: SchedEpoch::from_utc(25_000),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: 17_000 / 60,
+            arr_min: 25_000 / 60,
+            scheduled_duration_min: 8000.0 / 60.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            from_static_pass: false,
+            transit_keys: Vec::new(),
+            legs: vec![mk_leg(19_000, false), mk_leg(25_000, true)],
+            metrics: ItineraryMetrics {
+                has_forecast: true,
+                ..ItineraryMetrics::default()
+            },
+            risk_upper_bound: 0,
+        };
+        assert_eq!(itinerary_forecast_status(&it_full, ctx), ("full", None));
+        assert_eq!(
+            leg_forecast_reason(it_full.legs.first().unwrap(), ctx),
+            Some("completed")
+        );
+        assert_eq!(leg_forecast_reason(it_full.legs.get(1).unwrap(), ctx), None);
+
+        // When metrics.has_forecast=false (uncovered future leg), status remains "partial".
+        let mut it_partial = it_full;
+        it_partial.metrics.has_forecast = false;
+        assert_eq!(
+            itinerary_forecast_status(&it_partial, ctx),
+            ("partial", None)
+        );
+    }
+
+    #[test]
+    fn cap_fallback_joint_probs_keeps_correlated_multi_transfer_sum_bounded() {
+        let mk_fb = |trigger_prob: f64, joint_prob: f64| FallbackOptionApiView {
+            trigger_label: "If late".to_string(),
+            next_trip_id: "t".to_string(),
+            next_route_short: "ICE".to_string(),
+            next_dep_min: 0,
+            next_live_dep_delay_min: None,
+            next_eff_dep_min: 0.0,
+            wait_added_min: 10.0,
+            scheduled_final_arr_min: 100,
+            expected_final_arr_min: 100.0,
+            expected_added_delay_min: 10.0,
+            later_than_plan_min: 10,
+            trigger_prob,
+            joint_prob,
+            min_trigger_delay_min: 1,
+            max_trigger_delay_min: 999,
+            catch_prob: 1.0,
+            expected_trigger_arr_min: 10.0,
+            missed_route_short: "ICE".to_string(),
+            missed_dep_min: 10,
+            walk_min: 5,
+            fallback_legs: Vec::new(),
+        };
+        let mk_node = |catch: f64, trig: f64, joint: f64| TransferNodeApiView {
+            station_id: "s".to_string(),
+            station_name: "S".to_string(),
+            from_station_id: "s".to_string(),
+            from_station_name: "S".to_string(),
+            to_station_id: "s".to_string(),
+            to_station_name: "S".to_string(),
+            scheduled_buffer_min: 5,
+            effective_buffer_min: None,
+            credited_buffer_min: None,
+            min_transfer_min: 5,
+            default_walk_min: 5,
+            floor_walk_min: None,
+            max_catch_delay_min: 0,
+            catch_prob: Some(catch),
+            is_user_override: false,
+            override_key: None,
+            fallbacks: vec![
+                mk_fb(trig * 0.7, joint * 0.7),
+                mk_fb(trig * 0.3, joint * 0.3),
+            ],
+        };
+
+        // Correlated multi-transfer numbers (`0.203` on_plan vs independent `0.2983 * 0.5552`,
+        // `0.001` orig_cancel): raw sum is 0.203 + 0.001 + 0.7010 + 0.1325 = 1.0375 > 1.0.
+        let t0_trig = 1.0 - 0.2983;
+        let t0_joint_raw = 0.999 * t0_trig;
+        let t1_trig = 1.0 - 0.5552;
+        let t1_joint_raw = 0.999 * 0.2983 * t1_trig;
+        let mut nodes = vec![
+            mk_node(0.2983, t0_trig, t0_joint_raw),
+            mk_node(0.5552, t1_trig, t1_joint_raw),
+        ];
+
+        cap_fallback_joint_probs(&mut nodes, Some(0.203), Some(0.001));
+
+        let t0_joint_sum: f64 = nodes
+            .first()
+            .unwrap()
+            .fallbacks
+            .iter()
+            .map(|f| f.joint_prob)
+            .sum();
+        let t1_joint_sum: f64 = nodes
+            .get(1)
+            .unwrap()
+            .fallbacks
+            .iter()
+            .map(|f| f.joint_prob)
+            .sum();
+        let total = 0.203 + 0.001 + t0_joint_sum + t1_joint_sum;
+        assert!(
+            total <= 1.0 + 1e-6,
+            "sum exceeded 1.0: total={total} (t0={t0_joint_sum}, t1={t1_joint_sum})"
+        );
+        // T0 joint_prob stays exact, and catch + sum(trigger) == 1 at both T0 and T1.
+        assert!((t0_joint_sum - t0_joint_raw).abs() < 1e-12);
+        let t0_trig_sum: f64 = nodes
+            .first()
+            .unwrap()
+            .fallbacks
+            .iter()
+            .map(|f| f.trigger_prob)
+            .sum();
+        let t1_trig_sum: f64 = nodes
+            .get(1)
+            .unwrap()
+            .fallbacks
+            .iter()
+            .map(|f| f.trigger_prob)
+            .sum();
+        assert!((0.2983 + t0_trig_sum - 1.0).abs() < 1e-12);
+        assert!((0.5552 + t1_trig_sum - 1.0).abs() < 1e-12);
+        assert!(
+            nodes
+                .iter()
+                .flat_map(|n| &n.fallbacks)
+                .all(|f| f.joint_prob >= 0.0)
+        );
     }
 }
