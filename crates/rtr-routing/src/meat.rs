@@ -150,6 +150,20 @@ pub struct ResilientItinerary {
     pub risk_upper_bound: i64,
 }
 
+impl ResilientItinerary {
+    /// Returns `true` when any transfer is only feasible because the onward
+    /// train runs late (`next.sched_dep < prev.sched_arr` with RT data present).
+    pub fn has_delayed_earlier_catch(&self) -> bool {
+        self.legs.windows(2).any(|w| {
+            let (Some(prev), Some(next)) = (w.first(), w.get(1)) else {
+                return false;
+            };
+            next.sched_dep.get() < prev.sched_arr.get()
+                && (next.rt_dep.is_some() || prev.rt_arr.is_some())
+        })
+    }
+}
+
 /// End-to-end routing response returned by `rtr-routing`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteResponse {
@@ -688,8 +702,24 @@ pub fn score_candidates<F: ForecastSource>(
 
         let dep_min = cand.dep_min();
         let arr_min = cand.arr_min();
-        let scheduled_duration_min =
-            ((cand.arr_sched.get() - cand.dep_sched.get()) as f64 / 60.0).max(0.0);
+        let has_delayed_catch = cand.arr_sched.get() < cand.dep_sched.get()
+            || cand.legs.windows(2).any(|w| {
+                let (Some(prev), Some(next)) = (w.first(), w.get(1)) else {
+                    return false;
+                };
+                next.sched_dep.get() < prev.sched_arr.get()
+                    && (next.rt_dep.is_some() || prev.rt_arr.is_some())
+            });
+        // Never emit a bogus 0m/6m scheduled duration across an RT-enabled transfer
+        // to a heavily delayed train where `arr_sched` precedes `dep_sched` or an
+        // onward leg's scheduled departure precedes the previous leg's arrival.
+        let scheduled_duration_min = if has_delayed_catch {
+            let dep_eff = cand.dep_rt.map_or(cand.dep_sched.get(), RtEpoch::get);
+            let arr_eff = cand.arr_rt.map_or(cand.arr_sched.get(), RtEpoch::get);
+            ((arr_eff - dep_eff) as f64 / 60.0).max(0.0)
+        } else {
+            ((cand.arr_sched.get() - cand.dep_sched.get()) as f64 / 60.0).max(0.0)
+        };
 
         ResilientItinerary {
             id,
@@ -1495,5 +1525,109 @@ mod tests {
         assert_eq!(resp.itineraries[0].metrics.prob_origin_cancel, Some(1.0));
         assert_eq!(resp.best_tradeoff_id.as_deref(), Some(ok_id.as_str()));
         assert_eq!(resp.best_mean_id.as_deref(), Some(ok_id.as_str()));
+    }
+
+    #[test]
+    fn delayed_earlier_catch_uses_effective_duration_instead_of_clamping() {
+        use crate::forecast::NoForecastSource;
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "nj_feeder");
+        let u2 = make_uid(&op, "ice22_late");
+        let u3 = make_uid(&op, "ice20_feeder");
+        let u4 = make_uid(&op, "normal_next");
+
+        // Repro 1 (rtr_11.json it_6881f1f32552): dep_sched > arr_sched (21:52 -> 21:46)
+        // because ICE 22 is +74/+72 delayed (RT 22:41 -> 22:58 => effective duration 66m).
+        let nj = test_leg(&op, &u1, "han", "goe", 0, 39 * 60, None, 0, 0);
+        let mut ice22 = test_leg(
+            &op,
+            &u2,
+            "goe",
+            "ks",
+            -25 * 60,
+            -6 * 60,
+            Some(66 * 60),
+            84,
+            84,
+        );
+        ice22.rt_dep = Some(RtEpoch::from_utc(49 * 60));
+        ice22.dep_delay_sec = Some(4440);
+        ice22.arr_delay_sec = Some(4320);
+        ice22.rt_state = RealtimeState::Delayed(4320);
+        let cand_zero_clamp = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(-6 * 60),
+            dep_rt: None,
+            arr_rt: Some(RtEpoch::from_utc(66 * 60)),
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![nj.run_key.clone(), ice22.run_key.clone()],
+            legs: vec![nj, ice22.clone()],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+
+        // Repro 2 (rtr_11.json it_1e802aa70a2f): dep_sched < arr_sched (6m span),
+        // yet onward leg scheduled departure (-13m) precedes feeder arrival (+19m).
+        let ice20 = test_leg(&op, &u3, "han", "goe", -12 * 60, 20 * 60, None, 0, 0);
+        let cand_six_clamp = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(-12 * 60),
+            arr_sched: SchedEpoch::from_utc(-6 * 60),
+            dep_rt: None,
+            arr_rt: Some(RtEpoch::from_utc(66 * 60)),
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![ice20.run_key.clone(), ice22.run_key.clone()],
+            legs: vec![ice20, ice22],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+
+        // Normal transfer stays strictly on scheduled duration with flag false.
+        let n1 = test_leg(&op, &u1, "han", "goe", 0, 30 * 60, None, 0, 0);
+        let n2 = test_leg(&op, &u4, "goe", "ks", 40 * 60, 70 * 60, None, 180, 180);
+        let cand_normal = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(70 * 60),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![n1.run_key.clone(), n2.run_key.clone()],
+            legs: vec![n1, n2],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+
+        let resp = score_candidates(
+            vec![cand_zero_clamp, cand_six_clamp, cand_normal],
+            &NoForecastSource,
+            &make_req(),
+            EpochSec::new(1000),
+            &RoutingConfig::default(),
+        );
+        assert_eq!(resp.itineraries.len(), 3);
+        let it_zero = &resp.itineraries[0];
+        assert!(it_zero.has_delayed_earlier_catch());
+        assert!((it_zero.scheduled_duration_min - 66.0).abs() < 1e-6);
+
+        let it_six = &resp.itineraries[1];
+        assert!(it_six.has_delayed_earlier_catch());
+        assert!((it_six.scheduled_duration_min - 78.0).abs() < 1e-6);
+
+        let it_norm = &resp.itineraries[2];
+        assert!(!it_norm.has_delayed_earlier_catch());
+        assert!((it_norm.scheduled_duration_min - 70.0).abs() < 1e-6);
     }
 }

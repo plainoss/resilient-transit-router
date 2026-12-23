@@ -2228,7 +2228,7 @@ fn build_itinerary_views(
                 scheduled_dep_min: dep_min_local,
                 scheduled_arr_min: arr_min_local,
                 scheduled_wait_min,
-                has_delayed_earlier_catch: false,
+                has_delayed_earlier_catch: it.has_delayed_earlier_catch(),
                 effective_dep_min,
                 effective_arr_min,
                 effective_duration_min,
