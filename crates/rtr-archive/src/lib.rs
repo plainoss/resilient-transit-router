@@ -531,11 +531,9 @@ impl ArchiveCodec for ParquetCodec {
             let event_kind = as_utf8(&batch, "event_kind")?;
             // Optional for backward compatibility with legacy 17-column Parquet files.
             let source_id = match batch.column_by_name(SILVER_SOURCE_ID_COLUMN) {
-                Some(col) => Some(
-                    col.as_any()
-                        .downcast_ref::<StringArray>()
-                        .ok_or_else(|| ArchiveError::Schema("column \"source_id\" is not Utf8".into()))?,
-                ),
+                Some(col) => Some(col.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+                    ArchiveError::Schema("column \"source_id\" is not Utf8".into())
+                })?),
                 None => None,
             };
 
@@ -935,10 +933,19 @@ mod tests {
         let writer = ArchiveWriter::new(dir.path(), ZstdNdjsonCodec::default());
         let ts = 1_766_397_600i64;
 
-        let cc_by_recs = vec![sample_record_with_source("cc_by_4", Some("siri_has_a_name"))];
-        let cc_by_sa_recs = vec![sample_record_with_source("cc_by_sa_4", Some("delfi_gtfs_rt"))];
+        let cc_by_recs = vec![sample_record_with_source(
+            "cc_by_4",
+            Some("siri_has_a_name"),
+        )];
+        let cc_by_sa_recs = vec![sample_record_with_source(
+            "cc_by_sa_4",
+            Some("delfi_gtfs_rt"),
+        )];
         let r1 = writer
-            .write_silver(&OpenPayload::new(OpenLicense::CcBy4, cc_by_recs.as_slice()), ts)
+            .write_silver(
+                &OpenPayload::new(OpenLicense::CcBy4, cc_by_recs.as_slice()),
+                ts,
+            )
             .unwrap();
         let r2 = writer
             .write_silver(

@@ -358,11 +358,13 @@ fn normalize_insecure_http_host(raw: &str) -> Result<AllowedInsecureHost, HttpFe
         });
     }
     if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        let addr = inner.parse::<Ipv6Addr>().map_err(|_| HttpFetchError::InvalidConfig {
-            reason: format!(
-                "allow_insecure_http_hosts entry {trimmed:?} is not a valid bare IPv6 literal"
-            ),
-        })?;
+        let addr = inner
+            .parse::<Ipv6Addr>()
+            .map_err(|_| HttpFetchError::InvalidConfig {
+                reason: format!(
+                    "allow_insecure_http_hosts entry {trimmed:?} is not a valid bare IPv6 literal"
+                ),
+            })?;
         return Ok(AllowedInsecureHost::Ipv6(addr));
     }
     if trimmed.contains('[') || trimmed.contains(']') {
@@ -386,9 +388,7 @@ fn normalize_insecure_http_host(raw: &str) -> Result<AllowedInsecureHost, HttpFe
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with('.') || lower.ends_with('.') || lower.contains("..") {
         return Err(HttpFetchError::InvalidConfig {
-            reason: format!(
-                "allow_insecure_http_hosts entry {trimmed:?} is not a valid hostname"
-            ),
+            reason: format!("allow_insecure_http_hosts entry {trimmed:?} is not a valid hostname"),
         });
     }
     Ok(AllowedInsecureHost::Domain(lower))
@@ -2252,11 +2252,14 @@ mod tests {
             body: Vec::new(),
         }])
         .await;
-        let cfg = HttpFeedConfig::new(url, "rtr-test/1.0")
-            .with_allow_insecure_http_hosts(["has-a.name"]);
+        let cfg =
+            HttpFeedConfig::new(url, "rtr-test/1.0").with_allow_insecure_http_hosts(["has-a.name"]);
         let mut fetcher = HttpConditionalFetcher::new(cfg).unwrap();
         let err = fetcher.fetch().await.unwrap_err();
-        assert!(matches!(err, HttpFetchError::Request { .. }), "got: {err:?}");
+        assert!(
+            matches!(err, HttpFetchError::Request { .. }),
+            "got: {err:?}"
+        );
         assert!(!err.is_connectivity_or_ipv6_error());
     }
 
@@ -2287,7 +2290,13 @@ mod tests {
             .with_max_decompressed_bytes(1024);
         let mut f1 = HttpConditionalFetcher::new(cfg_bomb).unwrap();
         let err = f1.fetch().await.unwrap_err();
-        assert!(matches!(err, HttpFetchError::TooLarge { max_bytes: 1024, .. }));
+        assert!(matches!(
+            err,
+            HttpFetchError::TooLarge {
+                max_bytes: 1024,
+                ..
+            }
+        ));
 
         let cfg_ok = HttpFeedConfig::new(url.clone(), "rtr-test/1.0")
             .with_max_bytes(512)
@@ -2322,7 +2331,9 @@ mod tests {
                 let _ = sock.read(&mut buf).await;
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             }
         });
@@ -2343,7 +2354,9 @@ mod tests {
     fn connectivity_or_ipv6_error_classifier() {
         let v6 = HttpFetchError::Request {
             url: "http://has-a.name/siri".into(),
-            reason: "error sending request: tcp connect error: Network is unreachable (os error 101)".into(),
+            reason:
+                "error sending request: tcp connect error: Network is unreachable (os error 101)"
+                    .into(),
         };
         let dns = HttpFetchError::Request {
             url: "http://has-a.name/siri".into(),

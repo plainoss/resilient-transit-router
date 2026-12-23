@@ -476,8 +476,8 @@ impl RtDeltaFrame {
                 if body.len() < RTRD_HEADER_V2_BYTES {
                     return Err(WireError::TooShort(bytes.len()));
                 }
-                let f = read_u16_le(body, RTRD_HEADER_BYTES)
-                    .ok_or(WireError::TooShort(bytes.len()))?;
+                let f =
+                    read_u16_le(body, RTRD_HEADER_BYTES).ok_or(WireError::TooShort(bytes.len()))?;
                 if f & !RTRD_KNOWN_FLAGS_MASK != 0 {
                     return Err(WireError::InvalidRecord(format!(
                         "unknown RTRD header flags {f:#06x}"

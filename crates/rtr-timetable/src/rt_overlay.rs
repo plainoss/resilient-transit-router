@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::NaiveDate;
 use rtr_core::{
-    COMMERCIAL_GATED_TAG, EpochSec, FeedId, Result as CoreResult, RealtimeState, RtEpoch, RtrError,
+    COMMERCIAL_GATED_TAG, EpochSec, FeedId, RealtimeState, Result as CoreResult, RtEpoch, RtrError,
     SchedEpoch, StopId, TripId,
 };
 use serde::{Deserialize, Serialize};
@@ -953,9 +953,7 @@ fn merge_trip_rt(
         let base_prov = base_provs.and_then(|v| v.get(pos));
         let primary_prov = primary_provs.and_then(|v| v.get(pos));
         let base_ts = base_prov.and_then(|p| p.obs_ts).or(base_rt.update_ts);
-        let primary_ts = primary_prov
-            .and_then(|p| p.obs_ts)
-            .or(primary_rt.update_ts);
+        let primary_ts = primary_prov.and_then(|p| p.obs_ts).or(primary_rt.update_ts);
 
         let winner = choose_stop_winner(base_ev.state, base_ts, primary_ev.state, primary_ts);
         let primary_is_stale = is_primary_stale(base_ts, primary_ts);
@@ -1137,7 +1135,8 @@ pub fn merge_rt_overlays(
         }
     }
 
-    let (added_trips, added_by_signature) = merge_added_trips(&base.added_trips, &primary.added_trips);
+    let (added_trips, added_by_signature) =
+        merge_added_trips(&base.added_trips, &primary.added_trips);
     let feed_meta = merge_feed_meta(&base.feed_meta, &primary.feed_meta);
     let snapshot_ts = match (base.snapshot_ts, primary.snapshot_ts) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -1526,8 +1525,12 @@ mod tests {
 
         let mut base = RtOverlay::empty();
         base.snapshot_ts = Some(EpochSec::new(1000));
-        base.feed_meta
-            .push(make_feed_meta("gtfs_de", "sha_base_111", Some("cc_by_sa_4"), 1000));
+        base.feed_meta.push(make_feed_meta(
+            "gtfs_de",
+            "sha_base_111",
+            Some("cc_by_sa_4"),
+            1000,
+        ));
         base.set_trip(
             tidx,
             TripRt {
@@ -1587,8 +1590,18 @@ mod tests {
 
         // Both feed_meta hashes preserved.
         assert_eq!(merged.feed_meta.len(), 2);
-        assert!(merged.feed_meta.iter().any(|m| m.payload_sha256 == "sha_base_111"));
-        assert!(merged.feed_meta.iter().any(|m| m.payload_sha256 == "sha_primary_222"));
+        assert!(
+            merged
+                .feed_meta
+                .iter()
+                .any(|m| m.payload_sha256 == "sha_base_111")
+        );
+        assert!(
+            merged
+                .feed_meta
+                .iter()
+                .any(|m| m.payload_sha256 == "sha_primary_222")
+        );
 
         // Per-stop provenance distinguishes base vs primary.
         assert_eq!(
@@ -1735,20 +1748,29 @@ mod tests {
             .push(make_feed_meta("gtfs_de", "sha_d", Some("cc_by_sa_4"), 100));
         let a_shared_old = make_added_trip("gtfs_de", "A1", 10_000, 60);
         let a_base_only = make_added_trip("gtfs_de", "A2", 20_000, 120);
-        base.added_by_signature.insert(a_shared_old.signature.clone(), 0);
+        base.added_by_signature
+            .insert(a_shared_old.signature.clone(), 0);
         base.added_trips.push(a_shared_old);
-        base.added_by_signature.insert(a_base_only.signature.clone(), 1);
+        base.added_by_signature
+            .insert(a_base_only.signature.clone(), 1);
         base.added_trips.push(a_base_only);
 
         let mut primary = RtOverlay::empty();
-        primary
-            .feed_meta
-            .push(make_feed_meta("siri_has_a_name", "sha_s", Some("cc_by_4"), 110));
+        primary.feed_meta.push(make_feed_meta(
+            "siri_has_a_name",
+            "sha_s",
+            Some("cc_by_4"),
+            110,
+        ));
         let a_shared_new = make_added_trip("siri_has_a_name", "A1_NEW", 10_000, 180);
         let a_prim_only = make_added_trip("siri_has_a_name", "A3", 30_000, 90);
-        primary.added_by_signature.insert(a_shared_new.signature.clone(), 0);
+        primary
+            .added_by_signature
+            .insert(a_shared_new.signature.clone(), 0);
         primary.added_trips.push(a_shared_new.clone());
-        primary.added_by_signature.insert(a_prim_only.signature.clone(), 1);
+        primary
+            .added_by_signature
+            .insert(a_prim_only.signature.clone(), 1);
         primary.added_trips.push(a_prim_only);
 
         let merged = merge_open_rt_overlays(&tt, &base, &primary, 7).unwrap();
@@ -1766,8 +1788,11 @@ mod tests {
         use serde::de::value::MapDeserializer;
 
         // Prove StopProvenance #[serde(default)] deserializes from empty map.
-        let empty_map: MapDeserializer<'_, std::vec::IntoIter<(&str, &str)>, serde::de::value::Error> =
-            MapDeserializer::new(Vec::<(&str, &str)>::new().into_iter());
+        let empty_map: MapDeserializer<
+            '_,
+            std::vec::IntoIter<(&str, &str)>,
+            serde::de::value::Error,
+        > = MapDeserializer::new(Vec::<(&str, &str)>::new().into_iter());
         let sp = StopProvenance::deserialize(empty_map).unwrap();
         assert!(sp.is_empty());
         assert!(!sp.is_commercial_gated());
@@ -1779,8 +1804,12 @@ mod tests {
         let mut ov = RtOverlay::empty();
         ov.feed_meta.push(fm);
         assert!(!ov.contains_commercial_gated());
-        ov.feed_meta
-            .push(make_feed_meta("openboards", "def", Some("commercial_gated"), 1001));
+        ov.feed_meta.push(make_feed_meta(
+            "openboards",
+            "def",
+            Some("commercial_gated"),
+            1001,
+        ));
         assert!(ov.contains_commercial_gated());
 
         // Also gated via stop_provenance alone (even if feed_meta lacks gated tag).
@@ -2018,8 +2047,17 @@ mod tests {
             },
         );
         let merged_sched = merge_rt_overlays(&tt, &base_sched, &primary_one, 3);
-        assert_eq!(merged_sched.stop_event(tidx, 0).state, RealtimeState::Delayed(60));
-        assert_eq!(merged_sched.stop_event(tidx, 1).state, RealtimeState::Scheduled);
-        assert_eq!(merged_sched.stop_event(tidx, 3).state, RealtimeState::Scheduled);
+        assert_eq!(
+            merged_sched.stop_event(tidx, 0).state,
+            RealtimeState::Delayed(60)
+        );
+        assert_eq!(
+            merged_sched.stop_event(tidx, 1).state,
+            RealtimeState::Scheduled
+        );
+        assert_eq!(
+            merged_sched.stop_event(tidx, 3).state,
+            RealtimeState::Scheduled
+        );
     }
 }

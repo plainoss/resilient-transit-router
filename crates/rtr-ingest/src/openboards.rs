@@ -38,7 +38,9 @@ use reqwest::header::{
 };
 use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{Client, StatusCode};
-use rtr_core::{COMMERCIAL_GATED_TAG, EpochSec, FeedId, GatedPayload, RealtimeState, SchedEpoch, StopId, TripId};
+use rtr_core::{
+    COMMERCIAL_GATED_TAG, EpochSec, FeedId, GatedPayload, RealtimeState, SchedEpoch, StopId, TripId,
+};
 use rtr_timetable::{
     AddedTrip, AddedTripSignature, ClusterIdx, FeedRtMeta, RtOverlay, StopEventRt, StopIdx,
     StopProvenance, StopTime, Timetable, TripIdx, TripRt,
@@ -661,7 +663,9 @@ impl RateState {
     }
 
     fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         self.last_refill = now;
         self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.max_burst);
     }
@@ -1034,8 +1038,8 @@ impl OpenBoardsClient {
         let raw_wire = read_capped_body(resp, self.cfg.max_bytes).await?;
         let json_bytes = maybe_gunzip(&raw_wire, is_gzip_hdr, self.cfg.max_bytes)?;
         let raw_sha256 = HealthCounters::payload_hash(&json_bytes);
-        let response: BoardResponse =
-            serde_json::from_slice(&json_bytes).map_err(|e| OpenBoardsError::Json(e.to_string()))?;
+        let response: BoardResponse = serde_json::from_slice(&json_bytes)
+            .map_err(|e| OpenBoardsError::Json(e.to_string()))?;
 
         if let Ok(mut guard) = self.rate.lock() {
             guard.note_success();
@@ -1226,7 +1230,11 @@ fn parse_retry_after(headers: &HeaderMap) -> Duration {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
                 let delta = dt.timestamp().saturating_sub(now_sec);
-                if delta > 0 { delta as u64 } else { MIN_RETRY_AFTER_SEC }
+                if delta > 0 {
+                    delta as u64
+                } else {
+                    MIN_RETRY_AFTER_SEC
+                }
             } else {
                 MIN_RETRY_AFTER_SEC
             }
@@ -1779,9 +1787,7 @@ pub fn decode_openboards_into_overlay(
             trip_rt.trip_delay_sec = None;
             cancel_rank.insert(tidx, cur_cr.max(ev_rank));
         } else if ev.stop_cancelled {
-            if wins_rank
-                && let Some(slot) = trip_rt.stop_events.get_mut(pos)
-            {
+            if wins_rank && let Some(slot) = trip_rt.stop_events.get_mut(pos) {
                 if slot.state != RealtimeState::Skipped {
                     stats.stop_skips = stats.stop_skips.saturating_add(1);
                 }
@@ -1794,9 +1800,7 @@ pub fn decode_openboards_into_overlay(
                 };
                 best_event_rank.insert(rank_key, ev_rank);
             }
-        } else if wins_rank
-            && let Some(slot) = trip_rt.stop_events.get_mut(pos)
-        {
+        } else if wins_rank && let Some(slot) = trip_rt.stop_events.get_mut(pos) {
             // Keep a stop-level Skipped sticky unless strictly higher-rank REAL supersedes it.
             let prev_is_skipped = slot.state == RealtimeState::Skipped;
             let may_override_skip = !prev_is_skipped
@@ -1896,7 +1900,10 @@ fn resolve_board_stop(
 ) -> Option<(ClusterIdx, Option<StopIdx>)> {
     let is_sub_eva = crosswalk.hub(&ev.eva_number).is_none();
     // 1. Try exact platform IFOPT (preserves tief/surface level), then stopPlace IFOPT.
-    let best_ifopt = ev.platform_ifopt.as_deref().or(ev.stop_place_ifopt.as_deref());
+    let best_ifopt = ev
+        .platform_ifopt
+        .as_deref()
+        .or(ev.stop_place_ifopt.as_deref());
     if let StopResolveOutcome::Resolved { cluster, stop, .. } = resolver.resolve(
         Some(&ev.eva_number),
         best_ifopt,
@@ -1956,11 +1963,9 @@ fn record_extra_trip(
         stats.unmatched_entries = stats.unmatched_entries.saturating_add(1);
         return;
     };
-    let first_dep = SchedEpoch::from_utc(ev.scheduled_start_epoch.unwrap_or(ev.time_schedule_epoch));
-    let line_token = ev
-        .line_name
-        .clone()
-        .unwrap_or_else(|| ev.category.clone());
+    let first_dep =
+        SchedEpoch::from_utc(ev.scheduled_start_epoch.unwrap_or(ev.time_schedule_epoch));
+    let line_token = ev.line_name.clone().unwrap_or_else(|| ev.category.clone());
     let sig = AddedTripSignature {
         service_date: sdate,
         service_class: ev.category.clone(),
@@ -2022,7 +2027,10 @@ fn record_extra_trip(
     stats.extra_trips = stats.extra_trips.saturating_add(1);
 }
 
-fn recompute_trip_state(stop_events: &[StopEventRt], track_overrides: &[(u32, String)]) -> RealtimeState {
+fn recompute_trip_state(
+    stop_events: &[StopEventRt],
+    track_overrides: &[(u32, String)],
+) -> RealtimeState {
     let mut max_pos: Option<i32> = None;
     let mut min_neg: Option<i32> = None;
     let mut any_track = !track_overrides.is_empty();
@@ -2058,12 +2066,14 @@ fn recompute_trip_state(stop_events: &[StopEventRt], track_overrides: &[(u32, St
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use flate2::Compression;
     use flate2::write::GzEncoder;
-    use std::io::Write;
     use rtr_core::{ClusterEpoch, LevelTag, OpenLicense, RouteId, TzId};
-    use rtr_timetable::{LocationKind, RawLine, RawStop, RawTrip, TimetableBuilder, TransferPolicy, TripIdx};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, TimetableBuilder, TransferPolicy, TripIdx,
+    };
+    use std::io::Write;
+    use std::path::Path;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2175,7 +2185,8 @@ mod tests {
             .unwrap();
 
         let d = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
-        let mk_ts = |s: &str| SchedEpoch::from_utc(DateTime::parse_from_rfc3339(s).unwrap().timestamp());
+        let mk_ts =
+            |s: &str| SchedEpoch::from_utc(DateTime::parse_from_rfc3339(s).unwrap().timestamp());
         // Fixture RE60: dep 2026-12-23T20:34:00+01:00 -> 20:40:00+01:00 (+360s)
         let t_re60 = TripId::new("T_RE60").unwrap();
         b.add_trip(RawTrip {
@@ -2188,8 +2199,26 @@ mod tests {
             direction_id: None,
             block_id: None,
             stop_times: vec![
-                (ffm_p8, StopTime { arr: mk_ts("2026-12-23T20:34:00+01:00"), dep: mk_ts("2026-12-23T20:34:00+01:00"), seq: 1, pickup: true, drop_off: false }),
-                (dest, StopTime { arr: mk_ts("2026-12-23T21:15:00+01:00"), dep: mk_ts("2026-12-23T21:15:00+01:00"), seq: 2, pickup: false, drop_off: true }),
+                (
+                    ffm_p8,
+                    StopTime {
+                        arr: mk_ts("2026-12-23T20:34:00+01:00"),
+                        dep: mk_ts("2026-12-23T20:34:00+01:00"),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    dest,
+                    StopTime {
+                        arr: mk_ts("2026-12-23T21:15:00+01:00"),
+                        dep: mk_ts("2026-12-23T21:15:00+01:00"),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
             ],
         });
         // Fixture RB10 (journeyCancelled): dep 2026-12-23T20:53:00+01:00
@@ -2204,8 +2233,26 @@ mod tests {
             direction_id: None,
             block_id: None,
             stop_times: vec![
-                (ffm_p8, StopTime { arr: mk_ts("2026-12-23T20:53:00+01:00"), dep: mk_ts("2026-12-23T20:53:00+01:00"), seq: 1, pickup: true, drop_off: false }),
-                (dest, StopTime { arr: mk_ts("2026-12-23T21:55:00+01:00"), dep: mk_ts("2026-12-23T21:55:00+01:00"), seq: 2, pickup: false, drop_off: true }),
+                (
+                    ffm_p8,
+                    StopTime {
+                        arr: mk_ts("2026-12-23T20:53:00+01:00"),
+                        dep: mk_ts("2026-12-23T20:53:00+01:00"),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    dest,
+                    StopTime {
+                        arr: mk_ts("2026-12-23T21:55:00+01:00"),
+                        dep: mk_ts("2026-12-23T21:55:00+01:00"),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
             ],
         });
         // Fixture RE14 (platform swap 2 -> 3): dep 2026-12-23T20:38:00+01:00
@@ -2220,8 +2267,26 @@ mod tests {
             direction_id: None,
             block_id: None,
             stop_times: vec![
-                (ffm_tief, StopTime { arr: mk_ts("2026-12-23T20:38:00+01:00"), dep: mk_ts("2026-12-23T20:38:00+01:00"), seq: 1, pickup: true, drop_off: false }),
-                (dest, StopTime { arr: mk_ts("2026-12-23T21:30:00+01:00"), dep: mk_ts("2026-12-23T21:30:00+01:00"), seq: 2, pickup: false, drop_off: true }),
+                (
+                    ffm_tief,
+                    StopTime {
+                        arr: mk_ts("2026-12-23T20:38:00+01:00"),
+                        dep: mk_ts("2026-12-23T20:38:00+01:00"),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    dest,
+                    StopTime {
+                        arr: mk_ts("2026-12-23T21:30:00+01:00"),
+                        dep: mk_ts("2026-12-23T21:30:00+01:00"),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
             ],
         });
         let tt = b.build().unwrap();
@@ -2235,9 +2300,7 @@ mod tests {
 
     type MockResponse = (u16, Vec<(&'static str, String)>, Vec<u8>);
 
-    async fn spawn_mock_server(
-        responses: Vec<MockResponse>,
-    ) -> (String, Arc<Mutex<Vec<String>>>) {
+    async fn spawn_mock_server(responses: Vec<MockResponse>) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -2281,8 +2344,10 @@ mod tests {
 
     #[test]
     fn decodes_phase0_fixtures_with_all_neon_guards() {
-        let dep_resp: BoardResponse = serde_json::from_str(&load_fixture("departures_sample.json")).unwrap();
-        let arr_resp: BoardResponse = serde_json::from_str(&load_fixture("arrivals_sample.json")).unwrap();
+        let dep_resp: BoardResponse =
+            serde_json::from_str(&load_fixture("departures_sample.json")).unwrap();
+        let arr_resp: BoardResponse =
+            serde_json::from_str(&load_fixture("arrivals_sample.json")).unwrap();
         assert_eq!(dep_resp.departures.len(), 7);
         assert_eq!(arr_resp.arrivals.len(), 3);
         assert!(!dep_resp.messages.is_empty());
@@ -2344,7 +2409,12 @@ mod tests {
         let res = gated.inner();
         assert!(res.overlay.contains_commercial_gated());
         assert_eq!(
-            res.overlay.feed_meta.first().unwrap().license_tag.as_deref(),
+            res.overlay
+                .feed_meta
+                .first()
+                .unwrap()
+                .license_tag
+                .as_deref(),
             Some(COMMERCIAL_GATED_TAG)
         );
         // Non-unique departureId ("8000105_D_1") must NOT collapse all 7 rows!
@@ -2358,7 +2428,12 @@ mod tests {
         assert_eq!(res.overlay.live_track_at(t_re14, 0), Some("3"));
         // EXTRA ICE 2804 recorded in added_trips
         assert!(res.stats.extra_trips >= 1);
-        assert!(res.overlay.stop_provenance_at(t_re60, 0).unwrap().is_commercial_gated());
+        assert!(
+            res.overlay
+                .stop_provenance_at(t_re60, 0)
+                .unwrap()
+                .is_commercial_gated()
+        );
     }
 
     #[test]
@@ -2396,7 +2471,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RE".into()),
                         journey_number: Some(4681),
-                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RE60".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2413,7 +2490,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RE".into()),
                         journey_number: Some(4681),
-                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RE60".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2437,7 +2516,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RB".into()),
                         journey_number: Some(25032),
-                        line: Some(LineInfo { name: Some("RB10".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RB10".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2457,7 +2538,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RE".into()),
                         journey_number: Some(4759),
-                        line: Some(LineInfo { name: Some("RE14".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RE14".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2502,7 +2585,10 @@ mod tests {
         assert_ne!(inner.overlay.trip_state(t_rb10), RealtimeState::Cancelled);
         assert_eq!(inner.overlay.dep_delay_sec(t_rb10, 0), None);
         // Stop-level cancel marked RE14 stop 0 Skipped (not whole trip Cancelled).
-        assert_eq!(inner.overlay.stop_event(t_re14, 0).state, RealtimeState::Skipped);
+        assert_eq!(
+            inner.overlay.stop_event(t_re14, 0).state,
+            RealtimeState::Skipped
+        );
         assert_ne!(inner.overlay.trip_state(t_re14), RealtimeState::Cancelled);
     }
 
@@ -2511,16 +2597,15 @@ mod tests {
         let mut payload = load_fixture("departures_sample.json");
         // Build a synthetic 50-entry CITY_TRAIN board to verify truncation detection.
         let mut v: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        let template = v
-            .get("departures")
-            .and_then(|d| d.get(0))
-            .cloned()
-            .unwrap();
+        let template = v.get("departures").and_then(|d| d.get(0)).cloned().unwrap();
         let mut deps = Vec::new();
         for i in 0..50 {
             let mut item = template.clone();
             if let Some(obj) = item.as_object_mut() {
-                obj.insert("journeyId".to_string(), serde_json::json!(format!("CITY-{i}")));
+                obj.insert(
+                    "journeyId".to_string(),
+                    serde_json::json!(format!("CITY-{i}")),
+                );
                 if let Some(tr) = obj.get_mut("transport").and_then(|t| t.as_object_mut()) {
                     tr.insert("type".to_string(), serde_json::json!("CITY_TRAIN"));
                 }
@@ -2544,11 +2629,7 @@ mod tests {
                 ],
                 gz_bytes,
             ),
-            (
-                429,
-                vec![("Retry-After", "999".into())],
-                b"{}".to_vec(),
-            ),
+            (429, vec![("Retry-After", "999".into())], b"{}".to_vec()),
             (401, vec![], b"{}".to_vec()),
         ])
         .await;
@@ -2567,21 +2648,36 @@ mod tests {
         // Multi-hub DIRECT must be rejected client-side before hitting the server.
         assert!(matches!(
             client
-                .fetch_departures(&["8000105", "8011160"], BoardConfiguration::Direct, now, TransportGroup::All)
+                .fetch_departures(
+                    &["8000105", "8011160"],
+                    BoardConfiguration::Direct,
+                    now,
+                    TransportGroup::All
+                )
                 .await,
             Err(OpenBoardsError::InvalidConfig(_))
         ));
 
         // 200 gzip response + truncation detection (>= 50 CITY_TRAIN).
         let ok = client
-            .fetch_departures(&["8000105"], BoardConfiguration::Direct, now, TransportGroup::All)
+            .fetch_departures(
+                &["8000105"],
+                BoardConfiguration::Direct,
+                now,
+                TransportGroup::All,
+            )
             .await
             .unwrap();
         assert!(ok.inner().is_truncated());
         assert_eq!(ok.inner().truncated_types, vec!["CITY_TRAIN"]);
 
         // Verify request sent DB headers, boardConfigurations inside stopPlaceOrStation, and timeWindow.{timeStart,timeEnd}.
-        let first_req = recorded.lock().unwrap().first().unwrap().to_ascii_lowercase();
+        let first_req = recorded
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap()
+            .to_ascii_lowercase();
         assert!(first_req.contains("db-api-key: test-key"));
         assert!(first_req.contains("db-client-id: test-client"));
         assert!(first_req.contains("boardconfigurations"));
@@ -2590,38 +2686,56 @@ mod tests {
 
         // 429 clamps Retry-After (999 -> 120s).
         let err_429 = client
-            .fetch_departures(&["8000105"], BoardConfiguration::Direct, now, TransportGroup::All)
+            .fetch_departures(
+                &["8000105"],
+                BoardConfiguration::Direct,
+                now,
+                TransportGroup::All,
+            )
             .await
             .unwrap_err();
-        assert!(matches!(err_429, OpenBoardsError::RateLimited { retry_after } if retry_after == Duration::from_secs(120)));
+        assert!(
+            matches!(err_429, OpenBoardsError::RateLimited { retry_after } if retry_after == Duration::from_secs(120))
+        );
 
         // Reset pause_until so we can immediately test 401 circuit breaker.
         client.rate.lock().unwrap().pause_until = None;
         let err_401 = client
-            .fetch_departures(&["8000105"], BoardConfiguration::Direct, now, TransportGroup::All)
+            .fetch_departures(
+                &["8000105"],
+                BoardConfiguration::Direct,
+                now,
+                TransportGroup::All,
+            )
             .await
             .unwrap_err();
-        assert!(matches!(err_401, OpenBoardsError::Unauthorized { status: 401 }));
+        assert!(matches!(
+            err_401,
+            OpenBoardsError::Unauthorized { status: 401 }
+        ));
 
         // Subsequent call fails fast with CircuitOpen (~15m).
         let err_open = client
-            .fetch_departures(&["8000105"], BoardConfiguration::Direct, now, TransportGroup::All)
+            .fetch_departures(
+                &["8000105"],
+                BoardConfiguration::Direct,
+                now,
+                TransportGroup::All,
+            )
             .await
             .unwrap_err();
-        assert!(matches!(err_open, OpenBoardsError::CircuitOpen { retry_after } if retry_after > Duration::from_secs(800)));
+        assert!(
+            matches!(err_open, OpenBoardsError::CircuitOpen { retry_after } if retry_after > Duration::from_secs(800))
+        );
         assert!(client.metrics_snapshot().circuit_open);
     }
 
     #[tokio::test]
     async fn five_consecutive_5xx_open_circuit_with_backoff() {
-        let responses = (0..5)
-            .map(|_| (503, vec![], b"{}".to_vec()))
-            .collect();
+        let responses = (0..5).map(|_| (503, vec![], b"{}".to_vec())).collect();
         let (base_url, _) = spawn_mock_server(responses).await;
-        let mut cfg = OpenBoardsConfig::new(
-            OpenBoardsApiKey::new("k"),
-            OpenBoardsClientId::new("c"),
-        );
+        let mut cfg =
+            OpenBoardsConfig::new(OpenBoardsApiKey::new("k"), OpenBoardsClientId::new("c"));
         cfg.base_url = base_url;
         cfg.allow_http_loopback = true;
         cfg.max_req_per_min = 55;
@@ -2631,13 +2745,23 @@ mod tests {
         for _ in 0..5 {
             assert!(matches!(
                 client
-                    .fetch_departures(&["8000105"], BoardConfiguration::Direct, now, TransportGroup::All)
+                    .fetch_departures(
+                        &["8000105"],
+                        BoardConfiguration::Direct,
+                        now,
+                        TransportGroup::All
+                    )
                     .await,
                 Err(OpenBoardsError::HttpStatus { status: 503 })
             ));
         }
         let err = client
-            .fetch_departures(&["8000105"], BoardConfiguration::Direct, now, TransportGroup::All)
+            .fetch_departures(
+                &["8000105"],
+                BoardConfiguration::Direct,
+                now,
+                TransportGroup::All,
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2670,7 +2794,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RB".into()),
                         journey_number: Some(25032),
-                        line: Some(LineInfo { name: Some("RB10".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RB10".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2686,7 +2812,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RE".into()),
                         journey_number: Some(4681),
-                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RE60".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2700,7 +2828,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RE".into()),
                         journey_number: Some(4681),
-                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RE60".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2731,7 +2861,10 @@ mod tests {
         let inner = out.inner();
         // SCHEDULE row must NOT emit Some(0) live delay!
         assert_eq!(inner.overlay.dep_delay_sec(t_rb10, 0), None);
-        assert_eq!(inner.overlay.stop_event(t_rb10, 0).state, RealtimeState::NoData);
+        assert_eq!(
+            inner.overlay.stop_event(t_rb10, 0).state,
+            RealtimeState::NoData
+        );
         // REAL (+600s) beat PREVIEW (+120s) even though PREVIEW sorted later.
         assert_eq!(inner.overlay.dep_delay_sec(t_re60, 0), Some(600));
         // Unique matched trips: 2 (t_re60 + t_rb10), NOT 3 events!
@@ -2754,7 +2887,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RE".into()),
                         journey_number: Some(4681),
-                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RE60".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2772,7 +2907,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RE".into()),
                         journey_number: Some(4681),
-                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RE60".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2800,7 +2937,10 @@ mod tests {
             &mut health,
             2,
         );
-        assert_eq!(out_c.inner().overlay.trip_state(t_re60), RealtimeState::Cancelled);
+        assert_eq!(
+            out_c.inner().overlay.trip_state(t_re60),
+            RealtimeState::Cancelled
+        );
         assert_eq!(out_c.inner().stats.trip_cancels, 1);
 
         // Two journey_cancelled events where REAL follows SCHEDULE must STAY Cancelled.
@@ -2819,7 +2959,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RE".into()),
                         journey_number: Some(4681),
-                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RE60".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2837,7 +2979,9 @@ mod tests {
                     transport: Some(TransportInfo {
                         category: Some("RE".into()),
                         journey_number: Some(4681),
-                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        line: Some(LineInfo {
+                            name: Some("RE60".into()),
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2865,7 +3009,10 @@ mod tests {
             &mut health,
             3,
         );
-        assert_eq!(out_bc.inner().overlay.trip_state(t_re60), RealtimeState::Cancelled);
+        assert_eq!(
+            out_bc.inner().overlay.trip_state(t_re60),
+            RealtimeState::Cancelled
+        );
         assert_eq!(out_bc.inner().stats.trip_cancels, 1);
     }
 }

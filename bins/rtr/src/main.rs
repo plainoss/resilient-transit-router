@@ -336,7 +336,11 @@ struct Args {
 
     /// Allow commercial-gated OpenBoards features into ML/WAL/scoring (default OFF).
     #[cfg(feature = "control")]
-    #[arg(long, env = "RTR_OPENBOARDS_ALLOW_ML_FEATURES", default_value_t = false)]
+    #[arg(
+        long,
+        env = "RTR_OPENBOARDS_ALLOW_ML_FEATURES",
+        default_value_t = false
+    )]
     openboards_allow_ml_features: bool,
 
     /// Optional `has-a.name` SIRI-ET feed URL (`cc_by_4`; poller hook staged).
@@ -682,7 +686,8 @@ async fn run(args: Args) -> Result<(), String> {
     #[cfg(feature = "control")]
     let siri_rt_source = match rt_siri_url.as_deref() {
         Some(url) => {
-            let mut siri_cfg = siri_rt::SiriRtConfig::new(url, Duration::from_secs(rt_siri_poll_secs.max(1)));
+            let mut siri_cfg =
+                siri_rt::SiriRtConfig::new(url, Duration::from_secs(rt_siri_poll_secs.max(1)));
             siri_cfg.stations_file = Some(args.openboards_stations_file.clone());
             if let Some(host) = rt_siri_allow_http_host_copy {
                 siri_cfg.allow_insecure_http_hosts.push(host);
@@ -707,9 +712,7 @@ async fn run(args: Args) -> Result<(), String> {
         .world
         .set_rt_openboards_feed_id(state.config.rt_openboards_feed_id.clone());
     #[cfg(feature = "control")]
-    state
-        .world
-        .set_rt_siri_configured(siri_rt_source.is_some());
+    state.world.set_rt_siri_configured(siri_rt_source.is_some());
     #[cfg(not(feature = "control"))]
     state.world.set_rt_siri_configured(false);
 

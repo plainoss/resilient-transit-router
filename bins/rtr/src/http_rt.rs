@@ -774,10 +774,7 @@ mod tests {
         let fs1 = state.world.health().feed_state(&fid).cloned().unwrap();
         // frame.fetched_ts (real wall clock from HttpConditionalFetcher) is used, NOT TestClock.
         assert_ne!(fs1.last_entity_change_ts, EpochSec::new(1_797_930_100));
-        assert_eq!(
-            fs1.last_entity_change_ts,
-            ov1.feed_meta[0].last_fetched_ts
-        );
+        assert_eq!(fs1.last_entity_change_ts, ov1.feed_meta[0].last_fetched_ts);
         {
             let seen = observer.seen.lock().unwrap();
             assert_eq!(seen[0].0, "delfi_rt");

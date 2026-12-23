@@ -382,7 +382,8 @@ impl OpenBoardsRtSource {
         let cancels = stats.trip_cancels.saturating_add(stats.stop_skips);
         let poll_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // Keep payload strictly inside GatedPayload boundary.
-        let gated_overlay = GatedPayload::new_commercial_gated(gated_decoded.inner().overlay.clone());
+        let gated_overlay =
+            GatedPayload::new_commercial_gated(gated_decoded.inner().overlay.clone());
 
         if !state
             .world
@@ -576,9 +577,18 @@ mod tests {
     fn round_robin_batch_wraps_fairly() {
         let evas = vec!["1".into(), "2".into(), "3".into(), "4".into()];
         let mut cur = 0;
-        assert_eq!(next_round_robin_batch(&evas, &mut cur, 3), vec!["1", "2", "3"]);
-        assert_eq!(next_round_robin_batch(&evas, &mut cur, 3), vec!["4", "1", "2"]);
-        assert_eq!(next_round_robin_batch(&evas, &mut cur, 3), vec!["3", "4", "1"]);
+        assert_eq!(
+            next_round_robin_batch(&evas, &mut cur, 3),
+            vec!["1", "2", "3"]
+        );
+        assert_eq!(
+            next_round_robin_batch(&evas, &mut cur, 3),
+            vec!["4", "1", "2"]
+        );
+        assert_eq!(
+            next_round_robin_batch(&evas, &mut cur, 3),
+            vec!["3", "4", "1"]
+        );
     }
 
     #[tokio::test]

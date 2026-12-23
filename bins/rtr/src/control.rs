@@ -1310,7 +1310,8 @@ impl BronzeObserver {
             .map_err(|e| format!("failed to create archive dir: {e}"))?;
         let max_bytes = archive_max_mb.saturating_mul(1024 * 1024);
         let retention_secs = archive_retention_hours.saturating_mul(3600);
-        let (tx, rx) = mpsc::sync_channel::<(OpenLicense, &'static str, Vec<u8>, i64)>(BRONZE_QUEUE_CAP);
+        let (tx, rx) =
+            mpsc::sync_channel::<(OpenLicense, &'static str, Vec<u8>, i64)>(BRONZE_QUEUE_CAP);
         let thread = std::thread::Builder::new()
             .name("rtr-bronze".to_string())
             .spawn(move || {
@@ -7910,11 +7911,7 @@ mod tests {
         // No files may have been written for any rejected feed.
         let bronze_dir = dir.join("bronze");
         assert!(
-            !bronze_dir.exists()
-                || std::fs::read_dir(&bronze_dir)
-                    .unwrap()
-                    .next()
-                    .is_none(),
+            !bronze_dir.exists() || std::fs::read_dir(&bronze_dir).unwrap().next().is_none(),
             "expected empty bronze dir when only disallowed feeds were sent"
         );
 
@@ -8056,7 +8053,10 @@ mod tests {
         let gated_off = select_ml_overlay(&state, &snap.overlay, false);
         assert!(!gated_off.contains_commercial_gated());
         assert_eq!(
-            gated_off.trips.get(&TripIdx(0)).and_then(|t| t.event_at(0).dep_delay_sec),
+            gated_off
+                .trips
+                .get(&TripIdx(0))
+                .and_then(|t| t.event_at(0).dep_delay_sec),
             Some(60)
         );
 
@@ -8064,7 +8064,10 @@ mod tests {
         let gated_on = select_ml_overlay(&state, &snap.overlay, true);
         assert!(gated_on.contains_commercial_gated());
         assert_eq!(
-            gated_on.trips.get(&TripIdx(0)).and_then(|t| t.event_at(0).dep_delay_sec),
+            gated_on
+                .trips
+                .get(&TripIdx(0))
+                .and_then(|t| t.event_at(0).dep_delay_sec),
             Some(900)
         );
 

@@ -333,7 +333,10 @@ pub fn assess(state: &AppState, now: EpochSec) -> Assessment {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::audit::AuditBus;
+    use crate::config::ServeConfig;
+    use crate::forecast::ForecastSnapshot;
+    use crate::state::AppState;
     use rtr_core::{
         Clock, ClusterEpoch, FeedId, LevelTag, OpenLicense, RouteId, SchedEpoch, StopId, TripId,
         TzId,
@@ -343,10 +346,7 @@ mod tests {
         LocationKind, RawLine, RawStop, RawTrip, StopTime, Timetable, TimetableBuilder,
         TransferPolicy,
     };
-    use crate::audit::AuditBus;
-    use crate::config::ServeConfig;
-    use crate::forecast::ForecastSnapshot;
-    use crate::state::AppState;
+    use std::sync::Arc;
 
     fn mini_timetable() -> Arc<Timetable> {
         let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());

@@ -1104,8 +1104,14 @@ mod tests {
         assert_eq!(added0.matched_static, Some(t1));
         assert_eq!(added0.stops.len(), 2);
         assert_eq!(added0.sched_times.len(), 2);
-        assert_eq!(added0.sched_times.first().unwrap().dep, SchedEpoch::from_utc(1_000));
-        assert_eq!(added0.sched_times.get(1).unwrap().arr, SchedEpoch::from_utc(2_120));
+        assert_eq!(
+            added0.sched_times.first().unwrap().dep,
+            SchedEpoch::from_utc(1_000)
+        );
+        assert_eq!(
+            added0.sched_times.get(1).unwrap().arr,
+            SchedEpoch::from_utc(2_120)
+        );
         assert!(ov.contains_trip(t1));
         assert_eq!(ov.dep_delay_sec(t1, 0), Some(120));
         assert_eq!(ov.feed_meta.first().unwrap().unmatched_entities, 1);
@@ -1727,7 +1733,10 @@ mod tests {
         .unwrap();
         let added = ov.added_trips.first().unwrap();
         assert_eq!(added.matched_static, Some(t1));
-        assert_eq!(added.sched_times.get(1).unwrap().arr, SchedEpoch::from_utc(2_000));
+        assert_eq!(
+            added.sched_times.get(1).unwrap().arr,
+            SchedEpoch::from_utc(2_000)
+        );
         assert_eq!(added.sched_times.get(1).unwrap().seq, 2);
     }
 }

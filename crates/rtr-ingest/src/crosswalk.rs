@@ -314,9 +314,8 @@ impl StationCrosswalk {
     /// Parses a hub catalog JSON string (`data/openboards_hubs.json` format).
     #[cfg(any(feature = "http", feature = "openboards", feature = "eu-xml"))]
     pub fn from_hubs_json_str(json: &str) -> Result<Self, IngestError> {
-        let parsed: HubCatalogFile = serde_json::from_str(json).map_err(|e| {
-            IngestError::InvalidCrosswalk(format!("invalid hub catalog JSON: {e}"))
-        })?;
+        let parsed: HubCatalogFile = serde_json::from_str(json)
+            .map_err(|e| IngestError::InvalidCrosswalk(format!("invalid hub catalog JSON: {e}")))?;
         let mut cw = Self::default();
         for mut hub in parsed.hubs {
             if let Some(eva) = normalize_eva_ref(&hub.eva) {
@@ -327,13 +326,9 @@ impl StationCrosswalk {
             if !hub.lat.is_finite() || !hub.lon.is_finite() {
                 continue;
             }
-            hub.ifopt_prefix = hub
-                .ifopt_prefix
-                .as_deref()
-                .and_then(ifopt_station_prefix);
+            hub.ifopt_prefix = hub.ifopt_prefix.as_deref().and_then(ifopt_station_prefix);
             if let Some(ref pref) = hub.ifopt_prefix {
-                cw.eva_by_ifopt_prefix
-                    .insert(pref.clone(), hub.eva.clone());
+                cw.eva_by_ifopt_prefix.insert(pref.clone(), hub.eva.clone());
             }
             cw.hubs_by_eva.insert(hub.eva.clone(), hub);
         }
@@ -417,7 +412,9 @@ impl StationCrosswalk {
             ) else {
                 continue;
             };
-            if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat)
+            if !lat.is_finite()
+                || !lon.is_finite()
+                || !(-90.0..=90.0).contains(&lat)
                 || !(-180.0..=180.0).contains(&lon)
             {
                 continue;
@@ -491,9 +488,7 @@ impl StationCrosswalk {
             extra.ifopt_prefix = Some(pref.clone());
             learned = true;
         }
-        if let std::collections::hash_map::Entry::Vacant(e) =
-            self.eva_by_ifopt_prefix.entry(pref)
-        {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.eva_by_ifopt_prefix.entry(pref) {
             e.insert(norm_eva);
             learned = true;
         }
@@ -703,14 +698,12 @@ impl TieredStopResolver {
         }
 
         // Tier (a3): 3-segment station-level IFOPT prefix (direct or via crosswalk).
-        let prefix_candidate = ifopt
-            .and_then(ifopt_station_prefix)
-            .or_else(|| {
-                norm_eva
-                    .as_deref()
-                    .and_then(|e| crosswalk.station_ifopt_prefix(e))
-                    .map(str::to_string)
-            });
+        let prefix_candidate = ifopt.and_then(ifopt_station_prefix).or_else(|| {
+            norm_eva
+                .as_deref()
+                .and_then(|e| crosswalk.station_ifopt_prefix(e))
+                .map(str::to_string)
+        });
         if let Some(ref pref) = prefix_candidate
             && let Some(&cluster) = self.by_ifopt_prefix.get(pref)
         {
@@ -782,7 +775,9 @@ impl TieredStopResolver {
                             || norm_hint.contains(&entry.norm_name))
                     {
                         1u8
-                    } else if !norm_hint.is_empty() && shares_significant_token(&norm_hint, &entry.norm_name) {
+                    } else if !norm_hint.is_empty()
+                        && shares_significant_token(&norm_hint, &entry.norm_name)
+                    {
                         2u8
                     } else if dist <= TIGHT_GEO_MATCH_M && norm_hint.is_empty() {
                         3u8
@@ -997,7 +992,12 @@ impl TripMatcher {
                         ambiguous = false;
                     }
                     Some(cur) if rank == cur => {
-                        if best_match != Some(TripMatch { trip_idx: tidx, stop_pos: pos }) {
+                        if best_match
+                            != Some(TripMatch {
+                                trip_idx: tidx,
+                                stop_pos: pos,
+                            })
+                        {
                             ambiguous = true;
                         }
                     }
@@ -1015,15 +1015,23 @@ impl TripMatcher {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use rtr_core::{ClusterEpoch, FeedId, LevelTag, OpenLicense, RouteId, SchedEpoch, StopId, TripId, TzId};
-    use rtr_timetable::{LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy};
+    use rtr_core::{
+        ClusterEpoch, FeedId, LevelTag, OpenLicense, RouteId, SchedEpoch, StopId, TripId, TzId,
+    };
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
 
     fn make_test_tt(delfi_ids: bool) -> (Timetable, NaiveDate, TripIdx, TripIdx) {
         let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
         let feed = b
             .add_feed(
                 FeedId::new(if delfi_ids { "delfi" } else { "fv_free" }).unwrap(),
-                if delfi_ids { OpenLicense::CcBySa4 } else { OpenLicense::CcBy4 },
+                if delfi_ids {
+                    OpenLicense::CcBySa4
+                } else {
+                    OpenLicense::CcBy4
+                },
                 None,
                 "ab".repeat(32),
             )
@@ -1032,7 +1040,12 @@ mod tests {
         let ffm = b
             .add_stop(RawStop {
                 feed,
-                id: StopId::new(if delfi_ids { "de:06412:10:15:3" } else { "3mnt" }).unwrap(),
+                id: StopId::new(if delfi_ids {
+                    "de:06412:10:15:3"
+                } else {
+                    "3mnt"
+                })
+                .unwrap(),
                 name: "Frankfurt (Main) Hbf".into(),
                 lat: 50.107149,
                 lon: 8.663785,
@@ -1041,13 +1054,22 @@ mod tests {
                 tz: tz.clone(),
                 level: LevelTag::Surface,
                 platform_code: if delfi_ids { Some("8".into()) } else { None },
-                global_ref: if delfi_ids { Some("8000105".into()) } else { None },
+                global_ref: if delfi_ids {
+                    Some("8000105".into())
+                } else {
+                    None
+                },
             })
             .unwrap();
         let mannheim = b
             .add_stop(RawStop {
                 feed,
-                id: StopId::new(if delfi_ids { "de:08222:2417:1:2" } else { "2ok" }).unwrap(),
+                id: StopId::new(if delfi_ids {
+                    "de:08222:2417:1:2"
+                } else {
+                    "2ok"
+                })
+                .unwrap(),
                 name: "Mannheim Hbf".into(),
                 lat: 49.479354,
                 lon: 8.468921,
@@ -1056,7 +1078,11 @@ mod tests {
                 tz: tz.clone(),
                 level: LevelTag::Surface,
                 platform_code: if delfi_ids { Some("2".into()) } else { None },
-                global_ref: if delfi_ids { Some("5400019".into()) } else { None },
+                global_ref: if delfi_ids {
+                    Some("5400019".into())
+                } else {
+                    None
+                },
             })
             .unwrap();
 
@@ -1233,7 +1259,10 @@ mod tests {
         .unwrap();
         assert!(cw.hub("8000105").is_none());
         assert!(cw.station_coords("8000105").is_some());
-        assert!(cw.station_coords("8011160").is_none(), "must never join on uic");
+        assert!(
+            cw.station_coords("8011160").is_none(),
+            "must never join on uic"
+        );
 
         let res = TieredStopResolver::build(&tt, &cw);
         let resolved = res.resolve(Some("8000105"), None, Some("Frankfurt(Main)Hbf"), None, &cw);
@@ -1285,8 +1314,7 @@ mod tests {
     #[cfg(any(feature = "http", feature = "openboards", feature = "eu-xml"))]
     #[test]
     fn loads_hub_catalog_and_learns_missing_ifopt_prefixes() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/openboards_hubs.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json");
         let mut cw = StationCrosswalk::load_hubs_json_file(&path).unwrap();
         assert_eq!(cw.hub_count(), 63);
         assert_eq!(cw.tier_hubs(1).len(), 25);

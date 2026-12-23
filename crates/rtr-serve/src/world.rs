@@ -350,11 +350,7 @@ fn record_feed_preserving_change_ts(
     }
 }
 
-fn copy_lane_feeds(
-    target: &mut HealthCounters,
-    source: &HealthCounters,
-    excluded: &HashSet<&str>,
-) {
+fn copy_lane_feeds(target: &mut HealthCounters, source: &HealthCounters, excluded: &HashSet<&str>) {
     let snap = source.snapshot(EpochSec::new(0));
     for fh in snap.feeds {
         if excluded.contains(fh.feed_id.as_str()) {
@@ -1255,7 +1251,8 @@ impl World {
         let siri_fid = self.rt_siri_feed_id();
         let ob_fid = self.rt_openboards_feed_id();
         let mut excluded: HashSet<&str> = HashSet::new();
-        if lanes.siri_seen_in_own_lane && lanes.siri.is_none()
+        if lanes.siri_seen_in_own_lane
+            && lanes.siri.is_none()
             && let Some(ref sid) = siri_fid
         {
             excluded.insert(sid.as_str());
@@ -1299,9 +1296,7 @@ impl World {
         if let Some(ref gated) = lanes.gated {
             copy_lane_feeds(&mut merged, gated, &empty_excl);
         }
-        if multi_lane
-            && let Some(tt) = tt_opt
-        {
+        if multi_lane && let Some(tt) = tt_opt {
             let max_fetched = merged
                 .snapshot(EpochSec::new(0))
                 .feeds
@@ -1460,11 +1455,12 @@ impl World {
             .commercial_gated_active
             .store(commercial_gated_active, Ordering::Release);
 
-        let cancelled = if siri.is_none() && !commercial_gated_active && mode != RtMergeMode::PrimaryOnly {
-            single_feed_fresh_cancelled.unwrap_or_else(|| served.count_cancelled())
-        } else {
-            served.count_cancelled()
-        };
+        let cancelled =
+            if siri.is_none() && !commercial_gated_active && mode != RtMergeMode::PrimaryOnly {
+                single_feed_fresh_cancelled.unwrap_or_else(|| served.count_cancelled())
+            } else {
+                served.count_cancelled()
+            };
 
         let (extra_routes, route_max_pos_delay, route_max_neg_delay) =
             if let Some(tt) = tt_opt.as_deref() {
@@ -1626,8 +1622,8 @@ impl World {
         if !inner.contains_commercial_gated() {
             if inner.feed_meta.is_empty() {
                 let fid_raw = self.rt_openboards_feed_id();
-                if let Ok(feed_id) = FeedId::new(&fid_raw)
-                    .or_else(|_| FeedId::new(DEFAULT_RT_OPENBOARDS_FEED_ID))
+                if let Ok(feed_id) =
+                    FeedId::new(&fid_raw).or_else(|_| FeedId::new(DEFAULT_RT_OPENBOARDS_FEED_ID))
                 {
                     inner.feed_meta.push(FeedRtMeta {
                         feed_id,
@@ -1931,7 +1927,10 @@ mod tests {
             },
         );
         retain_and_backfill_rt(&mut hist, &mut ov1, EpochSec::new(1000));
-        assert_eq!(ov1.trips.get(&tidx).unwrap().state, RealtimeState::Cancelled);
+        assert_eq!(
+            ov1.trips.get(&tidx).unwrap().state,
+            RealtimeState::Cancelled
+        );
 
         // t=1060: fresher explicit reinstatement overwrites history and overlay
         let mut ov2 = RtOverlay::empty();
@@ -1946,8 +1945,14 @@ mod tests {
             },
         );
         retain_and_backfill_rt(&mut hist, &mut ov2, EpochSec::new(1060));
-        assert_eq!(hist.get(&tidx).unwrap().1.state, RealtimeState::Delayed(120));
-        assert_eq!(ov2.trips.get(&tidx).unwrap().state, RealtimeState::Delayed(120));
+        assert_eq!(
+            hist.get(&tidx).unwrap().1.state,
+            RealtimeState::Delayed(120)
+        );
+        assert_eq!(
+            ov2.trips.get(&tidx).unwrap().state,
+            RealtimeState::Delayed(120)
+        );
         assert_eq!(ov2.trips.get(&tidx).unwrap().trip_delay_sec, Some(120));
 
         // t=1030 (stale cancel arriving late): must NOT resurrect cancel in history OR overlay
@@ -1963,8 +1968,14 @@ mod tests {
             },
         );
         retain_and_backfill_rt(&mut hist, &mut ov3, EpochSec::new(1070));
-        assert_eq!(hist.get(&tidx).unwrap().1.state, RealtimeState::Delayed(120));
-        assert_eq!(ov3.trips.get(&tidx).unwrap().state, RealtimeState::Delayed(120));
+        assert_eq!(
+            hist.get(&tidx).unwrap().1.state,
+            RealtimeState::Delayed(120)
+        );
+        assert_eq!(
+            ov3.trips.get(&tidx).unwrap().state,
+            RealtimeState::Delayed(120)
+        );
 
         // t=1070+TTL+1: expired entry is pruned from history
         let mut ov4 = RtOverlay::empty();

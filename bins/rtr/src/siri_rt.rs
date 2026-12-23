@@ -132,7 +132,9 @@ impl SiriRtSource {
 
         let mut fetcher = HttpConditionalFetcher::new(http_cfg).map_err(|e| e.to_string())?;
         if let Some(etag_path) = cfg.etag_file {
-            fetcher = fetcher.with_state_path(etag_path).map_err(|e| e.to_string())?;
+            fetcher = fetcher
+                .with_state_path(etag_path)
+                .map_err(|e| e.to_string())?;
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -311,8 +313,8 @@ fn handle_siri_connectivity_degrade(state: &AppState) {
     state.world.set_siri_degraded(true);
     let last_ok = state.world.rt_sources_snapshot().siri_last_success_ts;
     let now = state.now().get();
-    let stale = last_ok <= 0
-        || now.saturating_sub(last_ok) > state.config.rt_freeze_threshold_sec.max(1);
+    let stale =
+        last_ok <= 0 || now.saturating_sub(last_ok) > state.config.rt_freeze_threshold_sec.max(1);
     if stale {
         tracing::warn!(
             last_success_ts = last_ok,
@@ -340,11 +342,10 @@ pub async fn refresh_siri_once(
     let st = Arc::clone(state);
     let src = Arc::clone(source);
     let obs = observer.cloned();
-    let result =
-        tokio::task::spawn_blocking(move || src.poll_once_blocking(&st, obs.as_deref()))
-            .await
-            .map_err(|e| format!("siri task failed: {e}"))
-            .and_then(|r| r);
+    let result = tokio::task::spawn_blocking(move || src.poll_once_blocking(&st, obs.as_deref()))
+        .await
+        .map_err(|e| format!("siri task failed: {e}"))
+        .and_then(|r| r);
     match &result {
         Ok(Some(o)) => {
             state.audit.emit(AuditEvent::RefreshApplied {
@@ -395,9 +396,7 @@ pub async fn run_siri_refresh_loop(
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use rtr_core::{
-        Clock, ClusterEpoch, LevelTag, RouteId, SchedEpoch, StopId, TripId, TzId,
-    };
+    use rtr_core::{Clock, ClusterEpoch, LevelTag, RouteId, SchedEpoch, StopId, TripId, TzId};
     use rtr_serve::{AuditBus, ServeConfig};
     use rtr_timetable::{
         LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
@@ -541,7 +540,10 @@ mod tests {
             Duration::from_secs(60),
         ))
         .unwrap_err();
-        assert!(err.contains("insecure") || err.contains("HTTP"), "got: {err}");
+        assert!(
+            err.contains("insecure") || err.contains("HTTP"),
+            "got: {err}"
+        );
 
         let mut cfg = SiriRtConfig::new("http://siri.example.org/et.xml", Duration::from_secs(60));
         cfg.allow_insecure_http_hosts = vec!["siri.example.org".to_string()];

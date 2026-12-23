@@ -243,7 +243,10 @@ pub fn decode_siri_et_into_overlay(
         let train_num = journey.line_ref.as_deref().and_then(normalize_train_number);
         let synthesized_line = match (&norm_cat, &train_num) {
             (c, Some(n)) if !c.is_empty() => Some(format!("{c} {n}")),
-            _ => journey.published_line_name.clone().or_else(|| journey.line_ref.clone()),
+            _ => journey
+                .published_line_name
+                .clone()
+                .or_else(|| journey.line_ref.clone()),
         };
 
         // Pass 1: pre-resolve every call's stop reference so foreign calls are
@@ -355,7 +358,8 @@ pub fn decode_siri_et_into_overlay(
         }
         trip_rt.update_ts = Some(trip_obs_ts);
 
-        let mut prov_updates: Vec<(usize, StopProvenance)> = Vec::with_capacity(matched_calls.len());
+        let mut prov_updates: Vec<(usize, StopProvenance)> =
+            Vec::with_capacity(matched_calls.len());
 
         for (pos, call, _cluster) in matched_calls {
             stats.matched_calls = stats.matched_calls.saturating_add(1);
@@ -384,9 +388,8 @@ pub fn decode_siri_et_into_overlay(
             if call.cancelled {
                 stats.cancelled_calls = stats.cancelled_calls.saturating_add(1);
             } else if call.no_boarding && call.no_alighting {
-                stats.both_no_boarding_alighting_skipped = stats
-                    .both_no_boarding_alighting_skipped
-                    .saturating_add(1);
+                stats.both_no_boarding_alighting_skipped =
+                    stats.both_no_boarding_alighting_skipped.saturating_add(1);
             }
 
             // CRITICAL #10 finding #5:
@@ -588,11 +591,7 @@ fn find_stop_pos_on_trip(
             continue;
         }
         let diff = match (call.aimed_departure_sec, call.aimed_arrival_sec) {
-            (Some(d), Some(a)) => st
-                .dep
-                .get()
-                .abs_diff(d)
-                .min(st.arr.get().abs_diff(a)),
+            (Some(d), Some(a)) => st.dep.get().abs_diff(d).min(st.arr.get().abs_diff(a)),
             (Some(d), None) => st.dep.get().abs_diff(d),
             (None, Some(a)) => st.arr.get().abs_diff(a),
             (None, None) => continue,
@@ -607,7 +606,10 @@ fn find_stop_pos_on_trip(
     best.map(|(_, pos)| pos)
 }
 
-fn recompute_trip_state(events: &[StopEventRt], track_overrides: &[(u32, String)]) -> RealtimeState {
+fn recompute_trip_state(
+    events: &[StopEventRt],
+    track_overrides: &[(u32, String)],
+) -> RealtimeState {
     let mut saw_any = false;
     let mut saw_non_skipped = false;
     let mut all_skipped = !events.is_empty();
@@ -710,7 +712,11 @@ fn compute_canonical_sha256(journeys: &[SiriVehicleJourney]) -> String {
         hash_opt_str(&mut hasher, b"C", j.product_category.as_deref());
         hash_opt_str(&mut hasher, b"L", j.line_ref.as_deref());
         hash_opt_str(&mut hasher, b"P", j.published_line_name.as_deref());
-        hasher.update(if j.is_complete_stop_sequence { b"1" } else { b"0" });
+        hasher.update(if j.is_complete_stop_sequence {
+            b"1"
+        } else {
+            b"0"
+        });
 
         let mut call_indices: Vec<usize> = (0..j.calls.len()).collect();
         call_indices.sort_by(|&a, &b| {
@@ -1000,7 +1006,9 @@ fn parse_siri_et_xml(xml_bytes: &[u8]) -> Result<ParsedSiriEt, IngestError> {
 
 fn append_bounded(buf: &mut String, piece: &str) -> Result<(), IngestError> {
     if buf.len().saturating_add(piece.len()) > MAX_LEAF_TEXT_BYTES {
-        return Err(xml_err("SIRI-ET XML leaf element exceeded maximum text length"));
+        return Err(xml_err(
+            "SIRI-ET XML leaf element exceeded maximum text length",
+        ));
     }
     buf.push_str(piece);
     Ok(())
@@ -1152,10 +1160,10 @@ fn parse_data_frame_date(val: &str) -> Option<NaiveDate> {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use rtr_core::{
-        ClusterEpoch, LevelTag, RouteId, SchedEpoch, StopId, TripId, TzId,
+    use rtr_core::{ClusterEpoch, LevelTag, RouteId, SchedEpoch, StopId, TripId, TzId};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
     };
-    use rtr_timetable::{LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy};
 
     const SAMPLE_XML: &str = include_str!("../tests/fixtures/siri/has_a_name_sample.xml");
 
@@ -1164,7 +1172,9 @@ mod tests {
         SchedEpoch::from_utc(dt.timestamp())
     }
 
-    fn build_fixture_timetable(with_static_platforms: bool) -> (Timetable, StationCrosswalk, TieredStopResolver, TripMatcher) {
+    fn build_fixture_timetable(
+        with_static_platforms: bool,
+    ) -> (Timetable, StationCrosswalk, TieredStopResolver, TripMatcher) {
         let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
         let feed = b
             .add_feed(
@@ -1175,47 +1185,160 @@ mod tests {
             )
             .unwrap();
         let tz = TzId::new("Europe/Berlin").unwrap();
-        let mut add = |id: &str, name: &str, lat: f64, lon: f64, plat: Option<&str>, gref: Option<&str>| {
-            b.add_stop(RawStop {
-                feed,
-                id: StopId::new(id).unwrap(),
-                name: name.into(),
-                lat,
-                lon,
-                kind: LocationKind::Platform,
-                parent_id: None,
-                tz: tz.clone(),
-                level: LevelTag::Surface,
-                platform_code: if with_static_platforms {
-                    plat.map(str::to_string)
-                } else {
-                    None
-                },
-                global_ref: gref.map(str::to_string),
-            })
-            .unwrap()
-        };
+        let mut add =
+            |id: &str, name: &str, lat: f64, lon: f64, plat: Option<&str>, gref: Option<&str>| {
+                b.add_stop(RawStop {
+                    feed,
+                    id: StopId::new(id).unwrap(),
+                    name: name.into(),
+                    lat,
+                    lon,
+                    kind: LocationKind::Platform,
+                    parent_id: None,
+                    tz: tz.clone(),
+                    level: LevelTag::Surface,
+                    platform_code: if with_static_platforms {
+                        plat.map(str::to_string)
+                    } else {
+                        None
+                    },
+                    global_ref: gref.map(str::to_string),
+                })
+                .unwrap()
+            };
 
         // Stops covering every DE journey + the 12-digit EVA stops in has_a_name_sample.xml.
-        let leipzig = add("de:14713:8010205", "Leipzig Hbf", 51.3455, 12.3821, Some("14"), Some("8010205"));
-        let halle = add("de:15002:8010159", "Halle (Saale) Hbf", 51.4775, 11.9870, Some("8"), None);
+        let leipzig = add(
+            "de:14713:8010205",
+            "Leipzig Hbf",
+            51.3455,
+            12.3821,
+            Some("14"),
+            Some("8010205"),
+        );
+        let halle = add(
+            "de:15002:8010159",
+            "Halle (Saale) Hbf",
+            51.4775,
+            11.9870,
+            Some("8"),
+            None,
+        );
         let rosenheim = add("de:09163:9", "Rosenheim", 47.8505, 12.1190, Some("2"), None);
         let ulm = add("de:08421:1008", "Ulm Hbf", 48.3994, 9.9822, Some("1"), None);
-        let stuttgart = add("de:08111:6115", "Stuttgart Hbf", 48.7840, 9.1816, Some("9"), None);
-        let mannheim = add("de:08222:2417", "Mannheim Hbf", 49.4793, 8.4689, Some("2"), None);
-        let frankfurt = add("de:06412:10", "Frankfurt (Main) Hbf", 50.1071, 8.6638, Some("9"), None);
-        let bln_ost = add("de:11000:900058101", "Berlin Ostbahnhof", 52.5109, 13.4345, Some("7"), None);
-        let bln_hbf = add("de:11000:900003201", "Berlin Hbf", 52.5256, 13.3695, Some("6"), None);
-        let bln_spandau = add("de:11000:900029101", "Berlin-Spandau", 52.5348, 13.1975, Some("4"), None);
+        let stuttgart = add(
+            "de:08111:6115",
+            "Stuttgart Hbf",
+            48.7840,
+            9.1816,
+            Some("9"),
+            None,
+        );
+        let mannheim = add(
+            "de:08222:2417",
+            "Mannheim Hbf",
+            49.4793,
+            8.4689,
+            Some("2"),
+            None,
+        );
+        let frankfurt = add(
+            "de:06412:10",
+            "Frankfurt (Main) Hbf",
+            50.1071,
+            8.6638,
+            Some("9"),
+            None,
+        );
+        let bln_ost = add(
+            "de:11000:900058101",
+            "Berlin Ostbahnhof",
+            52.5109,
+            13.4345,
+            Some("7"),
+            None,
+        );
+        let bln_hbf = add(
+            "de:11000:900003201",
+            "Berlin Hbf",
+            52.5256,
+            13.3695,
+            Some("6"),
+            None,
+        );
+        let bln_spandau = add(
+            "de:11000:900029101",
+            "Berlin-Spandau",
+            52.5348,
+            13.1975,
+            Some("4"),
+            None,
+        );
         // Intentional mismatch platform "5" vs live "6D-F" when with_static_platforms = true!
-        let hh_hbf = add("de:02000:10950", "Hamburg Hbf", 53.5527, 10.0067, Some("5"), None);
-        let hh_dammtor = add("de:02000:8002548", "Hamburg Dammtor", 53.5608, 9.9896, Some("3"), None);
-        let hh_altona = add("de:02000:8002553", "Hamburg-Altona", 53.5520, 9.9350, Some("7"), None);
-        let munich_hbf = add("de:09162:100", "München Hbf", 48.1402, 11.5583, Some("11"), None);
-        let cz_decin = add("cz:5400019", "Decin hl.n.", 50.7740, 14.2010, None, Some("5400019"));
-        let cz_usti = add("cz:5400003", "Usti nad Labem", 50.6590, 14.0410, None, Some("5400003"));
-        let bad_schandau = add("de:14628:3620", "Bad Schandau", 50.9188, 14.1394, Some("2"), None);
-        let dresden = add("de:14612:28", "Dresden Hbf", 51.0405, 13.7320, Some("12"), None);
+        let hh_hbf = add(
+            "de:02000:10950",
+            "Hamburg Hbf",
+            53.5527,
+            10.0067,
+            Some("5"),
+            None,
+        );
+        let hh_dammtor = add(
+            "de:02000:8002548",
+            "Hamburg Dammtor",
+            53.5608,
+            9.9896,
+            Some("3"),
+            None,
+        );
+        let hh_altona = add(
+            "de:02000:8002553",
+            "Hamburg-Altona",
+            53.5520,
+            9.9350,
+            Some("7"),
+            None,
+        );
+        let munich_hbf = add(
+            "de:09162:100",
+            "München Hbf",
+            48.1402,
+            11.5583,
+            Some("11"),
+            None,
+        );
+        let cz_decin = add(
+            "cz:5400019",
+            "Decin hl.n.",
+            50.7740,
+            14.2010,
+            None,
+            Some("5400019"),
+        );
+        let cz_usti = add(
+            "cz:5400003",
+            "Usti nad Labem",
+            50.6590,
+            14.0410,
+            None,
+            Some("5400003"),
+        );
+        let bad_schandau = add(
+            "de:14628:3620",
+            "Bad Schandau",
+            50.9188,
+            14.1394,
+            Some("2"),
+            None,
+        );
+        let dresden = add(
+            "de:14612:28",
+            "Dresden Hbf",
+            51.0405,
+            13.7320,
+            Some("12"),
+            None,
+        );
 
         let mut add_line = |id: &str, name: &str, cls: &str| {
             b.add_line(RawLine {
@@ -1262,8 +1385,14 @@ mod tests {
             direction_id: None,
             block_id: None,
             stop_times: vec![
-                (halle, st("2026-12-22T20:24:00+00:00", "2026-12-22T20:24:00+00:00", 1)),
-                (leipzig, st("2026-12-22T21:32:00+00:00", "2026-12-22T21:32:00+00:00", 4)),
+                (
+                    halle,
+                    st("2026-12-22T20:24:00+00:00", "2026-12-22T20:24:00+00:00", 1),
+                ),
+                (
+                    leipzig,
+                    st("2026-12-22T21:32:00+00:00", "2026-12-22T21:32:00+00:00", 4),
+                ),
             ],
         });
 
@@ -1278,10 +1407,22 @@ mod tests {
             direction_id: None,
             block_id: None,
             stop_times: vec![
-                (ulm, st("2026-12-22T20:58:00+00:00", "2026-12-22T21:01:00+00:00", 1)),
-                (stuttgart, st("2026-12-22T21:43:00+00:00", "2026-12-22T21:49:00+00:00", 2)),
-                (mannheim, st("2026-12-22T22:26:00+00:00", "2026-12-22T22:29:00+00:00", 3)),
-                (frankfurt, st("2026-12-22T23:09:00+00:00", "2026-12-22T23:09:00+00:00", 4)),
+                (
+                    ulm,
+                    st("2026-12-22T20:58:00+00:00", "2026-12-22T21:01:00+00:00", 1),
+                ),
+                (
+                    stuttgart,
+                    st("2026-12-22T21:43:00+00:00", "2026-12-22T21:49:00+00:00", 2),
+                ),
+                (
+                    mannheim,
+                    st("2026-12-22T22:26:00+00:00", "2026-12-22T22:29:00+00:00", 3),
+                ),
+                (
+                    frankfurt,
+                    st("2026-12-22T23:09:00+00:00", "2026-12-22T23:09:00+00:00", 4),
+                ),
             ],
         });
 
@@ -1296,8 +1437,14 @@ mod tests {
             direction_id: None,
             block_id: None,
             stop_times: vec![
-                (ulm, st("2026-12-22T20:10:00+00:00", "2026-12-22T20:12:00+00:00", 1)),
-                (stuttgart, st("2026-12-22T21:02:00+00:00", "2026-12-22T21:02:00+00:00", 2)),
+                (
+                    ulm,
+                    st("2026-12-22T20:10:00+00:00", "2026-12-22T20:12:00+00:00", 1),
+                ),
+                (
+                    stuttgart,
+                    st("2026-12-22T21:02:00+00:00", "2026-12-22T21:02:00+00:00", 2),
+                ),
             ],
         });
 
@@ -1312,12 +1459,30 @@ mod tests {
             direction_id: None,
             block_id: None,
             stop_times: vec![
-                (bln_ost, st("2026-12-23T05:26:00+00:00", "2026-12-23T05:26:00+00:00", 1)),
-                (bln_hbf, st("2026-12-23T05:31:00+00:00", "2026-12-23T05:37:00+00:00", 2)),
-                (bln_spandau, st("2026-12-23T05:45:00+00:00", "2026-12-23T05:46:00+00:00", 3)),
-                (hh_hbf, st("2026-12-23T07:24:00+00:00", "2026-12-23T07:28:00+00:00", 4)),
-                (hh_dammtor, st("2026-12-23T07:31:00+00:00", "2026-12-23T07:33:00+00:00", 5)),
-                (hh_altona, st("2026-12-23T07:40:00+00:00", "2026-12-23T07:40:00+00:00", 6)),
+                (
+                    bln_ost,
+                    st("2026-12-23T05:26:00+00:00", "2026-12-23T05:26:00+00:00", 1),
+                ),
+                (
+                    bln_hbf,
+                    st("2026-12-23T05:31:00+00:00", "2026-12-23T05:37:00+00:00", 2),
+                ),
+                (
+                    bln_spandau,
+                    st("2026-12-23T05:45:00+00:00", "2026-12-23T05:46:00+00:00", 3),
+                ),
+                (
+                    hh_hbf,
+                    st("2026-12-23T07:24:00+00:00", "2026-12-23T07:28:00+00:00", 4),
+                ),
+                (
+                    hh_dammtor,
+                    st("2026-12-23T07:31:00+00:00", "2026-12-23T07:33:00+00:00", 5),
+                ),
+                (
+                    hh_altona,
+                    st("2026-12-23T07:40:00+00:00", "2026-12-23T07:40:00+00:00", 6),
+                ),
             ],
         });
 
@@ -1332,8 +1497,14 @@ mod tests {
             direction_id: None,
             block_id: None,
             stop_times: vec![
-                (rosenheim, st("2026-12-23T10:50:00+00:00", "2026-12-23T10:52:00+00:00", 1)),
-                (munich_hbf, st("2026-12-23T11:32:00+00:00", "2026-12-23T11:32:00+00:00", 2)),
+                (
+                    rosenheim,
+                    st("2026-12-23T10:50:00+00:00", "2026-12-23T10:52:00+00:00", 1),
+                ),
+                (
+                    munich_hbf,
+                    st("2026-12-23T11:32:00+00:00", "2026-12-23T11:32:00+00:00", 2),
+                ),
             ],
         });
 
@@ -1348,10 +1519,22 @@ mod tests {
             direction_id: None,
             block_id: None,
             stop_times: vec![
-                (cz_decin, st("2026-12-22T21:14:00+00:00", "2026-12-22T21:16:00+00:00", 1)),
-                (cz_usti, st("2026-12-22T21:32:00+00:00", "2026-12-22T21:37:00+00:00", 2)),
-                (bad_schandau, st("2026-12-22T21:53:00+00:00", "2026-12-22T21:55:00+00:00", 3)),
-                (dresden, st("2026-12-22T22:20:00+00:00", "2026-12-22T22:20:00+00:00", 4)),
+                (
+                    cz_decin,
+                    st("2026-12-22T21:14:00+00:00", "2026-12-22T21:16:00+00:00", 1),
+                ),
+                (
+                    cz_usti,
+                    st("2026-12-22T21:32:00+00:00", "2026-12-22T21:37:00+00:00", 2),
+                ),
+                (
+                    bad_schandau,
+                    st("2026-12-22T21:53:00+00:00", "2026-12-22T21:55:00+00:00", 3),
+                ),
+                (
+                    dresden,
+                    st("2026-12-22T22:20:00+00:00", "2026-12-22T22:20:00+00:00", 4),
+                ),
             ],
         });
 
@@ -1386,7 +1569,10 @@ mod tests {
         assert_eq!(payload.license(), OpenLicense::CcBy4);
         let res = payload.inner();
         let expected_resp_ts = iso("2026-12-23T19:33:12.371637+00:00").get();
-        assert_eq!(res.response_timestamp, Some(EpochSec::new(expected_resp_ts)));
+        assert_eq!(
+            res.response_timestamp,
+            Some(EpochSec::new(expected_resp_ts))
+        );
         assert_eq!(res.overlay.generation, 7);
         assert_eq!(res.overlay.feed_meta.len(), 1);
         assert_eq!(
@@ -1574,17 +1760,29 @@ mod tests {
 
         let d22 = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
         let t_ic2169 = tt.trip_idx(&TripId::new("T_IC2169").unwrap(), d22).unwrap();
-        assert_eq!(res.overlay.trips.get(&t_ic2169).unwrap().stop_events[1].state, RealtimeState::Skipped);
-        assert_ne!(res.overlay.trips.get(&t_ic2169).unwrap().state, RealtimeState::Cancelled);
+        assert_eq!(
+            res.overlay.trips.get(&t_ic2169).unwrap().stop_events[1].state,
+            RealtimeState::Skipped
+        );
+        assert_ne!(
+            res.overlay.trips.get(&t_ic2169).unwrap().state,
+            RealtimeState::Cancelled
+        );
         assert_eq!(res.stats.both_no_boarding_alighting_skipped, 1);
 
         let t_ic2248 = tt.trip_idx(&TripId::new("T_IC2248").unwrap(), d22).unwrap();
-        assert_eq!(res.overlay.trips.get(&t_ic2248).unwrap().state, RealtimeState::Cancelled);
+        assert_eq!(
+            res.overlay.trips.get(&t_ic2248).unwrap().state,
+            RealtimeState::Cancelled
+        );
         assert_eq!(res.stats.cancelled_trips, 1);
 
         // -31m early delay (< -900s) is clamped/dropped to None.
         let t_ice990 = tt.trip_idx(&TripId::new("T_ICE990").unwrap(), d22).unwrap();
-        assert_eq!(res.overlay.trips.get(&t_ice990).unwrap().stop_events[0].dep_delay_sec, None);
+        assert_eq!(
+            res.overlay.trips.get(&t_ice990).unwrap().stop_events[0].dep_delay_sec,
+            None
+        );
         assert_eq!(res.stats.early_clamped_delays, 1);
     }
 
@@ -1901,7 +2099,9 @@ mod tests {
         .unwrap()
         .into_inner();
 
-        let t_a = tt.trip_idx(&TripId::new("T_ICE500_A").unwrap(), d22).unwrap();
+        let t_a = tt
+            .trip_idx(&TripId::new("T_ICE500_A").unwrap(), d22)
+            .unwrap();
         let tr = res.overlay.trips.get(&t_a).unwrap();
         assert_eq!(tr.stop_events[0].dep_delay_sec, Some(300));
         assert_eq!(tr.stop_events[1].arr_delay_sec, Some(420));
