@@ -19,6 +19,8 @@ import {
   addDaysISO,
   canceledTimeFlags,
   compareItinerariesByTime,
+  computeTimeRangeLabel,
+  computeTimelineTicks,
   computeWindowRanking,
   connectionOkColor,
   currentLocalMin,
@@ -28,6 +30,7 @@ import {
   fmtDur,
   fmtShortTime,
   fmtTime,
+  isItineraryPast,
   itinEffArr,
   itinEffDep,
   itinEffDur,
@@ -35,6 +38,7 @@ import {
   legDbDepDelay,
   legEstArrDelay,
   legEstDepDelay,
+  matchesStationFilter,
   okToneClass,
   pct,
   pruneSlowerConnections,
@@ -50,8 +54,18 @@ const routeApi = getRouteApi('/_planner');
 export function PlannerPage() {
   const search = routeApi.useSearch();
   const navigate = useNavigate({ from: '/' });
-  const { routeData, loading, error, syncSearchAndFetch, loadLater, loadEarlier, laterExhausted, dataKey } =
-    useRouteData();
+  const {
+    routeData,
+    loading,
+    error,
+    hubWalks,
+    clearAllHubWalks,
+    syncSearchAndFetch,
+    loadLater,
+    loadEarlier,
+    laterExhausted,
+    dataKey,
+  } = useRouteData();
   const [pagerBusy, setPagerBusy] = useState<'earlier' | 'later' | null>(null);
   const [pagerError, setPagerError] = useState<{ dir: 'earlier' | 'later'; msg: string } | null>(null);
   const compact = useCompactView(720);
@@ -123,6 +137,17 @@ export function PlannerPage() {
   const activeDataDate = routeData?.date || search.date || todayISO;
   const isDataToday = activeDataDate === todayISO;
   const isDataPastDate = activeDataDate < todayISO;
+  const isDataFutureDate = activeDataDate > todayISO;
+  const isTruncated = Boolean(routeData?.truncated);
+  const hubWalkEntries = Object.entries(hubWalks);
+  // Detect when currently loaded rows belong to a different corridor or date than the URL (e.g. during Swap)
+  const isStaleCorridor = Boolean(
+    loading &&
+      routeData &&
+      ((search.from && routeData.origin_name && !matchesStationFilter(routeData.origin_name, search.from)) ||
+        (search.to && routeData.dest_name && !matchesStationFilter(routeData.dest_name, search.to)) ||
+        (search.date && routeData.date && search.date !== routeData.date))
+  );
   const nowMin = currentLocalMin();
   const parsedTime = parseHHMMSafe(search.time);
   const defaultAnchor =
@@ -177,17 +202,30 @@ export function PlannerPage() {
   const hiddenInWin = allInWin.filter((r) => !shownIdSet.has(r.id)).length;
 
   const sortMode: SortMode = search.sort || 'time';
+  const isPastRow = (it: (typeof shown)[number]) => isItineraryPast(it, activeDataDate, todayISO, nowMin);
   const wActive = shown.length > 0;
   const { winScore, arrivalDominatedBy, bestInWinId } = shown.length
-    ? computeWindowRanking(shown, true)
+    ? computeWindowRanking(shown, true, isPastRow)
     : { winScore: () => 0, arrivalDominatedBy: new Map(), bestInWinId: null };
 
+  const dlCutoffMin = dlMode && !dlImpossible && routeData?.deadline_min != null ? routeData.deadline_min : null;
+  const isPastDeadline = (it: (typeof shown)[number]) =>
+    dlCutoffMin != null && !it.is_canceled && itinEffArr(it) > dlCutoffMin;
+
   const ordered = [...shown].sort((a, b) => {
+    if (dlCutoffMin != null) {
+      const aLate = isPastDeadline(a) ? 1 : 0;
+      const bLate = isPastDeadline(b) ? 1 : 0;
+      if (aLate !== bLate) return aLate - bLate;
+    }
     if (sortMode === 'time') {
       // Chronological with a deterministic tie-break, so rows already on screen never swap places
       // when more rows are merged in, keeping viable rows ahead of canceled ones at equal dep_min.
       return compareItinerariesByTime(a, b);
     }
+    const aPast = isPastRow(a) ? 1 : 0;
+    const bPast = isPastRow(b) ? 1 : 0;
+    if (aPast !== bPast) return aPast - bPast;
     const domDiff = (arrivalDominatedBy.has(a.id) ? 1 : 0) - (arrivalDominatedBy.has(b.id) ? 1 : 0);
     return domDiff || winScore(a) - winScore(b) || a.dep_min - b.dep_min;
   });
@@ -209,11 +247,7 @@ export function PlannerPage() {
   const rawRelSpan = Math.max(90, Math.min(maxSpanVal, Math.max(p90Span, 120)));
   const maxRelSpan = Math.max(120, Math.ceil(rawRelSpan / 30) * 30);
   const relX = (durMin: number) => Math.min(endCap, 4 + (Math.max(0, durMin) / maxRelSpan) * plotW);
-  const durStep = maxRelSpan <= 150 ? 30 : maxRelSpan >= 480 ? 120 : 60;
-  const durTicks: number[] = [];
-  for (let d = 0; d <= maxRelSpan; d += durStep) {
-    durTicks.push(d);
-  }
+  const durTicks = computeTimelineTicks(maxRelSpan, compact);
 
   // Optional 1-line out-of-window nudge (only if global best is in the future, meaningfully better & outside visible window)
   const globalBest = routeData?.best_tradeoff_id
@@ -411,23 +445,64 @@ export function PlannerPage() {
     }, 700);
   };
 
-  const firstDepStr = ordered.length > 0 ? fmtTime(ordered[0].dep_min) : '';
-  const lastDepStr = ordered.length > 0 ? fmtTime(ordered[ordered.length - 1].dep_min) : '';
-  const rangeLabel =
-    ordered.length === 0
-      ? fmtShortTime(baseStart)
-      : firstDepStr === lastDepStr
-      ? firstDepStr
-      : `${firstDepStr}–${lastDepStr}`;
+  const rangeLabel = computeTimeRangeLabel(ordered, baseStart);
+  const hasAnyLiveVisible = ordered.some((r) =>
+    (r.legs || []).some(
+      (lg) =>
+        lg.live_delay_min != null ||
+        lg.live_dep_delay_min != null ||
+        lg.live_arr_delay_min != null ||
+        lg.live_upstream_delay_min != null ||
+        lg.live_canceled
+    )
+  );
+  const beyondHorizonRows = ordered.filter((r) => r.forecast_status === 'beyond_horizon');
+  const partialRows = ordered.filter((r) => r.forecast_status === 'partial');
+  const minOpensIn = beyondHorizonRows.reduce<number | null>(
+    (acc, r) =>
+      r.forecast_opens_in_min != null && (acc == null || r.forecast_opens_in_min < acc)
+        ? r.forecast_opens_in_min
+        : acc,
+    null
+  );
+  const horizonNotice =
+    ordered.length > 0 && (beyondHorizonRows.length > 0 || partialRows.length > 0)
+      ? beyondHorizonRows.length === ordered.length
+        ? minOpensIn != null
+          ? `Forecast opens in ~${fmtDur(minOpensIn)} — live odds only cover the next hours.`
+          : 'Too early for live forecasts on these departures — showing scheduled times.'
+        : partialRows.length > 0 && beyondHorizonRows.length > 0
+        ? 'Some trains are outside the forecast horizon — combined odds are hidden for partial or future rows.'
+        : beyondHorizonRows.length > 0
+        ? `${beyondHorizonRows.length} ${beyondHorizonRows.length === 1 ? 'departure is' : 'departures are'} outside the live forecast window.`
+        : 'Partial forecast: some trains lack live odds, so combined probabilities are hidden for those rows.'
+      : null;
+  const horizonEndISO = addDaysISO(todayISO, 2);
+  const isLikelyBeyondTimetable = allItins.length === 0 && !loading && !error && activeDataDate > horizonEndISO;
 
   return (
     <>
+      <h1 className="sr-only">Resilient Rail Trip Planner</h1>
       <SearchBar
         search={search}
         compact={compact}
         hasResults={Boolean(routeData && allItins.length > 0)}
         onUpdateSearch={updateSearch}
       />
+
+      {hubWalkEntries.length > 0 && (
+        <div className="custom-walk-bar" role="status" aria-label="Active custom hub walk overrides">
+          <span className="custom-walk-text">
+            Custom walk{hubWalkEntries.length === 1 ? '' : 's'}:{' '}
+            <strong>
+              {hubWalkEntries.map(([, item]) => `${item.label} ${item.walkMin}m`).join(' · ')}
+            </strong>
+          </span>
+          <button type="button" className="btn btn-outlined btn-sm" onClick={() => clearAllHubWalks()}>
+            Reset
+          </button>
+        </div>
+      )}
 
       <div className="live-region-alert" role="alert" aria-live="assertive">
         {error && (
@@ -448,14 +523,18 @@ export function PlannerPage() {
         <ResilienceChart data={routeData} compact={compact} onSelectDep={openConnection} />
       )}
 
-      <section className={`card unified-card ${loading ? 'is-loading' : ''}`}>
+      <section className={`card unified-card ${loading ? 'is-loading' : ''} ${isStaleCorridor ? 'is-stale-corridor' : ''}`} aria-busy={loading}>
         {loading && <div className="loading-bar" aria-hidden="true" />}
 
         <div className="list-toolbar">
           <div className="list-summary">
             <span id="table-count" className="list-meta-line" role="status" aria-live="polite" aria-atomic="true">
-              {loading && !ordered.length ? (
-                'Searching connections…'
+              {loading && (!ordered.length || isStaleCorridor) ? (
+                'Searching…'
+              ) : loading ? (
+                <>
+                  <strong>Searching…</strong> · {rangeLabel}
+                </>
               ) : fastestOnly && hiddenInWin > 0 ? (
                 <>
                   <strong>{ordered.length} fastest</strong> ({hiddenInWin} slower hidden) · {rangeLabel}
@@ -485,6 +564,8 @@ export function PlannerPage() {
                   ? hiddenInWin > 0
                     ? `Fastest (${hiddenInWin} hidden)`
                     : 'Fastest'
+                  : isTruncated
+                  ? `All loaded${hiddenInWin > 0 ? ` (+${hiddenInWin})` : ''}`
                   : `Showing all${hiddenInWin > 0 ? ` (+${hiddenInWin})` : ''}`}
               </span>
             </button>
@@ -509,6 +590,20 @@ export function PlannerPage() {
             </button>
           </div>
         </div>
+
+        {isTruncated && !loading && (
+          <div className="horizon-note" role="note">
+            <span>
+              Showing {allItins.length} of {routeData?.total_candidates ?? allItins.length} connections — narrow the time window or click <strong>Later</strong>.
+            </span>
+          </div>
+        )}
+
+        {horizonNotice && !loading && (
+          <div className="horizon-note" role="note">
+            <span>{horizonNotice}</span>
+          </div>
+        )}
 
         {showOutOfWindowNudge && globalBest && (
           <div className="out-of-win-nudge">
@@ -558,7 +653,9 @@ export function PlannerPage() {
 
         {!compact && ordered.length > 0 && (
           <div id="timeline-axis" className="unified-axis">
-            <span className="axis-pad">DB live &amp; Our Est</span>
+            <span className="axis-pad">
+              {isDataFutureDate && !hasAnyLiveVisible ? 'Scheduled plan' : 'DB live & Our Est'}
+            </span>
             <svg viewBox={`0 0 ${vbW} 20`} aria-hidden="true">
               {durTicks.map((d) => (
                 <text
@@ -569,7 +666,7 @@ export function PlannerPage() {
                   fontSize="11.5"
                   fill="var(--muted)"
                 >
-                  {d === 0 ? '0h' : fmtDur(d)}
+                  {d === 0 ? '0h' : d % 60 === 0 ? `${d / 60}h` : fmtDur(d)}
                 </text>
               ))}
             </svg>
@@ -577,30 +674,49 @@ export function PlannerPage() {
         )}
 
         <div id="unified-list" className="unified-list">
-          {!loading && ordered.length === 0 && (
+          {!loading && !error && ordered.length === 0 && (
             <div className="empty-state">
               <p className="muted">
-                {search.timeMode !== 'arr' && isToday && !search.time
+                {isLikelyBeyondTimetable
+                  ? `No timetable is loaded for ${dayLabel} yet — schedules typically run through ${fmtDayLabel(horizonEndISO)}.`
+                  : search.timeMode !== 'arr' && isToday && !search.time
                   ? `No remaining departures after ${fmtShortTime(baseStart)} today.`
                   : 'No departures match this time window.'}
               </p>
-              {canEarlier && (
-                <button type="button" className="btn btn-secondary btn-sm" onClick={handleEarlier}>
-                  Load earlier departures
-                </button>
-              )}
+              <div className="empty-state-actions">
+                {isLikelyBeyondTimetable && (
+                  <button type="button" className="btn btn-tonal btn-sm" onClick={() => goToDay(horizonEndISO)}>
+                    Back to {fmtDayLabel(horizonEndISO)}
+                  </button>
+                )}
+                {!isLikelyBeyondTimetable && canEarlier && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={handleEarlier}>
+                    Load earlier departures
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
-          {ordered.map((r) => {
+          {ordered.map((r, rowIdx) => {
             const isCanceled = Boolean(r.is_canceled);
+            const isPast = isPastRow(r);
+            const afterDeadline = isPastDeadline(r);
+            const showDeadlineDivider =
+              dlCutoffMin != null &&
+              afterDeadline &&
+              (rowIdx === 0 || !isPastDeadline(ordered[rowIdx - 1]));
             const cancelFlags = canceledTimeFlags(r);
-            const isGlobalBest = !isCanceled && r.id === routeData?.best_tradeoff_id;
-            const isWinBest = !isCanceled && !isGlobalBest && wActive && r.id === bestInWinId;
+            const isGlobalBest = !isCanceled && !isPast && !afterDeadline && r.id === routeData?.best_tradeoff_id;
+            const isWinBest = !isCanceled && !isPast && !afterDeadline && !isGlobalBest && wActive && r.id === bestInWinId;
             const prunedInfo = hiddenBy.get(r.id);
-            const dom = isCanceled || (!isGlobalBest && r.metrics.is_fsd_dominated) || Boolean(prunedInfo);
+            const dom = isCanceled || isPast || afterDeadline || (!isGlobalBest && r.metrics.is_fsd_dominated) || Boolean(prunedInfo);
 
-            const badge = isCanceled ? null : isGlobalBest ? (
+            const badge = isCanceled ? null : isPast ? (
+              <span className="badge badge-neutral">Already ran</span>
+            ) : afterDeadline && dlCutoffMin != null ? (
+              <span className="badge badge-mid">After {fmtTime(dlCutoffMin)} deadline</span>
+            ) : isGlobalBest ? (
               <span className="badge badge-brand">
                 <IconSparkle size={12} />
                 <span>Best</span>
@@ -622,6 +738,8 @@ export function PlannerPage() {
 
             const okClr = isCanceled
               ? 'var(--bad)'
+              : isPast
+              ? 'var(--muted)'
               : r.transfers === 0
               ? 'var(--good)'
               : connectionOkColor(r);
@@ -693,11 +811,20 @@ export function PlannerPage() {
 
             return (
               <div key={r.id} className="u-item">
+                {showDeadlineDivider && dlCutoffMin != null && (
+                  <div className="deadline-divider" role="separator">
+                    After {fmtTime(dlCutoffMin)} deadline
+                  </div>
+                )}
                 <button
                   type="button"
+                  disabled={loading}
+                  aria-disabled={loading}
                   className={`u-rowbtn ${dom ? 'row-dominated' : ''} ${isCanceled ? 'row-canceled' : ''} ${isGlobalBest || isWinBest ? 'u-row-best' : ''}`}
                   data-dep-id={r.id}
-                  onClick={() => openConnection(r.id)}
+                  onClick={() => {
+                    if (!loading) openConnection(r.id);
+                  }}
                 >
                   <div className="u4b-head">
                     {isCanceled ? (
@@ -768,7 +895,7 @@ export function PlannerPage() {
                         )}
                         <span className="u4b-sched">
                           {fmtTime(schedDepMin)}
-                          <span className="sr-only">. {summaryDotLabel}</span>
+                          <span className="sr-only"> {summaryDotLabel}</span>
                         </span>
                         <span className="u4b-dash">–</span>
                         <span className="u4b-sched">{fmtTime(schedArrMin)}</span>

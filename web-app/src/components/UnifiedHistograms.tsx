@@ -858,15 +858,25 @@ export function UnifiedHistograms({
               {(tn.fallbacks || []).map((fb, fi) => {
                 const oid = fi + 1;
                 const cProb = fb.catch_prob ?? 1.0;
+                const hasTnForecast =
+                  it.metrics?.has_forecast === true ||
+                  it.metrics?.prob_no_missed_transfer != null ||
+                  tn.catch_prob != null;
                 const condShare = fb.trigger_prob ?? 0;
                 const jProb = fb.joint_prob ?? condShare;
-                const jTxt = jProb > 0 && jProb < 0.005 ? '<1%' : pct(jProb);
-                const condTxt = condShare > 0 && condShare < 0.005 ? '<1%' : pct(condShare);
+                const jTxt = !hasTnForecast ? '—' : jProb > 0 && jProb < 0.005 ? '<1%' : pct(jProb);
+                const condTxt = !hasTnForecast ? '—' : condShare > 0 && condShare < 0.005 ? '<1%' : pct(condShare);
                 // Show the overall (all-transfer) probability only when it differs from the share at
                 // this transfer (earlier transfers / cancellations), so the two are never confused.
-                const showOverall = Math.abs(jProb - condShare) >= 0.005;
+                const showOverall = hasTnForecast && Math.abs(jProb - condShare) >= 0.005;
                 const later = fbLaterMin(fb, planSchedArr);
-                const clr = condShare >= 0.5 ? 'var(--bad)' : condShare >= 0.15 ? 'var(--mid)' : 'var(--muted)';
+                const clr = !hasTnForecast
+                  ? 'var(--muted)'
+                  : condShare >= 0.5
+                  ? 'var(--bad)'
+                  : condShare >= 0.15
+                  ? 'var(--mid)'
+                  : 'var(--muted)';
                 const zMatch = delayCurve?.zones.find((z) => z.outcomeIdx === oid);
                 const zoneClr = zMatch?.tone ?? (fi === 0 ? 'var(--mid)' : 'var(--bad)');
                 const fbEffDep = fb.next_eff_dep_min ?? fb.next_dep_min;

@@ -64,7 +64,6 @@ export function ConnectionDetailRoute() {
     const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
     return () => window.clearInterval(id);
   }, []);
-  const freshnessLabel = fmtFeedFreshness(live?.feed_timestamp, nowMs);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(
     typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
@@ -76,6 +75,22 @@ export function ConnectionDetailRoute() {
     () => (routeData?.itineraries || []).find((x) => x.id === depId) || null,
     [routeData, depId]
   );
+  const isFutureDate = tripDate > todayLocalISO();
+  const hasAnyLiveLeg = useMemo(
+    () =>
+      Boolean(
+        it?.legs?.some(
+          (lg) =>
+            lg.live_delay_min != null ||
+            lg.live_dep_delay_min != null ||
+            lg.live_arr_delay_min != null ||
+            lg.live_upstream_delay_min != null ||
+            lg.live_canceled
+        )
+      ),
+    [it]
+  );
+  const freshnessLabel = isFutureDate && !hasAnyLiveLeg ? null : fmtFeedFreshness(live?.feed_timestamp, nowMs);
 
   const [selectedTransferIdx, setSelectedTransferIdx] = useState(0);
   const [selectedCaseId, setSelectedCaseId] = useState('A');
@@ -380,6 +395,7 @@ export function ConnectionDetailRoute() {
       ref={dialogRef}
       id="detail-overlay"
       className="detail-dialog"
+      role="dialog"
       aria-modal="true"
       aria-labelledby={isTripView ? 'trip-modal-title' : 'detail-modal-title'}
       onCancel={(e) => {
@@ -456,7 +472,7 @@ export function ConnectionDetailRoute() {
               {!it || !simOpen ? (
                 <div className="sim-banner-row">
                   <span className="sim-banner-lbl">
-                    Live simulation active ({simCount} {simCount === 1 ? 'train' : 'trains'})
+                    What-if simulation active ({simCount} {simCount === 1 ? 'train' : 'trains'})
                   </span>
                   <div className="sim-banner-btns">
                     {it && (
@@ -464,9 +480,11 @@ export function ConnectionDetailRoute() {
                         Edit
                       </button>
                     )}
-                    <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => clearSim()}>
-                      Reset
-                    </button>
+                    {it && (
+                      <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => clearSim()}>
+                        Reset
+                      </button>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -542,7 +560,9 @@ export function ConnectionDetailRoute() {
                   {loading
                     ? 'Loading route details…'
                     : hasSim
-                    ? 'This connection was canceled or replanned under your active simulation.'
+                    ? Object.values(simOverrides).some((o) => o.canceled)
+                      ? 'This connection is canceled under your active what-if simulation.'
+                      : 'This connection shifted out of the current window under your active what-if delay simulation.'
                     : Object.keys(hubWalks).length > 0
                     ? 'Departure unavailable for the selected filters or custom walk times.'
                     : 'Departure unavailable for the selected filters.'}
@@ -566,8 +586,8 @@ export function ConnectionDetailRoute() {
                       Reset custom walks
                     </button>
                   )}
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={handleClose}>
-                    Back to connections
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={handleCloseToPlanner}>
+                    {hasSim ? 'See replacement connections' : 'Back to connections'}
                   </button>
                 </div>
               </div>
@@ -579,7 +599,10 @@ export function ConnectionDetailRoute() {
                     <div className="status-banner status-banner-bad" style={{ marginBottom: '0.5rem' }}>
                       <IconWarning size={16} />
                       <span>
-                        <strong>Canceled</strong> · {it.canceled_reason || 'This connection does not run as scheduled.'}
+                        <strong>Canceled</strong> ·{' '}
+                        {it.legs.some((lg) => simOverrides[lg.trip_id]?.canceled)
+                          ? 'Canceled in your what-if simulation.'
+                          : it.canceled_reason || 'This connection does not run as scheduled.'}
                       </span>
                     </div>
                   )}
@@ -711,7 +734,9 @@ export function ConnectionDetailRoute() {
                           it.metrics.prob_fahrgastrechte_60m >= 0.01
                             ? `≥60m ${pct(it.metrics.prob_fahrgastrechte_60m)}`
                             : it.metrics?.delta_vs_fastest_min != null
-                            ? fmtDelta(it.metrics.delta_vs_fastest_min)
+                            ? fmtDelta(it.metrics.delta_vs_fastest_min) === 'Fastest'
+                              ? 'Fastest'
+                              : `${fmtDelta(it.metrics.delta_vs_fastest_min)} vs fastest`
                             : '—'}
                         </span>
                       </div>

@@ -19,19 +19,9 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
   const dlMode = data.deadline_min != null;
   const dlStr = dlMode && data.deadline_min != null ? fmtTime(data.deadline_min) : '';
   const paretoCount = itins.filter((it) => isTopTier(it)).length;
-
-  const W = compact ? 340 : 960;
-  const H = compact ? 195 : 250;
-  const pad = compact
-    ? { top: 18, right: 10, bottom: 26, left: 46 }
-    : { top: 22, right: 22, bottom: 32, left: 60 };
-  const pw = W - pad.left - pad.right;
-  const ph = H - pad.top - pad.bottom;
-
-  const firstDep = Math.min(...itins.map((i) => i.dep_min));
-  const lastDep = Math.max(...itins.map((i) => i.dep_min));
-  const minDep = firstDep > 360 ? Math.max(300, Math.floor((firstDep - 15) / 30) * 30) : Math.min(firstDep, 300);
-  const maxDep = Math.max(lastDep + 15, minDep + 60);
+  const hasAnyForecast = itins.some(
+    (it) => it.metrics?.expected_duration_min != null || it.metrics?.cvar90_duration_min != null
+  );
 
   const rawMin = Math.max(
     0,
@@ -43,9 +33,33 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
   const smartCap = Math.max((data.fastest_expected_duration_min || rawMin) + 135, p85Cvar + 20);
   const targetMax = Math.min(rawMax + 10, smartCap);
   const span = Math.max(45, targetMax - rawMin);
-  const step = span <= 105 ? 15 : span <= 240 ? 30 : 60;
+  // Choose step so Y-axis always shows ~4-7 clean, non-overlapping ticks even on 24h-52h spans
+  const yCandidates = [15, 30, 60, 120, 180, 240, 360, 480, 720, 960];
+  let step = yCandidates[yCandidates.length - 1];
+  for (const c of yCandidates) {
+    if (span / c <= (compact ? 5 : 7)) {
+      step = c;
+      break;
+    }
+  }
   const minDur = Math.max(0, Math.floor(rawMin / step) * step);
-  const maxDur = Math.max(minDur + step * 3, Math.ceil(targetMax / step) * step);
+  const maxDur = Math.max(minDur + step * 2, Math.ceil(targetMax / step) * step);
+
+  const maxYLabelLen = Math.max(
+    ...Array.from({ length: Math.floor((maxDur - minDur) / step) + 1 }, (_, i) => fmtDur(minDur + i * step).length)
+  );
+  const W = compact ? 340 : 960;
+  const H = compact ? 200 : 250;
+  const pad = compact
+    ? { top: 18, right: 10, bottom: 26, left: Math.max(54, Math.min(72, maxYLabelLen * 6.8 + 10)) }
+    : { top: 22, right: 22, bottom: 32, left: Math.max(66, Math.min(86, maxYLabelLen * 7.2 + 12)) };
+  const pw = W - pad.left - pad.right;
+  const ph = H - pad.top - pad.bottom;
+
+  const firstDep = Math.min(...itins.map((i) => i.dep_min));
+  const lastDep = Math.max(...itins.map((i) => i.dep_min));
+  const minDep = firstDep > 360 ? Math.max(300, Math.floor((firstDep - 15) / 30) * 30) : Math.min(firstDep, 300);
+  const maxDep = Math.max(lastDep + 15, minDep + 60);
 
   const xOf = (d: number) => pad.left + ((d - minDep) / Math.max(1, maxDep - minDep)) * pw;
   const yOf = (dur: number) => pad.top + ph - ((dur - minDur) / Math.max(1, maxDur - minDur)) * ph;
@@ -54,7 +68,8 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
   for (let dur = minDur; dur <= maxDur; dur += step) yTicks.push(dur);
 
   const spanMin = maxDep - minDep;
-  const tickStep = spanMin <= 240 ? (compact ? 60 : 30) : spanMin <= 480 ? (compact ? 120 : 60) : compact ? 240 : 120;
+  const tickStep =
+    spanMin <= 240 ? (compact ? 60 : 30) : spanMin <= 480 ? (compact ? 120 : 60) : spanMin <= 960 ? (compact ? 240 : 120) : 240;
   const xTicks: number[] = [];
   for (let m = Math.ceil(minDep / tickStep) * tickStep; m <= maxDep; m += tickStep) xTicks.push(m);
 
@@ -97,10 +112,11 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
         <button
           type="button"
           className="win-btn md-filter-chip"
-          aria-pressed={allWhiskers}
+          aria-pressed={allWhiskers && hasAnyForecast}
+          disabled={!hasAnyForecast}
           onClick={() => setAllWhiskers((v) => !v)}
         >
-          {allWhiskers && <IconCheck size={16} />}
+          {allWhiskers && hasAnyForecast && <IconCheck size={16} />}
           <span>All whiskers</span>
         </button>
       </div>
@@ -141,7 +157,7 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
                 x={pad.left - 6}
                 y={yOf(dur) + 4}
                 textAnchor="end"
-                fontSize={compact ? 11 : 11.5}
+                fontSize={compact ? 10 : 11}
                 fill="currentColor"
                 opacity="0.68"
               >
@@ -231,7 +247,10 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
                 {fmtTime(activeIt.metrics?.expected_arr_min ?? activeIt.scheduled_arr_min)}
               </strong>
               <span className="muted">
-                {fmtDur(activeIt.metrics?.expected_duration_min ?? itinEffDur(activeIt))} exp. · Worst 10%{' '}
+                {activeIt.metrics?.expected_duration_min != null
+                  ? `${fmtDur(activeIt.metrics.expected_duration_min)} exp.`
+                  : `${fmtDur(itinEffDur(activeIt))} sched.`}{' '}
+                · Worst 10%{' '}
                 {activeIt.metrics?.cvar90_duration_min != null
                   ? fmtDur(activeIt.metrics.cvar90_duration_min)
                   : '—'}{' '}

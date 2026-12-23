@@ -15,6 +15,7 @@ import {
   currentLocalMin,
   deduplicateItineraries,
   effectiveStyleParams,
+  extractApiErrorMessage,
   fmtShortTime,
   parseHHMM,
   todayLocalISO,
@@ -201,7 +202,7 @@ function mergeItineraries(
 }
 
 function friendlyHttpError(status: number, txt: string): string {
-  return status >= 500 || !txt || txt.length > 140 ? "Couldn't load connections. Try again in a moment." : txt;
+  return extractApiErrorMessage(status, txt);
 }
 
 interface RouteQueryInput {
@@ -246,18 +247,22 @@ interface RoutePageResult {
   data?: RouteApiResponse;
   rawCount: number;
   error?: string;
+  aborted?: boolean;
 }
 
-async function requestRoutePage(params: URLSearchParams): Promise<RoutePageResult> {
+async function requestRoutePage(params: URLSearchParams, signal?: AbortSignal): Promise<RoutePageResult> {
   try {
-    const res = await fetch(`/api/route?${params.toString()}`, { cache: 'no-store' });
+    const res = await fetch(`/api/route?${params.toString()}`, { cache: 'no-store', signal });
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
       return { rawCount: 0, error: friendlyHttpError(res.status, txt) };
     }
     const data: RouteApiResponse = await res.json();
     return { data, rawCount: data.itineraries?.length ?? 0 };
-  } catch {
+  } catch (e: unknown) {
+    if (signal?.aborted || (e instanceof Error && e.name === 'AbortError')) {
+      return { rawCount: 0, aborted: true };
+    }
     return { rawCount: 0, error: "Couldn't reach the routing service. Check your connection and try again." };
   }
 }
@@ -332,6 +337,8 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   );
 
   const reqSeqRef = useRef(0);
+  const activeFetchAbortRef = useRef<AbortController | null>(null);
+  const hubWalkDebounceRef = useRef<number | null>(null);
   const activeSearchRef = useRef<PlannerSearch>({ from: DEFAULT_FROM, to: DEFAULT_TO });
   const minDepOverrideRef = useRef<number | null>(null);
   const loadedMinDepMinRef = useRef<number | null>(null);
@@ -385,7 +392,14 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       // `loading` stuck and drop that fetch's result).
       if (silent && loudPendingRef.current != null) return;
       const reqId = ++reqSeqRef.current;
-      if (!silent) loudPendingRef.current = reqId;
+      if (!silent) {
+        activeFetchAbortRef.current?.abort();
+        loudPendingRef.current = reqId;
+      }
+      const controller = new AbortController();
+      if (!silent) activeFetchAbortRef.current = controller;
+      const fromName = (search.from || DEFAULT_FROM).trim();
+      const toName = (search.to || DEFAULT_TO).trim();
       const date = search.date || todayLocalISO();
       const isToday = date === todayLocalISO();
       const timeMode = search.timeMode || 'dep';
@@ -393,6 +407,24 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       const activeWalks = customWalksOverride ?? hubWalksRef.current;
       const activeSims = customSimOverride ?? simOverridesRef.current;
       const dataKey = searchDataKey(search, date);
+
+      // Client-side same-station guard avoids a wasted 400 and clears stale results immediately
+      if (fromName && toName && fromName.toLowerCase() === toName.toLowerCase()) {
+        if (!silent) {
+          routeDataRef.current = null;
+          dataSearchRef.current = search;
+          dataDateRef.current = date;
+          dataSearchKeyRef.current = null;
+          loadedThroughRef.current = null;
+          setDataKey(null);
+          setRouteData(null);
+          setLaterExhausted(false);
+          setError('Origin and destination must be different stations.');
+          setLoading(false);
+          if (loudPendingRef.current === reqId) loudPendingRef.current = null;
+        }
+        return;
+      }
 
       let minDepMin: number;
       if (minDepOverride != null) {
@@ -444,11 +476,20 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         setError(null);
       }
       try {
-        const first = await requestRoutePage(pageParams(minDepMin, firstEndMin));
-        if (reqId !== reqSeqRef.current) return;
+        const first = await requestRoutePage(pageParams(minDepMin, firstEndMin), controller.signal);
+        if (first.aborted || reqId !== reqSeqRef.current) return;
         if (first.error || !first.data) {
           if (silent) return;
           loadedMinDepMinRef.current = prevLoadedMinDep;
+          // Clear stale results on error so users never mistake the previous corridor for the failed query
+          routeDataRef.current = null;
+          dataSearchRef.current = search;
+          dataDateRef.current = date;
+          dataSearchKeyRef.current = null;
+          loadedThroughRef.current = null;
+          setDataKey(null);
+          setRouteData(null);
+          setLaterExhausted(false);
           setError(first.error ?? "Couldn't load connections. Try again in a moment.");
           return;
         }
@@ -456,8 +497,8 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         let through = pageCoveredThrough(first.data, first.rawCount, firstEndMin, minDepMin);
         if (coverTarget != null) {
           for (let page = 0; page < MAX_COVERAGE_PAGES && through < coverTarget && through < SERVICE_DAY_END_MIN; page++) {
-            const more = await requestRoutePage(pageParams(through, SERVICE_DAY_END_MIN));
-            if (reqId !== reqSeqRef.current) return;
+            const more = await requestRoutePage(pageParams(through, SERVICE_DAY_END_MIN), controller.signal);
+            if (more.aborted || reqId !== reqSeqRef.current) return;
             if (!more.data || more.data.date !== first.data.date) break;
             itineraries = mergeItineraries(itineraries, more.data.itineraries || []).list;
             through = pageCoveredThrough(more.data, more.rawCount, SERVICE_DAY_END_MIN, through);
@@ -542,15 +583,38 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   );
 
   const applyHubWalksUpdate = useCallback(
-    (next: HubWalkMap) => {
+    (next: HubWalkMap, immediate = false) => {
       hubWalksRef.current = next;
       setHubWalksState(next);
       saveStoredHubWalks(next);
-      lastFetchedKeyRef.current = buildQueryKey(activeSearchRef.current, next, simOverridesRef.current);
-      executeFetch(activeSearchRef.current, minDepOverrideRef.current, next);
+      if (hubWalkDebounceRef.current != null) {
+        window.clearTimeout(hubWalkDebounceRef.current);
+        hubWalkDebounceRef.current = null;
+      }
+      const run = () => {
+        hubWalkDebounceRef.current = null;
+        lastFetchedKeyRef.current = buildQueryKey(activeSearchRef.current, next, simOverridesRef.current);
+        void executeFetch(activeSearchRef.current, minDepOverrideRef.current, next);
+      };
+      if (immediate) {
+        run();
+      } else {
+        // Cancel any in-flight request immediately and debounce rapid stepper clicks (~250ms)
+        activeFetchAbortRef.current?.abort();
+        hubWalkDebounceRef.current = window.setTimeout(run, 250);
+      }
     },
     [executeFetch]
   );
+
+  useEffect(() => {
+    return () => {
+      if (hubWalkDebounceRef.current != null) {
+        window.clearTimeout(hubWalkDebounceRef.current);
+      }
+      activeFetchAbortRef.current?.abort();
+    };
+  }, []);
 
   const setHubWalk = useCallback(
     (key: string, walkMin: number, label: string) => {
@@ -559,7 +623,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         ...hubWalksRef.current,
         [key]: { walkMin: clamped, label },
       };
-      applyHubWalksUpdate(next);
+      applyHubWalksUpdate(next, false);
     },
     [applyHubWalksUpdate]
   );
@@ -569,14 +633,14 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       if (!(key in hubWalksRef.current)) return;
       const next: HubWalkMap = { ...hubWalksRef.current };
       delete next[key];
-      applyHubWalksUpdate(next);
+      applyHubWalksUpdate(next, true);
     },
     [applyHubWalksUpdate]
   );
 
   const clearAllHubWalks = useCallback(() => {
     if (Object.keys(hubWalksRef.current).length === 0) return;
-    applyHubWalksUpdate({});
+    applyHubWalksUpdate({}, true);
   }, [applyHubWalksUpdate]);
 
   const ensureEarlierDep = useCallback(

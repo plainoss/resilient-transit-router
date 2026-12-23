@@ -40,13 +40,14 @@ function formatFeedSource(src?: string): string {
 }
 
 function RootLayout() {
-  const { live, refreshRt, clearSim, simOverrides } = useRouteData();
+  const { live, refreshRt, clearSim, simOverrides, activeSearch } = useRouteData();
   const [rtOpen, setRtOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const liveWrapRef = useRef<HTMLDivElement>(null);
   const matchRoute = useMatchRoute();
   const isHotspots = Boolean(matchRoute({ to: '/hotspots' }));
+  const savedPlannerSearch = isHotspots ? activeSearch : undefined;
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
@@ -82,7 +83,12 @@ function RootLayout() {
       <header className="topbar">
         <div className="container topbar-inner">
           <div className="brand-nav">
-            <Link to="/" className="brand-link" aria-label="Resilient Rail home">
+            <Link
+              to="/"
+              search={savedPlannerSearch ? () => savedPlannerSearch : undefined}
+              className="brand-link"
+              aria-label="Resilient Rail home"
+            >
               <span className="brand-mark" aria-hidden="true">
                 <IconBolt size={18} />
               </span>
@@ -91,6 +97,7 @@ function RootLayout() {
             <nav className="top-nav" aria-label="Primary">
               <Link
                 to="/"
+                search={savedPlannerSearch ? () => savedPlannerSearch : undefined}
                 className={`nav-link ${!isHotspots ? 'active' : ''}`}
                 aria-current={!isHotspots ? 'page' : undefined}
               >
@@ -278,10 +285,28 @@ const routeTree = rootRoute.addChildren([
   hotspotsRoute,
 ]);
 
+function NotFoundPage() {
+  return (
+    <section className="card not-found-card" aria-labelledby="not-found-title">
+      <h1 id="not-found-title">Page not found</h1>
+      <p className="muted">We couldn&apos;t find that page. Head back to the trip planner to search connections.</p>
+      <div className="empty-state-actions">
+        <Link to="/" className="btn btn-primary btn-sm">
+          Back to Planner
+        </Link>
+        <Link to="/hotspots" className="btn btn-tonal btn-sm">
+          View Hotspots
+        </Link>
+      </div>
+    </section>
+  );
+}
+
 export const router = createRouter({
   routeTree,
   defaultPreload: 'intent',
   scrollRestoration: true,
+  defaultNotFoundComponent: NotFoundPage,
 });
 
 declare module '@tanstack/react-router' {

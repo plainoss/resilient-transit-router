@@ -16,7 +16,12 @@ import {
   fmtDbStatus,
   fmtFeedFreshness,
   fmtTime,
+  legDbArrDelay,
+  legDbDepDelay,
+  legEstArrDelay,
+  legEstDepDelay,
   productColors,
+  shortHubName,
   todayLocalISO,
 } from '../utils';
 
@@ -34,8 +39,6 @@ export function TripTrajectoryRoute() {
     const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
     return () => window.clearInterval(id);
   }, []);
-  const freshnessLabel = fmtFeedFreshness(live?.feed_timestamp, nowMs);
-
   const [trajectory, setTrajectory] = useState<TripTrajectoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -48,6 +51,11 @@ export function TripTrajectoryRoute() {
   const it = (routeData?.itineraries || []).find((x) => x.id === depId) || null;
   const leg = it?.legs.find((l) => l.trip_id === tripId) || null;
   const date = search.date || todayLocalISO();
+  const isFutureDate = date > todayLocalISO();
+  const hasAnyStopLive = (trajectory?.stops || []).some(
+    (s) => s.live_arr_delay_min != null || s.live_dep_delay_min != null || s.live_delay_min != null || s.live_canceled
+  );
+  const freshnessLabel = isFutureDate && !hasAnyStopLive ? null : fmtFeedFreshness(live?.feed_timestamp, nowMs);
 
   useEffect(() => {
     backBtnRef.current?.focus();
@@ -118,7 +126,8 @@ export function TripTrajectoryRoute() {
 
   const stops = trajectory?.stops || [];
   const skippedStops = stops.filter((s) => s.live_canceled);
-  const hasPartialBypass = !trajectory?.live_canceled && skippedStops.length > 0;
+  const isAllStopsSkipped = !trajectory?.live_canceled && stops.length > 0 && skippedStops.length >= stops.length;
+  const hasPartialBypass = !trajectory?.live_canceled && skippedStops.length > 0 && !isAllStopsSkipped;
   const upstreamStops = stops.filter((s) => s.segment === 'upstream');
   const riddenStops = stops.filter((s) => s.segment === 'ridden');
   const onwardStops = stops.filter((s) => s.segment === 'onward');
@@ -143,18 +152,33 @@ export function TripTrajectoryRoute() {
       liveDelay: number | null;
     };
 
-    const arrEv: StopEvent = {
-      kind: 'arr',
-      schedMin: st.arr_min,
-      expDelayRaw: st.expected_arr_delay_min ?? st.expected_delay_min ?? 0,
-      liveDelay: st.live_arr_delay_min !== undefined ? st.live_arr_delay_min : st.live_delay_min,
-    };
-    const depEv: StopEvent = {
-      kind: 'dep',
-      schedMin: st.dep_min,
-      expDelayRaw: st.expected_dep_delay_min ?? st.expected_delay_min ?? 0,
-      liveDelay: st.live_dep_delay_min !== undefined ? st.live_dep_delay_min : st.live_delay_min,
-    };
+    // Keep boarding/alighting endpoints strictly consistent with the Connection Detail ledger
+    const arrEv: StopEvent = isAlight && leg
+      ? {
+          kind: 'arr',
+          schedMin: leg.arr_min,
+          expDelayRaw: legEstArrDelay(leg),
+          liveDelay: legDbArrDelay(leg),
+        }
+      : {
+          kind: 'arr',
+          schedMin: st.arr_min,
+          expDelayRaw: st.expected_arr_delay_min ?? (st.live_arr_delay_min != null ? st.live_arr_delay_min : st.expected_delay_min ?? 0),
+          liveDelay: st.live_arr_delay_min !== undefined ? st.live_arr_delay_min : st.live_delay_min,
+        };
+    const depEv: StopEvent = isBoard && leg
+      ? {
+          kind: 'dep',
+          schedMin: leg.dep_min,
+          expDelayRaw: legEstDepDelay(leg),
+          liveDelay: legDbDepDelay(leg),
+        }
+      : {
+          kind: 'dep',
+          schedMin: st.dep_min,
+          expDelayRaw: st.expected_dep_delay_min ?? (st.live_dep_delay_min != null ? st.live_dep_delay_min : st.expected_delay_min ?? 0),
+          liveDelay: st.live_dep_delay_min !== undefined ? st.live_dep_delay_min : st.live_delay_min,
+        };
 
     const events: StopEvent[] = isTerminus
       ? [arrEv]
@@ -282,9 +306,9 @@ export function TripTrajectoryRoute() {
           })()}
           <div id="trip-modal-sub" className="muted">
             {trajectory
-              ? `${trajectory.origin_name} → ${trajectory.terminus_name} (${trajectory.total_stops} stops)`
+              ? `${shortHubName(trajectory.origin_name)} → ${shortHubName(trajectory.terminus_name)} (${trajectory.total_stops} stops)`
               : leg
-              ? `${fmtTime(leg.dep_min)} ${leg.from_name} → ${fmtTime(leg.arr_min)} ${leg.to_name}`
+              ? `${fmtTime(leg.dep_min)} ${shortHubName(leg.from_name)} → ${fmtTime(leg.arr_min)} ${shortHubName(leg.to_name)}`
               : 'Loading stop sequence…'}
             {freshnessLabel ? ` · ${freshnessLabel}` : ''}
           </div>
@@ -326,10 +350,14 @@ export function TripTrajectoryRoute() {
       )}
 
       <div id="trip-modal-body" className="trip-modal-body">
-        {trajectory?.live_canceled && (
+        {(trajectory?.live_canceled || isAllStopsSkipped) && (
           <div className="status-banner status-banner-bad" style={{ marginBottom: '0.75rem' }}>
             <IconWarning size={16} />
-            <strong>This train is marked canceled in live feeds.</strong>
+            <strong>
+              {trajectory?.live_canceled
+                ? 'This train is marked canceled in live feeds.'
+                : `Full cancellation: all ${stops.length} stops skipped / canceled.`}
+            </strong>
           </div>
         )}
         {hasPartialBypass && (
