@@ -547,7 +547,8 @@ export function liveBadgeState(input: {
   const delayed = live?.delayed_trips || 0;
   const stale = matched > 0 && sims === 0 && isFeedStale(live?.feed_timestamp, nowMs, 120);
   const targetDate = live?.date_str || routeDate || searchDate || todayISO;
-  const isFutureDate = Boolean(targetDate && targetDate > todayISO);
+  const isNonTodayDate = Boolean(targetDate && targetDate !== todayISO);
+  const isPastDate = Boolean(targetDate && targetDate < todayISO);
   const isNoneSource = !live?.last_refresh_source || live.last_refresh_source === 'none';
 
   if (sims > 0) {
@@ -577,7 +578,7 @@ export function liveBadgeState(input: {
       isStale: false,
     };
   }
-  if (isFutureDate && isNoneSource) {
+  if (isNonTodayDate && isNoneSource) {
     if (hasForecast) {
       return {
         kind: 'forecast_only',
@@ -591,7 +592,9 @@ export function liveBadgeState(input: {
       kind: 'scheduled',
       fullLabel: 'Scheduled',
       shortLabel: 'Scheduled',
-      popoverSummary: `Scheduled timetable for ${targetDate} · live DB feeds only cover today.`,
+      popoverSummary: isPastDate
+        ? `Past schedule for ${targetDate} · live DB feeds only cover today.`
+        : `Scheduled timetable for ${targetDate} · live DB feeds only cover today.`,
       isStale: false,
     };
   }
@@ -1083,7 +1086,16 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
   const planSchedArr = it.has_delayed_earlier_catch ? planEffArr : it.scheduled_arr_min;
   // Plan A's own expected arrival: what you get if every transfer is caught (the itinerary-level
   // Monte-Carlo mean already blends in the fallback outcomes and would double count them).
-  const planExpArr = Math.round(itinEstArrMin(it));
+  // For a single-leg direct itinerary without live DB arrival, align Plan A with the hero's MC mean.
+  const isSingleDirectNoDb =
+    it.transfers === 0 &&
+    legs.length === 1 &&
+    !legs[0].live_canceled &&
+    legDbArrDelay(legs[0]) == null;
+  const planExpArr =
+    isSingleDirectNoDb && it.metrics?.expected_arr_min != null
+      ? Math.round(it.metrics.expected_arr_min)
+      : Math.round(itinEstArrMin(it));
   const planEffDur = itinEffDur(it);
   const hasItinForecast =
     it.metrics?.has_forecast === true ||
