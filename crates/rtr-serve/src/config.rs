@@ -213,6 +213,63 @@ pub fn parse_transfer_times_json(path: &Path) -> Result<TransferTimesConfig, Str
     Ok(cfg)
 }
 
+/// Default live inference horizon (36 h: 6 h near tier + far tier), mirrored from the control
+/// plane's `--live-far-lookahead-secs`.
+pub const DEFAULT_FORECAST_HORIZON_SEC: i64 = 36 * 3600;
+/// Default multi-source RT merge strategy.
+pub const DEFAULT_RT_MERGE_MODE: &str = "layered";
+/// Default `FeedId` under which DB OpenBoards RT frames are recorded.
+pub const DEFAULT_RT_OPENBOARDS_FEED_ID: &str = "openboards";
+/// Default polling cadence for the optional `has-a.name` SIRI-ET lane (seconds).
+pub const DEFAULT_RT_SIRI_POLL_SECS: u64 = 60;
+
+/// Parsed multi-source RT merge strategy from [`ServeConfig::rt_merge_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RtMergeMode {
+    /// Merge commercial-gated primary overlay on top of the open base overlay.
+    Layered,
+    /// Serve gated primary overlay when fresh; fall back to open base overlay.
+    Failover,
+    /// Serve commercial-gated primary overlay only (no open fallback).
+    PrimaryOnly,
+}
+
+impl RtMergeMode {
+    /// Parses `"layered" | "failover" | "primary-only"` (defaults to `Layered`).
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "failover" => Self::Failover,
+            "primary-only" | "primary_only" => Self::PrimaryOnly,
+            _ => Self::Layered,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Layered => "layered",
+            Self::Failover => "failover",
+            Self::PrimaryOnly => "primary-only",
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Failover,
+            2 => Self::PrimaryOnly,
+            _ => Self::Layered,
+        }
+    }
+
+    pub const fn to_code(self) -> u8 {
+        match self {
+            Self::Layered => 0,
+            Self::Failover => 1,
+            Self::PrimaryOnly => 2,
+        }
+    }
+}
+
 /// Runtime configuration for [`crate::AppState`].
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
@@ -259,11 +316,28 @@ pub struct ServeConfig {
     /// Stop events later than `now + horizon` are never inferred, so the API uses it to tell
     /// "too early for a forecast" apart from "forecast missing".
     pub forecast_horizon_sec: i64,
+    /// Enable the commercial-gated DB OpenBoards primary RT lane (default: `false`).
+    pub rt_openboards_enabled: bool,
+    /// Multi-source RT merge strategy: `"layered" | "failover" | "primary-only"`.
+    pub rt_merge_mode: String,
+    /// Allow commercial-gated OpenBoards features into ML (default: `false`).
+    pub rt_openboards_allow_ml_features: bool,
+    /// `FeedId` under which DB OpenBoards RT frames are recorded.
+    pub rt_openboards_feed_id: String,
+    /// Optional `has-a.name` SIRI-ET feed URL (`cc_by_4` open lane).
+    pub rt_siri_url: Option<String>,
+    /// Explicit host-scoped HTTP allowlist entry for SIRI (never a global TLS bypass).
+    pub rt_siri_allow_http_host: Option<String>,
+    /// Polling cadence for SIRI-ET in seconds.
+    pub rt_siri_poll_secs: u64,
 }
 
-/// Default live inference horizon (36 h: 6 h near tier + far tier), mirrored from the control
-/// plane's `--live-far-lookahead-secs`.
-pub const DEFAULT_FORECAST_HORIZON_SEC: i64 = 36 * 3600;
+impl ServeConfig {
+    /// Parses [`Self::rt_merge_mode`] into [`RtMergeMode`].
+    pub fn merge_mode(&self) -> RtMergeMode {
+        RtMergeMode::parse(&self.rt_merge_mode)
+    }
+}
 
 impl Default for ServeConfig {
     fn default() -> Self {
@@ -288,6 +362,13 @@ impl Default for ServeConfig {
             calendar_json_path: None,
             rt_fallback_url: None,
             forecast_horizon_sec: DEFAULT_FORECAST_HORIZON_SEC,
+            rt_openboards_enabled: false,
+            rt_merge_mode: DEFAULT_RT_MERGE_MODE.to_string(),
+            rt_openboards_allow_ml_features: false,
+            rt_openboards_feed_id: DEFAULT_RT_OPENBOARDS_FEED_ID.to_string(),
+            rt_siri_url: None,
+            rt_siri_allow_http_host: None,
+            rt_siri_poll_secs: DEFAULT_RT_SIRI_POLL_SECS,
         }
     }
 }
@@ -332,6 +413,28 @@ mod tests {
         assert!(cfg.transfer_times_path.is_none());
         assert!(cfg.calendar_json_path.is_none());
         assert!(cfg.rt_fallback_url.is_none());
+        assert!(!cfg.rt_openboards_enabled);
+        assert_eq!(cfg.rt_merge_mode, "layered");
+        assert_eq!(cfg.merge_mode(), RtMergeMode::Layered);
+        assert!(!cfg.rt_openboards_allow_ml_features);
+        assert_eq!(cfg.rt_openboards_feed_id, "openboards");
+        assert!(cfg.rt_siri_url.is_none());
+        assert!(cfg.rt_siri_allow_http_host.is_none());
+        assert_eq!(cfg.rt_siri_poll_secs, 60);
+    }
+
+    #[test]
+    fn rt_merge_mode_parses_supported_values() {
+        assert_eq!(RtMergeMode::parse("layered"), RtMergeMode::Layered);
+        assert_eq!(RtMergeMode::parse("FAILOVER"), RtMergeMode::Failover);
+        assert_eq!(RtMergeMode::parse("primary-only"), RtMergeMode::PrimaryOnly);
+        assert_eq!(RtMergeMode::parse("primary_only"), RtMergeMode::PrimaryOnly);
+        assert_eq!(RtMergeMode::parse("unknown"), RtMergeMode::Layered);
+        assert_eq!(RtMergeMode::PrimaryOnly.as_str(), "primary-only");
+        assert_eq!(
+            RtMergeMode::from_code(RtMergeMode::Failover.to_code()),
+            RtMergeMode::Failover
+        );
     }
 
     #[test]

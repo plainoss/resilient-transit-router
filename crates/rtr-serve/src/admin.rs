@@ -21,7 +21,7 @@ use crate::refresh::RefreshStats;
 use crate::reload::{ReloadReport, reload_timetable};
 use crate::shadow::ShadowStats;
 use crate::state::{AppState, ModelReloadReport, RouteCountersSnapshot};
-use crate::world::RuntimeObservabilitySnapshot;
+use crate::world::{RtSourcesObservabilitySnapshot, RuntimeObservabilitySnapshot};
 
 /// Optional bearer-token gate (`Authorization: Bearer <token>`).
 pub async fn require_admin(
@@ -69,6 +69,10 @@ pub struct StatusBody {
     pub transfer_times_configured: bool,
     pub calendar_json_configured: bool,
     pub rt_fallback_configured: bool,
+    pub rt_merge_mode: String,
+    pub rt_openboards_enabled: bool,
+    pub rt_siri_configured: bool,
+    pub rt_sources: RtSourcesObservabilitySnapshot,
     pub inference_failed: bool,
     pub calib_wal_offset: u64,
     pub uptime_sec: i64,
@@ -110,6 +114,12 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusBody> {
             || observability.transfer_times_loaded_hubs > 0,
         calendar_json_configured: state.config.calendar_json_path.is_some(),
         rt_fallback_configured: state.config.rt_fallback_url.is_some(),
+        rt_merge_mode: state.config.merge_mode().as_str().to_string(),
+        rt_openboards_enabled: state.config.rt_openboards_enabled
+            || state.world.rt_openboards_enabled(),
+        rt_siri_configured: state.config.rt_siri_url.is_some()
+            || state.world.rt_siri_configured(),
+        rt_sources: state.world.rt_sources_snapshot(),
         inference_failed: observability.inference_failed,
         calib_wal_offset: state.world.calib_wal_offset(),
         uptime_sec: now.get().saturating_sub(state.started_at.get()),
@@ -469,6 +479,126 @@ pub fn render_prometheus_metrics(state: &AppState) -> String {
         "Fraction of live trips with unknown operator/owner attribution.",
         obs.owner_unk_ratio,
     );
+    let rt_sources = state.world.rt_sources_snapshot();
+    push_metric(
+        &mut out,
+        "rtr_openboards_requests_total",
+        "counter",
+        "Total DB OpenBoards HTTP requests issued.",
+        rt_sources.openboards_requests,
+    );
+    push_metric(
+        &mut out,
+        "rtr_openboards_errors_total",
+        "counter",
+        "Total DB OpenBoards HTTP or decode errors.",
+        rt_sources.openboards_errors,
+    );
+    push_metric(
+        &mut out,
+        "rtr_openboards_429_total",
+        "counter",
+        "Total DB OpenBoards HTTP 429 rate-limit responses.",
+        rt_sources.openboards_429s,
+    );
+    push_metric(
+        &mut out,
+        "rtr_openboards_truncations_total",
+        "counter",
+        "Total DB OpenBoards transport-type responses truncated at the per-type cap.",
+        rt_sources.openboards_truncations,
+    );
+    push_metric(
+        &mut out,
+        "rtr_openboards_circuit_open",
+        "gauge",
+        "1 when the DB OpenBoards circuit breaker is open, 0 otherwise.",
+        u8::from(rt_sources.openboards_circuit_open),
+    );
+    push_metric(
+        &mut out,
+        "rtr_openboards_matched_trips",
+        "gauge",
+        "Trips matched from DB OpenBoards to the static timetable.",
+        rt_sources.openboards_matched_trips,
+    );
+    push_metric(
+        &mut out,
+        "rtr_openboards_platform_swaps",
+        "gauge",
+        "Active platform swaps observed from DB OpenBoards.",
+        rt_sources.openboards_platform_swaps,
+    );
+    push_metric(
+        &mut out,
+        "rtr_openboards_cancels",
+        "gauge",
+        "Cancelled trips/stops observed from DB OpenBoards.",
+        rt_sources.openboards_cancels,
+    );
+    push_metric(
+        &mut out,
+        "rtr_openboards_poll_duration_ms",
+        "gauge",
+        "Duration in milliseconds of the last DB OpenBoards poll sweep.",
+        rt_sources.openboards_poll_duration_ms,
+    );
+    push_metric(
+        &mut out,
+        "rtr_openboards_last_success_ts",
+        "gauge",
+        "Unix timestamp of the last successful DB OpenBoards poll (0 if none).",
+        rt_sources.openboards_last_success_ts,
+    );
+    push_metric(
+        &mut out,
+        "rtr_siri_requests_total",
+        "counter",
+        "Total SIRI-ET HTTP requests issued.",
+        rt_sources.siri_requests,
+    );
+    push_metric(
+        &mut out,
+        "rtr_siri_errors_total",
+        "counter",
+        "Total SIRI-ET HTTP or decode errors.",
+        rt_sources.siri_errors,
+    );
+    push_metric(
+        &mut out,
+        "rtr_siri_degraded",
+        "gauge",
+        "1 when the SIRI-ET lane is degraded/unreachable/stale, 0 otherwise.",
+        u8::from(rt_sources.siri_degraded),
+    );
+    push_metric(
+        &mut out,
+        "rtr_siri_matched_trips",
+        "gauge",
+        "Trips matched from SIRI-ET to the static timetable.",
+        rt_sources.siri_matched_trips,
+    );
+    push_metric(
+        &mut out,
+        "rtr_siri_last_success_ts",
+        "gauge",
+        "Unix timestamp of the last successful SIRI-ET poll (0 if none).",
+        rt_sources.siri_last_success_ts,
+    );
+    push_metric(
+        &mut out,
+        "rtr_rt_fallback_active",
+        "gauge",
+        "1 when serving fell back from primary OpenBoards RT to open RT sources, 0 otherwise.",
+        u8::from(assessment.rt.fallback_active),
+    );
+    push_metric(
+        &mut out,
+        "rtr_rt_commercial_gated_active",
+        "gauge",
+        "1 when the served RT overlay contains commercial-gated data, 0 otherwise.",
+        u8::from(assessment.rt.commercial_gated_active),
+    );
     out
 }
 
@@ -483,5 +613,59 @@ mod tests {
         assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
         assert!(!constant_time_eq(b"short", b"much-longer-secret-token"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn prometheus_metrics_include_openboards_siri_and_rt_mode_series() {
+        use crate::audit::AuditBus;
+        use crate::config::ServeConfig;
+        use rtr_core::{Clock, EpochSec};
+
+        struct TestClock(i64);
+        impl Clock for TestClock {
+            fn now_epoch_sec(&self) -> EpochSec {
+                EpochSec::new(self.0)
+            }
+        }
+
+        let clock: Arc<dyn Clock> = Arc::new(TestClock(2000));
+        let (audit, _rx) = AuditBus::new(16, Arc::clone(&clock));
+        let state = AppState::new(ServeConfig::default(), clock, audit, None).unwrap();
+        state.world.record_openboards_request();
+        state.world.record_openboards_error();
+        state.world.record_openboards_429();
+        state.world.record_openboards_truncation();
+        state.world.set_openboards_circuit_open(true);
+        state.world.set_openboards_stats(42, 7, 3, 1250, 1990);
+        state.world.record_siri_request();
+        state.world.record_siri_error();
+        state.world.set_siri_degraded(true);
+        state.world.set_siri_stats(19, 1980);
+
+        let rendered = render_prometheus_metrics(&state);
+        for expected in [
+            "rtr_openboards_requests_total 1",
+            "rtr_openboards_errors_total 1",
+            "rtr_openboards_429_total 1",
+            "rtr_openboards_truncations_total 1",
+            "rtr_openboards_circuit_open 1",
+            "rtr_openboards_matched_trips 42",
+            "rtr_openboards_platform_swaps 7",
+            "rtr_openboards_cancels 3",
+            "rtr_openboards_poll_duration_ms 1250",
+            "rtr_openboards_last_success_ts 1990",
+            "rtr_siri_requests_total 1",
+            "rtr_siri_errors_total 1",
+            "rtr_siri_degraded 1",
+            "rtr_siri_matched_trips 19",
+            "rtr_siri_last_success_ts 1980",
+            "rtr_rt_fallback_active 0",
+            "rtr_rt_commercial_gated_active 0",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing metric line `{expected}` in:\n{rendered}"
+            );
+        }
     }
 }
