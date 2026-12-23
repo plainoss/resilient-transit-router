@@ -139,6 +139,9 @@ export interface LegInfo {
   total_stops?: number;
   dep_track?: string | null;
   arr_track?: string | null;
+  track_changed?: boolean;
+  dep_track_changed?: boolean;
+  arr_track_changed?: boolean;
   dep_min: number;
   arr_min: number;
   live_delay_min: number | null;
@@ -305,6 +308,7 @@ export interface TripStopInfo {
   station_id: string;
   station_name: string;
   track?: string | null;
+  track_changed?: boolean;
   arr_min: number;
   dep_min: number;
   expected_delay_min: number | null;

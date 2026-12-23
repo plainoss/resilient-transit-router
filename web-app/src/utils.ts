@@ -401,6 +401,19 @@ export function itinEffDur(it: ResilientItinerary): number {
   return it.effective_duration_min ?? it.scheduled_duration_min;
 }
 
+export function legTrackChanged(
+  lg?: {
+    track_changed?: boolean;
+    dep_track_changed?: boolean;
+    arr_track_changed?: boolean;
+  } | null
+): { dep: boolean; arr: boolean } {
+  if (!lg) return { dep: false, arr: false };
+  const dep = Boolean(lg.dep_track_changed ?? (lg.track_changed && !lg.arr_track_changed));
+  const arr = Boolean(lg.arr_track_changed ?? (lg.track_changed && !lg.dep_track_changed));
+  return { dep, arr };
+}
+
 export function isItineraryCanceled(it: {
   is_canceled?: boolean;
   legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;

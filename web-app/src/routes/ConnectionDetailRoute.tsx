@@ -36,6 +36,7 @@ import {
   legDbDepDelay,
   legEstArrDelay,
   legEstDepDelay,
+  legTrackChanged,
   okToneClass,
   pct,
   pct1,
@@ -805,6 +806,7 @@ export function ConnectionDetailRoute() {
                       const schedDur = Math.max(1, lg.arr_min - lg.dep_min);
                       const dbDepD = legDbDepDelay(lg);
                       const dbArrD = legDbArrDelay(lg);
+                      const trackChg = legTrackChanged(lg);
                       const interCount = lg.intermediate_stops_count;
                       const hasInlineStops = interCount == null || interCount > 0;
                       const isInlineOpen = Boolean(expandedInlineLegs[li]);
@@ -860,7 +862,18 @@ export function ConnectionDetailRoute() {
                               <div className="itin-ep-body">
                                 <div className="itin-ep-head">
                                   <span className="itin-ep-name">{shortHubName(lg.from_name)}</span>
-                                  {lg.dep_track && <span className="gl-pill">Gl. {lg.dep_track}</span>}
+                                  {lg.dep_track && (
+                                    <span
+                                      className={`gl-pill${trackChg.dep ? ' is-changed' : ''}`}
+                                      title={trackChg.dep ? 'Platform changed' : undefined}
+                                      aria-label={
+                                        trackChg.dep ? `Platform changed to track ${lg.dep_track}` : undefined
+                                      }
+                                    >
+                                      Gl. {lg.dep_track}
+                                      {trackChg.dep && <span aria-hidden="true"> ⇄</span>}
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                             </div>
@@ -1011,7 +1024,20 @@ export function ConnectionDetailRoute() {
                                                   <span className={`itin-istop-name ${st.live_canceled ? 'is-skip' : ''}`}>
                                                     {st.station_name}
                                                   </span>
-                                                  {st.track && <span className="gl-pill">Gl. {st.track}</span>}
+                                                  {st.track && (
+                                                    <span
+                                                      className={`gl-pill${st.track_changed ? ' is-changed' : ''}`}
+                                                      title={st.track_changed ? 'Platform changed' : undefined}
+                                                      aria-label={
+                                                        st.track_changed
+                                                          ? `Platform changed to track ${st.track}`
+                                                          : undefined
+                                                      }
+                                                    >
+                                                      Gl. {st.track}
+                                                      {st.track_changed && <span aria-hidden="true"> ⇄</span>}
+                                                    </span>
+                                                  )}
                                                   {st.live_canceled && (
                                                     <span className="badge badge-bad">Skipped</span>
                                                   )}
@@ -1090,7 +1116,18 @@ export function ConnectionDetailRoute() {
                               <div className="itin-ep-body">
                                 <div className="itin-ep-head">
                                   <span className="itin-ep-name">{shortHubName(lg.to_name)}</span>
-                                  {lg.arr_track && <span className="gl-pill">Gl. {lg.arr_track}</span>}
+                                  {lg.arr_track && (
+                                    <span
+                                      className={`gl-pill${trackChg.arr ? ' is-changed' : ''}`}
+                                      title={trackChg.arr ? 'Platform changed' : undefined}
+                                      aria-label={
+                                        trackChg.arr ? `Platform changed to track ${lg.arr_track}` : undefined
+                                      }
+                                    >
+                                      Gl. {lg.arr_track}
+                                      {trackChg.arr && <span aria-hidden="true"> ⇄</span>}
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                             </div>
