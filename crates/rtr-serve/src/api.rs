@@ -373,6 +373,8 @@ struct TripStopInfo {
     station_id: String,
     station_name: String,
     track: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    track_changed: bool,
     arr_min: i64,
     dep_min: i64,
     arr_sched: i64,
@@ -744,6 +746,7 @@ pub async fn trip(
             seq: st.seq,
             station_id: stop.id.to_string(),
             station_name: resolve_display_stop_name(tt, Some(stop_idx), &stop.name),
+            track_changed: ev_track_changed && track.is_some(),
             track,
             arr_min,
             dep_min,
@@ -1004,6 +1007,10 @@ struct LegApiView {
     terminus_name: Option<String>,
     dep_track: Option<String>,
     arr_track: Option<String>,
+    #[serde(default)]
+    dep_track_changed: bool,
+    #[serde(default)]
+    arr_track_changed: bool,
     dep_min: i64,
     arr_min: i64,
     scheduled_dep_min: i64,
@@ -1280,6 +1287,15 @@ fn pmf_prob_in_range(pmf15: &[f32], min_d_min: i64, max_d_min: i64) -> f64 {
     mass.clamp(0.0, 1.0)
 }
 
+struct LegTrackInfo {
+    dep_track: Option<String>,
+    arr_track: Option<String>,
+    dep_track_changed: bool,
+    arr_track_changed: bool,
+    upstream_delay_min: Option<f64>,
+    upstream_station: Option<String>,
+}
+
 fn lookup_leg_tracks_and_upstream(
     tt: &Timetable,
     overlay: &RtOverlay,
@@ -1287,7 +1303,7 @@ fn lookup_leg_tracks_and_upstream(
     board_seq: u32,
     alight_seq: u32,
     need_upstream: bool,
-) -> (Option<String>, Option<String>, Option<f64>, Option<String>) {
+) -> LegTrackInfo {
     let stops = tt.stops_of_trip(trip_idx);
     let stop_times = tt.stop_times_of_trip(trip_idx);
     let mut board_pos: Option<usize> = None;
@@ -1300,20 +1316,30 @@ fn lookup_leg_tracks_and_upstream(
             alight_pos = Some(pos);
         }
     }
-    let track_at = |pos_opt: Option<usize>| -> Option<String> {
-        let pos = pos_opt?;
-        let stop_idx = *stops.get(pos)?;
-        let stop = tt.stop(stop_idx)?;
-        let pos_u32 = u32::try_from(pos).ok()?;
+    let track_at = |pos_opt: Option<usize>| -> (Option<String>, bool) {
+        let Some(pos) = pos_opt else {
+            return (None, false);
+        };
+        let Some(&stop_idx) = stops.get(pos) else {
+            return (None, false);
+        };
+        let Some(stop) = tt.stop(stop_idx) else {
+            return (None, false);
+        };
+        let Ok(pos_u32) = u32::try_from(pos) else {
+            return (None, false);
+        };
         let ev_track_changed = overlay.stop_event(trip_idx, pos).track_changed;
-        clean_platform_label(overlay.live_track_at(trip_idx, pos_u32)).or_else(|| {
+        let track = clean_platform_label(overlay.live_track_at(trip_idx, pos_u32)).or_else(|| {
             (!ev_track_changed)
                 .then(|| clean_platform_label(stop.platform_code.as_deref()))
                 .flatten()
-        })
+        });
+        let changed = ev_track_changed && track.is_some();
+        (track, changed)
     };
-    let dep_track = track_at(board_pos);
-    let arr_track = track_at(alight_pos);
+    let (dep_track, dep_track_changed) = track_at(board_pos);
+    let (arr_track, arr_track_changed) = track_at(alight_pos);
     let (upstream_delay_min, upstream_station) = if need_upstream {
         let limit = board_pos.unwrap_or(0);
         let mut found = (None, None);
@@ -1334,7 +1360,14 @@ fn lookup_leg_tracks_and_upstream(
     } else {
         (None, None)
     };
-    (dep_track, arr_track, upstream_delay_min, upstream_station)
+    LegTrackInfo {
+        dep_track,
+        arr_track,
+        dep_track_changed,
+        arr_track_changed,
+        upstream_delay_min,
+        upstream_station,
+    }
 }
 
 fn trip_id_string(tt: &Timetable, it: &ResilientItinerary, li: usize, trip_idx: u32) -> String {
@@ -2441,15 +2474,21 @@ fn build_itinerary_views(
                     let need_upstream = live_dep_delay_min.is_none()
                         && live_arr_delay_min.is_none()
                         && !live_canceled;
-                    let (dep_track, arr_track, live_upstream_delay_min, live_upstream_station) =
-                        lookup_leg_tracks_and_upstream(
-                            tt,
-                            overlay,
-                            TripIdx(l.trip_idx),
-                            l.board_seq,
-                            l.alight_seq,
-                            need_upstream,
-                        );
+                    let LegTrackInfo {
+                        dep_track,
+                        arr_track,
+                        dep_track_changed,
+                        arr_track_changed,
+                        upstream_delay_min: live_upstream_delay_min,
+                        upstream_station: live_upstream_station,
+                    } = lookup_leg_tracks_and_upstream(
+                        tt,
+                        overlay,
+                        TripIdx(l.trip_idx),
+                        l.board_seq,
+                        l.alight_seq,
+                        need_upstream,
+                    );
                     let is_telemetry_missing = live_dep_delay_min.is_none()
                         && live_arr_delay_min.is_none()
                         && live_upstream_delay_min.is_none()
@@ -2506,6 +2545,8 @@ fn build_itinerary_views(
                         terminus_name,
                         dep_track,
                         arr_track,
+                        dep_track_changed,
+                        arr_track_changed,
                         dep_min: leg_dep_min,
                         arr_min: leg_arr_min,
                         scheduled_dep_min: leg_dep_min,
@@ -4059,13 +4100,47 @@ mod tests {
                 track_overrides: vec![(0, "7".to_string()), (1, "de:08111:6000:1:9".to_string())],
             },
         );
-        let (dep_track, arr_track, _, _) =
-            lookup_leg_tracks_and_upstream(&tt, &ov, tidx, 1, 2, false);
-        assert_eq!(dep_track.as_deref(), Some("7"));
+        let info = lookup_leg_tracks_and_upstream(&tt, &ov, tidx, 1, 2, false);
+        assert_eq!(info.dep_track.as_deref(), Some("7"));
+        assert!(info.dep_track_changed);
         assert_eq!(
-            arr_track, None,
+            info.arr_track, None,
             "track_changed=true with unresolvable track must not fall back to stale static '2' or leak 'de:...'"
         );
+        assert!(!info.arr_track_changed);
+
+        // When only dep stop changed platform and arr stop stayed on scheduled track "2",
+        // only dep_track_changed is true.
+        ov.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::TrackChanged,
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::TrackChanged,
+                        track_changed: true,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::Scheduled,
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                ],
+                update_ts: None,
+                track_overrides: vec![(0, "7".to_string())],
+            },
+        );
+        let dep_only = lookup_leg_tracks_and_upstream(&tt, &ov, tidx, 1, 2, false);
+        assert_eq!(dep_only.dep_track.as_deref(), Some("7"));
+        assert!(dep_only.dep_track_changed);
+        assert_eq!(dep_only.arr_track.as_deref(), Some("2"));
+        assert!(!dep_only.arr_track_changed);
     }
 
     #[test]
@@ -4834,6 +4909,8 @@ mod tests {
             terminus_name: None,
             dep_track: None,
             arr_track: None,
+            dep_track_changed: false,
+            arr_track_changed: false,
             dep_min: 0,
             arr_min: 60,
             scheduled_dep_min: 0,
@@ -4856,14 +4933,24 @@ mod tests {
         };
 
         // Stray 0/0 scheduled RT entries must NOT trigger live summary leak on future dates.
-        assert!(!leg_has_active_live_rt(&mk_leg(
+        let scheduled_leg = mk_leg(
             Some(RtEpoch::from_utc(1_000)),
             Some(RtEpoch::from_utc(4_600)),
             Some(0),
             Some(0),
             RealtimeState::Scheduled,
             false,
-        )));
+        );
+        let json = serde_json::to_value(&scheduled_leg).unwrap();
+        assert_eq!(
+            json.get("dep_track_changed"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            json.get("arr_track_changed"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert!(!leg_has_active_live_rt(&scheduled_leg));
         assert!(!leg_has_active_live_rt(&mk_leg(
             None,
             None,
