@@ -33,10 +33,20 @@ pub struct FeedChangeState {
     pub entity_count: u64,
 }
 
+/// Optional class-scoped realtime coverage state (e.g. `"ICE"`, `"LD"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassCoverageState {
+    pub service_class: String,
+    pub active_trips: u64,
+    pub peak_active_trips: u64,
+    pub last_updated_ts: EpochSec,
+}
+
 /// Health counters maintained across GTFS-RT refreshes.
 #[derive(Debug, Clone, Default)]
 pub struct HealthCounters {
     feeds: HashMap<FeedId, FeedChangeState>,
+    class_coverage: HashMap<String, ClassCoverageState>,
     cumulative_delayed_ids: HashSet<TripIdx>,
     active_delayed_trips: u64,
     rt_freeze_threshold_sec: i64,
@@ -48,6 +58,7 @@ impl HealthCounters {
     pub fn new(rt_freeze_threshold_sec: i64) -> Self {
         Self {
             feeds: HashMap::new(),
+            class_coverage: HashMap::new(),
             cumulative_delayed_ids: HashSet::new(),
             active_delayed_trips: 0,
             rt_freeze_threshold_sec: rt_freeze_threshold_sec.max(1),
@@ -180,6 +191,164 @@ impl HealthCounters {
 
     pub fn feed_state(&self, feed_id: &FeedId) -> Option<&FeedChangeState> {
         self.feeds.get(feed_id)
+    }
+
+    /// Returns the configured freeze threshold in seconds.
+    pub fn rt_freeze_threshold_sec(&self) -> i64 {
+        self.rt_freeze_threshold_sec
+    }
+
+    /// Returns all tracked feed IDs sorted deterministically.
+    pub fn feed_ids(&self) -> Vec<FeedId> {
+        let mut ids: Vec<FeedId> = self.feeds.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Returns `true` if `feed_id` is tracked and its `last_entity_change_ts`
+    /// is older than `rt_freeze_threshold_sec` relative to `now`.
+    pub fn is_feed_frozen(&self, feed_id: &FeedId, now: EpochSec) -> bool {
+        self.feeds.get(feed_id).is_some_and(|f| {
+            now.checked_sub(f.last_entity_change_ts)
+                .is_some_and(|age| age > self.rt_freeze_threshold_sec)
+        })
+    }
+
+    /// Returns the number of tracked feeds whose payload changed within
+    /// `rt_freeze_threshold_sec` of `now`.
+    pub fn fresh_feed_count(&self, now: EpochSec) -> usize {
+        self.feeds
+            .values()
+            .filter(|f| {
+                now.checked_sub(f.last_entity_change_ts)
+                    .is_none_or(|age| age <= self.rt_freeze_threshold_sec)
+            })
+            .count()
+    }
+
+    /// Returns sorted feed IDs currently frozen relative to `now`.
+    pub fn frozen_feed_ids(&self, now: EpochSec) -> Vec<FeedId> {
+        let mut ids: Vec<FeedId> = self
+            .feeds
+            .values()
+            .filter(|f| {
+                now.checked_sub(f.last_entity_change_ts)
+                    .is_some_and(|age| age > self.rt_freeze_threshold_sec)
+            })
+            .map(|f| f.feed_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Returns `true` when at least one feed is tracked and **all** tracked
+    /// feeds are frozen relative to `now`.
+    pub fn all_feeds_frozen(&self, now: EpochSec) -> bool {
+        !self.feeds.is_empty() && self.fresh_feed_count(now) == 0
+    }
+
+    /// Records active RT trip coverage for a service class or bucket (e.g.
+    /// `"ICE"`, `"LD"`), tracking the observed peak for drop detection.
+    pub fn record_class_coverage(
+        &mut self,
+        service_class: impl Into<String>,
+        active_trips: u64,
+        updated_ts: EpochSec,
+    ) {
+        let key = service_class.into().trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        match self.class_coverage.get_mut(&key) {
+            Some(st) => {
+                st.active_trips = active_trips;
+                if active_trips > st.peak_active_trips {
+                    st.peak_active_trips = active_trips;
+                }
+                st.last_updated_ts = updated_ts;
+            }
+            None => {
+                self.class_coverage.insert(
+                    key.clone(),
+                    ClassCoverageState {
+                        service_class: key,
+                        active_trips,
+                        peak_active_trips: active_trips,
+                        last_updated_ts: updated_ts,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Returns the recorded coverage state for `service_class` (case-insensitive).
+    pub fn class_coverage(&self, service_class: &str) -> Option<&ClassCoverageState> {
+        let key = service_class.trim().to_ascii_uppercase();
+        self.class_coverage.get(&key)
+    }
+
+    /// Returns `true` when `service_class` had a peak baseline of at least
+    /// `min_baseline` active trips and current coverage has fallen below
+    /// `min_ratio_pct` percent of that peak.
+    pub fn is_class_coverage_dropped(
+        &self,
+        service_class: &str,
+        min_ratio_pct: u8,
+        min_baseline: u64,
+    ) -> bool {
+        let Some(st) = self.class_coverage(service_class) else {
+            return false;
+        };
+        if st.peak_active_trips < min_baseline || st.peak_active_trips == 0 {
+            return false;
+        }
+        let lhs = u128::from(st.active_trips).saturating_mul(100);
+        let rhs = u128::from(st.peak_active_trips).saturating_mul(u128::from(min_ratio_pct));
+        lhs < rhs
+    }
+
+    /// Resets peak coverage baselines (e.g. across service-day transitions).
+    pub fn reset_class_coverage_peaks(&mut self) {
+        for st in self.class_coverage.values_mut() {
+            st.peak_active_trips = st.active_trips;
+        }
+    }
+
+    /// Counts active (unpassed) RT-covered `"LD"` and `"ICE"` trips from `overlay`
+    /// and updates class-scoped coverage state.
+    pub fn record_ld_coverage_from_overlay(
+        &mut self,
+        tt: &Timetable,
+        overlay: &RtOverlay,
+        now: EpochSec,
+    ) {
+        let mut ld_active: u64 = 0;
+        let mut ice_active: u64 = 0;
+        for (&tidx, tr) in &overlay.trips {
+            if tr.state.is_unavailable() {
+                continue;
+            }
+            let Some(trip) = tt.trip(tidx) else {
+                continue;
+            };
+            let Some(line) = tt.line(trip.line) else {
+                continue;
+            };
+            if !line.is_long_distance {
+                continue;
+            }
+            let stops = tt.stop_times_of_trip(tidx);
+            let is_active = stops.last().is_some_and(|last| last.arr.as_epoch() >= now);
+            if !is_active {
+                continue;
+            }
+            ld_active = ld_active.saturating_add(1);
+            if line.service_class.eq_ignore_ascii_case("ICE") {
+                ice_active = ice_active.saturating_add(1);
+            }
+        }
+        self.record_class_coverage("LD", ld_active, now);
+        self.record_class_coverage("ICE", ice_active, now);
     }
 
     /// Produces a typed [`HealthSnapshot`] flagging `RtFrozen` or
@@ -411,5 +580,62 @@ mod tests {
         assert_eq!(hc.cumulative_delayed_today(), 0);
         assert_eq!(hc.active_delayed_trips(), 3);
         assert_eq!(hc.feed_state(&fid).unwrap().entity_count, 42);
+    }
+
+    #[test]
+    fn per_feed_freeze_helpers_distinguish_single_stall_from_total_freeze() {
+        let mut hc = HealthCounters::new(900);
+        let delfi = FeedId::new("delfi_rt").unwrap();
+        let siri = FeedId::new("has_a_name_siri").unwrap();
+
+        hc.record_feed_payload(delfi.clone(), b"delfi-v1", EpochSec::new(1_000), 100);
+        hc.record_feed_payload(siri.clone(), b"siri-v1", EpochSec::new(1_000), 50);
+
+        // Advance clock past freeze threshold: refresh siri with new bytes while
+        // delfi returns identical frozen bytes.
+        hc.record_feed_payload(delfi.clone(), b"delfi-v1", EpochSec::new(2_000), 100);
+        hc.record_feed_payload(siri.clone(), b"siri-v2", EpochSec::new(2_000), 55);
+
+        let now = EpochSec::new(2_000);
+        assert_eq!(hc.feed_ids(), vec![delfi.clone(), siri.clone()]);
+        assert!(hc.is_feed_frozen(&delfi, now));
+        assert!(!hc.is_feed_frozen(&siri, now));
+        assert!(!hc.is_feed_frozen(&FeedId::new("unknown_feed").unwrap(), now));
+        assert_eq!(hc.fresh_feed_count(now), 1);
+        assert_eq!(hc.frozen_feed_ids(now), vec![delfi.clone()]);
+        assert!(!hc.all_feeds_frozen(now));
+
+        // Existing snapshot() remains backward-compatible (still flags RtFrozen).
+        assert_eq!(hc.snapshot(now).degraded_reason, DegradedReason::RtFrozen);
+
+        // Once both feeds stall past 900s, all_feeds_frozen() becomes true.
+        let later = EpochSec::new(3_000);
+        assert_eq!(hc.fresh_feed_count(later), 0);
+        assert!(hc.all_feeds_frozen(later));
+        assert_eq!(hc.frozen_feed_ids(later), vec![delfi, siri]);
+    }
+
+    #[test]
+    fn class_coverage_tracks_ice_and_ld_drops() {
+        let mut hc = HealthCounters::with_defaults();
+        hc.record_class_coverage("ice", 100, EpochSec::new(1_000));
+        assert!(!hc.is_class_coverage_dropped("ICE", 50, 20));
+        assert_eq!(hc.class_coverage("ICE").unwrap().peak_active_trips, 100);
+
+        // Drop below 50% of peak triggers coverage drop alert.
+        hc.record_class_coverage("ICE", 40, EpochSec::new(1_300));
+        assert!(hc.is_class_coverage_dropped("ice", 50, 20));
+        assert_eq!(hc.class_coverage("ICE").unwrap().peak_active_trips, 100);
+
+        // Unknown class or peak below min_baseline does not trigger false drop.
+        assert!(!hc.is_class_coverage_dropped("NJ", 50, 10));
+        hc.record_class_coverage("NJ", 5, EpochSec::new(1_300));
+        hc.record_class_coverage("NJ", 1, EpochSec::new(1_400));
+        assert!(!hc.is_class_coverage_dropped("NJ", 50, 10));
+
+        // Resetting peaks re-anchors baseline at current active count.
+        hc.reset_class_coverage_peaks();
+        assert_eq!(hc.class_coverage("ICE").unwrap().peak_active_trips, 40);
+        assert!(!hc.is_class_coverage_dropped("ICE", 50, 20));
     }
 }

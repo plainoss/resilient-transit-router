@@ -421,11 +421,24 @@ fn decode_gtfs_rt_inner(
             let mut rt_events = Vec::with_capacity(tu.stop_time_update.len());
             let mut prev_sched = first_dep_epoch;
             for (pos, stu) in tu.stop_time_update.iter().enumerate() {
+                let matched_pos = matched_sched_stops.and_then(|ss| {
+                    stu.stop_sequence
+                        .and_then(|seq| ss.iter().position(|st| st.seq == seq))
+                        .or_else(|| {
+                            let sid = stu.stop_id.as_deref()?;
+                            let target_stop = tt.stop_idx_str(sid)?;
+                            let ts = matched_trip_stops?;
+                            ts.iter().position(|&s| s == target_stop)
+                        })
+                });
                 let Some(sidx) = stu
                     .stop_id
                     .as_deref()
                     .and_then(|s| tt.stop_idx_str(s))
-                    .or_else(|| matched_trip_stops.and_then(|ts| ts.get(pos).copied()))
+                    .or_else(|| {
+                        let ts = matched_trip_stops?;
+                        ts.get(matched_pos.unwrap_or(pos)).copied()
+                    })
                 else {
                     continue;
                 };
@@ -440,7 +453,8 @@ fn decode_gtfs_rt_inner(
                     .as_ref()
                     .and_then(|d| d.delay)
                     .and_then(sanitize_delay);
-                let fallback_st = matched_sched_stops.and_then(|ss| ss.get(pos));
+                let fallback_st =
+                    matched_sched_stops.and_then(|ss| ss.get(matched_pos.unwrap_or(pos)));
                 let arr_sched = stu
                     .arrival
                     .as_ref()
@@ -1645,5 +1659,75 @@ mod tests {
         assert_eq!(added.stops.len(), 2);
         assert_eq!(added.rt_events.first().unwrap().dep_delay_sec, Some(14_400));
         assert_eq!(added.rt_events.get(1).unwrap().arr_delay_sec, None);
+    }
+
+    #[test]
+    fn added_trip_partial_stop_time_update_aligns_by_stop_sequence() {
+        let (tt, _d, t1_id, _t2_id) = mini_tt(false);
+        let t1 = *tt.trip_instances(&t1_id).first().unwrap();
+        let msg = RawFeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(2_000),
+            },
+            entity: vec![RawFeedEntity {
+                id: "added-partial".into(),
+                is_deleted: None,
+                trip_update: Some(TripUpdate {
+                    trip: TripDescriptor {
+                        trip_id: Some("ADD_PARTIAL".into()),
+                        start_time: None,
+                        start_date: Some("20261222".into()),
+                        schedule_relationship: Some(TRIP_REL_ADDED),
+                        route_id: Some("S1_ROUTE".into()),
+                    },
+                    // First STU carries stop A's time so signature matches t1;
+                    // second entry tests seq alignment by omitting stop_id on seq 2.
+                    stop_time_update: vec![
+                        StopTimeUpdate {
+                            stop_sequence: Some(1),
+                            arrival: None,
+                            departure: Some(StopTimeEvent {
+                                delay: Some(0),
+                                time: Some(1_000),
+                                uncertainty: None,
+                            }),
+                            stop_id: Some("A".into()),
+                            schedule_relationship: Some(0),
+                        },
+                        StopTimeUpdate {
+                            stop_sequence: Some(2),
+                            arrival: Some(StopTimeEvent {
+                                delay: Some(60),
+                                time: None,
+                                uncertainty: None,
+                            }),
+                            departure: None,
+                            stop_id: Some("B".into()),
+                            schedule_relationship: Some(0),
+                        },
+                    ],
+                    timestamp: Some(2_000),
+                    delay: None,
+                }),
+                alert: None,
+            }],
+        };
+        let mut hc = HealthCounters::new(900);
+        let (ov, _) = decode_gtfs_rt_into_overlay_with_stats(
+            &msg.encode_to_vec(),
+            FeedId::new("rt").unwrap(),
+            EpochSec::new(2_000),
+            &tt,
+            &mut hc,
+            1,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        let added = ov.added_trips.first().unwrap();
+        assert_eq!(added.matched_static, Some(t1));
+        assert_eq!(added.sched_times.get(1).unwrap().arr, SchedEpoch::from_utc(2_000));
+        assert_eq!(added.sched_times.get(1).unwrap().seq, 2);
     }
 }

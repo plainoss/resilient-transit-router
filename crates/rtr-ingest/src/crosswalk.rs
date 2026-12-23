@@ -731,9 +731,12 @@ impl TieredStopResolver {
         }
 
         // Tier (b): fallback via (lat, lon) + normalized station name <= 500 m.
-        let cw_info = norm_eva
+        // Also resolve station coordinates/name via crosswalk.eva_for_ifopt when
+        // only an IFOPT is supplied (critical for SIRI-ET on opaque-ID gtfs.de feeds).
+        let eff_eva = norm_eva
             .as_deref()
-            .and_then(|e| crosswalk.station_coords(e));
+            .or_else(|| ifopt.and_then(|i| crosswalk.eva_for_ifopt(i)));
+        let cw_info = eff_eva.and_then(|e| crosswalk.station_coords(e));
         let coords = lat_lon.or_else(|| cw_info.map(|(lat, lon, _)| (lat, lon)));
         let eff_name = name_hint
             .filter(|s| !s.trim().is_empty())
@@ -1292,6 +1295,26 @@ mod tests {
         assert!(cw.learn_ifopt_prefix("8003368", "de:05315:11101:2:4"));
         assert_eq!(cw.station_ifopt_prefix("8003368"), Some("de:05315:11101"));
         assert!(!cw.learn_ifopt_prefix("8003368", "de:05315:11101:2:9"));
+    }
+
+    #[cfg(any(feature = "http", feature = "openboards", feature = "eu-xml"))]
+    #[test]
+    fn ifopt_only_resolves_via_crosswalk_eva_for_ifopt_on_opaque_gtfs_de() {
+        let (tt, _d, _t_re, _t_ice) = make_test_tt(false);
+        let cw = StationCrosswalk::load_hubs_json_file(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json"),
+        )
+        .unwrap();
+        let res = TieredStopResolver::build(&tt, &cw);
+        // No EVA, no name_hint, no lat_lon — only SIRI-style IFOPT with `_G` suffix.
+        let out = res.resolve(None, Some("de:06412:10_G"), None, None, &cw);
+        assert!(matches!(
+            out,
+            StopResolveOutcome::Resolved {
+                tier: StopResolveTier::GeoName,
+                ..
+            }
+        ));
     }
 
     #[test]

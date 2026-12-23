@@ -114,11 +114,9 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusBody> {
             || observability.transfer_times_loaded_hubs > 0,
         calendar_json_configured: state.config.calendar_json_path.is_some(),
         rt_fallback_configured: state.config.rt_fallback_url.is_some(),
-        rt_merge_mode: state.config.merge_mode().as_str().to_string(),
-        rt_openboards_enabled: state.config.rt_openboards_enabled
-            || state.world.rt_openboards_enabled(),
-        rt_siri_configured: state.config.rt_siri_url.is_some()
-            || state.world.rt_siri_configured(),
+        rt_merge_mode: state.world.rt_merge_mode().as_str().to_string(),
+        rt_openboards_enabled: state.world.rt_openboards_enabled(),
+        rt_siri_configured: state.world.rt_siri_configured(),
         rt_sources: state.world.rt_sources_snapshot(),
         inference_failed: observability.inference_failed,
         calib_wal_offset: state.world.calib_wal_offset(),
