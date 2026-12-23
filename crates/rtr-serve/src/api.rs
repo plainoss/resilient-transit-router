@@ -24,8 +24,8 @@ use rtr_core::{
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_routing::{
     CompiledHubTransfers, ForecastAvailability, ForecastSource, ResilientItinerary, RouteResponse,
-    TimetableRtView, compute_backward_corridor_bound, discover_candidates_with_corridor,
-    score_candidates,
+    TimetableRtView, compute_backward_corridor_bound, compute_backward_corridor_bound_with_static,
+    discover_candidates_with_corridor, score_candidates,
 };
 use rtr_timetable::station_search::{StationSuggestion, search_hubs};
 use rtr_timetable::{RtOverlay, Timetable, TripIdx};
@@ -257,12 +257,18 @@ pub async fn stations(
     State(state): Shared,
     Query(params): Query<StationParams>,
 ) -> Result<Response, ApiError> {
-    let tt = state
-        .world
-        .timetable()
-        .ok_or_else(|| ApiError::Unavailable("timetable not loaded".to_string()))?;
     let limit = params.limit.unwrap_or(12).clamp(1, 50);
-    let hits: Vec<StationResponseItem> = search_hubs(&tt, &params.q, limit)
+    let suggestions = match state.world.station_index() {
+        Some(idx) => idx.search(&params.q, limit),
+        None => {
+            let tt = state
+                .world
+                .timetable()
+                .ok_or_else(|| ApiError::Unavailable("timetable not loaded".to_string()))?;
+            search_hubs(&tt, &params.q, limit)
+        }
+    };
+    let hits: Vec<StationResponseItem> = suggestions
         .into_iter()
         .map(|s| {
             let id = s.cluster_id.canonical_key();
@@ -1988,20 +1994,34 @@ async fn execute_route(
     let job_req = req.clone();
     let route = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let view = TimetableRtView::new(&job_snapshot.timetable, &job_snapshot.overlay)
-            .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
-            .with_trip_juids(Some(&job_snapshot.trip_juids));
+        let view = TimetableRtView::new_cached(
+            &job_snapshot.timetable,
+            &job_snapshot.overlay,
+            &job_snapshot.coupling_index,
+            &job_snapshot.extra_routes,
+            &job_snapshot.route_max_pos_delay,
+        )
+        .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
+        .with_trip_juids(Some(&job_snapshot.trip_juids));
         let dest_key = job_req.destination.canonical_key();
         let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
             if let Some(cached) = job_snapshot.corridor_cache.get(&dest_key, job_req.mode) {
                 Some(cached)
             } else {
-                let built = Arc::new(compute_backward_corridor_bound(
-                    &view,
-                    &job_req.destination,
-                    job_req.mode,
-                    job_state.routing_config.raptor.corridor_config,
-                ));
+                let built = match job_snapshot.static_corridors.for_mode(job_req.mode) {
+                    Some(static_g) => Arc::new(compute_backward_corridor_bound_with_static(
+                        &view,
+                        &static_g,
+                        &job_req.destination,
+                        job_state.routing_config.raptor.corridor_config,
+                    )),
+                    None => Arc::new(compute_backward_corridor_bound(
+                        &view,
+                        &job_req.destination,
+                        job_req.mode,
+                        job_state.routing_config.raptor.corridor_config,
+                    )),
+                };
                 job_snapshot
                     .corridor_cache
                     .insert(dest_key, job_req.mode, Arc::clone(&built));

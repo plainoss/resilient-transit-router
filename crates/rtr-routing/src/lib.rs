@@ -26,8 +26,9 @@ pub use copula::{
     walk_triangular_params_with_platform,
 };
 pub use corridor::{
-    BackwardCorridorBound, CorridorConfig, UNREACHABLE_SEC, brute_force_feasible_sequences,
-    compute_backward_corridor_bound,
+    BackwardCorridorBound, CorridorConfig, StaticCorridorGraph, UNREACHABLE_SEC,
+    brute_force_feasible_sequences, build_static_corridor_graph, compute_backward_corridor_bound,
+    compute_backward_corridor_bound_with_static,
 };
 pub use error::{Result, RoutingError};
 pub use forecast::{
@@ -60,7 +61,9 @@ pub use rng::{
 };
 pub use rtr_core;
 pub use rtr_timetable;
-pub use rtr_timetable_adapter::TimetableRtView;
+pub use rtr_timetable_adapter::{
+    OverlayExtraRoutes, TimetableCouplingIndex, TimetableRtView, compute_route_max_pos_delay,
+};
 pub use timetable_view::{
     ClusterAccess, SyntheticStop, SyntheticTimetable, TimetableView, ViewFootpath, ViewStopRt,
     ViewStopTime, ViewTripMeta, mode_allows_service,

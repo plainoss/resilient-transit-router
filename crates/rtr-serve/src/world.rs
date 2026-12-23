@@ -18,7 +18,12 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtr_core::{EpochSec, JourneyUidV2, RealtimeState, TicketMode};
 use rtr_ingest::HealthCounters;
-use rtr_routing::{BackwardCorridorBound, CompiledHubTransfers, TimetableRtView};
+use rtr_routing::{
+    BackwardCorridorBound, CompiledHubTransfers, OverlayExtraRoutes, StaticCorridorGraph,
+    TimetableCouplingIndex, TimetableRtView, build_static_corridor_graph,
+    compute_route_max_pos_delay,
+};
+use rtr_timetable::station_search::StationSearchIndex;
 use rtr_timetable::{RtOverlay, Timetable, TripIdx, TripRt};
 use serde::Serialize;
 
@@ -30,10 +35,13 @@ pub const RT_HISTORY_TTL_SEC: i64 = 4 * 3600;
 const RT_HISTORY_MAX_TRIPS: usize = 50_000;
 
 /// Atomically swapped overlay state so `snapshot()` can never observe a new
-/// `corridor_cache` paired with an old `overlay` (or mismatched `cancelled_trips`).
+/// `corridor_cache` paired with an old `overlay` (or mismatched `cancelled_trips`
+/// / precomputed RT view indices).
 #[derive(Debug, Clone)]
 struct OverlayBundle {
     overlay: Arc<RtOverlay>,
+    extra_routes: Arc<OverlayExtraRoutes>,
+    route_max_pos_delay: Arc<Vec<i32>>,
     cancelled_trips: u64,
     corridor_cache: Arc<CorridorCache>,
 }
@@ -44,8 +52,43 @@ impl OverlayBundle {
         empty.generation = generation;
         Self {
             overlay: Arc::new(empty),
+            extra_routes: Arc::new(OverlayExtraRoutes::default()),
+            route_max_pos_delay: Arc::new(Vec::new()),
             cancelled_trips: 0,
             corridor_cache: Arc::new(CorridorCache::default()),
+        }
+    }
+}
+
+/// Precomputed static reverse CSR corridor graphs for `Regional` and `Flex`/`Sparpreis`.
+#[derive(Debug, Clone, Default)]
+pub struct StaticCorridorPair {
+    regional: Option<Arc<StaticCorridorGraph>>,
+    flex: Option<Arc<StaticCorridorGraph>>,
+}
+
+impl StaticCorridorPair {
+    fn build(
+        tt: &Timetable,
+        hub_transfers: Option<&CompiledHubTransfers>,
+        couplings: &TimetableCouplingIndex,
+    ) -> Self {
+        let empty_rt = RtOverlay::empty();
+        let empty_extra = OverlayExtraRoutes::default();
+        let view = TimetableRtView::new_cached(tt, &empty_rt, couplings, &empty_extra, &[])
+            .with_hub_transfers(hub_transfers);
+        let regional = Arc::new(build_static_corridor_graph(&view, TicketMode::Regional));
+        let flex = Arc::new(build_static_corridor_graph(&view, TicketMode::Flex));
+        Self {
+            regional: Some(regional),
+            flex: Some(flex),
+        }
+    }
+
+    pub fn for_mode(&self, mode: TicketMode) -> Option<Arc<StaticCorridorGraph>> {
+        match mode {
+            TicketMode::Regional => self.regional.clone(),
+            TicketMode::Flex | TicketMode::Sparpreis => self.flex.clone(),
         }
     }
 }
@@ -316,6 +359,10 @@ impl CorridorCache {
 pub struct WorldSnapshot {
     pub timetable: Arc<Timetable>,
     pub overlay: Arc<RtOverlay>,
+    pub extra_routes: Arc<OverlayExtraRoutes>,
+    pub route_max_pos_delay: Arc<Vec<i32>>,
+    pub coupling_index: Arc<TimetableCouplingIndex>,
+    pub static_corridors: Arc<StaticCorridorPair>,
     pub forecast: Arc<ForecastSnapshot>,
     pub hub_transfers: Option<Arc<CompiledHubTransfers>>,
     pub trip_juids: Arc<Vec<Option<JourneyUidV2>>>,
@@ -332,6 +379,9 @@ pub struct World {
     rt_history: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
     forecast: Arc<ArcSwap<ForecastSnapshot>>,
     hub_transfers: ArcSwapOption<CompiledHubTransfers>,
+    coupling_index: ArcSwap<TimetableCouplingIndex>,
+    station_index: ArcSwapOption<StationSearchIndex>,
+    static_corridors: ArcSwap<StaticCorridorPair>,
     trip_juids: ArcSwap<Vec<Option<JourneyUidV2>>>,
     trips_by_juid: ArcSwap<HashMap<JourneyUidV2, Vec<TripIdx>>>,
     health: ArcSwap<HealthCounters>,
@@ -365,6 +415,9 @@ impl World {
             rt_history: Mutex::new(HashMap::new()),
             forecast: Arc::new(ArcSwap::from_pointee(ForecastSnapshot::none(0, now))),
             hub_transfers: ArcSwapOption::from(None),
+            coupling_index: ArcSwap::from_pointee(TimetableCouplingIndex::default()),
+            station_index: ArcSwapOption::from(None),
+            static_corridors: ArcSwap::from_pointee(StaticCorridorPair::default()),
             trip_juids: ArcSwap::from_pointee(Vec::new()),
             trips_by_juid: ArcSwap::from_pointee(HashMap::new()),
             health: ArcSwap::from_pointee(HealthCounters::new(rt_freeze_threshold_sec)),
@@ -392,6 +445,10 @@ impl World {
 
     pub fn timetable(&self) -> Option<Arc<Timetable>> {
         self.timetable.load_full()
+    }
+
+    pub fn station_index(&self) -> Option<Arc<StationSearchIndex>> {
+        self.station_index.load_full()
     }
 
     pub fn overlay(&self) -> Arc<RtOverlay> {
@@ -542,7 +599,22 @@ impl World {
             .timetable
             .load_full()
             .map(|tt| Arc::new(rules.compile_for(&tt)));
+        let couplings = self.coupling_index.load_full();
+        let corridors = self
+            .timetable
+            .load_full()
+            .map(|tt| StaticCorridorPair::build(&tt, compiled.as_deref(), &couplings))
+            .unwrap_or_default();
         self.hub_transfers.store(compiled);
+        self.static_corridors.store(Arc::new(corridors));
+        let cur_bundle = self.overlay_bundle.load_full();
+        self.overlay_bundle.store(Arc::new(OverlayBundle {
+            overlay: Arc::clone(&cur_bundle.overlay),
+            extra_routes: Arc::clone(&cur_bundle.extra_routes),
+            route_max_pos_delay: Arc::clone(&cur_bundle.route_max_pos_delay),
+            cancelled_trips: cur_bundle.cancelled_trips,
+            corridor_cache: Arc::new(CorridorCache::default()),
+        }));
         self.swap_epoch.fetch_add(1, Ordering::SeqCst); // even: stable
     }
 
@@ -672,6 +744,13 @@ impl World {
         let compiled_hubs = self
             .transfer_times()
             .map(|cfg| Arc::new(cfg.to_hub_transfer_rules().compile_for(&tt)));
+        let couplings = Arc::new(TimetableCouplingIndex::build(&tt));
+        let station_idx = Arc::new(StationSearchIndex::build(&tt));
+        let corridors = Arc::new(StaticCorridorPair::build(
+            &tt,
+            compiled_hubs.as_deref(),
+            &couplings,
+        ));
         let juids = TimetableRtView::precompute_trip_juids(&tt);
         let mut by_juid: HashMap<JourneyUidV2, Vec<TripIdx>> = HashMap::new();
         for (i, slot) in juids.iter().enumerate() {
@@ -683,6 +762,9 @@ impl World {
             }
         }
         self.hub_transfers.store(compiled_hubs);
+        self.coupling_index.store(couplings);
+        self.station_index.store(Some(station_idx));
+        self.static_corridors.store(corridors);
         self.trip_juids.store(Arc::new(juids));
         self.trips_by_juid.store(Arc::new(by_juid));
         self.timetable.store(Some(tt));
@@ -733,11 +815,22 @@ impl World {
                 .unwrap_or_else(PoisonError::into_inner);
             retain_and_backfill_rt(&mut hist, &mut overlay, ref_ts);
         }
-        if let Some(tt) = self.timetable.load_full() {
+        let (extra_routes, route_max_pos_delay) = if let Some(tt) = self.timetable.load_full() {
             overlay.rebuild_fast_index(tt.n_trips());
-        }
+            (
+                Arc::new(OverlayExtraRoutes::build(&tt, &overlay)),
+                Arc::new(compute_route_max_pos_delay(&tt, &overlay)),
+            )
+        } else {
+            (
+                Arc::new(OverlayExtraRoutes::default()),
+                Arc::new(Vec::new()),
+            )
+        };
         self.overlay_bundle.store(Arc::new(OverlayBundle {
             overlay: Arc::new(overlay),
+            extra_routes,
+            route_max_pos_delay,
             cancelled_trips: cancelled,
             corridor_cache: Arc::new(CorridorCache::default()),
         }));
@@ -763,6 +856,8 @@ impl World {
             let bundle = self.overlay_bundle.load_full();
             let forecast = self.forecast.load_full();
             let hub_transfers = self.hub_transfers.load_full();
+            let coupling_index = self.coupling_index.load_full();
+            let static_corridors = self.static_corridors.load_full();
             let trip_juids = self.trip_juids.load_full();
             let trips_by_juid = self.trips_by_juid.load_full();
             let tt_generation = self.tt_generation.load(Ordering::SeqCst);
@@ -777,6 +872,10 @@ impl World {
             return Ok(WorldSnapshot {
                 timetable,
                 overlay: Arc::clone(&bundle.overlay),
+                extra_routes: Arc::clone(&bundle.extra_routes),
+                route_max_pos_delay: Arc::clone(&bundle.route_max_pos_delay),
+                coupling_index,
+                static_corridors,
                 forecast,
                 hub_transfers,
                 trip_juids,

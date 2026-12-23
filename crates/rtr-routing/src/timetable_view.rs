@@ -207,6 +207,20 @@ pub trait TimetableView: Sync {
         false
     }
 
+    /// Upper bound (seconds, `>= 0`) on the maximum positive RT delay across all
+    /// trips/stops on `route`, used for lossless RT FIFO binary search.
+    /// Returns `None` if unknown (caller falls back to scanning from trip offset `0`).
+    #[inline]
+    fn route_max_pos_delay_sec(&self, _route: u32) -> Option<i32> {
+        None
+    }
+
+    /// Visits trip indices that have realtime overlay records (plus unmatched virtual
+    /// trips). Returns `false` if unsupported (caller scans all `0..n_trips()`).
+    fn visit_rt_trip_ids(&self, _f: &mut dyn FnMut(u32)) -> bool {
+        false
+    }
+
     /// Lightweight `is_long_distance` check for all trips on `route`.
     #[inline]
     fn route_is_long_distance(&self, route: u32) -> Option<bool> {

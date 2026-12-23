@@ -110,6 +110,348 @@ impl BackwardCorridorBound {
     }
 }
 
+/// Precomputed static reverse CSR graph (compact `u32` edge weights) built once
+/// per immutable [`Timetable`] (and transfer policy). On every cache miss,
+/// [`compute_backward_corridor_bound_with_static`] skips scanning all static trips
+/// and only layers RT-faster-than-static hops + virtual `ADDED`/`DUPLICATED` trips
+/// before running a single fast `u32` reverse Dijkstra.
+#[derive(Debug, Clone)]
+pub struct StaticCorridorGraph {
+    n_stops: usize,
+    mode: TicketMode,
+    offsets: Vec<usize>,
+    edges: Vec<(u32, u32)>,
+}
+
+impl StaticCorridorGraph {
+    #[inline]
+    pub fn n_stops(&self) -> usize {
+        self.n_stops
+    }
+
+    #[inline]
+    pub fn mode(&self) -> TicketMode {
+        self.mode
+    }
+}
+
+/// Builds a [`StaticCorridorGraph`] for `mode` using static schedules, relaxed
+/// footpaths (`min_policy_transfer_sec`), stay-seated links, and wing couplings.
+pub fn build_static_corridor_graph<T: TimetableView>(
+    view: &T,
+    mode: TicketMode,
+) -> StaticCorridorGraph {
+    let n_stops = view.n_stops();
+    let min_policy_walk = i64::from(view.min_policy_transfer_sec());
+    let has_couplings = view.has_any_couplings();
+
+    let mut flat_edges: Vec<(u32, u32, u32)> = Vec::new();
+    let mut deg: Vec<u32> = vec![0u32; n_stops];
+    let mut push_edge = |v: usize, u: u32, w: i64| {
+        if v < n_stops && (u as usize) < n_stops {
+            let wu = u32::try_from(w.max(0)).unwrap_or(u32::MAX);
+            flat_edges.push((v as u32, u, wu));
+            deg[v] = deg[v].saturating_add(1);
+        }
+    };
+
+    for u in 0..n_stops {
+        view.visit_footpaths_from(u as u32, &mut |fp| {
+            let v = fp.to_stop as usize;
+            if v >= n_stops || v == u {
+                return;
+            }
+            let relaxed = if fp.is_inter_level {
+                0
+            } else {
+                let fast_scaled = (f64::from(fp.walk_sec) * 0.35).floor() as i64;
+                fast_scaled.max(0).min(min_policy_walk)
+            };
+            push_edge(v, u as u32, relaxed);
+        });
+    }
+
+    let mut st_buf = Vec::new();
+    let mut peer_buf = Vec::new();
+    let mut hop_min: Vec<i64> = Vec::new();
+    let mut route_stops_buf: Vec<u32> = Vec::new();
+
+    let n_routes = view.n_routes();
+    let mut used_route_fast_path = false;
+    if n_routes > 0 && view.route_trip_range(0).is_some() {
+        used_route_fast_path = true;
+        for r in 0..n_routes {
+            let rid = r as u32;
+            let Some((first_trip, n_trips)) = view.route_trip_range(rid) else {
+                continue;
+            };
+            if n_trips == 0 {
+                continue;
+            }
+            if let Some(is_ld) = view.route_is_long_distance(rid)
+                && !mode_allows_service(mode, is_ld)
+            {
+                continue;
+            }
+            view.fill_trip_stop_times(first_trip, &mut st_buf);
+            if st_buf.len() < 2 {
+                continue;
+            }
+            let n_hops = st_buf.len() - 1;
+            route_stops_buf.clear();
+            route_stops_buf.extend(st_buf.iter().map(|s| s.stop));
+            hop_min.clear();
+            hop_min.resize(n_hops, i64::MAX);
+
+            for k in 0..n_trips {
+                let tid = first_trip.saturating_add(k);
+                view.fill_trip_stop_times(tid, &mut st_buf);
+                if st_buf.len() < 2 {
+                    continue;
+                }
+                let local_hops = (st_buf.len() - 1).min(n_hops);
+                for pos in 0..local_hops {
+                    let a = st_buf[pos];
+                    let b = st_buf[pos + 1];
+                    let sched_dur = b.sched_arr.get().saturating_sub(a.sched_dep.get()).max(0);
+                    if sched_dur < hop_min[pos] {
+                        hop_min[pos] = sched_dur;
+                    }
+                }
+                if let Some(next_tid) = view.stay_seated_next(tid)
+                    && view
+                        .trip_is_long_distance(next_tid)
+                        .is_some_and(|ld| mode_allows_service(mode, ld))
+                    && let (Some(last), Some(first)) =
+                        (st_buf.last(), view.trip_stop_at(next_tid, 0))
+                {
+                    push_edge(first.stop as usize, last.stop, 0);
+                }
+                if has_couplings {
+                    for st in &st_buf {
+                        view.fill_coupling_peers_at(tid, st.stop, &mut peer_buf);
+                        for &peer in &peer_buf {
+                            if let Some(peer_st) = view.trip_stop_at(peer, 0)
+                                && st.stop != peer_st.stop
+                            {
+                                push_edge(peer_st.stop as usize, st.stop, 0);
+                            }
+                        }
+                    }
+                }
+            }
+            for (pos, &lb_w) in hop_min.iter().enumerate() {
+                if lb_w < i64::MAX {
+                    push_edge(
+                        route_stops_buf[pos + 1] as usize,
+                        route_stops_buf[pos],
+                        lb_w,
+                    );
+                }
+            }
+        }
+    }
+
+    if !used_route_fast_path {
+        let n_trips = view.n_trips();
+        for trip in 0..n_trips {
+            let tid = trip as u32;
+            let Some(is_ld) = view.trip_is_long_distance(tid) else {
+                continue;
+            };
+            if !mode_allows_service(mode, is_ld) {
+                continue;
+            }
+            view.fill_trip_stop_times(tid, &mut st_buf);
+            if st_buf.len() < 2 {
+                continue;
+            }
+            for pos in 0..(st_buf.len() - 1) {
+                let a = st_buf[pos];
+                let b = st_buf[pos + 1];
+                let sched_dur = b.sched_arr.get().saturating_sub(a.sched_dep.get()).max(0);
+                push_edge(b.stop as usize, a.stop, sched_dur);
+            }
+            if let Some(next_tid) = view.stay_seated_next(tid)
+                && view
+                    .trip_is_long_distance(next_tid)
+                    .is_some_and(|ld| mode_allows_service(mode, ld))
+                && let (Some(last), Some(first)) = (st_buf.last(), view.trip_stop_at(next_tid, 0))
+            {
+                push_edge(first.stop as usize, last.stop, 0);
+            }
+            if has_couplings {
+                for st in &st_buf {
+                    view.fill_coupling_peers_at(tid, st.stop, &mut peer_buf);
+                    for &peer in &peer_buf {
+                        if let Some(peer_st) = view.trip_stop_at(peer, 0)
+                            && st.stop != peer_st.stop
+                        {
+                            push_edge(peer_st.stop as usize, st.stop, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut offsets: Vec<usize> = Vec::with_capacity(n_stops + 1);
+    let mut acc = 0usize;
+    offsets.push(0);
+    for &d in &deg {
+        acc = acc.saturating_add(d as usize);
+        offsets.push(acc);
+    }
+    let mut cursor = offsets[..n_stops].to_vec();
+    let mut edges: Vec<(u32, u32)> = vec![(0, 0); acc];
+    for (v, u, w) in flat_edges {
+        let vi = v as usize;
+        let idx = cursor[vi];
+        edges[idx] = (u, w);
+        cursor[vi] = idx + 1;
+    }
+
+    StaticCorridorGraph {
+        n_stops,
+        mode,
+        offsets,
+        edges,
+    }
+}
+
+/// Fast provably admissible backward corridor bound using a precomputed
+/// [`StaticCorridorGraph`]: only inspects trips with RT overlay entries (plus
+/// virtual `ADDED`/`DUPLICATED` trips) instead of rescanning all static trips.
+pub fn compute_backward_corridor_bound_with_static<T: TimetableView>(
+    view: &T,
+    static_graph: &StaticCorridorGraph,
+    dest_cluster: &ClusterId,
+    config: CorridorConfig,
+) -> BackwardCorridorBound {
+    let n_stops = static_graph.n_stops;
+    let mode = static_graph.mode;
+    if n_stops != view.n_stops() {
+        return compute_backward_corridor_bound(view, dest_cluster, mode, config);
+    }
+    let mut rt_edges: Vec<(u32, u32, u32)> = Vec::new();
+    let mut rt_deg: Vec<u32> = vec![0u32; n_stops];
+    let mut st_buf = Vec::new();
+
+    let supported = view.visit_rt_trip_ids(&mut |tid| {
+        let Some(is_ld) = view.trip_is_long_distance(tid) else {
+            return;
+        };
+        if !mode_allows_service(mode, is_ld) {
+            return;
+        }
+        view.fill_trip_stop_times(tid, &mut st_buf);
+        if st_buf.len() < 2 {
+            return;
+        }
+        let is_virtual = view.trip_is_added_or_duplicated(tid);
+        for pos in 0..(st_buf.len() - 1) {
+            let a = st_buf[pos];
+            let b = st_buf[pos + 1];
+            let sched_dur = b.sched_arr.get().saturating_sub(a.sched_dep.get()).max(0);
+            let rt_a = view.trip_stop_rt(tid, pos);
+            let rt_b = view.trip_stop_rt(tid, pos + 1);
+            let eff_dep_rt = if rt_a.is_unavailable() {
+                a.sched_dep.get()
+            } else {
+                rt_a.rt_dep(a.sched_dep)
+                    .map(|r| r.get())
+                    .unwrap_or_else(|| a.sched_dep.get())
+            };
+            let eff_arr_rt = if rt_b.is_unavailable() {
+                b.sched_arr.get()
+            } else {
+                rt_b.rt_arr(b.sched_arr)
+                    .map(|r| r.get())
+                    .unwrap_or_else(|| b.sched_arr.get())
+            };
+            let rt_dur = eff_arr_rt.saturating_sub(eff_dep_rt).max(0);
+            if is_virtual || rt_dur < sched_dur {
+                let v = b.stop as usize;
+                let u = a.stop;
+                if v < n_stops && (u as usize) < n_stops {
+                    let w = u32::try_from(rt_dur.min(sched_dur)).unwrap_or(u32::MAX);
+                    rt_edges.push((v as u32, u, w));
+                    rt_deg[v] = rt_deg[v].saturating_add(1);
+                }
+            }
+        }
+    });
+    if !supported {
+        return compute_backward_corridor_bound(view, dest_cluster, mode, config);
+    }
+
+    let (rt_offsets, rt_csr) = if rt_edges.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let mut offsets = Vec::with_capacity(n_stops + 1);
+        let mut acc = 0usize;
+        offsets.push(0);
+        for &d in &rt_deg {
+            acc = acc.saturating_add(d as usize);
+            offsets.push(acc);
+        }
+        let mut cursor = offsets[..n_stops].to_vec();
+        let mut csr = vec![(0u32, 0u32); acc];
+        for (v, u, w) in rt_edges {
+            let vi = v as usize;
+            let idx = cursor[vi];
+            csr[idx] = (u, w);
+            cursor[vi] = idx + 1;
+        }
+        (offsets, csr)
+    };
+    let has_rt_csr = !rt_offsets.is_empty();
+
+    let mut dist = vec![UNREACHABLE_SEC; n_stops];
+    let mut heap: BinaryHeap<Reverse<(i64, u32)>> = BinaryHeap::new();
+    for acc_stop in view.cluster_access_stops(dest_cluster) {
+        let s = acc_stop.stop as usize;
+        if s < n_stops && dist[s] > 0 {
+            dist[s] = 0;
+            heap.push(Reverse((0, acc_stop.stop)));
+        }
+    }
+
+    while let Some(Reverse((d, u))) = heap.pop() {
+        let ui = u as usize;
+        if ui >= n_stops || d > dist[ui] {
+            continue;
+        }
+        let s_start = static_graph.offsets[ui];
+        let s_end = static_graph.offsets[ui + 1];
+        for &(prev, w) in &static_graph.edges[s_start..s_end] {
+            let pi = prev as usize;
+            let nd = d.saturating_add(i64::from(w));
+            if pi < n_stops && nd < dist[pi] {
+                dist[pi] = nd;
+                heap.push(Reverse((nd, prev)));
+            }
+        }
+        if has_rt_csr {
+            let r_start = rt_offsets[ui];
+            let r_end = rt_offsets[ui + 1];
+            for &(prev, w) in &rt_csr[r_start..r_end] {
+                let pi = prev as usize;
+                let nd = d.saturating_add(i64::from(w));
+                if pi < n_stops && nd < dist[pi] {
+                    dist[pi] = nd;
+                    heap.push(Reverse((nd, prev)));
+                }
+            }
+        }
+    }
+
+    BackwardCorridorBound {
+        lb_sec_to_dest: dist,
+        config,
+    }
+}
+
 /// Computes the provably admissible backward corridor lower bound via reverse
 /// Dijkstra over the relaxed graph.
 ///

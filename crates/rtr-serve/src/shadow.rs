@@ -372,9 +372,15 @@ impl ShadowForecastSlots {
         };
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let view = TimetableRtView::new(&job.snapshot.timetable, &job.snapshot.overlay)
-                .with_hub_transfers(job.snapshot.hub_transfers.as_deref())
-                .with_trip_juids(Some(&job.snapshot.trip_juids));
+            let view = TimetableRtView::new_cached(
+                &job.snapshot.timetable,
+                &job.snapshot.overlay,
+                &job.snapshot.coupling_index,
+                &job.snapshot.extra_routes,
+                &job.snapshot.route_max_pos_delay,
+            )
+            .with_hub_transfers(job.snapshot.hub_transfers.as_deref())
+            .with_trip_juids(Some(&job.snapshot.trip_juids));
             let cached_corr = if job.routing.raptor.enable_corridor_pruning {
                 let dest_key = job.request.destination.canonical_key();
                 job.snapshot.corridor_cache.get(&dest_key, job.request.mode)
