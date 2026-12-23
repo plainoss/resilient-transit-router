@@ -715,7 +715,8 @@ export function ConnectionDetailRoute() {
                             Math.max(1, itinEstArrMin(it) - itinEstDepMin(it))
                           )}) · `
                         : ''}
-                      {freshnessLabel ? `${freshnessLabel} · ` : ''}DB left · Est if ≠
+                      {freshnessLabel ? `${freshnessLabel} · ` : ''}
+                      <span style={{ whiteSpace: 'nowrap' }}>DB left · Est if ≠</span>
                     </span>
                   </div>
 

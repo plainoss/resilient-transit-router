@@ -1992,8 +1992,9 @@ async fn execute_route(
     let job_state = Arc::clone(state);
     let job_snapshot = snapshot.clone();
     let job_req = req.clone();
-    let route = tokio::task::spawn_blocking(move || {
+    let (route, phase_timings) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let t_corr = Instant::now();
         let view = TimetableRtView::new_cached(
             &job_snapshot.timetable,
             &job_snapshot.overlay,
@@ -2030,11 +2031,21 @@ async fn execute_route(
         } else {
             None
         };
+        struct PhaseTimings {
+            corridor_ms: f64,
+            discover_ms: f64,
+            prune_ms: f64,
+            mc_ms: f64,
+            n_raw: usize,
+            n_pruned: usize,
+        }
+        let corridor_ms = t_corr.elapsed().as_secs_f64() * 1e3;
         let routing_cfg = Arc::clone(&job_state.routing_config);
         let forecast = Arc::clone(&job_snapshot.forecast);
         job_state
             .pool
-            .install(|| -> Result<RouteResponse, ApiError> {
+            .install(|| -> Result<(RouteResponse, PhaseTimings), ApiError> {
+                let t_disc = Instant::now();
                 let mut cands = discover_candidates_with_corridor(
                     &view,
                     &*forecast,
@@ -2042,13 +2053,25 @@ async fn execute_route(
                     &routing_cfg.raptor,
                     corridor.as_deref(),
                 )?;
+                let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
+                let n_raw = cands.len();
+                let t_prune = Instant::now();
                 prune_candidates_pre_mc(&mut cands);
-                Ok(score_candidates(
-                    cands,
-                    &*forecast,
-                    &job_req,
-                    now,
-                    &routing_cfg,
+                let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
+                let n_pruned = cands.len();
+                let t_mc = Instant::now();
+                let resp = score_candidates(cands, &*forecast, &job_req, now, &routing_cfg);
+                let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
+                Ok((
+                    resp,
+                    PhaseTimings {
+                        corridor_ms,
+                        discover_ms,
+                        prune_ms,
+                        mc_ms,
+                        n_raw,
+                        n_pruned,
+                    },
                 ))
             })
     })
@@ -2253,11 +2276,26 @@ async fn execute_route(
         generations: snapshot.generations,
     });
 
+    let total_ms = started.elapsed().as_secs_f64() * 1e3;
+    let server_timing = format!(
+        "corridor;dur={:.2}, discover;dur={:.2}, prune;dur={:.2};desc=\"{}->{}\", mc;dur={:.2}, total;dur={:.2}",
+        phase_timings.corridor_ms,
+        phase_timings.discover_ms,
+        phase_timings.prune_ms,
+        phase_timings.n_raw,
+        phase_timings.n_pruned,
+        phase_timings.mc_ms,
+        total_ms,
+    );
     let mut resp = (StatusCode::OK, Json(&body)).into_response();
     resp.headers_mut().insert(
         HeaderName::from_static(REPLAY_MANIFEST_HEADER),
         header_value,
     );
+    if let Ok(st_val) = HeaderValue::from_str(&server_timing) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("server-timing"), st_val);
+    }
     Ok(resp)
 }
 

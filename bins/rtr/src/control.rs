@@ -101,6 +101,7 @@ pub struct ControlConfig {
     pub archive_max_mb: u64,
     pub archive_retention_hours: u64,
     pub ml_threads: usize,
+    pub ml_interval_secs: u64,
     pub live_lookahead_secs: i64,
     pub live_max_stops_per_trip: usize,
     pub live_max_batches: usize,
@@ -121,6 +122,7 @@ impl Default for ControlConfig {
             archive_max_mb: DEFAULT_ARCHIVE_MAX_MB,
             archive_retention_hours: DEFAULT_ARCHIVE_RETENTION_HOURS,
             ml_threads: 0,
+            ml_interval_secs: 120,
             live_lookahead_secs: DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC,
             live_max_stops_per_trip: DEFAULT_LIVE_MAX_STOPS_PER_TRIP,
             live_max_batches: DEFAULT_LIVE_MAX_BATCHES,
@@ -2108,6 +2110,7 @@ impl ControlPlane {
             max_batches: cfg.live_max_batches.max(1),
             calendar,
             enable_recalibrator: cfg.enable_recalibrator,
+            ml_interval_secs: cfg.ml_interval_secs,
         };
         let worker = std::thread::Builder::new()
             .name("rtr-ml-worker".to_string())
@@ -2255,6 +2258,7 @@ struct LiveInferParams {
     max_batches: usize,
     calendar: Option<Arc<HolidayCalendar>>,
     enable_recalibrator: bool,
+    ml_interval_secs: u64,
 }
 
 impl Default for LiveInferParams {
@@ -2265,6 +2269,7 @@ impl Default for LiveInferParams {
             max_batches: DEFAULT_LIVE_MAX_BATCHES,
             calendar: None,
             enable_recalibrator: true,
+            ml_interval_secs: 120,
         }
     }
 }
@@ -2396,6 +2401,8 @@ fn run_inference_worker(
     let mut hub_topo_cache: Option<HubTopologyCache> = None;
     let mut rt_history = RtHistoryState::default();
     let mut forecast_retention = ForecastRetention::default();
+    let mut last_infer_champ: Option<(EpochSec, u64, Option<String>)> = None;
+    let mut last_infer_chall: Option<(EpochSec, u64, Option<String>)> = None;
 
     // Replay retained WAL segments on startup so online calibration survives restarts.
     if params.enable_recalibrator {
@@ -2516,7 +2523,25 @@ fn run_inference_worker(
                     .enable_recalibrator
                     .then_some((&delay_recal, &cancel_recal));
 
-                if let Some(ref c) = champ {
+                let interval_sec = i64::try_from(params.ml_interval_secs).unwrap_or(i64::MAX);
+                let champ_sha = champ.as_ref().map(|c| c.bundle_sha256.clone());
+                let chall_sha = chall.as_ref().map(|c| c.bundle_sha256.clone());
+                let is_due = |last: &Option<(EpochSec, u64, Option<String>)>,
+                              sha: &Option<String>| {
+                    match last {
+                        None => true,
+                        Some((prev_ts, prev_epoch, prev_sha)) => {
+                            params.ml_interval_secs == 0
+                                || *prev_epoch != tt_epoch
+                                || prev_sha != sha
+                                || now.get().saturating_sub(prev_ts.get()) >= interval_sec
+                        }
+                    }
+                };
+                let champ_due = champ.is_some() && is_due(&last_infer_champ, &champ_sha);
+                let chall_due = chall.is_some() && is_due(&last_infer_chall, &chall_sha);
+
+                if champ_due && let Some(ref c) = champ {
                     match infer_snapshot_with_context(
                         &world_snap.timetable,
                         &world_snap.overlay,
@@ -2549,6 +2574,7 @@ fn run_inference_worker(
                                 owner_unk_ratio: stats.owner_unk_ratio,
                                 n_nodes: stats.n_nodes,
                             };
+                            last_infer_champ = Some((now, tt_epoch, champ_sha.clone()));
                             tracing::info!(
                                 role = "champion",
                                 n_nodes = stats.n_nodes,
@@ -2584,7 +2610,7 @@ fn run_inference_worker(
                         }
                     }
                 }
-                if let Some(ref ch) = chall {
+                if chall_due && let Some(ref ch) = chall {
                     match infer_snapshot_with_context(
                         &world_snap.timetable,
                         &world_snap.overlay,
@@ -2605,6 +2631,7 @@ fn run_inference_worker(
                                     "challenger",
                                     Arc::new(source),
                                 ))));
+                            last_infer_chall = Some((now, tt_epoch, chall_sha.clone()));
                             tracing::info!(
                                 role = "challenger",
                                 n_nodes = stats.n_nodes,

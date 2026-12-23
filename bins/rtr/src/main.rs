@@ -254,6 +254,12 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     enable_recalibrator: bool,
+
+    /// Minimum seconds between heavy GNN inference cycles (`0` = run on every RT tick).
+    /// RT polling and WAL outcome settlement always run on `--rt-poll-secs`.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_ML_INTERVAL_SECS", default_value_t = 120)]
+    ml_interval_secs: u64,
 }
 
 fn init_tracing() {
@@ -514,6 +520,7 @@ async fn run(args: Args) -> Result<(), String> {
             archive_max_mb: args.archive_max_mb,
             archive_retention_hours: args.archive_retention_hours,
             ml_threads: args.ml_threads,
+            ml_interval_secs: args.ml_interval_secs,
             live_lookahead_secs: args.live_lookahead_secs,
             live_max_stops_per_trip: args.live_max_stops_per_trip,
             live_max_batches: args.live_max_batches,
