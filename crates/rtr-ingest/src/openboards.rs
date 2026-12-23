@@ -1765,7 +1765,10 @@ pub fn decode_openboards_into_overlay(
         let rank_key = (tidx, pos, ev.direction);
         let prev_rank = best_event_rank.get(&rank_key).copied();
         let wins_rank = prev_rank.is_none_or(|pr| ev_rank >= pr);
-        let supersedes_cancel = matches!(cancel_rank.get(&tidx).copied(), Some(cr) if ev.time_type == TimeType::Real && ev_rank > cr);
+        let supersedes_cancel = !ev.journey_cancelled
+            && !ev.stop_cancelled
+            && delay_sec.is_some()
+            && matches!(cancel_rank.get(&tidx).copied(), Some(cr) if ev.time_type == TimeType::Real && ev_rank > cr);
 
         if ev.journey_cancelled {
             let cur_cr = cancel_rank.get(&tidx).copied().unwrap_or(0);
@@ -2799,5 +2802,70 @@ mod tests {
         );
         assert_eq!(out_c.inner().overlay.trip_state(t_re60), RealtimeState::Cancelled);
         assert_eq!(out_c.inner().stats.trip_cancels, 1);
+
+        // Two journey_cancelled events where REAL follows SCHEDULE must STAY Cancelled.
+        let both_cancel_resp = BoardResponse {
+            departures: vec![
+                BoardEntry {
+                    eva_number: Some("8000105".into()),
+                    journey_id: Some("J_BC_1".into()),
+                    time_schedule: Some("2026-12-23T20:34:00+01:00".into()),
+                    time: Some("2026-12-23T20:34:00+01:00".into()),
+                    time_type: Some("SCHEDULE".into()),
+                    journey_info: Some(JourneyInfo {
+                        journey_cancelled: true,
+                        ..Default::default()
+                    }),
+                    transport: Some(TransportInfo {
+                        category: Some("RE".into()),
+                        journey_number: Some(4681),
+                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                BoardEntry {
+                    eva_number: Some("8098105".into()),
+                    journey_id: Some("J_BC_2".into()),
+                    time_schedule: Some("2026-12-23T20:34:00+01:00".into()),
+                    time: Some("2026-12-23T20:34:00+01:00".into()),
+                    time_type: Some("REAL".into()),
+                    journey_info: Some(JourneyInfo {
+                        journey_cancelled: true,
+                        ..Default::default()
+                    }),
+                    transport: Some(TransportInfo {
+                        category: Some("RE".into()),
+                        journey_number: Some(4681),
+                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let batches_bc = vec![GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
+            direction: BoardDirection::Departure,
+            requested_evas: vec!["8000105".into()],
+            board_config: BoardConfiguration::Direct,
+            response: both_cancel_resp,
+            raw_sha256: "ff".repeat(32),
+            truncated_types: vec![],
+            elapsed: Duration::from_millis(1),
+        })];
+        let out_bc = decode_openboards_into_overlay(
+            &batches_bc,
+            FeedId::new("openboards").unwrap(),
+            now,
+            &tt,
+            &mut cw,
+            &resolver,
+            &matcher,
+            &mut health,
+            3,
+        );
+        assert_eq!(out_bc.inner().overlay.trip_state(t_re60), RealtimeState::Cancelled);
+        assert_eq!(out_bc.inner().stats.trip_cancels, 1);
     }
 }
