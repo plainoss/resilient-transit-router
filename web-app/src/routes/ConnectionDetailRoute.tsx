@@ -25,6 +25,7 @@ import {
   classifyTransitProduct,
   connectionOkColor,
   deadlineBannerState,
+  detailVerdict,
   fmtDelta,
   fmtDur,
   fmtFeedFreshness,
@@ -32,6 +33,7 @@ import {
   itinEffDur,
   itinEstArrMin,
   itinEstDepMin,
+  ledgerColumnLabels,
   legDbArrDelay,
   legDbDepDelay,
   legEstArrDelay,
@@ -376,25 +378,8 @@ export function ConnectionDetailRoute() {
   const fcLabel = forecastLabel(it ?? {});
   const cancelFlags = it ? canceledTimeFlags(it) : { strikeDep: false, strikeArr: false };
 
-  const verdict = !it || !routeData
-    ? null
-    : it.is_canceled
-    ? null
-    : dlImpossible
-    ? { cls: 'badge-mid', kind: 'warn' as const, text: `Cannot arrive by ${dlStr}` }
-    : it.id === routeData.best_tradeoff_id
-    ? {
-        cls: 'badge-brand',
-        kind: 'best' as const,
-        text: `Best trade-off · ${
-          fmtDelta(it.metrics.delta_vs_fastest_min) === 'Fastest'
-            ? 'fastest overall'
-            : `${fmtDelta(it.metrics.delta_vs_fastest_min)} vs fastest`
-        }`,
-      }
-    : it.metrics.is_pareto_optimal && !it.metrics.is_fsd_dominated
-    ? { cls: 'badge-good', kind: 'good' as const, text: 'Top trade-off' }
-    : null;
+  const verdict = detailVerdict(it, routeData, dlImpossible, dlStr);
+  const ledgerLabels = ledgerColumnLabels(hasAnyLiveLeg);
 
   return (
     <dialog
@@ -785,12 +770,12 @@ export function ConnectionDetailRoute() {
                           )}) · `
                         : ''}
                       {freshnessLabel ? `${freshnessLabel} · ` : ''}
-                      <span style={{ whiteSpace: 'nowrap' }}>DB left · Est if ≠</span>
+                      <span style={{ whiteSpace: 'nowrap' }}>{ledgerLabels.keyHint}</span>
                     </span>
                   </div>
 
                   <div className="itin-ledger-head" aria-label="Itinerary columns">
-                    <span className="ledger-col-hdr">DB</span>
+                    <span className="ledger-col-hdr">{ledgerLabels.leftCol}</span>
                     <span className="ledger-col-hdr">Est</span>
                     <span aria-hidden="true" />
                     <span>Leg / Gl.</span>

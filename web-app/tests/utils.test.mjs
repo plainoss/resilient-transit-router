@@ -12,16 +12,19 @@ import {
   computeWindowRanking,
   connectionOkColor,
   deadlineBannerState,
+  detailVerdict,
   extractApiErrorMessage,
   fmtTime,
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
   isItineraryPast,
+  ledgerColumnLabels,
   legResidualOverrun,
   legTrackChanged,
   liveBadgeState,
   matchesStationFilter,
   okToneClass,
+  topFallbackOf,
   transferRiskAssessment,
 } from '../src/utils.ts';
 
@@ -690,4 +693,87 @@ test('legTrackChanged respects per-endpoint flags without false-highlighting unc
   assert.deepEqual(legTrackChanged({ track_changed: true }), { dep: true, arr: true });
   assert.deepEqual(legTrackChanged({ track_changed: false }), { dep: false, arr: false });
   assert.deepEqual(legTrackChanged(null), { dep: false, arr: false });
+});
+
+test('topFallbackOf picks the highest-probability fallback across all entries on a transfer node', () => {
+  const rb38 = {
+    trigger_label: 'miss',
+    next_trip_id: 'fb_rb38',
+    next_route_short: 'RB 38',
+    next_dep_min: 500,
+    wait_added_min: 10,
+    expected_final_arr_min: 513,
+    expected_added_delay_min: 10,
+    trigger_prob: 0.08,
+    joint_prob: 0.08,
+    min_trigger_delay_min: 5,
+    max_trigger_delay_min: 15,
+    catch_prob: 1,
+    expected_trigger_arr_min: 495,
+    missed_route_short: 'S 6',
+    missed_dep_min: 498,
+    fallback_legs: [],
+  };
+  const s12 = {
+    ...rb38,
+    next_trip_id: 'fb_s12',
+    next_route_short: 'S 12',
+    next_dep_min: 507,
+    expected_final_arr_min: 520,
+    trigger_prob: 0.3,
+    joint_prob: 0.3,
+  };
+  const it = makeItinerary({ transfer_nodes: [makeTransfer({ fallbacks: [rb38, s12] })] });
+  const top = topFallbackOf(it);
+  assert.ok(top);
+  assert.equal(top.next_route_short, 'S 12');
+  assert.equal(top.joint_prob, 0.3);
+});
+
+test('ledgerColumnLabels uses Sched copy when no live DB telemetry is present', () => {
+  assert.deepEqual(ledgerColumnLabels(false), {
+    leftCol: 'Sched',
+    keyHint: 'Sched left · Est if ≠',
+  });
+  assert.deepEqual(ledgerColumnLabels(true), {
+    leftCol: 'DB',
+    keyHint: 'DB left · Est if ≠',
+  });
+});
+
+test('detailVerdict avoids crowning single-row refetches and low-reliability Pareto rows', () => {
+  const best = makeItinerary({
+    id: 'it_best',
+    transfers: 0,
+    metrics: { ...makeItinerary().metrics, is_pareto_optimal: true, delta_vs_fastest_min: 0 },
+  });
+  const riskyPareto = makeItinerary({
+    id: 'it_risky',
+    transfers: 1,
+    metrics: {
+      ...makeItinerary().metrics,
+      is_pareto_optimal: true,
+      prob_no_missed_transfer: 0.54,
+      delta_vs_fastest_min: 8,
+    },
+  });
+  const safePareto = makeItinerary({
+    id: 'it_safe',
+    transfers: 1,
+    metrics: {
+      ...makeItinerary().metrics,
+      is_pareto_optimal: true,
+      prob_no_missed_transfer: 0.88,
+      delta_vs_fastest_min: 12,
+    },
+  });
+
+  // Single re-fetched row: never crowned against itself
+  assert.equal(detailVerdict(best, { itineraries: [best], best_tradeoff_id: 'it_best' }, false, ''), null);
+
+  // Full multi-option list
+  const list = { itineraries: [best, riskyPareto, safePareto], best_tradeoff_id: 'it_best' };
+  assert.equal(detailVerdict(best, list, false, '')?.text, 'Best trade-off · fastest overall');
+  assert.equal(detailVerdict(riskyPareto, list, false, ''), null);
+  assert.equal(detailVerdict(safePareto, list, false, '')?.text, 'Top trade-off');
 });
