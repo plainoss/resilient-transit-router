@@ -76,9 +76,30 @@ const MAX_RT_HISTORY_ENTRIES: usize = 500_000;
 const CALENDAR_HORIZON_WARN_DAYS: i64 = 180;
 const LATE_THRESHOLD_SEC: i32 = 360;
 const FEATURE_CLIP_ABS: f32 = 20.0;
-const STD_EPS: f32 = 1e-6;
+const DEGENERATE_STD_EPS: f32 = 1e-3;
+const TRAINED_MAX_HORIZON_MIN: f64 = 210.0;
+const PRIOR_RAMP_START_MIN: f64 = 30.0;
+const PRIOR_RAMP_END_MIN: f64 = 120.0;
 const OBS_WEIGHT_MAX_EXCLUSIVE: f32 = MAX_OBS_UPSTREAM_WEIGHT - 0.01;
 const MIN_PROB_CLAMP: f64 = 1e-6;
+
+/// Conservative empirical 15-bin delay prior for unanchored long-distance (FV: ICE/IC/EC)
+/// legs, aligned with `DELAY_BIN_BOUNDS_MIN` and `eval_audit.sqlite` realized rates at
+/// `h >= 120m` (mean ~6.98m, P(>5m)=31.0%, P(>15m)=16.0%, monotonic density/min).
+const FV_UNANCHORED_PMF15: [f32; NUM_DELAY_BINS] = [
+    0.450, 0.100, 0.060, 0.043, 0.037, // <=5m: 0.690
+    0.045, 0.050, 0.055, // 5..15m: 0.150
+    0.045, 0.058, 0.033, 0.014, 0.007, 0.002, 0.001, // >15m: 0.160
+];
+
+/// Conservative empirical 15-bin delay prior for unanchored regional (RV: RE/RB/S/MEX)
+/// legs, aligned with `DELAY_BIN_BOUNDS_MIN` and `eval_audit.sqlite` realized rates at
+/// `h >= 120m` (mean ~1.86m, P(>5m)=9.4%, P(>15m)=1.8%, monotonic density/min).
+const RV_UNANCHORED_PMF15: [f32; NUM_DELAY_BINS] = [
+    0.580, 0.146, 0.085, 0.055, 0.040, // <=5m: 0.906
+    0.030, 0.026, 0.020, // 5..15m: 0.076
+    0.007, 0.0055, 0.003, 0.0013, 0.0007, 0.0003, 0.0002, // >15m: 0.018
+];
 
 /// Resolves the ML inference worker thread cap (`0` = auto `(avail / 2).clamp(2, 4)`).
 ///
@@ -375,7 +396,12 @@ impl EmbeddedScaler {
     #[inline]
     fn standardize(&self, idx: usize, raw: f32) -> f32 {
         let m = self.mean.get(idx).copied().unwrap_or(0.0);
-        let s = self.std.get(idx).copied().unwrap_or(1.0).max(STD_EPS);
+        let s = self.std.get(idx).copied().unwrap_or(1.0);
+        // Constant or near-constant training columns (e.g. `h_over_210` with std=0)
+        // must standardize to 0.0 rather than dividing by 1e-6 and slamming to ±20σ.
+        if !s.is_finite() || s < DEGENERATE_STD_EPS {
+            return 0.0;
+        }
         let z = (raw - m) / s;
         if z.is_finite() {
             z.clamp(-FEATURE_CLIP_ABS, FEATURE_CLIP_ABS)
@@ -2901,6 +2927,11 @@ struct NodeMeta {
     feed_id: u32,
     sched_arr_sec: i64,
     obs_upstream_weight: f32,
+    h_arr_min_raw: f64,
+    has_ris_snapshot: bool,
+    has_obs_upstream: bool,
+    is_long_distance: bool,
+    is_canceled_ris: bool,
 }
 
 struct OwnedRtrmInputs {
@@ -4205,12 +4236,17 @@ fn materialize_batch(
             let num_start = cur_node.saturating_mul(n_num);
             let mask_start = cur_node.saturating_mul(n_mask);
             let mut obs_weight = 0.0f32;
+            let h_arr_min_raw = ((st.arr.get() - now_s) as f64 / 60.0).max(0.0);
+            let mut has_obs_upstream_node = false;
+            let mut is_canceled_node = false;
 
             if let Some(sc) = scaler {
                 col_vals.fill(None);
                 let is_can = is_can_vec.get(pos).copied().unwrap_or(false);
+                is_canceled_node = is_can;
                 let is_plat_chg = is_plat_chg_vec.get(pos).copied().unwrap_or(false);
                 let up = upstream.get(pos);
+                has_obs_upstream_node = up.is_some_and(|u| u.has_obs);
 
                 // Live RT features
                 let d_ris_opt = if is_can {
@@ -4633,8 +4669,13 @@ fn materialize_batch(
                         }
                     }
 
-                    // Schedule / geometry / calendar features
-                    let h_arr_min = ((st.arr.get() - now_s) as f64 / 60.0).max(0.0);
+                    // Schedule / geometry / calendar features.
+                    // Both `s2_l4_can_only_v2` and `s3_l4_live_only_v1` were trained strictly
+                    // on horizons in `[0, 210]` min (`h_over_210` std == 0.0). Clamp all
+                    // horizon features to `[0, TRAINED_MAX_HORIZON_MIN]` so tomorrow's trains
+                    // never extrapolate out-of-distribution to `+20σ`, while keeping
+                    // `h_arr_min_raw` in `NodeMeta` for the post-inference prior guard.
+                    let h_arr_min = h_arr_min_raw.clamp(0.0, TRAINED_MAX_HORIZON_MIN);
                     let h_log = h_arr_min.ln_1p();
                     write_node_features(sc, xnr, xmr, &mut col_vals, "h_arr_min", h_arr_min);
                     write_node_features(sc, xnr, xmr, &mut col_vals, "log1p_h_arr_min", h_log);
@@ -4653,16 +4694,9 @@ fn materialize_batch(
                         xmr,
                         &mut col_vals,
                         "h_arr_clamped_210",
-                        h_arr_min.clamp(0.0, 210.0),
+                        h_arr_min,
                     );
-                    write_node_features(
-                        sc,
-                        xnr,
-                        xmr,
-                        &mut col_vals,
-                        "h_over_210",
-                        (h_arr_min - 210.0).max(0.0),
-                    );
+                    write_node_features(sc, xnr, xmr, &mut col_vals, "h_over_210", 0.0);
                     let stops_to_term = total_stops.saturating_sub(1).saturating_sub(pos);
                     write_node_features(
                         sc,
@@ -5030,6 +5064,11 @@ fn materialize_batch(
                 feed_id: feed_u32,
                 sched_arr_sec: st.arr.get(),
                 obs_upstream_weight: obs_weight,
+                h_arr_min_raw,
+                has_ris_snapshot,
+                has_obs_upstream: has_obs_upstream_node,
+                is_long_distance,
+                is_canceled_ris: is_canceled_node,
             });
 
             let flat_trip = t_row.saturating_mul(trip_len).saturating_add(out_pos);
@@ -5097,8 +5136,203 @@ fn outputs_all_finite(out: &RtrmOutputs) -> bool {
         && out.factors.iter().all(|v| v.is_finite())
 }
 
-/// Applies online delay offset (preserving `0.0 <= p50 <= p80 <= p90 <= p95 <= cvar90`
-/// finite) and cancellation log-odds bias (clamping `p_cancel` finite in `(0, 1)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RecalibratedForecast {
+    expected: f64,
+    p50: f64,
+    p80: f64,
+    p90: f64,
+    p95: f64,
+    cvar90: f64,
+    p_cancel: f64,
+    pmf15: [f32; NUM_DELAY_BINS],
+    p_gt5: f64,
+    p_gt15: f64,
+}
+
+fn normalize_pmf15(pmf: &mut [f32; NUM_DELAY_BINS]) {
+    let mut sum = 0.0f64;
+    for bin in pmf.iter_mut() {
+        let v = f64::from(*bin);
+        if v.is_finite() && v > 0.0 {
+            sum += v;
+        } else {
+            *bin = 0.0;
+        }
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for bin in pmf.iter_mut() {
+            *bin = (f64::from(*bin) * inv) as f32;
+        }
+    } else if let Some(first) = pmf.first_mut() {
+        *first = 1.0;
+    }
+}
+
+/// Computes `(p_gt5, p_gt15)` strictly from `pmf15` using `DELAY_BIN_BOUNDS_MIN`
+/// (bins with `lo >= 5.0` are `5..15`; bins with `lo >= 15.0` are `8..15`),
+/// ensuring `0.0 <= p_gt15 <= p_gt5 <= 1.0` and exact agreement with MC sampling.
+fn tail_probs_from_pmf15(pmf: &[f32; NUM_DELAY_BINS]) -> (f64, f64) {
+    let mut p_gt5 = 0.0f64;
+    let mut p_gt15 = 0.0f64;
+    for (&p, &(lo, _)) in pmf.iter().zip(DELAY_BIN_BOUNDS_MIN.iter()) {
+        let pf = if p.is_finite() {
+            f64::from(p).max(0.0)
+        } else {
+            0.0
+        };
+        if lo >= 5.0 {
+            p_gt5 += pf;
+        }
+        if lo >= 15.0 {
+            p_gt15 += pf;
+        }
+    }
+    let gt5 = p_gt5.clamp(0.0, 1.0);
+    let gt15 = p_gt15.clamp(0.0, gt5);
+    (gt5, gt15)
+}
+
+/// Mean delay (min) matching `rtr_routing::copula::sample_delay_from_cdf15`
+/// (bin 0 is a point mass at `0.0`; bins `1..15` are uniform over `[lo, hi]`).
+fn pmf15_mean(pmf: &[f32; NUM_DELAY_BINS]) -> f64 {
+    let mut total = 0.0f64;
+    let mut acc = 0.0f64;
+    for (idx, (&p, &(lo, hi))) in pmf.iter().zip(DELAY_BIN_BOUNDS_MIN.iter()).enumerate() {
+        let pf = if p.is_finite() {
+            f64::from(p).max(0.0)
+        } else {
+            0.0
+        };
+        let mid = if idx == 0 { 0.0 } else { 0.5 * (lo + hi) };
+        acc += pf * mid;
+        total += pf;
+    }
+    if total > 0.0 { acc / total } else { 0.0 }
+}
+
+/// Quantile (min) matching `rtr_routing::copula::sample_delay_from_cdf15`.
+fn pmf15_quantile(pmf: &[f32; NUM_DELAY_BINS], q: f64) -> f64 {
+    let qc = q.clamp(0.0, 1.0);
+    let mut total = 0.0f64;
+    for &p in pmf.iter() {
+        if p.is_finite() && p > 0.0 {
+            total += f64::from(p);
+        }
+    }
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let target = qc * total;
+    let mut prev_cdf = 0.0f64;
+    for (idx, (&p, &(lo, hi))) in pmf.iter().zip(DELAY_BIN_BOUNDS_MIN.iter()).enumerate() {
+        let pf = if p.is_finite() {
+            f64::from(p).max(0.0)
+        } else {
+            0.0
+        };
+        let cdf = prev_cdf + pf;
+        if target <= cdf || idx == NUM_DELAY_BINS - 1 {
+            if idx == 0 {
+                return 0.0;
+            }
+            let frac = if pf > 1e-12 {
+                ((target - prev_cdf) / pf).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            return (lo + frac * (hi - lo)).max(0.0);
+        }
+        prev_cdf = cdf;
+    }
+    0.0
+}
+
+fn pmf15_cvar90(pmf: &[f32; NUM_DELAY_BINS]) -> f64 {
+    [0.91, 0.93, 0.95, 0.97, 0.99]
+        .iter()
+        .map(|&q| pmf15_quantile(pmf, q))
+        .sum::<f64>()
+        / 5.0
+}
+
+/// Shifts a 15-bin delay PMF by `delay_offset_min`, re-binning mass into
+/// `DELAY_BIN_BOUNDS_MIN` (bin 0 acts as a point mass at `0.0` shifted to `max(0, off)`,
+/// matching `copula.rs`; bins `1..15` shift uniformly as `[lo + off, hi + off]`,
+/// clamping probability below `0.5` into bin 0 and above `180.0` into bin 14).
+fn shift_pmf15(raw_pmf: &[f32; NUM_DELAY_BINS], delay_offset_min: f64) -> [f32; NUM_DELAY_BINS] {
+    let off = if delay_offset_min.is_finite() {
+        delay_offset_min
+    } else {
+        0.0
+    };
+    let mut out = [0.0f32; NUM_DELAY_BINS];
+    if off == 0.0 {
+        out = *raw_pmf;
+        normalize_pmf15(&mut out);
+        return out;
+    }
+    let mut acc = [0.0f64; NUM_DELAY_BINS];
+    let last_idx = NUM_DELAY_BINS.saturating_sub(1);
+    for (src_idx, (&p_raw, &(src_lo, src_hi))) in
+        raw_pmf.iter().zip(DELAY_BIN_BOUNDS_MIN.iter()).enumerate()
+    {
+        let mass = if p_raw.is_finite() {
+            f64::from(p_raw).max(0.0)
+        } else {
+            0.0
+        };
+        if mass <= 0.0 {
+            continue;
+        }
+        if src_idx == 0 {
+            let pos = off.max(0.0);
+            let mut placed = false;
+            for (dst_slot, &(_, dst_hi)) in acc.iter_mut().zip(DELAY_BIN_BOUNDS_MIN.iter()) {
+                if pos <= dst_hi {
+                    *dst_slot += mass;
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed && let Some(last) = acc.last_mut() {
+                *last += mass;
+            }
+            continue;
+        }
+        let sh_lo = src_lo + off;
+        let sh_hi = src_hi + off;
+        let width = (sh_hi - sh_lo).max(1e-12);
+        for (dst_idx, (dst_slot, &(dst_lo, dst_hi))) in
+            acc.iter_mut().zip(DELAY_BIN_BOUNDS_MIN.iter()).enumerate()
+        {
+            let eff_lo = if dst_idx == 0 {
+                f64::NEG_INFINITY
+            } else {
+                dst_lo
+            };
+            let eff_hi = if dst_idx == last_idx {
+                f64::INFINITY
+            } else {
+                dst_hi
+            };
+            let ov = sh_hi.min(eff_hi) - sh_lo.max(eff_lo);
+            if ov > 0.0 {
+                *dst_slot += mass * (ov / width);
+            }
+        }
+    }
+    for (dst, &val) in out.iter_mut().zip(acc.iter()) {
+        *dst = val as f32;
+    }
+    normalize_pmf15(&mut out);
+    out
+}
+
+/// Applies online delay offset consistently to quantiles, expected value, and `pmf15`
+/// (recomputing `p_gt5` and `p_gt15` from the recalibrated `pmf15` so MC sampling stays
+/// aligned with the online recalibrator), plus cancellation log-odds bias.
 #[allow(clippy::too_many_arguments)]
 fn apply_recalibration(
     expected: f64,
@@ -5108,9 +5342,10 @@ fn apply_recalibration(
     p95: f64,
     cvar90: f64,
     p_cancel: f64,
+    raw_pmf15: &[f32; NUM_DELAY_BINS],
     delay_offset_min: f64,
     cancel_delta_logit: f64,
-) -> (f64, f64, f64, f64, f64, f64, f64) {
+) -> RecalibratedForecast {
     let off = if delay_offset_min.is_finite() {
         delay_offset_min
     } else {
@@ -5125,15 +5360,110 @@ fn apply_recalibration(
     let cvar90_adj = finite_nonneg(cvar90 + off).max(p95_adj);
     let p_cancel_adj =
         apply_cancel_prob(p_cancel, cancel_delta_logit).clamp(MIN_PROB_CLAMP, 1.0 - MIN_PROB_CLAMP);
-    (
-        exp_adj,
-        p50_adj,
-        p80_adj,
-        p90_adj,
-        p95_adj,
-        cvar90_adj,
-        p_cancel_adj,
-    )
+    let pmf15 = shift_pmf15(raw_pmf15, off);
+    let (p_gt5, p_gt15) = tail_probs_from_pmf15(&pmf15);
+    RecalibratedForecast {
+        expected: exp_adj,
+        p50: p50_adj,
+        p80: p80_adj,
+        p90: p90_adj,
+        p95: p95_adj,
+        cvar90: cvar90_adj,
+        p_cancel: p_cancel_adj,
+        pmf15,
+        p_gt5,
+        p_gt15,
+    }
+}
+
+/// Prior blend weight for unanchored (`!has_ris_snapshot && !has_obs_upstream`) legs.
+/// Live observed legs, upstream-observed legs, and canceled stops always return `0.0`.
+fn unanchored_prior_weight(
+    has_ris_snapshot: bool,
+    has_obs_upstream: bool,
+    is_canceled_ris: bool,
+    h_arr_min_raw: f64,
+) -> f64 {
+    if has_ris_snapshot || has_obs_upstream || is_canceled_ris {
+        return 0.0;
+    }
+    if !h_arr_min_raw.is_finite() {
+        return 1.0;
+    }
+    ((h_arr_min_raw - PRIOR_RAMP_START_MIN) / (PRIOR_RAMP_END_MIN - PRIOR_RAMP_START_MIN))
+        .clamp(0.0, 1.0)
+}
+
+/// Conservative floor against optimistic collapse of unanchored `live=False` forecasts
+/// (in `live_only_schema_v1`, `d_ris` has no mask column and imputes to `0.0`, which causes
+/// unanchored tomorrow ICE predictions to collapse to `exp ~1.0m, P(>15m) ~0.3%`).
+///
+/// Only lifts forecasts whose mean or `P(>15m)` falls below the class-stratified German
+/// rail unconditional prior; never drags down higher-delay predictions and never touches
+/// live observed (`has_ris_snapshot=1`), upstream-observed, or canceled legs.
+fn apply_unanchored_prior_guard(
+    fc: RecalibratedForecast,
+    has_ris_snapshot: bool,
+    has_obs_upstream: bool,
+    is_canceled_ris: bool,
+    is_long_distance: bool,
+    h_arr_min_raw: f64,
+) -> RecalibratedForecast {
+    let w = unanchored_prior_weight(
+        has_ris_snapshot,
+        has_obs_upstream,
+        is_canceled_ris,
+        h_arr_min_raw,
+    );
+    if w <= 0.0 {
+        return fc;
+    }
+    let prior_pmf = if is_long_distance {
+        &FV_UNANCHORED_PMF15
+    } else {
+        &RV_UNANCHORED_PMF15
+    };
+    let prior_mean = pmf15_mean(prior_pmf);
+    let (_, prior_gt15) = tail_probs_from_pmf15(prior_pmf);
+    let fc_pmf_mean = pmf15_mean(&fc.pmf15);
+    // Only blend when both mean and >15m tail fall below the prior so the convex
+    // combination can never decrease `pmf15_mean` or `p_gt15`.
+    if fc.expected >= prior_mean || fc_pmf_mean >= prior_mean || fc.p_gt15 >= prior_gt15 {
+        return fc;
+    }
+    let mut blended = [0.0f32; NUM_DELAY_BINS];
+    for (dst, (&m, &p)) in blended
+        .iter_mut()
+        .zip(fc.pmf15.iter().zip(prior_pmf.iter()))
+    {
+        let mv = if m.is_finite() {
+            f64::from(m).max(0.0)
+        } else {
+            0.0
+        };
+        let pv = f64::from(p).max(0.0);
+        *dst = ((1.0 - w) * mv + w * pv) as f32;
+    }
+    normalize_pmf15(&mut blended);
+    let (p_gt5, p_gt15) = tail_probs_from_pmf15(&blended);
+    let expected = fc.expected.max(pmf15_mean(&blended));
+    let p50 = fc.p50.max(pmf15_quantile(&blended, 0.50));
+    let p80 = fc.p80.max(pmf15_quantile(&blended, 0.80)).max(p50);
+    let p90 = fc.p90.max(pmf15_quantile(&blended, 0.90)).max(p80);
+    let p95 = fc.p95.max(pmf15_quantile(&blended, 0.95)).max(p90);
+    let cvar90 = fc.cvar90.max(pmf15_cvar90(&blended)).max(p95);
+    RecalibratedForecast {
+        expected,
+        p50,
+        p80,
+        p90,
+        p95,
+        cvar90,
+        p_cancel: fc.p_cancel,
+        pmf15: blended,
+        p_gt5,
+        p_gt15,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5313,47 +5643,64 @@ fn infer_snapshot_tiered(
                 });
             }
 
-            let (expected, p50, p80, p90, p95, cvar90, p_cancel) =
-                if let Some((delay_recal, cancel_recal)) = recalibrators {
-                    apply_recalibration(
-                        expected_raw,
-                        p50_raw,
-                        p80_raw,
-                        p90_raw,
-                        p95_raw,
-                        cvar90_raw,
-                        p_cancel_raw,
-                        delay_recal.offset_for_feed(meta.feed_id),
-                        cancel_recal.delta_logit_for_feed(meta.feed_id),
-                    )
-                } else {
-                    (
-                        expected_raw,
-                        p50_raw,
-                        p80_raw,
-                        p90_raw,
-                        p95_raw,
-                        cvar90_raw,
-                        p_cancel_raw,
-                    )
-                };
-
-            let mut pmf15 = [0.0f32; NUM_DELAY_BINS];
+            let mut pmf15_raw = [0.0f32; NUM_DELAY_BINS];
             let mut prev_cdf = 0.0f64;
-            let mut pmf_sum = 0.0f64;
-            for (bin, &(_, hi)) in pmf15.iter_mut().zip(DELAY_BIN_BOUNDS_MIN.iter()) {
+            for (bin, &(_, hi)) in pmf15_raw.iter_mut().zip(DELAY_BIN_BOUNDS_MIN.iter()) {
                 let cdf = moln_cdf_f64(w0, w_mix, mu, sigma, hi);
                 let mass = (cdf - prev_cdf).max(0.0);
                 *bin = mass as f32;
-                pmf_sum += mass;
                 prev_cdf = cdf.max(prev_cdf);
             }
-            if pmf_sum > 0.0 {
-                let inv = (1.0 / pmf_sum) as f32;
-                for bin in &mut pmf15 {
-                    *bin *= inv;
+            normalize_pmf15(&mut pmf15_raw);
+
+            let recal = if let Some((delay_recal, cancel_recal)) = recalibrators {
+                apply_recalibration(
+                    expected_raw,
+                    p50_raw,
+                    p80_raw,
+                    p90_raw,
+                    p95_raw,
+                    cvar90_raw,
+                    p_cancel_raw,
+                    &pmf15_raw,
+                    delay_recal.offset_for_feed(meta.feed_id),
+                    cancel_recal.delta_logit_for_feed(meta.feed_id),
+                )
+            } else {
+                let (p_gt5_norm, p_gt15_norm) = tail_probs_from_pmf15(&pmf15_raw);
+                RecalibratedForecast {
+                    expected: expected_raw,
+                    p50: p50_raw,
+                    p80: p80_raw,
+                    p90: p90_raw,
+                    p95: p95_raw,
+                    cvar90: cvar90_raw,
+                    p_cancel: p_cancel_raw,
+                    pmf15: pmf15_raw,
+                    p_gt5: p_gt5_norm,
+                    p_gt15: p_gt15_norm,
                 }
-            }
+            };
+
+            let RecalibratedForecast {
+                expected,
+                p50,
+                p80,
+                p90,
+                p95,
+                cvar90,
+                p_cancel,
+                pmf15,
+                p_gt5,
+                p_gt15,
+            } = apply_unanchored_prior_guard(
+                recal,
+                meta.has_ris_snapshot,
+                meta.has_obs_upstream,
+                meta.is_canceled_ris,
+                meta.is_long_distance,
+                meta.h_arr_min_raw,
+            );
 
             let mut f_arr = [0.0f32; FactorVec::DIM];
             let f_start = i.saturating_mul(fdim);
@@ -6543,13 +6890,14 @@ mod tests {
         let bad_json = r#"{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{"num_cols":["a","b","c","d","e","f","g","h","i","j","k"],"mask_cols":["a","b","c","d"],"mean":[0,0,0,0,0,0,0,0,0,0,0],"std":[1,1,1,1,1,1,1,1,1,1,1],"x_mask_missing_is_one":true}}"#;
         assert!(EmbeddedScaler::from_manifest_json(bad_json.as_bytes(), &spec).is_err());
 
-        // Extreme outliers clamp to [-20.0, 20.0] and zero std floors to 1e-6.
-        let clip_json =
-            r#"{"scaler":{"num_cols":["a","b"],"mask_cols":["a"],"mean":[0,0],"std":[0.0,1.0]}}"#;
+        // Extreme outliers clamp to [-20.0, 20.0], and degenerate std (< 1e-3, including 0.0)
+        // standardizes cleanly to 0.0 instead of slamming to ±20.0σ.
+        let clip_json = r#"{"scaler":{"num_cols":["a","b"],"mask_cols":["a"],"mean":[0,0],"std":[0.0005,1.0]}}"#;
         let clip_sc = EmbeddedScaler::from_manifest_json(clip_json.as_bytes(), &tiny_spec())
             .unwrap()
             .unwrap();
-        assert_eq!(clip_sc.standardize(0, 1000.0), 20.0);
+        assert_eq!(clip_sc.standardize(0, 1000.0), 0.0);
+        assert_eq!(clip_sc.standardize(1, 1000.0), 20.0);
         assert_eq!(clip_sc.standardize(1, -1000.0), -20.0);
     }
 
@@ -6956,19 +7304,388 @@ mod tests {
 
     #[test]
     fn apply_recalibration_preserves_monotonicity_and_bounds() {
-        let (exp, p50, p80, p90, p95, cvar90, pc) =
-            apply_recalibration(3.0, 2.0, 5.0, 8.0, 11.0, 14.0, 0.05, -10.0, 2.0);
-        assert_eq!(exp, 0.0);
-        assert!(0.0 <= p50 && p50 <= p80 && p80 <= p90 && p90 <= p95 && p95 <= cvar90);
-        assert!(pc > 0.05 && pc < 1.0 && pc.is_finite());
+        let mut raw_pmf = [0.0f32; NUM_DELAY_BINS];
+        raw_pmf[0] = 0.70;
+        raw_pmf[2] = 0.15;
+        raw_pmf[5] = 0.10;
+        raw_pmf[8] = 0.05;
 
-        let (exp2, p50_2, p80_2, p90_2, p95_2, cvar90_2, pc2) =
-            apply_recalibration(1.0, 2.0, 1.0, 5.0, 4.0, 6.0, f64::NAN, 1.5, f64::INFINITY);
-        assert!((exp2 - 2.5).abs() < 1e-12);
+        let neg = apply_recalibration(3.0, 2.0, 5.0, 8.0, 11.0, 14.0, 0.05, &raw_pmf, -10.0, 2.0);
+        assert_eq!(neg.expected, 0.0);
         assert!(
-            0.0 <= p50_2 && p50_2 <= p80_2 && p80_2 <= p90_2 && p90_2 <= p95_2 && p95_2 <= cvar90_2
+            0.0 <= neg.p50
+                && neg.p50 <= neg.p80
+                && neg.p80 <= neg.p90
+                && neg.p90 <= neg.p95
+                && neg.p95 <= neg.cvar90
         );
-        assert!(pc2.is_finite() && (0.0..1.0).contains(&pc2));
+        assert!(neg.p_cancel > 0.05 && neg.p_cancel < 1.0 && neg.p_cancel.is_finite());
+        assert!((neg.pmf15.iter().map(|&v| f64::from(v)).sum::<f64>() - 1.0).abs() < 1e-5);
+        // Bin 8 ([15, 20], mass 0.05) shifted by -10m lands in [5, 10], so p_gt5==0.05, p_gt15==0.0.
+        assert!((neg.p_gt5 - 0.05).abs() < 1e-5);
+        assert!(neg.p_gt15 < 1e-6 && neg.p_gt15 <= neg.p_gt5);
+
+        let pos = apply_recalibration(
+            1.0,
+            2.0,
+            1.0,
+            5.0,
+            4.0,
+            6.0,
+            f64::NAN,
+            &raw_pmf,
+            1.5,
+            f64::INFINITY,
+        );
+        assert!((pos.expected - 2.5).abs() < 1e-12);
+        assert!(
+            0.0 <= pos.p50
+                && pos.p50 <= pos.p80
+                && pos.p80 <= pos.p90
+                && pos.p90 <= pos.p95
+                && pos.p95 <= pos.cvar90
+        );
+        assert!(pos.p_cancel.is_finite() && (0.0..1.0).contains(&pos.p_cancel));
+        assert!((pos.pmf15.iter().map(|&v| f64::from(v)).sum::<f64>() - 1.0).abs() < 1e-5);
+        let (raw_gt5, raw_gt15) = tail_probs_from_pmf15(&raw_pmf);
+        assert!(pos.p_gt5 > raw_gt5 && pos.p_gt15 >= raw_gt15 && pos.p_gt15 <= pos.p_gt5);
+    }
+
+    #[test]
+    fn shift_pmf15_shifts_mass_preserves_normalization_and_handles_extremes() {
+        let mut raw = [0.0f32; NUM_DELAY_BINS];
+        raw[0] = 0.80; // point mass at 0.0m
+        raw[1] = 0.10; // [0.5, 1.5]
+        raw[5] = 0.06; // [5.0, 7.0]
+        raw[8] = 0.04; // [15.0, 20.0]
+
+        // Zero offset is identity.
+        let id = shift_pmf15(&raw, 0.0);
+        for (a, b) in id.iter().zip(raw.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // +2.0m moves hurdle spike (0.80) into bin 2 ([1.5, 2.5]) and raises mean by ~2m.
+        let plus2 = shift_pmf15(&raw, 2.0);
+        assert!((plus2.iter().map(|&v| f64::from(v)).sum::<f64>() - 1.0).abs() < 1e-5);
+        assert!((plus2[2] - 0.80).abs() < 1e-5);
+        let dm = pmf15_mean(&plus2) - pmf15_mean(&raw);
+        assert!((dm - 2.0).abs() < 0.25, "expected ~+2.0m shift, got {dm}");
+        // Bins 0 (0.80 -> 2.0) and 1 (0.10 -> [2.5, 3.5]) remain <= 5m;
+        // bin 5 (0.06 -> [7, 9]) and bin 8 (0.04 -> [17, 22]) give p_gt5 == 0.10, p_gt15 == 0.04.
+        let (gt5, gt15) = tail_probs_from_pmf15(&plus2);
+        assert!((gt5 - 0.10).abs() < 1e-5 && (gt15 - 0.04).abs() < 1e-5 && gt15 <= gt5);
+
+        // +6.0m shifts hurdle spike above 5m so P(>5m) == 1.0 while bin 5 stays <= 15m (P(>15m) == 0.04).
+        let plus6 = shift_pmf15(&raw, 6.0);
+        let (gt5_6, gt15_6) = tail_probs_from_pmf15(&plus6);
+        assert!((gt5_6 - 1.0).abs() < 1e-5 && (gt15_6 - 0.04).abs() < 1e-5 && gt15_6 <= gt5_6);
+
+        // +10.0m shifts bin 5 ([5, 7], 0.06) to [15, 17], raising P(>15m) to 0.10.
+        let plus10 = shift_pmf15(&raw, 10.0);
+        let (gt5_10, gt15_10) = tail_probs_from_pmf15(&plus10);
+        assert!((gt5_10 - 1.0).abs() < 1e-5 && (gt15_10 - 0.10).abs() < 1e-5);
+
+        // Extreme positive / negative shifts clamp to top / bottom bins.
+        let hi = shift_pmf15(&raw, 250.0);
+        assert!((hi[NUM_DELAY_BINS - 1] - 1.0).abs() < 1e-6);
+        let lo = shift_pmf15(&raw, -250.0);
+        assert!((lo[0] - 1.0).abs() < 1e-6);
+
+        // NaN offset and corrupted negative/NaN bins sanitize safely.
+        let mut dirty = raw;
+        dirty[3] = f32::NAN;
+        dirty[4] = -0.5;
+        let clean = shift_pmf15(&dirty, f64::NAN);
+        assert!(clean.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!((clean.iter().map(|&v| f64::from(v)).sum::<f64>() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn horizon_features_clamp_to_trained_domain_and_preserve_raw_horizon() {
+        let now = 1_797_940_000i64;
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "cd".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("HS1").unwrap(),
+                name: "Origin".into(),
+                lat: 52.525,
+                lon: 13.369,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("HS2").unwrap(),
+                name: "Dest".into(),
+                lat: 50.107,
+                lon: 8.663,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("r1").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB Fernverkehr".into()),
+                operator_uid: None,
+                short_name: "ICE 100".into(),
+                long_name: "ICE 100".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("tomorrow-ice").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "ICE 100".into(),
+            headsign: "Dest".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 900 * 60),
+                        dep: SchedEpoch::from_utc(now + 902 * 60),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 1200 * 60),
+                        dep: SchedEpoch::from_utc(now + 1205 * 60),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let overlay = RtOverlay::empty();
+
+        let mut spec = tiny_spec();
+        spec.n_num_features = 6;
+        spec.n_mask_features = 1;
+        let json = r#"{"x_mask_polarity":"one_is_present_zero_is_missing","scaler":{"num_cols":["h_arr_min","log1p_h_arr_min","h_arr_log1p","sqrt_h_arr_min","h_arr_clamped_210","h_over_210"],"mask_cols":["h_arr_min"],"mean":[60.0,3.5,3.5,7.0,60.0,0.0],"std":[50.0,1.0,1.0,3.0,50.0,0.0],"impute_vals":[0.0,0.0,0.0,0.0,0.0,0.0],"x_mask_missing_is_one":false}}"#;
+        let scaler = EmbeddedScaler::from_manifest_json(json.as_bytes(), &spec)
+            .unwrap()
+            .unwrap();
+
+        let batches = build_input_batches_tiered(
+            &tt,
+            &overlay,
+            &spec,
+            Some(&scaler),
+            EpochSec::new(now),
+            InferWindow::far(EpochSec::new(now), 6 * 3600, 36 * 3600),
+            48,
+            1000,
+            1,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(batches.len(), 1);
+        let owned = &batches[0];
+        let expected_h = (210.0f32 - 60.0) / 50.0;
+        let expected_log = (210.0f32.ln_1p() - 3.5) / 1.0;
+        let expected_sqrt = (210.0f32.sqrt() - 7.0) / 3.0;
+        // Both far stops (900m and 1200m) must clamp cleanly to 210m with h_over_210 == 0.0.
+        for node in 0..2 {
+            let base = node * 6;
+            assert!((owned.x_num[base] - expected_h).abs() < 1e-5);
+            assert!((owned.x_num[base + 1] - expected_log).abs() < 1e-5);
+            assert!((owned.x_num[base + 2] - expected_log).abs() < 1e-5);
+            assert!((owned.x_num[base + 3] - expected_sqrt).abs() < 1e-5);
+            assert!((owned.x_num[base + 4] - expected_h).abs() < 1e-5);
+            assert_eq!(owned.x_num[base + 5], 0.0);
+        }
+        assert!((owned.node_meta[0].h_arr_min_raw - 900.0).abs() < 1e-6);
+        assert!((owned.node_meta[1].h_arr_min_raw - 1200.0).abs() < 1e-6);
+        assert!(!owned.node_meta[0].has_ris_snapshot);
+        assert!(!owned.node_meta[0].has_obs_upstream);
+        assert!(owned.node_meta[0].is_long_distance);
+    }
+
+    #[test]
+    fn unanchored_prior_guard_lifts_collapse_without_touching_live_legs() {
+        // Verify empirical FV and RV prior PMFs match eval_audit.sqlite anchors.
+        let (fv_gt5, fv_gt15) = tail_probs_from_pmf15(&FV_UNANCHORED_PMF15);
+        assert!(
+            (FV_UNANCHORED_PMF15
+                .iter()
+                .map(|&v| f64::from(v))
+                .sum::<f64>()
+                - 1.0)
+                .abs()
+                < 1e-5
+        );
+        assert!((fv_gt5 - 0.31).abs() < 1e-4);
+        assert!((fv_gt15 - 0.16).abs() < 1e-4);
+        let fv_mean = pmf15_mean(&FV_UNANCHORED_PMF15);
+        assert!((fv_mean - 6.98).abs() < 0.15, "FV mean={fv_mean}");
+
+        let (rv_gt5, rv_gt15) = tail_probs_from_pmf15(&RV_UNANCHORED_PMF15);
+        assert!(
+            (RV_UNANCHORED_PMF15
+                .iter()
+                .map(|&v| f64::from(v))
+                .sum::<f64>()
+                - 1.0)
+                .abs()
+                < 1e-5
+        );
+        assert!((rv_gt5 - 0.094).abs() < 1e-4);
+        assert!((rv_gt15 - 0.018).abs() < 1e-4);
+        let rv_mean = pmf15_mean(&RV_UNANCHORED_PMF15);
+        assert!((rv_mean - 1.86).abs() < 0.15, "RV mean={rv_mean}");
+
+        // Optimistic collapsed ICE prediction (exp=1.0m, P(>15)=0.3%)
+        let mut collapsed_pmf = [0.0f32; NUM_DELAY_BINS];
+        collapsed_pmf[0] = 0.72;
+        collapsed_pmf[1] = 0.18;
+        collapsed_pmf[2] = 0.06;
+        collapsed_pmf[5] = 0.037;
+        collapsed_pmf[8] = 0.003;
+        let collapsed = RecalibratedForecast {
+            expected: 1.0,
+            p50: 0.0,
+            p80: 1.5,
+            p90: 2.5,
+            p95: 4.5,
+            cvar90: 5.5,
+            p_cancel: 0.02,
+            pmf15: collapsed_pmf,
+            p_gt5: 0.04,
+            p_gt15: 0.003,
+        };
+
+        // 1. Unanchored FV at h=600m lifts to FV empirical prior.
+        let fv_guarded = apply_unanchored_prior_guard(collapsed, false, false, false, true, 600.0);
+        assert!((fv_guarded.expected - fv_mean).abs() < 0.05);
+        assert!((fv_guarded.p_gt5 - fv_gt5).abs() < 1e-4);
+        assert!((fv_guarded.p_gt15 - fv_gt15).abs() < 1e-4);
+        assert!(fv_guarded.p50 <= fv_guarded.p80 && fv_guarded.p80 <= fv_guarded.p90);
+        assert!(fv_guarded.p90 <= fv_guarded.p95 && fv_guarded.p95 <= fv_guarded.cvar90);
+
+        // 2. Unanchored RV at h=600m lifts to RV empirical prior (much lower than FV).
+        let rv_guarded = apply_unanchored_prior_guard(collapsed, false, false, false, false, 600.0);
+        assert!((rv_guarded.expected - rv_mean).abs() < 0.05);
+        assert!((rv_guarded.p_gt15 - rv_gt15).abs() < 1e-4);
+
+        // 3. Horizon ramp: h=15m untouched, h=75m is 50% blend.
+        let near_unanch = apply_unanchored_prior_guard(collapsed, false, false, false, true, 15.0);
+        assert_eq!(near_unanch, collapsed);
+        let mid_unanch = apply_unanchored_prior_guard(collapsed, false, false, false, true, 75.0);
+        assert!(mid_unanch.expected > 3.0 && mid_unanch.expected < fv_mean);
+        assert!(mid_unanch.p_gt15 > 0.05 && mid_unanch.p_gt15 < fv_gt15);
+
+        // 4. High-delay unanchored prediction is NOT dragged down.
+        let mut high_pmf = [0.0f32; NUM_DELAY_BINS];
+        high_pmf[9] = 0.6;
+        high_pmf[10] = 0.4;
+        let high = RecalibratedForecast {
+            expected: 30.0,
+            p50: 28.0,
+            p80: 36.0,
+            p90: 41.0,
+            p95: 43.0,
+            cvar90: 44.0,
+            p_cancel: 0.05,
+            pmf15: high_pmf,
+            p_gt5: 1.0,
+            p_gt15: 1.0,
+        };
+        assert_eq!(
+            apply_unanchored_prior_guard(high, false, false, false, true, 600.0),
+            high
+        );
+
+        // 5. High-mean / tight-spread and low-mean / heavy-tail unanchored predictions
+        //    must NOT be replaced or dragged down by the prior.
+        let mut tight_high_pmf = [0.0f32; NUM_DELAY_BINS];
+        tight_high_pmf[6] = 0.95; // [7, 10]
+        tight_high_pmf[8] = 0.05; // [15, 20]
+        let tight_high = RecalibratedForecast {
+            expected: 10.0,
+            p50: 8.5,
+            p80: 9.5,
+            p90: 9.8,
+            p95: 15.0,
+            cvar90: 17.5,
+            p_cancel: 0.02,
+            pmf15: tight_high_pmf,
+            p_gt5: 1.0,
+            p_gt15: 0.05,
+        };
+        assert_eq!(
+            apply_unanchored_prior_guard(tight_high, false, false, false, true, 600.0),
+            tight_high
+        );
+
+        let mut heavy_tail_pmf = [0.0f32; NUM_DELAY_BINS];
+        heavy_tail_pmf[0] = 0.82;
+        heavy_tail_pmf[8] = 0.18; // P(>15m)=0.18 > FV prior 0.16, mean ~3.15 < 6.98
+        let heavy_tail = RecalibratedForecast {
+            expected: 3.15,
+            p50: 0.0,
+            p80: 0.0,
+            p90: 17.2,
+            p95: 18.6,
+            cvar90: 18.9,
+            p_cancel: 0.02,
+            pmf15: heavy_tail_pmf,
+            p_gt5: 0.18,
+            p_gt15: 0.18,
+        };
+        assert_eq!(
+            apply_unanchored_prior_guard(heavy_tail, false, false, false, true, 600.0),
+            heavy_tail
+        );
+
+        // 6. Live RT snapshot, upstream-observed, and canceled legs are 100% untouched.
+        assert_eq!(
+            apply_unanchored_prior_guard(collapsed, true, false, false, true, 600.0),
+            collapsed
+        );
+        assert_eq!(
+            apply_unanchored_prior_guard(collapsed, false, true, false, true, 600.0),
+            collapsed
+        );
+        assert_eq!(
+            apply_unanchored_prior_guard(collapsed, false, false, true, true, 600.0),
+            collapsed
+        );
     }
 
     #[test]
