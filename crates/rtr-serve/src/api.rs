@@ -1863,6 +1863,9 @@ fn weighted_cvar(atoms: &[(f64, f64)], alpha: f64) -> f64 {
 /// Reconciles physical arrival/duration metrics with real capped fallback trains so
 /// expected arrival, quantiles, CVaR90, EU passenger-rights (>=60m), and deadline
 /// probabilities reflect actual fallback arrivals rather than collapsing to `sched + miss_penalty`.
+/// Any residual uncovered mass (`1 - sum(fb.joint_prob)`) with no matched fallback retains
+/// the Monte Carlo quantiles from `rtr-routing::meat`, which intentionally include
+/// `miss_penalty_min` on missed/canceled trials.
 fn reconcile_metrics_with_fallbacks(
     metrics: &mut MetricsApiView,
     transfer_nodes: &[TransferNodeApiView],
@@ -2119,9 +2122,22 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
             let p = finite_opt(it.metrics.prob_on_time_15m)?;
             let dur =
                 finite_opt(it.metrics.expected_duration_min).unwrap_or(it.scheduled_duration_min);
+            let dl_tier: u8 = if !has_deadline {
+                0
+            } else {
+                let p_dl = finite_opt(it.metrics.prob_arrive_by_deadline).unwrap_or(0.0);
+                if p_dl >= 0.5 {
+                    0
+                } else if p_dl > 0.0 {
+                    1
+                } else {
+                    2
+                }
+            };
             let is_top_tier = p >= 0.99;
             Some((
                 it.is_canceled,
+                dl_tier,
                 !is_top_tier,
                 is_top_tier,
                 p,
@@ -2132,16 +2148,17 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
         .min_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| {
-                    if a.2 {
-                        a.4.total_cmp(&b.4).then_with(|| b.3.total_cmp(&a.3))
+                    if a.3 {
+                        a.5.total_cmp(&b.5).then_with(|| b.4.total_cmp(&a.4))
                     } else {
-                        b.3.total_cmp(&a.3).then_with(|| a.4.total_cmp(&b.4))
+                        b.4.total_cmp(&a.4).then_with(|| a.5.total_cmp(&b.5))
                     }
                 })
-                .then_with(|| a.5.cmp(b.5))
+                .then_with(|| a.6.cmp(b.6))
         })
-        .map(|(_, _, _, _, _, id)| id.to_string());
+        .map(|(_, _, _, _, _, _, id)| id.to_string());
     ApiWinners {
         tradeoff: best_tradeoff_id,
         reliable: best_reliable_id,
@@ -2607,6 +2624,26 @@ fn build_itinerary_views(
             }
         })
         .collect()
+}
+
+/// Returns `true` only when a leg carries a genuinely active live RT observation
+/// (non-zero delay/early shift, shifted `rt_* != sched_*`, cancellation/skip, or
+/// track change). Stray `0/0` `Scheduled` entries on future service dates return
+/// `false` so global today stats never leak onto tomorrow's query.
+fn leg_has_active_live_rt(l: &LegApiView) -> bool {
+    l.track_changed
+        || l.dep_delay_sec.is_some_and(|d| d != 0)
+        || l.arr_delay_sec.is_some_and(|d| d != 0)
+        || l.rt_dep.is_some_and(|r| r.get() != l.sched_dep.get())
+        || l.rt_arr.is_some_and(|r| r.get() != l.sched_arr.get())
+        || matches!(l.rt_state, rtr_core::RealtimeState::Delayed(d) if d != 0)
+        || matches!(l.rt_state, rtr_core::RealtimeState::Early(d) if d != 0)
+        || matches!(
+            l.rt_state,
+            rtr_core::RealtimeState::Cancelled
+                | rtr_core::RealtimeState::Skipped
+                | rtr_core::RealtimeState::TrackChanged
+        )
 }
 
 fn snapshot_or_err(state: &AppState) -> Result<WorldSnapshot, ApiError> {
@@ -3335,20 +3372,9 @@ async fn execute_route(
         }
     }
     mark_pareto_optimal(&mut itineraries);
-    let any_leg_has_live_rt = itineraries.iter().any(|it| {
-        it.legs.iter().any(|l| {
-            l.rt_dep.is_some()
-                || l.rt_arr.is_some()
-                || matches!(
-                    l.rt_state,
-                    rtr_core::RealtimeState::Delayed(_)
-                        | rtr_core::RealtimeState::Early(_)
-                        | rtr_core::RealtimeState::Cancelled
-                        | rtr_core::RealtimeState::Skipped
-                        | rtr_core::RealtimeState::TrackChanged
-                )
-        })
-    });
+    let any_leg_has_live_rt = itineraries
+        .iter()
+        .any(|it| it.legs.iter().any(leg_has_active_live_rt));
     let is_future_date = berlin_date(now)
         .zip(NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok())
         .is_some_and(|(today, q_date)| q_date > today);
@@ -4765,6 +4791,253 @@ mod tests {
             0.94 + sum_jp <= 1.0 + 1e-9,
             "on_plan + sum_jp={} exceeded 1.0",
             0.94 + sum_jp
+        );
+    }
+
+    #[test]
+    fn leg_has_active_live_rt_ignores_zero_scheduled_future_entries() {
+        let mk_leg = |rt_dep: Option<RtEpoch>,
+                      rt_arr: Option<RtEpoch>,
+                      dep_delay_sec: Option<i32>,
+                      arr_delay_sec: Option<i32>,
+                      rt_state: RealtimeState,
+                      track_changed: bool| LegApiView {
+            trip_idx: 0,
+            line_name: "ICE 1".to_string(),
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+            from_stop: "a".to_string(),
+            from_name: "A".to_string(),
+            to_stop: "b".to_string(),
+            to_name: "B".to_string(),
+            sched_dep: SchedEpoch::from_utc(1_000),
+            sched_arr: SchedEpoch::from_utc(4_600),
+            rt_dep,
+            rt_arr,
+            dep_delay_sec,
+            arr_delay_sec,
+            rt_state,
+            track_changed,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            has_forecast: false,
+            p_cancel: None,
+            p_delay_gt5: None,
+            p_delay_gt15: None,
+            expected_delay_min: None,
+            trip_id: "t1".to_string(),
+            raw_trip_id: "t1".to_string(),
+            route_short: "ICE 1".to_string(),
+            train_cat: "ICE".to_string(),
+            from_id: "a".to_string(),
+            to_id: "b".to_string(),
+            terminus_name: None,
+            dep_track: None,
+            arr_track: None,
+            dep_min: 0,
+            arr_min: 60,
+            scheduled_dep_min: 0,
+            scheduled_arr_min: 60,
+            live_delay_min: dep_delay_sec.map(|s| f64::from(s) / 60.0),
+            live_dep_delay_min: dep_delay_sec.map(|s| f64::from(s) / 60.0),
+            live_arr_delay_min: arr_delay_sec.map(|s| f64::from(s) / 60.0),
+            live_upstream_delay_min: None,
+            live_upstream_station: None,
+            live_canceled: rt_state.is_unavailable(),
+            is_ml_forecast: false,
+            forecast_reason: None,
+            is_telemetry_missing: false,
+            expected_dep_delay_min: None,
+            expected_arr_delay_min: None,
+            arr_delay_pmf: Vec::new(),
+            to_bottleneck_added_delay: 0.0,
+            to_station_rho: 0.0,
+            is_bottleneck_hub: false,
+        };
+
+        // Stray 0/0 scheduled RT entries must NOT trigger live summary leak on future dates.
+        assert!(!leg_has_active_live_rt(&mk_leg(
+            Some(RtEpoch::from_utc(1_000)),
+            Some(RtEpoch::from_utc(4_600)),
+            Some(0),
+            Some(0),
+            RealtimeState::Scheduled,
+            false,
+        )));
+        assert!(!leg_has_active_live_rt(&mk_leg(
+            None,
+            None,
+            None,
+            None,
+            RealtimeState::NoData,
+            false,
+        )));
+        assert!(!leg_has_active_live_rt(&mk_leg(
+            Some(RtEpoch::from_utc(1_000)),
+            None,
+            Some(0),
+            None,
+            RealtimeState::Delayed(0),
+            false,
+        )));
+        assert!(!leg_has_active_live_rt(&mk_leg(
+            Some(RtEpoch::from_utc(1_000)),
+            None,
+            Some(0),
+            None,
+            RealtimeState::Early(0),
+            false,
+        )));
+
+        // Genuinely active live observations MUST keep live summary visible.
+        assert!(leg_has_active_live_rt(&mk_leg(
+            Some(RtEpoch::from_utc(1_180)),
+            Some(RtEpoch::from_utc(4_600)),
+            Some(180),
+            Some(0),
+            RealtimeState::Delayed(180),
+            false,
+        )));
+        assert!(leg_has_active_live_rt(&mk_leg(
+            Some(RtEpoch::from_utc(1_000)),
+            Some(RtEpoch::from_utc(4_480)),
+            Some(0),
+            Some(-120),
+            RealtimeState::Early(-120),
+            false,
+        )));
+        assert!(leg_has_active_live_rt(&mk_leg(
+            Some(RtEpoch::from_utc(1_060)),
+            None,
+            None,
+            None,
+            RealtimeState::Scheduled,
+            false,
+        )));
+        assert!(leg_has_active_live_rt(&mk_leg(
+            None,
+            None,
+            None,
+            None,
+            RealtimeState::Cancelled,
+            false,
+        )));
+        assert!(leg_has_active_live_rt(&mk_leg(
+            None,
+            None,
+            None,
+            None,
+            RealtimeState::Skipped,
+            false,
+        )));
+        assert!(leg_has_active_live_rt(&mk_leg(
+            None,
+            None,
+            None,
+            None,
+            RealtimeState::Scheduled,
+            true,
+        )));
+        assert!(leg_has_active_live_rt(&mk_leg(
+            None,
+            None,
+            None,
+            None,
+            RealtimeState::TrackChanged,
+            false,
+        )));
+    }
+
+    #[test]
+    fn best_reliable_id_honors_deadline_and_excludes_canceled() {
+        let mk_view = |id: &str, dur: f64, p_on_time: f64, p_dl: Option<f64>, is_canceled: bool| {
+            ItineraryApiView {
+                id: id.to_string(),
+                dep_sched: SchedEpoch::from_utc(0),
+                arr_sched: SchedEpoch::from_utc((dur * 60.0) as i64),
+                dep_rt: None,
+                arr_rt: None,
+                dep_min: 0,
+                arr_min: dur as i64,
+                scheduled_duration_min: dur,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: 0,
+                from_static_pass: false,
+                transit_keys: Vec::new(),
+                legs: Vec::new(),
+                metrics: MetricsApiView {
+                    has_forecast: true,
+                    expected_arr_min: Some(dur),
+                    expected_duration_min: Some(dur),
+                    p10_duration_min: Some(dur),
+                    p50_duration_min: Some(dur),
+                    p80_duration_min: Some(dur),
+                    p90_duration_min: Some(dur),
+                    p95_duration_min: Some(dur),
+                    cvar90_duration_min: Some(dur),
+                    entropic_score_min: Some(dur),
+                    prob_no_missed_transfer: Some(p_on_time),
+                    prob_origin_cancel: Some(0.0),
+                    prob_on_time_10m: Some(p_on_time),
+                    prob_on_time_15m: Some(p_on_time),
+                    prob_zugbindung_lifted_20m: Some(0.0),
+                    prob_fahrgastrechte_60m: Some(0.0),
+                    p90_arr_min: Some(dur),
+                    cvar90_arr_min: Some(dur),
+                    delta_vs_fastest_min: Some(0.0),
+                    prob_within_fastest_20m: None,
+                    prob_arrive_by_deadline: p_dl,
+                    is_pareto_optimal: false,
+                    is_fsd_dominated: false,
+                    fsd_dominated_by: None,
+                    arrival_peaks: Vec::new(),
+                },
+                risk_upper_bound: 0,
+                scheduled_dep_min: 0,
+                scheduled_arr_min: dur as i64,
+                scheduled_wait_min: 0.0,
+                has_delayed_earlier_catch: false,
+                effective_dep_min: None,
+                effective_arr_min: None,
+                effective_duration_min: None,
+                transfer_nodes: Vec::new(),
+                origin_cancel_fallbacks: Vec::new(),
+                bottleneck_warnings: Vec::new(),
+                is_canceled,
+                canceled_reason: is_canceled.then_some("Canceled"),
+                score: (!is_canceled).then_some(dur),
+                forecast_status: "full",
+                forecast_opens_in_min: None,
+            }
+        };
+
+        // Mirrors FRA->MUC 2026-12-23 deadline=05:50:
+        // 06:03 misses deadline (p_dl=0.0) with higher p_on_time_15m=0.998;
+        // 05:17 meets deadline (p_dl=0.997) with p_on_time_15m=0.97.
+        let pool = vec![
+            mk_view("canceled_fast", 200.0, 1.0, Some(1.0), true),
+            mk_view("arr_0603", 300.0, 0.998, Some(0.0), false),
+            mk_view("arr_0517", 340.0, 0.970, Some(0.997), false),
+        ];
+        assert_eq!(pool.first().unwrap().score, None);
+
+        let with_dl = pick_api_winners(&pool, true);
+        assert_eq!(with_dl.reliable.as_deref(), Some("arr_0517"));
+        assert_eq!(with_dl.tradeoff.as_deref(), Some("arr_0517"));
+
+        let no_dl = pick_api_winners(&pool, false);
+        assert_eq!(no_dl.reliable.as_deref(), Some("arr_0603"));
+        assert_eq!(no_dl.tradeoff.as_deref(), Some("arr_0603"));
+
+        // When no viable candidate hits p_dl >= 0.5, prefer p_dl > 0.0 over p_dl == 0.0.
+        let partial_pool = vec![
+            mk_view("arr_late", 300.0, 0.998, Some(0.0), false),
+            mk_view("arr_maybe", 360.0, 0.920, Some(0.25), false),
+        ];
+        assert_eq!(
+            pick_api_winners(&partial_pool, true).reliable.as_deref(),
+            Some("arr_maybe")
         );
     }
 }
