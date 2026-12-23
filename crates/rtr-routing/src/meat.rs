@@ -435,7 +435,11 @@ fn rescore_candidate(
             if trial_canceled {
                 origin_cancels += 1;
             }
-            if trial_missed {
+            // "On plan" (`prob_no_missed_transfer`) means every leg ran AND every
+            // transfer was caught. A cancelled origin train is NOT on plan; counting it
+            // as such let the itinerary-level figure exceed an individual transfer's
+            // catch probability (which is conditional on the origin train running).
+            if trial_missed || trial_canceled {
                 missed_transfer_trials += 1;
             }
             if sched_delay <= 10.0 && !trial_canceled {
@@ -874,6 +878,8 @@ mod tests {
         // Double penalty or continuing to leg2 would yield >= 285 min.
         assert!((m.expected_duration_min.unwrap() - 165.0).abs() < 1e-6);
         assert_eq!(m.prob_origin_cancel, Some(1.0));
+        // A cancelled origin train is never "on plan".
+        assert_eq!(m.prob_no_missed_transfer, Some(0.0));
     }
 
     #[test]
