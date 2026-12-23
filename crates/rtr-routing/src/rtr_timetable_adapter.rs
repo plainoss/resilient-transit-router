@@ -701,7 +701,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     fn has_trip_rt(&self, trip: u32) -> bool {
         let base_t = self.timetable.n_trips() as u32;
         if trip < base_t {
-            self.rt.trips.contains_key(&TripIdx(trip))
+            self.rt.contains_trip(TripIdx(trip))
         } else {
             true
         }

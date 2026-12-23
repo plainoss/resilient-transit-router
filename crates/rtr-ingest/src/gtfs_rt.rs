@@ -173,14 +173,9 @@ fn decode_gtfs_rt_inner(
         .and_then(|t| i64::try_from(t).ok())
         .map(EpochSec::new);
 
-    let mut overlay = RtOverlay {
-        snapshot_ts: feed_ts.or(Some(fetched_ts)),
-        generation,
-        trips: HashMap::new(),
-        added_trips: Vec::new(),
-        added_by_signature: HashMap::new(),
-        feed_meta: Vec::new(),
-    };
+    let mut overlay = RtOverlay::empty();
+    overlay.snapshot_ts = feed_ts.or(Some(fetched_ts));
+    overlay.generation = generation;
 
     let mut matched_trips = 0u64;
     let mut unmatched_entities = 0u64;

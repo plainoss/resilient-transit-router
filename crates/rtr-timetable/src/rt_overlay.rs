@@ -287,6 +287,10 @@ pub struct RtOverlay {
     pub added_by_signature: HashMap<AddedTripSignature, usize>,
     /// Per-feed metadata including content-hash change timestamps.
     pub feed_meta: Vec<FeedRtMeta>,
+    /// Dense bitset (`1 bit per TripIdx`) skipping SipHash on the ~96% of trips
+    /// with no realtime record. Populated by [`Self::rebuild_fast_index`].
+    #[serde(skip)]
+    has_rt_bits: Vec<u64>,
 }
 
 impl RtOverlay {
@@ -295,9 +299,47 @@ impl RtOverlay {
         Self::default()
     }
 
+    /// Builds the dense `has_rt_bits` index for `n_trips` static trips so
+    /// absent-trip checks execute in a single bit test instead of SipHash.
+    pub fn rebuild_fast_index(&mut self, n_trips: usize) {
+        let words = n_trips.div_ceil(64);
+        let mut bits = vec![0u64; words];
+        for &tidx in self.trips.keys() {
+            let i = tidx.idx();
+            let w = i / 64;
+            if let Some(word) = bits.get_mut(w) {
+                *word |= 1u64 << (i & 63);
+            }
+        }
+        self.has_rt_bits = bits;
+    }
+
+    #[inline]
+    fn may_have_trip(&self, trip: TripIdx) -> bool {
+        if self.has_rt_bits.is_empty() {
+            return true;
+        }
+        let i = trip.idx();
+        self.has_rt_bits
+            .get(i / 64)
+            .is_some_and(|&w| (w & (1u64 << (i & 63))) != 0)
+    }
+
+    /// Returns `true` if `trip` has an entry in this overlay.
+    #[inline]
+    pub fn contains_trip(&self, trip: TripIdx) -> bool {
+        if !self.may_have_trip(trip) {
+            return false;
+        }
+        self.trips.contains_key(&trip)
+    }
+
     /// Returns the realtime state for a trip (`NoData` if absent).
     #[inline]
     pub fn trip_state(&self, trip: TripIdx) -> RealtimeState {
+        if !self.may_have_trip(trip) {
+            return RealtimeState::NoData;
+        }
         self.trips
             .get(&trip)
             .map_or(RealtimeState::NoData, |t| t.state)
@@ -306,12 +348,18 @@ impl RtOverlay {
     /// Returns the `TripRt` record if present.
     #[inline]
     pub fn trip_rt(&self, trip: TripIdx) -> Option<&TripRt> {
+        if !self.may_have_trip(trip) {
+            return None;
+        }
         self.trips.get(&trip)
     }
 
     /// Returns the `StopEventRt` at `(trip, pos)` (`NO_DATA` if absent).
     #[inline]
     pub fn stop_event(&self, trip: TripIdx, pos: usize) -> StopEventRt {
+        if !self.may_have_trip(trip) {
+            return StopEventRt::NO_DATA;
+        }
         self.trips
             .get(&trip)
             .map_or(StopEventRt::NO_DATA, |t| t.event_at(pos))
@@ -322,6 +370,9 @@ impl RtOverlay {
     /// explicitly marked `NoData`.
     #[inline]
     pub fn arr_delay_sec(&self, trip: TripIdx, pos: usize) -> Option<i32> {
+        if !self.may_have_trip(trip) {
+            return None;
+        }
         let tr = self.trips.get(&trip)?;
         if tr.state.is_unavailable() {
             return None;
@@ -338,6 +389,9 @@ impl RtOverlay {
     /// explicitly marked `NoData`.
     #[inline]
     pub fn dep_delay_sec(&self, trip: TripIdx, pos: usize) -> Option<i32> {
+        if !self.may_have_trip(trip) {
+            return None;
+        }
         let tr = self.trips.get(&trip)?;
         if tr.state.is_unavailable() {
             return None;
@@ -370,6 +424,9 @@ impl RtOverlay {
     /// True if the trip or stop event is cancelled or skipped.
     #[inline]
     pub fn is_unavailable(&self, trip: TripIdx, pos: usize) -> bool {
+        if !self.may_have_trip(trip) {
+            return false;
+        }
         let Some(tr) = self.trips.get(&trip) else {
             return false;
         };
@@ -379,9 +436,27 @@ impl RtOverlay {
         tr.event_at(pos).is_unavailable()
     }
 
+    /// Keeps `has_rt_bits` consistent after inserting `trip`.
+    /// Clears the bitset if `trip` falls outside the pre-sized capacity so
+    /// subsequent lookups safely fall back to `self.trips`.
+    #[inline]
+    pub(crate) fn mark_trip_present(&mut self, trip: TripIdx) {
+        if self.has_rt_bits.is_empty() {
+            return;
+        }
+        let i = trip.idx();
+        let w = i / 64;
+        if let Some(word) = self.has_rt_bits.get_mut(w) {
+            *word |= 1u64 << (i & 63);
+        } else {
+            self.has_rt_bits.clear();
+        }
+    }
+
     /// Inserts or replaces realtime info for a trip.
     pub fn set_trip(&mut self, trip: TripIdx, rt: TripRt) {
         self.trips.insert(trip, rt);
+        self.mark_trip_present(trip);
     }
 
     /// Counts active delayed trips (only trips with an unpassed stop delayed
@@ -646,5 +721,34 @@ mod tests {
         assert_eq!(ov.count_cancelled(), 1);
         assert_eq!(ov.count_skipped_stop_events(), 3);
         assert_eq!(ov.count_trips_with_skipped_stops(), 2);
+    }
+
+    #[test]
+    fn fast_index_stays_consistent_on_set_trip() {
+        let mut ov = RtOverlay::empty();
+        ov.rebuild_fast_index(128);
+        assert!(!ov.contains_trip(TripIdx(5)));
+        assert_eq!(ov.arr_delay_sec(TripIdx(5), 0), None);
+        assert_eq!(ov.dep_delay_sec(TripIdx(5), 0), None);
+        assert!(!ov.is_unavailable(TripIdx(5), 0));
+
+        let rt = TripRt {
+            state: RealtimeState::Delayed(180),
+            trip_delay_sec: Some(180),
+            stop_events: Vec::new(),
+            update_ts: None,
+            track_overrides: Vec::new(),
+        };
+        // In-bounds mutation updates bitset.
+        ov.set_trip(TripIdx(5), rt.clone());
+        assert!(ov.contains_trip(TripIdx(5)));
+        assert_eq!(ov.arr_delay_sec(TripIdx(5), 0), Some(180));
+        assert_eq!(ov.dep_delay_sec(TripIdx(5), 0), Some(180));
+
+        // Out-of-bounds mutation clears bitset and safely falls back to HashMap.
+        ov.set_trip(TripIdx(500), rt);
+        assert!(ov.contains_trip(TripIdx(5)));
+        assert!(ov.contains_trip(TripIdx(500)));
+        assert_eq!(ov.arr_delay_sec(TripIdx(500), 0), Some(180));
     }
 }

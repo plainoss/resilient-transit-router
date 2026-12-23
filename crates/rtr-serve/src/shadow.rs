@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtr_core::{EpochSec, QueryRequest};
 use rtr_routing::{
-    RouteResponse, RoutingConfig, RoutingPool, TimetableRtView, route_query_in_pool,
+    CandidateItinerary, RouteResponse, RoutingConfig, RoutingPool, TimetableRtView,
+    discover_candidates_with_corridor, score_candidates,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -101,24 +102,117 @@ pub fn compare_responses(champion: &RouteResponse, challenger: &RouteResponse) -
     }
 }
 
+/// Shared pre-MC candidate cap so both foreground `/api/route` and shadow
+/// challenger comparisons evaluate the exact same candidate subset.
+pub(crate) const MAX_PRE_MC_CANDIDATES: usize = 64;
+const MIN_TRANSFER_RESERVE: usize = 16;
+
+/// Prunes extreme detours and caps candidates before running Student-t MC.
+///
+/// Guarantees:
+/// - Never drops all candidates (falls back to all candidates when every leg is unavailable).
+/// - Uses effective RT arrival/duration rather than stale scheduled times.
+/// - Always ranks non-unavailable candidates ahead of cancelled/skipped ones.
+/// - Preserves up to `MIN_TRANSFER_RESERVE` lowest-transfer non-unavailable candidates
+///   so slower-but-safer direct trains within the detour bound reach MC scoring.
+pub(crate) fn prune_candidates_pre_mc(cands: &mut Vec<CandidateItinerary>) {
+    if cands.len() <= MAX_PRE_MC_CANDIDATES {
+        return;
+    }
+    let eff_dep = |c: &CandidateItinerary| {
+        if c.from_static_pass {
+            c.dep_sched.get()
+        } else {
+            c.dep_rt.map_or(c.dep_sched.get(), |r| r.get())
+        }
+    };
+    let eff_arr = |c: &CandidateItinerary| c.eff_arr_sec();
+    let eff_dur_min = |c: &CandidateItinerary| ((eff_arr(c) - eff_dep(c)) as f64 / 60.0).max(0.0);
+    let is_unavail = |c: &CandidateItinerary| c.legs.iter().any(|l| l.rt_state.is_unavailable());
+
+    let min_dur = cands
+        .iter()
+        .filter(|c| !is_unavail(c))
+        .map(eff_dur_min)
+        .min_by(f64::total_cmp)
+        .or_else(|| cands.iter().map(eff_dur_min).min_by(f64::total_cmp));
+    if let Some(min_dur) = min_dur {
+        let max_detour = min_dur * 2.5 + 45.0;
+        let kept_any = cands.iter().any(|c| eff_dur_min(c) <= max_detour);
+        if kept_any {
+            cands.retain(|c| eff_dur_min(c) <= max_detour);
+        }
+    }
+    if cands.len() <= MAX_PRE_MC_CANDIDATES {
+        return;
+    }
+
+    cands.sort_by_key(|c| {
+        let unavail = is_unavail(c);
+        let arr = eff_arr(c);
+        let dep = eff_dep(c);
+        let dur = (arr - dep).max(0);
+        (unavail, arr, c.transfers, dur, dep)
+    });
+
+    let min_transfers = cands
+        .iter()
+        .filter(|c| !is_unavail(c))
+        .map(|c| c.transfers)
+        .min();
+
+    let mut selected = vec![false; cands.len()];
+    let mut picked = 0usize;
+    if let Some(mt) = min_transfers {
+        for (i, c) in cands.iter().enumerate() {
+            if picked >= MIN_TRANSFER_RESERVE {
+                break;
+            }
+            if !is_unavail(c) && c.transfers <= mt {
+                if let Some(slot) = selected.get_mut(i) {
+                    *slot = true;
+                }
+                picked += 1;
+            }
+        }
+    }
+    for sel in &mut selected {
+        if picked >= MAX_PRE_MC_CANDIDATES {
+            break;
+        }
+        if !*sel {
+            *sel = true;
+            picked += 1;
+        }
+    }
+
+    let mut idx = 0usize;
+    cands.retain(|_| {
+        let keep = selected.get(idx).copied().unwrap_or(false);
+        idx += 1;
+        keep
+    });
+}
+
 /// Everything the detached shadow task needs (all owned / `Arc`).
 pub struct ShadowJob {
     pub snapshot: WorldSnapshot,
     pub request: QueryRequest,
     pub now: EpochSec,
     pub champion_response: Arc<RouteResponse>,
-    pub pool: Arc<RoutingPool>,
     pub routing: Arc<RoutingConfig>,
     pub audit: AuditBus,
 }
 
-/// `[champion, challenger]` slots + comparison counters.
+/// `[champion, challenger]` slots + comparison counters + isolated 1-thread pool
+/// so shadow evaluations never contend with foreground `/api/route` traffic.
 pub struct ShadowForecastSlots {
     champion: Arc<ArcSwap<ForecastSnapshot>>,
     challenger: ArcSwapOption<ForecastSnapshot>,
     previous: ArcSwapOption<ForecastSnapshot>,
     transition_lock: Mutex<()>,
     gate: Arc<Semaphore>,
+    shadow_pool: Option<Arc<RoutingPool>>,
     counters: Counters,
 }
 
@@ -131,12 +225,23 @@ impl std::fmt::Debug for ShadowForecastSlots {
 
 impl ShadowForecastSlots {
     pub fn new(champion: Arc<ArcSwap<ForecastSnapshot>>) -> Self {
+        let shadow_pool = match RoutingPool::new(1) {
+            Ok(pool) => Some(Arc::new(pool)),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to initialize dedicated shadow RoutingPool; shadow comparisons disabled"
+                );
+                None
+            }
+        };
         Self {
             champion,
             challenger: ArcSwapOption::from(None),
             previous: ArcSwapOption::from(None),
             transition_lock: Mutex::new(()),
             gate: Arc::new(Semaphore::new(1)),
+            shadow_pool,
             counters: Counters::default(),
         }
     }
@@ -261,19 +366,38 @@ impl ShadowForecastSlots {
             return;
         };
         let slots = Arc::clone(self);
+        let Some(bg_pool) = self.shadow_pool.as_ref().map(Arc::clone) else {
+            self.counters.skipped_busy.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let view = TimetableRtView::new(&job.snapshot.timetable, &job.snapshot.overlay)
                 .with_hub_transfers(job.snapshot.hub_transfers.as_deref())
                 .with_trip_juids(Some(&job.snapshot.trip_juids));
-            let result = route_query_in_pool(
-                &job.pool,
-                &view,
-                &*challenger,
-                &job.request,
-                job.now,
-                &job.routing,
-            );
+            let cached_corr = if job.routing.raptor.enable_corridor_pruning {
+                let dest_key = job.request.destination.canonical_key();
+                job.snapshot.corridor_cache.get(&dest_key, job.request.mode)
+            } else {
+                None
+            };
+            let result = bg_pool.install(|| {
+                let mut cands = discover_candidates_with_corridor(
+                    &view,
+                    &*challenger,
+                    &job.request,
+                    &job.routing.raptor,
+                    cached_corr.as_deref(),
+                )?;
+                prune_candidates_pre_mc(&mut cands);
+                Ok::<RouteResponse, rtr_routing::RoutingError>(score_candidates(
+                    cands,
+                    &*challenger,
+                    &job.request,
+                    job.now,
+                    &job.routing,
+                ))
+            });
             match result {
                 Ok(challenger_resp) => {
                     let outcome = compare_responses(&job.champion_response, &challenger_resp);
@@ -290,5 +414,158 @@ impl ShadowForecastSlots {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtr_core::{
+        AgencyId, FeedId, JourneyUidV2, LegKind, OperatorUid, RealtimeState, RtEpoch, SchedEpoch,
+        StopId, TransitRunKey,
+    };
+    use rtr_routing::CandidateTransitLeg;
+
+    fn make_cand(
+        id: u32,
+        dep_sec: i64,
+        arr_sec: i64,
+        arr_rt_sec: Option<i64>,
+        transfers: u8,
+        state: RealtimeState,
+    ) -> Result<CandidateItinerary, rtr_core::RtrError> {
+        let stop_a = StopId::new(format!("sA_{id}"))?;
+        let stop_b = StopId::new(format!("sB_{id}"))?;
+        let feed = FeedId::new("f0")?;
+        let agency = AgencyId::new("op")?;
+        let op = OperatorUid::from_parts(&feed, &agency)?;
+        let juid = JourneyUidV2::parse(&format!("jv2_{id:016x}"))?;
+        let run_key = TransitRunKey::try_new(
+            LegKind::Transit,
+            op,
+            juid,
+            stop_a.clone(),
+            stop_b.clone(),
+            SchedEpoch::from_utc(dep_sec),
+        )?;
+        let leg = CandidateTransitLeg {
+            trip_idx: id,
+            line_name: format!("L{id}"),
+            service_class: "RE".to_owned(),
+            is_long_distance: false,
+            board_stop_idx: id,
+            alight_stop_idx: id + 1,
+            board_stop: stop_a,
+            alight_stop: stop_b,
+            board_stop_name: "A".to_owned(),
+            alight_stop_name: "B".to_owned(),
+            board_seq: 1,
+            alight_seq: 2,
+            sched_dep: SchedEpoch::from_utc(dep_sec),
+            sched_arr: SchedEpoch::from_utc(arr_sec),
+            rt_dep: None,
+            rt_arr: arr_rt_sec.map(RtEpoch::from_utc),
+            dep_delay_sec: None,
+            arr_delay_sec: arr_rt_sec.map(|r| (r - arr_sec) as i32),
+            rt_state: state,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            run_key,
+        };
+        Ok(CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(dep_sec),
+            arr_sched: SchedEpoch::from_utc(arr_sec),
+            dep_rt: None,
+            arr_rt: arr_rt_sec.map(RtEpoch::from_utc),
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers,
+            transit_keys: vec![leg.run_key.clone()],
+            legs: vec![leg],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        })
+    }
+
+    #[test]
+    fn prune_all_unavailable_never_returns_empty() -> Result<(), rtr_core::RtrError> {
+        let mut cands: Vec<_> = (0..80u32)
+            .map(|i| {
+                make_cand(
+                    i,
+                    1_000,
+                    1_000 + 60 * 120 + i64::from(i) * 60,
+                    None,
+                    1,
+                    RealtimeState::Cancelled,
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        prune_candidates_pre_mc(&mut cands);
+        assert_eq!(cands.len(), MAX_PRE_MC_CANDIDATES);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_preserves_slower_direct_and_demotes_cancelled_and_delayed()
+    -> Result<(), rtr_core::RtrError> {
+        let mut cands = Vec::new();
+        // 70 earlier-arriving 2-transfer scheduled candidates (duration 60m).
+        for i in 0..70u32 {
+            cands.push(make_cand(
+                i,
+                1_000,
+                1_000 + 60 * 60 + i64::from(i) * 10,
+                None,
+                2,
+                RealtimeState::Scheduled,
+            )?);
+        }
+        // Slower-but-safer direct train (+30m vs fastest, within +45m detour).
+        cands.push(make_cand(
+            900,
+            1_000,
+            1_000 + 90 * 60,
+            None,
+            0,
+            RealtimeState::Scheduled,
+        )?);
+        // Early-sched but cancelled train.
+        cands.push(make_cand(
+            901,
+            1_000,
+            1_000 + 55 * 60,
+            None,
+            1,
+            RealtimeState::Cancelled,
+        )?);
+        // Early-sched (+55m) but heavily delayed (+100m real arrival).
+        cands.push(make_cand(
+            902,
+            1_000,
+            1_000 + 55 * 60,
+            Some(1_000 + 155 * 60),
+            1,
+            RealtimeState::Delayed(6_000),
+        )?);
+        prune_candidates_pre_mc(&mut cands);
+        assert_eq!(cands.len(), MAX_PRE_MC_CANDIDATES);
+        let ids: Vec<u32> = cands
+            .iter()
+            .filter_map(|c| c.legs.first().map(|l| l.trip_idx))
+            .collect();
+        assert!(
+            ids.contains(&900),
+            "slower direct train must survive pre-MC cap"
+        );
+        assert!(!ids.contains(&901), "cancelled train must be demoted");
+        assert!(
+            !ids.contains(&902),
+            "heavily RT-delayed train must be demoted"
+        );
+        Ok(())
     }
 }

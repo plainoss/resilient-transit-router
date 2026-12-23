@@ -261,6 +261,7 @@ impl RtDeltaFrame {
             match &entry.rt {
                 Some(rt) => {
                     overlay.trips.insert(entry.trip, rt.clone());
+                    overlay.mark_trip_present(entry.trip);
                 }
                 None => {
                     overlay.trips.remove(&entry.trip);

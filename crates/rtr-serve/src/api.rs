@@ -24,7 +24,8 @@ use rtr_core::{
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_routing::{
     CompiledHubTransfers, ForecastAvailability, ForecastSource, ResilientItinerary, RouteResponse,
-    TimetableRtView, compute_backward_corridor_bound, route_query_in_pool_with_corridor,
+    TimetableRtView, compute_backward_corridor_bound, discover_candidates_with_corridor,
+    score_candidates,
 };
 use rtr_timetable::station_search::{StationSuggestion, search_hubs};
 use rtr_timetable::{RtOverlay, Timetable, TripIdx};
@@ -37,7 +38,7 @@ use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request};
 use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess, assess_for_snapshot};
 use crate::reload::berlin_date;
-use crate::shadow::ShadowJob;
+use crate::shadow::{ShadowJob, prune_candidates_pre_mc};
 use crate::state::AppState;
 use crate::world::{Generations, SnapshotError, WorldSnapshot};
 
@@ -2009,20 +2010,32 @@ async fn execute_route(
         } else {
             None
         };
-        route_query_in_pool_with_corridor(
-            &job_state.pool,
-            &view,
-            &*job_snapshot.forecast,
-            &job_req,
-            now,
-            &job_state.routing_config,
-            corridor.as_deref(),
-        )
+        let routing_cfg = Arc::clone(&job_state.routing_config);
+        let forecast = Arc::clone(&job_snapshot.forecast);
+        job_state
+            .pool
+            .install(|| -> Result<RouteResponse, ApiError> {
+                let mut cands = discover_candidates_with_corridor(
+                    &view,
+                    &*forecast,
+                    &job_req,
+                    &routing_cfg.raptor,
+                    corridor.as_deref(),
+                )?;
+                prune_candidates_pre_mc(&mut cands);
+                Ok(score_candidates(
+                    cands,
+                    &*forecast,
+                    &job_req,
+                    now,
+                    &routing_cfg,
+                ))
+            })
     })
     .await
     .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
 
-    // Shadow challenger sees the *full* champion result and the same snapshot,
+    // Shadow challenger sees the same pre-MC pruned candidate cap and snapshot,
     // and is skipped when the route gate is saturated so it never contends with
     // live traffic.
     let champion_response = Arc::new(route);
@@ -2032,7 +2045,6 @@ async fn execute_route(
             request: req.clone(),
             now,
             champion_response: Arc::clone(&champion_response),
-            pool: Arc::clone(&state.pool),
             routing: Arc::clone(&state.routing_config),
             audit: state.audit.clone(),
         });
