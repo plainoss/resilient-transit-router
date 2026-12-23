@@ -21,7 +21,7 @@ use rtr_ingest::HealthCounters;
 use rtr_routing::{
     BackwardCorridorBound, CompiledHubTransfers, OverlayExtraRoutes, StaticCorridorGraph,
     TimetableCouplingIndex, TimetableRtView, build_static_corridor_graph,
-    compute_route_max_pos_delay,
+    compute_route_delay_bounds,
 };
 use rtr_timetable::station_search::StationSearchIndex;
 use rtr_timetable::{RtOverlay, Timetable, TripIdx, TripRt};
@@ -42,6 +42,7 @@ struct OverlayBundle {
     overlay: Arc<RtOverlay>,
     extra_routes: Arc<OverlayExtraRoutes>,
     route_max_pos_delay: Arc<Vec<i32>>,
+    route_max_neg_delay: Arc<Vec<i32>>,
     cancelled_trips: u64,
     corridor_cache: Arc<CorridorCache>,
 }
@@ -54,6 +55,7 @@ impl OverlayBundle {
             overlay: Arc::new(empty),
             extra_routes: Arc::new(OverlayExtraRoutes::default()),
             route_max_pos_delay: Arc::new(Vec::new()),
+            route_max_neg_delay: Arc::new(Vec::new()),
             cancelled_trips: 0,
             corridor_cache: Arc::new(CorridorCache::default()),
         }
@@ -75,7 +77,7 @@ impl StaticCorridorPair {
     ) -> Self {
         let empty_rt = RtOverlay::empty();
         let empty_extra = OverlayExtraRoutes::default();
-        let view = TimetableRtView::new_cached(tt, &empty_rt, couplings, &empty_extra, &[])
+        let view = TimetableRtView::new_cached(tt, &empty_rt, couplings, &empty_extra, &[], &[])
             .with_hub_transfers(hub_transfers);
         let regional = Arc::new(build_static_corridor_graph(&view, TicketMode::Regional));
         let flex = Arc::new(build_static_corridor_graph(&view, TicketMode::Flex));
@@ -361,6 +363,7 @@ pub struct WorldSnapshot {
     pub overlay: Arc<RtOverlay>,
     pub extra_routes: Arc<OverlayExtraRoutes>,
     pub route_max_pos_delay: Arc<Vec<i32>>,
+    pub route_max_neg_delay: Arc<Vec<i32>>,
     pub coupling_index: Arc<TimetableCouplingIndex>,
     pub static_corridors: Arc<StaticCorridorPair>,
     pub forecast: Arc<ForecastSnapshot>,
@@ -612,6 +615,7 @@ impl World {
             overlay: Arc::clone(&cur_bundle.overlay),
             extra_routes: Arc::clone(&cur_bundle.extra_routes),
             route_max_pos_delay: Arc::clone(&cur_bundle.route_max_pos_delay),
+            route_max_neg_delay: Arc::clone(&cur_bundle.route_max_neg_delay),
             cancelled_trips: cur_bundle.cancelled_trips,
             corridor_cache: Arc::new(CorridorCache::default()),
         }));
@@ -815,22 +819,27 @@ impl World {
                 .unwrap_or_else(PoisonError::into_inner);
             retain_and_backfill_rt(&mut hist, &mut overlay, ref_ts);
         }
-        let (extra_routes, route_max_pos_delay) = if let Some(tt) = self.timetable.load_full() {
-            overlay.rebuild_fast_index(tt.n_trips());
-            (
-                Arc::new(OverlayExtraRoutes::build(&tt, &overlay)),
-                Arc::new(compute_route_max_pos_delay(&tt, &overlay)),
-            )
-        } else {
-            (
-                Arc::new(OverlayExtraRoutes::default()),
-                Arc::new(Vec::new()),
-            )
-        };
+        let (extra_routes, route_max_pos_delay, route_max_neg_delay) =
+            if let Some(tt) = self.timetable.load_full() {
+                overlay.rebuild_fast_index(tt.n_trips());
+                let (max_pos, max_neg) = compute_route_delay_bounds(&tt, &overlay);
+                (
+                    Arc::new(OverlayExtraRoutes::build(&tt, &overlay)),
+                    Arc::new(max_pos),
+                    Arc::new(max_neg),
+                )
+            } else {
+                (
+                    Arc::new(OverlayExtraRoutes::default()),
+                    Arc::new(Vec::new()),
+                    Arc::new(Vec::new()),
+                )
+            };
         self.overlay_bundle.store(Arc::new(OverlayBundle {
             overlay: Arc::new(overlay),
             extra_routes,
             route_max_pos_delay,
+            route_max_neg_delay,
             cancelled_trips: cancelled,
             corridor_cache: Arc::new(CorridorCache::default()),
         }));
@@ -874,6 +883,7 @@ impl World {
                 overlay: Arc::clone(&bundle.overlay),
                 extra_routes: Arc::clone(&bundle.extra_routes),
                 route_max_pos_delay: Arc::clone(&bundle.route_max_pos_delay),
+                route_max_neg_delay: Arc::clone(&bundle.route_max_neg_delay),
                 coupling_index,
                 static_corridors,
                 forecast,

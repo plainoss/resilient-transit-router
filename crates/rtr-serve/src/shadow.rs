@@ -378,6 +378,7 @@ impl ShadowForecastSlots {
                 &job.snapshot.coupling_index,
                 &job.snapshot.extra_routes,
                 &job.snapshot.route_max_pos_delay,
+                &job.snapshot.route_max_neg_delay,
             )
             .with_hub_transfers(job.snapshot.hub_transfers.as_deref())
             .with_trip_juids(Some(&job.snapshot.trip_juids));

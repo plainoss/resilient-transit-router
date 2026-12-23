@@ -90,10 +90,13 @@ impl OverlayExtraRoutes {
     }
 }
 
-/// Computes per-route upper bounds (seconds, `>= 0`) on positive RT delays for
-/// lossless RT FIFO binary search in RAPTOR.
-pub fn compute_route_max_pos_delay(timetable: &Timetable, rt: &RtOverlay) -> Vec<i32> {
-    let mut max_delay = vec![0i32; timetable.n_routes()];
+/// Computes per-route upper bounds (seconds, `>= 0`) on positive delays and
+/// magnitudes of negative (early) RT delays in a single pass over `rt.trips`,
+/// for lossless RT FIFO binary search and upper `break` pruning in RAPTOR.
+pub fn compute_route_delay_bounds(timetable: &Timetable, rt: &RtOverlay) -> (Vec<i32>, Vec<i32>) {
+    let n_routes = timetable.n_routes();
+    let mut max_pos = vec![0i32; n_routes];
+    let mut max_neg = vec![0i32; n_routes];
     for (&tidx, tr) in &rt.trips {
         if tr.state.is_unavailable() {
             continue;
@@ -101,30 +104,57 @@ pub fn compute_route_max_pos_delay(timetable: &Timetable, rt: &RtOverlay) -> Vec
         let Some(trip) = timetable.trip(tidx) else {
             continue;
         };
-        let mut trip_max = tr.trip_delay_sec.unwrap_or(0).max(0);
+        let mut trip_pos = tr.trip_delay_sec.unwrap_or(0).max(0);
+        let mut trip_neg = tr
+            .trip_delay_sec
+            .filter(|&d| d < 0)
+            .map_or(0, i32::saturating_neg);
         for ev in &tr.stop_events {
             if ev.is_unavailable() || ev.state == RealtimeState::NoData {
                 continue;
             }
-            if let Some(d) = ev.dep_delay_sec
-                && d > trip_max
-            {
-                trip_max = d;
+            if let Some(d) = ev.dep_delay_sec {
+                if d > trip_pos {
+                    trip_pos = d;
+                } else if d < 0 {
+                    let neg = d.saturating_neg();
+                    if neg > trip_neg {
+                        trip_neg = neg;
+                    }
+                }
             }
-            if let Some(d) = ev.arr_delay_sec
-                && d > trip_max
-            {
-                trip_max = d;
+            if let Some(d) = ev.arr_delay_sec {
+                if d > trip_pos {
+                    trip_pos = d;
+                } else if d < 0 {
+                    let neg = d.saturating_neg();
+                    if neg > trip_neg {
+                        trip_neg = neg;
+                    }
+                }
             }
         }
-        if trip_max > 0
-            && let Some(slot) = max_delay.get_mut(trip.route.0 as usize)
-            && trip_max > *slot
+        let r_idx = trip.route.0 as usize;
+        if trip_pos > 0
+            && let Some(slot) = max_pos.get_mut(r_idx)
+            && trip_pos > *slot
         {
-            *slot = trip_max;
+            *slot = trip_pos;
+        }
+        if trip_neg > 0
+            && let Some(slot) = max_neg.get_mut(r_idx)
+            && trip_neg > *slot
+        {
+            *slot = trip_neg;
         }
     }
-    max_delay
+    (max_pos, max_neg)
+}
+
+/// Computes per-route upper bounds (seconds, `>= 0`) on positive RT delays for
+/// lossless RT FIFO binary search in RAPTOR.
+pub fn compute_route_max_pos_delay(timetable: &Timetable, rt: &RtOverlay) -> Vec<i32> {
+    compute_route_delay_bounds(timetable, rt).0
 }
 
 /// Adapter wrapping `(Arc<Timetable>, Arc<RtOverlay>)` borrows for routing.
@@ -137,6 +167,7 @@ pub struct TimetableRtView<'a> {
     extra: Cow<'a, OverlayExtraRoutes>,
     couplings: Cow<'a, TimetableCouplingIndex>,
     route_max_pos_delay: Option<&'a [i32]>,
+    route_max_neg_delay: Option<&'a [i32]>,
     hub_transfers: Option<&'a CompiledHubTransfers>,
     trip_juids: Option<&'a [Option<JourneyUidV2>]>,
     min_policy_transfer_sec: u32,
@@ -153,6 +184,7 @@ impl<'a> TimetableRtView<'a> {
             extra: Cow::Owned(extra),
             couplings: Cow::Owned(couplings),
             route_max_pos_delay: None,
+            route_max_neg_delay: None,
             hub_transfers: None,
             trip_juids: None,
             min_policy_transfer_sec,
@@ -166,6 +198,7 @@ impl<'a> TimetableRtView<'a> {
         couplings: &'a TimetableCouplingIndex,
         extra: &'a OverlayExtraRoutes,
         route_max_pos_delay: &'a [i32],
+        route_max_neg_delay: &'a [i32],
     ) -> Self {
         let min_policy_transfer_sec = Self::compute_min_policy(timetable);
         Self {
@@ -174,6 +207,7 @@ impl<'a> TimetableRtView<'a> {
             extra: Cow::Borrowed(extra),
             couplings: Cow::Borrowed(couplings),
             route_max_pos_delay: Some(route_max_pos_delay),
+            route_max_neg_delay: Some(route_max_neg_delay),
             hub_transfers: None,
             trip_juids: None,
             min_policy_transfer_sec,
@@ -844,6 +878,12 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     #[inline]
     fn route_max_pos_delay_sec(&self, route: u32) -> Option<i32> {
         let slice = self.route_max_pos_delay?;
+        slice.get(route as usize).copied()
+    }
+
+    #[inline]
+    fn route_max_neg_delay_sec(&self, route: u32) -> Option<i32> {
+        let slice = self.route_max_neg_delay?;
         slice.get(route as usize).copied()
     }
 

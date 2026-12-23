@@ -215,6 +215,14 @@ pub trait TimetableView: Sync {
         None
     }
 
+    /// Upper bound (seconds, `>= 0`) on the magnitude of the most negative (early)
+    /// RT delay across all trips/stops on `route`, used for lossless FIFO upper
+    /// `break` pruning in RAPTOR. Returns `None` if unknown.
+    #[inline]
+    fn route_max_neg_delay_sec(&self, _route: u32) -> Option<i32> {
+        None
+    }
+
     /// Visits trip indices that have realtime overlay records (plus unmatched virtual
     /// trips). Returns `false` if unsupported (caller scans all `0..n_trips()`).
     fn visit_rt_trip_ids(&self, _f: &mut dyn FnMut(u32)) -> bool {

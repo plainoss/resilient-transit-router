@@ -62,7 +62,8 @@ pub use rng::{
 pub use rtr_core;
 pub use rtr_timetable;
 pub use rtr_timetable_adapter::{
-    OverlayExtraRoutes, TimetableCouplingIndex, TimetableRtView, compute_route_max_pos_delay,
+    OverlayExtraRoutes, TimetableCouplingIndex, TimetableRtView, compute_route_delay_bounds,
+    compute_route_max_pos_delay,
 };
 pub use timetable_view::{
     ClusterAccess, SyntheticStop, SyntheticTimetable, TimetableView, ViewFootpath, ViewStopRt,

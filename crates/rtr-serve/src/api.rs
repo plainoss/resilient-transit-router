@@ -2001,6 +2001,7 @@ async fn execute_route(
             &job_snapshot.coupling_index,
             &job_snapshot.extra_routes,
             &job_snapshot.route_max_pos_delay,
+            &job_snapshot.route_max_neg_delay,
         )
         .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
         .with_trip_juids(Some(&job_snapshot.trip_juids));

@@ -349,36 +349,34 @@ pub fn compute_backward_corridor_bound_with_static<T: TimetableView>(
             return;
         }
         let is_virtual = view.trip_is_added_or_duplicated(tid);
-        for pos in 0..(st_buf.len() - 1) {
-            let a = st_buf[pos];
-            let b = st_buf[pos + 1];
-            let sched_dur = b.sched_arr.get().saturating_sub(a.sched_dep.get()).max(0);
-            let rt_a = view.trip_stop_rt(tid, pos);
-            let rt_b = view.trip_stop_rt(tid, pos + 1);
-            let eff_dep_rt = if rt_a.is_unavailable() {
-                a.sched_dep.get()
-            } else {
-                rt_a.rt_dep(a.sched_dep)
-                    .map(|r| r.get())
-                    .unwrap_or_else(|| a.sched_dep.get())
-            };
-            let eff_arr_rt = if rt_b.is_unavailable() {
-                b.sched_arr.get()
-            } else {
-                rt_b.rt_arr(b.sched_arr)
-                    .map(|r| r.get())
-                    .unwrap_or_else(|| b.sched_arr.get())
-            };
-            let rt_dur = eff_arr_rt.saturating_sub(eff_dep_rt).max(0);
-            if is_virtual || rt_dur < sched_dur {
-                let v = b.stop as usize;
-                let u = a.stop;
-                if v < n_stops && (u as usize) < n_stops {
-                    let w = u32::try_from(rt_dur.min(sched_dur)).unwrap_or(u32::MAX);
-                    rt_edges.push((v as u32, u, w));
-                    rt_deg[v] = rt_deg[v].saturating_add(1);
+        let mut last_avail: Option<(usize, u32, i64, i64)> = None;
+        for (pos, &s) in st_buf.iter().enumerate() {
+            let rt = view.trip_stop_rt(tid, pos);
+            if rt.is_unavailable() {
+                continue;
+            }
+            let eff_arr_rt = rt
+                .rt_arr(s.sched_arr)
+                .map(|r| r.get())
+                .unwrap_or_else(|| s.sched_arr.get());
+            let eff_dep_rt = rt
+                .rt_dep(s.sched_dep)
+                .map(|r| r.get())
+                .unwrap_or_else(|| s.sched_dep.get());
+            if let Some((prev_pos, prev_stop, prev_sched_dep, prev_eff_dep_rt)) = last_avail {
+                let bridged = prev_pos + 1 != pos;
+                let sched_span = s.sched_arr.get().saturating_sub(prev_sched_dep).max(0);
+                let rt_span = eff_arr_rt.saturating_sub(prev_eff_dep_rt).max(0);
+                if (is_virtual || bridged || rt_span < sched_span) && s.stop != prev_stop {
+                    let v = s.stop as usize;
+                    if v < n_stops && (prev_stop as usize) < n_stops {
+                        let w = u32::try_from(rt_span.min(sched_span)).unwrap_or(u32::MAX);
+                        rt_edges.push((v as u32, prev_stop, w));
+                        rt_deg[v] = rt_deg[v].saturating_add(1);
+                    }
                 }
             }
+            last_avail = Some((pos, s.stop, s.sched_dep.get(), eff_dep_rt));
         }
     });
     if !supported {
@@ -547,31 +545,41 @@ pub fn compute_backward_corridor_bound<T: TimetableView>(
                     let a = st_buf[pos];
                     let b = st_buf[pos + 1];
                     let sched_dur = b.sched_arr.get().saturating_sub(a.sched_dep.get()).max(0);
-                    let min_dur = if trip_has_rt {
-                        let rt_a = view.trip_stop_rt(tid, pos);
-                        let rt_b = view.trip_stop_rt(tid, pos + 1);
-                        let eff_dep_rt = if rt_a.is_unavailable() {
-                            a.sched_dep.get()
-                        } else {
-                            rt_a.rt_dep(a.sched_dep)
-                                .map(|r| r.get())
-                                .unwrap_or_else(|| a.sched_dep.get())
-                        };
-                        let eff_arr_rt = if rt_b.is_unavailable() {
-                            b.sched_arr.get()
-                        } else {
-                            rt_b.rt_arr(b.sched_arr)
-                                .map(|r| r.get())
-                                .unwrap_or_else(|| b.sched_arr.get())
-                        };
-                        let rt_dur = eff_arr_rt.saturating_sub(eff_dep_rt).max(0);
-                        sched_dur.min(rt_dur)
-                    } else {
-                        sched_dur
-                    };
-                    let lb_w = min_dur;
-                    if lb_w < hop_min[pos] {
-                        hop_min[pos] = lb_w;
+                    if sched_dur < hop_min[pos] {
+                        hop_min[pos] = sched_dur;
+                    }
+                }
+                if trip_has_rt {
+                    let mut last_avail: Option<(usize, u32, i64, i64)> = None;
+                    for (pos, &s) in st_buf.iter().enumerate() {
+                        let rt = view.trip_stop_rt(tid, pos);
+                        if rt.is_unavailable() {
+                            continue;
+                        }
+                        let eff_arr_rt = rt
+                            .rt_arr(s.sched_arr)
+                            .map(|r| r.get())
+                            .unwrap_or_else(|| s.sched_arr.get());
+                        let eff_dep_rt = rt
+                            .rt_dep(s.sched_dep)
+                            .map(|r| r.get())
+                            .unwrap_or_else(|| s.sched_dep.get());
+                        if let Some((prev_pos, prev_stop, prev_sched_dep, prev_eff_dep_rt)) =
+                            last_avail
+                        {
+                            let sched_span =
+                                s.sched_arr.get().saturating_sub(prev_sched_dep).max(0);
+                            let rt_span = eff_arr_rt.saturating_sub(prev_eff_dep_rt).max(0);
+                            let lb_w = sched_span.min(rt_span);
+                            if prev_pos + 1 == pos && prev_pos < local_hops {
+                                if lb_w < hop_min[prev_pos] {
+                                    hop_min[prev_pos] = lb_w;
+                                }
+                            } else if s.stop != prev_stop {
+                                push_edge(s.stop as usize, prev_stop, lb_w);
+                            }
+                        }
+                        last_avail = Some((pos, s.stop, s.sched_dep.get(), eff_dep_rt));
                     }
                 }
 
@@ -632,30 +640,34 @@ pub fn compute_backward_corridor_bound<T: TimetableView>(
                 let a = st_buf[pos];
                 let b = st_buf[pos + 1];
                 let sched_dur = b.sched_arr.get().saturating_sub(a.sched_dep.get()).max(0);
-                let min_dur = if trip_has_rt {
-                    let rt_a = view.trip_stop_rt(tid, pos);
-                    let rt_b = view.trip_stop_rt(tid, pos + 1);
-                    let eff_dep_rt = if rt_a.is_unavailable() {
-                        a.sched_dep.get()
-                    } else {
-                        rt_a.rt_dep(a.sched_dep)
-                            .map(|r| r.get())
-                            .unwrap_or_else(|| a.sched_dep.get())
-                    };
-                    let eff_arr_rt = if rt_b.is_unavailable() {
-                        b.sched_arr.get()
-                    } else {
-                        rt_b.rt_arr(b.sched_arr)
-                            .map(|r| r.get())
-                            .unwrap_or_else(|| b.sched_arr.get())
-                    };
-                    let rt_dur = eff_arr_rt.saturating_sub(eff_dep_rt).max(0);
-                    sched_dur.min(rt_dur)
-                } else {
-                    sched_dur
-                };
-                let lb_w = min_dur;
-                push_edge(b.stop as usize, a.stop, lb_w);
+                push_edge(b.stop as usize, a.stop, sched_dur);
+            }
+            if trip_has_rt {
+                let mut last_avail: Option<(usize, u32, i64, i64)> = None;
+                for (pos, &s) in st_buf.iter().enumerate() {
+                    let rt = view.trip_stop_rt(tid, pos);
+                    if rt.is_unavailable() {
+                        continue;
+                    }
+                    let eff_arr_rt = rt
+                        .rt_arr(s.sched_arr)
+                        .map(|r| r.get())
+                        .unwrap_or_else(|| s.sched_arr.get());
+                    let eff_dep_rt = rt
+                        .rt_dep(s.sched_dep)
+                        .map(|r| r.get())
+                        .unwrap_or_else(|| s.sched_dep.get());
+                    if let Some((prev_pos, prev_stop, prev_sched_dep, prev_eff_dep_rt)) = last_avail
+                    {
+                        let bridged = prev_pos + 1 != pos;
+                        let sched_span = s.sched_arr.get().saturating_sub(prev_sched_dep).max(0);
+                        let rt_span = eff_arr_rt.saturating_sub(prev_eff_dep_rt).max(0);
+                        if (bridged || rt_span < sched_span) && s.stop != prev_stop {
+                            push_edge(s.stop as usize, prev_stop, sched_span.min(rt_span));
+                        }
+                    }
+                    last_avail = Some((pos, s.stop, s.sched_dep.get(), eff_dep_rt));
+                }
             }
 
             if let Some(next_tid) = view.stay_seated_next(tid)
@@ -934,7 +946,7 @@ mod tests {
     use super::*;
     use crate::forecast::NoForecastSource;
     use crate::raptor::{RaptorConfig, discover_candidates, scale_intermediate_transfer_sec};
-    use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+    use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
     use rtr_core::{
         AgencyId, FeedId, JourneyUidKey, JourneyUidV2, LevelTag, OperatorUid, QueryRequest,
         RiskProfile, StopId, WalkPace,
@@ -1096,5 +1108,85 @@ mod tests {
         assert_eq!(cands[0].legs.len(), 2);
         assert_eq!(cands[0].legs[1].base_transfer_walk_before_sec, 600);
         assert_eq!(cands[0].legs[1].transfer_walk_before_sec, 210);
+    }
+
+    #[test]
+    fn corridor_bridges_skipped_stops_directly_for_both_static_and_full_paths() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let c_a = SyntheticTimetable::cluster("a").unwrap();
+        let c_m = SyntheticTimetable::cluster("m").unwrap();
+        let c_b = SyntheticTimetable::cluster("b").unwrap();
+        let mut tt = SyntheticTimetable::new().with_policy(60, 60);
+        let s_a = tt.add_stop(
+            StopId::new("a").unwrap(),
+            "A",
+            c_a.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_m = tt.add_stop(
+            StopId::new("m").unwrap(),
+            "M",
+            c_m.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_b = tt.add_stop(
+            StopId::new("b").unwrap(),
+            "B",
+            c_b.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let t = SyntheticTimetable::make_trip_meta(
+            "ICE 7",
+            "ICE",
+            true,
+            op.clone(),
+            make_uid(&op, "ICE 7", &c_a, &c_b),
+            false,
+        );
+        // Stop M is skipped in RT; A departs +600 late and B arrives on time (rt_span=1200 < sched_span=1800).
+        tt.add_route_with_trip(
+            t,
+            vec![
+                vst(s_a, 1, 10_000, 10_000),
+                vst(s_m, 2, 10_900, 11_000),
+                vst(s_b, 3, 11_800, 11_800),
+            ],
+            vec![
+                ViewStopRt {
+                    state: RealtimeState::Delayed(600),
+                    arr_delay_sec: Some(600),
+                    dep_delay_sec: Some(600),
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Skipped,
+                    arr_delay_sec: None,
+                    dep_delay_sec: None,
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Scheduled,
+                    arr_delay_sec: Some(0),
+                    dep_delay_sec: Some(0),
+                    track_changed: false,
+                },
+            ],
+            RealtimeState::Delayed(600),
+        );
+        let full =
+            compute_backward_corridor_bound(&tt, &c_b, TicketMode::Flex, CorridorConfig::default());
+        assert_eq!(full.lower_bound_from(s_a), 1_200);
+        // Static edge A->M->B stays preserved for static fallback (M->B = 800).
+        assert_eq!(full.lower_bound_from(s_m), 800);
     }
 }
