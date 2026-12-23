@@ -186,10 +186,10 @@ export function CascadeSection({
     rulerTicks.push({ t, x, anchor, clr });
   });
 
-  const cy = 15;
+  const cy = 23;
   const pillH = 21;
   const pillR = 6.5;
-  const svgH = 32;
+  const svgH = 40;
 
   return (
     <section className="detail-section-card cascade-card" aria-label="Fallback cascade scenarios">
@@ -392,7 +392,7 @@ export function CascadeSection({
                       {w.txt && x2 - x1 >= 26 && (
                         <text
                           x={mx.toFixed(1)}
-                          y={cy - 4}
+                          y={(cy - pillH / 2 - 4).toFixed(1)}
                           textAnchor="middle"
                           fontSize={compact ? 9 : 9.5}
                           fill={clr}
