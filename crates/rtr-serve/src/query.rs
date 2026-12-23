@@ -160,7 +160,7 @@ pub fn build_query_request(
             .map_err(|_| ApiError::BadRequest(format!("invalid theta {raw:?}")))?,
     };
     let max_transfers = match params.max_transfers.as_deref().map(str::trim) {
-        None | Some("") => MAX_TRANSFERS_CAP,
+        None | Some("") => 5,
         Some(raw) => raw
             .parse::<u8>()
             .map_err(|_| ApiError::BadRequest(format!("invalid max_transfers {raw:?}")))?,
