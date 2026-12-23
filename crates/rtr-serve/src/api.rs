@@ -473,21 +473,59 @@ fn is_bare_generic_stop_name(name: &str) -> bool {
     generic_hauptbahnhof_level_suffix(name).is_some()
 }
 
+/// Strips trailing baked-in platform suffixes such as `" Gl. 2"`, `" Gl. 2/3"`,
+/// `" Gl. 10a"`, `" Gl. 1-2"`, or `" Gleis 4"` (case-insensitive) from display
+/// station names while preserving level qualifiers like `"(tief)"` / `"(oben)"`.
+///
+/// Only strips when preceded by whitespace and the trailing token contains at
+/// least one ASCII digit and consists solely of ASCII alphanumeric, `/`, or `-`
+/// characters, so words like `"Mönchengladbach"`, `"Glienicke"`, `"Glaube"`,
+/// or `"Gl. Ost"` are never altered.
+fn strip_baked_track_suffix(name: &str) -> &str {
+    let trimmed = name.trim_end();
+    let Some((before_track, track_tok)) = trimmed.rsplit_once(char::is_whitespace) else {
+        return trimmed;
+    };
+    let track_ok = !track_tok.is_empty()
+        && track_tok.bytes().any(|b| b.is_ascii_digit())
+        && track_tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'-');
+    if !track_ok {
+        return trimmed;
+    }
+    let before_marker = before_track.trim_end();
+    let Some((head, marker)) = before_marker.rsplit_once(char::is_whitespace) else {
+        return trimmed;
+    };
+    let is_marker = marker.eq_ignore_ascii_case("gl.")
+        || marker.eq_ignore_ascii_case("gl")
+        || marker.eq_ignore_ascii_case("gleis");
+    if is_marker {
+        let head_trimmed = head.trim_end();
+        if !head_trimmed.is_empty() {
+            return head_trimmed;
+        }
+    }
+    trimmed
+}
+
 fn resolve_display_stop_name(
     tt: &Timetable,
     stop_idx: Option<rtr_timetable::StopIdx>,
     raw_name: &str,
 ) -> String {
-    let Some(suffix) = generic_hauptbahnhof_level_suffix(raw_name) else {
-        return raw_name.to_string();
+    let cleaned_raw = strip_baked_track_suffix(raw_name);
+    let Some(suffix) = generic_hauptbahnhof_level_suffix(cleaned_raw) else {
+        return cleaned_raw.to_string();
     };
     let Some(cluster_name) = stop_idx
         .and_then(|s| tt.cluster_of(s))
         .and_then(|c| tt.cluster(c))
-        .map(|c| c.name.trim())
+        .map(|c| strip_baked_track_suffix(&c.name))
         .filter(|cn| !cn.is_empty() && !is_bare_generic_stop_name(cn))
     else {
-        return raw_name.to_string();
+        return cleaned_raw.to_string();
     };
     if suffix.is_empty() {
         cluster_name.to_string()
@@ -3785,6 +3823,34 @@ mod tests {
             resolve_display_stop_name(&tt, Some(koeln), "Köln Hbf"),
             "Köln Hbf"
         );
+        // Strips baked-in track suffixes while preserving level qualifiers and non-track names.
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(s_tief), "Hauptbahnhof (tief) Gl. 102"),
+            "Stuttgart Hauptbahnhof (tief)"
+        );
+        for (input, expected) in [
+            (
+                "Berlin Zoologischer Garten Gl. 2",
+                "Berlin Zoologischer Garten",
+            ),
+            ("Berlin Wannsee Gl. 6", "Berlin Wannsee"),
+            ("Potsdam Hbf Gl. 4", "Potsdam Hbf"),
+            ("Berlin Hbf (tief) Gl. 2/3", "Berlin Hbf (tief)"),
+            ("Berlin Ostbahnhof Gl. 6", "Berlin Ostbahnhof"),
+            ("Berlin Hbf Gl. 12", "Berlin Hbf"),
+            ("Berlin Südkreuz Gl. 7", "Berlin Südkreuz"),
+            ("Brandenburg Hbf Gl. 3", "Brandenburg Hbf"),
+            ("Köln Hbf Gleis 1-2", "Köln Hbf"),
+            ("Köln Hbf gl. 5a", "Köln Hbf"),
+            ("Köln Hbf Gl 5", "Köln Hbf"),
+            ("Mönchengladbach Hbf", "Mönchengladbach Hbf"),
+            ("Glienicke", "Glienicke"),
+            ("Glaube 2", "Glaube 2"),
+            ("Berlin Hbf Gl. Ost", "Berlin Hbf Gl. Ost"),
+            ("Gl. 2", "Gl. 2"),
+        ] {
+            assert_eq!(strip_baked_track_suffix(input), expected, "input={input:?}");
+        }
     }
 
     #[test]
