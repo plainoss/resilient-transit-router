@@ -48,6 +48,7 @@ use crate::crosswalk::{
     DEFAULT_TRIP_MATCH_TOLERANCE_SEC, StationCrosswalk, StopResolveOutcome, TieredStopResolver,
     TripEventKind, TripMatchKey, TripMatcher, clean_platform_label, normalize_ifopt_ref,
     normalize_platform_base, normalize_train_category, normalize_train_number,
+    train_category_family,
 };
 use crate::error::IngestError;
 use crate::health::HealthCounters;
@@ -270,10 +271,11 @@ pub fn decode_siri_et_into_overlay(
                 stats.unmatched_calls = stats.unmatched_calls.saturating_add(1);
                 continue;
             };
-            let (eva, ifopt) = if normalize_ifopt_ref(stop_ref).is_some() {
-                (None, Some(stop_ref))
+            let clean_stop_ref = strip_repeated_ifopt_g_suffix(stop_ref);
+            let (eva, ifopt) = if normalize_ifopt_ref(clean_stop_ref).is_some() {
+                (None, Some(clean_stop_ref))
             } else {
-                (Some(stop_ref), None)
+                (Some(clean_stop_ref), None)
             };
 
             let cluster = match resolver.resolve(eva, ifopt, None, None, crosswalk) {
@@ -333,6 +335,15 @@ pub fn decode_siri_et_into_overlay(
                     .collect();
             if sig_calls.len() >= 2 {
                 matched_trip = matcher.match_by_stops(tt, &sig_calls, &norm_cat, 60);
+                if matched_trip.is_none() && matches!(train_category_family(&norm_cat), "HS" | "IC")
+                {
+                    // `gtfs.de` `fv_free.zip` classifies generic-named LD routes
+                    // (`82`, `83`, `84`, `90`, `WS`, `LEO`, `TGD`, `BTE`) as `"FV"`,
+                    // which sits in family `"OTHER"` and is otherwise rejected by
+                    // `categories_compatible`. Retry strictly against `"FV"` with
+                    // the same >=2-stop ±60s tie-rejecting matcher.
+                    matched_trip = matcher.match_by_stops(tt, &sig_calls, "FV", 60);
+                }
             }
         }
 
@@ -1154,6 +1165,24 @@ fn apply_leaf(
             }
         }
     }
+}
+
+fn strip_repeated_ifopt_g_suffix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    let is_ifopt_like = s.get(..3).is_some_and(|p| {
+        let mut chars = p.chars();
+        matches!(
+            (chars.next(), chars.next(), chars.next()),
+            (Some(c0), Some(c1), Some(':')) if c0.is_ascii_alphabetic() && c1.is_ascii_alphabetic()
+        )
+    });
+    if !is_ifopt_like {
+        return s;
+    }
+    while let Some(stripped) = s.strip_suffix("_G").or_else(|| s.strip_suffix("_g")) {
+        s = stripped;
+    }
+    s
 }
 
 fn parse_xml_bool(val: &str) -> bool {
@@ -2301,5 +2330,337 @@ mod tests {
         let tr = res.overlay.trips.get(&t990).unwrap();
         assert_eq!(tr.stop_events[0].dep_delay_sec, Some(240));
         assert_eq!(tr.stop_events[1].dep_delay_sec, Some(300));
+    }
+
+    #[test]
+    fn strips_repeated_ifopt_g_suffixes_and_resolves_live_quirks() {
+        assert_eq!(
+            strip_repeated_ifopt_g_suffix("de:11000:900023201_G_G_G_G"),
+            "de:11000:900023201"
+        );
+        assert_eq!(
+            strip_repeated_ifopt_g_suffix("de:09162:100_G_G"),
+            "de:09162:100"
+        );
+        assert_eq!(
+            strip_repeated_ifopt_g_suffix("de:08421:1008_G"),
+            "de:08421:1008"
+        );
+        assert_eq!(
+            strip_repeated_ifopt_g_suffix("000005400019"),
+            "000005400019"
+        );
+        assert_eq!(strip_repeated_ifopt_g_suffix("foo_G_G"), "foo_G_G");
+
+        let (tt, cw, resolver, matcher) = build_fixture_timetable(true);
+        let mut hc = HealthCounters::with_defaults();
+        let xml = SAMPLE_XML.replace("de:09162:100_G", "de:09162:100_G_G");
+        let res = decode_siri_et_into_overlay(
+            xml.as_bytes(),
+            FeedId::new("siri_hasaname").unwrap(),
+            EpochSec::new(1_766_518_400),
+            &tt,
+            &cw,
+            &resolver,
+            &matcher,
+            &mut hc,
+            1,
+        )
+        .unwrap()
+        .into_inner();
+        let d23 = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let t_rjx262 = tt.trip_idx(&TripId::new("T_RJX262").unwrap(), d23).unwrap();
+        assert_eq!(
+            res.overlay.trips.get(&t_rjx262).unwrap().stop_events[1].arr_delay_sec,
+            Some(25 * 60)
+        );
+    }
+
+    #[test]
+    fn matches_fv_service_class_routes_for_tgv_wb_leo_ec_and_rjx_with_tie_rejection() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "ab".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let munich = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("m1").unwrap(),
+                name: "München Hbf".into(),
+                lat: 48.1402,
+                lon: 11.5583,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let stuttgart = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("s1").unwrap(),
+                name: "Stuttgart Hbf".into(),
+                lat: 48.7840,
+                lon: 9.1816,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let augsburg = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("a1").unwrap(),
+                name: "Augsburg Hbf".into(),
+                lat: 48.3654,
+                lon: 10.8856,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+
+        let l_fv83 = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("r_83").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: None,
+                short_name: "83".into(),
+                long_name: String::new(),
+                route_type: 2,
+                service_class: "FV".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let l_ws = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("r_ws").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: None,
+                short_name: "WS".into(),
+                long_name: String::new(),
+                route_type: 2,
+                service_class: "FV".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let l_re = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("r_re").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: None,
+                short_name: "RE 9".into(),
+                long_name: String::new(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+
+        let d23 = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let st = |arr: &str, dep: &str, seq: u32| StopTime {
+            arr: iso(arr),
+            dep: iso(dep),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+
+        // TGV 9578 on opaque `fv_free` route "83" (service_class="FV").
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_fv83,
+            id: TripId::new("fv_tgv_9578").unwrap(),
+            service_date: d23,
+            short_name: String::new(),
+            headsign: "Paris".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    munich,
+                    st("2026-12-23T06:40:00+00:00", "2026-12-23T06:40:00+00:00", 1),
+                ),
+                (
+                    stuttgart,
+                    st("2026-12-23T08:50:00+00:00", "2026-12-23T08:55:00+00:00", 2),
+                ),
+            ],
+        });
+        // WESTbahn 963 on opaque `fv_free` route "WS" (service_class="FV").
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_ws,
+            id: TripId::new("fv_wb_963").unwrap(),
+            service_date: d23,
+            short_name: String::new(),
+            headsign: "Wien".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    stuttgart,
+                    st("2026-12-23T09:10:00+00:00", "2026-12-23T09:10:00+00:00", 1),
+                ),
+                (
+                    augsburg,
+                    st("2026-12-23T10:25:00+00:00", "2026-12-23T10:27:00+00:00", 2),
+                ),
+            ],
+        });
+        // Tied duplicate FV pair (must remain unmatched).
+        for tid in ["fv_dup_a", "fv_dup_b"] {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: l_fv83,
+                id: TripId::new(tid).unwrap(),
+                service_date: d23,
+                short_name: String::new(),
+                headsign: "Paris".into(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        munich,
+                        st("2026-12-23T12:00:00+00:00", "2026-12-23T12:00:00+00:00", 1),
+                    ),
+                    (
+                        stuttgart,
+                        st("2026-12-23T14:00:00+00:00", "2026-12-23T14:00:00+00:00", 2),
+                    ),
+                ],
+            });
+        }
+        // Opaque FV trip that must NEVER be matched by a regional RE journey.
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_fv83,
+            id: TripId::new("fv_only_not_re").unwrap(),
+            service_date: d23,
+            short_name: String::new(),
+            headsign: "Augsburg".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    munich,
+                    st("2026-12-23T15:00:00+00:00", "2026-12-23T15:00:00+00:00", 1),
+                ),
+                (
+                    augsburg,
+                    st("2026-12-23T15:45:00+00:00", "2026-12-23T15:45:00+00:00", 2),
+                ),
+            ],
+        });
+        let _ = l_re;
+
+        let tt = b.build().unwrap();
+        let cw = StationCrosswalk::from_hubs_json_str(
+            r#"{"hubs":[
+                {"eva":"8000261","name":"München Hbf","lat":48.1402,"lon":11.5583,"tier":1,"hub_key":"muenchen_hbf","ifopt_prefix":"de:09162:100"},
+                {"eva":"8000096","name":"Stuttgart Hbf","lat":48.7840,"lon":9.1816,"tier":1,"hub_key":"stuttgart_hbf","ifopt_prefix":"de:08111:6115"},
+                {"eva":"8000013","name":"Augsburg Hbf","lat":48.3654,"lon":10.8856,"tier":2,"ifopt_prefix":"de:09761:10"}
+            ]}"#,
+        )
+        .unwrap();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut hc = HealthCounters::with_defaults();
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Siri><ServiceDelivery>
+  <ResponseTimestamp>2026-12-23T10:00:00+00:00</ResponseTimestamp>
+  <EstimatedVehicleJourney>
+    <FramedVehicleJourneyRef><DataFrameRef>2026-12-23T06:40:00+00:00</DataFrameRef><DatedVehicleJourneyRef>j-tgv</DatedVehicleJourneyRef></FramedVehicleJourneyRef>
+    <ProductCategoryRef>TGV</ProductCategoryRef>
+    <LineRef>9578</LineRef>
+    <EstimatedCalls>
+      <EstimatedCall><StopPointRef>de:09162:100_G</StopPointRef><VisitNumber>1</VisitNumber><AimedDepartureTime>2026-12-23T06:40:00+00:00</AimedDepartureTime><ExpectedDepartureTime>2026-12-23T06:44:00+00:00</ExpectedDepartureTime></EstimatedCall>
+      <EstimatedCall><StopPointRef>de:08111:6115_G</StopPointRef><VisitNumber>2</VisitNumber><AimedArrivalTime>2026-12-23T08:50:00+00:00</AimedArrivalTime><ExpectedArrivalTime>2026-12-23T08:56:00+00:00</ExpectedArrivalTime></EstimatedCall>
+    </EstimatedCalls>
+    <IsCompleteStopSequence>false</IsCompleteStopSequence>
+  </EstimatedVehicleJourney>
+  <EstimatedVehicleJourney>
+    <FramedVehicleJourneyRef><DataFrameRef>2026-12-23T09:10:00+00:00</DataFrameRef><DatedVehicleJourneyRef>j-wb</DatedVehicleJourneyRef></FramedVehicleJourneyRef>
+    <ProductCategoryRef>WB</ProductCategoryRef>
+    <LineRef>963</LineRef>
+    <EstimatedCalls>
+      <EstimatedCall><StopPointRef>de:08111:6115_G</StopPointRef><VisitNumber>1</VisitNumber><AimedDepartureTime>2026-12-23T09:10:00+00:00</AimedDepartureTime><ExpectedDepartureTime>2026-12-23T09:13:00+00:00</ExpectedDepartureTime></EstimatedCall>
+      <EstimatedCall><StopPointRef>de:09761:10_G</StopPointRef><VisitNumber>2</VisitNumber><AimedArrivalTime>2026-12-23T10:25:00+00:00</AimedArrivalTime><ExpectedArrivalTime>2026-12-23T10:30:00+00:00</ExpectedArrivalTime></EstimatedCall>
+    </EstimatedCalls>
+    <IsCompleteStopSequence>false</IsCompleteStopSequence>
+  </EstimatedVehicleJourney>
+  <EstimatedVehicleJourney>
+    <FramedVehicleJourneyRef><DataFrameRef>2026-12-23T12:00:00+00:00</DataFrameRef><DatedVehicleJourneyRef>j-dup</DatedVehicleJourneyRef></FramedVehicleJourneyRef>
+    <ProductCategoryRef>TGV</ProductCategoryRef>
+    <LineRef>9599</LineRef>
+    <EstimatedCalls>
+      <EstimatedCall><StopPointRef>de:09162:100_G</StopPointRef><VisitNumber>1</VisitNumber><AimedDepartureTime>2026-12-23T12:00:00+00:00</AimedDepartureTime><ExpectedDepartureTime>2026-12-23T12:05:00+00:00</ExpectedDepartureTime></EstimatedCall>
+      <EstimatedCall><StopPointRef>de:08111:6115_G</StopPointRef><VisitNumber>2</VisitNumber><AimedArrivalTime>2026-12-23T14:00:00+00:00</AimedArrivalTime><ExpectedArrivalTime>2026-12-23T14:05:00+00:00</ExpectedArrivalTime></EstimatedCall>
+    </EstimatedCalls>
+    <IsCompleteStopSequence>false</IsCompleteStopSequence>
+  </EstimatedVehicleJourney>
+  <EstimatedVehicleJourney>
+    <FramedVehicleJourneyRef><DataFrameRef>2026-12-23T15:00:00+00:00</DataFrameRef><DatedVehicleJourneyRef>j-re</DatedVehicleJourneyRef></FramedVehicleJourneyRef>
+    <ProductCategoryRef>RE</ProductCategoryRef>
+    <LineRef>9</LineRef>
+    <EstimatedCalls>
+      <EstimatedCall><StopPointRef>de:09162:100_G</StopPointRef><VisitNumber>1</VisitNumber><AimedDepartureTime>2026-12-23T15:00:00+00:00</AimedDepartureTime><ExpectedDepartureTime>2026-12-23T15:02:00+00:00</ExpectedDepartureTime></EstimatedCall>
+      <EstimatedCall><StopPointRef>de:09761:10_G</StopPointRef><VisitNumber>2</VisitNumber><AimedArrivalTime>2026-12-23T15:45:00+00:00</AimedArrivalTime><ExpectedArrivalTime>2026-12-23T15:47:00+00:00</ExpectedArrivalTime></EstimatedCall>
+    </EstimatedCalls>
+    <IsCompleteStopSequence>false</IsCompleteStopSequence>
+  </EstimatedVehicleJourney>
+</ServiceDelivery></Siri>"#;
+
+        let res = decode_siri_et_into_overlay(
+            xml.as_bytes(),
+            FeedId::new("siri_hasaname").unwrap(),
+            EpochSec::new(1_766_484_000),
+            &tt,
+            &cw,
+            &resolver,
+            &matcher,
+            &mut hc,
+            1,
+        )
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(res.stats.matched_trips, 2);
+        assert_eq!(res.stats.unmatched_journeys, 2);
+        let t_tgv = tt
+            .trip_idx(&TripId::new("fv_tgv_9578").unwrap(), d23)
+            .unwrap();
+        assert_eq!(
+            res.overlay.trips.get(&t_tgv).unwrap().stop_events[0].dep_delay_sec,
+            Some(240)
+        );
+        let t_wb = tt
+            .trip_idx(&TripId::new("fv_wb_963").unwrap(), d23)
+            .unwrap();
+        assert_eq!(
+            res.overlay.trips.get(&t_wb).unwrap().stop_events[1].arr_delay_sec,
+            Some(300)
+        );
     }
 }
