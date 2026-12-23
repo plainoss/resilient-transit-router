@@ -142,8 +142,11 @@ pub fn normalize_ifopt_ref(raw: &str) -> Option<String> {
     None
 }
 
-/// Extracts the 3-segment station-level IFOPT prefix (e.g.
+/// Extracts the station-level IFOPT prefix (e.g.
 /// `"de:06412:10:15:3"` -> `"de:06412:10"`, `"de:06412:10_G"` -> `"de:06412:10"`).
+///
+/// For Swiss SLOID identifiers (`ch:1:sloid:<id>[:...]`), preserves the 4th
+/// segment so distinct Swiss stations never collapse onto `"ch:1:sloid"`.
 pub fn ifopt_station_prefix(raw: &str) -> Option<String> {
     let norm = normalize_ifopt_ref(raw)?;
     let mut parts = norm.split(':');
@@ -152,6 +155,13 @@ pub fn ifopt_station_prefix(raw: &str) -> Option<String> {
     };
     if p0.is_empty() || p1.is_empty() || p2.is_empty() {
         return None;
+    }
+    if p0 == "ch" && p1 == "1" && p2 == "sloid" {
+        let p3 = parts.next()?;
+        if p3.is_empty() {
+            return None;
+        }
+        return Some(format!("{p0}:{p1}:{p2}:{p3}"));
     }
     Some(format!("{p0}:{p1}:{p2}"))
 }
@@ -1510,6 +1520,20 @@ mod tests {
             ifopt_station_prefix("de:06412:10:15:3"),
             Some("de:06412:10".into())
         );
+        // Swiss SLOID keeps 4th segment so Basel Bad Bf never collides with other CH stations.
+        assert_eq!(
+            ifopt_station_prefix("ch:1:sloid:90"),
+            Some("ch:1:sloid:90".into())
+        );
+        assert_eq!(
+            ifopt_station_prefix("ch:1:sloid:90:0:1"),
+            Some("ch:1:sloid:90".into())
+        );
+        assert_ne!(
+            ifopt_station_prefix("ch:1:sloid:3000"),
+            ifopt_station_prefix("ch:1:sloid:90")
+        );
+        assert_eq!(ifopt_station_prefix("ch:1:sloid"), None);
         assert_eq!(normalize_eva_ref("000005400019"), Some("5400019".into()));
         assert!(is_foreign_stop_ref("at:49:123:0"));
         assert!(is_foreign_stop_ref("ch:23000:8500010"));
