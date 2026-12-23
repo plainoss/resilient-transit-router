@@ -19,6 +19,8 @@ mod control;
 mod http_rt;
 #[cfg(feature = "control")]
 mod openboards_rt;
+#[cfg(feature = "control")]
+mod siri_rt;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -603,6 +605,8 @@ async fn run(args: Args) -> Result<(), String> {
     #[cfg(not(feature = "control"))]
     let rt_siri_allow_http_host: Option<String> = None;
     #[cfg(feature = "control")]
+    let rt_siri_allow_http_host_copy = rt_siri_allow_http_host.clone();
+    #[cfg(feature = "control")]
     let rt_siri_poll_secs = args.rt_siri_poll_secs;
     #[cfg(not(feature = "control"))]
     let rt_siri_poll_secs = rtr_serve::config::DEFAULT_RT_SIRI_POLL_SECS;
@@ -675,6 +679,18 @@ async fn run(args: Args) -> Result<(), String> {
         )?)),
         None => None,
     };
+    #[cfg(feature = "control")]
+    let siri_rt_source = match rt_siri_url.as_deref() {
+        Some(url) => {
+            let mut siri_cfg = siri_rt::SiriRtConfig::new(url, Duration::from_secs(rt_siri_poll_secs.max(1)));
+            siri_cfg.stations_file = Some(args.openboards_stations_file.clone());
+            if let Some(host) = rt_siri_allow_http_host_copy {
+                siri_cfg.allow_insecure_http_hosts.push(host);
+            }
+            Some(Arc::new(siri_rt::SiriRtSource::new(siri_cfg)?))
+        }
+        None => None,
+    };
     let (audit, audit_task) = AuditBus::spawn(
         config.audit_capacity,
         Arc::clone(&clock),
@@ -690,14 +706,12 @@ async fn run(args: Args) -> Result<(), String> {
     state
         .world
         .set_rt_openboards_feed_id(state.config.rt_openboards_feed_id.clone());
-    // Hook point: stays false until `siri_rt.rs` lands after `eu_xml.rs`.
+    #[cfg(feature = "control")]
+    state
+        .world
+        .set_rt_siri_configured(siri_rt_source.is_some());
+    #[cfg(not(feature = "control"))]
     state.world.set_rt_siri_configured(false);
-    if rt_siri_url.is_some() {
-        tracing::info!(
-            poll_secs = rt_siri_poll_secs,
-            "rt_siri_url configured; SIRI-ET poller hook pending siri_rt integration"
-        );
-    }
 
     #[cfg(feature = "control")]
     let calendar_json = calendar_json_for_config;
@@ -753,6 +767,8 @@ async fn run(args: Args) -> Result<(), String> {
 
     let poll_interval = Duration::from_secs(args.rt_poll_secs.max(1));
     #[cfg(feature = "control")]
+    let siri_bronze_sink = bronze_sink.clone();
+    #[cfg(feature = "control")]
     let refresh_task = if let Some(http_src) = http_rt_source {
         tracing::info!(
             url = %http_src.redacted_url(),
@@ -796,7 +812,20 @@ async fn run(args: Args) -> Result<(), String> {
             ob_src,
         ))
     });
-    // Hook point for `siri_rt::run_siri_refresh_loop` once `eu_xml.rs` lands.
+    #[cfg(feature = "control")]
+    let siri_task = siri_rt_source.map(|siri_src| {
+        tracing::info!(
+            feed_id = %siri_src.feed_id(),
+            url = %siri_src.redacted_url(),
+            poll_secs = siri_src.poll_interval().as_secs(),
+            "starting open-licensed SIRI-ET XML poller (CC BY 4.0)"
+        );
+        tokio::spawn(siri_rt::run_siri_refresh_loop(
+            Arc::clone(&state),
+            siri_src,
+            siri_bronze_sink,
+        ))
+    });
     #[cfg(not(feature = "control"))]
     let refresh_task = args.rt_file.clone().map(|rt_file| {
         let source: Arc<dyn RtFrameSource> = Arc::new(FileRtSource::new(rt_file));
@@ -893,6 +922,11 @@ async fn run(args: Args) -> Result<(), String> {
     }
     #[cfg(feature = "control")]
     if let Some(task) = openboards_task {
+        task.abort();
+        let _ = task.await;
+    }
+    #[cfg(feature = "control")]
+    if let Some(task) = siri_task {
         task.abort();
         let _ = task.await;
     }

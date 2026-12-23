@@ -22,10 +22,9 @@ use std::time::{Instant, UNIX_EPOCH};
 use chrono::{Datelike, NaiveDate, Timelike};
 use rtr_archive::{ArchiveWriter, ZstdNdjsonCodec};
 use rtr_ml::rtr_core::{
-    AgencyId, Clock, ClusterEpoch, ClusterId, DegradedReason, EpochSec, FactorVec, JourneyUidKey,
-    JourneyUidV2, MAX_OBS_UPSTREAM_WEIGHT, MIN_LEAD_SEC, OpenLicense, OpenPayload, OperatorUid,
-    RTRM_ALIGNMENT, RTRM_HEADER_SIZE, RtrmHeader, SETTLE_LAG_SEC, SettledAt, StopId, TripId,
-    sha256_hex,
+    AgencyId, Clock, ClusterEpoch, ClusterId, EpochSec, FactorVec, JourneyUidKey, JourneyUidV2,
+    MAX_OBS_UPSTREAM_WEIGHT, MIN_LEAD_SEC, OpenLicense, OpenPayload, OperatorUid, RTRM_ALIGNMENT,
+    RTRM_HEADER_SIZE, RtrmHeader, SETTLE_LAG_SEC, SettledAt, StopId, TripId, sha256_hex,
 };
 use rtr_ml::{
     CalibRecord, CancelCalibRecord, CancelCalibrator, CausalRecalibrator,
@@ -1277,7 +1276,9 @@ fn classify_open_bronze_feed(feed_id: &str) -> Option<(OpenLicense, &'static str
     match norm.as_str() {
         "gtfs_rt" | "gtfs-rt" | "realtime.gtfs.de" | "delfi_rt" | "delfi-rt"
         | "mobilithek_delfi" => Some((OpenLicense::CcBySa4, "pb")),
-        "siri" | "siri_hasaname" | "siri-hasaname" => Some((OpenLicense::CcBy4, "xml")),
+        "siri" | "siri_hasaname" | "siri-hasaname" | "siri_has_a_name" => {
+            Some((OpenLicense::CcBy4, "xml"))
+        }
         _ => None,
     }
 }
@@ -2560,8 +2561,7 @@ fn run_inference_worker(
     // Replay retained WAL segments on startup so online calibration survives restarts.
     if params.enable_recalibrator {
         let now = state.now();
-        let rt_frozen =
-            state.world.health().snapshot(now).degraded_reason == DegradedReason::RtFrozen;
+        let rt_frozen = state.world.health().all_feeds_frozen(now);
         let guard = wal.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(ref w) = *guard {
             let cm = refit_recalibrators(
@@ -2594,8 +2594,7 @@ fn run_inference_worker(
                 let tt_epoch = state.world.epoch();
                 let now = state.now();
                 let cur_hour = now.floor_hour_epoch();
-                let rt_frozen =
-                    state.world.health().snapshot(now).degraded_reason == DegradedReason::RtFrozen;
+                let rt_frozen = state.world.health().all_feeds_frozen(now);
 
                 let ml_overlay = select_ml_overlay(
                     &state,

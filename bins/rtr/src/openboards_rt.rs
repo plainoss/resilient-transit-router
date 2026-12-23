@@ -124,6 +124,7 @@ struct OpenBoardsRtInner {
     tier2_cursor: usize,
     last_tier2_poll: Option<Instant>,
     prev_client_metrics: OpenBoardsMetricsSnapshot,
+    lane_health: Option<HealthCounters>,
 }
 
 impl Drop for OpenBoardsRtInner {
@@ -206,6 +207,7 @@ impl OpenBoardsRtSource {
                 tier2_cursor: 0,
                 last_tier2_poll: None,
                 prev_client_metrics: OpenBoardsMetricsSnapshot::default(),
+                lane_health: None,
             }),
         })
     }
@@ -346,7 +348,11 @@ impl OpenBoardsRtSource {
         };
 
         let feed_id = FeedId::new(&self.feed_id).map_err(|e| e.to_string())?;
-        let mut health: HealthCounters = (*state.world.health()).clone();
+        // Maintain strictly lane-local HealthCounters so sibling open feeds are
+        // never copied into `lanes.gated` and cannot resurrect cleared lanes.
+        let health = inner
+            .lane_health
+            .get_or_insert_with(|| HealthCounters::new(state.config.rt_freeze_threshold_sec));
         let prev_hash = health
             .feed_state(&feed_id)
             .map(|s| s.last_payload_sha256.clone());
@@ -363,9 +369,10 @@ impl OpenBoardsRtSource {
             &mut inner.crosswalk,
             resolver,
             matcher,
-            &mut health,
+            health,
             generation,
         );
+        let health_snapshot = health.clone();
         // Drop borrow on guard fields before locking/releasing.
         let stats = gated_decoded.inner().stats;
         let canonical_sha = gated_decoded.inner().canonical_sha256.clone();
@@ -379,7 +386,7 @@ impl OpenBoardsRtSource {
 
         if !state
             .world
-            .publish_gated_overlay(epoch, gated_overlay, health)
+            .publish_gated_overlay(epoch, gated_overlay, health_snapshot)
         {
             return Err("discarded: timetable reloaded during OpenBoards decode".to_string());
         }
