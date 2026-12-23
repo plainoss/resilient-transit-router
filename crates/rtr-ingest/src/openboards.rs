@@ -41,7 +41,7 @@ use reqwest::{Client, StatusCode};
 use rtr_core::{COMMERCIAL_GATED_TAG, EpochSec, FeedId, GatedPayload, RealtimeState, SchedEpoch, StopId, TripId};
 use rtr_timetable::{
     AddedTrip, AddedTripSignature, ClusterIdx, FeedRtMeta, RtOverlay, StopEventRt, StopIdx,
-    StopProvenance, StopTime, Timetable, TripRt,
+    StopProvenance, StopTime, Timetable, TripIdx, TripRt,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -88,7 +88,6 @@ const SERVER_BACKOFF_MAX_SEC: u64 = 300;
 const MAX_PLAUSIBLE_EARLY_SEC: i32 = -900;
 const GZIP_MAGIC: &[u8; 2] = &[0x1f, 0x8b];
 const GZIP_READ_CHUNK_BYTES: usize = 16 * 1024;
-const MAX_REDIRECT_HOPS: usize = 5;
 
 const HEADER_DB_API_KEY: HeaderName = HeaderName::from_static("db-api-key");
 const HEADER_DB_CLIENT_ID: HeaderName = HeaderName::from_static("db-client-id");
@@ -772,14 +771,30 @@ impl fmt::Debug for OpenBoardsClient {
 impl OpenBoardsClient {
     pub fn new(cfg: OpenBoardsConfig) -> Result<Self, OpenBoardsError> {
         cfg.validate()?;
-        let allow_loopback = cfg.allow_http_loopback;
+        let base_parsed = Url::parse(cfg.base_url.trim())
+            .map_err(|e| OpenBoardsError::InvalidConfig(format!("invalid base_url: {e}")))?;
+        let pinned_origin = (
+            base_parsed.scheme().to_ascii_lowercase(),
+            base_parsed.host_str().map(str::to_ascii_lowercase),
+            base_parsed.port_or_known_default(),
+        );
+        // Pin redirects strictly to the exact origin of base_url so custom
+        // DB-Api-Key / DB-Client-Id headers can never leak cross-origin.
         let redirect_policy = RedirectPolicy::custom(move |attempt| {
-            if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            if attempt.previous().len() >= 3 {
                 return attempt.error(OpenBoardsError::Request("too many redirects".to_string()));
             }
-            if ensure_url_allowed(attempt.url(), allow_loopback).is_err() {
-                let bad_url = attempt.url().to_string();
-                return attempt.error(OpenBoardsError::InsecureUrl(bad_url));
+            let next = attempt.url();
+            let next_origin = (
+                next.scheme().to_ascii_lowercase(),
+                next.host_str().map(str::to_ascii_lowercase),
+                next.port_or_known_default(),
+            );
+            if next_origin != pinned_origin {
+                let bad_url = next.to_string();
+                return attempt.error(OpenBoardsError::InsecureUrl(format!(
+                    "cross-origin redirect rejected: {bad_url}"
+                )));
             }
             attempt.follow()
         });
@@ -851,6 +866,26 @@ impl OpenBoardsClient {
         now: EpochSec,
         group: TransportGroup,
     ) -> Result<GatedPayload<OpenBoardsFetchResult>, OpenBoardsError> {
+        let start_sec = now
+            .get()
+            .saturating_sub(i64::from(self.cfg.lookback_min.min(60)) * 60);
+        let end_sec = now
+            .get()
+            .saturating_add(i64::from(self.cfg.lookahead_min.clamp(1, 60)) * 60);
+        self.fetch_board_window(direction, evas, board_config, start_sec, end_sec, group)
+            .await
+    }
+
+    /// Fetches a single board for an explicit `[start_sec, end_sec]` UTC window.
+    pub async fn fetch_board_window(
+        &self,
+        direction: BoardDirection,
+        evas: &[&str],
+        board_config: BoardConfiguration,
+        start_sec: i64,
+        end_sec: i64,
+        group: TransportGroup,
+    ) -> Result<GatedPayload<OpenBoardsFetchResult>, OpenBoardsError> {
         if evas.is_empty() {
             return Err(OpenBoardsError::InvalidConfig(
                 "at least one EVA number is required".to_string(),
@@ -891,14 +926,7 @@ impl OpenBoardsClient {
             .map_err(|e| OpenBoardsError::InvalidConfig(format!("invalid endpoint URL: {e}")))?;
         ensure_url_allowed(&parsed_url, self.cfg.allow_http_loopback)?;
 
-        let payload = build_request_body(
-            evas,
-            board_config,
-            now,
-            self.cfg.lookback_min,
-            self.cfg.lookahead_min,
-            group,
-        );
+        let payload = build_request_body_window(evas, board_config, start_sec, end_sec, group);
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| OpenBoardsError::Json(e.to_string()))?;
 
@@ -1054,34 +1082,51 @@ impl OpenBoardsClient {
     }
 
     /// Fetches departures and arrivals for one Tier-1 hub using `["DIRECT"]`.
-    /// When a board hits the `50`-entry saturation cap on `All`, retries split
-    /// `LongDistance` + `RegionalAndCity` calls.
+    ///
+    /// Because `maxEntriesPerTransportType = 50` is already per transport type,
+    /// retries on saturation split the `timeWindow` in half (`[start..mid]`,
+    /// `[mid..end]`) rather than spending calls on LD/REG type filters.
     pub async fn fetch_hub_direct_pair(
         &self,
         eva: &str,
         now: EpochSec,
     ) -> Result<Vec<GatedPayload<OpenBoardsFetchResult>>, OpenBoardsError> {
+        let start_sec = now
+            .get()
+            .saturating_sub(i64::from(self.cfg.lookback_min.min(60)) * 60);
+        let end_sec = now
+            .get()
+            .saturating_add(i64::from(self.cfg.lookahead_min.clamp(1, 60)) * 60);
+        let mid_sec = start_sec + (end_sec.saturating_sub(start_sec) / 2);
+
         let mut out = Vec::with_capacity(4);
         for dir in [BoardDirection::Departure, BoardDirection::Arrival] {
             let res = self
-                .fetch_board(
+                .fetch_board_window(
                     dir,
                     &[eva],
                     BoardConfiguration::Direct,
-                    now,
+                    start_sec,
+                    end_sec,
                     TransportGroup::All,
                 )
                 .await?;
             let saturated = res.inner().is_truncated();
             out.push(res);
-            if saturated {
-                for split_group in [TransportGroup::LongDistance, TransportGroup::RegionalAndCity]
-                {
-                    if let Ok(split_res) = self
-                        .fetch_board(dir, &[eva], BoardConfiguration::Direct, now, split_group)
+            if saturated && mid_sec > start_sec && end_sec > mid_sec {
+                for (ws, we) in [(start_sec, mid_sec), (mid_sec, end_sec)] {
+                    if let Ok(half_res) = self
+                        .fetch_board_window(
+                            dir,
+                            &[eva],
+                            BoardConfiguration::Direct,
+                            ws,
+                            we,
+                            TransportGroup::All,
+                        )
                         .await
                     {
-                        out.push(split_res);
+                        out.push(half_res);
                     }
                 }
             }
@@ -1090,20 +1135,13 @@ impl OpenBoardsClient {
     }
 }
 
-fn build_request_body(
+fn build_request_body_window(
     evas: &[&str],
     board_config: BoardConfiguration,
-    now: EpochSec,
-    lookback_min: u32,
-    lookahead_min: u32,
+    start_sec: i64,
+    end_sec: i64,
     group: TransportGroup,
 ) -> serde_json::Value {
-    let start_sec = now
-        .get()
-        .saturating_sub(i64::from(lookback_min.min(60)) * 60);
-    let end_sec = now
-        .get()
-        .saturating_add(i64::from(lookahead_min.clamp(1, 60)) * 60);
     let start_dt = Utc
         .timestamp_opt(start_sec, 0)
         .single()
@@ -1620,6 +1658,8 @@ pub fn decode_openboards_into_overlay(
     let mut overlay = RtOverlay::empty();
     overlay.snapshot_ts = Some(fetched_ts);
     overlay.generation = generation;
+    let mut best_event_rank: HashMap<(TripIdx, usize, BoardDirection), u8> = HashMap::new();
+    let mut cancel_rank: HashMap<TripIdx, u8> = HashMap::new();
 
     for ev in &events {
         if ev.downstream_only_cancelled {
@@ -1636,16 +1676,24 @@ pub fn decode_openboards_into_overlay(
             }
         };
 
-        let delay_sec = ev.time_epoch.and_then(|t_live| {
-            let delta = t_live.checked_sub(ev.time_schedule_epoch)?;
-            let d = i32::try_from(delta).ok()?;
-            if d < MAX_PLAUSIBLE_EARLY_SEC {
-                stats.early_clamped = stats.early_clamped.saturating_add(1);
-                None
-            } else {
-                Some(d)
-            }
-        });
+        // Guard: non-cancelled `SCHEDULE` rows carry static timetable times only —
+        // never emit `Some(0)` live delay (which would clobber real delays from
+        // `gtfs.de` / SIRI in `Layered` mode).
+        let is_live_time = matches!(ev.time_type, TimeType::Real | TimeType::Preview);
+        let delay_sec = if is_live_time {
+            ev.time_epoch.and_then(|t_live| {
+                let delta = t_live.checked_sub(ev.time_schedule_epoch)?;
+                let d = i32::try_from(delta).ok()?;
+                if d < MAX_PLAUSIBLE_EARLY_SEC {
+                    stats.early_clamped = stats.early_clamped.saturating_add(1);
+                    None
+                } else {
+                    Some(d)
+                }
+            })
+        } else {
+            None
+        };
 
         let event_kind = match ev.direction {
             BoardDirection::Departure => TripEventKind::Departure,
@@ -1681,9 +1729,9 @@ pub fn decode_openboards_into_overlay(
             continue;
         };
 
-        stats.matched_trips = stats.matched_trips.saturating_add(1);
         let tidx = m.trip_idx;
         let pos = m.stop_pos;
+        let ev_rank = ev.time_type.rank();
         let n_stops = tt.stop_times_of_trip(tidx).len();
         let static_platform = tt
             .stops_of_trip(tidx)
@@ -1714,12 +1762,26 @@ pub fn decode_openboards_into_overlay(
         }
         trip_rt.update_ts = Some(fetched_ts);
 
+        let rank_key = (tidx, pos, ev.direction);
+        let prev_rank = best_event_rank.get(&rank_key).copied();
+        let wins_rank = prev_rank.is_none_or(|pr| ev_rank >= pr);
+        let supersedes_cancel = matches!(cancel_rank.get(&tidx).copied(), Some(cr) if ev.time_type == TimeType::Real && ev_rank > cr);
+
         if ev.journey_cancelled {
+            let cur_cr = cancel_rank.get(&tidx).copied().unwrap_or(0);
+            if trip_rt.state != RealtimeState::Cancelled {
+                stats.trip_cancels = stats.trip_cancels.saturating_add(1);
+            }
             trip_rt.state = RealtimeState::Cancelled;
             trip_rt.trip_delay_sec = None;
-            stats.trip_cancels = stats.trip_cancels.saturating_add(1);
+            cancel_rank.insert(tidx, cur_cr.max(ev_rank));
         } else if ev.stop_cancelled {
-            if let Some(slot) = trip_rt.stop_events.get_mut(pos) {
+            if wins_rank
+                && let Some(slot) = trip_rt.stop_events.get_mut(pos)
+            {
+                if slot.state != RealtimeState::Skipped {
+                    stats.stop_skips = stats.stop_skips.saturating_add(1);
+                }
                 *slot = StopEventRt {
                     arr_delay_sec: None,
                     dep_delay_sec: None,
@@ -1727,25 +1789,41 @@ pub fn decode_openboards_into_overlay(
                     track_changed: false,
                     uncertainty_sec: None,
                 };
-                stats.stop_skips = stats.stop_skips.saturating_add(1);
+                best_event_rank.insert(rank_key, ev_rank);
             }
-        } else if let Some(slot) = trip_rt.stop_events.get_mut(pos) {
-            let (arr_d, dep_d) = match ev.direction {
-                BoardDirection::Departure => (slot.arr_delay_sec, delay_sec.or(slot.dep_delay_sec)),
-                BoardDirection::Arrival => (delay_sec.or(slot.arr_delay_sec), slot.dep_delay_sec),
-            };
-            let mut next_ev = StopEventRt::from_delays(arr_d, dep_d);
-            next_ev.track_changed = slot.track_changed || track_changed;
-            if next_ev.track_changed && next_ev.state == RealtimeState::NoData {
-                next_ev.state = RealtimeState::TrackChanged;
+        } else if wins_rank
+            && let Some(slot) = trip_rt.stop_events.get_mut(pos)
+        {
+            // Keep a stop-level Skipped sticky unless strictly higher-rank REAL supersedes it.
+            let prev_is_skipped = slot.state == RealtimeState::Skipped;
+            let may_override_skip = !prev_is_skipped
+                || (ev.time_type == TimeType::Real && prev_rank.is_some_and(|pr| ev_rank > pr));
+            if may_override_skip {
+                let (arr_d, dep_d) = match ev.direction {
+                    BoardDirection::Departure => {
+                        (slot.arr_delay_sec, delay_sec.or(slot.dep_delay_sec))
+                    }
+                    BoardDirection::Arrival => {
+                        (delay_sec.or(slot.arr_delay_sec), slot.dep_delay_sec)
+                    }
+                };
+                let mut next_ev = StopEventRt::from_delays(arr_d, dep_d);
+                next_ev.track_changed = slot.track_changed || track_changed;
+                if next_ev.track_changed && next_ev.state == RealtimeState::NoData {
+                    next_ev.state = RealtimeState::TrackChanged;
+                }
+                *slot = next_ev;
+                if delay_sec.is_some() || track_changed {
+                    best_event_rank.insert(rank_key, ev_rank);
+                }
             }
-            *slot = next_ev;
         }
 
         // Populate track_overrides for display whenever live platform is known
         // and either swapped or static platform_code is missing (#10 finding #5).
         if let Some(live) = live_platform
             && (track_changed || static_platform.is_none())
+            && wins_rank
         {
             let pos_u32 = pos as u32;
             if let Some((_, existing)) = trip_rt
@@ -1759,7 +1837,12 @@ pub fn decode_openboards_into_overlay(
             }
         }
 
-        if !ev.journey_cancelled {
+        // Keep journey_cancelled sticky within the sweep unless strictly higher-rank
+        // REAL telemetry supersedes a lower-rank (SCHEDULE/PREVIEW) cancel.
+        if supersedes_cancel {
+            cancel_rank.remove(&tidx);
+            trip_rt.state = recompute_trip_state(&trip_rt.stop_events, &trip_rt.track_overrides);
+        } else if !ev.journey_cancelled && trip_rt.state != RealtimeState::Cancelled {
             trip_rt.state = recompute_trip_state(&trip_rt.stop_events, &trip_rt.track_overrides);
         }
 
@@ -1773,6 +1856,9 @@ pub fn decode_openboards_into_overlay(
             },
         );
     }
+
+    // Count unique matched trips (not raw event count).
+    stats.matched_trips = overlay.trips.len() as u64;
 
     overlay.feed_meta.push(FeedRtMeta {
         feed_id,
@@ -2555,5 +2641,163 @@ mod tests {
             err,
             OpenBoardsError::CircuitOpen { retry_after } if retry_after >= Duration::from_secs(55) && retry_after <= Duration::from_secs(61)
         ));
+    }
+
+    #[test]
+    fn schedule_emits_no_data_sticky_journey_cancel_sub_eva_rank_and_unique_matched_trips() {
+        let (tt, t_re60, t_rb10, _t_re14) = make_ffm_timetable(true);
+        let mut cw = StationCrosswalk::load_hubs_json_file(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json"),
+        )
+        .unwrap();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut health = HealthCounters::new(900);
+        let now = EpochSec::new(1_766_518_500);
+
+        let resp = BoardResponse {
+            departures: vec![
+                // Non-cancelled SCHEDULE on RB10 must emit NoData (no live Some(0) delay).
+                BoardEntry {
+                    eva_number: Some("8000105".into()),
+                    journey_id: Some("J_RB10_SCHED".into()),
+                    time_schedule: Some("2026-12-23T20:53:00+01:00".into()),
+                    time: Some("2026-12-23T20:53:00+01:00".into()),
+                    time_type: Some("SCHEDULE".into()),
+                    transport: Some(TransportInfo {
+                        category: Some("RB".into()),
+                        journey_number: Some(25032),
+                        line: Some(LineInfo { name: Some("RB10".into()) }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                // Two distinct sub-EVAs matching same (t_re60, pos=0, Departure):
+                // REAL (+600s) MUST beat PREVIEW (+120s) regardless of sort order!
+                BoardEntry {
+                    eva_number: Some("8000105".into()),
+                    journey_id: Some("J_RE60_A".into()),
+                    time_schedule: Some("2026-12-23T20:34:00+01:00".into()),
+                    time: Some("2026-12-23T20:44:00+01:00".into()), // +600s
+                    time_type: Some("REAL".into()),
+                    transport: Some(TransportInfo {
+                        category: Some("RE".into()),
+                        journey_number: Some(4681),
+                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                BoardEntry {
+                    eva_number: Some("8098105".into()),
+                    journey_id: Some("J_RE60_B".into()),
+                    time_schedule: Some("2026-12-23T20:34:00+01:00".into()),
+                    time: Some("2026-12-23T20:36:00+01:00".into()), // +120s
+                    time_type: Some("PREVIEW".into()),
+                    transport: Some(TransportInfo {
+                        category: Some("RE".into()),
+                        journey_number: Some(4681),
+                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let batches = vec![GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
+            direction: BoardDirection::Departure,
+            requested_evas: vec!["8000105".into()],
+            board_config: BoardConfiguration::Direct,
+            response: resp,
+            raw_sha256: "dd".repeat(32),
+            truncated_types: vec![],
+            elapsed: Duration::from_millis(1),
+        })];
+        let out = decode_openboards_into_overlay(
+            &batches,
+            FeedId::new("openboards").unwrap(),
+            now,
+            &tt,
+            &mut cw,
+            &resolver,
+            &matcher,
+            &mut health,
+            1,
+        );
+        let inner = out.inner();
+        // SCHEDULE row must NOT emit Some(0) live delay!
+        assert_eq!(inner.overlay.dep_delay_sec(t_rb10, 0), None);
+        assert_eq!(inner.overlay.stop_event(t_rb10, 0).state, RealtimeState::NoData);
+        // REAL (+600s) beat PREVIEW (+120s) even though PREVIEW sorted later.
+        assert_eq!(inner.overlay.dep_delay_sec(t_re60, 0), Some(600));
+        // Unique matched trips: 2 (t_re60 + t_rb10), NOT 3 events!
+        assert_eq!(inner.stats.matched_trips, 2);
+        assert_eq!(inner.overlay.feed_meta.first().unwrap().matched_trips, 2);
+
+        // Sticky journey_cancelled: secondary non-cancelled event must NOT clobber cancel.
+        let cancel_resp = BoardResponse {
+            departures: vec![
+                BoardEntry {
+                    eva_number: Some("8000105".into()),
+                    journey_id: Some("J_CANCEL_1".into()),
+                    time_schedule: Some("2026-12-23T20:34:00+01:00".into()),
+                    time: Some("2026-12-23T20:34:00+01:00".into()),
+                    time_type: Some("PREVIEW".into()),
+                    journey_info: Some(JourneyInfo {
+                        journey_cancelled: true,
+                        ..Default::default()
+                    }),
+                    transport: Some(TransportInfo {
+                        category: Some("RE".into()),
+                        journey_number: Some(4681),
+                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                BoardEntry {
+                    eva_number: Some("8098105".into()),
+                    journey_id: Some("J_CANCEL_2".into()),
+                    time_schedule: Some("2026-12-23T20:34:00+01:00".into()),
+                    time: Some("2026-12-23T20:40:00+01:00".into()),
+                    time_type: Some("PREVIEW".into()),
+                    journey_info: Some(JourneyInfo {
+                        journey_cancelled: false,
+                        ..Default::default()
+                    }),
+                    transport: Some(TransportInfo {
+                        category: Some("RE".into()),
+                        journey_number: Some(4681),
+                        line: Some(LineInfo { name: Some("RE60".into()) }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let batches_c = vec![GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
+            direction: BoardDirection::Departure,
+            requested_evas: vec!["8000105".into()],
+            board_config: BoardConfiguration::Direct,
+            response: cancel_resp,
+            raw_sha256: "ee".repeat(32),
+            truncated_types: vec![],
+            elapsed: Duration::from_millis(1),
+        })];
+        let out_c = decode_openboards_into_overlay(
+            &batches_c,
+            FeedId::new("openboards").unwrap(),
+            now,
+            &tt,
+            &mut cw,
+            &resolver,
+            &matcher,
+            &mut health,
+            2,
+        );
+        assert_eq!(out_c.inner().overlay.trip_state(t_re60), RealtimeState::Cancelled);
+        assert_eq!(out_c.inner().stats.trip_cancels, 1);
     }
 }
