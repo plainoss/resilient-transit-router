@@ -5,7 +5,7 @@
 //! routing runs on the dedicated [`rtr_routing::RoutingPool`] via
 //! `spawn_blocking` behind a bounded semaphore gate.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -24,8 +24,9 @@ use rtr_core::{
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_routing::{
     CompiledHubTransfers, ForecastAvailability, ForecastSource, ResilientItinerary, RouteResponse,
-    TimetableRtView, compute_backward_corridor_bound, compute_backward_corridor_bound_with_static,
-    discover_candidates_with_corridor, score_candidates,
+    TimetableRtView, UserHubWalks, compute_backward_corridor_bound,
+    compute_backward_corridor_bound_with_static, discover_candidates_with_corridor,
+    score_candidates,
 };
 use rtr_timetable::station_search::{StationSuggestion, search_hubs};
 use rtr_timetable::{RtOverlay, Timetable, TripIdx};
@@ -35,7 +36,7 @@ use serde_json::json;
 use crate::audit::AuditEvent;
 use crate::error::ApiError;
 use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
-use crate::query::{RouteParams, build_query_request, guard_request};
+use crate::query::{RouteParams, build_query_request, guard_request, parse_hub_walks};
 use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess, assess_for_snapshot};
 use crate::reload::berlin_date;
 use crate::shadow::{ShadowJob, prune_candidates_pre_mc};
@@ -1078,6 +1079,13 @@ struct TransferNodeApiView {
     floor_walk_min: Option<i64>,
     max_catch_delay_min: i64,
     catch_prob: Option<f64>,
+    /// `true` when this transfer's walk comes from the request's `hub_walks` override.
+    is_user_override: bool,
+    /// Stable key for `hub_walks=<override_key>=<minutes>` (normalized hub key for
+    /// `transfer_times.json` hubs, else the cluster anchor stop id); `None` for transfers
+    /// that leave the cluster (an override cannot apply there).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    override_key: Option<String>,
     fallbacks: Vec<FallbackOptionApiView>,
 }
 
@@ -1152,6 +1160,8 @@ struct RouteApiResponse<'a> {
     date: String,
     miss_penalty_min: f64,
     walk_offset_min: f64,
+    /// Applied per-request transfer-walk overrides: `override_key -> minutes`.
+    active_hub_walks: BTreeMap<String, f64>,
     deadline_min: Option<i64>,
     fastest_expected_duration_min: Option<f64>,
     target_duration_bound_min: Option<f64>,
@@ -1632,7 +1642,12 @@ fn build_itinerary_views(
                 } else {
                     next.transfer_walk_before_sec
                 };
-                let default_walk_min = (f64::from(raw_walk_sec) / 60.0).round() as i64;
+                let is_user_override = next.is_user_override && !next.is_stay_seated_from_prev;
+                let default_walk_min = if is_user_override {
+                    (f64::from(next.default_transfer_walk_before_sec) / 60.0).round() as i64
+                } else {
+                    (f64::from(raw_walk_sec) / 60.0).round() as i64
+                };
                 let scaled_walk_sec = if next.is_stay_seated_from_prev || raw_walk_sec == 0 {
                     0
                 } else {
@@ -1650,6 +1665,27 @@ fn build_itinerary_views(
                         )?;
                         Some((f64::from(floor_sec) / 60.0).round() as i64)
                     })
+                }
+                // A deliberate user walk below the hub floor lowers the reported floor.
+                .map(|f| {
+                    if is_user_override {
+                        f.min(min_transfer_min)
+                    } else {
+                        f
+                    }
+                });
+                let override_key = if next.is_stay_seated_from_prev {
+                    None
+                } else {
+                    match (
+                        tt.cluster_of(rtr_timetable::StopIdx(prev.alight_stop_idx)),
+                        tt.cluster_of(rtr_timetable::StopIdx(next.board_stop_idx)),
+                    ) {
+                        (Some(a), Some(b)) if a == b => {
+                            rtr_routing::override_key_for_cluster(tt, hub_transfers, a)
+                        }
+                        _ => None,
+                    }
                 };
                 let max_catch_delay_min = (effective_buffer_min.unwrap_or(scheduled_buffer_min)
                     - min_transfer_min)
@@ -1706,6 +1742,8 @@ fn build_itinerary_views(
                     floor_walk_min,
                     max_catch_delay_min,
                     catch_prob,
+                    is_user_override,
+                    override_key,
                     fallbacks,
                 });
             }
@@ -1928,7 +1966,7 @@ pub async fn route_post(State(state): Shared, body: Bytes) -> Response {
         let snapshot = snapshot_or_err(&state)?;
         let req: QueryRequest = serde_json::from_slice(&body)
             .map_err(|e| ApiError::BadRequest(format!("invalid QueryRequest JSON: {e}")))?;
-        execute_route(&state, snapshot, req).await
+        execute_route(&state, snapshot, req, Vec::new()).await
     }
     .await;
     finish(&state, outcome)
@@ -1939,7 +1977,8 @@ pub async fn route_get(State(state): Shared, Query(params): Query<RouteParams>) 
     let outcome = async {
         let snapshot = snapshot_or_err(&state)?;
         let req = build_query_request(&snapshot.timetable, &params, state.now())?;
-        execute_route(&state, snapshot, req).await
+        let hub_walks = parse_hub_walks(params.hub_walks.as_deref())?;
+        execute_route(&state, snapshot, req, hub_walks).await
     }
     .await;
     finish(&state, outcome)
@@ -1967,6 +2006,7 @@ async fn execute_route(
     state: &Arc<AppState>,
     snapshot: WorldSnapshot,
     req: QueryRequest,
+    requested_hub_walks: Vec<(String, u32)>,
 ) -> Result<Response, ApiError> {
     guard_request(&req)?;
     if snapshot.timetable.cluster_idx(&req.origin).is_none() {
@@ -1989,6 +2029,16 @@ async fn execute_route(
     let now = state.now();
     let started = Instant::now();
 
+    // Per-request overlay of user transfer-walk overrides (`hub_walks`) resolved onto
+    // clusters; empty for the common case. Never stored on shared state.
+    let user_walks = Arc::new(UserHubWalks::resolve(
+        &snapshot.timetable,
+        snapshot.hub_transfers.as_deref(),
+        &requested_hub_walks,
+    ));
+    let has_user_walks = !user_walks.is_empty();
+    let job_user_walks = Arc::clone(&user_walks);
+
     let job_state = Arc::clone(state);
     let job_snapshot = snapshot.clone();
     let job_req = req.clone();
@@ -2004,10 +2054,19 @@ async fn execute_route(
             &job_snapshot.route_max_neg_delay,
         )
         .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
+        .with_user_hub_walks(has_user_walks.then_some(&*job_user_walks))
         .with_trip_juids(Some(&job_snapshot.trip_juids));
         let dest_key = job_req.destination.canonical_key();
         let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
-            if let Some(cached) = job_snapshot.corridor_cache.get(&dest_key, job_req.mode) {
+            // Requests WITH user walk overrides bypass `CorridorCache` entirely (neither read
+            // nor written): the cache key is `(destination, mode)` and a bound built with
+            // override-aware footpaths must never be served to override-free requests.
+            let cached = if has_user_walks {
+                None
+            } else {
+                job_snapshot.corridor_cache.get(&dest_key, job_req.mode)
+            };
+            if let Some(cached) = cached {
                 Some(cached)
             } else {
                 let built = match job_snapshot.static_corridors.for_mode(job_req.mode) {
@@ -2024,9 +2083,11 @@ async fn execute_route(
                         job_state.routing_config.raptor.corridor_config,
                     )),
                 };
-                job_snapshot
-                    .corridor_cache
-                    .insert(dest_key, job_req.mode, Arc::clone(&built));
+                if !has_user_walks {
+                    job_snapshot
+                        .corridor_cache
+                        .insert(dest_key, job_req.mode, Arc::clone(&built));
+                }
                 Some(built)
             }
         } else {
@@ -2083,7 +2144,10 @@ async fn execute_route(
     // and is skipped when the route gate is saturated so it never contends with
     // live traffic.
     let champion_response = Arc::new(route);
-    if state.route_gate.available_permits() > 0 {
+    if has_user_walks {
+        // The shadow challenger replays default-policy routing against the shared corridor
+        // cache; per-request user overrides are not comparable, so skip (not "busy").
+    } else if state.route_gate.available_permits() > 0 {
         state.shadow.spawn_comparison(ShadowJob {
             snapshot: snapshot.clone(),
             request: req.clone(),
@@ -2219,6 +2283,11 @@ async fn execute_route(
         WalkPace::Relaxed3 => 3.0,
         WalkPace::Relaxed5 => 5.0,
     };
+    let active_hub_walks: BTreeMap<String, f64> = user_walks
+        .applied()
+        .iter()
+        .map(|(k, &sec)| (k.clone(), f64::from(sec) / 60.0))
+        .collect();
     let query_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let body = RouteApiResponse {
         origin: &route.origin,
@@ -2246,6 +2315,7 @@ async fn execute_route(
         date,
         miss_penalty_min,
         walk_offset_min,
+        active_hub_walks,
         deadline_min: None,
         fastest_expected_duration_min,
         target_duration_bound_min,

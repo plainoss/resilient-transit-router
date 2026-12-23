@@ -12,7 +12,7 @@ use rtr_core::{
 use rtr_timetable::idx::{RouteIdx, StopIdx, TripIdx};
 use rtr_timetable::{AddedTrip, CouplingKind, RtOverlay, Timetable};
 
-use crate::hub_transfers::CompiledHubTransfers;
+use crate::hub_transfers::{CompiledHubTransfers, UserHubWalks};
 use crate::timetable_view::{
     ClusterAccess, TimetableView, TripStopTimes, ViewFootpath, ViewStopRt, ViewStopTime,
     ViewTripMeta,
@@ -170,6 +170,7 @@ pub struct TimetableRtView<'a> {
     route_max_pos_delay: Option<&'a [i32]>,
     route_max_neg_delay: Option<&'a [i32]>,
     hub_transfers: Option<&'a CompiledHubTransfers>,
+    user_walks: Option<&'a UserHubWalks>,
     trip_juids: Option<&'a [Option<JourneyUidV2>]>,
     min_policy_transfer_sec: u32,
 }
@@ -187,6 +188,7 @@ impl<'a> TimetableRtView<'a> {
             route_max_pos_delay: None,
             route_max_neg_delay: None,
             hub_transfers: None,
+            user_walks: None,
             trip_juids: None,
             min_policy_transfer_sec,
         }
@@ -210,6 +212,7 @@ impl<'a> TimetableRtView<'a> {
             route_max_pos_delay: Some(route_max_pos_delay),
             route_max_neg_delay: Some(route_max_neg_delay),
             hub_transfers: None,
+            user_walks: None,
             trip_juids: None,
             min_policy_transfer_sec,
         }
@@ -254,6 +257,57 @@ impl<'a> TimetableRtView<'a> {
         self
     }
 
+    /// Attaches a small per-request overlay of user transfer-walk overrides
+    /// (`hub_walks`), layered ON TOP of [`CompiledHubTransfers`]. Overridden clusters use the
+    /// user's base walk for every same-cluster transfer; scaling by `WalkPace`/K-sweep is
+    /// applied by the router as for every other base walk.
+    ///
+    /// Lowers `min_policy_transfer_sec` to the smallest override so non-cached backward
+    /// corridor bounds stay admissible; cached static corridor graphs are patched via
+    /// [`TimetableView::visit_user_override_stops`].
+    pub fn with_user_hub_walks(mut self, user_walks: Option<&'a UserHubWalks>) -> Self {
+        self.user_walks = user_walks.filter(|w| !w.is_empty());
+        if let Some(m) = self.user_walks.and_then(UserHubWalks::min_walk_sec) {
+            self.min_policy_transfer_sec = self.min_policy_transfer_sec.min(m);
+        }
+        self
+    }
+
+    #[inline]
+    fn user_walk_sec(&self, from_stop: u32, to_stop: u32) -> Option<u32> {
+        self.user_walks?
+            .walk_sec(self.timetable, StopIdx(from_stop), StopIdx(to_stop))
+    }
+
+    #[inline]
+    fn is_hub_walk_footpath_kind(kind: rtr_timetable::FootpathKind) -> bool {
+        matches!(
+            kind,
+            rtr_timetable::FootpathKind::SameCluster
+                | rtr_timetable::FootpathKind::InterLevel
+                | rtr_timetable::FootpathKind::GtfsTransfer
+        )
+    }
+
+    /// Hub/policy footpath walk ignoring per-request user overrides.
+    #[inline]
+    fn default_hub_walk_sec(
+        &self,
+        from_stop: u32,
+        to_stop: u32,
+        kind: rtr_timetable::FootpathKind,
+        default_sec: u32,
+    ) -> u32 {
+        if let Some(ht) = self.hub_transfers
+            && Self::is_hub_walk_footpath_kind(kind)
+            && let Some((walk_sec, _floor_sec)) =
+                ht.resolve_same_cluster(self.timetable, StopIdx(from_stop), StopIdx(to_stop))
+        {
+            return walk_sec;
+        }
+        default_sec
+    }
+
     #[inline]
     fn override_hub_walk_sec(
         &self,
@@ -262,19 +316,24 @@ impl<'a> TimetableRtView<'a> {
         kind: rtr_timetable::FootpathKind,
         default_sec: u32,
     ) -> u32 {
+        if Self::is_hub_walk_footpath_kind(kind)
+            && let Some(sec) = self.user_walk_sec(from_stop, to_stop)
+        {
+            return sec;
+        }
+        self.default_hub_walk_sec(from_stop, to_stop, kind, default_sec)
+    }
+
+    fn default_base_transfer_sec(&self, from_stop: u32, to_stop: u32) -> u32 {
         if let Some(ht) = self.hub_transfers
-            && matches!(
-                kind,
-                rtr_timetable::FootpathKind::SameCluster
-                    | rtr_timetable::FootpathKind::InterLevel
-                    | rtr_timetable::FootpathKind::GtfsTransfer
-            )
             && let Some((walk_sec, _floor_sec)) =
                 ht.resolve_same_cluster(self.timetable, StopIdx(from_stop), StopIdx(to_stop))
         {
             return walk_sec;
         }
-        default_sec
+        self.timetable
+            .min_change_sec(StopIdx(from_stop), StopIdx(to_stop))
+            .unwrap_or_else(|| self.timetable.transfer_policy().same_cluster_sec)
     }
 
     /// Computes canonical `JourneyUidV2` for every static trip in parallel so
@@ -749,15 +808,42 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     }
 
     fn base_transfer_sec(&self, from_stop: u32, to_stop: u32) -> u32 {
-        if let Some(ht) = self.hub_transfers
-            && let Some((walk_sec, _floor_sec)) =
-                ht.resolve_same_cluster(self.timetable, StopIdx(from_stop), StopIdx(to_stop))
-        {
-            return walk_sec;
+        if let Some(sec) = self.user_walk_sec(from_stop, to_stop) {
+            return sec;
         }
-        self.timetable
-            .min_change_sec(StopIdx(from_stop), StopIdx(to_stop))
-            .unwrap_or_else(|| self.timetable.transfer_policy().same_cluster_sec)
+        self.default_base_transfer_sec(from_stop, to_stop)
+    }
+
+    fn user_override_transfer_sec(&self, from_stop: u32, to_stop: u32) -> Option<u32> {
+        self.user_walk_sec(from_stop, to_stop)
+    }
+
+    fn default_transfer_sec(&self, from_stop: u32, to_stop: u32) -> u32 {
+        if from_stop != to_stop {
+            // Prefer the (hub-aware) footpath walk, as RAPTOR does for cross-stop transfers.
+            if let Some(fp) = self
+                .timetable
+                .footpaths_from(StopIdx(from_stop))
+                .iter()
+                .find(|fp| fp.to.0 == to_stop)
+            {
+                return self.default_hub_walk_sec(from_stop, to_stop, fp.kind, fp.walk_sec);
+            }
+        }
+        self.default_base_transfer_sec(from_stop, to_stop)
+    }
+
+    fn visit_user_override_stops(&self, f: &mut dyn FnMut(u32)) {
+        let Some(w) = self.user_walks else {
+            return;
+        };
+        for c in w.clusters() {
+            if let Some(cl) = self.timetable.cluster(c) {
+                for m in &cl.members {
+                    f(m.0);
+                }
+            }
+        }
     }
 
     fn min_policy_transfer_sec(&self) -> u32 {

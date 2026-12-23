@@ -135,6 +135,19 @@ impl StaticCorridorGraph {
     }
 }
 
+/// Admissible relaxed reverse-edge weight of a footpath (inter-level edges relax to `0`;
+/// horizontal footpaths to `min(0.35 * walk, min_policy_walk)`, i.e. `0.70` for
+/// `WalkPace::Fast` times the `0.50` minimum K-sweep scale).
+#[inline]
+fn relaxed_footpath_weight(is_inter_level: bool, walk_sec: u32, min_policy_walk: i64) -> i64 {
+    if is_inter_level {
+        0
+    } else {
+        let fast_scaled = (f64::from(walk_sec) * 0.35).floor() as i64;
+        fast_scaled.max(0).min(min_policy_walk)
+    }
+}
+
 /// Builds a [`StaticCorridorGraph`] for `mode` using static schedules, relaxed
 /// footpaths (`min_policy_transfer_sec`), stay-seated links, and wing couplings.
 pub fn build_static_corridor_graph<T: TimetableView>(
@@ -161,12 +174,7 @@ pub fn build_static_corridor_graph<T: TimetableView>(
             if v >= n_stops || v == u {
                 return;
             }
-            let relaxed = if fp.is_inter_level {
-                0
-            } else {
-                let fast_scaled = (f64::from(fp.walk_sec) * 0.35).floor() as i64;
-                fast_scaled.max(0).min(min_policy_walk)
-            };
+            let relaxed = relaxed_footpath_weight(fp.is_inter_level, fp.walk_sec, min_policy_walk);
             push_edge(v, u as u32, relaxed);
         });
     }
@@ -383,6 +391,25 @@ pub fn compute_backward_corridor_bound_with_static<T: TimetableView>(
         return compute_backward_corridor_bound(view, dest_cluster, mode, config);
     }
 
+    // Per-request user transfer-walk overrides (`hub_walks`): the cached static graph was
+    // built WITHOUT them, so a LOWER override would make its footpath edges inadmissible.
+    // Re-add the overridden clusters' footpath edges (relaxed exactly like the static ones,
+    // `min(0.35 * walk, min_policy)`) into the RT layer; the reverse Dijkstra takes the
+    // minimum over both layers, so the bound stays admissible (never larger than the
+    // override-aware true lower bound) while the cached graph stays untouched.
+    let min_policy_walk = i64::from(view.min_policy_transfer_sec());
+    view.visit_user_override_stops(&mut |u| {
+        view.visit_footpaths_from(u, &mut |fp| {
+            let v = fp.to_stop as usize;
+            if v >= n_stops || v == u as usize {
+                return;
+            }
+            let w = relaxed_footpath_weight(fp.is_inter_level, fp.walk_sec, min_policy_walk);
+            rt_edges.push((v as u32, u, u32::try_from(w.max(0)).unwrap_or(u32::MAX)));
+            rt_deg[v] = rt_deg[v].saturating_add(1);
+        });
+    });
+
     let (rt_offsets, rt_csr) = if rt_edges.is_empty() {
         (Vec::new(), Vec::new())
     } else {
@@ -487,12 +514,7 @@ pub fn compute_backward_corridor_bound<T: TimetableView>(
             if v >= n_stops || v == u {
                 return;
             }
-            let relaxed = if fp.is_inter_level {
-                0
-            } else {
-                let fast_scaled = (f64::from(fp.walk_sec) * 0.35).floor() as i64;
-                fast_scaled.max(0).min(min_policy_walk)
-            };
+            let relaxed = relaxed_footpath_weight(fp.is_inter_level, fp.walk_sec, min_policy_walk);
             push_edge(v, u as u32, relaxed);
         });
     }
