@@ -1,98 +1,77 @@
-# Real-Time Backbone Setup Checklist
+# Real-Time & Static DELFI Feed Setup
 
-This document covers configuring the three-tier real-time target state:
+Pure safe-Rust `bins/rtr` consumes official German national transit feeds directly with zero Python sidecars or external connectors required:
 
-1. **Tier 1 (fast, honest delivery)** — gzip + conditional GET (`ETag` / `Last-Modified`), 25s GTFS-RT polling, tightened `Cache-Control: public, max-age=5, stale-while-revalidate=10`, browser auto-polling & stale-feed (`>120s`) indicator, PB `header.timestamp` staleness & RTRP stamping, `fchg` 401/403 circuit-breaker, `--promote-ob-real-upstream`, and per-stage inference timing logs.
-2. **DB OpenBoards fast path** — decoupled standalone poller + on-demand hub enricher pushing strictly fresh (`<=120s`) updates into `POST /api/rt/openboards_overlay`.
-3. **Mobilithek DELFI-Realtime backbone** — pluggable primary national GTFS-RT feed (offer `858688352316981248`) with automatic fallback to `https://realtime.gtfs.de/realtime-free.pb`.
-
----
-
-## 1. Provisioning Mobilithek DELFI-Realtime (`offer_id = 858688352316981248`)
-
-1. Register an organization/account on [Mobilithek](https://mobilithek.info/) and request a subscription to **DELFI-Realtime** (offer ID `858688352316981248`).
-2. Obtain your pull subscription URL and authentication material (either mTLS client certificate + key PEM, or API/subscription key).
-3. Store secrets **only** in `/opt/resilient-transit-router/.env` (`chmod 0600`) — never commit `.env` or PEM files:
-
-   ```bash
-   MOBILITHEK_DELFI_RT_URL=https://...            # Direct Mobilithek pull URL
-   MOBILITHEK_CERT_PATH=/etc/rtr/mobilithek.crt   # Optional mTLS client cert (PEM)
-   MOBILITHEK_KEY_PATH=/etc/rtr/mobilithek.key    # Optional mTLS client key (PEM)
-   MOBILITHEK_API_KEY=...                         # Optional Bearer or custom header key
-   MOBILITHEK_HEADER_NAME=                        # Leave empty for Authorization: Bearer
-   GTFS_RT_FALLBACK_URL=https://realtime.gtfs.de/realtime-free.pb
-   ```
-
-4. Verify readiness and perform a live probe (never prints secrets):
-
-   ```bash
-   python3 -m pipeline.delfi_rt_connector --check-readiness --probe-live
-   ```
-
-   Expected output reports `"delfi_configured": true` and `"source": "mobilithek:delfi:858688352316981248"` (with automatic fallback to `"fallback:realtime.gtfs.de"` if the primary is unreachable or returns a non-2xx/truncated body).
-
-5. Restart the engine and sidecar. Both Rust (`engine/src/main.rs`) and Python (`pipeline/rt_inference_daemon.py`) read the same `MOBILITHEK_*` variables automatically.
+1. **Static timetable:** Official `DELFI-Timetable GTFS` (`--single-gtfs-feed --rail-only`), fetched via stdlib-only [`scripts/update_gtfs.py`](../scripts/update_gtfs.py).
+2. **Live GTFS-RT:** `Mobilithek DELFI-Realtime` over mTLS (`--rt-url`, `--rt-client-cert`, `--rt-client-key`, `--rt-etag-file`), with optional `--rt-fallback-url` failover (e.g. `https://realtime.gtfs.de/realtime-free.pb`).
 
 ---
 
-## 2. Optional DB Timetables v1 (`fchg/{eva}`) Subscription
+## 1. Secrets & `.env` Hygiene
 
-If `DB_CLIENT_ID` / `DB_API_KEY` are configured **without** an active **Timetables v1** subscription in the DB API Marketplace, DB returns HTTP 401 `Cannot find valid subscription`.
-
-- **Current behavior (safe):** `DbTimetablesFchgPoller` trips an in-process circuit-breaker on the first HTTP `401` or `403`, logs a single warning, and cleanly stops polling `fchg` for the rest of the process lifetime.
-- **To suppress even the initial probe:** pass `--no-db-fchg` to `pipeline/rt_inference_daemon.py`.
-- **To enable `fchg`:** subscribe your app in DB API Marketplace to **Timetables v1**, then restart the sidecar without `--no-db-fchg`.
+- Place mTLS client certificates/keys in a gitignored directory (e.g. `secrets/` locally or `/opt/resilient-transit-router/secrets/` on servers) with `chmod 0600`.
+- Store feed URLs and paths **only** in `.env` (`chmod 0600`).
+- **Never** commit `.env`, PEM/P12 keys, subscription URLs, or private bucket names to git.
 
 ---
 
-## 3. Standalone DB OpenBoards Fast Path (Decoupled from RTRP)
+## 2. Official `DELFI-Timetable GTFS` (Static)
 
-The Rust engine exposes **`POST /api/rt/openboards_overlay`** on the admin router (same `require_admin_middleware` as `/api/rt/reload_snapshot` — mount behind `ADMIN_BIND=127.0.0.1:8081` + `ADMIN_TOKEN`).
+> **Quota Warning:** The official `DELFI_STATIC_GTFS_URL` enforces a **`5 downloads/week` quota**. Always keep conditional GET state intact and avoid repeated manual downloads.
 
-Server-side safeguards:
-- `max_age_secs` is **hard-capped to `120s`** — even if a caller sends `21600`, stale records are rejected so 6h backfill maps never leak into live routing.
-- Sub-minute `REAL` delays override stale GTFS-RT on that stop; non-`REAL` updates only backfill missing stops.
-- Platform changes (`pp -> pa`) are surfaced on `/api/trip` as `track`.
-- Cancellations are stop-scoped (`skipped_stops`), promoting to full-trip cancellation only when every stop is skipped.
-- Enriched trips/stops carry source tags (`openboards:fast`, `openboards:real`, `openboards:cancel`, `openboards:plat`, `gtfs-rt+openboards`) so A/B shadow eval stays clean.
-- Fresh OpenBoards overlays are preserved across subsequent GTFS-RT background refreshes while still `<= 120s` old.
-
-### Dry-run test (no POST to engine)
+Fetch and validate a unified single-zip feed (or configure `DELFI_STATIC_GTFS_URL` for `scripts/update_gtfs.py`):
 
 ```bash
-python3 -m pipeline.openboards_overlay_poller \
-  --hubs 8000105,8000244,8000207,8000261 \
-  --dry-run --once
+python3 scripts/update_gtfs.py \
+  --raw-dir data/raw \
+  --single-url "$DELFI_STATIC_GTFS_URL" \
+  --single-name delfi_static.zip \
+  --client-cert secrets/mobilithek.crt \
+  --client-key secrets/mobilithek.key
 ```
 
-### Continuous daemon mode (respects burst <= 10, <= 55 req/min, HTTP 429 Retry-After)
+Pass these flags (or env vars) to `bins/rtr`:
+- `--single-gtfs-feed` (`RTR_SINGLE_GTFS_FEED=true`) — ingests a unified single GTFS zip (e.g. `delfi_static.zip`) when `fv_free.zip` and `rv_free.zip` are absent.
+- `--rail-only` (`RTR_RAIL_ONLY=true`) — restricts ingestion to rail route types (`2` and `100..=117`).
 
-```bash
-ADMIN_TOKEN="$ADMIN_TOKEN" \
-python3 -m pipeline.openboards_overlay_poller \
-  --engine-url http://127.0.0.1:8081/api/rt/openboards_overlay \
-  --interval-sec 30 \
-  --max-req-per-min 50 \
-  --burst 10
-```
-
-### On-demand route/trip hub enrichment helper (~0.23s for 2–6 active hubs)
-
-```python
-from pipeline.openboards_overlay_poller import enrich_route_hubs
-
-summary = enrich_route_hubs(
-    ["8000105", "8000244", "8000207"],
-    engine_url="http://127.0.0.1:8081/api/rt/openboards_overlay",
-    dry_run=False,
-)
-```
+If `DELFI-Timetable GTFS` is unavailable locally, `scripts/update_gtfs.py` (with no `--single-url`) defaults to public split feeds `fv_free.zip` + `rv_free.zip` from `download.gtfs.de`.
 
 ---
 
-## 4. Tier 1 Operational Tuning
+## 3. `Mobilithek DELFI-Realtime` (mTLS)
 
-- `GTFS_RT_POLL_SECS=25` (engine default `25`, minimum `10`; replaces previous `120s` interval).
-- Both engine (`reqwest` `"gzip"`) and Python connector send `Accept-Encoding: gzip` and conditional `If-None-Match` / `If-Modified-Since` headers, skipping protobuf decode and disk writes on HTTP `304 Not Modified`.
-- `/api/route` and `/api/trip` emit `Cache-Control: public, max-age=5, stale-while-revalidate=10` (`no-store` when `?sim=` or replay mode is active).
-- `pipeline/rt_inference_daemon.py` now supports `--promote-ob-real-upstream` (opt-in, off by default) and logs per-stage timings (`stage_seconds`) after each cycle.
+1. Subscribe to **DELFI-Realtime** on [Mobilithek](https://mobilithek.info/) and retrieve your pull URL and client certificate/key (convert `.p12` to PEM `.crt` + `.key` locally with `openssl pkcs12` if needed).
+2. Configure `.env` (`chmod 0600`):
+
+   ```bash
+   RTR_RT_URL=https://...                  # Your Mobilithek DELFI-Realtime pull URL
+   RTR_RT_CLIENT_CERT=secrets/mobilithek.crt
+   RTR_RT_CLIENT_KEY=secrets/mobilithek.key
+   RTR_RT_ETAG_FILE=data/live/rt_etag.json
+   RTR_RT_POLL_SECS=15
+   # Optional fallback (mTLS client cert/key are NEVER sent to fallback URLs):
+   # RTR_RT_FALLBACK_URL=https://realtime.gtfs.de/realtime-free.pb
+   ```
+
+   *(Note: if `RTR_RT_CLIENT_CERT` and `RTR_RT_CLIENT_KEY` are unset and `RTR_RT_URL` targets `mobilithek.info` or a subdomain, `bins/rtr` falls back to `MOBILITHEK_CERT_PATH` / `MOBILITHEK_KEY_PATH`. Both cert and key are required.)*
+
+3. Pass the matching CLI flags if not using environment variables:
+
+   ```bash
+   ./target/release/rtr --role monolith \
+     --gtfs-dir data/raw \
+     --single-gtfs-feed \
+     --rail-only \
+     --rt-url "$RTR_RT_URL" \
+     --rt-client-cert secrets/mobilithek.crt \
+     --rt-client-key secrets/mobilithek.key \
+     --rt-etag-file data/live/rt_etag.json
+   ```
+
+---
+
+## 4. Verification & Offline Replay
+
+- **Live probe:** `python3 scripts/check_health.py --url http://127.0.0.1:8080/readyz` (verifies `ready`, `degraded_reason`, `forecast.availability.status`, `forecast.age_sec`, and `rt.matched_trips`).
+- **Offline `.pb` replay:** unset `RTR_RT_URL` and pass `--rt-file data/live/realtime-free.pb` (`RTR_RT_FILE`). `--rt-file` and `--rt-url` are mutually exclusive.
+- **Conditional GET & freeze detection:** `rtr` sends `ETag` / `If-Modified-Since` and skips protobuf decode on HTTP `304`. `/readyz` flips to `503 rt_frozen` if the payload content hash stalls past the freeze threshold, even if upstream returns HTTP `200`.

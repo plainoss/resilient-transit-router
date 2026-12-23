@@ -628,6 +628,13 @@
       ],
       [
         [
+          "nordwestbahn",
+          "nwb"
+        ],
+        "NWB"
+      ],
+      [
+        [
           "westbahn"
         ],
         "WESTBAHN"
@@ -687,13 +694,6 @@
       ],
       [
         [
-          "nordwestbahn",
-          "nwb"
-        ],
-        "NWB"
-      ],
-      [
-        [
           "ostdeutsche eisenbahn",
           "odeg"
         ],
@@ -738,6 +738,14 @@
       ],
       [
         [
+          "mitteldeutsche regiobahn",
+          "mittelsachsen",
+          "mrb"
+        ],
+        "MRB"
+      ],
+      [
+        [
           "regiobahn"
         ],
         "REGIOBAHN"
@@ -766,8 +774,7 @@
       ],
       [
         [
-          "niederbarnimer",
-          "neb"
+          "niederbarnimer"
         ],
         "NEB"
       ],
@@ -777,6 +784,7 @@
           "l\u00e4nderbahn",
           "vogtlandbahn",
           "oberpfalzbahn",
+          "waldbahn",
           "trilex"
         ],
         "ALEX_DLB"
@@ -819,16 +827,9 @@
       ],
       [
         [
-          "mitteldeutsche regiobahn",
-          "mittelsachsen",
-          "mrb"
-        ],
-        "MRB"
-      ],
-      [
-        [
           "bayerische oberlandbahn",
-          "meridian"
+          "meridian",
+          "bodensee-oberschwaben-bahn"
         ],
         "BOB_BRB"
       ],
@@ -849,8 +850,9 @@
       ],
       [
         [
-          "hanseatische eisenbahn",
-          "hans"
+          "hanseatische",
+          "hans eisenbahn",
+          "hans-"
         ],
         "HANS"
       ],
@@ -895,9 +897,21 @@
           "kvv"
         ],
         "VBK_SBAHN"
+      ],
+      [
+        [
+          "kvg tram"
+        ],
+        "KVG_OTHER_REG"
       ]
     ],
     "agency_name_word_rules": [
+      [
+        [
+          "neb"
+        ],
+        "NEB"
+      ],
       [
         [
           "ns"

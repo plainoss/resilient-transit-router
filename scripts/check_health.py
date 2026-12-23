@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Health and staleness probe for resilient-transit-router `/api/health`.
+"""Health and staleness probe for resilient-transit-router v2 `/readyz` and `/api/health`.
 
 Exits 0 when healthy, non-zero with concise diagnostics on any violation.
 """
@@ -7,76 +7,123 @@ Exits 0 when healthy, non-zero with concise diagnostics on any violation.
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime
 import json
+import math
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
-from zoneinfo import ZoneInfo
-
-BERLIN_TZ = ZoneInfo("Europe/Berlin")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8080/api/health", help="Engine /api/health URL")
-    parser.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout seconds")
-    parser.add_argument("--max-rtrp-age", type=int, default=600, help="Fail if RTRP age exceeds this (seconds)")
-    parser.add_argument("--require-rtrp", action="store_true", help="Fail if RTRP is missing or stale")
-    parser.add_argument("--min-gtfs-days", type=int, default=7, help="Fail if gtfs_max_date is fewer than N days away")
-    parser.add_argument("--min-matched-trips", type=int, default=100, help="Fail if live.matched_trips is below this")
-    args = parser.parse_args()
-
-    host = (urllib.parse.urlparse(args.url).hostname or "").lower()
+def _fetch_json(url: str, timeout: float) -> tuple[int, dict[str, object]]:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
     opener = (
         urllib.request.build_opener(urllib.request.ProxyHandler({}))
         if host in ("127.0.0.1", "localhost", "::1")
         else urllib.request.build_opener()
     )
     try:
-        with opener.open(args.url, timeout=args.timeout) as resp:
+        with opener.open(url, timeout=timeout) as resp:
+            status = getattr(resp, "status", resp.getcode())
             payload = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"expected JSON object, got {type(payload).__name__}")
+            return int(status), payload
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw)
+            if isinstance(payload, dict):
+                return int(exc.code), payload
+        except json.JSONDecodeError:
+            pass
+        raise RuntimeError(f"HTTP {exc.code}: {raw[:300]}") from exc
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--url",
+        default="http://127.0.0.1:8080/readyz",
+        help="Engine /readyz or /api/health URL (default: http://127.0.0.1:8080/readyz)",
+    )
+    parser.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout seconds")
+    parser.add_argument(
+        "--max-forecast-age",
+        type=int,
+        default=900,
+        help="Fail if forecast.age_sec exceeds this (seconds, default: 900)",
+    )
+    parser.add_argument(
+        "--min-matched-trips",
+        type=int,
+        default=100,
+        help="Fail if rt.matched_trips is below this (default: 100)",
+    )
+    args = parser.parse_args()
+
+    try:
+        http_status, payload = _fetch_json(args.url, args.timeout)
     except Exception as exc:
         print(f"FAIL: could not reach {args.url}: {exc}", file=sys.stderr)
         return 1
 
     issues: list[str] = []
-    if payload.get("status") != "ok":
-        issues.append(f"status={payload.get('status')!r}")
+    if http_status != 200:
+        issues.append(f"http_status={http_status}")
 
-    today = datetime.now(tz=BERLIN_TZ).date()
-    max_d_raw = payload.get("gtfs_max_date")
-    if isinstance(max_d_raw, str):
-        try:
-            days_left = (date.fromisoformat(max_d_raw) - today).days
-            if days_left < args.min_gtfs_days:
-                issues.append(f"gtfs_max_date={max_d_raw} only {days_left}d ahead (< {args.min_gtfs_days}d)")
-        except ValueError:
-            issues.append(f"invalid gtfs_max_date={max_d_raw!r}")
+    ready = payload.get("ready")
+    degraded = payload.get("degraded")
+    degraded_reason = payload.get("degraded_reason")
+    inference_failed = payload.get("inference_failed")
+    if ready is not True:
+        issues.append(f"ready={ready!r}")
+    if degraded is True:
+        issues.append(f"degraded=True (reason={degraded_reason!r})")
+    if degraded_reason not in (None, "none"):
+        if degraded is not True:
+            issues.append(f"degraded_reason={degraded_reason!r}")
+    if inference_failed is True:
+        issues.append("inference_failed=True")
+
+    forecast = payload.get("forecast")
+    forecast_dict = forecast if isinstance(forecast, dict) else {}
+    availability = forecast_dict.get("availability")
+    avail_status = availability.get("status") if isinstance(availability, dict) else None
+    forecast_age = forecast_dict.get("age_sec")
+    if avail_status != "available":
+        issues.append(f"forecast.availability.status={avail_status!r}")
+    if isinstance(forecast_age, (int, float)) and not isinstance(forecast_age, bool) and math.isfinite(forecast_age):
+        if forecast_age > args.max_forecast_age:
+            issues.append(f"forecast.age_sec={forecast_age} (> {args.max_forecast_age})")
     else:
-        issues.append("missing gtfs_max_date")
+        issues.append(f"forecast.age_sec={forecast_age!r}")
 
-    live = payload.get("live") or {}
-    matched = int(live.get("matched_trips") or 0)
-    if matched < args.min_matched_trips:
-        issues.append(f"live.matched_trips={matched} (< {args.min_matched_trips})")
-
-    rtrp_loaded = bool(payload.get("rtrp_loaded"))
-    rtrp_fresh = bool(payload.get("rtrp_fresh"))
-    rtrp_age = payload.get("rtrp_age_secs")
-    if args.require_rtrp:
-        if not rtrp_loaded or not rtrp_fresh:
-            issues.append(f"rtrp_loaded={rtrp_loaded} rtrp_fresh={rtrp_fresh} rtrp_age_secs={rtrp_age}")
-        elif isinstance(rtrp_age, int) and rtrp_age > args.max_rtrp_age:
-            issues.append(f"rtrp_age_secs={rtrp_age} (> {args.max_rtrp_age})")
-    elif rtrp_loaded and isinstance(rtrp_age, int) and rtrp_age > args.max_rtrp_age:
-        issues.append(f"rtrp_age_secs={rtrp_age} (> {args.max_rtrp_age})")
-
-    summary = (
-        f"gen={payload.get('feeds_generation')} gtfs_max={max_d_raw} "
-        f"trips={payload.get('trips')} matched_rt={matched} "
-        f"rtrp_fresh={rtrp_fresh} rtrp_age={rtrp_age}s"
+    rt = payload.get("rt")
+    rt_dict = rt if isinstance(rt, dict) else {}
+    matched_raw = rt_dict.get("matched_trips")
+    matched = (
+        int(matched_raw)
+        if isinstance(matched_raw, (int, float)) and not isinstance(matched_raw, bool) and math.isfinite(matched_raw)
+        else 0
     )
+    if matched < args.min_matched_trips:
+        issues.append(f"rt.matched_trips={matched} (< {args.min_matched_trips})")
+
+    parts = [
+        f"http={http_status}",
+        f"ready={ready}",
+        f"degraded={degraded}",
+        f"reason={degraded_reason}",
+        f"inference_failed={inference_failed}",
+        f"forecast_status={avail_status}",
+        f"forecast_age={forecast_age}s",
+        f"rt_matched={matched}",
+    ]
+    if "active_delayed_trips" in payload:
+        parts.append(f"active_delayed={payload.get('active_delayed_trips')}")
+    summary = " ".join(parts)
+
     if issues:
         print(f"FAIL: {'; '.join(issues)} | {summary}", file=sys.stderr)
         return 1

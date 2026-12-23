@@ -1,0 +1,2269 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Resilient Transit Router — Intuitions, Stage 3 Live-Only Retrain &amp; Pure Safe-Rust v2</title>
+  <style>
+    :root {
+      --desk: #f1f4f8;
+      --paper: #ffffff;
+      --ink: #0f172a;
+      --ink-body: #1e293b;
+      --ink-muted: #475569;
+      --ink-soft: #64748b;
+      --rule: #cbd5e1;
+      --rule-soft: #e2e8f0;
+      --surface: #f8fafc;
+      --surface-alt: #f1f5f9;
+
+      --navy: #0f3d6e;
+      --blue: #1d4ed8;
+      --blue-tint: #eff6ff;
+      --blue-border: #bfdbfe;
+      --teal: #0f766e;
+      --teal-tint: #f0fdfa;
+      --teal-border: #99f6e4;
+      --green: #15803d;
+      --green-tint: #f0fdf4;
+      --green-border: #bbf7d0;
+      --amber: #b45309;
+      --amber-tint: #fffbeb;
+      --amber-border: #fde68a;
+      --crimson: #b91c1c;
+      --crimson-tint: #fef2f2;
+      --crimson-border: #fecaca;
+      --slate: #475569;
+
+      --appendix-bg: #f6f7f9;
+      --appendix-border: #b8c2cf;
+
+      --svg-bg: #fbfcfe;
+      --svg-box: #ffffff;
+      --svg-box-muted: #f1f5f9;
+      --svg-stroke: #cbd5e1;
+      --svg-grid: #e2e8f0;
+      --svg-ink: #0f172a;
+      --svg-muted: #475569;
+
+      --shadow: 0 18px 46px rgba(15, 23, 42, 0.07), 0 2px 6px rgba(15, 23, 42, 0.04);
+      --font-serif: Georgia, "Iowan Old Style", "Charter", "Palatino Linotype", serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    html[data-theme="dark"] {
+      --desk: #0a101d;
+      --paper: #111827;
+      --ink: #f1f5f9;
+      --ink-body: #d1d5db;
+      --ink-muted: #9ca3af;
+      --ink-soft: #94a3b8;
+      --rule: #334155;
+      --rule-soft: #1f2937;
+      --surface: #172033;
+      --surface-alt: #1e293b;
+
+      --navy: #60a5fa;
+      --blue: #60a5fa;
+      --blue-tint: #132238;
+      --blue-border: #1e3a5f;
+      --teal: #2dd4bf;
+      --teal-tint: #0d2426;
+      --teal-border: #115e59;
+      --green: #4ade80;
+      --green-tint: #0f2419;
+      --green-border: #166534;
+      --amber: #fbbf24;
+      --amber-tint: #261b0b;
+      --amber-border: #78350f;
+      --crimson: #f87171;
+      --crimson-tint: #281316;
+      --crimson-border: #7f1d1d;
+      --slate: #94a3b8;
+
+      --appendix-bg: #141c2b;
+      --appendix-border: #334155;
+
+      --svg-bg: #0f172a;
+      --svg-box: #1e293b;
+      --svg-box-muted: #172033;
+      --svg-stroke: #334155;
+      --svg-grid: #1e293b;
+      --svg-ink: #f1f5f9;
+      --svg-muted: #94a3b8;
+
+      --shadow: 0 20px 52px rgba(0, 0, 0, 0.5);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--desk);
+      overflow-x: clip;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--desk);
+      color: var(--ink-body);
+      font-family: var(--font-serif);
+      font-size: 11.2pt;
+      line-height: 1.72;
+      overflow-x: clip;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Sticky toolbar */
+    .toolbar {
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      background: rgba(15, 61, 110, 0.96);
+      backdrop-filter: blur(10px);
+      color: #f8fafc;
+      padding: 10px 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+      font-family: var(--font-sans);
+      font-size: 12px;
+    }
+    html[data-theme="dark"] .toolbar {
+      background: rgba(15, 23, 42, 0.95);
+      border-bottom-color: #1f2937;
+    }
+    .tb-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .tb-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: #2dd4bf;
+    }
+    .toolbar nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 14px;
+      align-items: center;
+    }
+    .toolbar nav a {
+      color: #dbeafe;
+      text-decoration: none;
+      font-weight: 500;
+      border-bottom: 1.5px solid transparent;
+      padding-bottom: 1px;
+    }
+    .toolbar nav a:hover {
+      color: #ffffff;
+      border-bottom-color: #5eead4;
+    }
+    .tb-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .tb-btn {
+      background: rgba(255, 255, 255, 0.12);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-family: var(--font-sans);
+      font-size: 11.2px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .tb-btn:hover { background: rgba(255, 255, 255, 0.22); }
+    .tb-btn.primary {
+      background: #ffffff;
+      color: #0f3d6e;
+      border-color: #ffffff;
+    }
+
+    /* Essay container */
+    .paper {
+      width: min(900px, 95vw);
+      margin: 30px auto 68px;
+      background: var(--paper);
+      padding: 56px 68px 64px;
+      border-radius: 10px;
+      box-shadow: var(--shadow);
+      border: 1px solid var(--rule-soft);
+    }
+
+    /* Typography */
+    h1, h2, h3, h4, th, .ui-sans {
+      font-family: var(--font-sans);
+      color: var(--ink);
+      text-wrap: balance;
+    }
+    p, li, blockquote { text-wrap: pretty; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.84em;
+      background: var(--surface-alt);
+      color: var(--ink);
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--rule-soft);
+    }
+
+    /* Title block */
+    header.hero {
+      padding-bottom: 26px;
+      border-bottom: 1.5px solid var(--rule);
+      margin-bottom: 32px;
+    }
+    .kicker {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-family: var(--font-sans);
+      font-size: 8pt;
+      font-weight: 800;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--teal);
+      margin-bottom: 14px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-family: var(--font-sans);
+      font-size: 7.1pt;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+    .pill-teal { background: var(--teal-tint); color: var(--teal); border: 1px solid var(--teal-border); }
+    .pill-blue { background: var(--blue-tint); color: var(--blue); border: 1px solid var(--blue-border); }
+    .pill-amber { background: var(--amber-tint); color: var(--amber); border: 1px solid var(--amber-border); }
+    .pill-green { background: var(--green-tint); color: var(--green); border: 1px solid var(--green-border); }
+    .pill-slate { background: var(--surface-alt); color: var(--slate); border: 1px solid var(--rule); }
+    .pill-crimson { background: var(--crimson-tint); color: var(--crimson); border: 1px solid var(--crimson-border); }
+
+    header.hero h1 {
+      margin: 0 0 14px;
+      font-size: 25pt;
+      line-height: 1.15;
+      font-weight: 850;
+      letter-spacing: -0.025em;
+    }
+    .lead {
+      font-size: 12.2pt;
+      line-height: 1.56;
+      color: var(--ink-muted);
+      margin: 0 0 18px;
+      max-width: 62ch;
+    }
+    .hero-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 22px;
+      font-family: var(--font-sans);
+      font-size: 8.4pt;
+      color: var(--ink-soft);
+      padding-top: 12px;
+      border-top: 1px solid var(--rule-soft);
+    }
+    .hero-meta strong { color: var(--ink); }
+
+    /* Sections */
+    section.essay-sec {
+      margin-top: 48px;
+      padding-top: 30px;
+      border-top: 1px solid var(--rule-soft);
+      scroll-margin-top: 68px;
+    }
+    section.essay-sec.first {
+      margin-top: 0;
+      padding-top: 0;
+      border-top: none;
+    }
+    .sec-eyebrow {
+      font-family: var(--font-sans);
+      font-size: 7.8pt;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--teal);
+      margin-bottom: 5px;
+    }
+    h2 {
+      margin: 0 0 14px;
+      font-size: 17.5pt;
+      line-height: 1.22;
+      font-weight: 800;
+      letter-spacing: -0.018em;
+    }
+    h3 {
+      margin: 34px 0 10px;
+      font-size: 13pt;
+      line-height: 1.3;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      scroll-margin-top: 68px;
+    }
+    h3 .num-chip {
+      display: inline-grid;
+      place-items: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: var(--navy);
+      color: #ffffff;
+      font-size: 10pt;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+    html[data-theme="dark"] h3 .num-chip {
+      background: #2563eb;
+    }
+
+    .prose {
+      max-width: 68ch;
+    }
+    .prose p { margin: 0 0 14px; }
+    .prose ul { margin: 6px 0 16px; padding-left: 22px; }
+    .prose li { margin-bottom: 7px; }
+
+    /* Pull quote / intuition highlight */
+    .intuition-box {
+      max-width: 68ch;
+      margin: 18px 0;
+      padding: 14px 18px;
+      background: var(--teal-tint);
+      border: 1px solid var(--teal-border);
+      border-left: 4px solid var(--teal);
+      border-radius: 0 7px 7px 0;
+      font-family: var(--font-sans);
+      font-size: 9.4pt;
+      line-height: 1.54;
+      color: var(--ink-body);
+    }
+    .intuition-box .ib-title {
+      font-size: 7.6pt;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--teal);
+      margin-bottom: 4px;
+    }
+
+    /* Example Query Card */
+    .query-card {
+      margin: 18px 0 22px;
+      padding: 15px 18px;
+      background: var(--blue-tint);
+      border: 1px solid var(--blue-border);
+      border-radius: 8px;
+      font-family: var(--font-sans);
+      font-size: 9.1pt;
+      line-height: 1.5;
+    }
+    .query-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .query-title {
+      font-size: 9.4pt;
+      font-weight: 800;
+      color: var(--navy);
+    }
+    .query-card p { margin: 0 0 6px; }
+    .query-card p:last-child { margin-bottom: 0; }
+
+    .caveat-box {
+      margin: 18px 0;
+      padding: 13px 16px;
+      background: var(--amber-tint);
+      border: 1px solid var(--amber-border);
+      border-left: 4px solid var(--amber);
+      border-radius: 0 7px 7px 0;
+      font-family: var(--font-sans);
+      font-size: 8.9pt;
+      line-height: 1.5;
+    }
+    .caveat-box strong { color: var(--amber); }
+
+    /* Figures */
+    figure.fig {
+      margin: 22px 0 24px;
+      padding: 16px 16px 12px;
+      background: var(--svg-bg);
+      border: 1px solid var(--rule-soft);
+      border-radius: 10px;
+    }
+    figure.fig svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      font-family: var(--font-sans);
+    }
+    figcaption {
+      margin-top: 10px;
+      padding-top: 9px;
+      border-top: 1px solid var(--rule-soft);
+      font-family: var(--font-sans);
+      font-size: 8.4pt;
+      line-height: 1.48;
+      color: var(--ink-muted);
+    }
+    figcaption strong.fig-num {
+      color: var(--navy);
+      font-weight: 800;
+      margin-right: 4px;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      margin: 18px 0;
+      border: 1px solid var(--rule-soft);
+      border-radius: 8px;
+      background: var(--paper);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--font-sans);
+      font-size: 8.3pt;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.42;
+    }
+    th, td {
+      padding: 9px 11px;
+      text-align: left;
+      border-bottom: 1px solid var(--rule-soft);
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface-alt);
+      font-size: 7.4pt;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+    td.num, th.num { text-align: right; white-space: nowrap; }
+    tr:last-child td { border-bottom: none; }
+    tr.hl td { background: var(--teal-tint); font-weight: 600; }
+    tr.muted td { color: var(--ink-soft); }
+
+    /* Dual Reference Strip */
+    .ref-grid {
+      display: grid;
+      grid-template-columns: 1.12fr 1fr;
+      gap: 14px;
+      margin: 18px 0;
+    }
+    .ref-card {
+      padding: 14px 16px;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      font-family: var(--font-sans);
+      font-size: 8.4pt;
+      line-height: 1.48;
+    }
+    .ref-card h4 {
+      margin: 0 0 6px;
+      font-size: 8.7pt;
+      color: var(--navy);
+    }
+
+    /* Horizon cards */
+    .horizon-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin: 20px 0;
+    }
+    .horizon-card {
+      padding: 15px 16px;
+      background: var(--surface);
+      border: 1px solid var(--rule-soft);
+      border-top: 3px solid var(--teal);
+      border-radius: 7px;
+      font-family: var(--font-sans);
+      font-size: 8.6pt;
+      line-height: 1.48;
+    }
+    .horizon-card.blue { border-top-color: var(--blue); }
+    .horizon-card.slate { border-top-color: var(--slate); }
+    .horizon-card .hc-eyebrow {
+      font-size: 7.2pt;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-soft);
+      margin-bottom: 4px;
+    }
+    .horizon-card h4 {
+      margin: 0 0 6px;
+      font-size: 9.8pt;
+    }
+    .horizon-card p { margin: 0; color: var(--ink-muted); }
+
+    /* Single Optional Collapsed Appendix */
+    details.appendix {
+      margin-top: 44px;
+      background: var(--appendix-bg);
+      border: 1px dashed var(--appendix-border);
+      border-radius: 8px;
+      font-family: var(--font-sans);
+      color: var(--ink-body);
+    }
+    details.appendix[open] {
+      border-style: solid;
+      border-color: var(--slate);
+    }
+    details.appendix > summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 9.2pt;
+      font-weight: 700;
+      color: var(--ink-muted);
+      user-select: none;
+    }
+    details.appendix > summary::-webkit-details-marker { display: none; }
+    details.appendix > summary:hover { color: var(--ink); }
+    .app-chev {
+      font-size: 11px;
+      transition: transform 0.18s ease;
+    }
+    details.appendix[open] > summary .app-chev { transform: rotate(90deg); }
+    .appendix-body {
+      padding: 6px 20px 20px;
+      border-top: 1px solid var(--rule-soft);
+      font-size: 8.5pt;
+      line-height: 1.56;
+    }
+    .appendix-body h4 {
+      margin: 16px 0 6px;
+      font-size: 8.6pt;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--navy);
+    }
+    .appendix-body ul {
+      margin: 4px 0 10px;
+      padding-left: 20px;
+    }
+    .appendix-body li { margin-bottom: 5px; }
+
+    /* Footer */
+    footer.colophon {
+      margin-top: 38px;
+      padding-top: 16px;
+      border-top: 1.5px solid var(--rule);
+      font-family: var(--font-sans);
+      font-size: 7.9pt;
+      line-height: 1.5;
+      color: var(--ink-soft);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px 24px;
+    }
+
+    /* Compact KPI strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin: 20px 0 6px;
+    }
+    .kpi-card {
+      padding: 13px 14px;
+      background: var(--surface);
+      border: 1px solid var(--rule-soft);
+      border-top: 3px solid var(--teal);
+      border-radius: 7px;
+      font-family: var(--font-sans);
+    }
+    .kpi-card.blue { border-top-color: var(--blue); }
+    .kpi-card.green { border-top-color: var(--green); }
+    .kpi-card.navy { border-top-color: var(--navy); }
+    .kpi-label {
+      font-size: 7pt;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-soft);
+      margin-bottom: 4px;
+    }
+    .kpi-val {
+      font-size: 14.5pt;
+      font-weight: 850;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.15;
+    }
+    .kpi-sub {
+      margin-top: 3px;
+      font-size: 7.4pt;
+      color: var(--ink-muted);
+      line-height: 1.35;
+    }
+
+    @media (max-width: 820px) {
+      .paper { padding: 32px 22px 42px; width: 97vw; margin: 14px auto 40px; }
+      .toolbar nav { display: none; }
+      .ref-grid, .horizon-grid { grid-template-columns: 1fr; }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      header.hero h1 { font-size: 19pt; }
+    }
+
+    @media print {
+      html, body { background: #ffffff !important; color: #111827 !important; }
+      .toolbar { display: none !important; }
+      .paper {
+        width: 100% !important;
+        max-width: none !important;
+        margin: 0 !important;
+        padding: 12mm 14mm !important;
+        box-shadow: none !important;
+        border: none !important;
+      }
+      figure.fig, .query-card, .intuition-box, .ref-card, .horizon-card, .kpi-card { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+
+  <header class="toolbar" role="banner">
+    <div class="tb-brand">
+      <span class="tb-dot" aria-hidden="true"></span>
+      <span>Resilient Rail · Research Essay v2</span>
+    </div>
+    <nav aria-label="Section navigation">
+      <a href="#sec-story">Example #1</a>
+      <a href="#sec-unified">Why One Model</a>
+      <a href="#sec-choices">Network Choices</a>
+      <a href="#sec-size">L3 vs. L4</a>
+      <a href="#sec-routing">Routing</a>
+      <a href="#sec-results">Stage 3 Results</a>
+      <a href="#sec-live">Live A/B</a>
+      <a href="#sec-rust">Safe-Rust v2</a>
+      <a href="#sec-retired">Retired</a>
+    </nav>
+    <div class="tb-actions">
+      <button type="button" class="tb-btn" id="toggle-appendix" aria-pressed="false">Appendix</button>
+      <button type="button" class="tb-btn" id="toggle-theme" aria-label="Toggle color theme">Dark</button>
+      <button type="button" class="tb-btn primary" onclick="window.print()">Print / PDF</button>
+    </div>
+  </header>
+
+  <main class="paper">
+
+    <!-- Title Block -->
+    <header class="hero">
+      <div class="kicker">
+        <span>Resilient Transit Router · Architecture, Research Report &amp; Live Verification v2</span>
+        <span class="pill pill-teal">Greenfield Safe-Rust v2 · Dec 23, 2026</span>
+      </div>
+      <h1>Thinking Like a Resilient Dispatcher</h1>
+      <p class="lead">
+        Why predicting rail journeys is really a problem of <em>correlated uncertainty, sharp thresholds, and
+        silent outages</em> — and how our pure safe-Rust v2 system and Stage&nbsp;3 live-only neural models
+        (zero LightGBM, zero C++ in production) now run end-to-end on official DELFI &amp; Mobilithek feeds.
+      </p>
+      <div class="hero-meta">
+        <span><strong>State:</strong> 9-crate <code>#![forbid(unsafe_code)]</code> workspace · React&nbsp;19 UI verified in Chrome&nbsp;159</span>
+        <span><strong>Evidence:</strong> Stage&nbsp;3 retrain (2024–2025, $3.77 cloud) · Live shadow A/B (883 gens) · Dec&nbsp;23,&nbsp;2026</span>
+      </div>
+      <div class="kpi-grid" aria-label="Current system headline metrics">
+        <div class="kpi-card">
+          <div class="kpi-label">Stage 3 Test CRPS (L4)</div>
+          <div class="kpi-val">1.87931</div>
+          <div class="kpi-sub">5.49M test stops · <code>prior_mode=none</code> · Gate&nbsp;G3 fallback <code>false</code></div>
+        </div>
+        <div class="kpi-card blue">
+          <div class="kpi-label">Live <code>owner_unk_ratio</code></div>
+          <div class="kpi-val">80.1% → 2.0%</div>
+          <div class="kpi-sub">Morning rush (~40× lower; evening 78.5% → 1.0%, ~78× lower)</div>
+        </div>
+        <div class="kpi-card green">
+          <div class="kpi-label">Live Chrome 159 QA</div>
+          <div class="kpi-val">0 errors</div>
+          <div class="kpi-sub">0 warnings · 0 page errors · 0 failed requests · 36/36 FRA→STR ML</div>
+        </div>
+        <div class="kpi-card navy">
+          <div class="kpi-label">Stage 3 Cloud Spend</div>
+          <div class="kpi-val">$3.77</div>
+          <div class="kpi-sub">Nebius <code>eu-south1</code> · 0 instances / disks / objects remaining</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ============================================================ -->
+    <!-- OPENING STORY: EXAMPLE QUERY #1                              -->
+    <!-- ============================================================ -->
+    <section class="essay-sec first" id="sec-story">
+      <div class="sec-eyebrow">Opening Story · Example Query #1</div>
+      <h2>A Tuesday Evening Transfer: Mannheim → Stuttgart → Ulm</h2>
+
+      <div class="query-card">
+        <div class="query-head">
+          <span class="query-title">Passenger Query: Leave Mannheim ~17:15, reach Ulm as reliably as possible</span>
+          <span class="pill pill-blue">Illustrative Walkthrough</span>
+        </div>
+        <p>
+          Two options appear on the screen. The fastest route changes trains in <strong>Stuttgart Hbf</strong>
+          with an <strong>8-minute scheduled buffer</strong> (minimum official transfer: 6 minutes). It is a
+          wet Tuesday rush hour, and trains along the Rhine-Neckar–Stuttgart corridor are starting to run a
+          few minutes slow — though nothing has formally been marked “major disruption” yet.
+        </p>
+      </div>
+
+      <div class="prose">
+        <p>
+          Three kinds of transit routers look at this exact Tuesday evening and tell three very different stories.
+          Notice that the difference isn’t just “a slightly better average delay” — it is a completely different
+          <em>mental model</em> of how railways behave.
+        </p>
+      </div>
+
+      <!-- FIGURE 1: Tuesday Evening Transfer (3 Routers Side by Side) -->
+      <figure class="fig" id="fig-1">
+        <svg viewBox="0 0 880 286" role="img" aria-labelledby="fig1-title fig1-desc">
+          <title id="fig1-title">Example Query 1: Mannheim to Ulm via Stuttgart under corridor stress</title>
+          <desc id="fig1-desc">Three side-by-side cards comparing how a Naive Timetable Router, Independent Delay Predictors, and the Unified Graph Model evaluate an 8-minute Stuttgart transfer during a Tuesday evening slowdown.</desc>
+
+          <!-- Card 1: Naive Timetable -->
+          <rect x="16" y="18" width="272" height="250" rx="9" fill="var(--svg-box)" stroke="var(--svg-stroke)" stroke-width="1.3" />
+          <rect x="16" y="18" width="272" height="30" rx="9" fill="var(--svg-box-muted)" />
+          <rect x="16" y="34" width="272" height="14" fill="var(--svg-box-muted)" />
+          <text x="152" y="37" text-anchor="middle" font-size="9.5" font-weight="800" fill="var(--svg-muted)" letter-spacing="0.04em">A · NAIVE TIMETABLE ROUTER</text>
+
+          <!-- Simple route line -->
+          <circle cx="52" cy="92" r="6" fill="var(--slate)" />
+          <line x1="58" y1="92" x2="144" y2="92" stroke="var(--slate)" stroke-width="2.5" />
+          <circle cx="150" cy="92" r="7" fill="var(--svg-box)" stroke="var(--slate)" stroke-width="2.5" />
+          <line x1="157" y1="92" x2="244" y2="92" stroke="var(--slate)" stroke-width="2.5" />
+          <circle cx="250" cy="92" r="6" fill="var(--slate)" />
+          <text x="52" y="112" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">Mannheim</text>
+          <text x="150" y="112" text-anchor="middle" font-size="7.8" font-weight="700" fill="var(--svg-ink)">Stuttgart (8m)</text>
+          <text x="250" y="112" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">Ulm</text>
+
+          <rect x="34" y="130" width="236" height="44" rx="6" fill="var(--svg-box-muted)" />
+          <text x="152" y="149" text-anchor="middle" font-size="9.4" font-weight="700" fill="var(--svg-ink)">“8 min ≥ 6 min minimum.”</text>
+          <text x="152" y="164" text-anchor="middle" font-size="8.2" fill="var(--svg-muted)">Predicts: 100% chance of catching</text>
+
+          <text x="34" y="198" font-size="8.4" font-weight="700" fill="var(--crimson)">What it misses:</text>
+          <text x="34" y="214" font-size="8.1" fill="var(--svg-muted)">• Treats the schedule as a promise.</text>
+          <text x="34" y="229" font-size="8.1" fill="var(--svg-muted)">• Blind to rain, rush hour, or live drift.</text>
+          <text x="34" y="244" font-size="8.1" fill="var(--svg-muted)">• Ignores how late the fallback train is.</text>
+
+          <!-- Card 2: Independent Predictors -->
+          <rect x="304" y="18" width="272" height="250" rx="9" fill="var(--svg-box)" stroke="var(--amber-border)" stroke-width="1.4" />
+          <rect x="304" y="18" width="272" height="30" rx="9" fill="var(--amber-tint)" />
+          <rect x="304" y="34" width="272" height="14" fill="var(--amber-tint)" />
+          <text x="440" y="37" text-anchor="middle" font-size="9.5" font-weight="800" fill="var(--amber)" letter-spacing="0.04em">B · INDEPENDENT PREDICTORS</text>
+
+          <!-- Two separate uncoupled bubbles -->
+          <rect x="322" y="68" width="106" height="46" rx="6" fill="var(--svg-box)" stroke="var(--amber)" stroke-dasharray="3 2" />
+          <text x="375" y="87" text-anchor="middle" font-size="8.3" font-weight="700" fill="var(--svg-ink)">Leg 1 (ICE)</text>
+          <text x="375" y="101" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">Gaussian ±4 min</text>
+
+          <text x="440" y="95" text-anchor="middle" font-size="11" font-weight="800" fill="var(--amber)">∥</text>
+
+          <rect x="452" y="68" width="106" height="46" rx="6" fill="var(--svg-box)" stroke="var(--amber)" stroke-dasharray="3 2" />
+          <text x="505" y="87" text-anchor="middle" font-size="8.3" font-weight="700" fill="var(--svg-ink)">Leg 2 (RE)</text>
+          <text x="505" y="101" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">Gaussian ±3 min</text>
+
+          <rect x="322" y="130" width="236" height="44" rx="6" fill="var(--amber-tint)" />
+          <text x="440" y="149" text-anchor="middle" font-size="9.1" font-weight="700" fill="var(--amber)">“Average looks fine (~+2m).”</text>
+          <text x="440" y="164" text-anchor="middle" font-size="8.1" fill="var(--svg-muted)">Treats Leg 1 &amp; Leg 2 as unrelated coins</text>
+
+          <text x="322" y="198" font-size="8.4" font-weight="700" fill="var(--crimson)">Where it breaks:</text>
+          <text x="322" y="214" font-size="8.1" fill="var(--svg-muted)">• Bell curves smear the sharp 0m spike.</text>
+          <text x="322" y="229" font-size="8.1" fill="var(--svg-muted)">• Misses shared storm / junction stress.</text>
+          <text x="322" y="244" font-size="8.1" fill="var(--svg-muted)">• Separate trees disagree on cancel risk.</text>
+
+          <!-- Card 3: Unified Graph Model -->
+          <rect x="592" y="18" width="272" height="250" rx="9" fill="var(--teal-tint)" stroke="var(--teal)" stroke-width="1.6" />
+          <rect x="592" y="18" width="272" height="30" rx="9" fill="var(--teal)" />
+          <rect x="592" y="34" width="272" height="14" fill="var(--teal)" />
+          <text x="728" y="37" text-anchor="middle" font-size="9.5" font-weight="800" fill="#ffffff" letter-spacing="0.04em">C · UNIFIED GRAPH MODEL (V2)</text>
+
+          <!-- Shared latent stress factor -->
+          <ellipse cx="728" cy="70" rx="74" ry="15" fill="var(--svg-box)" stroke="var(--teal)" stroke-width="1.4" />
+          <text x="728" y="73" text-anchor="middle" font-size="7.7" font-weight="700" fill="var(--teal)">Shared corridor stress (L_k)</text>
+          <line x1="696" y1="84" x2="665" y2="101" stroke="var(--teal)" stroke-width="1.5" />
+          <line x1="760" y1="84" x2="791" y2="101" stroke="var(--teal)" stroke-width="1.5" />
+
+          <rect x="612" y="102" width="102" height="26" rx="5" fill="var(--svg-box)" stroke="#0f3d6e" />
+          <text x="663" y="118" text-anchor="middle" font-size="7.8" font-weight="700" fill="var(--svg-ink)">Leg 1: Dirac 0 + tail</text>
+          <line x1="714" y1="115" x2="742" y2="115" stroke="#0f3d6e" stroke-width="1.4" />
+          <rect x="742" y="102" width="102" height="26" rx="5" fill="var(--svg-box)" stroke="#0f3d6e" />
+          <text x="793" y="118" text-anchor="middle" font-size="7.8" font-weight="700" fill="var(--svg-ink)">Leg 2 + fallback</text>
+
+          <rect x="610" y="138" width="236" height="38" rx="6" fill="var(--svg-box)" stroke="var(--teal-border)" />
+          <text x="728" y="155" text-anchor="middle" font-size="8.9" font-weight="700" fill="var(--teal)">Full joint risk curve + backup check</text>
+          <text x="728" y="168" text-anchor="middle" font-size="7.7" fill="var(--svg-muted)">Ranks routes by true arrival distribution</text>
+
+          <text x="610" y="198" font-size="8.4" font-weight="700" fill="var(--green)">What it gets right:</text>
+          <text x="610" y="214" font-size="8.1" fill="var(--svg-ink)">• Sees both legs slow down together.</text>
+          <text x="610" y="229" font-size="8.1" fill="var(--svg-ink)">• Preserves exact 0m mass &amp; long tails.</text>
+          <text x="610" y="244" font-size="8.1" fill="var(--svg-ink)">• Stays honest if a live feed drops out.</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 1.</strong>
+          <strong>Three ways to judge the same 8-minute connection.</strong> Only the unified graph model treats the
+          corridor as a coupled physical system — linking both trains through shared stress factors, preserving
+          exact zero-delay spikes alongside heavy tails, and scoring backup trains in case the first link snaps.
+        </figcaption>
+      </figure>
+
+      <div class="intuition-box">
+        <div class="ib-title">The Core Idea in One Sentence</div>
+        Every design choice in our new architecture exists to answer one question faithfully:
+        <strong><em>“If this whole corridor has a bad evening at the same time, where do I actually end up?”</em></strong>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION 1: WHY ONE UNIFIED MODEL                             -->
+    <!-- ============================================================ -->
+    <section class="essay-sec" id="sec-unified">
+      <div class="sec-eyebrow">Section 1 · Architectural Rationale</div>
+      <h2>Why We Replaced 53 Trees + 3 Neural Nets with One Unified Model</h2>
+
+      <div class="prose">
+        <p>
+          Our earlier generation proved that risk-aware rail routing beats timetables dramatically. Yet to get
+          there, it had grown into a patchwork of <strong>53 boosted decision trees plus 3 separate neural
+          networks</strong>, stitched together by regime-specific calibration scripts. It worked well inside
+          Germany — but it suffered from three deep conceptual flaws that tuning alone could never cure:
+        </p>
+        <ul>
+          <li><strong>Mismatched probabilities.</strong> When one model predicts delay, a second predicts
+            cancellation, and a third predicts missed transfers, their beliefs subtly contradict each other.
+            A storm signal might push delay risk up while the independent cancel model stays calm.</li>
+          <li><strong>Compounding blind spots.</strong> Each downstream stacker inherits errors from upstream
+            models trained on slightly different objective functions and data slices.</li>
+          <li><strong>Zero portability across borders.</strong> Boosted trees love country-specific station
+            features and feed quirks. Crossing into Switzerland or Austria meant rebuilding a small forest of
+            country-specific models instead of reusing shared physics.</li>
+        </ul>
+        <p>
+          Replacing that patchwork with <strong>one shared graph-sequence model</strong> lets every risk head —
+          delay curve, cancellation gate, correlated shock factor, and pairwise transfer odds — learn from the
+          same live picture of the rail network simultaneously. As of the <strong>Stage&nbsp;3 live-only
+          from-scratch retrain</strong> (<code>prior_mode="none"</code>), <strong>all 53 boosted trees and
+          all 3 legacy neural nets are gone</strong>: both <code>s3_l4_live_only_v1</code> and
+          <code>s3_l3_live_only_v1</code> clear Gate&nbsp;G3 with <code>fallback = false</code> and zero
+          LightGBM dependency.
+        </p>
+      </div>
+
+      <div class="table-wrap" aria-label="Summary of network design choices">
+        <table>
+          <thead>
+            <tr>
+              <th>Problem</th>
+              <th>Why the Naive Approach Fails</th>
+              <th>Our Network Choice</th>
+              <th>Key Tradeoff</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Sharp rule thresholds</strong><br /><span style="color:var(--ink-soft);">e.g., 5m vs 7m buffer</span></td>
+              <td>Standard neural nets are overly smooth (spectral bias) and blur hard cutoffs.</td>
+              <td><strong>PLR numerical embeddings</strong> (periodic encodings)</td>
+              <td>Tiny parameter cost; closes 42% of the gap vs. trees (64% on long-distance).</td>
+            </tr>
+            <tr>
+              <td><strong>Exact 0-min spike + long tails</strong></td>
+              <td>Gaussians smear zero and underestimate multi-hour meltdowns; uncensored tails blow up means.</td>
+              <td><strong>Right-censored Hurdle-MoLN</strong> with Dirac-0 mass (<code>T ≤ 240m</code>)</td>
+              <td>Needs analytic censored loss, but eliminates smearing &amp; runaway averages.</td>
+            </tr>
+            <tr>
+              <td><strong>Network knock-on physics</strong></td>
+              <td>Flat all-pairs attention wastes effort comparing unrelated trains far away.</td>
+              <td><strong>Axial RoPE + Edge-GATv2</strong> along real rail edges</td>
+              <td>Linear in trip length &amp; sparse in hubs; assumes graph edges capture real links.</td>
+            </tr>
+            <tr>
+              <td><strong>Simultaneous meltdowns</strong></td>
+              <td>Independent coin flips &amp; Gaussian copulas treat joint storms as near-impossible.</td>
+              <td><strong>Student-<em>t</em> factor head (<code>L_k</code>)</strong> with learned tail weight <code>ν</code></td>
+              <td>Slightly richer sampling at query time; accurately prices correlated failures.</td>
+            </tr>
+            <tr>
+              <td><strong>Silent live-feed outages</strong></td>
+              <td>Trained mostly on healthy feeds, models mistake “no alerts” for “all trains running.”</td>
+              <td><strong>Dual-mode cancel gate</strong> (Stage&nbsp;3 pure neural)</td>
+              <td>Zero LightGBM dependency; clears Gate&nbsp;G3 (<code>fallback=false</code>) with <code>obs_up</code> AUC 0.9982–0.9985.</td>
+            </tr>
+            <tr>
+              <td><strong>New countries &amp; feeds</strong></td>
+              <td>Hardcoded station/agency IDs memorize Germany and break on Day 1 abroad.</td>
+              <td><strong>Zero-shot descriptors + &lt;10k-param FiLM dials</strong></td>
+              <td>Tiny adapter fits feed quirks while freezing universal Europe-wide rail physics.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION 2: NETWORK CHOICES EXPLAINED WITH INTUITION          -->
+    <!-- ============================================================ -->
+    <section class="essay-sec" id="sec-choices">
+      <div class="sec-eyebrow">Section 2 · Inside the Brain</div>
+      <h2>Six Network Choices — Explained Through Real Rail Physics</h2>
+
+      <!-- 2.1 PLR -->
+      <h3 id="choice-plr"><span class="num-chip">1</span> Teaching a Smooth Neural Net to Respect Sharp Rail Cutoffs (PLR)</h3>
+      <div class="prose">
+        <p>
+          Boosted trees beat plain neural networks on tabular transit data for a famously simple reason: rail
+          operations live on <strong>sharp boundaries</strong>. The difference between <code>0</code> and
+          <code>1</code> minute of delay is the difference between “on time” and “running late.” The difference
+          between a <code>5-minute</code> and a <code>7-minute</code> connection is the difference between
+          missing a train and catching it comfortably. Standard MLPs, by contrast, naturally learn smooth,
+          wavy ramps — a weakness known as <em>spectral bias</em>.
+        </p>
+        <p>
+          <strong>Periodic Linear-ReLU (PLR) embeddings</strong> give each continuous number (delay, transfer
+          buffer, distance, headway) a bank of fine-grained frequency sensors before the first layer. Think of
+          swapping a blurry ruler for a vernier caliper: the network can suddenly carve tree-sharp boundaries
+          around critical buffers without losing the smoothness needed to generalize.
+        </p>
+      </div>
+
+      <!-- FIGURE 2: PLR vs Plain MLP -->
+      <figure class="fig" id="fig-2">
+        <svg viewBox="0 0 880 184" role="img" aria-labelledby="fig2-title fig2-desc">
+          <title id="fig2-title">Why PLR numerical embeddings beat plain MLPs on sharp transfer thresholds</title>
+          <desc id="fig2-desc">Two side-by-side mini charts showing predicted catch probability across transfer buffer from 0 to 16 minutes: plain MLP blurs the 6-minute minimum transfer rule while PLR tracks the sharp transition, alongside measured Phase 0.5 gap closure of 42% overall and 64% on long-distance trains.</desc>
+
+          <!-- Left plot: Response curve -->
+          <rect x="24" y="18" width="490" height="142" rx="6" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="42" y="38" font-size="9.5" font-weight="800" fill="var(--svg-ink)">Response Around a 6-Minute Transfer Rule (Illustrative)</text>
+
+          <!-- Axes -->
+          <line x1="68" y1="136" x2="492" y2="136" stroke="var(--svg-stroke)" />
+          <line x1="68" y1="50" x2="68" y2="136" stroke="var(--svg-stroke)" />
+          <line x1="227" y1="50" x2="227" y2="136" stroke="var(--crimson)" stroke-width="1.4" stroke-dasharray="3 3" />
+          <text x="227" y="47" text-anchor="middle" font-size="7.4" font-weight="700" fill="var(--crimson)">6m MCT cutoff</text>
+
+          <!-- True / tree-like sharp transition (gray dashed) -->
+          <path d="M 68 131 L 200 130 Q 222 128 227 95 Q 232 62 254 59 L 492 56" fill="none" stroke="var(--slate)" stroke-width="1.6" stroke-dasharray="4 3" />
+          <!-- Plain MLP (amber blurry S-curve) -->
+          <path d="M 68 124 C 150 118, 220 96, 300 76 C 365 62, 430 58, 492 57" fill="none" stroke="var(--amber)" stroke-width="2.2" />
+          <!-- PLR (teal crisp curve) -->
+          <path d="M 68 131 L 194 129 C 216 127, 224 94, 232 67 C 240 59, 265 57, 492 56" fill="none" stroke="var(--teal)" stroke-width="2.6" />
+
+          <text x="68" y="150" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">0m</text>
+          <text x="148" y="150" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">3m</text>
+          <text x="227" y="150" text-anchor="middle" font-size="7.6" font-weight="700" fill="var(--svg-ink)">6m</text>
+          <text x="334" y="150" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">10m</text>
+          <text x="492" y="150" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">16m buffer</text>
+          <text x="54" y="61" text-anchor="end" font-size="7.4" fill="var(--svg-muted)">1.0</text>
+          <text x="54" y="135" text-anchor="end" font-size="7.4" fill="var(--svg-muted)">0.0</text>
+
+          <!-- Mini legend -->
+          <rect x="330" y="92" width="166" height="38" rx="4" fill="var(--svg-box-muted)" stroke="var(--svg-stroke)" />
+          <line x1="340" y1="104" x2="360" y2="104" stroke="var(--amber)" stroke-width="2.2" />
+          <text x="366" y="107" font-size="7.4" fill="var(--svg-ink)">Plain MLP (oversmooth)</text>
+          <line x1="340" y1="119" x2="360" y2="119" stroke="var(--teal)" stroke-width="2.6" />
+          <text x="366" y="122" font-size="7.4" font-weight="700" fill="var(--teal)">With PLR (sharp &amp; clean)</text>
+
+          <!-- Right Panel: Real Measured Gap Closure -->
+          <rect x="532" y="18" width="324" height="142" rx="6" fill="var(--teal-tint)" stroke="var(--teal-border)" />
+          <text x="550" y="38" font-size="9.5" font-weight="800" fill="var(--teal)">Measured Effect (Phase 0.5 Ablation)</text>
+          <text x="550" y="53" font-size="7.9" fill="var(--svg-muted)">Share of neural-vs-GBDT CRPS gap erased by PLR alone</text>
+
+          <text x="550" y="80" font-size="8.2" font-weight="700" fill="var(--svg-ink)">Overall network</text>
+          <rect x="550" y="86" width="230" height="16" rx="4" fill="var(--svg-box)" stroke="var(--teal-border)" />
+          <rect x="550" y="86" width="97" height="16" rx="4" fill="var(--blue)" />
+          <text x="655" y="98" font-size="8.1" font-weight="800" fill="var(--blue)">42% closed</text>
+
+          <text x="550" y="122" font-size="8.2" font-weight="700" fill="var(--svg-ink)">Long-distance (FV)</text>
+          <rect x="550" y="128" width="230" height="16" rx="4" fill="var(--svg-box)" stroke="var(--teal-border)" />
+          <rect x="550" y="128" width="147" height="16" rx="4" fill="var(--teal)" />
+          <text x="705" y="140" font-size="8.1" font-weight="800" fill="var(--teal)">64% closed</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 2.</strong>
+          <strong>Why periodic embeddings matter.</strong> Left: a conceptual view of how PLR sharpens a neural
+          network’s sensitivity around the 6-minute transfer cutoff. Right: real measured share of the gap between
+          a neural baseline and GBDT erased simply by adding PLR encodings (15-chunk Phase&nbsp;0.5 ablation).
+        </figcaption>
+      </figure>
+
+      <!-- 2.2 Hurdle-MoLN + Dirac 0 -->
+      <h3 id="choice-hurdle"><span class="num-chip">2</span> Real Delays Have a Giant Spike at Zero — and a Long Tail (Hurdle-MoLN)</h3>
+      <div class="query-card">
+        <div class="query-head">
+          <span class="query-title">Example Query #2: Short Regional Commute (e.g., 18-minute suburban RB hop)</span>
+          <span class="pill pill-blue">Illustrative Walkthrough</span>
+        </div>
+        <p>
+          On a calm morning, a commuter asks when an 18-minute regional train will arrive. On real German feeds,
+          roughly <strong>41.3% of all non-canceled stops arrive at <em>exact</em> 0 minutes delay</strong> —
+          yet rare signal failures still stretch delays to two or four hours. No symmetric bell curve can describe
+          both a razor-sharp pile-up at zero and a three-hour meltdown.
+        </p>
+      </div>
+
+      <div class="prose">
+        <p>
+          Our <strong>Hurdle-MoLN</strong> head thinks in two honest steps: first, <em>“what is the probability
+          the train arrives right on time (a sharp Dirac spike at zero)?”</em> Second, <em>“if it does slip,
+          which heavy-tailed log-normal curve describes how bad it could get?”</em>
+        </p>
+        <p>
+          One subtle flaw almost hid in plain sight: forcing a minimum spread (<code>σ_min = 0.05</code>) and
+          smearing zero across <code>±0.25&nbsp;min</code> prevented the model from expressing crisp punctuality,
+          quietly taxing nearly half the dataset. Relaxing the floor to <code>σ_min = 0.02</code> with a true
+          <strong>Dirac mass at 0</strong> immediately sharpened on-time forecasts. And capping observations at a
+          <strong>right-censoring wall (<code>T_max = 240&nbsp;min</code>)</strong> lets the model admit
+          <em>“this train vanished past four hours — don’t pretend it ended at 240”</em> without blowing up
+          average travel times.
+        </p>
+      </div>
+
+      <!-- FIGURE 3: Hurdle-MoLN -->
+      <figure class="fig" id="fig-3">
+        <svg viewBox="0 0 880 284" role="img" aria-labelledby="fig3-title fig3-desc">
+          <title id="fig3-title">Right-censored Hurdle-MoLN delay curve with Dirac-0 spike fix</title>
+          <desc id="fig3-desc">Conceptual delay distribution comparing smeared sigma=0.05 baseline against sharp sigma=0.02 plus Dirac mass at 0, heavy log-normal right tail, and censoring wall at 240 minutes, paired with exact Phase 0 ontime_le05 CRPS bars showing improvement from 0.84122 to 0.82957.</desc>
+
+          <rect x="58" y="28" width="516" height="206" rx="6" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="58" y="18" font-size="9.8" font-weight="800" fill="var(--svg-ink)">Delay Distribution Shape (Conceptual, Compressed Tail Axis)</text>
+
+          <line x1="58" y1="80" x2="574" y2="80" stroke="var(--svg-grid)" stroke-dasharray="3 3" />
+          <line x1="58" y1="132" x2="574" y2="132" stroke="var(--svg-grid)" stroke-dasharray="3 3" />
+          <line x1="58" y1="184" x2="574" y2="184" stroke="var(--svg-grid)" stroke-dasharray="3 3" />
+          <line x1="124" y1="28" x2="124" y2="234" stroke="var(--svg-stroke)" stroke-dasharray="2 3" />
+
+          <!-- Early tail -->
+          <path d="M 76 234 Q 106 232 124 224 L 124 234 Z" fill="var(--blue-tint)" />
+          <text x="93" y="222" text-anchor="middle" font-size="7.4" fill="var(--svg-muted)">early</text>
+
+          <!-- Smeared baseline -->
+          <rect x="112" y="128" width="24" height="106" rx="2" fill="var(--amber)" opacity="0.22" stroke="var(--amber)" stroke-dasharray="3 2" />
+          <path d="M 92 234 C 116 230, 146 172, 184 186 C 228 202, 278 220, 344 226 C 408 231, 468 232, 514 232"
+                fill="none" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5 3" />
+
+          <!-- Sharp Dirac 0 spike -->
+          <line x1="124" y1="234" x2="124" y2="54" stroke="var(--teal)" stroke-width="5.5" stroke-linecap="round" />
+          <circle cx="124" cy="52" r="6" fill="var(--teal)" />
+          <text x="139" y="56" font-size="8.7" font-weight="800" fill="var(--teal)">Dirac spike at y = 0</text>
+          <text x="139" y="69" font-size="7.7" fill="var(--svg-muted)">41.3% of test stops arrive exactly on time</text>
+
+          <!-- Heavy log-normal tail -->
+          <path d="M 124 234 C 138 214, 152 148, 176 166 C 206 188, 254 208, 326 219 C 394 228, 456 229, 514 230"
+                fill="var(--blue)" fill-opacity="0.14" stroke="var(--blue)" stroke-width="2.4" />
+          <text x="304" y="194" text-anchor="middle" font-size="8.1" font-weight="600" fill="var(--blue)">Heavy log-normal tail (if disrupted)</text>
+
+          <!-- Censor wall -->
+          <line x1="514" y1="28" x2="514" y2="234" stroke="var(--crimson)" stroke-width="2" stroke-dasharray="5 3" />
+          <rect x="514" y="170" width="18" height="64" rx="2" fill="var(--crimson)" opacity="0.22" stroke="var(--crimson)" />
+          <text x="506" y="47" text-anchor="end" font-size="8.2" font-weight="700" fill="var(--crimson)">Right-censor wall (240m)</text>
+          <text x="506" y="59" text-anchor="end" font-size="7.3" fill="var(--svg-muted)">0 runaway predictions &gt; 240m</text>
+
+          <text x="76" y="251" text-anchor="middle" font-size="8" fill="var(--svg-muted)">−15m</text>
+          <text x="124" y="251" text-anchor="middle" font-size="8.2" font-weight="700" fill="var(--svg-ink)">0m</text>
+          <text x="196" y="251" text-anchor="middle" font-size="8" fill="var(--svg-muted)">+5m</text>
+          <text x="278" y="251" text-anchor="middle" font-size="8" fill="var(--svg-muted)">+15m</text>
+          <text x="382" y="251" text-anchor="middle" font-size="8" fill="var(--svg-muted)">+45m</text>
+          <text x="514" y="251" text-anchor="middle" font-size="8.1" font-weight="700" fill="var(--crimson)">240m</text>
+          <text x="316" y="270" text-anchor="middle" font-size="8.4" fill="var(--svg-muted)">Arrival Delay (minutes)</text>
+
+          <!-- Legend -->
+          <rect x="292" y="84" width="210" height="48" rx="5" fill="var(--svg-box-muted)" stroke="var(--svg-stroke)" />
+          <line x1="304" y1="100" x2="328" y2="100" stroke="var(--amber)" stroke-width="2" stroke-dasharray="4 3" />
+          <text x="335" y="103" font-size="7.9" fill="var(--svg-ink)">Old: σ_min = 0.05, ±0.25m smear</text>
+          <line x1="304" y1="118" x2="328" y2="118" stroke="var(--teal)" stroke-width="3" />
+          <text x="335" y="121" font-size="7.9" font-weight="700" fill="var(--svg-ink)">New: σ_min = 0.02 + Dirac 0</text>
+
+          <!-- Measured Inset -->
+          <rect x="598" y="28" width="262" height="206" rx="6" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="614" y="50" font-size="9.4" font-weight="800" fill="var(--svg-ink)">Measured On-Time Accuracy</text>
+          <text x="614" y="64" font-size="7.7" fill="var(--svg-muted)">ontime_le05 CRPS (↓ better, n = 813,633)</text>
+
+          <!-- Zoom [0.815 .. 0.865], width 200px -->
+          <line x1="706" y1="78" x2="706" y2="210" stroke="var(--green)" stroke-width="1.4" stroke-dasharray="3 3" />
+          <text x="710" y="86" font-size="7.2" font-weight="700" fill="var(--green)">target ≤ 0.838</text>
+
+          <text x="614" y="104" font-size="7.6" fill="var(--svg-muted)">Ph0.5 ref (σ=0.05)</text>
+          <rect x="614" y="109" width="162" height="15" rx="3" fill="var(--svg-stroke)" />
+          <text x="782" y="120" font-size="7.8" font-weight="600" fill="var(--svg-muted)">0.85546</text>
+
+          <text x="614" y="138" font-size="7.6" fill="var(--svg-muted)">base_s005_w25</text>
+          <rect x="614" y="143" width="105" height="15" rx="3" fill="var(--amber)" opacity="0.82" />
+          <text x="724" y="154" font-size="7.8" fill="var(--svg-ink)">0.84122</text>
+
+          <text x="614" y="172" font-size="7.6" fill="var(--svg-muted)">s002_w05 (±0.05m)</text>
+          <rect x="614" y="177" width="93" height="15" rx="3" fill="var(--blue)" opacity="0.85" />
+          <text x="712" y="188" font-size="7.8" fill="var(--svg-ink)">0.83816</text>
+
+          <text x="614" y="206" font-size="7.6" font-weight="700" fill="var(--teal)">s002_w00_dirac ★</text>
+          <rect x="614" y="211" width="58" height="15" rx="3" fill="var(--teal)" />
+          <text x="678" y="222" font-size="8" font-weight="800" fill="var(--teal)">0.82957</text>
+
+          <text x="729" y="251" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">Overall CRPS: 2.64289 → 2.63428</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 3.</strong>
+          <strong>Respecting zero and bounding the tail.</strong> Fixing the smeared zero-delay floor turned a
+          subtle mathematical constraint into an immediate win on the 41.3% of stops that arrive right on time,
+          while the right-censoring wall kept extreme disruptions well-behaved across 1.97M test stops.
+        </figcaption>
+      </figure>
+
+      <!-- 2.3 Axial RoPE + Edge-GATv2 -->
+      <h3 id="choice-graph"><span class="num-chip">3</span> Following Real Rail Causality (Axial RoPE + Edge-GATv2)</h3>
+      <div class="query-card">
+        <div class="query-head">
+          <span class="query-title">Example Query #3: Turnaround &amp; Overtaking Knock-On</span>
+          <span class="pill pill-blue">Illustrative Walkthrough</span>
+        </div>
+        <p>
+          <strong>ICE 101</strong> arrives 18 minutes late into a terminus. Even though its timetable says
+          <em>“return trip ICE 102 leaves on time,”</em> both trips share the same physical trainset
+          (<em>Umlauf</em>) — so ICE 102 starts late too. Twenty minutes down the line, dispatchers hold a
+          regional <strong>RB</strong> inside a passing loop so the late ICE can overtake it.
+        </p>
+      </div>
+
+      <div class="prose">
+        <p>
+          A naive Transformer letting every train attend to every other train in Germany wastes almost all its
+          compute comparing a Munich commuter train to a ferry near Kiel. Instead, our backbone alternates
+          two clean passes that mirror real railway physics:
+        </p>
+        <ul>
+          <li><strong>Along-trip attention (Axial RoPE):</strong> a train talks smoothly to its own earlier
+            and later stops — understanding relative distance and recovery slack along its journey.</li>
+          <li><strong>Sparse graph message passing (Edge-GATv2):</strong> information jumps across
+            <em>real causal edges</em> — train turnarounds, shared hubs, overtaking conflicts, and nearby
+            corridors (plus the Stage&nbsp;3 live schema’s <code>edge_type=trip_next:1</code>) — so a late ICE can
+            warn the RB waiting in the siding.</li>
+        </ul>
+      </div>
+
+      <!-- FIGURE 4: Causal Graph Knock-On -->
+      <figure class="fig" id="fig-4">
+        <svg viewBox="0 0 880 220" role="img" aria-labelledby="fig4-title fig4-desc">
+          <title id="fig4-title">Real rail causality edges: along-trip spine, turnaround, overtaking, and shared hub</title>
+          <desc id="fig4-desc">Schematic showing ICE 101 arriving late, propagating delay through a turnaround edge to ICE 102, which then propagates via an overtaking edge to a regional RB held at a junction, plus a shared-hub connection arrow — contrasted against wasted flat all-to-all attention.</desc>
+          <defs>
+            <marker id="f4-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--blue)" />
+            </marker>
+            <marker id="f4-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--amber)" />
+            </marker>
+            <marker id="f4-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--teal)" />
+            </marker>
+          </defs>
+
+          <!-- Main Causal Graph Box -->
+          <rect x="18" y="16" width="604" height="186" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="36" y="38" font-size="9.5" font-weight="800" fill="var(--svg-ink)">Sparse Causal Message Passing (Only Edges Where Physics Connects Trains)</text>
+
+          <!-- Row 1: ICE 101 (late) -->
+          <text x="36" y="76" font-size="8.4" font-weight="700" fill="var(--blue)">ICE 101</text>
+          <circle cx="114" cy="72" r="8" fill="var(--blue)" />
+          <line x1="122" y1="72" x2="206" y2="72" stroke="var(--blue)" stroke-width="2.6" marker-end="url(#f4-blue)" />
+          <circle cx="216" cy="72" r="8" fill="var(--blue)" />
+          <line x1="224" y1="72" x2="308" y2="72" stroke="var(--blue)" stroke-width="2.6" marker-end="url(#f4-blue)" />
+          <circle cx="318" cy="72" r="9" fill="var(--crimson)" />
+          <text x="318" y="55" text-anchor="middle" font-size="7.6" font-weight="700" fill="var(--crimson)">+18m late</text>
+          <text x="216" y="92" text-anchor="middle" font-size="7.1" fill="var(--blue)">Axial RoPE (along trip)</text>
+
+          <!-- Turnaround curved edge (Umlauf) -->
+          <path d="M 327 72 C 378 72, 378 122, 329 122" fill="none" stroke="var(--amber)" stroke-width="2.5" stroke-dasharray="4 2" marker-end="url(#f4-amber)" />
+          <rect x="366" y="84" width="114" height="28" rx="5" fill="var(--amber-tint)" stroke="var(--amber-border)" />
+          <text x="423" y="97" text-anchor="middle" font-size="7.5" font-weight="800" fill="var(--amber)">Turnaround (Umlauf)</text>
+          <text x="423" y="107" text-anchor="middle" font-size="6.9" fill="var(--svg-muted)">same physical trainset</text>
+
+          <!-- Row 2: ICE 102 (return leg) -->
+          <text x="36" y="126" font-size="8.4" font-weight="700" fill="var(--teal)">ICE 102</text>
+          <circle cx="318" cy="122" r="9" fill="var(--amber)" />
+          <line x1="309" y1="122" x2="225" y2="122" stroke="var(--teal)" stroke-width="2.6" marker-end="url(#f4-teal)" />
+          <circle cx="216" cy="122" r="8" fill="var(--teal)" />
+          <line x1="207" y1="122" x2="123" y2="122" stroke="var(--teal)" stroke-width="2.6" marker-end="url(#f4-teal)" />
+          <circle cx="114" cy="122" r="8" fill="var(--teal)" />
+          <text x="271" y="114" text-anchor="middle" font-size="7.1" font-weight="700" fill="var(--amber)">starts +11m</text>
+
+          <!-- Overtaking edge to RB -->
+          <line x1="216" y1="130" x2="216" y2="158" stroke="var(--crimson)" stroke-width="2.2" stroke-dasharray="3 2" marker-end="url(#f4-amber)" />
+          <rect x="230" y="137" width="110" height="22" rx="4" fill="var(--crimson-tint)" stroke="var(--crimson-border)" />
+          <text x="285" y="151" text-anchor="middle" font-size="7.3" font-weight="700" fill="var(--crimson)">overtaking hold</text>
+
+          <!-- Shared hub edge to connecting train -->
+          <line x1="114" y1="130" x2="114" y2="158" stroke="var(--teal)" stroke-width="2.2" marker-end="url(#f4-teal)" />
+          <text x="77" y="148" text-anchor="middle" font-size="6.9" font-weight="700" fill="var(--teal)">shared hub</text>
+
+          <!-- Row 3: Regional RB -->
+          <text x="36" y="172" font-size="8.4" font-weight="700" fill="var(--slate)">RB 4412</text>
+          <circle cx="114" cy="168" r="7.5" fill="var(--slate)" />
+          <line x1="122" y1="168" x2="207" y2="168" stroke="var(--slate)" stroke-width="2.2" />
+          <circle cx="216" cy="168" r="7.5" fill="var(--amber)" />
+          <line x1="224" y1="168" x2="310" y2="168" stroke="var(--slate)" stroke-width="2.2" />
+          <circle cx="318" cy="168" r="7.5" fill="var(--slate)" />
+          <text x="415" y="171" font-size="7.6" fill="var(--svg-muted)">RB held in siding → downstream riders miss bus</text>
+
+          <!-- Side note: Why NOT flat attention -->
+          <rect x="640" y="16" width="222" height="186" rx="8" fill="var(--svg-box-muted)" stroke="var(--svg-stroke)" stroke-dasharray="4 3" />
+          <text x="658" y="38" font-size="9.2" font-weight="800" fill="var(--svg-muted)">Why Not Flat Attention?</text>
+          <!-- messy hairball -->
+          <g opacity="0.45" stroke="var(--crimson)" stroke-width="1">
+            <line x1="680" y1="74" x2="820" y2="112" />
+            <line x1="680" y1="74" x2="770" y2="140" />
+            <line x1="720" y1="112" x2="820" y2="74" />
+            <line x1="690" y1="140" x2="800" y2="74" />
+            <line x1="760" y1="74" x2="820" y2="140" />
+            <line x1="680" y1="112" x2="770" y2="74" />
+          </g>
+          <circle cx="680" cy="74" r="4" fill="var(--slate)" />
+          <circle cx="760" cy="74" r="4" fill="var(--slate)" />
+          <circle cx="820" cy="74" r="4" fill="var(--slate)" />
+          <circle cx="680" cy="112" r="4" fill="var(--slate)" />
+          <circle cx="720" cy="112" r="4" fill="var(--slate)" />
+          <circle cx="820" cy="112" r="4" fill="var(--slate)" />
+          <circle cx="690" cy="140" r="4" fill="var(--slate)" />
+          <circle cx="770" cy="140" r="4" fill="var(--slate)" />
+          <circle cx="820" cy="140" r="4" fill="var(--slate)" />
+          <text x="751" y="166" text-anchor="middle" font-size="7.7" fill="var(--svg-muted)">N² pairs across unrelated regions</text>
+          <text x="751" y="180" text-anchor="middle" font-size="7.7" font-weight="700" fill="var(--crimson)">Slow · noisy · harder to generalize</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 4.</strong>
+          <strong>Factorized rail message passing.</strong> Rather than connecting every train to every other train
+          (right), information flows strictly along physical causality: forward along a trip (Axial RoPE) and
+          across turnaround, overtaking, and shared-hub edges (Edge-GATv2).
+        </figcaption>
+      </figure>
+
+      <!-- 2.4 Student-t Factor Head -->
+      <h3 id="choice-copula"><span class="num-chip">4</span> Why Trains Fail Together (Student-<em>t</em> Factors vs. Coin Flips)</h3>
+      <div class="query-card">
+        <div class="query-head">
+          <span class="query-title">Example Query #4: Double-Leg Correlated Disruption</span>
+          <span class="pill pill-blue">Illustrative Walkthrough</span>
+        </div>
+        <p>
+          Suppose you need two legs across northern Germany during a winter squall. Even if each train alone has
+          an 85% chance of staying under 10 minutes late, <strong>a Gaussian copula assumes simultaneous
+          extreme failures are vanishingly rare</strong>. On a real railway, one downed overhead wire hits
+          <em>both</em> trains at once.
+        </p>
+      </div>
+
+      <div class="prose">
+        <p>
+          For every stop, the model predicts a small 16-dimensional <strong>shared shock signature
+          (<code>L_k</code>)</strong> alongside a learned heaviness knob (<code>ν</code>, the degrees of freedom
+          of a <strong>Student-<em>t</em> copula</strong>: <code>ν = 9.274</code> on <code>s3_l4_live_only_v1</code>
+          and <code>ν = 10.631</code> on <code>s3_l3_live_only_v1</code>). Two trains that share a corridor,
+          power grid, or hub receive similar signatures — so when our Monte Carlo journey simulator rolls the dice,
+          bad weather hits them <em>together</em> instead of politely taking turns.
+        </p>
+      </div>
+
+      <!-- FIGURE 5: Gaussian vs Student-t Tail Dependence -->
+      <figure class="fig" id="fig-5">
+        <svg viewBox="0 0 880 236" role="img" aria-labelledby="fig5-title fig5-desc">
+          <title id="fig5-title">Gaussian copula vs Student-t factor copula tail dependence</title>
+          <desc id="fig5-desc">Side-by-side conceptual scatter/contour plots showing Leg 1 stress versus Leg 2 stress: Gaussian copula stays elliptical with empty extreme corners, whereas Student-t factor copula flares strongly into the upper-right simultaneous meltdown corner.</desc>
+
+          <!-- Panel A: Gaussian -->
+          <rect x="28" y="20" width="388" height="196" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="48" y="42" font-size="9.6" font-weight="800" fill="var(--svg-muted)">Gaussian Copula (Tail Independence)</text>
+          <line x1="68" y1="184" x2="386" y2="184" stroke="var(--svg-stroke)" />
+          <line x1="68" y1="54" x2="68" y2="184" stroke="var(--svg-stroke)" />
+          <!-- Elliptical contours -->
+          <ellipse cx="222" cy="119" rx="108" ry="44" transform="rotate(-26 222 119)" fill="var(--slate)" fill-opacity="0.08" stroke="var(--slate)" stroke-dasharray="3 2" />
+          <ellipse cx="222" cy="119" rx="68" ry="26" transform="rotate(-26 222 119)" fill="var(--slate)" fill-opacity="0.14" stroke="var(--slate)" />
+          <ellipse cx="222" cy="119" rx="34" ry="12" transform="rotate(-26 222 119)" fill="var(--slate)" fill-opacity="0.22" />
+          <!-- Empty extreme corner box -->
+          <rect x="308" y="56" width="76" height="44" rx="5" fill="var(--svg-box-muted)" stroke="var(--crimson)" stroke-dasharray="3 2" />
+          <text x="346" y="75" text-anchor="middle" font-size="7.1" font-weight="700" fill="var(--crimson)">joint meltdown</text>
+          <text x="346" y="88" text-anchor="middle" font-size="7.1" fill="var(--svg-muted)">almost 0 mass</text>
+
+          <text x="227" y="203" text-anchor="middle" font-size="8" fill="var(--svg-muted)">Train A delay shock →</text>
+          <text x="52" y="119" text-anchor="middle" font-size="8" fill="var(--svg-muted)" transform="rotate(-90 52 119)">Train B shock →</text>
+
+          <!-- Panel B: Student-t -->
+          <rect x="464" y="20" width="388" height="196" rx="8" fill="var(--teal-tint)" stroke="var(--teal)" stroke-width="1.4" />
+          <text x="484" y="42" font-size="9.6" font-weight="800" fill="var(--teal)">Student-t Factor Copula (Our Choice)</text>
+          <line x1="504" y1="184" x2="822" y2="184" stroke="var(--teal-border)" />
+          <line x1="504" y1="54" x2="504" y2="184" stroke="var(--teal-border)" />
+          <!-- Flared diamond/star heavy-tail contours -->
+          <path d="M 556 164 Q 638 112 662 119 Q 704 106 798 62 Q 748 118 686 130 Q 624 148 556 164 Z"
+                fill="var(--teal)" fill-opacity="0.16" stroke="var(--teal)" stroke-dasharray="3 2" />
+          <ellipse cx="658" cy="119" rx="64" ry="23" transform="rotate(-26 658 119)" fill="var(--teal)" fill-opacity="0.18" stroke="var(--teal)" />
+          <!-- Joint extreme dots in upper-right corner -->
+          <rect x="744" y="56" width="76" height="44" rx="5" fill="var(--crimson-tint)" stroke="var(--crimson)" />
+          <circle cx="760" cy="84" r="3" fill="var(--crimson)" />
+          <circle cx="776" cy="76" r="3.4" fill="var(--crimson)" />
+          <circle cx="792" cy="70" r="3.2" fill="var(--crimson)" />
+          <circle cx="786" cy="82" r="2.8" fill="var(--crimson)" />
+          <circle cx="806" cy="64" r="3.6" fill="var(--crimson)" />
+          <circle cx="768" cy="71" r="2.5" fill="var(--crimson)" />
+          <text x="782" y="96" text-anchor="middle" font-size="6.9" font-weight="700" fill="var(--crimson)">both fail together!</text>
+          <!-- Symmetric lower-left flare dots -->
+          <circle cx="566" cy="158" r="2.5" fill="var(--teal)" />
+          <circle cx="552" cy="166" r="2.5" fill="var(--teal)" />
+          <circle cx="580" cy="152" r="2.2" fill="var(--teal)" />
+
+          <text x="663" y="203" text-anchor="middle" font-size="8" fill="var(--svg-muted)">Train A delay shock →</text>
+          <text x="488" y="119" text-anchor="middle" font-size="8" fill="var(--svg-muted)" transform="rotate(-90 488 119)">Train B shock →</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 5.</strong>
+          <strong>Why heavy tails change real route rankings.</strong> Gaussian correlation vanishes in extreme
+          events (left). A low-rank Student-<em>t</em> factor model (right) preserves tail dependence — so during
+          regional storms the router properly warns you that two “good” trains on the same corridor share the
+          same cliff risk.
+        </figcaption>
+      </figure>
+
+      <!-- 2.5 Dual-mode Cancellation -->
+      <h3 id="choice-cancel"><span class="num-chip">5</span> When Live Feeds Go Quiet (Dual-Mode Cancel Gate · Zero LightGBM)</h3>
+      <div class="query-card">
+        <div class="query-head">
+          <span class="query-title">Example Query #5: Morning Rush When the Live Cancel Flag Drops to Zero</span>
+          <span class="pill pill-amber">Real Failure Mode</span>
+        </div>
+        <p>
+          In real operations, feeds rarely crash with a loud red siren. Far more often they stay online while
+          quietly sending <strong>zero cancellations</strong> (<code>pb_canceled_trips = 0</code>). A model
+          trained mostly on healthy data reads that eerie silence as <em>“great news, every train will run!”</em>
+        </p>
+      </div>
+
+      <div class="prose">
+        <p>
+          We solved this by splitting cancellation into <strong>two separate voices</strong>: an
+          <em>intrinsic prior</em> (how often this train cancels given route, season, and weather) plus a
+          <em>gated live-feed voice</em>. When the feed is alive and fresh, the gate swings open; when live
+          cancellation flags go silent or stale, the gate throttles down and the intrinsic voice holds the line.
+          Crucially, simply dropping feeds during training without this gate inflated false alarms on healthy
+          days by <strong>+22% (<code>1.2218×</code>)</strong>; adding the gate restored calibration to
+          <strong><code>0.9899×</code></strong> while boosting outage AUC by <strong>+0.0384</strong>.
+        </p>
+        <p>
+          In our <strong>Stage&nbsp;3 live-only from-scratch retrain</strong> (2024–2025, <code>prior_mode="none"</code>,
+          no tree teacher), pure neural cancellation cleared Gate&nbsp;G3 outright (<strong><code>fallback = false</code></strong>)
+          on both architectures — reaching <strong><code>0.904183</code></strong> overall AUC
+          (<code>obs_up = 0.99821</code>, <code>pb0 = 0.81021</code>) on <code>s3_l4_live_only_v1</code> and
+          <strong><code>0.904150</code></strong> (<code>obs_up = 0.99854</code>, <code>pb0 = 0.81016</code>) on
+          <code>s3_l3_live_only_v1</code>. Runtime serving retains only an hourly CRC32C WAL cancel logit
+          calibrator — <strong>zero LightGBM dependency</strong>.
+        </p>
+      </div>
+
+      <!-- FIGURE 6: Dual-mode Cancel Gate -->
+      <figure class="fig" id="fig-6">
+        <svg viewBox="0 0 880 232" role="img" aria-labelledby="fig6-title fig6-desc">
+          <title id="fig6-title">Dual-mode cancellation gate and Stage 3 pure-neural Gate G3 pass</title>
+          <desc id="fig6-desc">Visual contrast of healthy live feed opening the gate (0.9899x calibration) versus silent feed throttling the gate (+0.0384 outage AUC), plus exact Stage 3 pure-neural Cancel AUC across pb0 (0.81021), overall (0.904183), and obs_up (0.99854) with Gate G3 fallback false.</desc>
+
+          <!-- Healthy -->
+          <rect x="18" y="18" width="276" height="196" rx="8" fill="var(--teal-tint)" stroke="var(--teal-border)" stroke-width="1.3" />
+          <text x="34" y="40" font-size="9.1" font-weight="800" fill="var(--teal)">HEALTHY FEED (obs_up = 1)</text>
+          <rect x="36" y="58" width="110" height="42" rx="6" fill="var(--svg-box)" stroke="var(--blue)" />
+          <text x="91" y="76" text-anchor="middle" font-size="8.4" font-weight="700" fill="var(--blue)">Intrinsic Risk</text>
+          <text x="91" y="89" text-anchor="middle" font-size="7.2" fill="var(--svg-muted)">route · weather · history</text>
+          <rect x="166" y="58" width="110" height="42" rx="6" fill="var(--svg-box)" stroke="var(--teal)" />
+          <text x="221" y="76" text-anchor="middle" font-size="8.4" font-weight="700" fill="var(--teal)">Live Feed Voice</text>
+          <text x="221" y="89" text-anchor="middle" font-size="7.2" fill="var(--svg-muted)">fresh cancel alerts</text>
+          <rect x="166" y="114" width="110" height="30" rx="15" fill="var(--teal)" />
+          <text x="221" y="133" text-anchor="middle" font-size="7.9" font-weight="700" fill="#ffffff">Gate OPEN (0.50–0.98)</text>
+          <rect x="36" y="160" width="240" height="36" rx="6" fill="var(--svg-box)" stroke="var(--teal-border)" />
+          <text x="156" y="176" text-anchor="middle" font-size="8.2" font-weight="700" fill="var(--teal)">0.9899× calibrated (no bloat)</text>
+          <text x="156" y="189" text-anchor="middle" font-size="7.2" fill="var(--svg-muted)">vs. 1.2218× without dual gate</text>
+
+          <!-- Silent Outage -->
+          <rect x="310" y="18" width="276" height="196" rx="8" fill="var(--amber-tint)" stroke="var(--amber-border)" stroke-width="1.3" />
+          <text x="326" y="40" font-size="9.1" font-weight="800" fill="var(--amber)">FEED BLIND SPOT (pb_cancel = 0)</text>
+          <rect x="328" y="58" width="110" height="42" rx="6" fill="var(--svg-box)" stroke="var(--blue)" stroke-width="1.6" />
+          <text x="383" y="76" text-anchor="middle" font-size="8.4" font-weight="700" fill="var(--blue)">Intrinsic Risk</text>
+          <text x="383" y="89" text-anchor="middle" font-size="7.2" fill="var(--svg-muted)">always active &amp; honest</text>
+          <rect x="458" y="58" width="110" height="42" rx="6" fill="var(--svg-box-muted)" stroke="var(--crimson)" stroke-dasharray="4 3" />
+          <text x="513" y="76" text-anchor="middle" font-size="8.4" font-weight="700" fill="var(--crimson)">Feed Silent</text>
+          <text x="513" y="89" text-anchor="middle" font-size="7.2" fill="var(--svg-muted)">alerts dropped / stale</text>
+          <rect x="458" y="114" width="110" height="30" rx="15" fill="var(--amber)" />
+          <text x="513" y="133" text-anchor="middle" font-size="7.9" font-weight="700" fill="#ffffff">Gate THROTTLED</text>
+          <rect x="328" y="160" width="240" height="36" rx="6" fill="var(--svg-box)" stroke="var(--amber-border)" />
+          <text x="448" y="176" text-anchor="middle" font-size="8.2" font-weight="700" fill="var(--green)">+0.0384 outage AUC</text>
+          <text x="448" y="189" text-anchor="middle" font-size="7.2" fill="var(--svg-muted)">0.7537 → 0.7921 when flags drop</text>
+
+          <!-- Stage 3 Gate G3 Pass -->
+          <rect x="602" y="18" width="260" height="196" rx="8" fill="var(--svg-box)" stroke="#0f3d6e" stroke-width="1.4" />
+          <text x="618" y="40" font-size="9.1" font-weight="800" fill="var(--navy)">STAGE 3 PURE NEURAL (GATE G3)</text>
+          <text x="618" y="56" font-size="7.3" fill="var(--svg-muted)">Test Cancel AUC (zoom 0.75–1.00) · prior_mode=none</text>
+
+          <!-- domain [0.75 .. 1.00], width 176px (x=618..794) -->
+          <text x="618" y="79" font-size="7.4" fill="var(--svg-muted)">pb0 (silent feed · L4 / L3: .81016)</text>
+          <rect x="618" y="83" width="42.4" height="11" rx="2" fill="var(--amber)" opacity="0.85" />
+          <text x="666" y="92" font-size="7.4" font-weight="700" fill="var(--amber)">0.81021</text>
+
+          <text x="618" y="108" font-size="7.4" fill="var(--svg-muted)">Overall test (L4 / L3: .904150)</text>
+          <rect x="618" y="112" width="108.5" height="11" rx="2" fill="var(--blue)" />
+          <text x="732" y="121" font-size="7.4" font-weight="700" fill="var(--blue)">0.904183</text>
+
+          <text x="618" y="137" font-size="7.4" font-weight="700" fill="var(--teal)">obs_up (L3 / L4: .99821)</text>
+          <rect x="618" y="141" width="175" height="11" rx="2" fill="var(--teal)" />
+          <text x="798" y="150" font-size="7.5" font-weight="800" fill="var(--teal)">0.99854</text>
+
+          <rect x="618" y="164" width="228" height="34" rx="6" fill="var(--green-tint)" stroke="var(--green-border)" />
+          <text x="732" y="185" text-anchor="middle" font-size="7.9" font-weight="800" fill="var(--green)">✓ Zero LightGBM · Gate G3 fallback = false</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 6.</strong>
+          <strong>Resilient during outages, pure neural in Stage&nbsp;3.</strong> Left &amp; center: separating intrinsic
+          risk from live evidence protects against silent feeds without bloating false alarms. Right: Stage&nbsp;3
+          from-scratch training cleared Gate&nbsp;G3 with <code>fallback = false</code> and zero boosted-tree
+          dependency across both <code>s3_l4_live_only_v1</code> and <code>s3_l3_live_only_v1</code>.
+        </figcaption>
+      </figure>
+
+      <!-- 2.6 Zero-shot + FiLM -->
+      <h3 id="choice-film"><span class="num-chip">6</span> Crossing Borders Without Memorizing Stations (Zero-Shot + FiLM)</h3>
+      <div class="query-card">
+        <div class="query-head">
+          <span class="query-title">Example Query #6: First Day Running in Switzerland (SBB) or Austria (ÖBB)</span>
+          <span class="pill pill-blue">Illustrative Walkthrough</span>
+        </div>
+        <p>
+          Suppose we drop our model onto Swiss railways on Day 1 without retraining on a single Swiss station ID.
+          SBB runs a tightly choreographed clock-face schedule with far narrower delay variance than German
+          long-distance ICEs — and some feeds round seconds downward while others report exact timestamps.
+        </p>
+      </div>
+
+      <div class="prose">
+        <p>
+          Hardcoding station names or agency IDs traps a model in Germany. Instead, our inputs describe every
+          stop through <strong>universal structural traits</strong> (average speed, stop spacing, corridor
+          density, dwell buffer, rounding indicator) paired with a canonical <strong>70-entry
+          <code>owner_vocab</code></strong> — which slashed live unknown-operator rate on official DELFI feeds
+          from <strong>78.5–80.1% down to 1.0–2.0%</strong> — plus a tiny <strong>per-feed FiLM adapter</strong>
+          (under 10,000 numbers, initialized to zero). Picture a shared grand piano with one tiny tone knob per
+          concert hall: <em>Swiss precision, Austrian alpine loops, Dutch density</em> each tweak scale and shift
+          lightly without overwriting Europe-wide rail physics.
+        </p>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION 3: STAGE 3 COMPACT (L3) VS FULL (L4)                 -->
+    <!-- ============================================================ -->
+    <section class="essay-sec" id="sec-size">
+      <div class="sec-eyebrow">Section 3 · Capacity &amp; Pareto Trade-Off (2024–2025)</div>
+      <h2>Two Years of Live-Only Data: <code>L3</code> (5.0 MB) vs. <code>L4</code> (13.5 MB)</h2>
+
+      <div class="prose">
+        <p>
+          With two full years of history (<code>2024-01-01..2025-12-31</code>, <strong>20,020,300</strong>
+          balanced training rows, <strong>5,009,674</strong> val, <strong>5,493,200</strong> test) trained
+          from scratch on the exact live serving schema (<code>prior_mode="none"</code>), both parallel
+          Stage&nbsp;3 arms converged cleanly in <strong>41.8&nbsp;minutes</strong> on one RTX PRO 6000 Blackwell:
+        </p>
+        <ul>
+          <li><strong><code>s3_l4_live_only_v1</code> (3,410,898 params, 13.5&nbsp;MB <code>.rtrm</code>&nbsp;v2)</strong>
+            wins overall Test CRPS (<strong><code>1.87931</code></strong> vs. <code>1.88176</code>),
+            <code>Brier(&gt;15m)</code> (<strong><code>0.028526</code></strong> vs. <code>0.028540</code>),
+            overall Cancel AUC (<strong><code>0.904183</code></strong> vs. <code>0.904150</code>), and
+            Transfer AUC (<strong><code>0.925824</code></strong> vs. <code>0.924670</code>).</li>
+          <li><strong><code>s3_l3_live_only_v1</code> (1,258,642 params, 5.0&nbsp;MB <code>.rtrm</code>&nbsp;v2)</strong>
+            is <strong>2.7× smaller</strong> and edges out <code>L4</code> on long-distance FV CRPS
+            (<strong><code>3.59781</code></strong> vs. <code>3.60744</code>), <code>q90</code> coverage
+            (<strong><code>0.92058</code></strong> vs. <code>0.92275</code>), Cancel Brier
+            (<strong><code>0.013303</code></strong> vs. <code>0.013309</code>), <code>obs_up</code> AUC
+            (<strong><code>0.99854</code></strong> vs. <code>0.99821</code>), Transfer Brier
+            (<strong><code>0.052176</code></strong> vs. <code>0.052276</code>), and ORT parity
+            (<strong><code>6.20e-06</code></strong> vs. <code>7.63e-06</code>).</li>
+          <li><strong>Both pass Gate&nbsp;G3 with zero fallback</strong> (<code>fallback = false</code>) and
+            zero LightGBM dependency — giving us a crisp Pareto frontier between <code>L4</code> headline
+            accuracy and <code>L3</code> compact CPU latency.</li>
+        </ul>
+      </div>
+
+      <!-- FIGURE 7: Stage 3 L4 vs L3 Test Split -->
+      <figure class="fig" id="fig-7">
+        <svg viewBox="0 0 880 246" role="img" aria-labelledby="fig7-title fig7-desc">
+          <title id="fig7-title">Stage 3 live-only retrain: s3_l4_live_only_v1 vs s3_l3_live_only_v1 on 5.49M test stops</title>
+          <desc id="fig7-desc">Three-panel comparison of s3_l4_live_only_v1 (13.5 MB) and s3_l3_live_only_v1 (5.0 MB) on exact test metrics: CRPS (overall 1.87931 vs 1.88176, FV 3.60744 vs 3.59781), Discrimination AUC (Cancel 0.904183 vs 0.904150, Transfer 0.925824 vs 0.924670), and Brier calibration (Brier gt15 0.028526 vs 0.028540, Cancel 0.013309 vs 0.013303, Transfer 0.052276 vs 0.052176).</desc>
+
+          <!-- Panel 1: CRPS [0..4.0], bar max 145px -->
+          <rect x="16" y="16" width="276" height="162" rx="7" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="30" y="38" font-size="9.2" font-weight="800" fill="var(--svg-ink)">Delay CRPS (min, ↓ better)</text>
+          <text x="30" y="51" font-size="7.2" fill="var(--svg-muted)">5,493,200 test stops · full axis 0–4.0m</text>
+
+          <text x="30" y="75" font-size="7.4" font-weight="700" fill="var(--svg-ink)">Overall Test CRPS</text>
+          <text x="64" y="92" text-anchor="end" font-size="7.2" fill="var(--blue)">L4</text>
+          <rect x="70" y="83" width="68.1" height="11" rx="2" fill="var(--blue)" />
+          <text x="143" y="92" font-size="7.2" font-weight="700" fill="var(--blue)">1.87931</text>
+          <text x="64" y="106" text-anchor="end" font-size="7.2" fill="var(--teal)">L3</text>
+          <rect x="70" y="97" width="68.2" height="11" rx="2" fill="var(--teal)" />
+          <text x="143" y="106" font-size="7.2" fill="var(--teal)">1.88176</text>
+
+          <text x="30" y="129" font-size="7.4" font-weight="700" fill="var(--svg-ink)">Long-Distance (FV) CRPS</text>
+          <text x="64" y="146" text-anchor="end" font-size="7.2" fill="var(--blue)">L4</text>
+          <rect x="70" y="137" width="130.8" height="11" rx="2" fill="var(--blue)" />
+          <text x="206" y="146" font-size="7.2" fill="var(--blue)">3.60744</text>
+          <text x="64" y="160" text-anchor="end" font-size="7.2" fill="var(--teal)">L3</text>
+          <rect x="70" y="151" width="130.4" height="11" rx="2" fill="var(--teal)" />
+          <text x="206" y="160" font-size="7.2" font-weight="700" fill="var(--teal)">3.59781</text>
+
+          <!-- Panel 2: AUC [0.75..1.00], bar max 130px -->
+          <rect x="304" y="16" width="276" height="162" rx="7" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="318" y="38" font-size="9.2" font-weight="800" fill="var(--svg-ink)">Discrimination AUC (↑ better)</text>
+          <text x="318" y="51" font-size="7.2" fill="var(--svg-muted)">zoom 0.75–1.00 · 400k transfers_test</text>
+
+          <text x="318" y="75" font-size="7.4" font-weight="700" fill="var(--svg-ink)">Cancel AUC (overall)</text>
+          <text x="352" y="92" text-anchor="end" font-size="7.2" fill="var(--blue)">L4</text>
+          <rect x="358" y="83" width="80.2" height="11" rx="2" fill="var(--blue)" />
+          <text x="443" y="92" font-size="7.2" font-weight="700" fill="var(--blue)">0.904183</text>
+          <text x="352" y="106" text-anchor="end" font-size="7.2" fill="var(--teal)">L3</text>
+          <rect x="358" y="97" width="80.2" height="11" rx="2" fill="var(--teal)" />
+          <text x="443" y="106" font-size="7.2" fill="var(--teal)">0.904150</text>
+
+          <text x="318" y="129" font-size="7.4" font-weight="700" fill="var(--svg-ink)">Transfer AUC (scheduled_only)</text>
+          <text x="352" y="146" text-anchor="end" font-size="7.2" fill="var(--blue)">L4</text>
+          <rect x="358" y="137" width="91.4" height="11" rx="2" fill="var(--blue)" />
+          <text x="454" y="146" font-size="7.2" font-weight="700" fill="var(--blue)">0.925824</text>
+          <text x="352" y="160" text-anchor="end" font-size="7.2" fill="var(--teal)">L3</text>
+          <rect x="358" y="151" width="90.8" height="11" rx="2" fill="var(--teal)" />
+          <text x="454" y="160" font-size="7.2" fill="var(--teal)">0.924670</text>
+
+          <!-- Panel 3: Brier [0..0.06], bar max 130px -->
+          <rect x="592" y="16" width="272" height="162" rx="7" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="606" y="38" font-size="9.2" font-weight="800" fill="var(--svg-ink)">Brier Calibration (↓ better)</text>
+          <text x="606" y="51" font-size="7.2" fill="var(--svg-muted)">full axis 0–0.06 · lower is better</text>
+
+          <text x="668" y="75" text-anchor="end" font-size="7.1" fill="var(--svg-muted)">&gt;15m L4/L3</text>
+          <rect x="674" y="66" width="61.8" height="7" rx="1.5" fill="var(--blue)" />
+          <rect x="674" y="74" width="61.8" height="7" rx="1.5" fill="var(--teal)" />
+          <text x="741" y="76" font-size="6.9" fill="var(--svg-ink)">.028526 / .028540</text>
+
+          <text x="668" y="109" text-anchor="end" font-size="7.1" fill="var(--svg-muted)">Cancel L4/L3</text>
+          <rect x="674" y="100" width="28.8" height="7" rx="1.5" fill="var(--blue)" />
+          <rect x="674" y="108" width="28.8" height="7" rx="1.5" fill="var(--teal)" />
+          <text x="708" y="110" font-size="6.9" fill="var(--svg-ink)">.013309 / .013303</text>
+
+          <text x="668" y="143" text-anchor="end" font-size="7.1" fill="var(--svg-muted)">Transfer L4/L3</text>
+          <rect x="674" y="134" width="113.3" height="7" rx="1.5" fill="var(--blue)" />
+          <rect x="674" y="142" width="113.0" height="7" rx="1.5" fill="var(--teal)" />
+          <text x="792" y="144" font-size="6.9" fill="var(--svg-ink)">.052276 / .052176</text>
+
+          <!-- Bottom Footprint Strip -->
+          <rect x="16" y="190" width="848" height="42" rx="7" fill="var(--surface)" stroke="var(--rule-soft)" />
+          <text x="34" y="209" font-size="8.1" font-weight="800" fill="var(--navy)">SIZE, PARITY &amp; TAILS:</text>
+          <text x="172" y="209" font-size="8.0" fill="var(--blue)" font-weight="700">L4: 3,410,898 params · 13.5 MB · ν = 9.274 · ORT 7.63e-06</text>
+          <text x="536" y="209" font-size="8.0" fill="var(--teal)" font-weight="700">L3: 1,258,642 params · 5.0 MB · ν = 10.631 · ORT 6.20e-06</text>
+          <text x="34" y="223" font-size="7.2" fill="var(--svg-muted)">Both arms trained in parallel (41.8 min on RTX PRO 6000 Blackwell 96GB) · Gate G3 fallback = false · zero LightGBM dependency</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 7.</strong>
+          <strong>Stage&nbsp;3 live-only Pareto frontier (2024–2025).</strong> With two full years of balanced data,
+          <code>s3_l4_live_only_v1</code> and <code>s3_l3_live_only_v1</code> sit within 0.0025&nbsp;min CRPS of
+          each other — letting us run <code>L4</code> as the primary shadow challenger while keeping <code>L3</code>
+          at 5.0&nbsp;MB for tight CPU/memory envelopes.
+        </figcaption>
+      </figure>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION 4: ROUTING INTUITION (EXAMPLE QUERY #7)              -->
+    <!-- ============================================================ -->
+    <section class="essay-sec" id="sec-routing">
+      <div class="sec-eyebrow">Section 4 · Decision-Making Intuition</div>
+      <h2>Finding Paths vs. Judging Risk (Why Fallback Options Flip the Winner)</h2>
+
+      <div class="prose">
+        <p>
+          Even a perfect delay model fails if the router behaves like a stubborn optimist. A classic
+          shortest-path router picks <em>one</em> itinerary and prays it holds. A resilient router thinks like an
+          experienced traveler: <strong><em>“If I miss this connection, how good is the next train waiting on
+          the platform?”</em></strong>
+        </p>
+        <p>
+          That is why our architecture keeps two jobs strictly separate: our pure safe-Rust timetable engine
+          (<code>rtr-timetable</code> / <code>rtr-routing</code>, differentially verified offline against
+          <code>nigiri</code>) rapidly enumerates valid connections and backups across standard GTFS feeds,
+          while our stochastic dynamic program (<strong>MEAT</strong> — minimum expected arrival time with
+          fallback policies) prices every decision tree using the model’s joint delay curves.
+        </p>
+      </div>
+
+      <div class="query-card">
+        <div class="query-head">
+          <span class="query-title">Example Query #7: Fragile 4-Min ICE–ICE vs. Resilient 12-Min + Frequent Backup</span>
+          <span class="pill pill-blue">Illustrative Walkthrough</span>
+        </div>
+        <p>
+          <strong>Option A (Timetable winner):</strong> scheduled arrival <strong>19:00</strong>, razor-thin
+          <strong>4-minute ICE→ICE transfer</strong> — and if you miss it, the next train leaves
+          <strong>60 minutes later</strong> (20:00).<br />
+          <strong>Option B (Resilient winner):</strong> scheduled arrival <strong>19:08</strong> (+8 min slower
+          on paper), comfortable <strong>12-minute transfer</strong> — and even if something goes wrong, a
+          frequent regional backup departs just <strong>15 minutes later</strong> (19:23).
+        </p>
+      </div>
+
+      <!-- FIGURE 8: Fragile vs Resilient Option Arrival Distributions -->
+      <figure class="fig" id="fig-8">
+        <svg viewBox="0 0 880 250" role="img" aria-labelledby="fig8-title fig8-desc">
+          <title id="fig8-title">Example Query 7: Bimodal gamble vs resilient arrival distribution</title>
+          <desc id="fig8-desc">Arrival time distribution comparison between Option A (fragile 4-minute transfer with 60-minute missed-connection cliff, illustrative expected arrival ~19:25, p90 20:04) and Option B (12-minute transfer with 15-minute backup, illustrative expected arrival ~19:13, p90 19:26).</desc>
+
+          <!-- Option A -->
+          <rect x="20" y="20" width="412" height="210" rx="8" fill="var(--crimson-tint)" stroke="var(--crimson-border)" stroke-width="1.3" />
+          <text x="38" y="42" font-size="9.5" font-weight="800" fill="var(--crimson)">OPTION A · FRAGILE 4-MIN TRANSFER (TIMETABLE PICK)</text>
+          <line x1="48" y1="168" x2="404" y2="168" stroke="var(--svg-stroke)" />
+
+          <!-- Peak 1: Catch it (19:00) -->
+          <path d="M 60 168 C 72 162, 82 78, 102 82 C 122 86, 134 156, 152 168 Z" fill="var(--slate)" fill-opacity="0.32" stroke="var(--slate)" stroke-width="1.6" />
+          <text x="102" y="72" text-anchor="middle" font-size="7.6" font-weight="700" fill="var(--svg-ink)">~62% make it</text>
+
+          <!-- Gap -->
+          <text x="198" y="138" text-anchor="middle" font-size="7.4" font-style="italic" fill="var(--crimson)">60-min dead zone</text>
+          <line x1="156" y1="145" x2="250" y2="145" stroke="var(--crimson)" stroke-width="1.2" stroke-dasharray="3 2" />
+
+          <!-- Peak 2: Missed cliff (20:00) -->
+          <path d="M 254 168 C 266 164, 276 112, 298 114 C 324 116, 352 158, 388 168 Z" fill="var(--crimson)" fill-opacity="0.28" stroke="var(--crimson)" stroke-width="1.8" />
+          <text x="304" y="104" text-anchor="middle" font-size="7.6" font-weight="700" fill="var(--crimson)">~38% hit 1-hr cliff</text>
+
+          <!-- X ticks -->
+          <text x="102" y="183" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">19:00</text>
+          <text x="202" y="183" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">19:30</text>
+          <text x="302" y="183" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">20:00</text>
+          <text x="380" y="183" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">20:20</text>
+
+          <rect x="38" y="194" width="376" height="24" rx="5" fill="var(--svg-box)" stroke="var(--crimson-border)" />
+          <text x="226" y="210" text-anchor="middle" font-size="8.0" font-weight="700" fill="var(--crimson)">Illustrative E[arrival] ≈ 19:25 · Worst 10% (p90) ≈ 20:04</text>
+
+          <!-- Option B -->
+          <rect x="448" y="20" width="412" height="210" rx="8" fill="var(--green-tint)" stroke="var(--green)" stroke-width="1.5" />
+          <text x="466" y="42" font-size="9.5" font-weight="800" fill="var(--green)">OPTION B · 12-MIN + BACKUP (RESILIENT WINNER ★)</text>
+          <line x1="476" y1="168" x2="832" y2="168" stroke="var(--svg-stroke)" />
+
+          <!-- Peak 1: Main catch (19:08) -->
+          <path d="M 510 168 C 522 158, 534 62, 558 64 C 580 66, 594 148, 610 168 Z" fill="var(--teal)" fill-opacity="0.34" stroke="var(--teal)" stroke-width="2" />
+          <text x="558" y="56" text-anchor="middle" font-size="7.6" font-weight="800" fill="var(--teal)">~88% make it</text>
+
+          <!-- Soft backup hump (19:23) -->
+          <path d="M 596 168 C 606 162, 616 138, 634 140 C 652 142, 672 162, 704 168 Z" fill="var(--green)" fill-opacity="0.28" stroke="var(--green)" stroke-width="1.6" />
+          <text x="646" y="131" text-anchor="middle" font-size="7.5" font-weight="700" fill="var(--green)">~12% catch +15m backup</text>
+
+          <!-- X ticks -->
+          <text x="530" y="183" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">19:00</text>
+          <text x="630" y="183" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">19:30</text>
+          <text x="730" y="183" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">20:00</text>
+          <text x="808" y="183" text-anchor="middle" font-size="7.6" fill="var(--svg-muted)">20:20</text>
+
+          <rect x="466" y="194" width="376" height="24" rx="5" fill="var(--svg-box)" stroke="var(--green-border)" />
+          <text x="654" y="210" text-anchor="middle" font-size="8.0" font-weight="800" fill="var(--green)">Illustrative E[arrival] ≈ 19:13 (−12m!) · p90 ≈ 19:26 (−38m!)</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 8.</strong>
+          <strong>Why the “slower” route wins in the real world.</strong> A timetable router only sees 19:00 vs. 19:08.
+          Once we score the full arrival distribution <em>including fallback trains</em>, Option&nbsp;B cuts
+          expected arrival by ~12 minutes and trims bad-day arrival (p90) by nearly 40 minutes.
+        </figcaption>
+      </figure>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION 5: EUROPE & FUTURE HORIZON                           -->
+    <!-- ============================================================ -->
+    <section class="essay-sec" id="sec-future">
+      <div class="sec-eyebrow">Section 5 · Looking Ahead</div>
+      <h2>How the Same Mental Model Scales Across Europe &amp; Urban Transit</h2>
+
+      <div class="prose">
+        <p>
+          Everything above was designed to travel cleanly beyond Germany without starting over. Because our
+          pure safe-Rust timetable engine parses standard GTFS/GTFS-RT feeds and our neural brain learns shared
+          physics behind tiny per-feed FiLM dials, expansion follows a calm, scientific order:
+        </p>
+      </div>
+
+      <div class="horizon-grid">
+        <div class="horizon-card blue">
+          <div class="hc-eyebrow">Near Term · Germany</div>
+          <h4>Champion Cutover</h4>
+          <p>The 2-year <code>2024–2025</code> Stage&nbsp;3 live-only retrain and shadow A/B are running cleanly.
+            Next step: promote <code>s3_l4_live_only_v1</code> to the champion slot with a fresh recalibrator
+            WAL (keeping <code>s3_l3_live_only_v1</code> as the 5.0&nbsp;MB compact option).</p>
+        </div>
+        <div class="horizon-card">
+          <div class="hc-eyebrow">Next · Pan-European Rail</div>
+          <h4>Honest Zero-Shot Testing</h4>
+          <p>Expand across open-feed neighbors (CH, AT, NL, NO, SE, DK, UK, plus FR/BE/PL/CZ verification) and
+            10 cross-border basins — holding out <strong>CH &amp; AT strictly zero-shot</strong> before tuning
+            tiny feed adapters.</p>
+        </div>
+        <div class="horizon-card slate">
+          <div class="hc-eyebrow">Later · Urban Multimodal</div>
+          <h4>Isolated Side-Workers</h4>
+          <p>Keep metros, trams, and buses <em>out</em> of the national rail graph. Lightweight city workers
+            exchange only summary beliefs (delay curve, cancel risk, vertical hub level) at stations so a
+            stalled bus feed never harms intercity rail.</p>
+        </div>
+      </div>
+
+      <div class="prose">
+        <p>
+          High-demand networks without open live feeds (Trenitalia, Renfe, FlixBus) stay explicitly deferred
+          until proper data agreements exist — no fragile scrapers, and no mixing restricted data into open
+          model weights.
+        </p>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION 6: STAGE 3 LIVE-ONLY RETRAIN RESULTS                 -->
+    <!-- ============================================================ -->
+    <section class="essay-sec" id="sec-results">
+      <div class="sec-eyebrow">Section 6 · Verified Stage 3 Evidence</div>
+      <h2>Stage 3 Live-Only From-Scratch Retrain (Nebius <code>eu-south1</code>)</h2>
+
+      <div class="caveat-box">
+        <strong>Strict live-schema alignment &amp; cloud cost discipline:</strong> Both arms were trained from
+        scratch with <code>prior_mode=none</code> (zero LightGBM dependency) on the exact live serving schema:
+        <code>78</code> numeric / <code>26</code> mask / <code>3</code> cat / <code>70</code> canonical
+        <code>owner_vocab</code> / <code>edge_type=trip_next:1</code> / <code>scheduled_only</code>
+        <code>pair_margin</code>. Total cloud spend: <strong><code>$3.77</code></strong> — cloud teardown
+        verified (<code>0</code> instances, <code>0</code> disks, <code>0</code> temp staging objects).
+      </div>
+
+      <div class="ref-grid">
+        <div class="ref-card">
+          <h4>Training Data (<code>2024-01-01..2025-12-31</code>)</h4>
+          <p style="margin:0;">
+            <strong><code>20,020,300</code></strong> balanced train rows · <strong><code>5,009,674</code></strong> val ·
+            <strong><code>5,493,200</code></strong> test · <strong><code>400,000</code></strong> <code>transfers_test</code> ·
+            <strong><code>347.4M</code></strong> causal EB stops.
+          </p>
+        </div>
+        <div class="ref-card">
+          <h4>Compute &amp; Spend Breakdown (Nebius <code>eu-south1</code>)</h4>
+          <p style="margin:0;">
+            Stage&nbsp;3A CPU (<code>cpu-d3</code> 32vcpu-128gb): <strong><code>$2.325</code></strong>.<br />
+            Stage&nbsp;3B GPU (<code>gpu-rtx6000-a</code> RTX PRO 6000 Blackwell 96GB):
+            <strong><code>$1.443</code></strong> (<code>41.8&nbsp;min</code>, parallel arms).<br />
+            Total: <strong><code>$3.77</code></strong> · teardown verified (<code>0/0/0</code>).
+          </p>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Stage 3 Arm (Exact Test Split)</th>
+              <th class="num">Params / Bundle</th>
+              <th class="num"><code>ν</code></th>
+              <th class="num">Test CRPS ↓</th>
+              <th class="num">FV CRPS ↓</th>
+              <th class="num">Brier(&gt;15m) ↓</th>
+              <th class="num">q90 cov</th>
+              <th class="num">ORT Parity</th>
+              <th class="num">G3 Fallback</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="hl">
+              <td><strong><code>s3_l4_live_only_v1</code></strong></td>
+              <td class="num">3,410,898 / 13.5 MB</td>
+              <td class="num">9.274</td>
+              <td class="num"><strong>1.87931</strong></td>
+              <td class="num">3.60744</td>
+              <td class="num"><strong>0.028526</strong></td>
+              <td class="num">0.92275</td>
+              <td class="num"><code>7.63e-06</code></td>
+              <td class="num"><code>false</code></td>
+            </tr>
+            <tr>
+              <td><strong><code>s3_l3_live_only_v1</code></strong></td>
+              <td class="num">1,258,642 / <strong>5.0 MB</strong></td>
+              <td class="num">10.631</td>
+              <td class="num">1.88176</td>
+              <td class="num"><strong>3.59781</strong></td>
+              <td class="num">0.028540</td>
+              <td class="num"><strong>0.92058</strong></td>
+              <td class="num"><strong><code>6.20e-06</code></strong></td>
+              <td class="num"><code>false</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Stage 3 Arm (Cancel &amp; Transfer Heads)</th>
+              <th class="num">Cancel Brier ↓</th>
+              <th class="num">Cancel AUC ↑</th>
+              <th class="num"><code>obs_up</code> AUC ↑</th>
+              <th class="num"><code>pb0</code> AUC ↑</th>
+              <th class="num">Transfer Brier ↓</th>
+              <th class="num">Transfer AUC ↑</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="hl">
+              <td><strong><code>s3_l4_live_only_v1</code></strong></td>
+              <td class="num">0.013309</td>
+              <td class="num"><strong>0.904183</strong></td>
+              <td class="num">0.99821</td>
+              <td class="num"><strong>0.81021</strong></td>
+              <td class="num">0.052276</td>
+              <td class="num"><strong>0.925824</strong></td>
+            </tr>
+            <tr>
+              <td><strong><code>s3_l3_live_only_v1</code></strong></td>
+              <td class="num"><strong>0.013303</strong></td>
+              <td class="num">0.904150</td>
+              <td class="num"><strong>0.99854</strong></td>
+              <td class="num">0.81016</td>
+              <td class="num"><strong>0.052176</strong></td>
+              <td class="num">0.924670</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION 7: LIVE SHADOW A/B ON OFFICIAL DELFI + MOBILITHEK    -->
+    <!-- ============================================================ -->
+    <section class="essay-sec" id="sec-live">
+      <div class="sec-eyebrow">Section 7 · Production Shadow Proof (Dec 22–23, 2026)</div>
+      <h2>Live Shadow A/B: Stage 2 Champion vs. Stage 3 Challenger</h2>
+
+      <div class="prose">
+        <p>
+          Both models ran side-by-side in-process on official <strong>DELFI-Timetable GTFS</strong> and live
+          <strong>Mobilithek DELFI-Realtime mTLS</strong> (<code>1-min</code> full feed) from the evening of
+          <code>2026-12-22</code> through the <code>2026-12-23</code> morning rush:
+          <strong><code>883</code> generations, <code>0</code> crashes</strong>. Aligning the live-only schema
+          and 70-entry canonical <code>owner_vocab</code> collapsed unknown operators and missing-feature
+          imputation immediately.
+        </p>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Live Window (DELFI + Mobilithek)</th>
+              <th class="num">Graph Scale</th>
+              <th class="num"><code>owner_unk_ratio</code></th>
+              <th class="num"><code>imputation_ratio</code></th>
+              <th class="num">Latency (S2 → S3)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="hl">
+              <td><strong>Evening</strong> (2026-12-22)</td>
+              <td class="num">66,226 nodes / 6,478 trips</td>
+              <td class="num"><strong>78.5% → 1.0%</strong> (~78× lower)</td>
+              <td class="num"><strong>71.9% → 29.2%</strong> (2.5× lower)</td>
+              <td class="num">6,906 ms → <strong>6,673 ms</strong></td>
+            </tr>
+            <tr class="hl">
+              <td><strong>Morning Rush</strong> (2026-12-23)</td>
+              <td class="num">220,029 nodes / 17,603 trips / 4,612 RT</td>
+              <td class="num"><strong>80.1% → 2.0%</strong> (~40× lower)</td>
+              <td class="num"><strong>71.9% → 28.9%</strong> (2.5× lower)</td>
+              <td class="num">—</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- FIGURE 8B (numbered Fig 9): Live Shadow A/B Feature Coverage -->
+      <figure class="fig" id="fig-9">
+        <svg viewBox="0 0 880 202" role="img" aria-labelledby="fig9-title fig9-desc">
+          <title id="fig9-title">Live shadow A/B: Stage 2 champion vs Stage 3 challenger feature health</title>
+          <desc id="fig9-desc">Horizontal bar comparison on official DELFI plus Mobilithek showing owner_unk_ratio dropping from 78.5% to 1.0% in evening (~78x lower) and 80.1% to 2.0% in morning rush (~40x lower), and imputation_ratio dropping from 71.9% to 29.2% evening and 28.9% morning rush (2.5x lower).</desc>
+
+          <!-- Left Panel: owner_unk_ratio (0..100%, width 220px) -->
+          <rect x="18" y="16" width="414" height="168" rx="7" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="36" y="38" font-size="9.4" font-weight="800" fill="var(--svg-ink)">Unknown Operator Rate (<tspan font-family="var(--font-mono)" font-size="8.7">owner_unk_ratio</tspan>, ↓)</text>
+          <text x="36" y="51" font-size="7.3" fill="var(--svg-muted)">Full axis 0–100% · canonical 70-entry owner_vocab</text>
+
+          <text x="36" y="79" font-size="7.6" font-weight="700" fill="var(--svg-ink)">Evening (66,226 nodes)</text>
+          <text x="64" y="95" text-anchor="end" font-size="7.1" fill="var(--amber)">S2</text>
+          <rect x="70" y="86" width="172.7" height="12" rx="2" fill="var(--amber)" opacity="0.82" />
+          <text x="248" y="95" font-size="7.3" fill="var(--amber)">78.5%</text>
+          <text x="64" y="110" text-anchor="end" font-size="7.1" font-weight="700" fill="var(--teal)">S3</text>
+          <rect x="70" y="101" width="2.2" height="12" rx="1" fill="var(--teal)" />
+          <text x="78" y="110" font-size="7.4" font-weight="800" fill="var(--teal)">1.0% (~78× lower)</text>
+
+          <text x="36" y="135" font-size="7.6" font-weight="700" fill="var(--svg-ink)">Morning Rush (220,029 nodes · 4,612 RT)</text>
+          <text x="64" y="151" text-anchor="end" font-size="7.1" fill="var(--amber)">S2</text>
+          <rect x="70" y="142" width="176.2" height="12" rx="2" fill="var(--amber)" opacity="0.82" />
+          <text x="252" y="151" font-size="7.3" fill="var(--amber)">80.1%</text>
+          <text x="64" y="166" text-anchor="end" font-size="7.1" font-weight="700" fill="var(--teal)">S3</text>
+          <rect x="70" y="157" width="4.4" height="12" rx="1" fill="var(--teal)" />
+          <text x="80" y="166" font-size="7.4" font-weight="800" fill="var(--teal)">2.0% (~40× lower)</text>
+
+          <!-- Right Panel: imputation_ratio (0..100%, width 220px) -->
+          <rect x="448" y="16" width="414" height="168" rx="7" fill="var(--svg-box)" stroke="var(--svg-stroke)" />
+          <text x="466" y="38" font-size="9.4" font-weight="800" fill="var(--svg-ink)">Missing-Feature Imputation (<tspan font-family="var(--font-mono)" font-size="8.7">imputation_ratio</tspan>, ↓)</text>
+          <text x="466" y="51" font-size="7.3" fill="var(--svg-muted)">Full axis 0–100% · exact live 78-num / 26-mask schema</text>
+
+          <text x="466" y="79" font-size="7.6" font-weight="700" fill="var(--svg-ink)">Evening (6,478 trips · 6,906 → 6,673 ms)</text>
+          <text x="494" y="95" text-anchor="end" font-size="7.1" fill="var(--amber)">S2</text>
+          <rect x="500" y="86" width="158.2" height="12" rx="2" fill="var(--amber)" opacity="0.82" />
+          <text x="664" y="95" font-size="7.3" fill="var(--amber)">71.9%</text>
+          <text x="494" y="110" text-anchor="end" font-size="7.1" font-weight="700" fill="var(--teal)">S3</text>
+          <rect x="500" y="101" width="64.2" height="12" rx="2" fill="var(--teal)" />
+          <text x="570" y="110" font-size="7.4" font-weight="800" fill="var(--teal)">29.2% (2.5× lower)</text>
+
+          <text x="466" y="135" font-size="7.6" font-weight="700" fill="var(--svg-ink)">Morning Rush (17,603 trips · 4,612 RT-matched)</text>
+          <text x="494" y="151" text-anchor="end" font-size="7.1" fill="var(--amber)">S2</text>
+          <rect x="500" y="142" width="158.2" height="12" rx="2" fill="var(--amber)" opacity="0.82" />
+          <text x="664" y="151" font-size="7.3" fill="var(--amber)">71.9%</text>
+          <text x="494" y="166" text-anchor="end" font-size="7.1" font-weight="700" fill="var(--teal)">S3</text>
+          <rect x="500" y="157" width="63.6" height="12" rx="2" fill="var(--teal)" />
+          <text x="570" y="166" font-size="7.4" font-weight="800" fill="var(--teal)">28.9% (2.5× lower)</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 9.</strong>
+          <strong>Dramatic live-schema health improvement across <code>883</code> generations (<code>0</code> crashes).</strong>
+          Snapshot from the Dec&nbsp;22–23 shadow A/B run: Amber = Stage&nbsp;2 champion (<code>s2_l4_can_only</code>);
+          Teal = Stage&nbsp;3 challenger (<code>s3_l4_live_only_v1</code>, recommended as champion with a fresh recalibrator WAL).
+        </figcaption>
+      </figure>
+
+      <div class="ref-grid">
+        <div class="ref-card">
+          <h4>Champion Overnight Live Settled Window</h4>
+          <p style="margin:0;">
+            <code>scored_n = 2,334</code> · <code>calib_sample_count = 9,826</code>:<br />
+            <strong><code>MAE = 2.11 min</code></strong> · <strong><code>Brier(&gt;15m) = 0.00928</code></strong> ·
+            <strong><code>Cancel Brier = 0.00983</code></strong> · <code>q90_cov = 0.855</code>.
+          </p>
+        </div>
+        <div class="ref-card">
+          <h4>Promotion Caveat (WAL Hygiene)</h4>
+          <p style="margin:0;">
+            The live accuracy tracker currently scores the <strong>champion slot only</strong>. Promoting
+            <code>s3_l4_live_only_v1</code> into the champion slot requires starting a <strong>fresh recalibrator
+            WAL</strong> so Stage&nbsp;2 bias offsets do not bleed into Stage&nbsp;3 logits.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION 8: PURE SAFE-RUST V2 ARCHITECTURE & WEB UI PROOF     -->
+    <!-- ============================================================ -->
+    <section class="essay-sec" id="sec-rust">
+      <div class="sec-eyebrow">Section 8 · Engineering Execution (Dec 23, 2026)</div>
+      <h2>Greenfield Pure Safe-Rust v2, Live DELFI Data &amp; Chrome 159 QA</h2>
+
+      <div class="prose">
+        <p>
+          The production stack is a single <strong>9-crate pure safe-Rust v2 workspace</strong>
+          (<code>rtr-core</code>, <code>rtr-timetable</code>, <code>rtr-ingest</code>, <code>rtr-ml</code>,
+          <code>rtr-routing</code>, <code>rtr-archive</code>, <code>rtr-serve</code>, <code>bins/rtr</code>,
+          <code>bins/rtr-cli</code>) enforcing <code>#![forbid(unsafe_code)]</code> across every first-party
+          crate with <strong>0&nbsp;C++ in production</strong>. Pure safe-Rust <code>rtr-ml</code> runs
+          in-process using signed <code>.rtrm</code>&nbsp;v2 bundles (Ed25519, CRC32C, 64B-aligned,
+          <code>faer</code>+<code>pulp</code>+<code>rayon</code>, embedded scaler arrays extracted from <code>scaler_stats.pt</code>,
+          <code>prior_mode="none"</code>) paired with an hourly CRC32C WAL causal recalibrator and cancel logit
+          calibrator.
+        </p>
+      </div>
+
+      <figure class="fig" aria-label="Pure safe-Rust v2 architecture diagram">
+        <svg viewBox="0 0 820 238" width="100%" role="img" style="display:block;background:var(--svg-bg);border:1px solid var(--svg-stroke);border-radius:7px;">
+          <defs>
+            <marker id="rtr-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--svg-muted)" />
+            </marker>
+          </defs>
+          <!-- External -->
+          <rect x="18" y="24" width="132" height="58" rx="6" fill="var(--svg-box-muted)" stroke="var(--svg-stroke)" stroke-width="1.3"/>
+          <text x="84" y="47" text-anchor="middle" font-family="var(--font-sans)" font-size="10.2" font-weight="700" fill="var(--svg-ink)">Official DELFI</text>
+          <text x="84" y="64" text-anchor="middle" font-family="var(--font-mono)" font-size="7.8" fill="var(--svg-muted)">GTFS · Mobilithek mTLS</text>
+
+          <!-- Ingest -->
+          <rect x="182" y="24" width="134" height="58" rx="6" fill="var(--svg-box)" stroke="var(--teal)" stroke-width="1.6"/>
+          <text x="249" y="48" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--teal)">rtr-ingest</text>
+          <text x="249" y="65" text-anchor="middle" font-family="var(--font-sans)" font-size="8.2" fill="var(--svg-muted)">1-min RT · feed_version</text>
+
+          <!-- Timetable + ArcSwap -->
+          <rect x="348" y="18" width="166" height="70" rx="6" fill="var(--svg-box)" stroke="var(--blue)" stroke-width="1.6"/>
+          <text x="431" y="40" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--blue)">rtr-timetable</text>
+          <text x="431" y="56" text-anchor="middle" font-family="var(--font-sans)" font-size="8.2" fill="var(--svg-muted)">Separate ArcSwaps:</text>
+          <text x="431" y="70" text-anchor="middle" font-family="var(--font-mono)" font-size="7.8" fill="var(--svg-ink)">Timetable · RtOverlay · Forecast</text>
+
+          <!-- Routing -->
+          <rect x="546" y="24" width="122" height="58" rx="6" fill="var(--svg-box)" stroke="var(--blue)" stroke-width="1.6"/>
+          <text x="607" y="48" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--blue)">rtr-routing</text>
+          <text x="607" y="65" text-anchor="middle" font-family="var(--font-sans)" font-size="8.2" fill="var(--svg-muted)">RAPTOR · MEAT · t-copula</text>
+
+          <!-- Serve -->
+          <rect x="698" y="24" width="104" height="58" rx="6" fill="var(--svg-box)" stroke="var(--green)" stroke-width="1.6"/>
+          <text x="750" y="48" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--green)">rtr-serve</text>
+          <text x="750" y="65" text-anchor="middle" font-family="var(--font-sans)" font-size="8.0" fill="var(--svg-muted)">API · React 19 SPA</text>
+
+          <!-- Lower control plane -->
+          <rect x="182" y="128" width="144" height="56" rx="6" fill="var(--svg-box)" stroke="var(--slate)" stroke-width="1.4" stroke-dasharray="4 3"/>
+          <text x="254" y="150" text-anchor="middle" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--svg-ink)">rtr-archive</text>
+          <text x="254" y="166" text-anchor="middle" font-family="var(--font-sans)" font-size="8.1" fill="var(--svg-muted)">Bronze/Silver · zstd-only</text>
+
+          <rect x="358" y="128" width="156" height="56" rx="6" fill="var(--svg-box)" stroke="var(--teal)" stroke-width="1.6"/>
+          <text x="436" y="150" text-anchor="middle" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--teal)">rtr-ml (in-process)</text>
+          <text x="436" y="166" text-anchor="middle" font-family="var(--font-sans)" font-size="7.9" fill="var(--svg-muted)">.rtrm v2 · faer/pulp · WAL</text>
+
+          <rect x="546" y="128" width="122" height="56" rx="6" fill="var(--svg-box-muted)" stroke="var(--svg-stroke)" stroke-width="1.2"/>
+          <text x="607" y="150" text-anchor="middle" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--svg-ink)">bins/rtr-cli</text>
+          <text x="607" y="166" text-anchor="middle" font-family="var(--font-sans)" font-size="8.1" fill="var(--svg-muted)">sign · eval · replay · SQLite</text>
+
+          <rect x="698" y="128" width="104" height="56" rx="6" fill="var(--svg-box-muted)" stroke="var(--svg-stroke)" stroke-width="1.2"/>
+          <text x="750" y="150" text-anchor="middle" font-family="var(--font-mono)" font-size="9.5" font-weight="700" fill="var(--svg-ink)">oracles/</text>
+          <text x="750" y="166" text-anchor="middle" font-family="var(--font-sans)" font-size="8" fill="var(--svg-muted)">nigiri · PyTorch/ort</text>
+
+          <!-- Shared foundation bar -->
+          <rect x="18" y="200" width="784" height="24" rx="4" fill="var(--blue-tint)" stroke="var(--blue-border)" stroke-width="1"/>
+          <text x="410" y="216" text-anchor="middle" font-family="var(--font-mono)" font-size="8.3" font-weight="700" fill="var(--navy)">rtr-core · OpenPayload/GatedPayload · SchedEpoch vs RtEpoch · TransitRunKey · JourneyUidV2 · &amp;dyn Clock · .rtrm v2</text>
+
+          <!-- Arrows -->
+          <line x1="150" y1="53" x2="180" y2="53" stroke="var(--svg-muted)" stroke-width="1.4" marker-end="url(#rtr-arr)"/>
+          <line x1="316" y1="53" x2="346" y2="53" stroke="var(--svg-muted)" stroke-width="1.4" marker-end="url(#rtr-arr)"/>
+          <line x1="514" y1="53" x2="544" y2="53" stroke="var(--svg-muted)" stroke-width="1.4" marker-end="url(#rtr-arr)"/>
+          <line x1="668" y1="53" x2="696" y2="53" stroke="var(--svg-muted)" stroke-width="1.4" marker-end="url(#rtr-arr)"/>
+          <line x1="254" y1="82" x2="254" y2="126" stroke="var(--svg-muted)" stroke-width="1.2" stroke-dasharray="3 2" marker-end="url(#rtr-arr)"/>
+          <line x1="436" y1="128" x2="436" y2="90" stroke="var(--teal)" stroke-width="1.4" marker-end="url(#rtr-arr)"/>
+          <text x="410" y="114" text-anchor="middle" font-family="var(--font-sans)" font-size="7.6" fill="var(--ink-soft)">rtr-ml wired in-process · rtr-archive excluded from --features edge</text>
+        </svg>
+        <figcaption>
+          <strong class="fig-num">Figure 10.</strong>
+          <strong>9-crate pure safe-Rust v2 workspace (<code>bins/rtr</code> + <code>bins/rtr-cli</code>).</strong>
+          All 9 first-party crates enforce <code>#![forbid(unsafe_code)]</code> with zero C++ in production.
+          <code>rtr-ml</code> runs in-process with Ed25519-signed <code>.rtrm</code>&nbsp;v2 weights and hourly CRC32C WAL recalibration.
+        </figcaption>
+      </figure>
+
+      <div class="horizon-grid">
+        <div class="horizon-card">
+          <div class="hc-eyebrow">Official Static Data</div>
+          <h4>DELFI-Timetable GTFS</h4>
+          <p><code>637&nbsp;MB</code> archive (<code>feed_version: 2026-12-19T16:08:57</code>). Streamed <code>4.41&nbsp;GiB</code> <code>stop_times.txt</code> in <strong><code>17.14&nbsp;s</code></strong> at <strong><code>565&nbsp;MiB</code></strong> peak RSS; <code>rail_only</code> filter retains <strong><code>13,641</code></strong> stops, <strong><code>125,360</code></strong> trips, and <strong><code>1,295</code></strong> routes.</p>
+        </div>
+        <div class="horizon-card blue">
+          <div class="hc-eyebrow">Official Live Feed</div>
+          <h4>Mobilithek DELFI-RT mTLS</h4>
+          <p><code>1-min</code> full-feed polling with exact <code>feed_version</code> match against static DELFI GTFS — sustaining <strong><code>4,612</code> RT-matched trips</strong> during the <code>2026-12-23</code> morning rush with zero feed-version drift.</p>
+        </div>
+        <div class="horizon-card slate">
+          <div class="hc-eyebrow">Web UI · Headless Chrome 159</div>
+          <h4>React 19 + TypeScript + Vite</h4>
+          <p><code>web-app/</code> verified with <strong>0</strong> console errors/warnings, <strong>0</strong> page errors, and <strong>0</strong> failed requests after fixing SPA API compatibility (<code>82ff266</code>), <code>JourneyUidV2</code> lookup (<code>line.short_name</code> vs. <code>trip.short_name</code>), <code>Hotspots</code> (50 stations), <code>ICE&nbsp;695</code> badge formatting, and station names (<code>065e0f8</code>).</p>
+        </div>
+      </div>
+
+      <div class="intuition-box">
+        <div class="ib-title">Critical Live-Forecast Bug Fixed in Chrome 159 QA</div>
+        Fixing the <code>JourneyUidV2</code> forecast-lookup key mismatch (<code>line.short_name</code> vs.
+        <code>trip.short_name</code>) immediately unlocked live ML forecasts across verified routes:
+        <strong><code>6/6</code></strong> <code>Schifferstadt → Bondorf</code>,
+        <strong><code>36/36</code></strong> <code>Frankfurt → Stuttgart</code>, and
+        <strong><code>34/36</code></strong> <code>Stuttgart (tief) → Augsburg</code>.
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION 9: RETIRED APPROACHES (BRIEF REFERENCE)              -->
+    <!-- ============================================================ -->
+    <section class="essay-sec" id="sec-retired">
+      <div class="sec-eyebrow">Section 9 · Historical Context (Brief)</div>
+      <h2>Retired Approaches &amp; Inference Latency Trade-Off</h2>
+
+      <div class="prose">
+        <p>
+          Monolithic Rust&nbsp;v1, C++23 sidecars (<code>nigiri-gateway</code> and <code>rtrm-cpu</code>),
+          the early ORT benchmark harness, and dead legacy scripts have been removed from the default branch
+          and documented in <code>docs/LEGACY_APPROACHES.md</code> (recoverable in git history at commits
+          <code>1891af6</code> and <code>f0fbbd1</code>).
+        </p>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>M1 Max Stage&nbsp;2 Inference Trade-Off (<code>s2_l3_lgb_prior</code> / <code>s2_l4_can_only</code>)</th>
+              <th class="num"><code>L3</code> Latency</th>
+              <th class="num"><code>L4</code> Latency</th>
+              <th class="num">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="muted">
+              <td>C++23 <code>rtrm-cpu</code> v3 (Accelerate/NEON)</td>
+              <td class="num">490 ms</td>
+              <td class="num">914 ms</td>
+              <td class="num">Retired (<code>1891af6</code>)</td>
+            </tr>
+            <tr class="hl">
+              <td><strong>Pure-Rust <code>rtr-ml</code></strong> (<code>faer+pulp+rayon</code>)</td>
+              <td class="num"><strong>1,468 ms</strong></td>
+              <td class="num"><strong>2,766 ms</strong></td>
+              <td class="num">Production</td>
+            </tr>
+            <tr class="muted">
+              <td>ONNX Runtime CPU FP32 (ORT)</td>
+              <td class="num">3,689 ms</td>
+              <td class="num">14,100 ms</td>
+              <td class="num">Offline oracle only</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SINGLE OPTIONAL COLLAPSED APPENDIX                           -->
+    <!-- ============================================================ -->
+    <details class="appendix" id="appendix">
+      <summary>
+        <span><strong>Appendix: Engineering &amp; Wiring Notes (Optional)</strong> — Runtime safety, identity hygiene, archiver design &amp; future RFCs</span>
+        <span class="app-chev" aria-hidden="true">&#9656;</span>
+      </summary>
+      <div class="appendix-body">
+        <p style="margin-top:10px;color:var(--ink-muted);">
+          Everything below is deliberately kept out of the main essay so conceptual readers never have to wade
+          through implementation wiring.
+        </p>
+
+        <h4>1. Pure Safe-Rust Timetable, Ingest &amp; Upstream Archiver</h4>
+        <ul>
+          <li>Production routing and ingest run in pure safe Rust (<code>rtr-timetable</code>, <code>rtr-ingest</code>, <code>rtr-routing</code> — <code>#![forbid(unsafe_code)]</code>). <code>motis-project/nigiri @ 6606beada78f</code> is packaged strictly as an offline differential CI oracle (<code>oracles/nigiri/Dockerfile</code>), graded on <strong>superset recall</strong> so safer slower directs like <code>ICE 11</code> are never penalized.</li>
+          <li>Raw history is archived <em>upstream</em> because <code>nigiri</code>'s change callback truncates sub-minute seconds to minutes, omits track-change callbacks, drops added/new cancellations, and collapses <code>NO_DATA</code> to zero.</li>
+          <li>Storage stays lean (~1.06–1.17&nbsp;GB/day): immutable compressed raw frames (Bronze, <code>zstd-9</code>) plus hourly delta Parquet tables (Silver, <code>zstd-3</code>, 7.85% consecutive daytime delta ratio). Concrete <code>OpenPayload&lt;T&gt;</code> / <code>GatedPayload&lt;T&gt;</code> newtypes isolate <code>commercial_gated/</code> data; DELFI-RT default license was corrected to <code>cc_by_sa_4</code> across both Rust and Python.</li>
+        </ul>
+
+        <h4>2. Cross-Day Identity &amp; Station Clustering</h4>
+        <ul>
+          <li>Raw <code>trip_id</code> matches 0.00–0.09% across feed rollovers; naive 2-minute hashed IDs flipped 22–23% on synthetic ±1s jitter. Numeric ±120s matching (<code>journey_uid</code> v2) reached <strong>99.72%–100.00%</strong> with <strong>0.0%</strong> jitter flip.</li>
+          <li><code>operator_uid</code> is namespaced per feed (prevents colliding agency IDs), <code>clique ≤ 150m</code> clustering (max diameter <code>99.84m</code>) avoids transitive union-find chaining (<code>435.4m</code>), and a separate <code>level_tag</code> keeps upper and underground platforms distinct.</li>
+        </ul>
+
+        <h4>3. <code>.rtrm</code> v2 Bundle, Runtime Safety &amp; Bugs Caught</h4>
+        <ul>
+          <li>Production weights use the flat 64-byte-aligned <code>.rtrm</code>&nbsp;v2 format with Ed25519 signature (<code>verify_strict</code> over <code>header||manifest||payload</code>), CRC32C/SHA-256 trailers, canonical <code>FeatureSchema</code> hash, embedded scaler arrays extracted from <code>scaler_stats.pt</code>, <code>prior_mode="none"</code>, explicit <code>x_mask</code> polarity, and continuous <code>f32 nu</code>.</li>
+          <li>Terminology hygiene: <code>factor_vec: [f32; 16]</code> denotes Student-<em>t</em> copula loadings, distinct from <code>level_meta: LevelTag</code> (vertical <code>oben</code>/<code>tief</code>/<code>surface</code> interchange level). Retired implementations are indexed in <code>docs/LEGACY_APPROACHES.md</code> (git commits <code>1891af6</code> / <code>f0fbbd1</code>).</li>
+          <li>Stage&nbsp;3 live-only schema eliminates transfer leakage (<code>scheduled_only</code> <code>pair_margin</code>) and LightGBM dependencies (<code>prior_mode="none"</code>). Online causal recalibration enforces <code>&amp;dyn Clock</code> witnesses (<code>hr &le; cur_hour - 1</code>, settle lag <code>120s</code>, final lock <code>1800s</code>) backed by an hourly-rotated CRC32C append-only WAL; promoting a new model bundle starts a fresh WAL.</li>
+        </ul>
+
+        <h4>4. Open-Source Split, Future RFCs &amp; Scale Envelopes</h4>
+        <ul>
+          <li>Dual-license split: repository source code is <code>MIT</code>; published <code>.rtrm</code> weight bundles &amp; derived tables ship separately under <code>CC BY-SA 4.0 / ODbL v1.0</code> with full upstream attribution (DELFI e.V., Deutsche Bahn AG, Bahn-Vorhersage, Trainline, DWD, ©&nbsp;OpenStreetMap contributors). Raw/silver archives remain private.</li>
+          <li>Phase&nbsp;3 targets 10 cross-border 50–100&nbsp;km basins and zero-shot validation across open European feeds; Phase&nbsp;4 enforces strict urban worker isolation exchanging only <code>(PMF, p_cancel, L_k)</code> per <code>(stop_cluster_id ≤ 150m, level_tag)</code>.</li>
+          <li>Steady-state footprints stay modest: single CPU host for Germany (5.0&nbsp;MB <code>s3_l3_live_only_v1</code> or 13.5&nbsp;MB <code>s3_l4_live_only_v1</code>), scaling modestly only for pan-European or multimodal deployment. No Kubernetes, Spark, Kafka, or Iceberg required.</li>
+        </ul>
+      </div>
+    </details>
+
+    <footer class="colophon">
+      <span><strong>Resilient Transit Router · Research Report v2.2</strong> (standalone offline edition, Dec&nbsp;23,&nbsp;2026 · Greenfield Pure Safe-Rust v2)</span>
+      <span>MIT code · CC&nbsp;BY-SA&nbsp;4.0 / ODbL&nbsp;v1.0 derived weights · Distinct benchmark splits kept strictly separate</span>
+    </footer>
+
+  </main>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const themeBtn = document.getElementById("toggle-theme");
+      const appBtn = document.getElementById("toggle-appendix");
+      const appEl = document.getElementById("appendix");
+
+      try {
+        const saved = localStorage.getItem("rtr_v2_theme");
+        if (saved === "dark" || saved === "light") {
+          root.setAttribute("data-theme", saved);
+        }
+      } catch (_) {}
+
+      function syncTheme() {
+        themeBtn.textContent = root.getAttribute("data-theme") === "dark" ? "Light" : "Dark";
+      }
+      syncTheme();
+
+      themeBtn.addEventListener("click", function () {
+        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        root.setAttribute("data-theme", next);
+        try { localStorage.setItem("rtr_v2_theme", next); } catch (_) {}
+        syncTheme();
+      });
+
+      function syncAppendix() {
+        appBtn.setAttribute("aria-pressed", String(appEl.open));
+        appBtn.textContent = appEl.open ? "Hide appendix" : "Appendix";
+      }
+      syncAppendix();
+
+      appBtn.addEventListener("click", function () {
+        appEl.open = !appEl.open;
+        if (appEl.open) {
+          appEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        syncAppendix();
+      });
+
+      appEl.addEventListener("toggle", syncAppendix);
+    })();
+  </script>
+</body>
+</html>

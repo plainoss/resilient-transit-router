@@ -1,52 +1,50 @@
-# Phase 2A: Unified `.rtrm` DF-ST-GSN GPU Bake-Off
+# Stage 3 Live-Only Training Pipeline (`pipeline/phase2/`)
 
-Prepares the isolated training, evaluation, ONNX opset-18 export, and Nebius GPU runner for the Phase 2A bake-off.
+Active training, evaluation, cloud orchestration, and export pipeline for the pure-live `.rtrm` v2 delay/cancellation/transfer models consumed in-process by `bins/rtr` (`crates/rtr-ml`). Stage 2 prior-dependent bundles (`s2_l4_can_only`) are retired — see [`docs/LEGACY_APPROACHES.md`](../../docs/LEGACY_APPROACHES.md).
 
-## Frozen Gate 0 Decisions
-- **Hurdle-MoLN delay head**: right-censored analytic CRPS with `delta=-15m`, `T_max=240m`, `sigma_min=0.02`, exact Dirac spike at `0.0` (`half_w=0.0`).
-- **Per-feed FiLM adapter**: zero-init (`gamma=0`, `beta=0`, `<10k` params) conditioned on `feed_id` + `floor_bias_indicator` (`0.0` init diff).
-- **Dual-mode cancel head**: `z_can = z_intr + sigmoid(z_g) * z_feed` + `0.25 * BCE(z_intr)` auxiliary loss + Ph0.5 parity augmentations.
-- **Factor & catch heads**: Student-`t` factor head `L_k in R^16` (`||L_k||_2 <= 0.98`, learned `nu in [3, 30]`) + pairwise `P(catch)` head.
-- **ONNX export**: `dynamo=True`, opset 18, pluggable `--agg-mode {padded_reducemax,scatter_max,softcap_add}`. Never emits `index_reduce_` or `index_add_`. No CoreML or BF16-CPU.
-- **Online causal recalibration**: strictly `>= 2-4h` settlement lag (`default=4.0h`) with pseudocount shrinkage `tau_eff=2000`.
+## Pipeline Files
 
-## Cancel Auto-Fallback Rule (Gate G3)
-If pure-neural cancel misses **either**:
-- `cancel_obs_up_auc` within `0.005` of `lgb_prior` / `v7`, OR
-- live cancel Brier `> 0.02188`,
+| File | Role |
+| :--- | :--- |
+| [`live_only_schema_v1.json`](live_only_schema_v1.json) | Frozen feature & edge contract (`78` numeric / `26` mask / `3` categorical / `70` canonical owner tokens, directed `trip_next:1` edges, `x_mask` polarity `1=present, 0=missing`). Key substring-collision rules are aligned with `bins/rtr/src/control.rs`. |
+| [`build_live_only_cache.py`](build_live_only_cache.py) | Builds isolated live-only feature parquets and GNN graph cache without LightGBM prior dependencies, mapping legacy IRIS tokens and GTFS `agency_name` strings to the 70-token `owner_vocab`. |
+| [`train_rtrm_bakeoff.py`](train_rtrm_bakeoff.py) | Trains Hurdle-MoLN delay, cancellation, Student-`t` factor, and pairwise transfer-catch heads; includes `$0` `--smoke-test` mode. |
+| [`run_stage3_live_cpu_prep.sh`](run_stage3_live_cpu_prep.sh) | Remote CPU prep runner (2024+2025 snapshots → live-only features/cache, cost-guarded with `VM_CREATED_EPOCH`, `--dry-run` supported). |
+| [`run_stage3_live_gpu.sh`](run_stage3_live_gpu.sh) | Remote GPU training runner launching `s3_l4_live_only_v1` and `s3_l3_live_only_v1` concurrently when RAM permits (`--dry-run` supported). |
+| [`../rtrm_v2/export_rtrm_v2.py`](../rtrm_v2/export_rtrm_v2.py) | Exports `.pt` checkpoints to 64-byte-aligned Ed25519-signed `.rtrm` v2 bundles with embedded scaler (`has_embedded_scaler=true`). |
 
-then enable the single `cancel_lgbm.txt` fallback slot (`--cancel-lgbm-fallback <path>`).
+## Stage 3 Test Metrics
 
-## Local `$0` Smoke Test
+| Model | Test CRPS | FV CRPS | Cancel AUC | Transfer AUC |
+| :--- | ---: | ---: | ---: | ---: |
+| **`s3_l4_live_only_v1`** *(recommended champion)* | **`1.87931`** | `3.60744` | **`0.90418`** | **`0.92582`** |
+| `s3_l3_live_only_v1` | `1.88176` | `3.59781` | `0.90415` | `0.92467` |
+
+In morning-rush live shadow A/B on DELFI feeds vs Stage 2 `s2_l4_can_only`, `s3_l4_live_only_v1.rtrm` (`13.5 MB`, `has_embedded_scaler=true`) reduced `owner_unk` from `80.1% → 2.0%` and feature imputation from `71.9% → 28.9%`.
+
+## Quick Checks (Local, `$0`)
+
 ```bash
+# Dry-run cloud runners
+bash pipeline/phase2/run_stage3_live_cpu_prep.sh --dry-run
+bash pipeline/phase2/run_stage3_live_gpu.sh --dry-run
+
+# Smoke-test training loop
 python3 pipeline/phase2/train_rtrm_bakeoff.py \
   --arm scratch_l4 \
   --agg-mode scatter_max \
   --smoke-test \
-  --export-onnx \
-  --out-json .tmp/phase2a_smoke/smoke.json
+  --out-json .tmp/stage3_smoke/smoke.json
 ```
 
-## Cloud Runbook (Nebius `eu-south1` `gpu-rtx6000-a`)
-- Rate: `$1.80/hr` | Hard cap: `$20.00` | Estimated bake-off spend: `~$11.80`
-- Pre-stage `code_pipeline.tar.gz` (excluding `.env*`/secrets), `gnn_cache_v2/`, `features_v2/`, and `snapshots/` to R2 before booting the VM.
-- Launch with exact cloud creation timestamp:
-```bash
-R2_PREFIX="r2:<bucket>/phase2a_rtrm" \
-VM_CREATED_EPOCH="<cloud_created_at_epoch>" \
-HOURLY_USD=1.80 SOFT_CAP_USD=20.00 \
-bash pipeline/phase2/run_phase2a_gpu.sh
-```
-- Monitor `logs/telemetry.csv` (30s GPU/VRAM/RAM) and `logs/watchdog.log` (10-min `<20%` idle flag).
-- Sync milestone JSONs back with resumable transfer:
-```bash
-rsync -a --partial -e "ssh -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3" \
-  <user>@<host>:~/rtr_phase2a/out/ ./data/processed/phase2a_out/
-```
+## Export & Verify `.rtrm` v2
 
-## Mandatory `0/0/0` Teardown Checklist
-After syncing outputs back:
-1. Delete the Nebius compute instance (`0` running/stopped VMs).
-2. Delete all attached/boot/staging volumes and snapshots (`0` orphaned disks/snapshots).
-3. Delete temporary R2 staging objects (`0` leftover staging objects) and verify local/remote `.rclone.conf` removed.
-4. Re-query across all projects/regions in the account and confirm **`0` remaining billable resources**.
+After syncing checkpoints back with `rsync -a --partial` (and completing full VM/volume/staging teardown with `0` leftover billable resources), export with `pipeline/rtrm_v2/export_rtrm_v2.py` and verify before deployment:
+
+```bash
+./target-v2/release/rtr-cli rtrm verify \
+  --input data/models/s3_l4_live_only_v1.rtrm \
+  --pubkey-file data/models/s3_l4_live_only_v1.pub
+./target-v2/release/rtr-cli rtrm leak-check \
+  --input data/models/s3_l4_live_only_v1.rtrm
+```

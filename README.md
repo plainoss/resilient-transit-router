@@ -1,126 +1,155 @@
 # Resilient Rail Germany — Delay-Aware 24h Transit Router
 
-> **Status: Highly Experimental — Work in Progress.** This is an active research prototype, **not** a production-ready or publicly hardened service. Delay models, binary formats, APIs, and UI are actively changing without backwards-compatibility guarantees, and the server is **not** ready to be exposed directly to the public internet as-is (see [Project Status & Work in Progress](#project-status--work-in-progress)).
+> **Status: Experimental — Active Research & Engineering.** This is a fast-moving research and engineering project, **not** a publicly hardened SaaS deployment. Delay models, APIs, and UI are still evolving; put appropriate edge rate limiting, TLS, and legal pages in front of it before exposing it to the public internet.
 
-A delay-aware, resilience-optimizing public transit router for German rail (`ICE`, `IC`, `EC`, `FLX`, `RE`, `RB`, `S`). Unlike deterministic journey planners that only show scheduled times, this system models full arrival-delay probability distributions, compound multi-leg connection risks, fallback trains (*Plan B / Plan C*), bottleneck stations, time-of-day cascade effects, and live GTFS-RT disruptions across an entire 24-hour departure window.
+A delay-aware, resilience-optimizing public transit router for German rail (`ICE`, `IC`, `EC`, `FLX`, `RE`, `RB`, `S`). Rather than returning only scheduled times, it models arrival-delay probability distributions, compound multi-leg connection risks, fallback trains (*Plan B / Plan C*), station bottlenecks, and live GTFS-RT disruptions across an entire 24-hour departure window.
 
-> **Disclaimer:** Independent open-source project — **not** affiliated with, endorsed by, or sponsored by Deutsche Bahn AG, DB InfraGO AG, DELFI e.V., Trainline, or any transit operator. Delay predictions, transfer probabilities, and passenger-rights indicators are probabilistic estimates provided without warranty.
+> **Disclaimer:** Independent open-source project — **not** affiliated with, endorsed by, or sponsored by Deutsche Bahn AG, DB InfraGO AG, DELFI e.V., Mobilithek, or any transit operator. Delay predictions, transfer probabilities, and passenger-rights indicators are probabilistic estimates provided without warranty.
 
 ---
 
 ## Architecture
 
-1. **Historical Modeling & Live ML Sidecar (`pipeline/`, Python 3.11+ / `uv` / DuckDB / PyTorch / GBDTs)**
-   - Bootstraps static GTFS (`fv_free.zip`, `rv_free.zip`), station coordinates (`trainline-eu/stations`), and historical delay data (`piebro/deutsche-bahn-data`) to build `data/processed/delay_model.json` (Hierarchical Empirical-Bayes baseline PMFs, cancellation rates, station bottlenecks, hub correlations, and recovery kernel).
-   - Optional v5/v6 live inference sidecar (`pipeline/rt_inference_daemon.py`) emits atomic binary [`RTRP` v1](docs/RTRP_SPEC.md) prediction snapshots (`live_snapshot.rtrp`) consumed by the Rust engine. See [`docs/RESEARCH_REPORT.html`](docs/RESEARCH_REPORT.html) for model benchmarks.
-   - Optional connectors (`DB_OPENBOARDS_API_KEY`, `STRECKEN_INFO_ENABLED=1`, `MOBILITHEK_DELFI_RT_KEY`) are **disabled / opt-in by default** and require their respective credentials or explicit configuration.
+1. **Pure Safe-Rust v2 Workspace (`crates/`, `bins/rtr`, `bins/rtr-cli`)**
+   - Workspace-wide `#![forbid(unsafe_code)]`, Rust `1.95` (edition `2024`), zero C/C++ dependencies in production.
+   - **7 library crates:** `rtr-core` (types, schemas, replay manifest), `rtr-timetable` (CSR timetable, sub-hub splits, walk matrix), `rtr-ingest` (GTFS/GTFS-RT decoding, single-feed DELFI & rail filtering), `rtr-ml` (in-process `.rtrm` v2 inference, Ed25519 + CRC32C verification, embedded scaler), `rtr-routing` (corridor extraction, distributional backward MEAT, correlated Monte Carlo re-scoring), `rtr-archive` (immutable `zstd` Bronze GTFS-RT archiving), `rtr-serve` (Axum public/admin HTTP, Prometheus `/metrics`, readiness gates, bounded audit bus).
+   - **2 binary crates:** `bins/rtr` (`--role monolith | control | edge`, slim `--no-default-features --features edge` build excludes `rtr-ml` and `rtr-archive`) and `bins/rtr-cli` (bundle verification, leak checks, replay verification, schema dumps, offline ops).
+   - **In-process ML inference:** Runs signed `.rtrm` v2 bundles directly inside `bins/rtr` — currently Stage 3 live-only `s3_l4_live_only_v1.rtrm` (`78` numeric / `26` mask / `3` categorical / `70` canonical owner tokens, `trip_next:1` directed edges, `13.5 MB`, `has_embedded_scaler=true`).
 
-2. **Rust Routing & Simulation Core (`engine/`, Rust + Axum + Tokio + Prost)**
-   - **GTFS Loader (`gtfs.rs`, `data/transfer_times.json`):** Unifies `fv_free` + `rv_free` with selective structural sub-hub splits (`(tief)`, München `Gl.5-10`/`Gl.27-36`, Berlin `oben`/`tief`, Köln Messe/Deutz `Gl.11-12`, Frankfurt Flughafen `Fernbf ↔ Regionalbf`) and hub-specific walk durations. See [`docs/TRANSFER_WALK_DESIGN.md`](docs/TRANSFER_WALK_DESIGN.md).
-   - **3-Stage Whole-Day Resilient Query Pipeline:**
-     - **Stage 1 — Corridor Subgraph Extraction (`meat.rs`):** Multi-source static minimum-travel-time bidirectional Dijkstra over precomputed adjacency + footpaths.
-     - **Stage 2 — Round-Based Distributional Backward MEAT (`meat.rs`):** Chronological backward scan with end-of-round `alight_profiles`, `trip_best` same-train continuation, boarding cancellation mixing, and Plan B/C fallback extraction.
-     - **Stage 3 — Vectorized Correlated Monte Carlo Re-Scorer (`montecarlo.rs`):** 1,000-trial correlated copula simulation modeling network stress, per-hub delay correlation, platform-coordinate walk refinement, right-skewed walk distributions, dispatcher holding, and *Fahrgastrechte* thresholds (*Zugbindung* lift at >=20m, 25% refund at >=60m).
-   - **Live GTFS-RT Overlay (`realtime.rs`, `main.rs`):** Zero-`protoc` `prost` protobuf decoder polling `https://realtime.gtfs.de/realtime-free.pb` every 120s, plus **stateless per-request disruption simulation** via `?sim=<trip_id>:<delay_min|cancel>`.
-   - **Admin Endpoint Isolation (`main.rs`):** Reload endpoints (`/api/rt/reload_snapshot`, `/api/admin/reload_feeds`, `/api/rt/load_frame`) bind to a separate `ADMIN_BIND` listener (e.g. `127.0.0.1:8081`) with Bearer `ADMIN_TOKEN` auth and fail-closed loopback/proxy-header checks.
+2. **Official DELFI Static + Realtime Feeds**
+   - **Static timetable:** Official `DELFI-Timetable GTFS` (`--single-gtfs-feed --rail-only`) fetched conditionally via stdlib-only [`scripts/update_gtfs.py`](scripts/update_gtfs.py), or split `fv_free.zip` + `rv_free.zip` fallback.
+   - **Realtime overlay:** `Mobilithek DELFI-Realtime` over optional mTLS (`--rt-url`, `--rt-client-cert`, `--rt-client-key`, `--rt-etag-file`) with conditional `ETag`/`If-Modified-Since` polling and optional fallback URL (e.g. `https://realtime.gtfs.de/realtime-free.pb`). See [`docs/REALTIME_SETUP.md`](docs/REALTIME_SETUP.md).
 
-3. **Interactive Web UI (`web-app/`, React 19 + TypeScript + Vite + TanStack Router)**
-   - Serves from `web-app/dist/` (with `web/` retained only as a legacy fallback when `web-app/dist/index.html` is absent; its old `/api/rt/inject` disruption controls are superseded by stateless `?sim=` in `web-app/`).
-   - Includes a 24-hour Departure Resilience timeline, Plan A + Plan B/C transfer ledger, trip trajectory inspection, stateless what-if delay simulation (`?sim=`), and Germany delay hotspots explorer.
+3. **React 19 Web UI (`web-app/`)**
+   - TypeScript + Vite + TanStack Router SPA served directly from `web-app/dist/` by `rtr`.
+   - Provides a 24-hour Departure Resilience timeline, Plan A + Plan B/C transfer ledger, trip delay trajectories, stateless what-if simulation (`?sim=<trip_id>:<delay_min|cancel>`), and Germany delay hotspot explorer.
 
----
-
-## Project Status & Work in Progress
-
-This repository is **highly experimental** and under active iteration. Expect rough edges, breaking changes, and incomplete features:
-
-### Working locally today
-- Rust 3-stage whole-day routing & Monte Carlo engine (`engine/`) with static GTFS (`fv_free.zip`, `rv_free.zip`) and `delay_model.json` baseline.
-- Live GTFS-RT overlay polling (`realtime.gtfs.de`) and stateless per-request simulation (`?sim=<trip_id>:<delay_min|cancel>`).
-- React 19 / Vite frontend (`web-app/`).
-- Optional Python live ML sidecar (`pipeline/rt_inference_daemon.py`) emitting atomic `RTRP` v1 snapshots.
-
-### Active WIP & known limitations
-- **ML generations & live evaluation:** Model generations v5/v6, online calibration, transfer-catch residual modeling, and live audit/replay harnesses are actively evolving research code.
-- **No self-contained CI fixtures yet:** GitHub Actions CI checks compilation, lockfiles, syntax, and frontend builds only; full Rust/Python integration tests require gitignored `data/raw/*.zip` and `data/processed/*` artifacts.
-- **Legacy `web/` fallback:** Retained only when `web-app/dist/index.html` is absent; its old `/api/rt/inject` controls no longer work.
-- **Transfer walk matrix:** Curated walk times cover major hubs with parametric fallbacks elsewhere; `RIS::Stations` / DHID-IFOPT integration is future work (see [`docs/TRANSFER_WALK_DESIGN.md`](docs/TRANSFER_WALK_DESIGN.md)).
-- **Horizontal scale-out:** Phase 2 Cloud Run / GCS / R2 snapshot-replica architecture in [`deploy/README.md`](deploy/README.md) is planned design only and not yet implemented.
-- **Fresh-clone Docker builds:** [`deploy/Dockerfile.rtr`](deploy/Dockerfile.rtr) builds the v2 workspace (`bins/rtr`) without requiring pre-bootstrapped GTFS zips; legacy `deploy/Dockerfile.engine` has been retired (see [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md)).
-
-### Not yet done before public internet hosting
-- **Security & DoS hardening:** Cap/index `?sim=` overrides (currently linear scan on async worker before semaphore), cache or gate `GET /api/rt/overlay_snapshot`, move/gate `POST /api/rt/refresh` with a download size cap, remove `CorsLayer::permissive()` fallback, and add security headers, request timeouts, graceful shutdown, and edge rate limiting.
-- **Legal / GDPR (DE & EU hosting):** Self-host Google Fonts in `web-app/index.html`, add `Impressum` (§ 5 DDG) / `Datenschutzerklärung` (GDPR) / in-app open-data attribution footer (CC BY-SA 4.0, CC BY 4.0, ODbL v1.0, DWD), rename `"DB live"` UI labels to `"GTFS-RT"` / `"Live feed"`, and verify DB OpenBoards (*Web Bahnhofstafel*) terms before enabling `DB_OPENBOARDS_API_KEY` publicly.
-- **Ops hygiene:** Default `HOST` to `127.0.0.1` in `engine/src/main.rs`, tighten systemd resource limits / alerting, add Docker `HEALTHCHECK`, and configure SQLite backups.
+4. **Training & Export Pipeline (`pipeline/`)**
+   - Isolated Stage 3 live-only training, evaluation, and `.rtrm` v2 export pipeline under [`pipeline/phase2/`](pipeline/phase2/README.md) and `pipeline/rtrm_v2/`.
 
 ---
 
-## Documentation
+## Repository Layout
 
-- [`docs/RTRP_SPEC.md`](docs/RTRP_SPEC.md) — Canonical `RTRP` v1 binary snapshot specification.
-- [`docs/TRANSFER_WALK_DESIGN.md`](docs/TRANSFER_WALK_DESIGN.md) — Transfer walk duration architecture & design decisions.
-- [`docs/RESEARCH_REPORT.html`](docs/RESEARCH_REPORT.html) — Model generation v5/v6 research & benchmark report.
-- [`deploy/README.md`](deploy/README.md) — Production VM, systemd, Cloudflare Tunnel, and Docker deployment guide.
-- [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md) — Retired legacy `v5`, C++23, ORT, and monolithic `engine/` approaches with `git show` recovery commands.
-- [`DATA_LICENSES.md`](DATA_LICENSES.md) & [`NOTICE`](NOTICE) — Third-party dataset licenses, provenance, and attributions.
+```text
+.
+├── Cargo.toml                  # Pure safe-Rust v2 workspace (9 crates)
+├── rust-toolchain.toml         # Pinned Rust 1.95 toolchain
+├── bins/
+│   ├── rtr/                    # Unified server binary (--role monolith|control|edge)
+│   └── rtr-cli/                # Bundle verify, leak-check, replay, and ops CLI
+├── crates/
+│   ├── rtr-core/               # Shared domain types, ReplayManifest, health enums
+│   ├── rtr-timetable/          # CSR timetable, station clusters, transfer walks
+│   ├── rtr-ingest/             # GTFS static & GTFS-RT ingest (DELFI + rail-only)
+│   ├── rtr-ml/                 # Pure-Rust .rtrm v2 inference & Ed25519 verification
+│   ├── rtr-routing/            # Corridor extraction, MEAT, correlated Monte Carlo
+│   ├── rtr-archive/            # Immutable zstd Bronze GTFS-RT archive writer
+│   └── rtr-serve/              # Public/admin HTTP servers, /metrics, audit bus
+├── web-app/                    # React 19 + TypeScript + Vite SPA
+├── pipeline/
+│   ├── phase2/                 # Stage 3 live-only cache, training, cloud runners
+│   ├── rtrm_v2/                # .rtrm v2 exporter, self-check, parity verifier
+│   ├── archiver/               # Hourly Bronze/Silver archive & optional R2 sync
+│   └── eu_feeds/               # Cross-border EU feed registry helpers
+├── scripts/
+│   ├── update_gtfs.py          # Stdlib GTFS conditional fetcher & hot-reload trigger
+│   ├── check_health.py         # /readyz and /api/health v2 probe
+│   ├── rtr_shadow_verify.py    # Shadow response verifier
+│   └── compare_routing_od.py   # OD routing comparison helper
+├── deploy/                     # Dockerfile.rtr, systemd units, .env.example, runbook
+├── docs/                       # Operational, design, legacy, and research docs
+├── oracles/                    # Offline differential verification images (never linked)
+├── fixtures/                   # Synthetic test fixtures
+└── data/                       # Committed static JSON metadata (raw feeds gitignored)
+```
 
 ---
 
 ## Quick Start (Fresh Clone)
 
 ### Prerequisites
-- Rust stable toolchain (see `engine/Cargo.toml`)
-- Python 3.11+ with [`uv`](https://docs.astral.sh/uv/)
-- Node.js 20+ (for building `web-app/`)
+- Rust `1.95` (see [`rust-toolchain.toml`](rust-toolchain.toml))
+- Python `3.11+` (stdlib-only for `scripts/update_gtfs.py` and `scripts/check_health.py`; [`uv`](https://docs.astral.sh/uv/) for `pipeline/`)
+- Node.js `20+` (for `web-app/`)
 
-### 1. Fetch Data & Build Baseline Delay Model
-Raw GTFS feeds (`data/raw/fv_free.zip`, `data/raw/rv_free.zip`) and derived model artifacts (`data/processed/delay_model.json`) are **gitignored** and must be bootstrapped before running the engine or building the Docker image:
+### 1. Fetch Static GTFS Data
+Raw GTFS feeds under `data/raw/` and trained `.rtrm` bundles under `data/models/` are gitignored. Use `scripts/update_gtfs.py` to fetch and validate feeds:
 
 ```bash
-cd pipeline
-uv sync
-uv run python fetch_data.py
-uv run python train_delay_model.py
+# Default split public feeds (fv_free.zip + rv_free.zip)
+python3 scripts/update_gtfs.py --raw-dir data/raw
+
+# Or official unified DELFI-Timetable GTFS (note: 5 downloads/week quota!)
+python3 scripts/update_gtfs.py --raw-dir data/raw \
+  --single-url "$DELFI_STATIC_GTFS_URL" \
+  --single-name delfi_static.zip
 ```
 
-### 2. Build Frontend (`web-app/`)
+### 2. Build the Frontend SPA (`web-app/`)
 ```bash
-cd web-app
-npm ci
-npm run build
-cd ..
+(cd web-app && npm ci && npm run build)
 ```
 
-### 3. Build, Test, and Run the Rust Router
+### 3. Build & Run `rtr`
 ```bash
-cd engine
-cargo test --locked
-cargo build --release --locked
-cd ..
-HOST=127.0.0.1 PORT=8080 ./engine/target/release/resilient-transit-router
-```
-Open `http://127.0.0.1:8080` in your browser.
+cargo build --release --bin rtr --locked
+cargo build --release -p rtr-cli --locked
 
-### 4. End-to-End Verification
+# With a signed .rtrm v2 bundle (full mode; add --single-gtfs-feed --rail-only for DELFI static)
+RTR_BIND=127.0.0.1:8080 \
+ADMIN_BIND=127.0.0.1:8081 \
+RTR_ADMIN_TOKEN="$(openssl rand -hex 32)" \
+./target/release/rtr --role monolith \
+  --gtfs-dir data/raw \
+  --data-dir data \
+  --web-dist web-app/dist \
+  --rt-url https://realtime.gtfs.de/realtime-free.pb \
+  --rt-etag-file data/live/rt_etag.json \
+  --rtrm-bundle data/models/s3_l4_live_only_v1.rtrm \
+  --rtrm-pubkey data/models/s3_l4_live_only_v1.pub
+```
+
+For quick local exploration without a `.rtrm` bundle, omit `--rtrm-bundle`/`--rtrm-pubkey` and pass `--allow-no-forecast` (serves with `degraded_flags: ["no_forecast_allowed"]` without inventing quantiles).
+
+Open `http://127.0.0.1:8080` in your browser, and check health with:
 ```bash
-python3 scripts/verify_e2e.py
+python3 scripts/check_health.py --url http://127.0.0.1:8080/readyz
 ```
 
-### Docker Build Note
-[`deploy/Dockerfile.rtr`](deploy/Dockerfile.rtr) builds the safe-Rust v2 workspace (`bins/rtr` monolith or slim `--features edge` image). The legacy `deploy/Dockerfile.engine` and monolithic `engine/` crate have been retired — see [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md). See [`deploy/README.md`](deploy/README.md) for deployment details.
-
-> **Security Note (Model Artifacts):** The optional Python ML sidecar loads pickled/PyTorch checkpoint artifacts (`pickle.load` / `torch.load(..., weights_only=False)`). Only load checkpoints you trained yourself or verified via cryptographic checksums from a trusted source.
+For container builds, see [`deploy/Dockerfile.rtr`](deploy/Dockerfile.rtr) (supports both default monolith and slim `--build-arg RTR_FEATURES=edge --build-arg RTR_DEFAULT_FEATURES=false`).
 
 ---
 
-## Key API Endpoints
+## Key Endpoints
 
-- `GET /api/health` — Timetable counts, model evaluation summary, and live GTFS-RT match stats.
-- `GET /api/stations?q=...` — Normalized station autocomplete ranked by hub traffic.
-- `GET /api/route?from=...&to=...&date=YYYY-MM-DD&mode=flex|regional|sparpreis&max_transfers=3&deadline=HH:MM&risk=balanced|mean|p90&walk_pace=fast|normal|relaxed3|relaxed5&hub_walks=...&sim=<trip_id>:<delay_min|cancel>` — Full 24h resilient departure profile, top recommendations, decision trees, and Plan B/C fallbacks.
+### Public listener (`RTR_BIND`, default `127.0.0.1:8080`)
+- `GET /readyz` — Readiness probe (`200` when ready, `503` with explicit `degraded_reason` otherwise).
+- `GET /api/health` — Full serving health, timetable counts, live RT stats, and forecast freshness.
+- `GET /api/stations?q=...&limit=...` — Normalized station autocomplete ranked by hub traffic.
+- `GET /api/route?from=...&to=...&date=YYYY-MM-DD&mode=flex|regional|sparpreis&max_transfers=3&deadline=HH:MM&risk=balanced|mean|p90&walk_pace=fast|normal|relaxed3|relaxed5&sim=<trip_id>:<delay_min|cancel>` — 24-hour resilient departure profile, top recommendations, decision trees, and Plan B/C fallbacks (also accepts strict typed `POST /api/route`).
 - `GET /api/trip?trip_id=...&sim=...` — Per-stop delay distribution trajectory for a single trip.
-- `GET /api/bottlenecks?limit=40&min_events=2000` — Empirical delay-inflicting German rail hotspots.
-- `POST /api/rt/refresh` — Trigger live GTFS-RT protobuf refresh from `realtime.gtfs.de` (15s cooldown).
+- `GET /api/bottlenecks?limit=40&min_events=2000` — Live delay-inflicting German rail hotspots.
+
+### Admin listener (`ADMIN_BIND`, loopback-only default `127.0.0.1:8081`, Bearer `RTR_ADMIN_TOKEN`)
+- `GET /metrics` — Prometheus text exposition (`0.0.4`).
+- `POST /admin/reload` — Single-flight static GTFS hot-reload (`409` if already running).
+- `POST /admin/reload-model`, `POST /admin/shadow-promote`, `POST /admin/shadow-rollback` — Verified `.rtrm` v2 model lifecycle controls.
+- `GET /admin/status`, `GET /admin/audit-stats` — Refresh loop and audit bus counters.
+
+---
+
+## Documentation
+
+- [`docs/REALTIME_SETUP.md`](docs/REALTIME_SETUP.md) — Official `DELFI-Timetable GTFS` + `Mobilithek DELFI-Realtime` mTLS setup.
+- [`docs/PROD_CUTOVER_RUNBOOK.md`](docs/PROD_CUTOVER_RUNBOOK.md) — Zero-downtime cutover, WAL reset note, rollback, and 72h soak gates.
+- [`deploy/README.md`](deploy/README.md) — Production VM, systemd timers, Docker, and `rtr-cli` ops guide.
+- [`pipeline/phase2/README.md`](pipeline/phase2/README.md) — Stage 3 live-only training pipeline and benchmark metrics.
+- [`docs/TRANSFER_WALK_DESIGN.md`](docs/TRANSFER_WALK_DESIGN.md) — Transfer walk duration architecture & design decisions.
+- [`docs/RESILIENT_RAIL_RESEARCH_REPORT_V2.html`](docs/RESILIENT_RAIL_RESEARCH_REPORT_V2.html) — Research & benchmark report (v2).
+- [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md) — Retired implementations with `git show` / `git checkout` recovery commands.
+- [`oracles/README.md`](oracles/README.md) — Offline differential verification oracles (never linked into `bins/rtr`).
+- [`DATA_LICENSES.md`](DATA_LICENSES.md), [`NOTICE`](NOTICE), & [`LICENSE`](LICENSE) — Code license, dataset licenses, and attributions.
 
 ---
 
@@ -128,10 +157,9 @@ python3 scripts/verify_e2e.py
 
 Source code is licensed under the **[MIT License](LICENSE)**. External datasets and committed reference files under `data/` remain under their respective upstream licenses — see **[`DATA_LICENSES.md`](DATA_LICENSES.md)** and **[`NOTICE`](NOTICE)** for full details:
 
-- **Static Rail Timetables (`fv_free.zip`, `rv_free.zip`):** `download.gtfs.de` / DELFI e.V. (**CC BY 4.0**)
-- **Live GTFS-RT (`realtime-free.pb`):** `realtime.gtfs.de` / DELFI e.V. (**CC BY-SA 4.0**)
+- **Static Timetables (`DELFI-Timetable GTFS` / `fv_free.zip`, `rv_free.zip`):** DELFI e.V. / Mobilithek / `download.gtfs.de` (**CC BY 4.0**)
+- **Live GTFS-RT (`DELFI-Realtime` / `realtime-free.pb`):** DELFI e.V. / Mobilithek / `realtime.gtfs.de` (**CC BY-SA 4.0**)
 - **Historical DB Delay Archive:** [`piebro/deutsche-bahn-data`](https://huggingface.co/datasets/piebro/deutsche-bahn-data) (**CC BY 4.0**, Deutsche Bahn AG / DB Timetables origin)
-- **Station Coordinates (`stations.csv` → `data/cross_border_stations.json`):** [`trainline-eu/stations`](https://github.com/trainline-eu/stations) (**ODbL v1.0**)
-- **Historical Multi-Year Training Archives (optional):** Bahn-Vorhersage / Mobilithek (**ODbL v1.0**)
-- **Weather (optional):** Deutscher Wetterdienst (DWD) / Bright Sky (**GeoNutzV / CC BY 4.0**)
+- **Station Coordinates (`data/cross_border_stations.json`):** [`trainline-eu/stations`](https://github.com/trainline-eu/stations) (**ODbL v1.0**)
 - **Station Geometry Metadata (`data/hub_platforms.json`):** © OpenStreetMap contributors (**ODbL v1.0**)
+- **Weather (optional training archives):** Deutscher Wetterdienst (DWD) (**GeoNutzV / CC BY 4.0**)

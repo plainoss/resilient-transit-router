@@ -15,6 +15,8 @@ real live-diff regressions documented in the v2 architecture plan).
 | `cross_feed_cliques.csv` | Co-located cross-feed parent station pairs (`2or8 <-> 1ok1`, `d57m <-> 88lx`) within `<= 150.0 m` (zero `transfers.txt` required). |
 | `levels.csv` | Vertical level metadata (`oben`, `tief`, `surface`) plus explicit inter-level walking edge durations and accessibility flags. |
 | `dst_transitions.csv` | DST spring-forward (23h day, `Europe/Berlin` 2026-03-29), fall-back (25h day, `Europe/Berlin` 2026-10-25), and `Europe/London` overnight `>= 24:00:00` noon-minus-12h anchoring vectors. |
+| `eval_audit_synthetic.sqlite` | Compact synthetic SQLite audit DB fixture for testing `rtr-cli`'s read-only importer. |
+| `gen_eval_audit_fixture.py` | Deterministic generator script for `eval_audit_synthetic.sqlite`. |
 
 ## Conventions
 

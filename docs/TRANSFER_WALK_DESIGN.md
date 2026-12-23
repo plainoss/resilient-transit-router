@@ -6,7 +6,7 @@ This document describes how Resilient Rail models hub-specific transfer walking 
 
 ## 1. Motivation & Problem Statement
 
-Before this architecture, `gtfs.rs` merged all co-located parent stops sharing a canonical `station_key` within `450 m` into a single node and assigned a uniform hub-size heuristic (`4 min` small, `5 min` medium, `6 min` Hbf / $\ge 250$ departures/day). That created five concrete modeling failures on real German rail hubs:
+Before this architecture, the legacy v1 GTFS loader (`crates/rtr-ingest/src/gtfs.rs` / `crates/rtr-timetable/src/builder.rs` in v2) merged all co-located parent stops sharing a canonical `station_key` within `450 m` into a single node and assigned a uniform hub-size heuristic (`4 min` small, `5 min` medium, `6 min` Hbf / $\ge 250$ departures/day). That created five concrete modeling failures on real German rail hubs:
 
 1. **Severely underestimated multi-level & wing walks:** At Stuttgart Hbf (Stuttgart 21 interim concourse), transferring between surface ICE/RE tracks and the underground S-Bahn (`tief`) takes **12 min** official MUZ, not 6 min. At München Hbf, crossing between the Starnberger (`Gl. 27–36`) and Holzkirchner (`Gl. 5–10`) wing stations takes **14 min**. At Berlin Hbf (`oben` $\leftrightarrow$ `tief`), Frankfurt Hbf (`main` $\leftrightarrow$ `tief`), Hamburg Hbf, Leipzig Hbf, and Frankfurt Flughafen (`Fernbf` $\leftrightarrow$ `Regionalbf`), official transfer times are **9–12 min**.
 2. **Spurious merges & self-loop legs:** Naive 450 m same-key collapsing merged nearby street/Stadtbahn stops (e.g. Karlsruhe `Vorplatz`, `Albtalbahnhof`, `Poststraße`) into the main rail station, producing >1,800 self-loop legs (`from_stop == to_stop`) in `rv_free.zip`.
@@ -86,10 +86,10 @@ Before this architecture, `gtfs.rs` merged all co-located parent stops sharing a
      - **Pattern B (single-parent child-name zones):** Split single-parent multi-level/wing hubs whose children carry `(tief)` or multi-track wing ranges (`Gl.5-10`, `Gl.27-36`, `Gl.11-12`): `Berlin Hbf` (`oben` / `tief`), `München Hbf` (`main` / `Gl.5-10` / `Gl.27-36`, plus Pattern A `tief`), `Köln Messe/Deutz` (`main` / `Gl.11-12`).
      - **Pattern C (cross-key twins):** Add curated bidirectional footpaths across distinct `station_key`s (`Frankfurt Flughafen Fernbf ↔ Regionalbf = 10m`).
      - **Self-loop elimination:** Collapse consecutive identical stops during trip materialization and filter `from_stop == to_stop` when building connections (0 self-loop legs across 613k+ connections).
-     - **Zero delay-model retraining:** Every sub-hub preserves its parent `station_key`, so `delay_model.json` lookups remain unchanged.
+     - **Zero delay-model retraining:** Every sub-hub preserves its parent station identity, so forecast lookups (now `.rtrm` v2 in `crates/rtr-ml/`) remain unchanged.
   2. **Hub-Level Autocomplete & Multi-Node Queries + GTFS-RT `hub_id` Fallback:**
      - `tt.hubs` aggregates member sub-hubs for deduplicated autocomplete (`/api/stations`) and multi-source Stage 1 Dijkstra (`origin_nodes` / `dest_nodes`), so searching `"Stuttgart Hbf"` discovers both surface ICEs and underground S-Bahns at 0 transfers.
-     - `realtime.rs` falls back across `hub.member_stations` when a GTFS-RT `StopTimeUpdate` specifies only a parent `stop_id` on a split hub.
+     - The RT overlay (`crates/rtr-ingest/src/gtfs_rt.rs` / `crates/rtr-timetable/src/rt_overlay.rs`) falls back across `hub.member_stations` when a GTFS-RT `StopTimeUpdate` specifies only a parent `stop_id` on a split hub.
   3. **End-of-Round `alight_profiles[r][v]` & Precomputed Stage 1 Adjacency:**
      - Because only ~30–60 of 8,266 stations have outgoing footpaths, materializing `alight_profiles[r][v]` (merging `stop_profiles[r][v]` shifted by $w(v,v)$ with neighbor `stop_profiles[r][w]` shifted by $w(v,w)$, indexed by `latest_arr = dep_min - w`) adds `<0.5 ms` overhead, preserves **exact Bellman optimality** in $O(\log K)$ per lookup, and with precomputed `static_fwd`/`static_bwd` adjacency keeps 24h Germany queries at **118–260 ms** (`<300 ms`).
   4. **Stage 3 Platform-Coordinate Refinement:**
