@@ -102,6 +102,67 @@ pub fn mode_allows_service(mode: TicketMode, is_long_distance: bool) -> bool {
     }
 }
 
+/// Zero-copy borrowed view of one trip's stop-times (either contiguous
+/// [`ViewStopTime`]s or split SoA slices from [`rtr_timetable::Timetable`]).
+#[derive(Clone, Copy)]
+pub enum TripStopTimes<'a> {
+    Flat(&'a [ViewStopTime]),
+    Split {
+        stops: &'a [rtr_timetable::idx::StopIdx],
+        times: &'a [rtr_timetable::StopTime],
+    },
+}
+
+impl<'a> TripStopTimes<'a> {
+    #[inline]
+    pub fn len(self) -> usize {
+        match self {
+            Self::Flat(s) => s.len(),
+            Self::Split { stops, times } => stops.len().min(times.len()),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get(self, pos: usize) -> Option<ViewStopTime> {
+        match self {
+            Self::Flat(s) => s.get(pos).copied(),
+            Self::Split { stops, times } => {
+                let s = *stops.get(pos)?;
+                let st = times.get(pos)?;
+                Some(ViewStopTime {
+                    stop: s.0,
+                    seq: st.seq,
+                    sched_arr: st.arr,
+                    sched_dep: st.dep,
+                    pickup: st.pickup,
+                    drop_off: st.drop_off,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    pub fn stop_at(self, pos: usize) -> Option<u32> {
+        match self {
+            Self::Flat(s) => s.get(pos).map(|v| v.stop),
+            Self::Split { stops, .. } => stops.get(pos).map(|s| s.0),
+        }
+    }
+
+    #[inline]
+    pub fn sched_dep_at(self, pos: usize) -> Option<SchedEpoch> {
+        match self {
+            Self::Flat(s) => s.get(pos).map(|v| v.sched_dep),
+            Self::Split { times, .. } => times.get(pos).map(|st| st.dep),
+        }
+    }
+}
+
 /// Abstract dense-index timetable + realtime overlay view consumed by
 /// `rtr-routing`.
 pub trait TimetableView: Sync {
@@ -215,6 +276,14 @@ pub trait TimetableView: Sync {
         None
     }
 
+    /// Upper bound (seconds, `>= 0`) on the magnitude of the most negative (early)
+    /// RT delay across all trips/stops on `route`, used for lossless FIFO upper
+    /// `break` pruning in RAPTOR. Returns `None` if unknown.
+    #[inline]
+    fn route_max_neg_delay_sec(&self, _route: u32) -> Option<i32> {
+        None
+    }
+
     /// Visits trip indices that have realtime overlay records (plus unmatched virtual
     /// trips). Returns `false` if unsupported (caller scans all `0..n_trips()`).
     fn visit_rt_trip_ids(&self, _f: &mut dyn FnMut(u32)) -> bool {
@@ -272,6 +341,43 @@ pub trait TimetableView: Sync {
     fn fill_trip_stop_times(&self, trip: u32, out: &mut Vec<ViewStopTime>) {
         out.clear();
         out.extend(self.trip_stop_times(trip));
+    }
+
+    /// Optional O(1) dense cluster index for `stop`, letting callers skip
+    /// building a per-query `stop -> cluster` table when supported.
+    #[inline]
+    fn stop_cluster_idx(&self, _stop: u32) -> Option<u32> {
+        None
+    }
+
+    /// Optional O(1) dense cluster index for a [`ClusterId`], paired with
+    /// [`Self::stop_cluster_idx`].
+    #[inline]
+    fn cluster_idx(&self, _cluster: &ClusterId) -> Option<u32> {
+        None
+    }
+
+    /// Invokes `f` with a zero-copy [`TripStopTimes`] view of `trip`.
+    #[inline]
+    fn with_trip_stop_times<R>(&self, trip: u32, f: impl FnOnce(TripStopTimes<'_>) -> R) -> R {
+        let owned = self.trip_stop_times(trip);
+        f(TripStopTimes::Flat(&owned))
+    }
+
+    /// Invokes `f` with a zero-copy [`TripStopTimes`] view of trip offset `k`
+    /// on contiguous `route`.
+    #[inline]
+    fn with_route_trip_stop_times<R>(
+        &self,
+        route: u32,
+        k: u32,
+        f: impl FnOnce(TripStopTimes<'_>) -> R,
+    ) -> R {
+        if let Some((first, _)) = self.route_trip_range(route) {
+            self.with_trip_stop_times(first.saturating_add(k), f)
+        } else {
+            f(TripStopTimes::Flat(&[]))
+        }
     }
 
     /// Appends coupling peer trip indices at `(trip, at_stop)` into `out` (cleared first).
@@ -768,6 +874,15 @@ impl TimetableView for SyntheticTimetable {
         if let Some(t) = self.trips.get(trip as usize) {
             out.extend_from_slice(&t.stop_times);
         }
+    }
+
+    #[inline]
+    fn with_trip_stop_times<R>(&self, trip: u32, f: impl FnOnce(TripStopTimes<'_>) -> R) -> R {
+        let slice = self
+            .trips
+            .get(trip as usize)
+            .map_or(&[][..], |t| t.stop_times.as_slice());
+        f(TripStopTimes::Flat(slice))
     }
 
     fn fill_coupling_peers_at(&self, trip: u32, at_stop: u32, out: &mut Vec<u32>) {

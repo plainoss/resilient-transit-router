@@ -53,8 +53,8 @@ pub use oracle::{
 pub use pool::RoutingPool;
 pub use raptor::{
     CandidateItinerary, CandidateTransitLeg, DEFAULT_K_SWEEP_SCALES, DEFAULT_RISK_SLACK_SEC,
-    RaptorConfig, deduplicate_candidates, discover_candidates, discover_candidates_with_corridor,
-    scale_intermediate_transfer_sec,
+    DEFAULT_STATIC_K_SWEEP_SCALES, RaptorConfig, deduplicate_candidates, discover_candidates,
+    discover_candidates_with_corridor, scale_intermediate_transfer_sec,
 };
 pub use rng::{
     AntitheticTrialRng, DEFAULT_MC_TRIALS, DEFAULT_RNG_ALGO, DeterministicRng, RngSeedRecord,
@@ -62,9 +62,10 @@ pub use rng::{
 pub use rtr_core;
 pub use rtr_timetable;
 pub use rtr_timetable_adapter::{
-    OverlayExtraRoutes, TimetableCouplingIndex, TimetableRtView, compute_route_max_pos_delay,
+    OverlayExtraRoutes, TimetableCouplingIndex, TimetableRtView, compute_route_delay_bounds,
+    compute_route_max_pos_delay,
 };
 pub use timetable_view::{
-    ClusterAccess, SyntheticStop, SyntheticTimetable, TimetableView, ViewFootpath, ViewStopRt,
-    ViewStopTime, ViewTripMeta, mode_allows_service,
+    ClusterAccess, SyntheticStop, SyntheticTimetable, TimetableView, TripStopTimes, ViewFootpath,
+    ViewStopRt, ViewStopTime, ViewTripMeta, mode_allows_service,
 };

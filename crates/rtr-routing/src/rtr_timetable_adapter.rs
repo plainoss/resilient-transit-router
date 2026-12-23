@@ -14,7 +14,8 @@ use rtr_timetable::{AddedTrip, CouplingKind, RtOverlay, Timetable};
 
 use crate::hub_transfers::CompiledHubTransfers;
 use crate::timetable_view::{
-    ClusterAccess, TimetableView, ViewFootpath, ViewStopRt, ViewStopTime, ViewTripMeta,
+    ClusterAccess, TimetableView, TripStopTimes, ViewFootpath, ViewStopRt, ViewStopTime,
+    ViewTripMeta,
 };
 
 /// Precomputed coupling maps derived solely from an immutable [`Timetable`].
@@ -90,10 +91,13 @@ impl OverlayExtraRoutes {
     }
 }
 
-/// Computes per-route upper bounds (seconds, `>= 0`) on positive RT delays for
-/// lossless RT FIFO binary search in RAPTOR.
-pub fn compute_route_max_pos_delay(timetable: &Timetable, rt: &RtOverlay) -> Vec<i32> {
-    let mut max_delay = vec![0i32; timetable.n_routes()];
+/// Computes per-route upper bounds (seconds, `>= 0`) on positive delays and
+/// magnitudes of negative (early) RT delays in a single pass over `rt.trips`,
+/// for lossless RT FIFO binary search and upper `break` pruning in RAPTOR.
+pub fn compute_route_delay_bounds(timetable: &Timetable, rt: &RtOverlay) -> (Vec<i32>, Vec<i32>) {
+    let n_routes = timetable.n_routes();
+    let mut max_pos = vec![0i32; n_routes];
+    let mut max_neg = vec![0i32; n_routes];
     for (&tidx, tr) in &rt.trips {
         if tr.state.is_unavailable() {
             continue;
@@ -101,30 +105,57 @@ pub fn compute_route_max_pos_delay(timetable: &Timetable, rt: &RtOverlay) -> Vec
         let Some(trip) = timetable.trip(tidx) else {
             continue;
         };
-        let mut trip_max = tr.trip_delay_sec.unwrap_or(0).max(0);
+        let mut trip_pos = tr.trip_delay_sec.unwrap_or(0).max(0);
+        let mut trip_neg = tr
+            .trip_delay_sec
+            .filter(|&d| d < 0)
+            .map_or(0, i32::saturating_neg);
         for ev in &tr.stop_events {
             if ev.is_unavailable() || ev.state == RealtimeState::NoData {
                 continue;
             }
-            if let Some(d) = ev.dep_delay_sec
-                && d > trip_max
-            {
-                trip_max = d;
+            if let Some(d) = ev.dep_delay_sec {
+                if d > trip_pos {
+                    trip_pos = d;
+                } else if d < 0 {
+                    let neg = d.saturating_neg();
+                    if neg > trip_neg {
+                        trip_neg = neg;
+                    }
+                }
             }
-            if let Some(d) = ev.arr_delay_sec
-                && d > trip_max
-            {
-                trip_max = d;
+            if let Some(d) = ev.arr_delay_sec {
+                if d > trip_pos {
+                    trip_pos = d;
+                } else if d < 0 {
+                    let neg = d.saturating_neg();
+                    if neg > trip_neg {
+                        trip_neg = neg;
+                    }
+                }
             }
         }
-        if trip_max > 0
-            && let Some(slot) = max_delay.get_mut(trip.route.0 as usize)
-            && trip_max > *slot
+        let r_idx = trip.route.0 as usize;
+        if trip_pos > 0
+            && let Some(slot) = max_pos.get_mut(r_idx)
+            && trip_pos > *slot
         {
-            *slot = trip_max;
+            *slot = trip_pos;
+        }
+        if trip_neg > 0
+            && let Some(slot) = max_neg.get_mut(r_idx)
+            && trip_neg > *slot
+        {
+            *slot = trip_neg;
         }
     }
-    max_delay
+    (max_pos, max_neg)
+}
+
+/// Computes per-route upper bounds (seconds, `>= 0`) on positive RT delays for
+/// lossless RT FIFO binary search in RAPTOR.
+pub fn compute_route_max_pos_delay(timetable: &Timetable, rt: &RtOverlay) -> Vec<i32> {
+    compute_route_delay_bounds(timetable, rt).0
 }
 
 /// Adapter wrapping `(Arc<Timetable>, Arc<RtOverlay>)` borrows for routing.
@@ -137,6 +168,7 @@ pub struct TimetableRtView<'a> {
     extra: Cow<'a, OverlayExtraRoutes>,
     couplings: Cow<'a, TimetableCouplingIndex>,
     route_max_pos_delay: Option<&'a [i32]>,
+    route_max_neg_delay: Option<&'a [i32]>,
     hub_transfers: Option<&'a CompiledHubTransfers>,
     trip_juids: Option<&'a [Option<JourneyUidV2>]>,
     min_policy_transfer_sec: u32,
@@ -153,6 +185,7 @@ impl<'a> TimetableRtView<'a> {
             extra: Cow::Owned(extra),
             couplings: Cow::Owned(couplings),
             route_max_pos_delay: None,
+            route_max_neg_delay: None,
             hub_transfers: None,
             trip_juids: None,
             min_policy_transfer_sec,
@@ -166,6 +199,7 @@ impl<'a> TimetableRtView<'a> {
         couplings: &'a TimetableCouplingIndex,
         extra: &'a OverlayExtraRoutes,
         route_max_pos_delay: &'a [i32],
+        route_max_neg_delay: &'a [i32],
     ) -> Self {
         let min_policy_transfer_sec = Self::compute_min_policy(timetable);
         Self {
@@ -174,6 +208,7 @@ impl<'a> TimetableRtView<'a> {
             extra: Cow::Borrowed(extra),
             couplings: Cow::Borrowed(couplings),
             route_max_pos_delay: Some(route_max_pos_delay),
+            route_max_neg_delay: Some(route_max_neg_delay),
             hub_transfers: None,
             trip_juids: None,
             min_policy_transfer_sec,
@@ -847,6 +882,12 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         slice.get(route as usize).copied()
     }
 
+    #[inline]
+    fn route_max_neg_delay_sec(&self, route: u32) -> Option<i32> {
+        let slice = self.route_max_neg_delay?;
+        slice.get(route as usize).copied()
+    }
+
     fn visit_rt_trip_ids(&self, f: &mut dyn FnMut(u32)) -> bool {
         for &tidx in self.rt.trips.keys() {
             f(tidx.0);
@@ -952,6 +993,76 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 is_inter_level: matches!(fp.kind, rtr_timetable::FootpathKind::InterLevel),
                 step_free: fp.step_free,
             });
+        }
+    }
+
+    #[inline]
+    fn stop_cluster_idx(&self, stop: u32) -> Option<u32> {
+        self.timetable.cluster_of(StopIdx(stop)).map(|c| c.0)
+    }
+
+    #[inline]
+    fn cluster_idx(&self, cluster: &ClusterId) -> Option<u32> {
+        self.timetable.cluster_idx(cluster).map(|c| c.0)
+    }
+
+    #[inline]
+    fn with_trip_stop_times<R>(&self, trip: u32, f: impl FnOnce(TripStopTimes<'_>) -> R) -> R {
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t {
+            let tidx = TripIdx(trip);
+            let stops = self.timetable.stops_of_trip(tidx);
+            let times = self.timetable.stop_times_of_trip(tidx);
+            f(TripStopTimes::Split { stops, times })
+        } else {
+            let idx = (trip - base_t) as usize;
+            if let Some(added) = self.extra_trip(idx) {
+                f(TripStopTimes::Split {
+                    stops: added.stops.as_slice(),
+                    times: added.sched_times.as_slice(),
+                })
+            } else {
+                f(TripStopTimes::Flat(&[]))
+            }
+        }
+    }
+
+    #[inline]
+    fn with_route_trip_stop_times<R>(
+        &self,
+        route: u32,
+        k: u32,
+        f: impl FnOnce(TripStopTimes<'_>) -> R,
+    ) -> R {
+        let base_r = self.timetable.n_routes() as u32;
+        if route < base_r {
+            let (stops, times) = self.timetable.route_trip_stop_times(RouteIdx(route), k);
+            f(TripStopTimes::Split { stops, times })
+        } else {
+            let idx = (route - base_r) as usize;
+            if let Some(added) = self.extra_trip(idx) {
+                f(TripStopTimes::Split {
+                    stops: added.stops.as_slice(),
+                    times: added.sched_times.as_slice(),
+                })
+            } else {
+                f(TripStopTimes::Flat(&[]))
+            }
+        }
+    }
+
+    fn first_route_trip_at_or_after(
+        &self,
+        route: u32,
+        pos: usize,
+        min_dep: rtr_core::SchedEpoch,
+    ) -> Option<u32> {
+        let base_r = self.timetable.n_routes() as u32;
+        if route < base_r {
+            self.timetable
+                .first_trip_offset_at_or_after(RouteIdx(route), pos, min_dep)
+        } else {
+            Some(0)
         }
     }
 
