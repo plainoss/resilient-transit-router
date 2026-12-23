@@ -144,7 +144,8 @@
       "lat": 50.940871,
       "lon": 6.975,
       "tier": 1,
-      "hub_key": "koeln messe deutz"
+      "hub_key": "koeln messe deutz",
+      "ifopt_prefix": "de:05315:11901"
     },
     {
       "eva": "8010205",
@@ -188,7 +189,8 @@
       "lat": 51.956563,
       "lon": 7.635716,
       "tier": 1,
-      "hub_key": "muenster westf hbf"
+      "hub_key": "muenster westf hbf",
+      "ifopt_prefix": "de:05515:41000"
     },
     {
       "eva": "8000284",
@@ -231,7 +233,8 @@
       "name": "Aachen Hbf",
       "lat": 50.767802,
       "lon": 6.091495,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:05334:1008"
     },
     {
       "eva": "8000013",
@@ -246,7 +249,8 @@
       "name": "Basel Badischer Bahnhof",
       "lat": 47.567292,
       "lon": 7.607804,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "ch:1:sloid:90"
     },
     {
       "eva": "8011102",
@@ -277,28 +281,32 @@
       "name": "Bielefeld Hbf",
       "lat": 52.029258,
       "lon": 8.532722,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:05711:5500"
     },
     {
       "eva": "8000041",
       "name": "Bochum Hbf",
       "lat": 51.478651,
       "lon": 7.224109,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:05911:5194"
     },
     {
       "eva": "8000044",
       "name": "Bonn Hbf",
       "lat": 50.732007,
       "lon": 7.097136,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:05314:61101"
     },
     {
       "eva": "8000049",
       "name": "Braunschweig Hbf",
       "lat": 52.252236,
       "lon": 10.539699,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:03101:178"
     },
     {
       "eva": "8000068",
@@ -321,14 +329,16 @@
       "name": "Düsseldorf Flughafen",
       "lat": 51.292008,
       "lon": 6.786837,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:05111:18488"
     },
     {
       "eva": "8000107",
       "name": "Freiburg (Breisgau) Hbf",
       "lat": 47.99769,
       "lon": 7.841594,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:08311:6508"
     },
     {
       "eva": "8000115",
@@ -359,7 +369,8 @@
       "name": "Halle (Saale) Hbf",
       "lat": 51.477509,
       "lon": 11.987088,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:15002:8010159"
     },
     {
       "eva": "8002553",
@@ -390,7 +401,8 @@
       "name": "Hamm (Westf)",
       "lat": 51.678077,
       "lon": 7.807823,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:05915:7756"
     },
     {
       "eva": "8000156",
@@ -461,7 +473,8 @@
       "name": "Oberhausen Hbf",
       "lat": 51.475118,
       "lon": 6.852036,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:05119:14022"
     },
     {
       "eva": "8000290",
@@ -476,7 +489,8 @@
       "name": "Osnabrück Hbf",
       "lat": 52.272848,
       "lon": 8.061777,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:03404:71612"
     },
     {
       "eva": "8000309",
@@ -491,7 +505,8 @@
       "name": "Rostock Hbf",
       "lat": 54.078323,
       "lon": 12.131706,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:13003:1489"
     },
     {
       "eva": "8000323",
@@ -514,7 +529,8 @@
       "name": "Wuppertal Hbf",
       "lat": 51.254334,
       "lon": 7.149381,
-      "tier": 2
+      "tier": 2,
+      "ifopt_prefix": "de:05124:11376"
     }
   ]
 }
