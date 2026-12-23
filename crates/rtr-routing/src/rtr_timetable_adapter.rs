@@ -26,7 +26,9 @@ pub struct TimetableRtView<'a> {
     extra_trips: Vec<&'a AddedTrip>,
     extra_stop_routes: HashMap<u32, Vec<(u32, u32)>>,
     couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>>,
+    couplings_by_trip: HashMap<u32, Vec<u32>>,
     hub_transfers: Option<&'a CompiledHubTransfers>,
+    trip_juids: Option<&'a [Option<JourneyUidV2>]>,
     min_policy_transfer_sec: u32,
 }
 
@@ -52,7 +54,12 @@ impl<'a> TimetableRtView<'a> {
             extra_trips.push(added);
         }
         let mut couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        let mut couplings_by_trip: HashMap<u32, Vec<u32>> = HashMap::new();
         for c in timetable.couplings() {
+            couplings_by_trip.entry(c.a.0).or_default().push(c.b.0);
+            if c.b != c.a {
+                couplings_by_trip.entry(c.b.0).or_default().push(c.a.0);
+            }
             if matches!(c.kind, CouplingKind::Split | CouplingKind::Join) {
                 couplings_by_trip_stop
                     .entry((c.a.0, c.at_stop.0))
@@ -75,9 +82,18 @@ impl<'a> TimetableRtView<'a> {
             extra_trips,
             extra_stop_routes,
             couplings_by_trip_stop,
+            couplings_by_trip,
             hub_transfers: None,
+            trip_juids: None,
             min_policy_transfer_sec,
         }
+    }
+
+    /// Attaches precomputed per-`TripIdx` `JourneyUidV2` table so RAPTOR never
+    /// recomputes SHA-256 on hot paths.
+    pub fn with_trip_juids(mut self, trip_juids: Option<&'a [Option<JourneyUidV2>]>) -> Self {
+        self.trip_juids = trip_juids;
+        self
     }
 
     /// Attaches precompiled hub transfer walk overrides (from `transfer_times.json`).
@@ -115,6 +131,44 @@ impl<'a> TimetableRtView<'a> {
         default_sec
     }
 
+    /// Computes canonical `JourneyUidV2` for every static trip in parallel so
+    /// hot-path RAPTOR routing and `/api/trip?journey_uid=...` never recompute
+    /// SHA-256 per request.
+    pub fn precompute_trip_juids(tt: &Timetable) -> Vec<Option<JourneyUidV2>> {
+        use rayon::prelude::*;
+        let n = tt.n_trips();
+        (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let tidx = TripIdx(i as u32);
+                let t = tt.trip(tidx)?;
+                let line = tt.line(t.line)?;
+                let feed = tt.feed(t.feed);
+                let op = match line.operator_uid.clone() {
+                    Some(op) => op,
+                    None => {
+                        let fid = feed
+                            .map(|f| f.id.clone())
+                            .or_else(|| FeedId::new("gtfs").ok())?;
+                        Self::fallback_operator_uid(&fid)?
+                    }
+                };
+                let stops = tt.stops_of_trip(tidx);
+                let service_date = t.service_date.format("%Y-%m-%d").to_string();
+                Self::compute_juid_for(
+                    tt,
+                    &op,
+                    &line.service_class,
+                    &line.short_name,
+                    stops.first().copied(),
+                    stops.last().copied(),
+                    &service_date,
+                    t.gtfs_id.as_str(),
+                )
+            })
+            .collect()
+    }
+
     pub fn timetable(&self) -> &'a Timetable {
         self.timetable
     }
@@ -131,8 +185,8 @@ impl<'a> TimetableRtView<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compute_juid(
-        &self,
+    fn compute_juid_for(
+        tt: &Timetable,
         op: &OperatorUid,
         service_class: &str,
         line_name: &str,
@@ -147,10 +201,10 @@ impl<'a> TimetableRtView<'a> {
                 .ok()
         };
         let origin_cluster = first_stop
-            .and_then(|s| self.timetable.cluster_id_of(s).cloned())
+            .and_then(|s| tt.cluster_id_of(s).cloned())
             .or_else(fallback_cluster);
         let dest_cluster = last_stop
-            .and_then(|s| self.timetable.cluster_id_of(s).cloned())
+            .and_then(|s| tt.cluster_id_of(s).cloned())
             .or_else(fallback_cluster);
         if let (Some(oc), Some(dc)) = (origin_cluster, dest_cluster) {
             let key = JourneyUidKey {
@@ -446,7 +500,6 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 }
             };
             let stops = self.timetable.stops_of_trip(tidx);
-            let service_date = t.service_date.format("%Y-%m-%d").to_string();
             let line_name = if !line.is_long_distance && !line.short_name.is_empty() {
                 line.short_name.clone()
             } else if !t.short_name.is_empty() {
@@ -454,15 +507,21 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             } else {
                 line.short_name.clone()
             };
-            let juid = self.compute_juid(
-                &op,
-                &line.service_class,
-                &line.short_name,
-                stops.first().copied(),
-                stops.last().copied(),
-                &service_date,
-                t.gtfs_id.as_str(),
-            )?;
+            let juid = if let Some(Some(pre)) = self.trip_juids.and_then(|v| v.get(trip as usize)) {
+                pre.clone()
+            } else {
+                let service_date = t.service_date.format("%Y-%m-%d").to_string();
+                Self::compute_juid_for(
+                    self.timetable,
+                    &op,
+                    &line.service_class,
+                    &line.short_name,
+                    stops.first().copied(),
+                    stops.last().copied(),
+                    &service_date,
+                    t.gtfs_id.as_str(),
+                )?
+            };
             let rt_state = self.rt.trip_state(tidx);
             let is_added = matches!(rt_state, RealtimeState::Added | RealtimeState::Duplicated);
             let block_id = t
@@ -471,10 +530,10 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .map(|b| b.id.clone());
             let stay_seated_next = self.timetable.stay_seated_next(tidx).map(|nt| nt.0);
             let coupling_peers = self
-                .timetable
-                .couplings_of(tidx)
-                .map(|c| if c.a == tidx { c.b.0 } else { c.a.0 })
-                .collect();
+                .couplings_by_trip
+                .get(&trip)
+                .cloned()
+                .unwrap_or_default();
             Some(ViewTripMeta {
                 trip_idx: trip,
                 line_name,
@@ -507,7 +566,8 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 None => Self::fallback_operator_uid(&added.feed)?,
             };
             let service_date = added.signature.service_date.format("%Y-%m-%d").to_string();
-            let juid = self.compute_juid(
+            let juid = Self::compute_juid_for(
+                self.timetable,
                 &op,
                 &service_class,
                 &line_name,
@@ -613,6 +673,17 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                     }),
             )
         }
+    }
+
+    #[inline]
+    fn trip_juid(&self, trip: u32) -> Option<JourneyUidV2> {
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t
+            && let Some(slot) = self.trip_juids.and_then(|v| v.get(trip as usize))
+        {
+            return slot.clone();
+        }
+        self.trip_meta(trip).map(|m| m.journey_uid)
     }
 
     fn trip_is_added_or_duplicated(&self, trip: u32) -> bool {

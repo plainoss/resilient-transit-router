@@ -264,7 +264,8 @@ impl ShadowForecastSlots {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let view = TimetableRtView::new(&job.snapshot.timetable, &job.snapshot.overlay)
-                .with_hub_transfers(job.snapshot.hub_transfers.as_deref());
+                .with_hub_transfers(job.snapshot.hub_transfers.as_deref())
+                .with_trip_juids(Some(&job.snapshot.trip_juids));
             let result = route_query_in_pool(
                 &job.pool,
                 &view,

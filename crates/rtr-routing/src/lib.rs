@@ -19,9 +19,11 @@ pub mod timetable_view;
 
 pub use calendar::{CalendarFeatures, HolidayCalendar};
 pub use copula::{
-    credited_live_dep_delay_min, entropic_combine_slices, entropic_combine_two, factor_copula_u,
-    gram_schmidt_coupled_z_leg, norm_cdf, norm_inv_cdf, sample_chi2_nu, sample_delay_from_pmf15,
-    sample_triangular_with, student_t_cdf, walk_triangular_params_with_platform,
+    Chi2Params, StudentTCdfParams, credited_live_dep_delay_min, entropic_combine_slices,
+    entropic_combine_two, entropic_combine_uniform, factor_copula_u, factor_copula_u_fast,
+    gram_schmidt_coupled_z_leg, norm_cdf, norm_inv_cdf, precompute_pmf15_cdf, sample_chi2_nu,
+    sample_delay_from_cdf15, sample_delay_from_pmf15, sample_triangular_with, student_t_cdf,
+    walk_triangular_params_with_platform,
 };
 pub use corridor::{
     BackwardCorridorBound, CorridorConfig, UNREACHABLE_SEC, brute_force_feasible_sequences,
@@ -39,7 +41,8 @@ pub use hub_transfers::{
 };
 pub use meat::{
     ItineraryMetrics, LegSummary, ResilientItinerary, RouteResponse, RoutingConfig,
-    evaluate_joint_meat_dp, route_query, route_query_in_pool, score_candidates,
+    evaluate_joint_meat_dp, route_query, route_query_in_pool, route_query_in_pool_with_corridor,
+    score_candidates,
 };
 pub use oracle::{
     NigiriOracleFixture, NigiriRecordedItinerary, NigiriRecordedLeg, NormalizedTransitLeg,
@@ -49,7 +52,8 @@ pub use oracle::{
 pub use pool::RoutingPool;
 pub use raptor::{
     CandidateItinerary, CandidateTransitLeg, DEFAULT_K_SWEEP_SCALES, DEFAULT_RISK_SLACK_SEC,
-    RaptorConfig, deduplicate_candidates, discover_candidates, scale_intermediate_transfer_sec,
+    RaptorConfig, deduplicate_candidates, discover_candidates, discover_candidates_with_corridor,
+    scale_intermediate_transfer_sec,
 };
 pub use rng::{
     AntitheticTrialRng, DEFAULT_MC_TRIALS, DEFAULT_RNG_ALGO, DeterministicRng, RngSeedRecord,

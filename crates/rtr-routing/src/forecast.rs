@@ -252,10 +252,14 @@ impl ForecastSource for NoForecastSource {
 }
 
 /// In-memory forecast map for tests, replay fixtures, and snapshot adapters.
+///
+/// Keyed by `JourneyUidV2 -> sorted Vec<(stop_seq, StopEventForecast)>` so
+/// lookups borrow `&JourneyUidV2` with zero heap `String` clones.
 #[derive(Debug, Clone)]
 pub struct InMemoryForecastSource {
     meta: ForecastSnapshotMeta,
-    events: HashMap<(JourneyUidV2, u32), StopEventForecast>,
+    events: HashMap<JourneyUidV2, Vec<(u32, StopEventForecast)>>,
+    count: usize,
 }
 
 impl InMemoryForecastSource {
@@ -263,19 +267,38 @@ impl InMemoryForecastSource {
         Self {
             meta,
             events: HashMap::new(),
+            count: 0,
         }
     }
 
     pub fn insert(&mut self, journey_uid: JourneyUidV2, stop_seq: u32, fc: StopEventForecast) {
-        self.events.insert((journey_uid, stop_seq), fc);
+        let stops = self.events.entry(journey_uid).or_default();
+        match stops.binary_search_by_key(&stop_seq, |&(s, _)| s) {
+            Ok(idx) => {
+                if let Some(slot) = stops.get_mut(idx) {
+                    slot.1 = fc;
+                }
+            }
+            Err(idx) => {
+                stops.insert(idx, (stop_seq, fc));
+                self.count = self.count.saturating_add(1);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.events.len()
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
+        self.count == 0
+    }
+
+    /// Iterates over all `(journey_uid, stop_seq, forecast)` entries.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&JourneyUidV2, u32, &StopEventForecast)> {
+        self.events
+            .iter()
+            .flat_map(|(uid, stops)| stops.iter().map(move |&(seq, ref fc)| (uid, seq, fc)))
     }
 }
 
@@ -284,12 +307,15 @@ impl ForecastSource for InMemoryForecastSource {
         self.meta.clone()
     }
 
+    #[inline]
     fn event_forecast(
         &self,
         journey_uid: &JourneyUidV2,
         stop_seq: u32,
     ) -> Option<&StopEventForecast> {
-        self.events.get(&(journey_uid.clone(), stop_seq))
+        let stops = self.events.get(journey_uid)?;
+        let idx = stops.binary_search_by_key(&stop_seq, |&(s, _)| s).ok()?;
+        stops.get(idx).map(|(_, fc)| fc)
     }
 }
 

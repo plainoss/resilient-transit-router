@@ -171,6 +171,127 @@ fn reg_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
     }
 }
 
+/// Precomputed per-query Student-`t` CDF parameters so `ln_gamma` is never
+/// evaluated inside the Monte Carlo inner loop.
+#[derive(Debug, Clone, Copy)]
+pub struct StudentTCdfParams {
+    pub df: f64,
+    pub half_df: f64,
+    pub log_beta_norm: f64,
+    pub split_x: f64,
+}
+
+impl StudentTCdfParams {
+    /// Returns `None` for the Gaussian sentinel (`nu == 0.0`).
+    pub fn new(nu: StudentNu) -> Option<Self> {
+        if nu.is_gaussian() {
+            return None;
+        }
+        let df = f64::from(nu.get());
+        let half_df = 0.5 * df;
+        let b = 0.5;
+        let log_beta_norm = ln_gamma(half_df + b) - ln_gamma(half_df) - ln_gamma(b);
+        let split_x = (half_df + 1.0) / (half_df + b + 2.0);
+        Some(Self {
+            df,
+            half_df,
+            log_beta_norm,
+            split_x,
+        })
+    }
+
+    #[inline]
+    pub fn cdf(&self, x: f64) -> f64 {
+        if !x.is_finite() {
+            return if x.is_sign_negative() { 0.0 } else { 1.0 };
+        }
+        let x_beta = self.df / (self.df + x * x);
+        let ib = if x_beta <= 0.0 {
+            0.0
+        } else if x_beta >= 1.0 {
+            1.0
+        } else {
+            let a = self.half_df;
+            let b = 0.5;
+            let bt = (self.log_beta_norm + a * x_beta.ln() + b * (1.0 - x_beta).ln()).exp();
+            if x_beta < self.split_x {
+                bt * betacf(a, b, x_beta) / a
+            } else {
+                1.0 - bt * betacf(b, a, 1.0 - x_beta) / b
+            }
+        };
+        if x >= 0.0 {
+            (1.0 - 0.5 * ib).clamp(0.0, 1.0)
+        } else {
+            (0.5 * ib).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Precomputed Marsaglia-Tsang parameters for `chi^2(nu)`.
+#[derive(Debug, Clone, Copy)]
+pub struct Chi2Params {
+    pub d: f64,
+    pub c: f64,
+    pub fallback_nu: f64,
+}
+
+impl Chi2Params {
+    pub fn new(nu: StudentNu) -> Option<Self> {
+        if nu.is_gaussian() {
+            return None;
+        }
+        let alpha = 0.5 * f64::from(nu.get());
+        let d = alpha - 1.0 / 3.0;
+        let c = 1.0 / (9.0 * d).sqrt();
+        Some(Self {
+            d,
+            c,
+            fallback_nu: f64::from(nu.get()),
+        })
+    }
+
+    #[inline]
+    pub fn sample(&self, rng: &mut DeterministicRng) -> f64 {
+        for _ in 0..1024 {
+            let z = rng.gen_std_normal();
+            let v = 1.0 + self.c * z;
+            if v <= 0.0 {
+                continue;
+            }
+            let v3 = v * v * v;
+            let u = rng.gen_f64().clamp(1e-12, 1.0 - 1e-12);
+            let z2 = z * z;
+            if u < 1.0 - 0.0331 * (z2 * z2) || u.ln() < 0.5 * z2 + self.d * (1.0 - v3 + v3.ln()) {
+                return (2.0 * self.d * v3).max(1e-12);
+            }
+        }
+        self.fallback_nu
+    }
+}
+
+/// Allocation-free hot-path copula uniform using precomputed `f64` loadings
+/// and optional [`StudentTCdfParams`] (for `alpha_mult == 1.0`).
+#[inline]
+pub fn factor_copula_u_fast(
+    loadings: &[f64; FactorVec::DIM],
+    idio_sd: f64,
+    z_macro: &[f64; FactorVec::DIM],
+    eps_e: f64,
+    t_scale: f64,
+    t_params: Option<&StudentTCdfParams>,
+) -> f64 {
+    let mut dot = 0.0f64;
+    for i in 0..FactorVec::DIM {
+        dot += loadings[i] * z_macro[i];
+    }
+    let z_e = dot + idio_sd * eps_e;
+    match t_params {
+        None => norm_cdf(z_e).clamp(1e-12, 1.0 - 1e-12),
+        Some(tp) => tp.cdf(t_scale * z_e).clamp(1e-12, 1.0 - 1e-12),
+    }
+}
+
 /// Student-`t` CDF supporting continuous `f32` degrees of freedom via
 /// [`StudentNu`] (`0.0` = Gaussian sentinel, `>= 3.0` = Student-`t`).
 #[inline]
@@ -377,6 +498,78 @@ pub fn sample_triangular_with<F: FnMut() -> f64>(mut gen_u: F, a: f64, c: f64, b
         a + (u * span * (c - a)).max(0.0).sqrt()
     } else {
         b - ((1.0 - u) * span * (b - c)).max(0.0).sqrt()
+    }
+}
+
+/// Precomputes cumulative 15-bin delay CDF for fast repeated inverse-CDF sampling.
+#[inline]
+pub fn precompute_pmf15_cdf(
+    pmf: &[f32; NUM_DELAY_BINS],
+) -> ([f64; NUM_DELAY_BINS], [f64; NUM_DELAY_BINS]) {
+    let mut probs = [0.0f64; NUM_DELAY_BINS];
+    let mut cdfs = [0.0f64; NUM_DELAY_BINS];
+    let mut acc = 0.0f64;
+    for b in 0..NUM_DELAY_BINS {
+        let p_b = f64::from(pmf[b]).max(0.0);
+        probs[b] = p_b;
+        acc += p_b;
+        cdfs[b] = acc;
+    }
+    (probs, cdfs)
+}
+
+/// Continuous inverse-CDF sampling using precomputed `(probs, cdfs)`.
+#[inline]
+pub fn sample_delay_from_cdf15(
+    probs: &[f64; NUM_DELAY_BINS],
+    cdfs: &[f64; NUM_DELAY_BINS],
+    u: f64,
+) -> f64 {
+    let mut prev_cdf = 0.0f64;
+    for (b, &(lo, hi)) in DELAY_BIN_BOUNDS_MIN.iter().enumerate() {
+        let cdf = cdfs[b];
+        if u <= cdf || b == NUM_DELAY_BINS - 1 {
+            if b == 0 {
+                return 0.0;
+            }
+            let p_b = probs[b];
+            let frac = if p_b > 1e-12 {
+                ((u - prev_cdf) / p_b).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            return (lo + frac * (hi - lo)).max(0.0);
+        }
+        prev_cdf = cdf;
+    }
+    0.0
+}
+
+/// Uniform-weight entropic risk combination (avoids allocating a `probs` buffer).
+#[inline]
+pub fn entropic_combine_uniform(vals: &[f64], theta: f64) -> f64 {
+    let count = vals.len();
+    if count == 0 {
+        return 1e12;
+    }
+    if count == 1 {
+        return vals[0];
+    }
+    let inv_n = 1.0 / (count as f64);
+    if theta <= 1e-6 {
+        vals.iter().copied().sum::<f64>() * inv_n
+    } else {
+        let mut m = f64::NEG_INFINITY;
+        for &v in vals {
+            if v > m {
+                m = v;
+            }
+        }
+        let mut s = 0.0;
+        for &v in vals {
+            s += (theta * (v - m)).exp();
+        }
+        m + (s * inv_n).max(1e-300).ln() / theta
     }
 }
 

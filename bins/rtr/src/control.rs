@@ -28,14 +28,14 @@ use rtr_ml::rtr_core::{
 };
 use rtr_ml::{
     CalibRecord, CancelCalibRecord, CancelCalibrator, CausalRecalibrator,
-    DEFAULT_MIN_RECALIB_SAMPLES, HURDLE_DELTA_F64, HourlyWal, LatestWinsTrigger,
-    MAX_RETENTION_HOURS, MIN_RETENTION_HOURS, ModelSpec, RECALIB_TAU_EFF, RtrmEngine, RtrmInputs,
-    RtrmOutputs, apply_cancel_prob, load_rtrm_v2, moln_cdf_f64, moln_mean_f64, moln_quantile_f64,
+    DEFAULT_MIN_RECALIB_SAMPLES, HourlyWal, LatestWinsTrigger, MAX_RETENTION_HOURS,
+    MIN_RETENTION_HOURS, ModelSpec, RECALIB_TAU_EFF, RtrmEngine, RtrmInputs, RtrmOutputs,
+    apply_cancel_prob, load_rtrm_v2, moln_cdf_f64, moln_mean_f64, moln_quantile_f64,
     parse_verifying_key,
 };
 use rtr_serve::rtr_routing::{
     DELAY_BIN_BOUNDS_MIN, ForecastAvailability, ForecastSnapshotMeta, HolidayCalendar,
-    InMemoryForecastSource, MolnParams, NUM_DELAY_BINS, StopEventForecast,
+    InMemoryForecastSource, NUM_DELAY_BINS, StopEventForecast,
 };
 use rtr_serve::rtr_timetable::{
     ClusterIdx, LineIdx, RouteIdx, RtOverlay, Timetable, TripIdx, haversine_m,
@@ -2335,6 +2335,51 @@ fn refit_recalibrators(
     cm
 }
 
+/// Retains recently inferred `(journey_uid, stop_seq)` forecasts for 4 hours
+/// so in-progress and recently-departed trips keep ML predictions visible.
+const FORECAST_HISTORY_TTL_SEC: i64 = 4 * 3600;
+const FORECAST_HISTORY_MAX_EVENTS: usize = 500_000;
+
+#[derive(Default)]
+struct ForecastRetention {
+    /// `(juid, seq) -> (last_inferred_ts, forecast)`.
+    entries: HashMap<(JourneyUidV2, u32), (EpochSec, StopEventForecast)>,
+}
+
+impl ForecastRetention {
+    fn merge_into(&mut self, source: &mut InMemoryForecastSource, now: EpochSec) {
+        let cutoff = now.get().saturating_sub(FORECAST_HISTORY_TTL_SEC);
+        self.entries.retain(|_, (ts, _)| ts.get() >= cutoff);
+        let fresh_keys: std::collections::HashSet<(JourneyUidV2, u32)> = source
+            .iter_entries()
+            .map(|(u, s, _)| (u.clone(), s))
+            .collect();
+        for (u, s, fc) in source.iter_entries() {
+            self.entries.insert((u.clone(), s), (now, fc.clone()));
+        }
+        if self.entries.len() > FORECAST_HISTORY_MAX_EVENTS {
+            let mut by_age: Vec<(EpochSec, JourneyUidV2, u32)> = self
+                .entries
+                .iter()
+                .map(|((u, s), (ts, _))| (*ts, u.clone(), *s))
+                .collect();
+            by_age.sort_unstable_by_key(|(ts, _, _)| ts.get());
+            let drop_n = self
+                .entries
+                .len()
+                .saturating_sub(FORECAST_HISTORY_MAX_EVENTS);
+            for (_, u, s) in by_age.into_iter().take(drop_n) {
+                self.entries.remove(&(u, s));
+            }
+        }
+        for ((u, s), (_, fc)) in &self.entries {
+            if !fresh_keys.contains(&(u.clone(), *s)) {
+                source.insert(u.clone(), *s, fc.clone());
+            }
+        }
+    }
+}
+
 fn run_inference_worker(
     state: Arc<AppState>,
     slots: Arc<Mutex<EngineSlots>>,
@@ -2350,6 +2395,7 @@ fn run_inference_worker(
     let mut last_refit_hour: Option<i64> = None;
     let mut hub_topo_cache: Option<HubTopologyCache> = None;
     let mut rt_history = RtHistoryState::default();
+    let mut forecast_retention = ForecastRetention::default();
 
     // Replay retained WAL segments on startup so online calibration survives restarts.
     if params.enable_recalibrator {
@@ -2481,7 +2527,8 @@ fn run_inference_worker(
                         Some(&rt_history),
                         active_recal,
                     ) {
-                        Ok(Some((source, stats, candidates))) => {
+                        Ok(Some((mut source, stats, candidates))) => {
+                            forecast_retention.merge_into(&mut source, now);
                             let gen_id = state.world.next_forecast_generation();
                             state.world.publish_forecast(ForecastSnapshot::new(
                                 gen_id,
@@ -4953,23 +5000,12 @@ fn infer_snapshot_with_context(
                 *dst = src;
             }
 
-            let (mu_avg, sigma_avg, w_sum) = w_mix.iter().zip(mu.iter()).zip(sigma.iter()).fold(
-                (0.0f64, 0.0f64, 0.0f64),
-                |(ms, ss, ws), ((&w, &m), &s)| {
-                    let wf = f64::from(w).max(0.0);
-                    (ms + wf * f64::from(m), ss + wf * f64::from(s), ws + wf)
-                },
-            );
-            let moln = if w_sum > 0.0 && mu_avg.is_finite() && sigma_avg.is_finite() {
-                Some(MolnParams {
-                    p_zero: f64::from(w0).clamp(0.0, 1.0 - 1e-9),
-                    mu: mu_avg / w_sum,
-                    sigma: (sigma_avg / w_sum).max(1e-4),
-                    shift_min: HURDLE_DELTA_F64,
-                })
-            } else {
-                None
-            };
+            // Leave `moln: None` so `rtr-routing` MC samples directly from `pmf15`,
+            // which already integrates the exact multi-component `moln_cdf_f64`
+            // (with the `<= 0m` hurdle mapped to `0.0` rather than `HURDLE_DELTA_F64 = -15.0`).
+            // Passing `p_zero = w0` + `shift_min = -15.0` caused ~90% of on-time draws
+            // to teleport `-15.0` minutes early and grossly inflate tight transfer `catch_prob`.
+            let moln = None;
 
             source.insert(
                 meta.juid,
