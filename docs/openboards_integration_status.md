@@ -262,3 +262,42 @@ set -a && source .env && set +a
 ```
 
 **Instant rollback:** set `RTR_OPENBOARDS_ENABLED=false` (and optionally omit `--rt-siri-url`) and restart; `/readyz` returns `200` with `commercial_gated_active: false` in open-only `gtfs-rt` mode (verified in Mode 3b).
+
+---
+
+## 9. Wave-2 Follow-Ups Integration & Live Verification (`feat/wave2-followups`)
+
+Combined `origin/main` (`30ec676`: `fix/swarm-web-ux`, `fix/swarm-control-ml`, `fix/swarm-routing-math`), `4d479c7` (adaptive `CITY_TRAIN` split, `platformSchedule` swap precedence, `gtfs_rt.rs` interior bogus-dip repair), `f6f223b` (repeated `_G` IFOPT stripping, `FV` LD fallback), `fa8c7ed` (16/16 live-verified hub `ifopt_prefix` backfill -> **63/63** unique), plus `96f7d8f` & `4391a0d` (`ch:1:sloid` 4-segment prefix isolation, border-hub DE EVA Tier-(b) fallback, updated catalog test).
+
+### Automated Test Gate (`4391a0d`)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Pass (0 warnings) |
+| `cargo test --workspace` | **415 passed, 0 failed, 4 ignored** (`rtr`: 34, `rtr-archive`: 5+1 doc, `rtr-cli`: 32, `rtr-core`: 29+1 doc, `rtr-ingest`: 78+6 int, `rtr-ml`: 18+3 int, `rtr-routing`: 57+22 int, `rtr-serve`: 37+60 int, `rtr-timetable`: 32) |
+| `cargo test -p rtr-ingest --features "eu-xml,http,openboards"` | **78 unit + 6 int passed (1 ignored), 0 failed** |
+| `cargo check -p rtr --no-default-features --features edge` | Pass (`2.39 s`) |
+| `web-app` (`node --test`, `tsc --noEmit`, `vite build`) | Pass (`16/16` unit tests, JS `482.70 kB`, CSS `68.59 kB`) |
+| Diff hygiene (`30ec676..4391a0d`) | 0 secrets, 0 `/Users/...` paths, 0 `unsafe`, 0 prod `unwrap`/`expect`/`panic` |
+
+### Live Mode 1 Shadow Check (`:28084`/`:28085`, BEFORE `75de980`/PID `16685` vs AFTER `4391a0d`)
+
+| Metric | BEFORE (`75de980` / PID `16685`) | AFTER (`4391a0d` Shadow) | Notes |
+| --- | ---: | ---: | --- |
+| `/readyz` HTTP | `200` | **`200`** | `degraded: false`, `active_sources: ["openboards","siri","gtfs-rt"]` |
+| `rtr_siri_matched_trips` | `1,009` | **`1,052`** | **`+43`** LD journeys |
+| `matched_calls` (SIRI) | `6,140` | **`7,394`** | **`+1,254` (+20.4%)** |
+| `unmatched_journeys` / `unmatched_calls` | `345` / `6,344` | **`329` / `5,181`** | **`-1,163` (-18.3%)** unmatched calls |
+| `foreign_calls_skipped` (SIRI) | `3,059` | **`2,963`** | **`-96`** (border-hub `ch:1:sloid:90` -> `8000026`) |
+| `cancelled_trips` (SIRI) | `3` | **`5`** | `+2` live LD cancels |
+| `rtr_openboards_matched_trips` | `807` | `754` | late-evening taper (15 min later) |
+| `rtr_openboards_platform_swaps` | `38` | **`42`** | **`+4`** via `platformSchedule` precedence |
+| `rtr_openboards_cancels` | `25` | `24` | `0` err, **`0` 429**, **`0` circuit_open** |
+| `rtr_openboards_truncations_total` | `2` | `2` | `8011162` `CITY_TRAIN`; adaptive split active |
+| `rtr_openboards_poll_duration_ms` | `41,931 ms` | **`38,741 ms`** | faster cycle |
+| `rtr_rt_entity_count` / `unmatched_ratio` | `51,352` / `0.8494` | `47,891` / **`0.8426`** | improved match ratio (`-3,461` late-evening entities) |
+| `rtr_rt_matched_trips` | `9,037` | `8,829` | reflects `-3,461` fewer `gtfs.de` entities |
+| Bronze isolation (`cc_by_4` / `cc_by_sa_4` / gated) | `1` `.xml.zst` / `460` `.pb.zst` / `0` | **`1` `.xml.zst` / `2` `.pb.zst` / `0`** | `gated_hits: []` |
+
+Teardown verified: `:28084`/`:28085` closed, `/tmp/rtr-shadow-w2` removed, live PID `16685` untouched.
