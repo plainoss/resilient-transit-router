@@ -146,6 +146,7 @@ For container builds, see [`deploy/Dockerfile.rtr`](deploy/Dockerfile.rtr) (supp
 - [`deploy/README.md`](deploy/README.md) — Production VM, systemd timers, Docker, and `rtr-cli` ops guide.
 - [`pipeline/phase2/README.md`](pipeline/phase2/README.md) — Stage 3 live-only training pipeline and benchmark metrics.
 - [`docs/TRANSFER_WALK_DESIGN.md`](docs/TRANSFER_WALK_DESIGN.md) — Transfer walk duration architecture & design decisions.
+- [`docs/DATA_SOURCES.md`](docs/DATA_SOURCES.md) — Survey of evaluated German & European static, real-time, and coach-formation data sources.
 - [`docs/RESILIENT_RAIL_RESEARCH_REPORT_V2.html`](docs/RESILIENT_RAIL_RESEARCH_REPORT_V2.html) — Research & benchmark report (v2).
 - [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md) — Retired implementations with `git show` / `git checkout` recovery commands.
 - [`oracles/README.md`](oracles/README.md) — Offline differential verification oracles (never linked into `bins/rtr`).

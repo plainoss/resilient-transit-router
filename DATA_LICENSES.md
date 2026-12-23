@@ -7,6 +7,8 @@ and remain subject to their respective upstream licenses and terms of use.
 > **Disclaimer:** This document summarizes publicly documented licenses for
 > engineering transparency and is not formal legal advice. Verify current
 > upstream terms before any commercial deployment or public redistribution.
+> For technical feed observations, coverage benchmarks, and evaluated
+> alternatives, see [`docs/DATA_SOURCES.md`](docs/DATA_SOURCES.md).
 
 ---
 
@@ -30,10 +32,12 @@ and remain subject to their respective upstream licenses and terms of use.
 | `realtime.gtfs.de/realtime-free.pb` & Mobilithek DELFI-Realtime | `crates/rtr-ingest/`, `bins/rtr` | **CC BY-SA 4.0** (DELFI e.V.) | Attribute + **Share-Alike** on redistributed adapted material |
 | `piebro/deutsche-bahn-data` (Hugging Face) | `pipeline/fetch_hf_data.py` | **CC BY 4.0** | Attribute `piebro/deutsche-bahn-data` & Deutsche Bahn AG |
 | `trainline-eu/stations` (`stations.csv`) | `data/cross_border_stations.json`, `pipeline/` (`STATIONS_CSV`) | **ODbL v1.0** | Attribute Trainline + upstream; **Share-Alike** for derivative DBs; **ID note:** use `db_id` (not `uic`) for DB API / EVA lookups |
-| `data/raw/mobilithek/stops.parquet` & `data/raw/mobilithek/stations.parquet` | `pipeline/eval_harness.py`, `pipeline/build_snapshots_v5.py`, `pipeline/models/build_features_v2.py` | **Local / unverified license status** | Local Parquet extracts carry no embedded license metadata; verify official upstream Mobilithek terms before redistribution or commercial use |
+| `data/raw/mobilithek/stops.parquet` & `data/raw/mobilithek/stations.parquet` | `pipeline/eval_harness.py`, `pipeline/build_snapshots_v5.py`, `pipeline/models/build_features_v2.py` | **ODbL v1.0** (Mobilithek [`940263406913355776`](https://mobilithek.info/offers/940263406913355776)) | Upstream: *Bahn-Vorhersage: Gesammelte Stationsdaten*; credit *Bahn-Vorhersage, Deutsche Bahn, Derf, Trainline, DELFI* + ODbL notice |
+| `data/raw/mobilithek/Infrastrukturdaten.csv.zip` (DB InfraGO) | Offline rail infrastructure reference | **CC BY 4.0** (Mobilithek [`922109165921083392`](https://mobilithek.info/offers/922109165921083392)) | Credit *DB InfraGO*; contains track network (`Streckennetz`) & `Betriebsstellen` (DS100, coords) |
+| DB InfraGO `OpenStation NeTEx` | Evaluated station/platform reference | **CC0** (Mobilithek [`879076212433727488`](https://mobilithek.info/offers/879076212433727488)) | Public domain dedication; static `StopPlace`/`Quay` platforms, lengths, lifts/stairs & `SitePathLink`s (no coach order or named sectors `A–G` yet) |
 | Mobilithek `Bahn-Vorhersage` (`2024.tar`, `2025.tar`) | `pipeline/build_snapshots_v5.py`, `docs/RESILIENT_RAIL_RESEARCH_REPORT_V2.html` | **ODbL v1.0** | Credit *Bahn-Vorhersage, Deutsche Bahn, Trainline, DELFI* + ODbL notice |
 | DB Timetables API (`timetables/v1/fchg`) | Retired (see [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md)) | **CC BY 4.0** + DB API Marketplace Terms | API key required; respect free-tier rate limits; credit Deutsche Bahn AG |
-| DB OpenBoards API (`open-boards/v1`) | Retired optional poller (see [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md)) | **Web Bahnhofstafel Terms** + DB API Marketplace Terms | **Commercial use requires written DB permission** |
+| DB OpenBoards API (`open-boards/v1`) | Retired legacy poller (see [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md)); Rust v2 stub deferred behind `GatedPayload<T>` | **Web Bahnhofstafel Terms** + DB API Marketplace Terms | **Commercial use requires written DB permission** |
 | DB InfraGO `strecken-info.de/api/map` | Retired optional poller (see [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md)) | Undocumented web endpoint / website terms | Disabled / not used in greenfield `rtr` v2 |
 | DWD CDC / Bright Sky (`opendata.dwd.de`, `api.brightsky.dev`) | Retired optional weather connector (see [`docs/LEGACY_APPROACHES.md`](docs/LEGACY_APPROACHES.md)) | **GeoNutzV / CC BY 4.0** | Credit *Deutscher Wetterdienst (DWD)* |
 | OpenStreetMap / Geofabrik `.osm.pbf` | `data/hub_platforms.json` (static metadata) | **ODbL v1.0** | Credit *© OpenStreetMap contributors* |
