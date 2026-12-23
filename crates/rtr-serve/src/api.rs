@@ -2787,7 +2787,8 @@ async fn execute_route(
     );
     // Keep public /api/route payloads fast and focused: drop extreme detours
     // (> 2.5x fastest + 45 min) and cap to `effective_limit` (default 40) while
-    // always retaining every `best_*` winner when `effective_limit` permits.
+    // always retaining viable non-canceled itineraries and `best_*` winners
+    // ahead of canceled rows when `effective_limit` permits.
     let mut detour_dropped = 0usize;
     let mut api_truncated = false;
     if req.include_alternatives && itineraries.len() > effective_limit {
@@ -2797,6 +2798,12 @@ async fn execute_route(
             .filter(|i| !i.is_canceled)
             .map(|i| i.scheduled_duration_min)
             .min_by(f64::total_cmp)
+            .or_else(|| {
+                itineraries
+                    .iter()
+                    .map(|i| i.scheduled_duration_min)
+                    .min_by(f64::total_cmp)
+            })
             .unwrap_or(0.0);
         let max_detour = min_dur * 2.5 + 45.0;
         let is_winner = |id: &str| {
@@ -2816,7 +2823,9 @@ async fn execute_route(
             kept.sort_by(|a, b| {
                 let aw = is_winner(&a.id);
                 let bw = is_winner(&b.id);
-                bw.cmp(&aw)
+                a.is_canceled
+                    .cmp(&b.is_canceled)
+                    .then_with(|| bw.cmp(&aw))
                     .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
                     .then_with(|| a.transfers.cmp(&b.transfers))
                     .then_with(|| {
@@ -2830,6 +2839,7 @@ async fn execute_route(
         kept.sort_by(|a, b| {
             a.scheduled_dep_min
                 .cmp(&b.scheduled_dep_min)
+                .then_with(|| a.is_canceled.cmp(&b.is_canceled))
                 .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
                 .then_with(|| a.id.cmp(&b.id))
         });
