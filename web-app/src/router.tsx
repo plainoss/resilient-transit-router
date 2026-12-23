@@ -206,6 +206,12 @@ function validatePlannerSearch(raw: Record<string, unknown>): PlannerSearch {
       ? 'relaxed3'
       : undefined;
 
+  const transfersRaw = num('transfers');
+  const transfers =
+    transfersRaw != null && Number.isInteger(transfersRaw) && transfersRaw >= 0 && transfersRaw <= 3
+      ? transfersRaw
+      : undefined;
+
   return {
     from: str('from') || DEFAULT_FROM,
     to: str('to') || DEFAULT_TO,
@@ -213,7 +219,7 @@ function validatePlannerSearch(raw: Record<string, unknown>): PlannerSearch {
     time: str('time'),
     timeMode: tm === 'arr' ? ('arr' as TimeMode) : undefined,
     mode: mode === 'sparpreis' || mode === 'regional' || mode === 'flex' ? (mode as TicketMode) : undefined,
-    transfers: num('transfers'),
+    transfers,
     walk: walkNum,
     pace,
     style: style === 'fast' || style === 'balanced' || style === 'safe' ? (style as StylePreset) : undefined,
