@@ -195,7 +195,13 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       const date = search.date || todayLocalISO();
       const isToday = date === todayLocalISO();
       const mode = search.mode || 'flex';
-      const maxTransfers = String(search.transfers ?? 5);
+      const maxTransfers =
+        search.transfers != null &&
+        Number.isInteger(search.transfers) &&
+        search.transfers >= 0 &&
+        search.transfers <= 3
+          ? search.transfers
+          : null;
       const walkPace = resolveWalkPace(search);
       const { theta, miss } = effectiveStyleParams(search);
       const timeMode = search.timeMode || 'dep';
@@ -228,13 +234,15 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         to,
         date,
         mode,
-        max_transfers: maxTransfers,
         theta: String(theta),
         miss_penalty: String(miss),
         walk_pace: walkPace,
         min_dep: fmtShortTime(minDepMin),
         max_dep: '23:30',
       });
+      if (maxTransfers != null) {
+        params.set('max_transfers', String(maxTransfers));
+      }
       if (hubWalksStr) {
         params.set('hub_walks', hubWalksStr);
       }
@@ -294,7 +302,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       search.time || 'now',
       search.timeMode || 'dep',
       search.mode || 'flex',
-      search.transfers ?? 5,
+      search.transfers ?? 'any',
       resolveWalkPace(search),
       serializeHubWalksParam(walks),
       serializeSimParam(sims),

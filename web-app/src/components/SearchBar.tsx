@@ -87,7 +87,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
   const { hubWalks, resetHubWalk, clearAllHubWalks } = useRouteData();
   const { style, theta, miss } = effectiveStyleParams(search);
   const mode: TicketMode = search.mode || 'flex';
-  const transfers = search.transfers ?? 5;
+  const transfers = search.transfers ?? null;
   const pace: WalkPace =
     search.pace ||
     (search.walk != null && search.walk < 0
@@ -116,10 +116,12 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
     hubWalkEntries.length > 0
       ? `${hubWalkEntries.length} custom hub${hubWalkEntries.length === 1 ? '' : 's'}`
       : null;
+  const transfersSummary =
+    transfers === 0 ? 'Direct only' : transfers != null ? `Max ${transfers} chg` : null;
   const optionsLabel = [
     modeSummary,
     styleSummary,
-    `Max ${transfers} chg`,
+    ...(transfersSummary ? [transfersSummary] : []),
     ...(walkSummary ? [walkSummary] : []),
     ...(customWalkSummary ? [customWalkSummary] : []),
     ...(!fastestOnly ? ['All trains'] : []),
@@ -566,16 +568,18 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
               <label htmlFor="transfers-select">Max transfers</label>
               <select
                 id="transfers-select"
-                value={String(transfers)}
-                onChange={(e) => onUpdateSearch({ transfers: Number(e.target.value) })}
+                value={transfers == null ? '' : String(transfers)}
+                onChange={(e) =>
+                  onUpdateSearch({
+                    transfers: e.target.value === '' ? undefined : Number(e.target.value),
+                  })
+                }
               >
+                <option value="">Any</option>
                 <option value="0">Direct only</option>
-                <option value="1">Up to 1</option>
-                <option value="2">Up to 2</option>
-                <option value="3">Up to 3</option>
-                <option value="4">Up to 4</option>
-                <option value="5">Up to 5</option>
-                <option value="6">Up to 6</option>
+                <option value="1">Max 1</option>
+                <option value="2">Max 2</option>
+                <option value="3">Max 3</option>
               </select>
             </div>
 

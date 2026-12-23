@@ -63,7 +63,7 @@ export function PlannerPage() {
         if (next.date === todayLocalISO()) delete next.date;
         if (next.timeMode === 'dep') delete next.timeMode;
         if (next.mode === 'flex') delete next.mode;
-        if (next.transfers === 5) delete next.transfers;
+        if (next.transfers == null) delete next.transfers;
         if (next.walk === 0) delete next.walk;
         if (next.pace === 'normal') delete next.pace;
         if (next.sort === 'time') delete next.sort;
