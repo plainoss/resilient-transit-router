@@ -12,10 +12,16 @@ export type ForecastStatus =
   | 'in_progress'
   | 'beyond_horizon'
   | 'not_covered'
+  | 'warming'
   | 'model_unavailable';
 
 /** Per-leg reason for a missing ML forecast (`forecast_reason`). */
-export type LegForecastReason = 'completed' | 'beyond_horizon' | 'not_covered' | 'model_unavailable';
+export type LegForecastReason =
+  | 'completed'
+  | 'beyond_horizon'
+  | 'not_covered'
+  | 'warming'
+  | 'model_unavailable';
 
 export interface HubWalkOverride {
   walkMin: number;
@@ -300,6 +306,7 @@ export interface RouteApiResponse {
   best_p90_id: string | null;
   truncated?: boolean;
   total_candidates?: number;
+  forecast_warming?: boolean;
   live: LiveOverlay;
 }
 
