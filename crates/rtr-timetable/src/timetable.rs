@@ -291,30 +291,56 @@ impl Timetable {
         })
     }
 
-    /// Earliest trip of `route` departing at position `pos` no earlier than
-    /// `t` with boarding allowed (binary search; relies on route FIFO order).
-    pub fn earliest_trip(&self, route: RouteIdx, pos: usize, t: SchedEpoch) -> Option<TripIdx> {
+    /// Binary-searches the first trip index offset on `route` whose scheduled
+    /// departure at position `pos` is `>= min_dep` (relies on route FIFO order).
+    #[inline]
+    pub fn first_trip_offset_at_or_after(
+        &self,
+        route: RouteIdx,
+        pos: usize,
+        min_dep: SchedEpoch,
+    ) -> Option<u32> {
         let r = self.route(route)?;
         let n = r.stops.len();
         if pos >= n {
             return None;
         }
-        let dep_at = |k: u32| -> Option<SchedEpoch> {
-            let i = r
-                .st_offset
-                .checked_add((k as usize).checked_mul(n)?)?
-                .checked_add(pos)?;
-            self.stop_times.get(i).map(|st| st.dep)
-        };
+        let st_offset = r.st_offset;
         let (mut lo, mut hi) = (0u32, r.n_trips);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if dep_at(mid)? < t {
+            let i = st_offset
+                .checked_add((mid as usize).checked_mul(n)?)?
+                .checked_add(pos)?;
+            if self.stop_times.get(i)?.dep < min_dep {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
+        Some(lo)
+    }
+
+    /// Zero-copy scheduled stops and stop-times slice for trip offset `k` on `route`.
+    #[inline]
+    pub fn route_trip_stop_times(&self, route: RouteIdx, k: u32) -> (&[StopIdx], &[StopTime]) {
+        let Some(r) = self.route(route) else {
+            return (&[], &[]);
+        };
+        let n = r.stops.len();
+        let start = r.st_offset.saturating_add((k as usize).saturating_mul(n));
+        let times = self
+            .stop_times
+            .get(start..start.saturating_add(n))
+            .unwrap_or(&[]);
+        (r.stops.as_slice(), times)
+    }
+
+    /// Earliest trip of `route` departing at position `pos` no earlier than
+    /// `t` with boarding allowed (binary search; relies on route FIFO order).
+    pub fn earliest_trip(&self, route: RouteIdx, pos: usize, t: SchedEpoch) -> Option<TripIdx> {
+        let r = self.route(route)?;
+        let lo = self.first_trip_offset_at_or_after(route, pos, t)?;
         (lo..r.n_trips)
             .map(|k| TripIdx(r.first_trip.0.saturating_add(k)))
             .find(|&tr| self.stop_time(tr, pos).is_some_and(|st| st.pickup))

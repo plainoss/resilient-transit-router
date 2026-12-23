@@ -66,6 +66,6 @@ pub use rtr_timetable_adapter::{
     compute_route_max_pos_delay,
 };
 pub use timetable_view::{
-    ClusterAccess, SyntheticStop, SyntheticTimetable, TimetableView, ViewFootpath, ViewStopRt,
-    ViewStopTime, ViewTripMeta, mode_allows_service,
+    ClusterAccess, SyntheticStop, SyntheticTimetable, TimetableView, TripStopTimes, ViewFootpath,
+    ViewStopRt, ViewStopTime, ViewTripMeta, mode_allows_service,
 };

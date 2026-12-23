@@ -14,7 +14,8 @@ use rtr_timetable::{AddedTrip, CouplingKind, RtOverlay, Timetable};
 
 use crate::hub_transfers::CompiledHubTransfers;
 use crate::timetable_view::{
-    ClusterAccess, TimetableView, ViewFootpath, ViewStopRt, ViewStopTime, ViewTripMeta,
+    ClusterAccess, TimetableView, TripStopTimes, ViewFootpath, ViewStopRt, ViewStopTime,
+    ViewTripMeta,
 };
 
 /// Precomputed coupling maps derived solely from an immutable [`Timetable`].
@@ -992,6 +993,76 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 is_inter_level: matches!(fp.kind, rtr_timetable::FootpathKind::InterLevel),
                 step_free: fp.step_free,
             });
+        }
+    }
+
+    #[inline]
+    fn stop_cluster_idx(&self, stop: u32) -> Option<u32> {
+        self.timetable.cluster_of(StopIdx(stop)).map(|c| c.0)
+    }
+
+    #[inline]
+    fn cluster_idx(&self, cluster: &ClusterId) -> Option<u32> {
+        self.timetable.cluster_idx(cluster).map(|c| c.0)
+    }
+
+    #[inline]
+    fn with_trip_stop_times<R>(&self, trip: u32, f: impl FnOnce(TripStopTimes<'_>) -> R) -> R {
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t {
+            let tidx = TripIdx(trip);
+            let stops = self.timetable.stops_of_trip(tidx);
+            let times = self.timetable.stop_times_of_trip(tidx);
+            f(TripStopTimes::Split { stops, times })
+        } else {
+            let idx = (trip - base_t) as usize;
+            if let Some(added) = self.extra_trip(idx) {
+                f(TripStopTimes::Split {
+                    stops: added.stops.as_slice(),
+                    times: added.sched_times.as_slice(),
+                })
+            } else {
+                f(TripStopTimes::Flat(&[]))
+            }
+        }
+    }
+
+    #[inline]
+    fn with_route_trip_stop_times<R>(
+        &self,
+        route: u32,
+        k: u32,
+        f: impl FnOnce(TripStopTimes<'_>) -> R,
+    ) -> R {
+        let base_r = self.timetable.n_routes() as u32;
+        if route < base_r {
+            let (stops, times) = self.timetable.route_trip_stop_times(RouteIdx(route), k);
+            f(TripStopTimes::Split { stops, times })
+        } else {
+            let idx = (route - base_r) as usize;
+            if let Some(added) = self.extra_trip(idx) {
+                f(TripStopTimes::Split {
+                    stops: added.stops.as_slice(),
+                    times: added.sched_times.as_slice(),
+                })
+            } else {
+                f(TripStopTimes::Flat(&[]))
+            }
+        }
+    }
+
+    fn first_route_trip_at_or_after(
+        &self,
+        route: u32,
+        pos: usize,
+        min_dep: rtr_core::SchedEpoch,
+    ) -> Option<u32> {
+        let base_r = self.timetable.n_routes() as u32;
+        if route < base_r {
+            self.timetable
+                .first_trip_offset_at_or_after(RouteIdx(route), pos, min_dep)
+        } else {
+            Some(0)
         }
     }
 
