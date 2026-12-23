@@ -25,6 +25,155 @@ use crate::idx::{FeedIdx, StopIdx, TripIdx};
 use crate::model::{Line, StopTime};
 use crate::timetable::Timetable;
 
+/// Minimum neighbor delay (seconds) required on adjacent reference(s)
+/// to treat a near-zero interior stop delay as bogus upstream telemetry (`+15 min`).
+pub const INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC: i32 = 900;
+
+/// Maximum delay (seconds) of an interior stop considered a bogus near-zero dip (`+5 min`).
+pub const INTERIOR_DIP_MAX_CURR_DELAY_SEC: i32 = 300;
+
+/// Minimum sudden drop (seconds) on a single half-event (`arr_delay_sec` or
+/// `dep_delay_sec`) relative to **both** immediate adjacent references to be
+/// treated as a bogus half-event dip (`15 min`).
+pub const INTERIOR_DIP_HALF_MIN_DROP_SEC: i32 = 900;
+
+/// Maximum scheduled dwell (seconds) at an interior stop eligible for full-stop
+/// near-zero dip interpolation (`5 min`). Longer dwells (reversals, coupling,
+/// recovery buffers) are left untouched for full-stop dips; single-half dips
+/// still trigger when physically implausible relative to `dwell_sec`.
+pub const INTERIOR_DIP_MAX_SCHED_DWELL_SEC: i64 = 300;
+
+/// Conservatively repairs bogus interior near-zero dips (and single-half dips)
+/// emitted by upstream feeds or formed by cross-feed merging between strongly
+/// delayed immediate neighbors.
+///
+/// Leaves 1-stop/2-stop trips, origin/terminus stops, and unavailable/`NoData`
+/// target stops untouched. Full-stop dips require both neighbors active and
+/// scheduled dwell `<= 5 min`. Single-half arrival dips require an active
+/// non-unavailable `prev` stop (so partial-cancellation restart stops after
+/// `Skipped`/`Cancelled` upstream stops are preserved); single-half departure
+/// dips require an active non-unavailable `next` stop. On longer dwells
+/// (`> 5 min`), single-half dips trigger only when the intra-stop gap greatly
+/// exceeds `dwell_sec` (arrival dip: `dep - arr >= dwell_sec + 15 min`;
+/// departure dip: `arr - dep > dwell_sec`, i.e. impossible `rt_dep < rt_arr`).
+pub fn suppress_bogus_interior_dips(
+    stop_events: &mut [StopEventRt],
+    sched_stops: &[StopTime],
+) -> u64 {
+    let n = stop_events.len();
+    if n < 3 || sched_stops.len() < n {
+        return 0;
+    }
+    // Read neighbors from an immutable snapshot so repairing stop `i` cannot
+    // cascade into stop `i + 1`.
+    let snap = stop_events.to_vec();
+    let mut suppressed = 0u64;
+
+    for pos in 1..(n - 1) {
+        let (Some(&prev), Some(&curr), Some(&next), Some(sched)) = (
+            snap.get(pos - 1),
+            snap.get(pos),
+            snap.get(pos + 1),
+            sched_stops.get(pos),
+        ) else {
+            continue;
+        };
+        if curr.is_unavailable() || curr.state == RealtimeState::NoData {
+            continue;
+        }
+        let dwell_sec = sched.dep.get().saturating_sub(sched.arr.get()).max(0);
+        let is_short_dwell = dwell_sec <= INTERIOR_DIP_MAX_SCHED_DWELL_SEC;
+        let prev_active = !prev.is_unavailable() && prev.state != RealtimeState::NoData;
+        let next_active = !next.is_unavailable() && next.state != RealtimeState::NoData;
+        let prev_d = prev_active
+            .then(|| prev.dep_delay_sec.or(prev.arr_delay_sec))
+            .flatten();
+        let next_d = next_active
+            .then(|| next.arr_delay_sec.or(next.dep_delay_sec))
+            .flatten();
+
+        let Some(slot) = stop_events.get_mut(pos) else {
+            continue;
+        };
+
+        // Case A: full-stop near-zero dip between two strongly delayed neighbors
+        // (e.g. +44m -> 0/0m -> +44m, +50m -> 0/+1m -> +49m) at short dwells.
+        let curr_rep = curr.dep_delay_sec.or(curr.arr_delay_sec);
+        let all_curr_low = curr_rep.is_some()
+            && curr
+                .arr_delay_sec
+                .is_none_or(|d| d <= INTERIOR_DIP_MAX_CURR_DELAY_SEC)
+            && curr
+                .dep_delay_sec
+                .is_none_or(|d| d <= INTERIOR_DIP_MAX_CURR_DELAY_SEC);
+        if is_short_dwell
+            && all_curr_low
+            && let (Some(pd), Some(nd)) = (prev_d, next_d)
+            && pd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+            && nd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+        {
+            let interp = ((i64::from(pd) + i64::from(nd)) / 2) as i32;
+            let arr_d = curr.arr_delay_sec.map(|_| interp);
+            let dep_d = curr.dep_delay_sec.map(|_| interp);
+            let mut repaired = StopEventRt::from_delays(arr_d, dep_d);
+            repaired.track_changed = curr.track_changed;
+            repaired.uncertainty_sec = None;
+            *slot = repaired;
+            suppressed = suppressed.saturating_add(1);
+            continue;
+        }
+
+        // Case B: single-half bogus dip where either arrival or departure drops
+        // by >= 15 min relative to BOTH adjacent references (e.g. prev_dep=+89m,
+        // curr_arr=+12m, curr_dep=+89m). On longer dwells (> 5 min), require
+        // the intra-stop gap to clearly exceed scheduled dwell so planned
+        // dwell recovery is never clobbered.
+        let mut arr_d = curr.arr_delay_sec;
+        let mut dep_d = curr.dep_delay_sec;
+        let mut changed = false;
+
+        if let (Some(a), Some(d)) = (curr.arr_delay_sec, curr.dep_delay_sec) {
+            let min_arr_gap = if is_short_dwell {
+                i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
+            } else {
+                dwell_sec.saturating_add(i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC))
+            };
+            let arr_gap_sec = i64::from(d).saturating_sub(i64::from(a));
+            let dep_gap_sec = i64::from(a).saturating_sub(i64::from(d));
+            let dep_exceeds_dwell = is_short_dwell || dep_gap_sec > dwell_sec;
+
+            if let Some(pd) = prev_d
+                && pd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                && d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                && pd.saturating_sub(a) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                && arr_gap_sec >= min_arr_gap
+            {
+                arr_d = Some(((i64::from(pd) + i64::from(d)) / 2) as i32);
+                changed = true;
+            } else if let Some(nd) = next_d
+                && a >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                && nd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                && dep_gap_sec >= i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
+                && nd.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                && dep_exceeds_dwell
+            {
+                dep_d = Some(((i64::from(a) + i64::from(nd)) / 2) as i32);
+                changed = true;
+            }
+        }
+
+        if changed {
+            let mut repaired = StopEventRt::from_delays(arr_d, dep_d);
+            repaired.track_changed = curr.track_changed;
+            repaired.uncertainty_sec = None;
+            *slot = repaired;
+            suppressed = suppressed.saturating_add(1);
+        }
+    }
+
+    suppressed
+}
+
 /// Realtime delay/status for a single trip stop event (arrival + departure).
 ///
 /// Scheduled epochs stay in [`Timetable`]; callers derive [`RtEpoch`] with
@@ -883,7 +1032,7 @@ fn merge_added_trips(
 
 #[allow(clippy::too_many_arguments)]
 fn merge_trip_rt(
-    n_stops: usize,
+    sched_stops: &[StopTime],
     base_rt: &TripRt,
     base_provs: Option<&[StopProvenance]>,
     base_default: Option<&(Option<FeedId>, Option<String>)>,
@@ -891,6 +1040,7 @@ fn merge_trip_rt(
     primary_provs: Option<&[StopProvenance]>,
     primary_default: Option<&(Option<FeedId>, Option<String>)>,
 ) -> (TripRt, Option<Vec<StopProvenance>>) {
+    let n_stops = sched_stops.len();
     let track_overrides = merge_track_overrides(
         &base_rt.track_overrides,
         base_rt.update_ts,
@@ -1056,6 +1206,7 @@ fn merge_trip_rt(
         merged_provs.push(chosen_prov);
     }
 
+    suppress_bogus_interior_dips(&mut merged_events, sched_stops);
     let state = derive_trip_state(&merged_events, &track_overrides);
     let trip = TripRt {
         // Explicit stop_events are now populated; keep trip_delay_sec = None so
@@ -1131,9 +1282,9 @@ pub fn merge_rt_overlays(
 
     for (&tidx, base_rt) in &base.trips {
         if let Some(primary_rt) = primary.trips.get(&tidx) {
-            let n_stops = tt.stop_times_of_trip(tidx).len();
+            let sched_stops = tt.stop_times_of_trip(tidx);
             let (merged_rt, merged_provs) = merge_trip_rt(
-                n_stops,
+                sched_stops,
                 base_rt,
                 base.stop_provenance.get(&tidx).map(Vec::as_slice),
                 base_default.as_ref(),
@@ -2169,5 +2320,148 @@ mod tests {
         assert_eq!(merged.dep_delay_sec(tidx, 2), Some(120));
         assert_eq!(merged.live_track_at(tidx, 2), Some("17"));
         assert!(!merged.stop_event(tidx, 2).track_changed);
+    }
+
+    #[test]
+    fn merge_repairs_cross_feed_berlin_hbf_half_dip_and_preserves_partial_cancel_restart() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        // 1. Cross-feed split half-event: base has arr=+12m (dep=None) while
+        //    primary fills dep=+89m and next=+89m -> merged repairs arr to +89m.
+        let mut base_split = RtOverlay::empty();
+        base_split.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(5340),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(5340), Some(5340)),
+                    StopEventRt::from_delays(Some(720), None),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut primary_split = RtOverlay::empty();
+        primary_split.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(5340),
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(None, Some(5340)),
+                    StopEventRt::from_delays(Some(5340), Some(5340)),
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1100)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let merged_split = merge_rt_overlays(&tt, &base_split, &primary_split, 1);
+        assert_eq!(merged_split.arr_delay_sec(tidx, 1), Some(5340));
+        assert_eq!(merged_split.dep_delay_sec(tidx, 1), Some(5340));
+
+        // 2. Newer primary /arrivals-only bogus arr=+12m overwrites base's +89m
+        //    while dep stays +89m -> merged repairs arr back to +89m.
+        let mut base_clean = RtOverlay::empty();
+        base_clean.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(5340),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(5340), Some(5340)),
+                    StopEventRt::from_delays(Some(5340), Some(5340)),
+                    StopEventRt::from_delays(Some(5340), Some(5340)),
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut primary_bogus_arr = RtOverlay::empty();
+        primary_bogus_arr.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(720),
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(Some(720), None),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1100)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let merged_repaired = merge_rt_overlays(&tt, &base_clean, &primary_bogus_arr, 2);
+        assert_eq!(merged_repaired.arr_delay_sec(tidx, 1), Some(5340));
+        assert_eq!(merged_repaired.dep_delay_sec(tidx, 1), Some(5340));
+
+        // 3. Even when next stop (seq 2) is NoData, prev=+89m -> curr=12/89 still
+        //    repairs curr_arr to +89m.
+        let mut base_no_next = RtOverlay::empty();
+        base_no_next.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(5340),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(5340), Some(5340)),
+                    StopEventRt::from_delays(Some(720), Some(5340)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut primary_touch = RtOverlay::empty();
+        primary_touch.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::NoData,
+                stop_events: vec![StopEventRt::NO_DATA; 4],
+                update_ts: Some(EpochSec::new(1100)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let merged_no_next = merge_rt_overlays(&tt, &base_no_next, &primary_touch, 3);
+        assert_eq!(merged_no_next.arr_delay_sec(tidx, 1), Some(5340));
+        assert_eq!(merged_no_next.dep_delay_sec(tidx, 1), Some(5340));
+
+        // 4. Legitimate partial-cancel restart (ICE 10 jhlb Magdeburg Hbf style):
+        //    prev stop is Skipped, restart stop has arr=0m / dep=+24m -> untouched!
+        let mut base_restart = RtOverlay::empty();
+        base_restart.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(1440),
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::Skipped,
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt::from_delays(Some(0), Some(1440)),
+                    StopEventRt::from_delays(Some(1440), Some(1440)),
+                    StopEventRt::from_delays(Some(1440), Some(1440)),
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let merged_restart = merge_rt_overlays(&tt, &base_restart, &primary_touch, 4);
+        assert_eq!(merged_restart.arr_delay_sec(tidx, 1), Some(0));
+        assert_eq!(merged_restart.dep_delay_sec(tidx, 1), Some(1440));
     }
 }
