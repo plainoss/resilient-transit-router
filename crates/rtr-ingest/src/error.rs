@@ -45,4 +45,7 @@ pub enum IngestError {
 
     #[error("timetable build error: {0}")]
     Timetable(#[from] rtr_timetable::TimetableError),
+
+    #[error("invalid station crosswalk: {0}")]
+    InvalidCrosswalk(String),
 }

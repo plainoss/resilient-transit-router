@@ -13,15 +13,33 @@
 use std::collections::HashMap;
 
 use prost::Message;
-use rtr_core::{EpochSec, FeedId, RealtimeState, SchedEpoch, StopId, TripId};
+use rtr_core::{EpochSec, FeedId, OpenLicense, RealtimeState, SchedEpoch, StopId, TripId};
 use rtr_timetable::{
-    AddedTrip, AddedTripSignature, FeedRtMeta, RtOverlay, StopEventRt, Timetable, TripIdx, TripRt,
+    AddedTrip, AddedTripSignature, FeedRtMeta, RtOverlay, StopEventRt, StopTime, Timetable,
+    TripIdx, TripRt,
 };
 
+pub use crate::crosswalk::{clean_platform_label, normalize_platform_base};
 use crate::error::IngestError;
 use crate::gtfs::classify_service_class_from_short_name;
 use crate::health::HealthCounters;
 use crate::time::parse_yyyymmdd;
+
+/// Minimum plausible signed GTFS-RT / OpenBoards delay in seconds (`-15 min`).
+/// Delays more negative than this are dropped to prevent time-travel edges.
+/// There is intentionally **no** `+3 h` upper cap: real rail disruptions exceed `+200 min`.
+pub const MAX_PLAUSIBLE_EARLY_SEC: i32 = -900;
+
+/// Filters implausible negative delays (`< -900 s`) while preserving arbitrarily
+/// large positive delays.
+#[inline]
+pub const fn sanitize_delay(delay_sec: i32) -> Option<i32> {
+    if delay_sec >= MAX_PLAUSIBLE_EARLY_SEC {
+        Some(delay_sec)
+    } else {
+        None
+    }
+}
 
 // Hand-written GTFS-Realtime v2 protobuf structs (no external protoc required).
 
@@ -51,6 +69,93 @@ pub struct FeedEntity {
     pub is_deleted: Option<bool>,
     #[prost(message, optional, tag = "3")]
     pub trip_update: Option<TripUpdate>,
+}
+
+/// GTFS-RT v2 `FeedMessage` variant that also decodes field 5 `alert` entities.
+#[derive(Clone, PartialEq, Message)]
+pub struct RawFeedMessage {
+    #[prost(message, required, tag = "1")]
+    pub header: FeedHeader,
+    #[prost(message, repeated, tag = "2")]
+    pub entity: Vec<RawFeedEntity>,
+}
+
+/// GTFS-RT v2 `FeedEntity` variant preserving backwards compatibility for
+/// existing 3-field [`FeedEntity`] struct literals while decoding field 5 alerts.
+#[derive(Clone, PartialEq, Message)]
+pub struct RawFeedEntity {
+    #[prost(string, required, tag = "1")]
+    pub id: String,
+    #[prost(bool, optional, tag = "2")]
+    pub is_deleted: Option<bool>,
+    #[prost(message, optional, tag = "3")]
+    pub trip_update: Option<TripUpdate>,
+    #[prost(message, optional, tag = "5")]
+    pub alert: Option<Alert>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Alert {
+    #[prost(message, repeated, tag = "1")]
+    pub active_period: Vec<TimeRange>,
+    #[prost(message, repeated, tag = "5")]
+    pub informed_entity: Vec<EntitySelector>,
+    #[prost(int32, optional, tag = "6")]
+    pub cause: Option<i32>,
+    #[prost(int32, optional, tag = "7")]
+    pub effect: Option<i32>,
+    #[prost(message, optional, tag = "8")]
+    pub url: Option<TranslatedString>,
+    #[prost(message, optional, tag = "10")]
+    pub header_text: Option<TranslatedString>,
+    #[prost(message, optional, tag = "11")]
+    pub description_text: Option<TranslatedString>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TimeRange {
+    #[prost(uint64, optional, tag = "1")]
+    pub start: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    pub end: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct EntitySelector {
+    #[prost(string, optional, tag = "1")]
+    pub agency_id: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    pub route_id: Option<String>,
+    #[prost(int32, optional, tag = "3")]
+    pub route_type: Option<i32>,
+    #[prost(message, optional, tag = "4")]
+    pub trip: Option<TripDescriptor>,
+    #[prost(string, optional, tag = "5")]
+    pub stop_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TranslatedString {
+    #[prost(message, repeated, tag = "1")]
+    pub translation: Vec<Translation>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Translation {
+    #[prost(string, required, tag = "1")]
+    pub text: String,
+    #[prost(string, optional, tag = "2")]
+    pub language: Option<String>,
+}
+
+/// Summary counters returned by [`decode_gtfs_rt_into_overlay_with_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GtfsRtDecodeStats {
+    pub matched_trips: u64,
+    pub unmatched_entities: u64,
+    pub added_trips: u64,
+    pub cancelled_trips: u64,
+    pub alerts_count: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -121,6 +226,10 @@ type SignatureIndex = HashMap<AddedTripSignature, Option<TripIdx>>;
 
 /// Decodes GTFS-RT protobuf bytes into a fresh [`RtOverlay`] and updates
 /// [`HealthCounters`] (content-hash freshness + active vs cumulative counts).
+///
+/// Defaults `FeedRtMeta.license_tag` to `"cc_by_sa_4"`; callers decoding a
+/// CC-BY-4.0 feed (e.g. `gtfs.de`) should prefer
+/// [`decode_gtfs_rt_into_overlay_with_license`].
 pub fn decode_gtfs_rt_into_overlay(
     bytes: &[u8],
     feed_id: FeedId,
@@ -129,6 +238,45 @@ pub fn decode_gtfs_rt_into_overlay(
     health: &mut HealthCounters,
     generation: u64,
 ) -> Result<RtOverlay, IngestError> {
+    decode_gtfs_rt_into_overlay_with_license(
+        bytes,
+        feed_id,
+        fetched_ts,
+        tt,
+        health,
+        generation,
+        OpenLicense::CcBySa4,
+    )
+}
+
+/// Same as [`decode_gtfs_rt_into_overlay`], explicitly stamping `license` on
+/// [`FeedRtMeta::license_tag`].
+pub fn decode_gtfs_rt_into_overlay_with_license(
+    bytes: &[u8],
+    feed_id: FeedId,
+    fetched_ts: EpochSec,
+    tt: &Timetable,
+    health: &mut HealthCounters,
+    generation: u64,
+    license: OpenLicense,
+) -> Result<RtOverlay, IngestError> {
+    let (ov, _stats) = decode_gtfs_rt_into_overlay_with_stats(
+        bytes, feed_id, fetched_ts, tt, health, generation, license,
+    )?;
+    Ok(ov)
+}
+
+/// Decodes GTFS-RT protobuf bytes (including field 5 `alert` entities) and
+/// returns both the [`RtOverlay`] and [`GtfsRtDecodeStats`].
+pub fn decode_gtfs_rt_into_overlay_with_stats(
+    bytes: &[u8],
+    feed_id: FeedId,
+    fetched_ts: EpochSec,
+    tt: &Timetable,
+    health: &mut HealthCounters,
+    generation: u64,
+    license: OpenLicense,
+) -> Result<(RtOverlay, GtfsRtDecodeStats), IngestError> {
     decode_gtfs_rt_inner(
         bytes,
         feed_id,
@@ -136,10 +284,12 @@ pub fn decode_gtfs_rt_into_overlay(
         tt,
         health,
         generation,
+        license,
         build_signature_index,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_gtfs_rt_inner(
     bytes: &[u8],
     feed_id: FeedId,
@@ -147,9 +297,10 @@ fn decode_gtfs_rt_inner(
     tt: &Timetable,
     health: &mut HealthCounters,
     generation: u64,
+    license: OpenLicense,
     mut sig_builder: impl FnMut(&Timetable) -> SignatureIndex,
-) -> Result<RtOverlay, IngestError> {
-    let msg = FeedMessage::decode(bytes).map_err(|e| IngestError::Protobuf(e.to_string()))?;
+) -> Result<(RtOverlay, GtfsRtDecodeStats), IngestError> {
+    let msg = RawFeedMessage::decode(bytes).map_err(|e| IngestError::Protobuf(e.to_string()))?;
     if let Some(inc) = msg.header.incrementality
         && inc != INCREMENTALITY_FULL_DATASET
     {
@@ -181,6 +332,7 @@ fn decode_gtfs_rt_inner(
     let mut unmatched_entities = 0u64;
     let mut added_count = 0u64;
     let mut cancelled_count = 0u64;
+    let mut alerts_count = 0u64;
 
     // Built lazily only when an ADDED/DUPLICATED entity is encountered.
     let mut sig_index: Option<SignatureIndex> = None;
@@ -188,6 +340,9 @@ fn decode_gtfs_rt_inner(
     for ent in msg.entity {
         if ent.is_deleted.unwrap_or(false) {
             continue;
+        }
+        if ent.alert.is_some() {
+            alerts_count = alerts_count.saturating_add(1);
         }
         let Some(tu) = ent.trip_update else {
             continue;
@@ -235,7 +390,7 @@ fn decode_gtfs_rt_inner(
                 .and_then(|s| s.departure.as_ref().or(s.arrival.as_ref()))
                 .and_then(|e| {
                     let t = e.time?;
-                    let delay = i64::from(e.delay.unwrap_or(0));
+                    let delay = e.delay.and_then(sanitize_delay).map_or(0i64, i64::from);
                     t.checked_sub(delay)
                 })
                 .map(SchedEpoch::from_utc)
@@ -254,24 +409,112 @@ fn decode_gtfs_rt_inner(
             };
             let index = sig_index.get_or_insert_with(|| sig_builder(tt));
             let matched_static = index.get(&sig).copied().flatten();
+            let line = matched_static
+                .and_then(|tidx| tt.trip(tidx))
+                .and_then(|tr| tt.line(tr.line))
+                .cloned();
+            let matched_sched_stops = matched_static.map(|tidx| tt.stop_times_of_trip(tidx));
+            let matched_trip_stops = matched_static.map(|tidx| tt.stops_of_trip(tidx));
+
+            let mut stops = Vec::with_capacity(tu.stop_time_update.len());
+            let mut sched_times = Vec::with_capacity(tu.stop_time_update.len());
+            let mut rt_events = Vec::with_capacity(tu.stop_time_update.len());
+            let mut prev_sched = first_dep_epoch;
+            for (pos, stu) in tu.stop_time_update.iter().enumerate() {
+                let Some(sidx) = stu
+                    .stop_id
+                    .as_deref()
+                    .and_then(|s| tt.stop_idx_str(s))
+                    .or_else(|| matched_trip_stops.and_then(|ts| ts.get(pos).copied()))
+                else {
+                    continue;
+                };
+                let stu_rel = stu.schedule_relationship.unwrap_or(0);
+                let arr_delay = stu
+                    .arrival
+                    .as_ref()
+                    .and_then(|a| a.delay)
+                    .and_then(sanitize_delay);
+                let dep_delay = stu
+                    .departure
+                    .as_ref()
+                    .and_then(|d| d.delay)
+                    .and_then(sanitize_delay);
+                let fallback_st = matched_sched_stops.and_then(|ss| ss.get(pos));
+                let arr_sched = stu
+                    .arrival
+                    .as_ref()
+                    .and_then(|e| {
+                        let t = e.time?;
+                        let d = arr_delay.map_or(0i64, i64::from);
+                        t.checked_sub(d)
+                    })
+                    .map(SchedEpoch::from_utc)
+                    .or_else(|| fallback_st.map(|st| st.arr))
+                    .unwrap_or(prev_sched);
+                let dep_sched = stu
+                    .departure
+                    .as_ref()
+                    .and_then(|e| {
+                        let t = e.time?;
+                        let d = dep_delay.map_or(0i64, i64::from);
+                        t.checked_sub(d)
+                    })
+                    .map(SchedEpoch::from_utc)
+                    .or_else(|| fallback_st.map(|st| st.dep))
+                    .unwrap_or(arr_sched);
+                prev_sched = dep_sched;
+                let seq = stu
+                    .stop_sequence
+                    .or_else(|| fallback_st.map(|st| st.seq))
+                    .unwrap_or(pos as u32);
+                let ev = if stu_rel == STU_REL_SKIPPED {
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::Skipped,
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    }
+                } else if stu_rel == STU_REL_NO_DATA {
+                    StopEventRt::NO_DATA
+                } else {
+                    StopEventRt::from_delays(arr_delay, dep_delay)
+                };
+                stops.push(sidx);
+                sched_times.push(StopTime {
+                    arr: arr_sched,
+                    dep: dep_sched,
+                    seq,
+                    pickup: true,
+                    drop_off: true,
+                });
+                rt_events.push(ev);
+            }
+
+            // If this ADDED/DUPLICATED trip cleanly matched a unique static trip,
+            // apply its stop-time updates into overlay.trips so routing sees live
+            // delays/skips immediately (while keeping the AddedTrip record too).
+            if let Some(tidx) = matched_static
+                && !overlay.contains_trip(tidx)
+            {
+                let mut trip_rt = build_trip_rt_from_updates(tt, tidx, &tu, tu_ts);
+                if trip_rt.state == RealtimeState::NoData {
+                    trip_rt.state = state;
+                }
+                overlay.set_trip(tidx, trip_rt);
+            }
+
             let idx = overlay.added_trips.len();
             overlay.added_by_signature.entry(sig.clone()).or_insert(idx);
             overlay.added_trips.push(AddedTrip {
                 rt_trip_id,
                 feed: feed_id.clone(),
                 signature: sig,
-                line: None,
-                stops: Vec::new(),
-                sched_times: Vec::new(),
-                rt_events: tu
-                    .stop_time_update
-                    .iter()
-                    .map(|stu| {
-                        let arr_d = stu.arrival.as_ref().and_then(|a| a.delay);
-                        let dep_d = stu.departure.as_ref().and_then(|d| d.delay);
-                        StopEventRt::from_delays(arr_d, dep_d)
-                    })
-                    .collect(),
+                line,
+                stops,
+                sched_times,
+                rt_events,
                 state,
                 matched_static,
             });
@@ -297,8 +540,6 @@ fn decode_gtfs_rt_inner(
         };
 
         matched_trips = matched_trips.saturating_add(1);
-        let sched_stops = tt.stop_times_of_trip(trip_idx);
-        let trip_stops = tt.stops_of_trip(trip_idx);
 
         if rel == TRIP_REL_CANCELED {
             cancelled_count = cancelled_count.saturating_add(1);
@@ -328,165 +569,8 @@ fn decode_gtfs_rt_inner(
             continue;
         }
 
-        // Filter implausible negative GTFS-RT deltas (< -15 min) at BOTH
-        // trip-level (`tu.delay`) and stop-event level so mismatched trip/date
-        // timestamps can never create time-travel connections in RAPTOR.
-        const MAX_PLAUSIBLE_EARLY_SEC: i32 = -900;
-        let sanitize_delay = |d: i32| (d >= MAX_PLAUSIBLE_EARLY_SEC).then_some(d);
-        let trip_delay = tu.delay.and_then(sanitize_delay);
-
-        // Initialize unreported stops from trip-level delay (if any) so that an
-        // explicit STU_REL_NO_DATA stop event can remain distinct (NoData) and
-        // never get masked by trip_delay_sec. Leave stop_events empty when there
-        // are no stop_time_updates.
-        let mut stop_events = if tu.stop_time_update.is_empty() {
-            Vec::new()
-        } else {
-            let default_ev = match trip_delay {
-                Some(d) => StopEventRt::from_delays(Some(d), Some(d)),
-                None => StopEventRt::NO_DATA,
-            };
-            vec![default_ev; sched_stops.len()]
-        };
-        let mut track_overrides: Vec<(u32, String)> = Vec::new();
-        let mut any_track_changed = false;
-        let mut max_pos_delay: Option<i32> = trip_delay.filter(|&d| d > 0);
-        let mut min_neg_delay: Option<i32> = trip_delay.filter(|&d| d < 0);
-
-        for stu in &tu.stop_time_update {
-            // Match stop position by stop_sequence first, then by stop_id.
-            let pos = stu
-                .stop_sequence
-                .and_then(|seq| sched_stops.iter().position(|st| st.seq == seq))
-                .or_else(|| {
-                    let sid = stu.stop_id.as_deref()?;
-                    let target_stop = tt.stop_idx_str(sid)?;
-                    trip_stops
-                        .iter()
-                        .position(|&s| s == target_stop)
-                        .or_else(|| {
-                            // Also allow same-cluster platform match (track change).
-                            let target_cluster = tt.cluster_of(target_stop)?;
-                            trip_stops
-                                .iter()
-                                .position(|&s| tt.cluster_of(s) == Some(target_cluster))
-                        })
-                });
-            let Some(pos) = pos else {
-                continue;
-            };
-            let Some(slot) = stop_events.get_mut(pos) else {
-                continue;
-            };
-            let Some(sched) = sched_stops.get(pos) else {
-                continue;
-            };
-
-            let stu_rel = stu.schedule_relationship.unwrap_or(0);
-            if stu_rel == STU_REL_SKIPPED {
-                *slot = StopEventRt {
-                    arr_delay_sec: None,
-                    dep_delay_sec: None,
-                    state: RealtimeState::Skipped,
-                    track_changed: false,
-                    uncertainty_sec: None,
-                };
-                continue;
-            }
-            if stu_rel == STU_REL_NO_DATA {
-                *slot = StopEventRt::NO_DATA;
-                continue;
-            }
-
-            let arr_delay = stu
-                .arrival
-                .as_ref()
-                .and_then(|ev| {
-                    ev.delay.or_else(|| {
-                        ev.time
-                            .and_then(|t| t.checked_sub(sched.arr.get()))
-                            .and_then(|d| i32::try_from(d).ok())
-                    })
-                })
-                .and_then(sanitize_delay);
-            let dep_delay = stu
-                .departure
-                .as_ref()
-                .and_then(|ev| {
-                    ev.delay.or_else(|| {
-                        ev.time
-                            .and_then(|t| t.checked_sub(sched.dep.get()))
-                            .and_then(|d| i32::try_from(d).ok())
-                    })
-                })
-                .and_then(sanitize_delay);
-            let uncertainty_sec = stu
-                .departure
-                .as_ref()
-                .or(stu.arrival.as_ref())
-                .and_then(|ev| ev.uncertainty)
-                .and_then(|u| u32::try_from(u).ok());
-
-            let mut track_changed = false;
-            if let Some(sid_raw) = stu.stop_id.as_deref()
-                && let Some(rt_stop) = tt.stop_idx_str(sid_raw)
-                && let Some(&sched_stop) = trip_stops.get(pos)
-                && rt_stop != sched_stop
-                && tt.cluster_of(rt_stop) == tt.cluster_of(sched_stop)
-            {
-                track_changed = true;
-                any_track_changed = true;
-                if let Some(platform) = tt
-                    .stop(rt_stop)
-                    .and_then(|s| clean_platform_label(s.platform_code.as_deref()))
-                {
-                    track_overrides.push((pos as u32, platform));
-                }
-            }
-
-            for d in [arr_delay, dep_delay].into_iter().flatten() {
-                if d > 0 {
-                    max_pos_delay = Some(max_pos_delay.map_or(d, |cur| cur.max(d)));
-                } else if d < 0 {
-                    min_neg_delay = Some(min_neg_delay.map_or(d, |cur| cur.min(d)));
-                }
-            }
-
-            let mut ev = StopEventRt::from_delays(arr_delay, dep_delay);
-            ev.track_changed = track_changed;
-            ev.uncertainty_sec = uncertainty_sec;
-            if track_changed && ev.state == RealtimeState::NoData {
-                ev.state = RealtimeState::TrackChanged;
-            }
-            *slot = ev;
-        }
-
-        let trip_state = if let Some(d) = max_pos_delay {
-            RealtimeState::Delayed(d)
-        } else if let Some(d) = min_neg_delay {
-            RealtimeState::Early(d)
-        } else if !track_overrides.is_empty() || any_track_changed {
-            RealtimeState::TrackChanged
-        } else if trip_delay == Some(0)
-            || stop_events
-                .iter()
-                .any(|e| e.state == RealtimeState::Scheduled)
-        {
-            RealtimeState::Scheduled
-        } else {
-            RealtimeState::NoData
-        };
-
-        overlay.set_trip(
-            trip_idx,
-            TripRt {
-                trip_delay_sec: trip_delay,
-                state: trip_state,
-                stop_events,
-                update_ts: tu_ts,
-                track_overrides,
-            },
-        );
+        let trip_rt = build_trip_rt_from_updates(tt, trip_idx, &tu, tu_ts);
+        overlay.set_trip(trip_idx, trip_rt);
     }
 
     overlay.feed_meta.push(FeedRtMeta {
@@ -501,27 +585,173 @@ fn decode_gtfs_rt_inner(
         unmatched_entities,
         added_trips: added_count,
         cancelled_trips: cancelled_count,
+        license_tag: Some(license.as_tag().to_string()),
     });
 
     health.update_from_overlay(tt, &overlay, fetched_ts);
-    Ok(overlay)
+    let stats = GtfsRtDecodeStats {
+        matched_trips,
+        unmatched_entities,
+        added_trips: added_count,
+        cancelled_trips: cancelled_count,
+        alerts_count,
+    };
+    Ok((overlay, stats))
 }
 
-fn clean_platform_label(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim();
-    if s.is_empty() {
-        return None;
+fn build_trip_rt_from_updates(
+    tt: &Timetable,
+    trip_idx: TripIdx,
+    tu: &TripUpdate,
+    tu_ts: Option<EpochSec>,
+) -> TripRt {
+    let sched_stops = tt.stop_times_of_trip(trip_idx);
+    let trip_stops = tt.stops_of_trip(trip_idx);
+    let trip_delay = tu.delay.and_then(sanitize_delay);
+
+    let mut stop_events = if tu.stop_time_update.is_empty() {
+        Vec::new()
+    } else {
+        let default_ev = match trip_delay {
+            Some(d) => StopEventRt::from_delays(Some(d), Some(d)),
+            None => StopEventRt::NO_DATA,
+        };
+        vec![default_ev; sched_stops.len()]
+    };
+    let mut track_overrides: Vec<(u32, String)> = Vec::new();
+    let mut any_track_changed = false;
+    let mut max_pos_delay: Option<i32> = trip_delay.filter(|&d| d > 0);
+    let mut min_neg_delay: Option<i32> = trip_delay.filter(|&d| d < 0);
+
+    for stu in &tu.stop_time_update {
+        let pos = stu
+            .stop_sequence
+            .and_then(|seq| sched_stops.iter().position(|st| st.seq == seq))
+            .or_else(|| {
+                let sid = stu.stop_id.as_deref()?;
+                let target_stop = tt.stop_idx_str(sid)?;
+                trip_stops
+                    .iter()
+                    .position(|&s| s == target_stop)
+                    .or_else(|| {
+                        let target_cluster = tt.cluster_of(target_stop)?;
+                        trip_stops
+                            .iter()
+                            .position(|&s| tt.cluster_of(s) == Some(target_cluster))
+                    })
+            });
+        let Some(pos) = pos else {
+            continue;
+        };
+        let Some(slot) = stop_events.get_mut(pos) else {
+            continue;
+        };
+        let Some(sched) = sched_stops.get(pos) else {
+            continue;
+        };
+
+        let stu_rel = stu.schedule_relationship.unwrap_or(0);
+        if stu_rel == STU_REL_SKIPPED {
+            *slot = StopEventRt {
+                arr_delay_sec: None,
+                dep_delay_sec: None,
+                state: RealtimeState::Skipped,
+                track_changed: false,
+                uncertainty_sec: None,
+            };
+            continue;
+        }
+        if stu_rel == STU_REL_NO_DATA {
+            *slot = StopEventRt::NO_DATA;
+            continue;
+        }
+
+        let arr_delay = stu
+            .arrival
+            .as_ref()
+            .and_then(|ev| {
+                ev.delay.or_else(|| {
+                    ev.time
+                        .and_then(|t| t.checked_sub(sched.arr.get()))
+                        .and_then(|d| i32::try_from(d).ok())
+                })
+            })
+            .and_then(sanitize_delay);
+        let dep_delay = stu
+            .departure
+            .as_ref()
+            .and_then(|ev| {
+                ev.delay.or_else(|| {
+                    ev.time
+                        .and_then(|t| t.checked_sub(sched.dep.get()))
+                        .and_then(|d| i32::try_from(d).ok())
+                })
+            })
+            .and_then(sanitize_delay);
+        let uncertainty_sec = stu
+            .departure
+            .as_ref()
+            .or(stu.arrival.as_ref())
+            .and_then(|ev| ev.uncertainty)
+            .and_then(|u| u32::try_from(u).ok());
+
+        let mut track_changed = false;
+        if let Some(sid_raw) = stu.stop_id.as_deref()
+            && let Some(rt_stop) = tt.stop_idx_str(sid_raw)
+            && let Some(&sched_stop) = trip_stops.get(pos)
+            && rt_stop != sched_stop
+            && tt.cluster_of(rt_stop) == tt.cluster_of(sched_stop)
+        {
+            track_changed = true;
+            any_track_changed = true;
+            if let Some(platform) = tt
+                .stop(rt_stop)
+                .and_then(|s| clean_platform_label(s.platform_code.as_deref()))
+            {
+                track_overrides.push((pos as u32, platform));
+            }
+        }
+
+        for d in [arr_delay, dep_delay].into_iter().flatten() {
+            if d > 0 {
+                max_pos_delay = Some(max_pos_delay.map_or(d, |cur| cur.max(d)));
+            } else if d < 0 {
+                min_neg_delay = Some(min_neg_delay.map_or(d, |cur| cur.min(d)));
+            }
+        }
+
+        let mut ev = StopEventRt::from_delays(arr_delay, dep_delay);
+        ev.track_changed = track_changed;
+        ev.uncertainty_sec = uncertainty_sec;
+        if track_changed && ev.state == RealtimeState::NoData {
+            ev.state = RealtimeState::TrackChanged;
+        }
+        *slot = ev;
     }
-    // DELFI emits raw IFOPT identifiers (e.g. "de:07334:35001:4:2") as stop_id
-    // and occasionally in platform_code; suppress them so track_overrides never
-    // stores raw IFOPT IDs.
-    if s.len() >= 3
-        && s.get(0..3).is_some_and(|p| p.eq_ignore_ascii_case("de:"))
-        && s.matches(':').count() >= 2
+
+    let trip_state = if let Some(d) = max_pos_delay {
+        RealtimeState::Delayed(d)
+    } else if let Some(d) = min_neg_delay {
+        RealtimeState::Early(d)
+    } else if !track_overrides.is_empty() || any_track_changed {
+        RealtimeState::TrackChanged
+    } else if trip_delay == Some(0)
+        || stop_events
+            .iter()
+            .any(|e| e.state == RealtimeState::Scheduled)
     {
-        return None;
+        RealtimeState::Scheduled
+    } else {
+        RealtimeState::NoData
+    };
+
+    TripRt {
+        trip_delay_sec: trip_delay,
+        state: trip_state,
+        stop_events,
+        update_ts: tu_ts,
+        track_overrides,
     }
-    Some(s.to_string())
 }
 
 fn infer_class_from_token(token: &str) -> String {
@@ -739,19 +969,24 @@ mod tests {
         let pb = msg.encode_to_vec();
         let mut hc = HealthCounters::new(900);
         let mut calls = 0usize;
-        let ov = decode_gtfs_rt_inner(
+        let (ov, _stats) = decode_gtfs_rt_inner(
             &pb,
             FeedId::new("rt").unwrap(),
             EpochSec::new(1_000),
             &tt,
             &mut hc,
             1,
+            OpenLicense::CcBy4,
             |t| {
                 calls += 1;
                 build_signature_index(t)
             },
         )
         .unwrap();
+        assert_eq!(
+            ov.feed_meta.first().unwrap().license_tag.as_deref(),
+            Some("cc_by_4")
+        );
         assert_eq!(
             calls, 0,
             "signature index must not be built without ADDED/DUPLICATED"
@@ -853,7 +1088,17 @@ mod tests {
         let added0 = ov.added_trips.first().unwrap();
         assert_eq!(added0.signature.first_dep, SchedEpoch::from_utc(1_000));
         assert_eq!(added0.matched_static, Some(t1));
+        assert_eq!(added0.stops.len(), 2);
+        assert_eq!(added0.sched_times.len(), 2);
+        assert_eq!(added0.sched_times.first().unwrap().dep, SchedEpoch::from_utc(1_000));
+        assert_eq!(added0.sched_times.get(1).unwrap().arr, SchedEpoch::from_utc(2_120));
+        assert!(ov.contains_trip(t1));
+        assert_eq!(ov.dep_delay_sec(t1, 0), Some(120));
         assert_eq!(ov.feed_meta.first().unwrap().unmatched_entities, 1);
+        assert_eq!(
+            ov.feed_meta.first().unwrap().license_tag.as_deref(),
+            Some("cc_by_sa_4")
+        );
 
         // Collision: two distinct static trips share the exact same signature -> None (ambiguous).
         let (tt_dup, _, _, _) = mini_tt(true);
@@ -1298,5 +1543,107 @@ mod tests {
         assert!(ov.stop_event(t2, 0).track_changed);
         assert_eq!(ov.live_track_at(t2, 0), None);
         assert!(ov.trip_rt(t2).unwrap().track_overrides.is_empty());
+    }
+
+    #[test]
+    fn parses_alert_entities_and_sanitizes_added_trip_without_upper_cap() {
+        let (tt, _d, t1_id, _t2_id) = mini_tt(false);
+        let t1 = *tt.trip_instances(&t1_id).first().unwrap();
+        let msg = RawFeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(2_000),
+            },
+            entity: vec![
+                RawFeedEntity {
+                    id: "alert-1".into(),
+                    is_deleted: None,
+                    trip_update: None,
+                    alert: Some(Alert {
+                        active_period: vec![TimeRange {
+                            start: Some(1_000),
+                            end: Some(5_000),
+                        }],
+                        informed_entity: vec![EntitySelector {
+                            agency_id: None,
+                            route_id: Some("S1_ROUTE".into()),
+                            route_type: None,
+                            trip: None,
+                            stop_id: Some("A".into()),
+                        }],
+                        cause: Some(2),
+                        effect: Some(3),
+                        url: None,
+                        header_text: Some(TranslatedString {
+                            translation: vec![Translation {
+                                text: "Signal fault".into(),
+                                language: Some("en".into()),
+                            }],
+                        }),
+                        description_text: None,
+                    }),
+                },
+                RawFeedEntity {
+                    id: "added-big-delay".into(),
+                    is_deleted: None,
+                    trip_update: Some(TripUpdate {
+                        trip: TripDescriptor {
+                            trip_id: Some("ADD_BIG".into()),
+                            start_time: None,
+                            start_date: Some("20261222".into()),
+                            schedule_relationship: Some(TRIP_REL_ADDED),
+                            route_id: Some("S1_ROUTE".into()),
+                        },
+                        stop_time_update: vec![
+                            StopTimeUpdate {
+                                stop_sequence: Some(1),
+                                arrival: None,
+                                departure: Some(StopTimeEvent {
+                                    delay: Some(14_400), // +4h must NOT be capped!
+                                    time: Some(15_400),
+                                    uncertainty: None,
+                                }),
+                                stop_id: Some("A".into()),
+                                schedule_relationship: Some(0),
+                            },
+                            StopTimeUpdate {
+                                stop_sequence: Some(2),
+                                arrival: Some(StopTimeEvent {
+                                    delay: Some(-1_200), // < -900s must be clamped!
+                                    time: Some(800),
+                                    uncertainty: None,
+                                }),
+                                departure: None,
+                                stop_id: Some("B".into()),
+                                schedule_relationship: Some(0),
+                            },
+                        ],
+                        timestamp: Some(2_000),
+                        delay: None,
+                    }),
+                    alert: None,
+                },
+            ],
+        };
+        let mut hc = HealthCounters::new(900);
+        let (ov, stats) = decode_gtfs_rt_into_overlay_with_stats(
+            &msg.encode_to_vec(),
+            FeedId::new("rt").unwrap(),
+            EpochSec::new(2_000),
+            &tt,
+            &mut hc,
+            1,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats.alerts_count, 1);
+        assert_eq!(stats.unmatched_entities, 0);
+        assert_eq!(stats.added_trips, 1);
+        let added = ov.added_trips.first().unwrap();
+        assert_eq!(added.matched_static, Some(t1));
+        assert_eq!(added.stops.len(), 2);
+        assert_eq!(added.rt_events.first().unwrap().dep_delay_sec, Some(14_400));
+        assert_eq!(added.rt_events.get(1).unwrap().arr_delay_sec, None);
     }
 }
