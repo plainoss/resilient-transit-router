@@ -18,6 +18,7 @@ import type { PlannerSearch, SortMode } from '../types';
 import {
   addDaysISO,
   canceledTimeFlags,
+  compareItinerariesByTime,
   computeWindowRanking,
   connectionOkColor,
   currentLocalMin,
@@ -184,10 +185,8 @@ export function PlannerPage() {
   const ordered = [...shown].sort((a, b) => {
     if (sortMode === 'time') {
       // Chronological with a deterministic tie-break, so rows already on screen never swap places
-      // when more rows are merged in.
-      return (
-        a.dep_min - b.dep_min || a.scheduled_arr_min - b.scheduled_arr_min || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-      );
+      // when more rows are merged in, keeping viable rows ahead of canceled ones at equal dep_min.
+      return compareItinerariesByTime(a, b);
     }
     const domDiff = (arrivalDominatedBy.has(a.id) ? 1 : 0) - (arrivalDominatedBy.has(b.id) ? 1 : 0);
     return domDiff || winScore(a) - winScore(b) || a.dep_min - b.dep_min;

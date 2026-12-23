@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   canceledTimeFlags,
+  compareItinerariesByTime,
   connectionOkColor,
   hasUnabsorbedChronicTrain,
   legResidualOverrun,
@@ -234,5 +235,31 @@ test('B-CANCEL1: canceledTimeFlags only strikes departure when leg 0 is canceled
   assert.deepEqual(
     canceledTimeFlags(makeItinerary({ is_canceled: false, legs: [leg0, makeLeg({ trip_id: 't2' })] })),
     { strikeDep: false, strikeArr: false }
+  );
+});
+
+test('B-CANCEL1: compareItinerariesByTime places viable rows before canceled rows at equal dep_min', () => {
+  const canceledEarlierArr = makeItinerary({
+    id: 'it_cancel',
+    dep_min: 1151,
+    scheduled_arr_min: 1270,
+    is_canceled: true,
+  });
+  const viableLaterArr = makeItinerary({
+    id: 'it_viable',
+    dep_min: 1151,
+    scheduled_arr_min: 1331,
+    is_canceled: false,
+  });
+  const earlierDep = makeItinerary({
+    id: 'it_early',
+    dep_min: 1140,
+    scheduled_arr_min: 1260,
+    is_canceled: false,
+  });
+  const sorted = [canceledEarlierArr, viableLaterArr, earlierDep].sort(compareItinerariesByTime);
+  assert.deepEqual(
+    sorted.map((x) => x.id),
+    ['it_early', 'it_viable', 'it_cancel']
   );
 });

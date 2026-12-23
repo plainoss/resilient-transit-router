@@ -274,6 +274,18 @@ export function canceledTimeFlags(it: {
   return { strikeDep, strikeArr: true };
 }
 
+export function compareItinerariesByTime(
+  a: Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'>,
+  b: Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'>
+): number {
+  return (
+    a.dep_min - b.dep_min ||
+    (a.is_canceled ? 1 : 0) - (b.is_canceled ? 1 : 0) ||
+    a.scheduled_arr_min - b.scheduled_arr_min ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
+}
+
 export type DelayTone = 'good' | 'mid' | 'bad';
 
 export function delayTone(delayMin: number): DelayTone {
