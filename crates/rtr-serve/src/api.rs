@@ -58,6 +58,8 @@ struct ReadyBody {
     degraded_reason: &'static str,
     degraded_flags: Vec<&'static str>,
     inference_failed: bool,
+    far_tier_ready: bool,
+    forecast_warming: bool,
     timetable_loaded: bool,
     forecast: ForecastStatus,
     rt: RtStatus,
@@ -80,6 +82,8 @@ pub async fn readyz(State(state): Shared) -> Response {
         "full"
     };
     let degraded_reason = a.degraded_reason_str();
+    let far_tier_ready = state.world.far_tier_ready();
+    let forecast_warming = !far_tier_ready;
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -89,6 +93,8 @@ pub async fn readyz(State(state): Shared) -> Response {
             degraded_reason,
             degraded_flags: a.degraded_flags,
             inference_failed: a.inference_failed,
+            far_tier_ready,
+            forecast_warming,
             timetable_loaded: a.timetable_loaded,
             forecast: a.forecast,
             rt: a.rt,
@@ -1209,6 +1215,7 @@ struct RouteApiResponse<'a> {
     risk_profile: RiskProfile,
     theta: f32,
     forecast_availability: &'a ForecastAvailability,
+    forecast_warming: bool,
     rng_record: &'a rtr_routing::RngSeedRecord,
     itineraries: Vec<ItineraryApiView>,
     best_tradeoff_id: Option<String>,
@@ -1430,6 +1437,8 @@ struct ForecastCtx {
     horizon_sec: i64,
     /// `route.forecast_availability.is_available()`.
     model_available: bool,
+    /// True while the initial far-tier inference pass is still running after boot.
+    forecast_warming: bool,
 }
 
 fn leg_forecast_reason(l: &rtr_routing::LegSummary, ctx: ForecastCtx) -> Option<&'static str> {
@@ -1444,6 +1453,8 @@ fn leg_forecast_reason(l: &rtr_routing::LegSummary, ctx: ForecastCtx) -> Option<
         "completed"
     } else if arr > ctx.now_sec.saturating_add(ctx.horizon_sec) {
         "beyond_horizon"
+    } else if ctx.forecast_warming {
+        "warming"
     } else {
         "not_covered"
     })
@@ -1485,6 +1496,8 @@ fn itinerary_forecast_status(
     }
     if dep_eff <= ctx.now_sec {
         ("in_progress", None)
+    } else if ctx.forecast_warming {
+        ("warming", None)
     } else {
         ("not_covered", None)
     }
@@ -2687,6 +2700,54 @@ fn leg_has_active_live_rt(l: &LegApiView) -> bool {
         )
 }
 
+/// Counts `(matched_trips, delayed_trips, canceled_trips)` strictly for
+/// `target_date` from `overlay.trips`, ignoring stray `0/0` `Scheduled` entries
+/// so future-date `live` summaries never leak today's global feed totals.
+fn count_overlay_trips_for_date(
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    target_date: NaiveDate,
+) -> (u64, u64, u64) {
+    let mut matched = 0u64;
+    let mut delayed = 0u64;
+    let mut canceled = 0u64;
+    for (&trip_idx, tr) in &overlay.trips {
+        if tt
+            .trip(trip_idx)
+            .is_none_or(|t| t.service_date != target_date)
+        {
+            continue;
+        }
+        let is_canceled = tr.state.is_unavailable();
+        let is_delayed = !is_canceled
+            && (tr.trip_delay_sec.is_some_and(|d| d > 0)
+                || tr.stop_events.iter().any(|e| {
+                    !e.is_unavailable()
+                        && (e.dep_delay_sec.is_some_and(|d| d > 0)
+                            || e.arr_delay_sec.is_some_and(|d| d > 0))
+                }));
+        let has_active_obs = is_canceled
+            || is_delayed
+            || tr.trip_delay_sec.is_some_and(|d| d != 0)
+            || tr.stop_events.iter().any(|e| {
+                e.track_changed
+                    || e.is_unavailable()
+                    || e.dep_delay_sec.is_some_and(|d| d != 0)
+                    || e.arr_delay_sec.is_some_and(|d| d != 0)
+            });
+        if has_active_obs {
+            matched = matched.saturating_add(1);
+        }
+        if is_delayed {
+            delayed = delayed.saturating_add(1);
+        }
+        if is_canceled {
+            canceled = canceled.saturating_add(1);
+        }
+    }
+    (matched, delayed, canceled)
+}
+
 fn snapshot_or_err(state: &AppState) -> Result<WorldSnapshot, ApiError> {
     state.world.snapshot().map_err(|e| match e {
         SnapshotError::Unloaded => ApiError::Unavailable("timetable not loaded".to_string()),
@@ -3299,6 +3360,7 @@ async fn execute_route(
                 .filter_map(|it| finite_opt(it.metrics.expected_duration_min))
                 .min_by(f64::total_cmp)
         });
+    let forecast_warming = !state.world.far_tier_ready();
     let mut itineraries = build_itinerary_views(
         &snapshot.timetable,
         &effective_overlay,
@@ -3313,6 +3375,7 @@ async fn execute_route(
             now_sec: now.get(),
             horizon_sec: state.config.forecast_horizon_sec,
             model_available: !route_degraded,
+            forecast_warming,
         },
     );
     // Keep public /api/route payloads fast and focused: drop extreme detours
@@ -3416,14 +3479,25 @@ async fn execute_route(
     let any_leg_has_live_rt = itineraries
         .iter()
         .any(|it| it.legs.iter().any(leg_has_active_live_rt));
-    let is_future_date = berlin_date(now)
+    let future_query_date = berlin_date(now)
         .zip(NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok())
-        .is_some_and(|(today, q_date)| q_date > today);
-    if is_future_date && !any_leg_has_live_rt && live.simulated_trip_ids.is_empty() {
-        live.last_refresh_source = "none";
-        live.matched_trips = 0;
-        live.delayed_trips = 0;
-        live.canceled_trips = 0;
+        .and_then(|(today, q_date)| (q_date > today).then_some(q_date));
+    if let Some(q_date) = future_query_date {
+        if !any_leg_has_live_rt && live.simulated_trip_ids.is_empty() {
+            live.last_refresh_source = "none";
+            live.matched_trips = 0;
+            live.delayed_trips = 0;
+            live.canceled_trips = 0;
+        } else {
+            let (d_matched, d_delayed, d_canceled) =
+                count_overlay_trips_for_date(&snapshot.timetable, &effective_overlay, q_date);
+            live.matched_trips = d_matched;
+            live.delayed_trips = d_delayed;
+            live.canceled_trips = d_canceled;
+            if d_matched == 0 && live.simulated_trip_ids.is_empty() {
+                live.last_refresh_source = "none";
+            }
+        }
     }
     let total_candidates = if req.include_alternatives {
         phase_timings
@@ -3490,6 +3564,7 @@ async fn execute_route(
         risk_profile: route.risk_profile,
         theta: route.theta,
         forecast_availability: &route.forecast_availability,
+        forecast_warming,
         rng_record: &route.rng_record,
         itineraries,
         best_tradeoff_id,
@@ -3818,6 +3893,7 @@ mod tests {
             now_sec,
             horizon_sec: 36 * 3600,
             model_available: true,
+            forecast_warming: false,
         };
 
         // Past leg without forecast + future leg with forecast + metrics.has_forecast=true => "full".
@@ -4411,6 +4487,7 @@ mod tests {
                 now_sec: 0,
                 horizon_sec: 36 * 3600,
                 model_available: false,
+                forecast_warming: false,
             },
         );
         assert_eq!(views.len(), 1);
@@ -5126,5 +5203,252 @@ mod tests {
             pick_api_winners(&partial_pool, true).reliable.as_deref(),
             Some("arr_maybe")
         );
+    }
+
+    #[test]
+    fn forecast_warming_reports_warming_instead_of_not_covered() {
+        let mk_leg = |arr_sec: i64| rtr_routing::LegSummary {
+            trip_idx: 0,
+            line_name: "ICE 1".to_string(),
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+            from_stop: "a".to_string(),
+            from_name: "A".to_string(),
+            to_stop: "b".to_string(),
+            to_name: "B".to_string(),
+            sched_dep: SchedEpoch::from_utc(arr_sec - 3600),
+            sched_arr: SchedEpoch::from_utc(arr_sec),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::NoData,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            board_seq: 1,
+            alight_seq: 2,
+            board_stop_idx: 0,
+            alight_stop_idx: 1,
+            has_forecast: false,
+            p_cancel: None,
+            p_delay_gt5: None,
+            p_delay_gt15: None,
+            expected_delay_min: None,
+        };
+        let mk_it = |arr_sec: i64| ResilientItinerary {
+            id: "it_warm".to_string(),
+            dep_sched: SchedEpoch::from_utc(arr_sec - 3600),
+            arr_sched: SchedEpoch::from_utc(arr_sec),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: 0,
+            arr_min: 60,
+            scheduled_duration_min: 60.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            from_static_pass: false,
+            transit_keys: Vec::new(),
+            legs: vec![mk_leg(arr_sec)],
+            metrics: rtr_routing::ItineraryMetrics::default(),
+            risk_upper_bound: 0,
+        };
+
+        let warming = ForecastCtx {
+            now_sec: 1_000,
+            horizon_sec: 36 * 3600,
+            model_available: true,
+            forecast_warming: true,
+        };
+        let ready = ForecastCtx {
+            forecast_warming: false,
+            ..warming
+        };
+
+        let in_horizon = mk_it(1_000 + 18 * 3600);
+        assert_eq!(
+            leg_forecast_reason(in_horizon.legs.first().unwrap(), warming),
+            Some("warming")
+        );
+        assert_eq!(
+            itinerary_forecast_status(&in_horizon, warming),
+            ("warming", None)
+        );
+        assert_eq!(
+            leg_forecast_reason(in_horizon.legs.first().unwrap(), ready),
+            Some("not_covered")
+        );
+        assert_eq!(
+            itinerary_forecast_status(&in_horizon, ready),
+            ("not_covered", None)
+        );
+
+        let far = mk_it(1_000 + 40 * 3600);
+        assert_eq!(
+            leg_forecast_reason(far.legs.first().unwrap(), warming),
+            Some("beyond_horizon")
+        );
+        assert_eq!(itinerary_forecast_status(&far, warming).0, "beyond_horizon");
+
+        let done = mk_it(500);
+        assert_eq!(
+            leg_forecast_reason(done.legs.first().unwrap(), warming),
+            Some("completed")
+        );
+        assert_eq!(
+            itinerary_forecast_status(&done, warming),
+            ("completed", None)
+        );
+    }
+
+    #[test]
+    fn count_overlay_trips_for_date_scopes_future_date_and_ignores_zero_scheduled() {
+        use rtr_core::{
+            ClusterEpoch, FeedId, LevelTag, OpenLicense, RouteId, StopId, TripId, TzId,
+        };
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+        };
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let a = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("s1").unwrap(),
+                name: "Saarbrücken Hbf".into(),
+                lat: 49.24,
+                lon: 6.99,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let c = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("s2").unwrap(),
+                name: "Würzburg Hbf".into(),
+                lat: 49.80,
+                lon: 9.93,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("r1").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "ICE 1".into(),
+                long_name: "ICE 1".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        for (id, date, dep) in [
+            ("t_today_del1", today, 1_000),
+            ("t_today_del2", today, 2_000),
+            ("t_today_can", today, 3_000),
+            ("wdc8", tomorrow, 86_400 + 1_000),
+            ("r5d2", tomorrow, 86_400 + 2_000),
+        ] {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: line,
+                id: TripId::new(id).unwrap(),
+                service_date: date,
+                short_name: "ICE 1".into(),
+                headsign: String::new(),
+                block_id: None,
+                direction_id: Some(0),
+                stop_times: vec![
+                    (
+                        a,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(dep),
+                            dep: SchedEpoch::from_utc(dep),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        c,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(dep + 3_600),
+                            dep: SchedEpoch::from_utc(dep + 3_600),
+                            seq: 2,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        let mut ov = RtOverlay::default();
+        let set_delay = |ov: &mut RtOverlay, id: &str, d: NaiveDate, sec: i32| {
+            let tidx = tt.trip_idx(&TripId::new(id).unwrap(), d).unwrap();
+            ov.set_trip(
+                tidx,
+                TripRt {
+                    trip_delay_sec: Some(sec),
+                    state: if sec > 0 {
+                        RealtimeState::Delayed(sec)
+                    } else {
+                        RealtimeState::Scheduled
+                    },
+                    stop_events: Vec::new(),
+                    update_ts: None,
+                    track_overrides: Vec::new(),
+                },
+            );
+        };
+        set_delay(&mut ov, "t_today_del1", today, 300);
+        set_delay(&mut ov, "t_today_del2", today, 600);
+        let can_idx = tt
+            .trip_idx(&TripId::new("t_today_can").unwrap(), today)
+            .unwrap();
+        ov.set_trip(
+            can_idx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Cancelled,
+                stop_events: Vec::new(),
+                update_ts: None,
+                track_overrides: Vec::new(),
+            },
+        );
+        // Tomorrow: wdc8 delayed +10m, r5d2 stray 0/0 scheduled entry.
+        set_delay(&mut ov, "wdc8", tomorrow, 600);
+        set_delay(&mut ov, "r5d2", tomorrow, 0);
+
+        assert_eq!(count_overlay_trips_for_date(&tt, &ov, today), (3, 2, 1));
+        assert_eq!(count_overlay_trips_for_date(&tt, &ov, tomorrow), (1, 1, 0));
     }
 }

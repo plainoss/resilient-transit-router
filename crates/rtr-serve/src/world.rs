@@ -582,6 +582,7 @@ pub struct World {
     calib_wal_offset: AtomicU64,
     model_checksum_failed: AtomicBool,
     inference_failed: AtomicBool,
+    far_tier_ready: AtomicBool,
     observability: RuntimeObservability,
     rt_sources: RtSourcesObservability,
 }
@@ -632,6 +633,7 @@ impl World {
             calib_wal_offset: AtomicU64::new(0),
             model_checksum_failed: AtomicBool::new(false),
             inference_failed: AtomicBool::new(false),
+            far_tier_ready: AtomicBool::new(true),
             observability: RuntimeObservability::default(),
             rt_sources: RtSourcesObservability::default(),
         }
@@ -1137,6 +1139,18 @@ impl World {
     pub fn publish_forecast(&self, snapshot: ForecastSnapshot) {
         self.forecast.store(Arc::new(snapshot));
         self.inference_failed.store(false, Ordering::Release);
+    }
+
+    /// True once the initial far-tier inference pass has completed (or when
+    /// far-tier inference is not enabled). Defaults to `true` so standalone
+    /// `rtr-serve` deployments and tests never report spurious warming.
+    pub fn far_tier_ready(&self) -> bool {
+        self.far_tier_ready.load(Ordering::Acquire)
+    }
+
+    /// Updates whether the initial far-tier inference pass has completed.
+    pub fn set_far_tier_ready(&self, ready: bool) {
+        self.far_tier_ready.store(ready, Ordering::Release);
     }
 
     /// Atomically (w.r.t. [`Self::snapshot`]) installs a new timetable together
