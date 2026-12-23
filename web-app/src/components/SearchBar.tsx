@@ -159,12 +159,18 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
   const handleSwap = () => {
     const nextFrom = toVal;
     const nextTo = fromVal;
+    setFromOpen(false);
+    setToOpen(false);
     setFromVal(nextFrom);
     setToVal(nextTo);
     onUpdateSearch({
       from: nextFrom.trim() || DEFAULT_FROM,
       to: nextTo.trim() || DEFAULT_TO,
+      date: dateVal || todayLocalISO(),
+      time: timeVal.trim() || (timeMode === 'arr' ? '18:00' : undefined),
+      timeMode,
       winStart: undefined,
+      winSpan: undefined,
     });
   };
 
@@ -280,6 +286,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                 aria-controls="from-listbox"
                 aria-activedescendant={fromListVisible && fromHi >= 0 ? `from-opt-${fromHi}` : undefined}
                 onFocus={() => {
+                  setToOpen(false);
                   setFromOpen(true);
                   setFromHi(-1);
                 }}
@@ -299,6 +306,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                   aria-label="Clear origin station"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
+                    setToOpen(false);
                     setFromVal('');
                     fromAc.setItems([]);
                     setFromOpen(true);
@@ -381,6 +389,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                 aria-controls="to-listbox"
                 aria-activedescendant={toListVisible && toHi >= 0 ? `to-opt-${toHi}` : undefined}
                 onFocus={() => {
+                  setFromOpen(false);
                   setToOpen(true);
                   setToHi(-1);
                 }}
@@ -400,6 +409,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                   aria-label="Clear destination station"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
+                    setFromOpen(false);
                     setToVal('');
                     toAc.setItems([]);
                     setToOpen(true);
@@ -464,7 +474,9 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
           <div className="field db-time-field">
             <label htmlFor="time-input">
               <span>{timeMode === 'arr' ? 'Arrive by' : 'Departure'}</span>
-              {!timeVal && timeMode === 'dep' && <span className="time-now-cue">Now</span>}
+              {!timeVal && timeMode === 'dep' && (
+                <span className="time-now-cue">{isToday ? 'Now' : '05:00'}</span>
+              )}
             </label>
             <div className="time-input-row">
               <input
@@ -477,14 +489,14 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                 <button
                   type="button"
                   className="btn btn-tonal btn-sm time-reset-btn"
-                  aria-label="Reset departure time to now"
+                  aria-label={isToday ? 'Reset departure time to now' : 'Clear departure time (start at 05:00)'}
                   onClick={() => {
                     setTimeVal('');
                     setTimeMode('dep');
                     onUpdateSearch({ time: undefined, timeMode: 'dep', winStart: undefined });
                   }}
                 >
-                  Now
+                  {isToday ? 'Now' : 'Clear'}
                 </button>
               )}
             </div>
@@ -697,9 +709,11 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
           <details className="fine-tune-details">
             <summary className="muted">Fine-tune risk sliders (θ={theta.toFixed(3)}, hassle={miss}m)</summary>
             <div className="fine-tune-sliders">
-              <label>
+              <label htmlFor="theta-slider">
                 <span>Bad-day weight θ: {theta.toFixed(3)}</span>
                 <input
+                  id="theta-slider"
+                  aria-label={`Bad-day weight theta: ${theta.toFixed(3)}`}
                   type="range"
                   min="0"
                   max="0.1"
@@ -708,9 +722,11 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                   onChange={(e) => onUpdateSearch({ theta: Number(e.target.value) })}
                 />
               </label>
-              <label>
+              <label htmlFor="miss-slider">
                 <span>Missed transfer hassle: +{miss}m</span>
                 <input
+                  id="miss-slider"
+                  aria-label={`Missed transfer hassle: ${miss} minutes`}
                   type="range"
                   min="0"
                   max="45"

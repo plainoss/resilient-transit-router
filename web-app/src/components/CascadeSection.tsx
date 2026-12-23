@@ -205,12 +205,19 @@ export function CascadeSection({
       </div>
 
       <div className="cascade-note muted">
-        Percentages are overall odds for the whole connection; "later" = scheduled arrival minus Plan A's
         {(() => {
+          const hasAnyProb =
+            it.transfers === 0 ||
+            it.metrics?.prob_no_missed_transfer != null ||
+            it.metrics?.has_forecast === true;
+          if (!hasAnyProb) {
+            return 'Forecast unavailable — fallback odds are not shown.';
+          }
           const rest = uncoveredMass(scenarios.map((s) => s.probVal || 0));
           const over = scenarios.reduce((a, s) => a + (s.probVal || 0), 0) - 1;
-          if (over > 0.03) return ' (scenarios overlap slightly: rounding or correlated delays).';
-          return rest >= 0.02 ? ` · other outcomes (cancellations etc.) ${pct(rest)}.` : '.';
+          const base = 'Percentages are overall odds for the whole connection; "later" = scheduled arrival minus Plan A\'s';
+          if (over > 0.03) return `${base} (scenarios overlap slightly: rounding or correlated delays).`;
+          return rest >= 0.02 ? `${base} · other outcomes (cancellations etc.) ${pct(rest)}.` : `${base}.`;
         })()}
       </div>
 
