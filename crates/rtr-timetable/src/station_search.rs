@@ -158,9 +158,21 @@ fn strip_su_prefix(norm: &str) -> &str {
     }
 }
 
+/// True for short platform/bus-bay codes such as `"a1"`, `"b2"`, `"c10"`
+/// (1 ASCII letter followed by 1..=2 ASCII digits).
+fn is_short_bay_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    matches!(bytes.len(), 2 | 3)
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes
+            .get(1..)
+            .is_some_and(|rest| !rest.is_empty() && rest.iter().all(u8::is_ascii_digit))
+}
+
 /// True when a normalized stop/cluster name consists only of generic station
 /// words and qualifiers without a city/locality name (e.g. `"Hauptbahnhof"`,
-/// `"Hauptbahnhof (tief)"`, `"Hbf"`, `"S+U Hauptbahnhof"`, `"Bahnhof"`).
+/// `"Hauptbahnhof (tief)"`, `"Hauptbahnhof A1"`, `"Hbf"`, `"S+U Hauptbahnhof"`,
+/// `"Bahnhof"`).
 pub(crate) fn is_generic_station_name(raw: &str) -> bool {
     let norm = norm_station(raw);
     if norm.is_empty() {
@@ -192,7 +204,8 @@ pub(crate) fn is_generic_station_name(raw: &str) -> bool {
                 | "bus"
                 | "bussteig"
                 | "tram"
-        ) || tok.chars().all(|c| c.is_ascii_digit());
+        ) || tok.chars().all(|c| c.is_ascii_digit())
+            || is_short_bay_token(tok);
         if !is_qualifier {
             return false;
         }
@@ -790,6 +803,9 @@ mod tests {
         for generic in [
             "",
             "Hauptbahnhof",
+            "Hauptbahnhof A1",
+            "Hbf B2",
+            "Bf C10",
             "Hauptbahnhof (tief)",
             "Hauptbahnhof (oben)",
             "Hauptbahnhof / ZOB",
@@ -816,6 +832,9 @@ mod tests {
             "Mannheim, Hauptbahnhof",
             "Bremen Hauptbahnhof",
             "Hauptbahnhof Berlin",
+            "Kiel Hauptbahnhof",
+            "Hauptbahnhof A100",
+            "A1",
             "Bahnhofstraße",
             "Mitte",
             "ZOB",
