@@ -18,6 +18,7 @@ import {
   isItineraryCanceled,
   isItineraryPast,
   legResidualOverrun,
+  legTrackChanged,
   liveBadgeState,
   matchesStationFilter,
   okToneClass,
@@ -671,4 +672,22 @@ test('transferRiskAssessment labels canceled onward train cleanly instead of lik
   const risk = transferRiskAssessment(it, tn0, 0);
   assert.equal(risk.level, 'bad');
   assert.equal(risk.reason, 'Canceled onward train');
+});
+
+test('legTrackChanged respects per-endpoint flags without false-highlighting unchanged endpoint', () => {
+  assert.deepEqual(legTrackChanged({ track_changed: true, dep_track_changed: true }), {
+    dep: true,
+    arr: false,
+  });
+  assert.deepEqual(legTrackChanged({ track_changed: true, arr_track_changed: true }), {
+    dep: false,
+    arr: true,
+  });
+  assert.deepEqual(
+    legTrackChanged({ track_changed: true, dep_track_changed: true, arr_track_changed: true }),
+    { dep: true, arr: true }
+  );
+  assert.deepEqual(legTrackChanged({ track_changed: true }), { dep: true, arr: true });
+  assert.deepEqual(legTrackChanged({ track_changed: false }), { dep: false, arr: false });
+  assert.deepEqual(legTrackChanged(null), { dep: false, arr: false });
 });

@@ -213,7 +213,16 @@ export function TripTrajectoryRoute() {
                 <span>{st.station_name}</span>
                 {isBoard && <span className="badge badge-brand">Board</span>}
                 {isAlight && <span className="badge badge-neutral">Get off</span>}
-                {st.track && <span className="gl-pill">Gl. {st.track}</span>}
+                {st.track && (
+                  <span
+                    className={`gl-pill${st.track_changed ? ' is-changed' : ''}`}
+                    title={st.track_changed ? 'Platform changed' : undefined}
+                    aria-label={st.track_changed ? `Platform changed to track ${st.track}` : undefined}
+                  >
+                    Gl. {st.track}
+                    {st.track_changed && <span aria-hidden="true"> ⇄</span>}
+                  </span>
+                )}
                 {!st.live_canceled && st.is_bottleneck_hub && st.avg_added_delay >= 0.08 && (
                   <span className="trip-hub-note" title="Historical average delay added at this hub">
                     +{st.avg_added_delay.toFixed(1)}m hub

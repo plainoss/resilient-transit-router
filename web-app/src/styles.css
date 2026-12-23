@@ -1666,6 +1666,16 @@ a {
   color: var(--text);
 }
 
+.u4b-track.is-changed {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--md-sys-color-warn-container);
+  color: var(--md-sys-color-on-warn-container);
+}
+
 .u-trs {
   grid-area: foot;
   font-size: 12px;
@@ -2132,6 +2142,13 @@ dialog.detail-dialog::backdrop {
   color: var(--md-sys-color-on-surface-variant);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.gl-pill.is-changed {
+  background: var(--md-sys-color-warn-container);
+  color: var(--md-sys-color-on-warn-container);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-warn) 45%, transparent);
+  gap: 3px;
 }
 
 .itin-leg-card {

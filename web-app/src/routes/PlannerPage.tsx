@@ -41,6 +41,7 @@ import {
   legDbDepDelay,
   legEstArrDelay,
   legEstDepDelay,
+  legTrackChanged,
   matchesStationFilter,
   okToneClass,
   pct,
@@ -801,6 +802,7 @@ export function PlannerPage() {
             const showDualDur = !isCanceled && hasExpDur && Math.abs(durExcess) >= 1;
             const durTone = durExcess >= 30 ? 'is-bad' : durExcess >= 4 ? 'is-mid' : '';
             const depTrack = !cancelFlags.strikeDep ? firstLeg?.dep_track : null;
+            const depTrackChanged = Boolean(depTrack && legTrackChanged(firstLeg).dep);
             const ovX = (m: number) => relX(m - effDep);
 
             const dbDepEl =
@@ -1024,7 +1026,16 @@ export function PlannerPage() {
                             Late catch
                           </span>
                         )}
-                        {depTrack && <span className="u4b-track">Gl. {depTrack}</span>}
+                        {depTrack && (
+                          <span
+                            className={`u4b-track${depTrackChanged ? ' is-changed' : ''}`}
+                            title={depTrackChanged ? 'Platform changed' : undefined}
+                            aria-label={depTrackChanged ? `Platform changed to track ${depTrack}` : undefined}
+                          >
+                            Gl. {depTrack}
+                            {depTrackChanged && <span aria-hidden="true"> ⇄</span>}
+                          </span>
+                        )}
                         {!depHasDb && !arrHasDb && upstreamLeg && upstreamLeg.live_upstream_delay_min != null && (
                           <span
                             className={`u4b-track is-${delayTone(Math.round(upstreamLeg.live_upstream_delay_min))}`}
