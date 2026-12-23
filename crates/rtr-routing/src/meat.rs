@@ -137,7 +137,9 @@ pub struct ResilientItinerary {
     pub dep_min: i64,
     /// Scheduled arrival in whole epoch minutes (last transit leg).
     pub arr_min: i64,
-    /// Scheduled duration in minutes (`last.sched_arr - first.sched_dep`).
+    /// Scheduled duration in minutes (`last.sched_arr - first.sched_dep`), or
+    /// the effective RT duration when `arr_sched < dep_sched` or an onward leg
+    /// is only catchable because it departs later than scheduled.
     pub scheduled_duration_min: f64,
     /// Unscaled origin/destination cluster access seconds (never mutates `dep_min`).
     pub origin_access_sec: u32,
@@ -150,17 +152,27 @@ pub struct ResilientItinerary {
     pub risk_upper_bound: i64,
 }
 
+/// Returns `true` when any transfer is only feasible because the onward
+/// train runs late (`next.sched_dep < prev.sched_arr` with `next` available
+/// and actually departing later than scheduled).
+#[inline]
+fn legs_have_delayed_earlier_catch(legs: &[LegSummary]) -> bool {
+    legs.windows(2).any(|w| {
+        let (Some(prev), Some(next)) = (w.first(), w.get(1)) else {
+            return false;
+        };
+        next.sched_dep.get() < prev.sched_arr.get()
+            && !next.rt_state.is_unavailable()
+            && next.rt_dep.is_some_and(|d| d.get() > next.sched_dep.get())
+    })
+}
+
 impl ResilientItinerary {
     /// Returns `true` when any transfer is only feasible because the onward
-    /// train runs late (`next.sched_dep < prev.sched_arr` with RT data present).
+    /// train runs late (`next.sched_dep < prev.sched_arr` with `next` available
+    /// and actually departing later than scheduled).
     pub fn has_delayed_earlier_catch(&self) -> bool {
-        self.legs.windows(2).any(|w| {
-            let (Some(prev), Some(next)) = (w.first(), w.get(1)) else {
-                return false;
-            };
-            next.sched_dep.get() < prev.sched_arr.get()
-                && (next.rt_dep.is_some() || prev.rt_arr.is_some())
-        })
+        legs_have_delayed_earlier_catch(&self.legs)
     }
 }
 
@@ -702,14 +714,8 @@ pub fn score_candidates<F: ForecastSource>(
 
         let dep_min = cand.dep_min();
         let arr_min = cand.arr_min();
-        let has_delayed_catch = cand.arr_sched.get() < cand.dep_sched.get()
-            || cand.legs.windows(2).any(|w| {
-                let (Some(prev), Some(next)) = (w.first(), w.get(1)) else {
-                    return false;
-                };
-                next.sched_dep.get() < prev.sched_arr.get()
-                    && (next.rt_dep.is_some() || prev.rt_arr.is_some())
-            });
+        let has_delayed_catch =
+            cand.arr_sched.get() < cand.dep_sched.get() || legs_have_delayed_earlier_catch(&legs);
         // Never emit a bogus 0m/6m scheduled duration across an RT-enabled transfer
         // to a heavily delayed train where `arr_sched` precedes `dep_sched` or an
         // onward leg's scheduled departure precedes the previous leg's arrival.
@@ -1610,14 +1616,43 @@ mod tests {
             k_sweep_scale_bps: 10_000,
         };
 
+        // Early-arrival false-positive guard: `prev` arrives early so `next.sched_dep < prev.sched_arr`,
+        // while `next` departs strictly on schedule -> NOT a delayed earlier catch.
+        let mut e1 = test_leg(&op, &u1, "han", "goe", 0, 35 * 60, Some(25 * 60), 0, 0);
+        e1.arr_delay_sec = Some(-600);
+        e1.rt_state = RealtimeState::Early(-600);
+        let mut e2 = test_leg(&op, &u4, "goe", "ks", 30 * 60, 60 * 60, None, 180, 180);
+        e2.rt_dep = Some(RtEpoch::from_utc(30 * 60));
+        e2.dep_delay_sec = Some(0);
+        e2.rt_state = RealtimeState::Scheduled;
+        let cand_early_prev = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(60 * 60),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![e1.run_key.clone(), e2.run_key.clone()],
+            legs: vec![e1, e2],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+
         let resp = score_candidates(
-            vec![cand_zero_clamp, cand_six_clamp, cand_normal],
+            vec![
+                cand_zero_clamp,
+                cand_six_clamp,
+                cand_normal,
+                cand_early_prev,
+            ],
             &NoForecastSource,
             &make_req(),
             EpochSec::new(1000),
             &RoutingConfig::default(),
         );
-        assert_eq!(resp.itineraries.len(), 3);
+        assert_eq!(resp.itineraries.len(), 4);
         let it_zero = &resp.itineraries[0];
         assert!(it_zero.has_delayed_earlier_catch());
         assert!((it_zero.scheduled_duration_min - 66.0).abs() < 1e-6);
@@ -1629,5 +1664,9 @@ mod tests {
         let it_norm = &resp.itineraries[2];
         assert!(!it_norm.has_delayed_earlier_catch());
         assert!((it_norm.scheduled_duration_min - 70.0).abs() < 1e-6);
+
+        let it_early = &resp.itineraries[3];
+        assert!(!it_early.has_delayed_earlier_catch());
+        assert!((it_early.scheduled_duration_min - 60.0).abs() < 1e-6);
     }
 }

@@ -3637,4 +3637,292 @@ mod tests {
             "track_changed=true with unresolvable track must not fall back to stale static '2' or leak 'de:...'"
         );
     }
+
+    #[test]
+    fn build_itinerary_views_serializes_has_delayed_earlier_catch_true() {
+        use chrono::NaiveDate;
+        use rtr_core::{
+            AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RiskProfile,
+            RouteId, StopId, TicketMode, TripId, TzId, WalkPace,
+        };
+        use rtr_routing::{
+            ForecastAvailability, ItineraryMetrics, LegSummary, NoForecastSource, RngSeedRecord,
+            RouteResponse,
+        };
+        use rtr_timetable::{LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder};
+
+        let mut b =
+            TimetableBuilder::new(ClusterEpoch(1), rtr_timetable::TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ab".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s_a = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("han").unwrap(),
+                name: "Hannover".into(),
+                lat: 52.37,
+                lon: 9.74,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s_b = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("goe").unwrap(),
+                name: "Goettingen".into(),
+                lat: 51.53,
+                lon: 9.91,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s_c = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("ks").unwrap(),
+                name: "Kassel".into(),
+                lat: 51.31,
+                lon: 9.45,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let op = OperatorUid::from_parts(
+            &FeedId::new("delfi").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("R1").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: Some(op),
+                agency_name: None,
+                short_name: "ICE 22".into(),
+                long_name: "ICE 22".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("T_NJ").unwrap(),
+            service_date: date,
+            short_name: "NJ".into(),
+            headsign: "Goettingen".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s_a,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(0),
+                        dep: SchedEpoch::from_utc(0),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s_b,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(39 * 60),
+                        dep: SchedEpoch::from_utc(39 * 60),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("T_ICE22").unwrap(),
+            service_date: date,
+            short_name: "ICE 22".into(),
+            headsign: "Kassel".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s_b,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(-25 * 60),
+                        dep: SchedEpoch::from_utc(-25 * 60),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s_c,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(-6 * 60),
+                        dep: SchedEpoch::from_utc(-6 * 60),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let ov = RtOverlay::default();
+        let it = ResilientItinerary {
+            id: "it_late_catch".to_string(),
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(-6 * 60),
+            dep_rt: None,
+            arr_rt: Some(RtEpoch::from_utc(66 * 60)),
+            dep_min: 0,
+            arr_min: -6,
+            scheduled_duration_min: 66.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            from_static_pass: false,
+            transit_keys: Vec::new(),
+            legs: vec![
+                LegSummary {
+                    trip_idx: 0,
+                    line_name: "NJ".to_string(),
+                    service_class: "NJ".to_string(),
+                    is_long_distance: true,
+                    from_stop: "han".to_string(),
+                    from_name: "Hannover".to_string(),
+                    to_stop: "goe".to_string(),
+                    to_name: "Goettingen".to_string(),
+                    sched_dep: SchedEpoch::from_utc(0),
+                    sched_arr: SchedEpoch::from_utc(39 * 60),
+                    rt_dep: None,
+                    rt_arr: None,
+                    dep_delay_sec: None,
+                    arr_delay_sec: None,
+                    rt_state: RealtimeState::NoData,
+                    track_changed: false,
+                    is_stay_seated_from_prev: false,
+                    transfer_walk_before_sec: 0,
+                    base_transfer_walk_before_sec: 0,
+                    is_user_override: false,
+                    default_transfer_walk_before_sec: 0,
+                    board_seq: 1,
+                    alight_seq: 2,
+                    board_stop_idx: 0,
+                    alight_stop_idx: 1,
+                    has_forecast: false,
+                    p_cancel: None,
+                    p_delay_gt5: None,
+                    p_delay_gt15: None,
+                    expected_delay_min: None,
+                },
+                LegSummary {
+                    trip_idx: 1,
+                    line_name: "ICE 22".to_string(),
+                    service_class: "ICE".to_string(),
+                    is_long_distance: true,
+                    from_stop: "goe".to_string(),
+                    from_name: "Goettingen".to_string(),
+                    to_stop: "ks".to_string(),
+                    to_name: "Kassel".to_string(),
+                    sched_dep: SchedEpoch::from_utc(-25 * 60),
+                    sched_arr: SchedEpoch::from_utc(-6 * 60),
+                    rt_dep: Some(RtEpoch::from_utc(49 * 60)),
+                    rt_arr: Some(RtEpoch::from_utc(66 * 60)),
+                    dep_delay_sec: Some(4440),
+                    arr_delay_sec: Some(4320),
+                    rt_state: RealtimeState::Delayed(4320),
+                    track_changed: false,
+                    is_stay_seated_from_prev: false,
+                    transfer_walk_before_sec: 84,
+                    base_transfer_walk_before_sec: 84,
+                    is_user_override: false,
+                    default_transfer_walk_before_sec: 0,
+                    board_seq: 1,
+                    alight_seq: 2,
+                    board_stop_idx: 1,
+                    alight_stop_idx: 2,
+                    has_forecast: false,
+                    p_cancel: None,
+                    p_delay_gt5: None,
+                    p_delay_gt15: None,
+                    expected_delay_min: None,
+                },
+            ],
+            metrics: ItineraryMetrics::default(),
+            risk_upper_bound: 0,
+        };
+        let route = RouteResponse {
+            origin: "han".to_string(),
+            destination: "ks".to_string(),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            risk_profile: RiskProfile::Balanced,
+            theta: 0.025,
+            forecast_availability: ForecastAvailability::Missing,
+            rng_record: RngSeedRecord::new(0, 16),
+            itineraries: vec![it],
+            best_tradeoff_id: None,
+            best_reliable_id: None,
+            best_mean_id: None,
+            best_cvar90_id: None,
+            best_p90_id: None,
+        };
+        let views = build_itinerary_views(
+            &tt,
+            &ov,
+            &NoForecastSource,
+            None,
+            &route,
+            None,
+            0,
+            None,
+            ForecastCtx {
+                now_sec: 0,
+                horizon_sec: 36 * 3600,
+                model_available: false,
+            },
+        );
+        assert_eq!(views.len(), 1);
+        let j = serde_json::to_value(views.first().unwrap()).unwrap();
+        assert_eq!(
+            j.get("has_delayed_earlier_catch")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            j.get("scheduled_duration_min")
+                .and_then(serde_json::Value::as_f64),
+            Some(66.0)
+        );
+        assert_eq!(
+            j.get("effective_duration_min")
+                .and_then(serde_json::Value::as_f64),
+            Some(66.0)
+        );
+    }
 }

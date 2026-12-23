@@ -73,7 +73,8 @@ pub struct RaptorConfig {
     pub adaptive_extra_rounds: Option<u8>,
     /// Maximum wait (seconds) between consecutive legs at a single transfer,
     /// measured as `eff_dep - ready_sec` (where `ready_sec` already includes
-    /// arrival time and transfer walk time). `None` disables the cap.
+    /// arrival time and transfer walk time). Negative values are clamped to `0`.
+    /// `None` disables the cap.
     pub max_transfer_wait_sec: Option<i64>,
 }
 
@@ -946,6 +947,9 @@ fn resolve_leg_rt_state(
         (RealtimeState::Scheduled | RealtimeState::NoData, Some(d)) if d != 0 => {
             state_from_delay_sec(d)
         }
+        // Refine away onward-departure delay leaked into `alight_rt.state`
+        // (e.g. `StopEventRt::from_delays` preferring `dep_delay_sec` over `arr_delay_sec == 0`).
+        (RealtimeState::Delayed(_) | RealtimeState::Early(_), Some(d)) => state_from_delay_sec(d),
         _ => alight_rt,
     };
     let eff_board = match (board_rt, dep_delay_sec) {
@@ -956,7 +960,10 @@ fn resolve_leg_rt_state(
     };
     match (eff_board, eff_alight) {
         (b, RealtimeState::NoData) if b != RealtimeState::NoData => b,
-        (b @ (RealtimeState::Delayed(_) | RealtimeState::Early(_)), RealtimeState::Scheduled) => b,
+        (
+            b @ (RealtimeState::Delayed(_) | RealtimeState::Early(_)),
+            RealtimeState::Scheduled | RealtimeState::TrackChanged,
+        ) => b,
         (_, a) => a,
     }
 }
@@ -1729,6 +1736,7 @@ fn seed_dest_frontier<T: TimetableView>(
     walk_pace: WalkPace,
     seed_scale: f64,
     max_transfers: u8,
+    max_transfer_wait_sec: Option<i64>,
     use_rt: bool,
     corridor: &BackwardCorridorBound,
 ) -> Vec<(i64, i64, u8)> {
@@ -1978,6 +1986,13 @@ fn seed_dest_frontier<T: TimetableView>(
                         .map(|r| r.get())
                         .unwrap_or_else(|| board_st.sched_dep.get());
                     if eff_dep < ready_sec {
+                        return true;
+                    }
+                    // Keep seeds strictly admissible under `max_transfer_wait_sec`
+                    // so a pruned >cap wait cannot push a phantom bound into `DestFrontier`.
+                    if let Some(max_wait) = max_transfer_wait_sec
+                        && eff_dep.saturating_sub(ready_sec) > max_wait.max(0)
+                    {
                         return true;
                     }
 
@@ -2740,6 +2755,7 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                     let arrivals_ref = &scratch.board_bags[board_stop as usize];
                     let n_elig = arrivals_ref.partition_point(|a| a.ready_sec <= eff_dep);
                     let start_elig = if let Some(max_wait) = config.max_transfer_wait_sec {
+                        // Negative values clamp to `0` (exact-match transfer wait only).
                         let min_ready = eff_dep.saturating_sub(max_wait.max(0));
                         arrivals_ref[..n_elig].partition_point(|a| a.ready_sec < min_ready)
                     } else {
@@ -4425,6 +4441,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                         req.walk_pace,
                         rt_seed_scale,
                         req.max_transfers,
+                        config.max_transfer_wait_sec,
                         true,
                         corr,
                     )
@@ -4441,6 +4458,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                         req.walk_pace,
                         st_seed_scale,
                         req.max_transfers,
+                        config.max_transfer_wait_sec,
                         false,
                         corr,
                     )
@@ -4459,6 +4477,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                     req.walk_pace,
                     rt_seed_scale,
                     req.max_transfers,
+                    config.max_transfer_wait_sec,
                     true,
                     corr,
                 )
@@ -4477,6 +4496,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                     req.walk_pace,
                     st_seed_scale,
                     req.max_transfers,
+                    config.max_transfer_wait_sec,
                     false,
                     corr,
                 )
@@ -5491,6 +5511,7 @@ mod tests {
             WalkPace::Normal,
             1.0,
             3,
+            Some(DEFAULT_MAX_TRANSFER_WAIT_SEC),
             false,
             &corr,
         );
@@ -5509,6 +5530,7 @@ mod tests {
             WalkPace::Normal,
             1.25,
             3,
+            Some(DEFAULT_MAX_TRANSFER_WAIT_SEC),
             false,
             &corr,
         );
@@ -5544,6 +5566,7 @@ mod tests {
             WalkPace::Normal,
             1.25,
             3,
+            Some(DEFAULT_MAX_TRANSFER_WAIT_SEC),
             true,
             &corr,
         );
@@ -7082,6 +7105,32 @@ mod tests {
             resolve_leg_rt_state(Delayed(240), Delayed(300), Some(240), Some(300)),
             Delayed(300)
         );
+        // Active boarding perturbation survives TrackChanged alighting (track_changed bool carries platform swap).
+        assert_eq!(
+            resolve_leg_rt_state(Delayed(120), RealtimeState::TrackChanged, Some(120), None),
+            Delayed(120)
+        );
+        assert_eq!(
+            resolve_leg_rt_state(Early(-60), RealtimeState::TrackChanged, Some(-60), None),
+            Early(-60)
+        );
+        assert_eq!(
+            resolve_leg_rt_state(Scheduled, RealtimeState::TrackChanged, Some(0), None),
+            RealtimeState::TrackChanged
+        );
+        // Onward departure delay leaked into alight_rt.state must be refined using arr_delay_sec == Some(0).
+        assert_eq!(
+            resolve_leg_rt_state(Delayed(120), Delayed(300), Some(120), Some(0)),
+            Delayed(120)
+        );
+        assert_eq!(
+            resolve_leg_rt_state(Scheduled, Delayed(300), Some(0), Some(0)),
+            Scheduled
+        );
+        assert_eq!(
+            resolve_leg_rt_state(NoData, Delayed(300), None, Some(0)),
+            Scheduled
+        );
 
         // End-to-end check through `discover_candidates` + `materialize_raw_candidate`:
         // ICE 42 departs +120s delayed and arrives on time (0s) -> leg rt_state is Delayed(120).
@@ -7340,5 +7389,495 @@ mod tests {
             uncapped_second_legs.contains(&"ICE_45h"),
             "disabling max_transfer_wait_sec must restore long layover: {uncapped_second_legs:?}"
         );
+    }
+
+    #[test]
+    fn max_transfer_wait_boundary_exact_match_and_plus_one() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("c_o").unwrap();
+        let ch = SyntheticTimetable::cluster("c_h").unwrap();
+        let cd = SyntheticTimetable::cluster("c_d").unwrap();
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "ICE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: co.clone(),
+                dest_cluster: cd.clone(),
+                service_date: "2026-12-23".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+        let walk_sec = 180u32;
+        let max_wait = 3_600i64;
+        let mut tt = SyntheticTimetable::new().with_policy(walk_sec, walk_sec);
+        let s_o = tt.add_stop(
+            StopId::new("O").unwrap(),
+            "Origin",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_h = tt.add_stop(
+            StopId::new("H").unwrap(),
+            "Hub",
+            ch,
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("D").unwrap(),
+            "Dest",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        tt.add_footpath(s_h, s_h, walk_sec, false, true);
+        let feeder_dep = 10_000i64;
+        let feeder_arr = 10_600i64;
+        let ready_sec = feeder_arr + i64::from(walk_sec);
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE_F",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE_F"),
+                false,
+            ),
+            vec![
+                vst(s_o, 1, feeder_dep, feeder_dep),
+                vst(s_h, 2, feeder_arr, feeder_arr),
+            ],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        for (name, extra_sec) in [("ICE_EXACT", 0i64), ("ICE_PLUS_ONE", 1i64)] {
+            let dep = ready_sec + max_wait + extra_sec;
+            let arr = dep + 1_200;
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    name,
+                    "ICE",
+                    true,
+                    op.clone(),
+                    mk_uid(name),
+                    false,
+                ),
+                vec![vst(s_h, 1, dep, dep), vst(s_d, 2, arr, arr)],
+                Vec::new(),
+                RealtimeState::Scheduled,
+            );
+        }
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(feeder_dep - 60),
+            max_dep: SchedEpoch::from_utc(feeder_dep + 60),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 2,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cfg = RaptorConfig {
+            risk_slack_sec: 72 * 3600,
+            max_transfer_wait_sec: Some(max_wait),
+            k_sweep_scales: vec![1.0],
+            static_k_sweep_scales: vec![1.0],
+            ..RaptorConfig::default()
+        };
+        let cands = discover_candidates(&tt, &NoForecastSource, &req, &cfg).unwrap();
+        let second_legs: Vec<&str> = cands
+            .iter()
+            .filter_map(|c| c.legs.get(1).map(|l| l.line_name.as_str()))
+            .collect();
+        assert_eq!(second_legs, vec!["ICE_EXACT"]);
+    }
+
+    #[test]
+    fn seed_dest_frontier_respects_max_transfer_wait_sec() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("c_o").unwrap();
+        let ch1 = SyntheticTimetable::cluster("c_h1").unwrap();
+        let ch2 = SyntheticTimetable::cluster("c_h2").unwrap();
+        let cm = SyntheticTimetable::cluster("c_m").unwrap();
+        let cd = SyntheticTimetable::cluster("c_d").unwrap();
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "ICE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: co.clone(),
+                dest_cluster: cd.clone(),
+                service_date: "2026-12-23".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+        let mut tt = SyntheticTimetable::new().with_policy(0, 0);
+        let s_o = tt.add_stop(
+            StopId::new("O").unwrap(),
+            "Origin",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_h1 = tt.add_stop(
+            StopId::new("H1").unwrap(),
+            "Hub1",
+            ch1,
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_h2 = tt.add_stop(
+            StopId::new("H2").unwrap(),
+            "Hub2",
+            ch2,
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_m = tt.add_stop(
+            StopId::new("M").unwrap(),
+            "Mid",
+            cm,
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("D").unwrap(),
+            "Dest",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+
+        // No direct train (so `r1.dest_labels.is_empty()` triggers `seed_dest_frontier`).
+        // Later-departing 1-transfer path has a 13h wait (> 12h cap) but arrives at 58_400.
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "F_LATE",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("F_LATE"),
+                false,
+            ),
+            vec![vst(s_o, 1, 10_500, 10_500), vst(s_h1, 2, 11_000, 11_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "EXP_13H",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("EXP_13H"),
+                false,
+            ),
+            vec![vst(s_h1, 1, 57_800, 57_800), vst(s_d, 2, 58_400, 58_400)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+
+        // Earlier-departing valid 2-transfer path has <= 3.1h waits (well under 12h),
+        // arriving at 62_000 (> 58_400 + 45m slack). An unguarded seed from EXP_13H would
+        // spuriously prune this valid itinerary.
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "F_EARLY",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("F_EARLY"),
+                false,
+            ),
+            vec![vst(s_o, 1, 10_000, 10_000), vst(s_h2, 2, 11_000, 11_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "MID_LEG",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("MID_LEG"),
+                false,
+            ),
+            vec![vst(s_h2, 1, 22_000, 22_000), vst(s_m, 2, 40_000, 40_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "LAST_LEG",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("LAST_LEG"),
+                false,
+            ),
+            vec![vst(s_m, 1, 51_000, 51_000), vst(s_d, 2, 62_000, 62_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+
+        let req = QueryRequest {
+            origin: co,
+            destination: cd,
+            min_dep: SchedEpoch::from_utc(9_500),
+            max_dep: SchedEpoch::from_utc(11_000),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 2,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cfg = RaptorConfig {
+            enable_corridor_pruning: true,
+            risk_slack_sec: 45 * 60,
+            max_transfer_wait_sec: Some(DEFAULT_MAX_TRANSFER_WAIT_SEC),
+            ..RaptorConfig::default()
+        };
+        let cands = discover_candidates(&tt, &NoForecastSource, &req, &cfg).unwrap();
+        assert_eq!(
+            cands.len(),
+            1,
+            "valid 2-transfer path must survive: {cands:?}"
+        );
+        let lines: Vec<&str> = cands[0].legs.iter().map(|l| l.line_name.as_str()).collect();
+        assert_eq!(lines, vec!["F_EARLY", "MID_LEG", "LAST_LEG"]);
+    }
+
+    #[test]
+    fn collapse_self_shortcuts_preserves_perturbed_rt_state() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::LevelTag;
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("rv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let co = SyntheticTimetable::cluster("c_o").unwrap();
+        let ch = SyntheticTimetable::cluster("c_h").unwrap();
+        let cd = SyntheticTimetable::cluster("c_d").unwrap();
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "RE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: co.clone(),
+                dest_cluster: cd.clone(),
+                service_date: "2026-12-23".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+        let mut tt = SyntheticTimetable::new().with_policy(120, 120);
+        let s_o = tt.add_stop(
+            StopId::new("O").unwrap(),
+            "Origin",
+            co.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_h = tt.add_stop(
+            StopId::new("H").unwrap(),
+            "Hub",
+            ch,
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_m = tt.add_stop(
+            StopId::new("M").unwrap(),
+            "Mid",
+            SyntheticTimetable::cluster("c_m").unwrap(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_d = tt.add_stop(
+            StopId::new("D").unwrap(),
+            "Dest",
+            cd.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        tt.add_footpath(s_h, s_h, 120, false, true);
+        tt.add_footpath(s_m, s_m, 120, false, true);
+
+        // Trip 0 (T_X): O (Delayed +120s) -> H (Scheduled 0s) -> M (Scheduled 0s)
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE_X",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE_X"),
+                false,
+            ),
+            vec![
+                vst(s_o, 1, 10_000, 10_000),
+                vst(s_h, 2, 10_600, 10_600),
+                vst(s_m, 3, 11_200, 11_200),
+            ],
+            vec![
+                ViewStopRt {
+                    state: RealtimeState::Delayed(120),
+                    arr_delay_sec: Some(120),
+                    dep_delay_sec: Some(120),
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Scheduled,
+                    arr_delay_sec: Some(0),
+                    dep_delay_sec: Some(0),
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Scheduled,
+                    arr_delay_sec: Some(0),
+                    dep_delay_sec: Some(0),
+                    track_changed: false,
+                },
+            ],
+            RealtimeState::Delayed(120),
+        );
+        // Trip 1 (T_HOP): M -> H (intermediate hop to collapse away)
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "S_HOP",
+                "S",
+                false,
+                op.clone(),
+                mk_uid("S_HOP"),
+                false,
+            ),
+            vec![vst(s_m, 1, 11_500, 11_500), vst(s_h, 2, 12_000, 12_000)],
+            Vec::new(),
+            RealtimeState::Scheduled,
+        );
+        // Trip 2 (T_Y): H (Delayed +180s) -> D (Scheduled 0s)
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE_Y",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE_Y"),
+                false,
+            ),
+            vec![vst(s_h, 1, 12_400, 12_400), vst(s_d, 2, 13_200, 13_200)],
+            vec![
+                ViewStopRt {
+                    state: RealtimeState::Delayed(180),
+                    arr_delay_sec: Some(180),
+                    dep_delay_sec: Some(180),
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Scheduled,
+                    arr_delay_sec: Some(0),
+                    dep_delay_sec: Some(0),
+                    track_changed: false,
+                },
+            ],
+            RealtimeState::Delayed(180),
+        );
+
+        let dest_map = HashMap::from([(s_d, 0u32)]);
+        let mut meta_cache = HashMap::new();
+        let raw_3leg = RawDestCandidate {
+            chain: vec![(0, 0, 2), (1, 0, 1), (2, 0, 1)],
+            leg_meta: vec![(0, false), (120, false), (120, false)],
+            dest_stop: s_d,
+            origin_access_sec: 0,
+            eff_arr_sec: 13_200,
+            transfers: 2,
+            risk_upper_bound: 0,
+            from_static_pass: false,
+            k_sweep_scale_bps: 10_000,
+            k_sweep_scale: 1.0,
+        };
+        let cand_3leg =
+            materialize_raw_candidate(&tt, &raw_3leg, &dest_map, WalkPace::Normal, &mut meta_cache)
+                .unwrap();
+        let collapsed = collapse_self_shortcuts(
+            &tt,
+            &NoForecastSource,
+            &co,
+            WalkPace::Normal,
+            vec![cand_3leg],
+        );
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].legs.len(), 2);
+        assert_eq!(collapsed[0].legs[0].rt_state, RealtimeState::Delayed(120));
+        assert_eq!(collapsed[0].legs[1].rt_state, RealtimeState::Delayed(180));
     }
 }
