@@ -725,10 +725,15 @@ impl TieredStopResolver {
             };
         }
 
-        // Skip clearly foreign refs once exact/prefix timetable lookups miss.
+        // Skip clearly foreign refs once exact/prefix timetable lookups miss,
+        // unless the crosswalk maps this border-station IFOPT to a German EVA
+        // (e.g. Basel Bad Bf `ch:1:sloid:90` -> `8000026`).
+        let crosswalk_de_eva = ifopt
+            .and_then(|i| crosswalk.eva_for_ifopt(i))
+            .is_some_and(|e| !is_foreign_stop_ref(e));
         let ifopt_is_foreign = ifopt.is_some_and(is_foreign_stop_ref);
         let eva_is_foreign = eva.is_some_and(is_foreign_stop_ref);
-        if (ifopt_is_foreign && (eva.is_none() || eva_is_foreign))
+        if ((ifopt_is_foreign && !crosswalk_de_eva) && (eva.is_none() || eva_is_foreign))
             || (eva_is_foreign && ifopt.is_none())
         {
             return StopResolveOutcome::ForeignSkipped;
@@ -1638,14 +1643,27 @@ mod tests {
     #[test]
     fn loads_hub_catalog_and_learns_missing_ifopt_prefixes() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json");
-        let mut cw = StationCrosswalk::load_hubs_json_file(&path).unwrap();
+        let cw = StationCrosswalk::load_hubs_json_file(&path).unwrap();
         assert_eq!(cw.hub_count(), 63);
         assert_eq!(cw.tier_hubs(1).len(), 25);
         assert_eq!(cw.tier_hubs(2).len(), 38);
-        assert!(cw.station_ifopt_prefix("8003368").is_none());
-        assert!(cw.learn_ifopt_prefix("8003368", "de:05315:11101:2:4"));
-        assert_eq!(cw.station_ifopt_prefix("8003368"), Some("de:05315:11101"));
-        assert!(!cw.learn_ifopt_prefix("8003368", "de:05315:11101:2:9"));
+        assert!(cw.hubs().all(|h| h.ifopt_prefix.is_some()));
+        // Verify Swiss SLOID 4-segment isolation on the real catalog.
+        assert_eq!(cw.eva_for_ifopt("ch:1:sloid:90"), Some("8000026"));
+        assert_eq!(cw.eva_for_ifopt("ch:1:sloid:3000"), None);
+
+        // Verify learn_ifopt_prefix fills missing entries once and preserves existing ones.
+        let mut cw_inline = StationCrosswalk::from_hubs_json_str(
+            r#"{"hubs":[{"eva":"8003368","name":"Köln Messe/Deutz","lat":50.9408,"lon":6.975,"tier":1}]}"#,
+        )
+        .unwrap();
+        assert!(cw_inline.station_ifopt_prefix("8003368").is_none());
+        assert!(cw_inline.learn_ifopt_prefix("8003368", "de:05315:11101:2:4"));
+        assert_eq!(
+            cw_inline.station_ifopt_prefix("8003368"),
+            Some("de:05315:11101")
+        );
+        assert!(!cw_inline.learn_ifopt_prefix("8003368", "de:05315:11101:2:9"));
     }
 
     #[cfg(any(feature = "http", feature = "openboards", feature = "eu-xml"))]
