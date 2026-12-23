@@ -858,9 +858,13 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
   const planExpArr = Math.round(itinEstArrMin(it));
   const planEffDur = itinEffDur(it);
   const hasItinForecast =
-    it.transfers === 0 ||
-    it.metrics?.prob_no_missed_transfer != null ||
-    it.metrics?.has_forecast === true;
+    it.metrics?.has_forecast === true ||
+    it.metrics?.prob_no_missed_transfer != null;
+  const hasCancelForecast =
+    it.metrics?.has_forecast === true ||
+    (it.legs?.[0]?.p_cancel != null &&
+      it.forecast_status !== 'beyond_horizon' &&
+      it.forecast_status !== 'completed');
   const probNoMiss = it.transfers === 0 ? 1.0 : it.metrics?.prob_no_missed_transfer;
   const fmtScenarioProb = (jp: number, known: boolean) =>
     !known ? '—' : jp > 0 && jp < 0.005 ? '<1%' : pct(jp);
@@ -926,12 +930,12 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         title: `${ocf.next_route_short} ${fmtTime(ocf.next_dep_min)}`,
         sub: 'If cancelled',
         probVal: jp,
-        prob: fmtScenarioProb(jp, hasItinForecast && (ocf.joint_prob != null || ocf.trigger_prob != null)),
+        prob: fmtScenarioProb(jp, hasCancelForecast && (ocf.joint_prob != null || ocf.trigger_prob != null)),
         arrMin: schedArrM,
         expArrMin: Math.abs(expArrM - schedArrM) >= 2 ? expArrM : undefined,
         totalDurMin: Math.max(1, schedArrM - planEffDep),
         delta: slipTxt,
-        isRare: hasItinForecast && jp < 0.05,
+        isRare: hasCancelForecast && jp < 0.05,
         impact: ocf.trigger_label,
         branchMin: planEffDep,
         keepPrefix: 0,

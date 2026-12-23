@@ -163,7 +163,7 @@ export function TripTrajectoryRoute() {
       : {
           kind: 'arr',
           schedMin: st.arr_min,
-          expDelayRaw: st.expected_arr_delay_min ?? st.expected_delay_min ?? 0,
+          expDelayRaw: st.expected_arr_delay_min ?? (st.live_arr_delay_min != null ? st.live_arr_delay_min : st.expected_delay_min ?? 0),
           liveDelay: st.live_arr_delay_min !== undefined ? st.live_arr_delay_min : st.live_delay_min,
         };
     const depEv: StopEvent = isBoard && leg

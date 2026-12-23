@@ -207,9 +207,8 @@ export function CascadeSection({
       <div className="cascade-note muted">
         {(() => {
           const hasAnyProb =
-            it.transfers === 0 ||
-            it.metrics?.prob_no_missed_transfer != null ||
-            it.metrics?.has_forecast === true;
+            it.metrics?.has_forecast === true ||
+            it.metrics?.prob_no_missed_transfer != null;
           if (!hasAnyProb) {
             return 'Forecast unavailable — fallback odds are not shown.';
           }

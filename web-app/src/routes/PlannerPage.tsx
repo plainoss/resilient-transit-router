@@ -38,6 +38,7 @@ import {
   legDbDepDelay,
   legEstArrDelay,
   legEstDepDelay,
+  matchesStationFilter,
   okToneClass,
   pct,
   pruneSlowerConnections,
@@ -143,8 +144,8 @@ export function PlannerPage() {
   const isStaleCorridor = Boolean(
     loading &&
       routeData &&
-      ((search.from && routeData.origin_name && search.from.trim().toLowerCase() !== routeData.origin_name.trim().toLowerCase()) ||
-        (search.to && routeData.dest_name && search.to.trim().toLowerCase() !== routeData.dest_name.trim().toLowerCase()) ||
+      ((search.from && routeData.origin_name && !matchesStationFilter(routeData.origin_name, search.from)) ||
+        (search.to && routeData.dest_name && !matchesStationFilter(routeData.dest_name, search.to)) ||
         (search.date && routeData.date && search.date !== routeData.date))
   );
   const nowMin = currentLocalMin();

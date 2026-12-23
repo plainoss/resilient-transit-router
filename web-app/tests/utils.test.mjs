@@ -395,3 +395,55 @@ test('buildCascadeScenarios fixes catch copy and hides fake 0% fallback odds whe
   assert.equal(scens[0].prob, '—');
   assert.equal(scens[1].prob, '—');
 });
+
+test('buildCascadeScenarios hides fake 0% / rare C0 odds on direct beyond_horizon train with origin_cancel_fallbacks', () => {
+  const it = makeItinerary({
+    transfers: 0,
+    forecast_status: 'beyond_horizon',
+    legs: [makeLeg({ p_cancel: 0 })],
+    transfer_nodes: [],
+    origin_cancel_fallbacks: [
+      {
+        trigger_label: 'If cancelled',
+        next_trip_id: 'fb_ocf',
+        next_route_short: 'ICE 99',
+        next_dep_min: 660,
+        wait_added_min: 60,
+        scheduled_final_arr_min: 790,
+        expected_final_arr_min: 790,
+        expected_added_delay_min: 60,
+        later_than_plan_min: 60,
+        trigger_prob: 0,
+        joint_prob: 0,
+        min_trigger_delay_min: 0,
+        max_trigger_delay_min: 0,
+        catch_prob: 1,
+        expected_trigger_arr_min: 600,
+        missed_route_short: 'ICE 47',
+        missed_dep_min: 600,
+        fallback_legs: [
+          {
+            trip_id: 'fb_ocf',
+            from_id: 's1',
+            to_id: 's2',
+            route_short: 'ICE 99',
+            from_name: 'Mannheim Hbf',
+            to_name: 'Stuttgart Hbf',
+            dep_min: 660,
+            arr_min: 790,
+          },
+        ],
+      },
+    ],
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: false,
+      prob_no_missed_transfer: null,
+    },
+  });
+  const scens = buildCascadeScenarios(it);
+  const c0 = scens.find((s) => s.id === 'C0');
+  assert.ok(c0);
+  assert.equal(c0.prob, '—');
+  assert.equal(c0.isRare, false);
+});
