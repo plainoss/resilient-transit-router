@@ -32,29 +32,61 @@ interface SearchBarProps {
 
 function useStationAutocomplete() {
   const [items, setItems] = useState<StationSearchItem[]>([]);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [loading, setLoading] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const reset = () => {
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setItems([]);
+    setHasSearched(false);
+    setLoading(false);
+  };
 
   const query = (q: string) => {
     if (timerRef.current) window.clearTimeout(timerRef.current);
+    abortRef.current?.abort();
+    abortRef.current = null;
     const trimmed = q.trim();
     if (trimmed.length < 2) {
       setItems([]);
+      setHasSearched(false);
+      setLoading(false);
       return;
     }
+    setLoading(true);
+    setHasSearched(false);
     timerRef.current = window.setTimeout(async () => {
+      const controller = new AbortController();
+      abortRef.current = controller;
       try {
-        const res = await fetch(`/api/stations?q=${encodeURIComponent(trimmed)}&limit=8`);
+        const res = await fetch(`/api/stations?q=${encodeURIComponent(trimmed)}&limit=8`, {
+          signal: controller.signal,
+        });
         if (res.ok) {
           const data = await res.json();
           setItems(Array.isArray(data) ? data : []);
+        } else {
+          setItems([]);
         }
-      } catch {
+        setHasSearched(true);
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
         setItems([]);
+        setHasSearched(true);
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          setLoading(false);
+        }
       }
     }, 140);
   };
 
-  return { items, setItems, query };
+  return { items, setItems, hasSearched, loading, reset, query };
 }
 
 export function SearchBar({ search, compact, hasResults, onUpdateSearch }: SearchBarProps) {
@@ -75,6 +107,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
   const toAc = useStationAutocomplete();
   const fromInputRef = useRef<HTMLInputElement>(null);
   const toInputRef = useRef<HTMLInputElement>(null);
+  const suppressOpenOnFocusRef = useRef<'from' | 'to' | null>(null);
 
   useEffect(() => {
     setFromVal(search.from || DEFAULT_FROM);
@@ -189,7 +222,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
               {shortHubName(fromVal)} → {shortHubName(toVal)}
             </strong>
             <span className="muted">
-              {whenSummary} · {modeSummary} · {fastestOnly ? 'Fastest' : 'All trains'}
+              {[whenSummary, modeSummary, ...(transfersSummary ? [transfersSummary] : []), fastestOnly ? 'Fastest' : 'All trains'].join(' · ')}
             </span>
           </div>
           <span className="btn btn-tonal btn-sm">Edit</span>
@@ -253,8 +286,12 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
     }
   };
 
-  const fromListVisible = fromOpen && (fromAc.items.length > 0 || fromVal.trim().length < 2);
-  const toListVisible = toOpen && (toAc.items.length > 0 || toVal.trim().length < 2);
+  const fromShowEmpty =
+    fromAc.items.length === 0 && fromVal.trim().length >= 2 && fromAc.hasSearched && !fromAc.loading;
+  const toShowEmpty =
+    toAc.items.length === 0 && toVal.trim().length >= 2 && toAc.hasSearched && !toAc.loading;
+  const fromListVisible = fromOpen && (fromAc.items.length > 0 || fromVal.trim().length < 2 || fromShowEmpty);
+  const toListVisible = toOpen && (toAc.items.length > 0 || toVal.trim().length < 2 || toShowEmpty);
 
   return (
     <section className="card search-card">
@@ -286,6 +323,10 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                 aria-controls="from-listbox"
                 aria-activedescendant={fromListVisible && fromHi >= 0 ? `from-opt-${fromHi}` : undefined}
                 onFocus={() => {
+                  if (suppressOpenOnFocusRef.current === 'from') {
+                    suppressOpenOnFocusRef.current = null;
+                    return;
+                  }
                   setToOpen(false);
                   setFromOpen(true);
                   setFromHi(-1);
@@ -307,9 +348,11 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
                     setToOpen(false);
+                    setFromOpen(false);
+                    setFromHi(-1);
                     setFromVal('');
-                    fromAc.setItems([]);
-                    setFromOpen(true);
+                    fromAc.reset();
+                    suppressOpenOnFocusRef.current = 'from';
                     fromInputRef.current?.focus();
                   }}
                 >
@@ -336,6 +379,12 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                         <span className="muted">{st.daily_departures} deps/day</span>
                       </button>
                     ))
+                  : fromShowEmpty
+                  ? (
+                      <div className="ac-item ac-empty" role="status">
+                        No stations found
+                      </div>
+                    )
                   : POPULAR_ROUTES.map((r, idx) => (
                       <button
                         key={r.label}
@@ -389,6 +438,10 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                 aria-controls="to-listbox"
                 aria-activedescendant={toListVisible && toHi >= 0 ? `to-opt-${toHi}` : undefined}
                 onFocus={() => {
+                  if (suppressOpenOnFocusRef.current === 'to') {
+                    suppressOpenOnFocusRef.current = null;
+                    return;
+                  }
                   setFromOpen(false);
                   setToOpen(true);
                   setToHi(-1);
@@ -410,9 +463,11 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
                     setFromOpen(false);
+                    setToOpen(false);
+                    setToHi(-1);
                     setToVal('');
-                    toAc.setItems([]);
-                    setToOpen(true);
+                    toAc.reset();
+                    suppressOpenOnFocusRef.current = 'to';
                     toInputRef.current?.focus();
                   }}
                 >
@@ -439,6 +494,12 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
                         <span className="muted">{st.daily_departures} deps/day</span>
                       </button>
                     ))
+                  : toShowEmpty
+                  ? (
+                      <div className="ac-item ac-empty" role="status">
+                        No stations found
+                      </div>
+                    )
                   : POPULAR_ROUTES.map((r, idx) => (
                       <button
                         key={r.label}

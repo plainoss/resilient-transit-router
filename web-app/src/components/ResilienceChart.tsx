@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { ResilientItinerary, RouteApiResponse } from '../types';
 import { forecastLabel } from '../forecast';
-import { fmtDur, fmtTime, isTopTier, itinEffDur, targetColor, targetProb } from '../utils';
+import { fmtDur, fmtTime, isItineraryCanceled, isTopTier, itinEffDur, targetColor, targetProb } from '../utils';
 import { IconCheck, IconChevronRight } from './Icons';
 
 interface ResilienceChartProps {
@@ -13,15 +13,20 @@ interface ResilienceChartProps {
 export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartProps) {
   const [allWhiskers, setAllWhiskers] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(data.best_tradeoff_id || null);
-  const itins = (data.itineraries || []).filter((it) => !it.is_canceled);
+  const itins = (data.itineraries || []).filter((it) => !isItineraryCanceled(it));
   if (!itins.length) return null;
 
   const dlMode = data.deadline_min != null;
   const dlStr = dlMode && data.deadline_min != null ? fmtTime(data.deadline_min) : '';
-  const paretoCount = itins.filter((it) => isTopTier(it)).length;
   const hasAnyForecast = itins.some(
-    (it) => it.metrics?.expected_duration_min != null || it.metrics?.cvar90_duration_min != null
+    (it) =>
+      it.metrics?.has_forecast === true ||
+      it.metrics?.expected_duration_min != null ||
+      it.metrics?.cvar90_duration_min != null
   );
+  const topTierCount = itins.filter((it) => isTopTier(it)).length;
+  const rawParetoCount = itins.filter((it) => Boolean(it.metrics?.is_pareto_optimal)).length;
+  const paretoCount = hasAnyForecast ? topTierCount || rawParetoCount : 0;
 
   const rawMin = Math.max(
     0,
@@ -106,7 +111,7 @@ export function ResilienceChart({ data, compact, onSelectDep }: ResilienceChartP
               : data.fastest_expected_duration_min != null
               ? `Fast target ≤ ${fmtDur(data.fastest_expected_duration_min + 20)}`
               : 'Scheduled duration'}{' '}
-            · {paretoCount}/{itins.length} frontier
+            · {hasAnyForecast ? `${paretoCount}/${itins.length} frontier` : `${itins.length} scheduled`}
           </p>
         </div>
         <button

@@ -210,7 +210,7 @@
 
 html {
   font-size: 100%;
-  scroll-padding-top: 76px;
+  scroll-padding-top: calc(80px + env(safe-area-inset-top, 0px));
   scroll-padding-bottom: 24px;
   scrollbar-gutter: stable;
 }
@@ -428,6 +428,12 @@ a {
   border-color: transparent;
 }
 
+.live-pill.live-scheduled {
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface-variant);
+  border-color: var(--md-sys-color-outline-variant);
+}
+
 .live-stale-note {
   color: var(--md-sys-color-on-warn-container);
   font-weight: 500;
@@ -452,6 +458,11 @@ a {
 .live-sim .live-dot,
 .live-stale .live-dot {
   background: var(--md-sys-color-warn);
+}
+
+.live-scheduled .live-dot {
+  background: transparent;
+  border: 1.5px solid var(--md-sys-color-outline);
 }
 
 .live-popover {
@@ -1085,6 +1096,20 @@ a {
 
 .ac-item:last-child {
   border-bottom: 0;
+}
+
+.field input,
+.field select,
+.field textarea,
+.field,
+.search-card {
+  scroll-margin-top: calc(80px + env(safe-area-inset-top, 0px));
+}
+
+.ac-item.ac-empty {
+  cursor: default;
+  justify-content: center;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .ac-item.is-highlighted {
