@@ -2782,6 +2782,39 @@ fn count_overlay_trips_for_date(
     (matched, delayed, canceled)
 }
 
+/// Scopes `live` summary counts to `q_date` whenever the queried service date
+/// is not Berlin `today`, preventing today's global feed totals from leaking
+/// onto past or future dates (including empty `n=0` queries).
+fn apply_non_today_live_scoping(
+    live: &mut LiveOverlayBody,
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    today: Option<NaiveDate>,
+    date_str: &str,
+    any_leg_has_live_rt: bool,
+) {
+    let non_today_query_date = today
+        .zip(NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok())
+        .and_then(|(t, q_date)| (q_date != t).then_some(q_date));
+    if let Some(q_date) = non_today_query_date {
+        if !any_leg_has_live_rt && live.simulated_trip_ids.is_empty() {
+            live.last_refresh_source = "none";
+            live.matched_trips = 0;
+            live.delayed_trips = 0;
+            live.canceled_trips = 0;
+        } else {
+            let (d_matched, d_delayed, d_canceled) =
+                count_overlay_trips_for_date(tt, overlay, q_date);
+            live.matched_trips = d_matched;
+            live.delayed_trips = d_delayed;
+            live.canceled_trips = d_canceled;
+            if d_matched == 0 && live.simulated_trip_ids.is_empty() {
+                live.last_refresh_source = "none";
+            }
+        }
+    }
+}
+
 fn snapshot_or_err(state: &AppState) -> Result<WorldSnapshot, ApiError> {
     state.world.snapshot().map_err(|e| match e {
         SnapshotError::Unloaded => ApiError::Unavailable("timetable not loaded".to_string()),
@@ -3513,26 +3546,14 @@ async fn execute_route(
     let any_leg_has_live_rt = itineraries
         .iter()
         .any(|it| it.legs.iter().any(leg_has_active_live_rt));
-    let future_query_date = berlin_date(now)
-        .zip(NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok())
-        .and_then(|(today, q_date)| (q_date > today).then_some(q_date));
-    if let Some(q_date) = future_query_date {
-        if !any_leg_has_live_rt && live.simulated_trip_ids.is_empty() {
-            live.last_refresh_source = "none";
-            live.matched_trips = 0;
-            live.delayed_trips = 0;
-            live.canceled_trips = 0;
-        } else {
-            let (d_matched, d_delayed, d_canceled) =
-                count_overlay_trips_for_date(&snapshot.timetable, &effective_overlay, q_date);
-            live.matched_trips = d_matched;
-            live.delayed_trips = d_delayed;
-            live.canceled_trips = d_canceled;
-            if d_matched == 0 && live.simulated_trip_ids.is_empty() {
-                live.last_refresh_source = "none";
-            }
-        }
-    }
+    apply_non_today_live_scoping(
+        &mut live,
+        &snapshot.timetable,
+        &effective_overlay,
+        berlin_date(now),
+        &date,
+        any_leg_has_live_rt,
+    );
     let total_candidates = if req.include_alternatives {
         phase_timings
             .n_raw
@@ -5528,5 +5549,69 @@ mod tests {
 
         assert_eq!(count_overlay_trips_for_date(&tt, &ov, today), (3, 2, 1));
         assert_eq!(count_overlay_trips_for_date(&tt, &ov, tomorrow), (1, 1, 0));
+
+        // Simulate post-midnight rollover where `today` is now 2026-12-24 and a past
+        // query (`2026-12-23`) or empty past date (`2026-12-22`) is requested.
+        let mk_global_live = |date_str: &str| LiveOverlayBody {
+            date_str: date_str.to_string(),
+            feed_timestamp: 100_000,
+            total_entities: 5_000,
+            matched_trips: 1_964,
+            delayed_trips: 408,
+            canceled_trips: 1,
+            last_refresh_source: "live:openboards+siri+gtfs-rt",
+            simulated_trip_ids: Vec::new(),
+        };
+
+        // Empty past date (2026-12-22, no active legs) must NOT leak today's global counts.
+        let mut past_empty = mk_global_live("2026-12-22");
+        apply_non_today_live_scoping(
+            &mut past_empty,
+            &tt,
+            &ov,
+            Some(tomorrow),
+            "2026-12-22",
+            false,
+        );
+        assert_eq!(past_empty.matched_trips, 0);
+        assert_eq!(past_empty.delayed_trips, 0);
+        assert_eq!(past_empty.canceled_trips, 0);
+        assert_eq!(past_empty.last_refresh_source, "none");
+
+        // Past date with active overnight trips scopes strictly to that past date's counts.
+        let mut past_active = mk_global_live("2026-12-23");
+        apply_non_today_live_scoping(
+            &mut past_active,
+            &tt,
+            &ov,
+            Some(tomorrow),
+            "2026-12-23",
+            true,
+        );
+        assert_eq!(past_active.matched_trips, 3);
+        assert_eq!(past_active.delayed_trips, 2);
+        assert_eq!(past_active.canceled_trips, 1);
+        assert_eq!(
+            past_active.last_refresh_source,
+            "live:openboards+siri+gtfs-rt"
+        );
+
+        // Today (2026-12-24) keeps global live counts intact.
+        let mut today_live = mk_global_live("2026-12-24");
+        apply_non_today_live_scoping(
+            &mut today_live,
+            &tt,
+            &ov,
+            Some(tomorrow),
+            "2026-12-24",
+            true,
+        );
+        assert_eq!(today_live.matched_trips, 1_964);
+        assert_eq!(today_live.delayed_trips, 408);
+        assert_eq!(today_live.canceled_trips, 1);
+        assert_eq!(
+            today_live.last_refresh_source,
+            "live:openboards+siri+gtfs-rt"
+        );
     }
 }
