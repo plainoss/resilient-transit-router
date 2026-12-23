@@ -2,12 +2,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  buildCascadeScenarios,
   canceledTimeFlags,
   classifyTransitProduct,
   compareItinerariesByTime,
+  computeTimeRangeLabel,
+  computeTimelineTicks,
+  computeWindowRanking,
   connectionOkColor,
+  extractApiErrorMessage,
+  fmtTime,
   hasUnabsorbedChronicTrain,
+  isItineraryPast,
   legResidualOverrun,
+  matchesStationFilter,
   okToneClass,
   transferRiskAssessment,
 } from '../src/utils.ts';
@@ -275,4 +283,167 @@ test('Slice 3: classifyTransitProduct handles THA, ECM, FV, EST, WB, and IRX', (
   assert.equal(classifyTransitProduct('IRX 100', 'IRX'), 'ic');
   // Existing regional prefixes stay regional.
   assert.equal(classifyTransitProduct('IRE 1', 'IRE'), 're');
+});
+
+test('fmtTime formats +1d, +2d, +3d day rollovers dynamically', () => {
+  assert.equal(fmtTime(1392), '23:12');
+  assert.equal(fmtTime(1440), '+1d 00:00');
+  assert.equal(fmtTime(1880), '+1d 07:20');
+  assert.equal(fmtTime(2880), '+2d 00:00');
+  assert.equal(fmtTime(4121), '+2d 20:41');
+  assert.equal(fmtTime(4325), '+3d 00:05');
+});
+
+test('matchesStationFilter folds German umlauts and eszett in both directions', () => {
+  assert.equal(matchesStationFilter('Würzburg Hbf', 'wurzburg'), true);
+  assert.equal(matchesStationFilter('Würzburg Hbf', 'wuerzburg'), true);
+  assert.equal(matchesStationFilter('Köln Hbf', 'koln'), true);
+  assert.equal(matchesStationFilter('Köln Hbf', 'koeln'), true);
+  assert.equal(matchesStationFilter('München Hbf', 'munchen'), true);
+  assert.equal(matchesStationFilter('Düsseldorf Hbf', 'dusseldorf'), true);
+  assert.equal(matchesStationFilter('Gießen Bahnhof', 'giessen'), true);
+  assert.equal(matchesStationFilter('Hamburg Hbf', 'munich'), false);
+});
+
+test('extractApiErrorMessage turns raw API JSON into plain English', () => {
+  assert.equal(
+    extractApiErrorMessage(400, '{"error":"invalid_query","message":"invalid query request: origin and destination clusters must differ"}'),
+    'Origin and destination must be different stations.'
+  );
+  assert.equal(
+    extractApiErrorMessage(404, '{"error":"not_found","message":"unknown `from` station \\"zzzznotastation\\""}'),
+    "We couldn't find the origin station “zzzznotastation”. Try choosing a station from the suggestions."
+  );
+  assert.equal(extractApiErrorMessage(500, '{"error":"internal"}'), "Couldn't load connections. Try again in a moment.");
+});
+
+test('computeTimelineTicks keeps 24h-52h spans readable without overlapping ticks', () => {
+  for (const span of [180, 720, 1440, 1920, 3120]) {
+    const desk = computeTimelineTicks(span, false);
+    const mob = computeTimelineTicks(span, true);
+    assert.ok(desk.length >= 2 && desk.length <= 8, `desktop ticks for ${span}: ${desk}`);
+    assert.ok(mob.length >= 2 && mob.length <= 6, `mobile ticks for ${span}: ${mob}`);
+    assert.equal(desk[0], 0);
+  }
+});
+
+test('computeTimeRangeLabel uses true min/max departure regardless of sort order', () => {
+  assert.equal(
+    computeTimeRangeLabel([{ dep_min: 1350 }, { dep_min: 1293 }, { dep_min: 1404 }, { dep_min: 1380 }], 1290),
+    '21:33–23:24'
+  );
+  assert.equal(computeTimeRangeLabel([], 540), '09:00');
+});
+
+test('isItineraryPast & computeWindowRanking never crown finished trips as Window best', () => {
+  const pastIt = makeItinerary({ id: 'it_past', dep_min: 700, scheduled_arr_min: 900, forecast_status: 'completed' });
+  const futureIt = makeItinerary({ id: 'it_future', dep_min: 1200, scheduled_arr_min: 1400 });
+  assert.equal(isItineraryPast(pastIt, '2026-12-23', '2026-12-23', 1000), true);
+  assert.equal(isItineraryPast(futureIt, '2026-12-23', '2026-12-23', 1000), false);
+  const rank = computeWindowRanking([pastIt, futureIt], true, (x) => isItineraryPast(x, '2026-12-23', '2026-12-23', 1000));
+  assert.equal(rank.bestInWinId, 'it_future');
+});
+
+test('buildCascadeScenarios fixes catch copy and hides fake 0% fallback odds when beyond_horizon', () => {
+  const tn = makeTransfer({
+    catch_prob: null,
+    fallbacks: [
+      {
+        trigger_label: 'miss',
+        next_trip_id: 'fb1',
+        next_route_short: 'IC 55',
+        next_dep_min: 658,
+        wait_added_min: 61,
+        scheduled_final_arr_min: 1096,
+        expected_final_arr_min: 1096,
+        expected_added_delay_min: 61,
+        later_than_plan_min: 61,
+        trigger_prob: 0,
+        joint_prob: 0,
+        min_trigger_delay_min: 10,
+        max_trigger_delay_min: 120,
+        catch_prob: 1,
+        expected_trigger_arr_min: 650,
+        missed_route_short: 'ICE 10',
+        missed_dep_min: 674,
+        fallback_legs: [
+          {
+            trip_id: 'fb1',
+            from_id: 's2',
+            to_id: 's3',
+            route_short: 'IC 55',
+            from_name: 'Stuttgart Hbf',
+            to_name: 'Ulm Hbf',
+            dep_min: 658,
+            arr_min: 1096,
+          },
+        ],
+      },
+    ],
+  });
+  const it = makeItinerary({
+    forecast_status: 'beyond_horizon',
+    transfer_nodes: [tn],
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: false,
+      prob_no_missed_transfer: null,
+    },
+  });
+  const scens = buildCascadeScenarios(it);
+  assert.equal(scens[0].impact, 'Holds if you catch Stuttgart');
+  assert.equal(scens[0].prob, '—');
+  assert.equal(scens[1].prob, '—');
+});
+
+test('buildCascadeScenarios hides fake 0% / rare C0 odds on direct beyond_horizon train with origin_cancel_fallbacks', () => {
+  const it = makeItinerary({
+    transfers: 0,
+    forecast_status: 'beyond_horizon',
+    legs: [makeLeg({ p_cancel: 0 })],
+    transfer_nodes: [],
+    origin_cancel_fallbacks: [
+      {
+        trigger_label: 'If cancelled',
+        next_trip_id: 'fb_ocf',
+        next_route_short: 'ICE 99',
+        next_dep_min: 660,
+        wait_added_min: 60,
+        scheduled_final_arr_min: 790,
+        expected_final_arr_min: 790,
+        expected_added_delay_min: 60,
+        later_than_plan_min: 60,
+        trigger_prob: 0,
+        joint_prob: 0,
+        min_trigger_delay_min: 0,
+        max_trigger_delay_min: 0,
+        catch_prob: 1,
+        expected_trigger_arr_min: 600,
+        missed_route_short: 'ICE 47',
+        missed_dep_min: 600,
+        fallback_legs: [
+          {
+            trip_id: 'fb_ocf',
+            from_id: 's1',
+            to_id: 's2',
+            route_short: 'ICE 99',
+            from_name: 'Mannheim Hbf',
+            to_name: 'Stuttgart Hbf',
+            dep_min: 660,
+            arr_min: 790,
+          },
+        ],
+      },
+    ],
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: false,
+      prob_no_missed_transfer: null,
+    },
+  });
+  const scens = buildCascadeScenarios(it);
+  const c0 = scens.find((s) => s.id === 'C0');
+  assert.ok(c0);
+  assert.equal(c0.prob, '—');
+  assert.equal(c0.isRare, false);
 });

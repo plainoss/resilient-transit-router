@@ -197,9 +197,127 @@ export function parseHHMM(s?: string): number | null {
 export function fmtTime(mins: number): string {
   if (!Number.isFinite(mins)) return '—';
   const m = Math.round(mins);
-  const dayPlus = m >= 1440 ? '+1d ' : '';
+  const dayDelta = Math.floor(m / 1440);
+  const dayPrefix = dayDelta !== 0 ? `${dayDelta > 0 ? '+' : ''}${dayDelta}d ` : '';
   const mm = ((m % 1440) + 1440) % 1440;
-  return `${dayPlus}${String(Math.floor(mm / 60)).padStart(2, '0')}:${String(mm % 60).padStart(2, '0')}`;
+  return `${dayPrefix}${String(Math.floor(mm / 60)).padStart(2, '0')}:${String(mm % 60).padStart(2, '0')}`;
+}
+
+/**
+ * Normalize text for umlaut-free station/hotspot matching.
+ * Supports both `wurzburg` and `wuerzburg` matching `Würzburg`.
+ */
+export function normalizeStationFold(s: string): string {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/ä/g, 'ae')
+    .replace(/ö/g, 'oe')
+    .replace(/ü/g, 'ue')
+    .replace(/ß/g, 'ss')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+export function normalizeStationPlain(s: string): string {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/ß/g, 'ss')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+export function matchesStationFilter(name: string, query: string): boolean {
+  const qRaw = query.trim().toLowerCase();
+  if (!qRaw) return true;
+  if (name.toLowerCase().includes(qRaw)) return true;
+  const qPlain = normalizeStationPlain(qRaw);
+  const qFold = normalizeStationFold(qRaw);
+  const nPlain = normalizeStationPlain(name);
+  const nFold = normalizeStationFold(name);
+  return nPlain.includes(qPlain) || nFold.includes(qFold) || nFold.includes(qPlain) || nPlain.includes(qFold);
+}
+
+/** Convert raw `/api/route` error bodies (often JSON) into concise plain English. */
+export function extractApiErrorMessage(status: number, body: string): string {
+  if (status >= 500) return "Couldn't load connections. Try again in a moment.";
+  const trimmed = (body || '').trim();
+  if (!trimmed) return "Couldn't load connections. Try again in a moment.";
+  let rawMsg = trimmed;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { message?: unknown; error?: unknown };
+      if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        rawMsg = parsed.message.trim();
+      } else if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        rawMsg = parsed.error.trim();
+      }
+    } catch {
+      // fall through to raw text cleanup
+    }
+  }
+  const lower = rawMsg.toLowerCase();
+  if (lower.includes('origin and destination') && lower.includes('differ')) {
+    return 'Origin and destination must be different stations.';
+  }
+  const unknownMatch = /unknown\s+`?(from|to)`?\s+station\s+["“]?([^"”]+)["”]?/i.exec(rawMsg);
+  if (unknownMatch) {
+    const side = unknownMatch[1].toLowerCase() === 'from' ? 'origin' : 'destination';
+    const st = unknownMatch[2].trim();
+    return `We couldn't find the ${side} station “${st}”. Try choosing a station from the suggestions.`;
+  }
+  const cleaned = rawMsg.replace(/^invalid query request:\s*/i, '').replace(/`/g, '').trim();
+  if (!cleaned || cleaned.length > 160) return "Couldn't load connections. Try again in a moment.";
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+/** Compute clean, non-overlapping duration axis ticks (works smoothly from 2h up to 52h+ spans). */
+export function computeTimelineTicks(maxRelSpan: number, compact = false): number[] {
+  const span = Math.max(60, maxRelSpan);
+  const targetMaxTicks = compact ? 5 : 7;
+  const candidates = [30, 60, 120, 180, 240, 360, 480, 720, 960, 1440];
+  let step = candidates[candidates.length - 1];
+  for (const c of candidates) {
+    if (span / c <= targetMaxTicks) {
+      step = c;
+      break;
+    }
+  }
+  const ticks: number[] = [];
+  for (let d = 0; d <= span; d += step) ticks.push(d);
+  return ticks;
+}
+
+/** Compute summary header departure range using true min/max across any sort order. */
+export function computeTimeRangeLabel(itins: Array<{ dep_min: number }>, fallbackStartMin: number): string {
+  if (!itins.length) return fmtShortTime(fallbackStartMin);
+  let minD = Infinity;
+  let maxD = -Infinity;
+  for (const it of itins) {
+    if (Number.isFinite(it.dep_min)) {
+      if (it.dep_min < minD) minD = it.dep_min;
+      if (it.dep_min > maxD) maxD = it.dep_min;
+    }
+  }
+  if (!Number.isFinite(minD) || !Number.isFinite(maxD)) return fmtShortTime(fallbackStartMin);
+  const a = fmtTime(minD);
+  const b = fmtTime(maxD);
+  return a === b ? a : `${a}–${b}`;
+}
+
+/** True when a connection has already finished running relative to local date/clock. */
+export function isItineraryPast(
+  it: Pick<ResilientItinerary, 'forecast_status' | 'scheduled_arr_min' | 'effective_arr_min'>,
+  dataDate: string,
+  todayISO: string,
+  nowMin: number
+): boolean {
+  if (it.forecast_status === 'completed') return true;
+  if (dataDate < todayISO) return true;
+  if (dataDate === todayISO) {
+    const arr = it.effective_arr_min ?? it.scheduled_arr_min;
+    if (Number.isFinite(arr) && arr < nowMin) return true;
+  }
+  return false;
 }
 
 export function fmtShortTime(mins: number): string {
@@ -598,8 +716,12 @@ export function okToneClass(color: string): 'tone-bad' | 'tone-mid' | 'tone-good
     : 'tone-good';
 }
 
-export function computeWindowRanking(shown: ResilientItinerary[], wActive: boolean) {
-  const active = shown.filter((x) => !x.is_canceled);
+export function computeWindowRanking(
+  shown: ResilientItinerary[],
+  wActive: boolean,
+  isPastFn?: (it: ResilientItinerary) => boolean
+) {
+  const active = shown.filter((x) => !x.is_canceled && !(isPastFn && isPastFn(x)));
   if (!active.length) {
     return {
       winScore: () => 0,
@@ -735,7 +857,17 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
   // Monte-Carlo mean already blends in the fallback outcomes and would double count them).
   const planExpArr = Math.round(itinEstArrMin(it));
   const planEffDur = itinEffDur(it);
+  const hasItinForecast =
+    it.metrics?.has_forecast === true ||
+    it.metrics?.prob_no_missed_transfer != null;
+  const hasCancelForecast =
+    it.metrics?.has_forecast === true ||
+    (it.legs?.[0]?.p_cancel != null &&
+      it.forecast_status !== 'beyond_horizon' &&
+      it.forecast_status !== 'completed');
   const probNoMiss = it.transfers === 0 ? 1.0 : it.metrics?.prob_no_missed_transfer;
+  const fmtScenarioProb = (jp: number, known: boolean) =>
+    !known ? '—' : jp > 0 && jp < 0.005 ? '<1%' : pct(jp);
   const scens: CascadeScenario[] = [
     {
       id: 'A',
@@ -749,7 +881,7 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
       delta: it.has_delayed_earlier_catch ? 'Live plan' : 'On plan',
       isRare: false,
       impact: it.transfers
-        ? `Holds if ${tns.map((t) => shortHubName(t.station_name)).join(' and ')} catch`
+        ? `Holds if you catch ${tns.map((t) => shortHubName(t.station_name)).join(' and ')}`
         : 'Direct train to destination',
       keepPrefix: legs.length,
       segs: legs.map((lg, i) => ({
@@ -798,12 +930,12 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         title: `${ocf.next_route_short} ${fmtTime(ocf.next_dep_min)}`,
         sub: 'If cancelled',
         probVal: jp,
-        prob: jp > 0 && jp < 0.005 ? '<1%' : pct(jp),
+        prob: fmtScenarioProb(jp, hasCancelForecast && (ocf.joint_prob != null || ocf.trigger_prob != null)),
         arrMin: schedArrM,
         expArrMin: Math.abs(expArrM - schedArrM) >= 2 ? expArrM : undefined,
         totalDurMin: Math.max(1, schedArrM - planEffDep),
         delta: slipTxt,
-        isRare: jp < 0.05,
+        isRare: hasCancelForecast && jp < 0.05,
         impact: ocf.trigger_label,
         branchMin: planEffDep,
         keepPrefix: 0,
@@ -913,15 +1045,19 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
           : `${fb.next_route_short} ${fmtTime(fb.next_dep_min)}`,
         sub: subTxt,
         probVal: jp,
-        prob: jp > 0 && jp < 0.005 ? '<1%' : pct(jp),
+        prob: fmtScenarioProb(jp, hasItinForecast && (tn.catch_prob != null || jp > 0)),
         arrMin: schedArrM,
         expArrMin: Math.abs(expArrM - schedArrM) >= 2 ? expArrM : undefined,
         totalDurMin: Math.max(1, schedArrM - planEffDep),
         delta: slipTxt,
-        isRare: jp < 0.05,
+        isRare: hasItinForecast && jp < 0.05,
         branchMin: prevArr,
         keepPrefix: ti + 1,
-        impact: `${pct(jp)} overall (${pct(condP)} if aboard ${incLeg.route_short}): ${
+        impact: `${
+          hasItinForecast
+            ? `${pct(jp)} overall (${pct(condP)} if aboard ${incLeg.route_short}): `
+            : 'If missed (forecast unavailable): '
+        }${
           fb.is_recovery_fallback
             ? `if ${fb.missed_route_short || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)} recovers`
             : isCancelFb

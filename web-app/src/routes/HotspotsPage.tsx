@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { IconClose, IconExpandMore, IconSearch } from '../components/Icons';
 import type { BottleneckRow } from '../types';
+import { matchesStationFilter } from '../utils';
 
 type HotspotSortKey = 'avg_added_delay' | 'avg_delay' | 'p_gt15' | 'cancel_rate';
 
@@ -60,8 +61,7 @@ export function HotspotsPage() {
   }, []);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = q ? rows.filter((r) => r.name.toLowerCase().includes(q)) : rows;
+    const list = query.trim() ? rows.filter((r) => matchesStationFilter(r.name, query)) : rows;
     return [...list].sort((a, b) => b[sortBy] - a[sortBy]);
   }, [rows, query, sortBy]);
 

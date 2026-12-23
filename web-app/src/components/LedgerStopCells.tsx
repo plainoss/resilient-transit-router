@@ -54,7 +54,7 @@ export function LedgerTimeCells({
         {agrees ? (
           <span className="sr-only">Our Est agrees with DB live</span>
         ) : dbD == null && estD === 0 ? (
-          <span className="ledger-time-nodata">0m</span>
+          <span className="ledger-time-nodata" aria-label="Matches schedule">—</span>
         ) : (
           <>
             <strong className={`ledger-est-time is-${estT}`}>
