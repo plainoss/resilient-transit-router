@@ -1007,9 +1007,9 @@ struct LegApiView {
     terminus_name: Option<String>,
     dep_track: Option<String>,
     arr_track: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     dep_track_changed: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     arr_track_changed: bool,
     dep_min: i64,
     arr_min: i64,
@@ -4933,14 +4933,24 @@ mod tests {
         };
 
         // Stray 0/0 scheduled RT entries must NOT trigger live summary leak on future dates.
-        assert!(!leg_has_active_live_rt(&mk_leg(
+        let scheduled_leg = mk_leg(
             Some(RtEpoch::from_utc(1_000)),
             Some(RtEpoch::from_utc(4_600)),
             Some(0),
             Some(0),
             RealtimeState::Scheduled,
             false,
-        )));
+        );
+        let json = serde_json::to_value(&scheduled_leg).unwrap();
+        assert_eq!(
+            json.get("dep_track_changed"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            json.get("arr_track_changed"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert!(!leg_has_active_live_rt(&scheduled_leg));
         assert!(!leg_has_active_live_rt(&mk_leg(
             None,
             None,
