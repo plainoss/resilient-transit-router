@@ -395,6 +395,8 @@ export function OverviewTimeline({
             ? drawW >= estTextWidth(lg.route_short, 10) + 5
             : drawW >= lg.route_short.length * 5.2 + 4);
           const fitsTiny = !fitsLarge && !fitsSmall && drawW >= estTextWidth(compactRoute, 8.5) + 3;
+          const fitsMicro =
+            !fitsLarge && !fitsSmall && !fitsTiny && liveAbove && drawW >= estTextWidth(compactRoute, 7.5) + 1;
           const badgeFill = live?.severe
             ? 'var(--md-sys-color-bad-container)'
             : live?.agreed
@@ -478,17 +480,29 @@ export function OverviewTimeline({
                 </>
               ) : (
                 <>
-                  {(fitsLarge || fitsSmall || fitsTiny) ? (
+                  {(fitsLarge || fitsSmall || fitsTiny || fitsMicro) ? (
                     <text
                       x={(x1 + drawW / 2).toFixed(1)}
-                      y={(barY + (fitsLarge ? 17.5 : fitsSmall ? 17 : 16)).toFixed(1)}
+                      y={(barY + (fitsLarge ? 17.5 : fitsSmall ? 17 : fitsTiny ? 16 : 15.5)).toFixed(1)}
                       textAnchor="middle"
-                      fontSize={fitsLarge ? (compact ? '11.5' : '12') : fitsSmall ? (compact ? '10' : '10.5') : '8.5'}
+                      fontSize={
+                        fitsLarge
+                          ? compact
+                            ? '11.5'
+                            : '12'
+                          : fitsSmall
+                          ? compact
+                            ? '10'
+                            : '10.5'
+                          : fitsTiny
+                          ? '8.5'
+                          : '7.5'
+                      }
                       fontWeight="700"
                       fill={clr.fg}
                       textDecoration={live?.isCanceled ? 'line-through' : undefined}
                     >
-                      {fitsTiny ? compactRoute : lg.route_short}
+                      {fitsTiny || fitsMicro ? compactRoute : lg.route_short}
                     </text>
                   ) : !liveAbove ? (
                     <text

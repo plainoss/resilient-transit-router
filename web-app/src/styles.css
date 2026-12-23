@@ -3394,18 +3394,30 @@ td {
   }
 
   .brand-nav {
-    gap: 10px;
+    gap: 8px;
+    min-width: 0;
   }
 
   .brand-link {
     font-size: 0.9375rem;
     gap: 8px;
+    flex-shrink: 0;
   }
 
   .brand-mark {
     width: 28px;
     height: 28px;
     border-radius: 8px;
+  }
+
+  .live-wrap {
+    flex-shrink: 0;
+  }
+
+  .live-pill {
+    padding: 0 10px;
+    font-size: 0.8125rem;
+    white-space: nowrap;
   }
 
   /* Compact top segmented switcher on mobile (reclaims vertical viewport height) */
@@ -3636,12 +3648,20 @@ td {
   }
 }
 
-@media (max-width: 380px) {
+@media (max-width: 480px) {
   .brand-text {
     display: none;
   }
 
+  .topbar-inner {
+    gap: 6px;
+  }
+
   .nav-link {
+    padding: 0 9px;
+  }
+
+  .live-pill {
     padding: 0 9px;
   }
 }
