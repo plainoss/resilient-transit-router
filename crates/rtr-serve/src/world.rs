@@ -16,11 +16,147 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use rtr_core::{EpochSec, JourneyUidV2, TicketMode};
+use rtr_core::{EpochSec, JourneyUidV2, RealtimeState, TicketMode};
 use rtr_ingest::HealthCounters;
 use rtr_routing::{BackwardCorridorBound, CompiledHubTransfers, TimetableRtView};
-use rtr_timetable::{RtOverlay, Timetable, TripIdx};
+use rtr_timetable::{RtOverlay, Timetable, TripIdx, TripRt};
 use serde::Serialize;
+
+/// Retention window for last-known live RT observations (4 hours) so in-progress
+/// and recently-departed trips keep displaying live DB delays/cancellations even
+/// after DELFI-RT drops passed stops.
+pub const RT_HISTORY_TTL_SEC: i64 = 4 * 3600;
+/// Hard cap on retained RT trips to bound RSS.
+const RT_HISTORY_MAX_TRIPS: usize = 50_000;
+
+/// Atomically swapped overlay state so `snapshot()` can never observe a new
+/// `corridor_cache` paired with an old `overlay` (or mismatched `cancelled_trips`).
+#[derive(Debug, Clone)]
+struct OverlayBundle {
+    overlay: Arc<RtOverlay>,
+    cancelled_trips: u64,
+    corridor_cache: Arc<CorridorCache>,
+}
+
+impl OverlayBundle {
+    fn empty(generation: u64) -> Self {
+        let mut empty = RtOverlay::empty();
+        empty.generation = generation;
+        Self {
+            overlay: Arc::new(empty),
+            cancelled_trips: 0,
+            corridor_cache: Arc::new(CorridorCache::default()),
+        }
+    }
+}
+
+/// Merges fresh RT observations into `history`, prunes entries older than
+/// `RT_HISTORY_TTL_SEC`, and backfills missing/`NoData` trips and stops in
+/// `overlay` from `history` without overwriting any fresh observation.
+fn retain_and_backfill_rt(
+    history: &mut HashMap<TripIdx, (EpochSec, TripRt)>,
+    overlay: &mut RtOverlay,
+    now_ts: EpochSec,
+) {
+    let cutoff = now_ts.get().saturating_sub(RT_HISTORY_TTL_SEC);
+    history.retain(|_, (ts, _)| ts.get() >= cutoff);
+
+    // 1. Update history from fresh overlay observations.
+    for (&tidx, fresh) in &overlay.trips {
+        let fresh_ts = fresh.update_ts.unwrap_or(now_ts);
+        if fresh.state == RealtimeState::NoData
+            && fresh.stop_events.is_empty()
+            && fresh.track_overrides.is_empty()
+        {
+            continue;
+        }
+        match history.get_mut(&tidx) {
+            Some((prev_ts, prev)) => {
+                *prev_ts = fresh_ts.max(*prev_ts);
+                // Preserve previously observed non-NoData stop events when fresh drops them.
+                if fresh.state.is_unavailable() {
+                    *prev = fresh.clone();
+                } else if !prev.state.is_unavailable() {
+                    let mut merged_events = fresh.stop_events.clone();
+                    if merged_events.is_empty() && !prev.stop_events.is_empty() {
+                        merged_events = prev.stop_events.clone();
+                    } else if !prev.stop_events.is_empty() {
+                        for (fe, pe) in merged_events.iter_mut().zip(prev.stop_events.iter()) {
+                            if fe.state == RealtimeState::NoData
+                                && pe.state != RealtimeState::NoData
+                            {
+                                *fe = *pe;
+                            }
+                        }
+                    }
+                    let mut merged_tracks = fresh.track_overrides.clone();
+                    for (pos, trk) in &prev.track_overrides {
+                        if !merged_tracks.iter().any(|(fp, _)| fp == pos) {
+                            merged_tracks.push((*pos, trk.clone()));
+                        }
+                    }
+                    prev.trip_delay_sec = fresh.trip_delay_sec.or(prev.trip_delay_sec);
+                    if fresh.state != RealtimeState::NoData {
+                        prev.state = fresh.state;
+                    }
+                    prev.stop_events = merged_events;
+                    prev.update_ts = Some(*prev_ts);
+                    prev.track_overrides = merged_tracks;
+                }
+            }
+            None => {
+                let mut cloned = fresh.clone();
+                cloned.update_ts = Some(fresh_ts);
+                history.insert(tidx, (fresh_ts, cloned));
+            }
+        }
+    }
+
+    // Hard cap history size by dropping oldest entries if exceeded.
+    if history.len() > RT_HISTORY_MAX_TRIPS {
+        let mut by_age: Vec<(EpochSec, TripIdx)> =
+            history.iter().map(|(&k, (ts, _))| (*ts, k)).collect();
+        by_age.sort_unstable_by_key(|&(ts, _)| ts.get());
+        let drop_n = history.len().saturating_sub(RT_HISTORY_MAX_TRIPS);
+        for (_, tidx) in by_age.into_iter().take(drop_n) {
+            history.remove(&tidx);
+        }
+    }
+
+    // 2. Backfill vanished trips and dropped stop events into serving overlay.
+    for (&tidx, (_, saved)) in history.iter() {
+        match overlay.trips.get_mut(&tidx) {
+            None => {
+                overlay.trips.insert(tidx, saved.clone());
+            }
+            Some(fresh) => {
+                if fresh.state.is_unavailable() || saved.state.is_unavailable() {
+                    continue;
+                }
+                if fresh.stop_events.is_empty() && !saved.stop_events.is_empty() {
+                    fresh.stop_events = saved.stop_events.clone();
+                } else {
+                    for (fe, se) in fresh.stop_events.iter_mut().zip(saved.stop_events.iter()) {
+                        if fe.state == RealtimeState::NoData && se.state != RealtimeState::NoData {
+                            *fe = *se;
+                        }
+                    }
+                }
+                for (pos, trk) in &saved.track_overrides {
+                    if !fresh.track_overrides.iter().any(|(fp, _)| fp == pos) {
+                        fresh.track_overrides.push((*pos, trk.clone()));
+                    }
+                }
+                if fresh.state == RealtimeState::NoData && saved.state != RealtimeState::NoData {
+                    fresh.state = saved.state;
+                }
+                if fresh.trip_delay_sec.is_none() {
+                    fresh.trip_delay_sec = saved.trip_delay_sec;
+                }
+            }
+        }
+    }
+}
 
 use crate::config::TransferTimesConfig;
 use crate::forecast::ForecastSnapshot;
@@ -192,13 +328,12 @@ pub struct WorldSnapshot {
 /// See module docs.
 pub struct World {
     timetable: ArcSwapOption<Timetable>,
-    overlay: ArcSwap<RtOverlay>,
-    overlay_cancelled_trips: AtomicU64,
+    overlay_bundle: ArcSwap<OverlayBundle>,
+    rt_history: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
     forecast: Arc<ArcSwap<ForecastSnapshot>>,
     hub_transfers: ArcSwapOption<CompiledHubTransfers>,
     trip_juids: ArcSwap<Vec<Option<JourneyUidV2>>>,
     trips_by_juid: ArcSwap<HashMap<JourneyUidV2, Vec<TripIdx>>>,
-    corridor_cache: ArcSwap<CorridorCache>,
     health: ArcSwap<HealthCounters>,
     rt_freeze_threshold_sec: i64,
     swap_epoch: AtomicU64,
@@ -226,13 +361,12 @@ impl World {
     pub fn new(rt_freeze_threshold_sec: i64, now: EpochSec) -> Self {
         Self {
             timetable: ArcSwapOption::from(None),
-            overlay: ArcSwap::from_pointee(RtOverlay::empty()),
-            overlay_cancelled_trips: AtomicU64::new(0),
+            overlay_bundle: ArcSwap::from_pointee(OverlayBundle::empty(0)),
+            rt_history: Mutex::new(HashMap::new()),
             forecast: Arc::new(ArcSwap::from_pointee(ForecastSnapshot::none(0, now))),
             hub_transfers: ArcSwapOption::from(None),
             trip_juids: ArcSwap::from_pointee(Vec::new()),
             trips_by_juid: ArcSwap::from_pointee(HashMap::new()),
-            corridor_cache: ArcSwap::from_pointee(CorridorCache::default()),
             health: ArcSwap::from_pointee(HealthCounters::new(rt_freeze_threshold_sec)),
             rt_freeze_threshold_sec,
             swap_epoch: AtomicU64::new(0),
@@ -261,7 +395,7 @@ impl World {
     }
 
     pub fn overlay(&self) -> Arc<RtOverlay> {
-        self.overlay.load_full()
+        Arc::clone(&self.overlay_bundle.load().overlay)
     }
 
     pub fn calib_wal_offset(&self) -> u64 {
@@ -551,13 +685,14 @@ impl World {
         self.hub_transfers.store(compiled_hubs);
         self.trip_juids.store(Arc::new(juids));
         self.trips_by_juid.store(Arc::new(by_juid));
-        self.corridor_cache
-            .store(Arc::new(CorridorCache::default()));
         self.timetable.store(Some(tt));
-        let mut empty = RtOverlay::empty();
-        empty.generation = self.next_overlay_generation();
-        self.overlay_cancelled_trips.store(0, Ordering::Release);
-        self.overlay.store(Arc::new(empty));
+        self.rt_history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let ov_gen = self.next_overlay_generation();
+        self.overlay_bundle
+            .store(Arc::new(OverlayBundle::empty(ov_gen)));
         self.health
             .store(Arc::new(HealthCounters::new(self.rt_freeze_threshold_sec)));
         self.swap_epoch.fetch_add(1, Ordering::SeqCst); // even: stable
@@ -567,10 +702,14 @@ impl World {
     /// Publishes a freshly decoded overlay (and updated health counters) only
     /// if no timetable swap happened since `expected_epoch` was read. Returns
     /// `false` (dropping the overlay) when the decode raced a reload.
+    ///
+    /// Keeps `cancelled_trips` computed from the **fresh** feed while
+    /// backfilling departed/dropped stops and trips from a 4-hour in-memory
+    /// history so in-progress journeys retain live observations.
     pub fn publish_overlay(
         &self,
         expected_epoch: u64,
-        overlay: RtOverlay,
+        mut overlay: RtOverlay,
         health: HealthCounters,
     ) -> bool {
         let _guard = self
@@ -581,17 +720,30 @@ impl World {
             return false;
         }
         let cancelled = overlay.count_cancelled();
-        self.overlay.store(Arc::new(overlay));
-        self.overlay_cancelled_trips
-            .store(cancelled, Ordering::Release);
-        self.corridor_cache
-            .store(Arc::new(CorridorCache::default()));
+        let ref_ts = overlay
+            .feed_meta
+            .iter()
+            .map(|m| m.feed_timestamp.unwrap_or(m.last_fetched_ts))
+            .max()
+            .unwrap_or(EpochSec::new(0));
+        if ref_ts.get() > 0 {
+            let mut hist = self
+                .rt_history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            retain_and_backfill_rt(&mut hist, &mut overlay, ref_ts);
+        }
+        self.overlay_bundle.store(Arc::new(OverlayBundle {
+            overlay: Arc::new(overlay),
+            cancelled_trips: cancelled,
+            corridor_cache: Arc::new(CorridorCache::default()),
+        }));
         self.health.store(Arc::new(health));
         true
     }
 
     pub fn overlay_cancelled_trips(&self) -> u64 {
-        self.overlay_cancelled_trips.load(Ordering::Acquire)
+        self.overlay_bundle.load().cancelled_trips
     }
 
     /// Clones `(Arc<Timetable>, Arc<RtOverlay>, Arc<ForecastSnapshot>)`.
@@ -605,31 +757,29 @@ impl World {
             let Some(timetable) = self.timetable.load_full() else {
                 return Err(SnapshotError::Unloaded);
             };
-            let overlay = self.overlay.load_full();
-            let cancelled_trips = self.overlay_cancelled_trips.load(Ordering::Acquire);
+            let bundle = self.overlay_bundle.load_full();
             let forecast = self.forecast.load_full();
             let hub_transfers = self.hub_transfers.load_full();
             let trip_juids = self.trip_juids.load_full();
             let trips_by_juid = self.trips_by_juid.load_full();
-            let corridor_cache = self.corridor_cache.load_full();
             let tt_generation = self.tt_generation.load(Ordering::SeqCst);
             if self.swap_epoch.load(Ordering::SeqCst) != e1 {
                 continue;
             }
             let generations = Generations {
                 timetable: tt_generation,
-                overlay: overlay.generation,
+                overlay: bundle.overlay.generation,
                 forecast: forecast.generation,
             };
             return Ok(WorldSnapshot {
                 timetable,
-                overlay,
+                overlay: Arc::clone(&bundle.overlay),
                 forecast,
                 hub_transfers,
                 trip_juids,
                 trips_by_juid,
-                corridor_cache,
-                cancelled_trips,
+                corridor_cache: Arc::clone(&bundle.corridor_cache),
+                cancelled_trips: bundle.cancelled_trips,
                 generations,
             });
         }

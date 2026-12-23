@@ -293,6 +293,13 @@ impl InMemoryForecastSource {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
+
+    /// Iterates over all `(journey_uid, stop_seq, forecast)` entries.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&JourneyUidV2, u32, &StopEventForecast)> {
+        self.events
+            .iter()
+            .flat_map(|(uid, stops)| stops.iter().map(move |&(seq, ref fc)| (uid, seq, fc)))
+    }
 }
 
 impl ForecastSource for InMemoryForecastSource {

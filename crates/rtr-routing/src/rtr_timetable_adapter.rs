@@ -57,7 +57,9 @@ impl<'a> TimetableRtView<'a> {
         let mut couplings_by_trip: HashMap<u32, Vec<u32>> = HashMap::new();
         for c in timetable.couplings() {
             couplings_by_trip.entry(c.a.0).or_default().push(c.b.0);
-            couplings_by_trip.entry(c.b.0).or_default().push(c.a.0);
+            if c.b != c.a {
+                couplings_by_trip.entry(c.b.0).or_default().push(c.a.0);
+            }
             if matches!(c.kind, CouplingKind::Split | CouplingKind::Join) {
                 couplings_by_trip_stop
                     .entry((c.a.0, c.at_stop.0))
@@ -134,8 +136,6 @@ impl<'a> TimetableRtView<'a> {
     /// SHA-256 per request.
     pub fn precompute_trip_juids(tt: &Timetable) -> Vec<Option<JourneyUidV2>> {
         use rayon::prelude::*;
-        let empty = RtOverlay::empty();
-        let view = TimetableRtView::new(tt, &empty);
         let n = tt.n_trips();
         (0..n)
             .into_par_iter()
@@ -155,7 +155,8 @@ impl<'a> TimetableRtView<'a> {
                 };
                 let stops = tt.stops_of_trip(tidx);
                 let service_date = t.service_date.format("%Y-%m-%d").to_string();
-                view.compute_juid(
+                Self::compute_juid_for(
+                    tt,
                     &op,
                     &line.service_class,
                     &line.short_name,
@@ -184,8 +185,8 @@ impl<'a> TimetableRtView<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compute_juid(
-        &self,
+    fn compute_juid_for(
+        tt: &Timetable,
         op: &OperatorUid,
         service_class: &str,
         line_name: &str,
@@ -200,10 +201,10 @@ impl<'a> TimetableRtView<'a> {
                 .ok()
         };
         let origin_cluster = first_stop
-            .and_then(|s| self.timetable.cluster_id_of(s).cloned())
+            .and_then(|s| tt.cluster_id_of(s).cloned())
             .or_else(fallback_cluster);
         let dest_cluster = last_stop
-            .and_then(|s| self.timetable.cluster_id_of(s).cloned())
+            .and_then(|s| tt.cluster_id_of(s).cloned())
             .or_else(fallback_cluster);
         if let (Some(oc), Some(dc)) = (origin_cluster, dest_cluster) {
             let key = JourneyUidKey {
@@ -510,7 +511,8 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 pre.clone()
             } else {
                 let service_date = t.service_date.format("%Y-%m-%d").to_string();
-                self.compute_juid(
+                Self::compute_juid_for(
+                    self.timetable,
                     &op,
                     &line.service_class,
                     &line.short_name,
@@ -564,7 +566,8 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 None => Self::fallback_operator_uid(&added.feed)?,
             };
             let service_date = added.signature.service_date.format("%Y-%m-%d").to_string();
-            let juid = self.compute_juid(
+            let juid = Self::compute_juid_for(
+                self.timetable,
                 &op,
                 &service_class,
                 &line_name,

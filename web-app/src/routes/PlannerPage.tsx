@@ -451,7 +451,10 @@ export function PlannerPage() {
             const estArrD = !isCanceled && lastLeg ? legEstArrDelay(lastLeg) : 0;
             const depHasDb = dbDepD != null;
             const arrHasDb = dbArrD != null;
-            const hasLive = !isCanceled && (depHasDb || arrHasDb);
+            const upstreamLeg = !isCanceled
+              ? (r.legs || []).find((lg) => lg.live_upstream_delay_min != null && lg.live_dep_delay_min == null && lg.live_delay_min == null)
+              : undefined;
+            const hasLive = !isCanceled && (depHasDb || arrHasDb || Boolean(upstreamLeg));
             const bothHaveDb = depHasDb && arrHasDb;
             const depAgrees = depHasDb ? Math.abs(estDepD - dbDepD) < 2 : estDepD < 2;
             const arrAgrees = arrHasDb ? Math.abs(estArrD - dbArrD) < 2 : estArrD < 2;
@@ -666,6 +669,18 @@ export function PlannerPage() {
                           </span>
                         )}
                         {depTrack && <span className="u4b-track">Gl. {depTrack}</span>}
+                        {!depHasDb && !arrHasDb && upstreamLeg && upstreamLeg.live_upstream_delay_min != null && (
+                          <span
+                            className={`u4b-track is-${delayTone(Math.round(upstreamLeg.live_upstream_delay_min))}`}
+                            title={`Last live DB report at ${upstreamLeg.live_upstream_station || 'upstream stop'}`}
+                          >
+                            {upstreamLeg.route_short}{' '}
+                            {Math.round(upstreamLeg.live_upstream_delay_min) === 0
+                              ? 'on time'
+                              : `${Math.round(upstreamLeg.live_upstream_delay_min) > 0 ? '+' : ''}${Math.round(upstreamLeg.live_upstream_delay_min)}m`}{' '}
+                            live
+                          </span>
+                        )}
                         {r.transfers === 0 ? (
                           <span>Direct · no changes</span>
                         ) : (

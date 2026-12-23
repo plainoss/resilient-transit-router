@@ -333,6 +333,13 @@ fn decode_gtfs_rt_inner(
             continue;
         }
 
+        // Filter implausible negative GTFS-RT deltas (< -15 min) at BOTH
+        // trip-level (`tu.delay`) and stop-event level so mismatched trip/date
+        // timestamps can never create time-travel connections in RAPTOR.
+        const MAX_PLAUSIBLE_EARLY_SEC: i32 = -900;
+        let sanitize_delay = |d: i32| (d >= MAX_PLAUSIBLE_EARLY_SEC).then_some(d);
+        let trip_delay = tu.delay.and_then(sanitize_delay);
+
         // Initialize unreported stops from trip-level delay (if any) so that an
         // explicit STU_REL_NO_DATA stop event can remain distinct (NoData) and
         // never get masked by trip_delay_sec. Leave stop_events empty when there
@@ -340,15 +347,15 @@ fn decode_gtfs_rt_inner(
         let mut stop_events = if tu.stop_time_update.is_empty() {
             Vec::new()
         } else {
-            let default_ev = match tu.delay {
+            let default_ev = match trip_delay {
                 Some(d) => StopEventRt::from_delays(Some(d), Some(d)),
                 None => StopEventRt::NO_DATA,
             };
             vec![default_ev; sched_stops.len()]
         };
         let mut track_overrides: Vec<(u32, String)> = Vec::new();
-        let mut max_pos_delay: Option<i32> = tu.delay.filter(|&d| d > 0);
-        let mut min_neg_delay: Option<i32> = tu.delay.filter(|&d| d < 0);
+        let mut max_pos_delay: Option<i32> = trip_delay.filter(|&d| d > 0);
+        let mut min_neg_delay: Option<i32> = trip_delay.filter(|&d| d < 0);
 
         for stu in &tu.stop_time_update {
             // Match stop position by stop_sequence first, then by stop_id.
@@ -395,11 +402,6 @@ fn decode_gtfs_rt_inner(
                 continue;
             }
 
-            // Filter implausible negative GTFS-RT deltas (< -15 min) that
-            // indicate mismatched trip/date timestamps and would otherwise
-            // allow time-travel connections in RAPTOR.
-            const MAX_PLAUSIBLE_EARLY_SEC: i32 = -900;
-            let sanitize_delay = |d: i32| (d >= MAX_PLAUSIBLE_EARLY_SEC).then_some(d);
             let arr_delay = stu
                 .arrival
                 .as_ref()
@@ -463,7 +465,7 @@ fn decode_gtfs_rt_inner(
             RealtimeState::Early(d)
         } else if !track_overrides.is_empty() {
             RealtimeState::TrackChanged
-        } else if tu.delay == Some(0)
+        } else if trip_delay == Some(0)
             || stop_events
                 .iter()
                 .any(|e| e.state == RealtimeState::Scheduled)
@@ -476,7 +478,7 @@ fn decode_gtfs_rt_inner(
         overlay.set_trip(
             trip_idx,
             TripRt {
-                trip_delay_sec: tu.delay,
+                trip_delay_sec: trip_delay,
                 state: trip_state,
                 stop_events,
                 update_ts: tu_ts,
@@ -979,7 +981,7 @@ mod tests {
         };
         let ov = decode_gtfs_rt_into_overlay(
             &msg.encode_to_vec(),
-            fid,
+            fid.clone(),
             EpochSec::new(2_020),
             &tt,
             &mut hc,
@@ -991,5 +993,54 @@ mod tests {
         assert_eq!(ov.arr_delay_sec(tidx, 0), None);
         assert_eq!(ov.dep_delay_sec(tidx, 0), None);
         assert_eq!(ov.arr_delay_sec(tidx, 1), Some(-300));
+
+        // Trip-level tu.delay = Some(-3420) must also be filtered so it never
+        // leaks into unreported stops or trip_delay_sec fallback.
+        let msg_trip = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(2_025),
+            },
+            entity: vec![FeedEntity {
+                id: "e2".into(),
+                is_deleted: None,
+                trip_update: Some(TripUpdate {
+                    trip: TripDescriptor {
+                        trip_id: Some(t1.to_string()),
+                        route_id: None,
+                        start_time: None,
+                        start_date: Some(date.format("%Y%m%d").to_string()),
+                        schedule_relationship: None,
+                    },
+                    stop_time_update: vec![StopTimeUpdate {
+                        stop_sequence: Some(2),
+                        stop_id: None,
+                        arrival: None,
+                        departure: Some(StopTimeEvent {
+                            delay: Some(120),
+                            time: None,
+                            uncertainty: None,
+                        }),
+                        schedule_relationship: None,
+                    }],
+                    timestamp: Some(2_025),
+                    delay: Some(-3420),
+                }),
+            }],
+        };
+        let ov_trip = decode_gtfs_rt_into_overlay(
+            &msg_trip.encode_to_vec(),
+            fid,
+            EpochSec::new(2_025),
+            &tt,
+            &mut hc,
+            2,
+        )
+        .unwrap();
+        assert_eq!(ov_trip.trip_rt(tidx).unwrap().trip_delay_sec, None);
+        assert_eq!(ov_trip.arr_delay_sec(tidx, 0), None);
+        assert_eq!(ov_trip.arr_delay_sec(tidx, 1), None);
+        assert_eq!(ov_trip.dep_delay_sec(tidx, 1), Some(120));
     }
 }

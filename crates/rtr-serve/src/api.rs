@@ -1565,7 +1565,7 @@ fn build_itinerary_views(
         }
     }
     for list in cluster_index.values_mut() {
-        list.sort_unstable_by_key(|&(dep, _, _, _)| dep);
+        list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
     }
 
     route

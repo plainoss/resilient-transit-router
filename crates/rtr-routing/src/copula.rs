@@ -179,7 +179,6 @@ pub struct StudentTCdfParams {
     pub half_df: f64,
     pub log_beta_norm: f64,
     pub split_x: f64,
-    pub nu: StudentNu,
 }
 
 impl StudentTCdfParams {
@@ -198,7 +197,6 @@ impl StudentTCdfParams {
             half_df,
             log_beta_norm,
             split_x,
-            nu,
         })
     }
 

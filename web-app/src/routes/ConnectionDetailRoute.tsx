@@ -809,6 +809,24 @@ export function ConnectionDetailRoute() {
                                     <span className="muted itin-avg-hint">
                                       No live · {arrEstD === 0 ? 'on time avg' : `+${arrEstD}m avg`}
                                     </span>
+                                  ) : dbArrD == null && lg.live_upstream_delay_min != null ? (
+                                    <span
+                                      className={`muted itin-avg-hint ${
+                                        Math.round(lg.live_upstream_delay_min) >= 10
+                                          ? 'is-bad'
+                                          : Math.round(lg.live_upstream_delay_min) >= 4
+                                          ? 'is-mid'
+                                          : 'is-good'
+                                      }`}
+                                    >
+                                      Live{' '}
+                                      {Math.round(lg.live_upstream_delay_min) === 0
+                                        ? 'on time'
+                                        : `${Math.round(lg.live_upstream_delay_min) > 0 ? '+' : ''}${Math.round(lg.live_upstream_delay_min)}m`}
+                                      {lg.live_upstream_station
+                                        ? ` at ${shortHubName(lg.live_upstream_station)}`
+                                        : ''}
+                                    </span>
                                   ) : dbArrD == null && arrEstD >= 1 ? (
                                     <span className="muted itin-avg-hint">+{arrEstD}m avg</span>
                                   ) : null}
