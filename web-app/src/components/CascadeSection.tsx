@@ -396,6 +396,14 @@ export function CascadeSection({
                           textAnchor="middle"
                           fontSize={compact ? 9 : 9.5}
                           fill={clr}
+                          style={{
+                            paintOrder: 'stroke',
+                            stroke: isSel
+                              ? 'color-mix(in srgb, var(--md-sys-color-secondary-container) 55%, var(--md-sys-color-surface-container-lowest))'
+                              : 'var(--md-sys-color-surface-container-lowest)',
+                            strokeWidth: 4,
+                            strokeLinejoin: 'round',
+                          }}
                         >
                           {w.txt}
                         </text>
