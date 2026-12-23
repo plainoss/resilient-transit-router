@@ -473,38 +473,55 @@ fn is_bare_generic_stop_name(name: &str) -> bool {
     generic_hauptbahnhof_level_suffix(name).is_some()
 }
 
-/// Strips trailing baked-in platform suffixes such as `" Gl. 2"`, `" Gl. 2/3"`,
-/// `" Gl. 10a"`, `" Gl. 1-2"`, or `" Gleis 4"` (case-insensitive) from display
-/// station names while preserving level qualifiers like `"(tief)"` / `"(oben)"`.
+fn is_valid_baked_track_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.bytes().any(|b| b.is_ascii_digit())
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'-')
+}
+
+/// Strips trailing baked-in platform suffixes such as `" Gl. 2"`, `" Gl.27-36"`,
+/// `" Gl. 2/3"`, `" Gl. 10a"`, `" Gl. 1-2"`, or `" Gleis 4"` (case-insensitive,
+/// with optional whitespace after the marker) from display station names while
+/// preserving level qualifiers like `"(tief)"` / `"(oben)"`.
 ///
 /// Only strips when preceded by whitespace and the trailing token contains at
 /// least one ASCII digit and consists solely of ASCII alphanumeric, `/`, or `-`
 /// characters, so words like `"Mönchengladbach"`, `"Glienicke"`, `"Glaube"`,
-/// or `"Gl. Ost"` are never altered.
+/// `"Gl. Ost"`, `"Gl.Ost"`, or `"Gl.2"` are never altered.
 fn strip_baked_track_suffix(name: &str) -> &str {
     let trimmed = name.trim_end();
-    let Some((before_track, track_tok)) = trimmed.rsplit_once(char::is_whitespace) else {
+    let Some((before_last, last_tok)) = trimmed.rsplit_once(char::is_whitespace) else {
         return trimmed;
     };
-    let track_ok = !track_tok.is_empty()
-        && track_tok.bytes().any(|b| b.is_ascii_digit())
-        && track_tok
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'-');
-    if !track_ok {
+    let head_trimmed = before_last.trim_end();
+    if head_trimmed.is_empty() {
         return trimmed;
     }
-    let before_marker = before_track.trim_end();
-    let Some((head, marker)) = before_marker.rsplit_once(char::is_whitespace) else {
+    // 1. Spaceless form: "München Hbf Gl.27-36", "Köln Messe/Deutz Gl.11-12", "Foo Gleis4".
+    for (marker_len, marker_lit) in [(5, "gleis"), (3, "gl."), (2, "gl")] {
+        if let (Some(prefix), Some(rest)) = (last_tok.get(..marker_len), last_tok.get(marker_len..))
+            && prefix.eq_ignore_ascii_case(marker_lit)
+            && is_valid_baked_track_token(rest)
+        {
+            return head_trimmed;
+        }
+    }
+    // 2. Spaced form: "Berlin Zoologischer Garten Gl. 2", "Köln Hbf Gleis 1-2".
+    if !is_valid_baked_track_token(last_tok) {
+        return trimmed;
+    }
+    let Some((head, marker)) = head_trimmed.rsplit_once(char::is_whitespace) else {
         return trimmed;
     };
     let is_marker = marker.eq_ignore_ascii_case("gl.")
         || marker.eq_ignore_ascii_case("gl")
         || marker.eq_ignore_ascii_case("gleis");
     if is_marker {
-        let head_trimmed = head.trim_end();
-        if !head_trimmed.is_empty() {
-            return head_trimmed;
+        let head_clean = head.trim_end();
+        if !head_clean.is_empty() {
+            return head_clean;
         }
     }
     trimmed
@@ -3840,14 +3857,22 @@ mod tests {
             ("Berlin Hbf Gl. 12", "Berlin Hbf"),
             ("Berlin Südkreuz Gl. 7", "Berlin Südkreuz"),
             ("Brandenburg Hbf Gl. 3", "Brandenburg Hbf"),
+            ("München Hbf Gl.27-36", "München Hbf"),
+            ("München Hbf Gl.5-10", "München Hbf"),
+            ("Köln Messe/Deutz Gl.11-12", "Köln Messe/Deutz"),
+            ("Berlin Hbf (tief) Gl.2/3", "Berlin Hbf (tief)"),
             ("Köln Hbf Gleis 1-2", "Köln Hbf"),
+            ("Köln Hbf Gleis4", "Köln Hbf"),
             ("Köln Hbf gl. 5a", "Köln Hbf"),
             ("Köln Hbf Gl 5", "Köln Hbf"),
+            ("Köln Hbf Gl5", "Köln Hbf"),
             ("Mönchengladbach Hbf", "Mönchengladbach Hbf"),
             ("Glienicke", "Glienicke"),
             ("Glaube 2", "Glaube 2"),
             ("Berlin Hbf Gl. Ost", "Berlin Hbf Gl. Ost"),
+            ("Berlin Hbf Gl.Ost", "Berlin Hbf Gl.Ost"),
             ("Gl. 2", "Gl. 2"),
+            ("Gl.2", "Gl.2"),
         ] {
             assert_eq!(strip_baked_track_suffix(input), expected, "input={input:?}");
         }
