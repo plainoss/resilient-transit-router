@@ -246,11 +246,10 @@ pub fn decode_siri_et_into_overlay(
             _ => journey.published_line_name.clone().or_else(|| journey.line_ref.clone()),
         };
 
-        // Pre-resolve every call's stop reference so foreign calls are skipped
-        // cleanly without affecting DE calls of the same journey.
-        let mut matched_trip: Option<TripIdx> = None;
-        let mut matched_calls: Vec<(usize, &SiriEstimatedCall, rtr_timetable::ClusterIdx)> =
-            Vec::new();
+        // Pass 1: pre-resolve every call's stop reference so foreign calls are
+        // skipped cleanly without affecting DE calls of the same journey.
+        let mut resolved_calls: Vec<(rtr_timetable::ClusterIdx, &SiriEstimatedCall)> =
+            Vec::with_capacity(journey.calls.len());
         let mut journey_had_de_call = false;
 
         for call in &journey.calls {
@@ -286,29 +285,47 @@ pub fn decode_siri_et_into_overlay(
                 }
             };
             journey_had_de_call = true;
+            resolved_calls.push((cluster, call));
+        }
 
-            let stop_pos_opt = if let Some(tidx) = matched_trip {
-                find_stop_pos_on_trip(tt, tidx, cluster, call)
-            } else if call.extra_call {
-                None
-            } else {
-                match_trip_for_call(
-                    tt,
-                    matcher,
-                    &norm_cat,
-                    train_num.as_deref(),
-                    synthesized_line.as_deref(),
-                    journey.data_frame_date,
-                    cluster,
-                    call,
-                )
-                .map(|m| {
-                    matched_trip = Some(m.trip_idx);
-                    m.stop_pos
-                })
-            };
+        // Pass 2: match the journey's static trip from the first non-ExtraCall
+        // that resolves unambiguously.
+        let mut matched_trip: Option<TripIdx> = None;
+        for &(cluster, call) in &resolved_calls {
+            if call.extra_call {
+                continue;
+            }
+            if let Some(m) = match_trip_for_call(
+                tt,
+                matcher,
+                &norm_cat,
+                train_num.as_deref(),
+                synthesized_line.as_deref(),
+                journey.data_frame_date,
+                cluster,
+                call,
+            ) {
+                matched_trip = Some(m.trip_idx);
+                break;
+            }
+        }
 
-            match stop_pos_opt {
+        let Some(tidx) = matched_trip else {
+            if journey_had_de_call {
+                stats.unmatched_journeys = stats.unmatched_journeys.saturating_add(1);
+                stats.unmatched_calls = stats
+                    .unmatched_calls
+                    .saturating_add(resolved_calls.len() as u64);
+            }
+            continue;
+        };
+
+        // Pass 3: map EVERY resolved call (including earlier calls before the
+        // anchor match point, e.g. if call 0 had an ambiguous tie) onto `tidx`.
+        let mut matched_calls: Vec<(usize, &SiriEstimatedCall, rtr_timetable::ClusterIdx)> =
+            Vec::with_capacity(resolved_calls.len());
+        for (cluster, call) in resolved_calls {
+            match find_stop_pos_on_trip(tt, tidx, cluster, call) {
                 Some(pos) => matched_calls.push((pos, call, cluster)),
                 None => {
                     if !call.extra_call {
@@ -317,16 +334,6 @@ pub fn decode_siri_et_into_overlay(
                 }
             }
         }
-
-        // If an earlier call matched later in the journey (e.g. call 0 was an
-        // ExtraCall or unmatched, call 1 matched the trip), leave ExtraCalls
-        // untouched unless they truly align with a scheduled stop.
-        let Some(tidx) = matched_trip else {
-            if journey_had_de_call {
-                stats.unmatched_journeys = stats.unmatched_journeys.saturating_add(1);
-            }
-            continue;
-        };
 
         stats.matched_trips = stats.matched_trips.saturating_add(1);
         let n_stops = tt.stop_times_of_trip(tidx).len();
@@ -602,19 +609,25 @@ fn find_stop_pos_on_trip(
 
 fn recompute_trip_state(events: &[StopEventRt], track_overrides: &[(u32, String)]) -> RealtimeState {
     let mut saw_any = false;
-    let mut all_skipped = true;
+    let mut saw_non_skipped = false;
+    let mut all_skipped = !events.is_empty();
     let mut max_delay: Option<i32> = None;
     let mut min_early: Option<i32> = None;
     let mut saw_track_change = !track_overrides.is_empty();
 
     for ev in events {
         match ev.state {
-            RealtimeState::NoData => continue,
+            RealtimeState::NoData => {
+                // Unknown stops in a partial sequence must NOT let a single
+                // skipped stop escalate `trip_rt.state` to Skipped/Cancelled.
+                all_skipped = false;
+            }
             RealtimeState::Skipped | RealtimeState::Cancelled => {
                 saw_any = true;
             }
             RealtimeState::Delayed(d) => {
                 saw_any = true;
+                saw_non_skipped = true;
                 all_skipped = false;
                 max_delay = Some(max_delay.map_or(d, |cur| cur.max(d)));
                 if ev.track_changed {
@@ -623,6 +636,7 @@ fn recompute_trip_state(events: &[StopEventRt], track_overrides: &[(u32, String)
             }
             RealtimeState::Early(d) => {
                 saw_any = true;
+                saw_non_skipped = true;
                 all_skipped = false;
                 min_early = Some(min_early.map_or(d, |cur| cur.min(d)));
                 if ev.track_changed {
@@ -631,11 +645,13 @@ fn recompute_trip_state(events: &[StopEventRt], track_overrides: &[(u32, String)
             }
             RealtimeState::TrackChanged => {
                 saw_any = true;
+                saw_non_skipped = true;
                 all_skipped = false;
                 saw_track_change = true;
             }
             RealtimeState::Scheduled | RealtimeState::Added | RealtimeState::Duplicated => {
                 saw_any = true;
+                saw_non_skipped = true;
                 all_skipped = false;
                 if ev.track_changed {
                     saw_track_change = true;
@@ -656,8 +672,12 @@ fn recompute_trip_state(events: &[StopEventRt], track_overrides: &[(u32, String)
         RealtimeState::Early(e)
     } else if saw_track_change {
         RealtimeState::TrackChanged
-    } else {
+    } else if saw_non_skipped {
         RealtimeState::Scheduled
+    } else {
+        // Partial sequence with skipped stop(s) and NoData elsewhere: keep
+        // trip-level state non-unavailable so untouched stops remain routable.
+        RealtimeState::NoData
     }
 }
 
@@ -1415,12 +1435,15 @@ mod tests {
         assert_eq!(tr.stop_events[3].state, RealtimeState::Early(-60));
 
         // 3. IC 2169: IsCompleteStopSequence=false -> call 1 Skipped, call 0 untouched (NoData),
-        //    and trip MUST NOT be escalated to Cancelled!
+        //    and trip MUST NOT be escalated to Cancelled or Skipped (so call 0 stays routable)!
         let t_ic2169 = tt.trip_idx(&TripId::new("T_IC2169").unwrap(), d22).unwrap();
         let tr = res.overlay.trips.get(&t_ic2169).unwrap();
         assert_eq!(tr.stop_events[0].state, RealtimeState::NoData);
         assert_eq!(tr.stop_events[1].state, RealtimeState::Skipped);
-        assert_ne!(tr.state, RealtimeState::Cancelled);
+        assert_eq!(tr.state, RealtimeState::NoData);
+        assert!(!tr.state.is_unavailable());
+        assert!(!tr.event_at(0).is_unavailable());
+        assert!(tr.event_at(1).is_unavailable());
 
         // 4. ICE 872: single-sided noAlighting/noBoarding NOT Skipped!
         //    Hamburg Hbf static "5" vs live "6D-F" -> track_changed = true!
@@ -1708,5 +1731,181 @@ mod tests {
     #[test]
     fn malformed_xml_returns_error_without_panicking() {
         assert!(siri_et_canonical_sha256(b"<Siri><ServiceDelivery><unclosed").is_err());
+    }
+
+    #[test]
+    fn earlier_ambiguous_call_is_revisited_after_later_call_matches_trip() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "00".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let ulm = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08421:1008").unwrap(),
+                name: "Ulm Hbf".into(),
+                lat: 48.3994,
+                lon: 9.9822,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("1".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let stuttgart = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08111:6115").unwrap(),
+                name: "Stuttgart Hbf".into(),
+                lat: 48.7840,
+                lon: 9.1816,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("9".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("R_ICE500").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: None,
+                short_name: "ICE 500".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let d22 = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        // Both trips share the exact same Ulm departure (ambiguous tie at call 0),
+        // while Stuttgart arrival differs so call 1 matches T_ICE500_A unambiguously.
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("T_ICE500_A").unwrap(),
+            service_date: d22,
+            short_name: "ICE 500".into(),
+            headsign: "Stuttgart".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    ulm,
+                    StopTime {
+                        arr: iso("2026-12-22T20:00:00+00:00"),
+                        dep: iso("2026-12-22T20:00:00+00:00"),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    stuttgart,
+                    StopTime {
+                        arr: iso("2026-12-22T20:45:00+00:00"),
+                        dep: iso("2026-12-22T20:45:00+00:00"),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("T_ICE500_B").unwrap(),
+            service_date: d22,
+            short_name: "ICE 500".into(),
+            headsign: "Stuttgart".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    ulm,
+                    StopTime {
+                        arr: iso("2026-12-22T20:00:00+00:00"),
+                        dep: iso("2026-12-22T20:00:00+00:00"),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    stuttgart,
+                    StopTime {
+                        arr: iso("2026-12-22T21:15:00+00:00"),
+                        dep: iso("2026-12-22T21:15:00+00:00"),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let cw = StationCrosswalk::empty();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut hc = HealthCounters::with_defaults();
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Siri><ServiceDelivery>
+  <ResponseTimestamp>2026-12-22T19:50:00+00:00</ResponseTimestamp>
+  <EstimatedVehicleJourney>
+    <FramedVehicleJourneyRef><DataFrameRef>2026-12-22T20:00:00+00:00</DataFrameRef><DatedVehicleJourneyRef>j-tie</DatedVehicleJourneyRef></FramedVehicleJourneyRef>
+    <ProductCategoryRef>ICE</ProductCategoryRef>
+    <LineRef>500</LineRef>
+    <EstimatedCalls>
+      <EstimatedCall>
+        <StopPointRef>de:08421:1008_G</StopPointRef>
+        <VisitNumber>1</VisitNumber>
+        <AimedDepartureTime>2026-12-22T20:00:00+00:00</AimedDepartureTime>
+        <ExpectedDepartureTime>2026-12-22T20:05:00+00:00</ExpectedDepartureTime>
+      </EstimatedCall>
+      <EstimatedCall>
+        <StopPointRef>de:08111:6115_G</StopPointRef>
+        <VisitNumber>2</VisitNumber>
+        <AimedArrivalTime>2026-12-22T20:45:00+00:00</AimedArrivalTime>
+        <ExpectedArrivalTime>2026-12-22T20:52:00+00:00</ExpectedArrivalTime>
+      </EstimatedCall>
+    </EstimatedCalls>
+    <IsCompleteStopSequence>false</IsCompleteStopSequence>
+  </EstimatedVehicleJourney>
+</ServiceDelivery></Siri>"#;
+
+        let res = decode_siri_et_into_overlay(
+            xml.as_bytes(),
+            FeedId::new("has_a_name_siri").unwrap(),
+            EpochSec::new(1_766_433_000),
+            &tt,
+            &cw,
+            &resolver,
+            &matcher,
+            &mut hc,
+            1,
+        )
+        .unwrap()
+        .into_inner();
+
+        let t_a = tt.trip_idx(&TripId::new("T_ICE500_A").unwrap(), d22).unwrap();
+        let tr = res.overlay.trips.get(&t_a).unwrap();
+        assert_eq!(tr.stop_events[0].dep_delay_sec, Some(300));
+        assert_eq!(tr.stop_events[1].arr_delay_sec, Some(420));
+        assert_eq!(res.stats.matched_calls, 2);
+        assert_eq!(res.stats.unmatched_calls, 0);
     }
 }
