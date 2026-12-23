@@ -2520,10 +2520,35 @@ impl ForecastRetention {
         self.entries.len()
     }
 
+    #[cfg(test)]
     fn merge_into(&mut self, source: &mut InMemoryForecastSource, now: EpochSec) {
+        self.merge_into_inner(source, now, None);
+    }
+
+    /// Like [`Self::merge_into`], but also re-anchors retained far-tier forecasts
+    /// against the latest `overlay` so trips acquiring a live delay (`>= 10m`)
+    /// between 15-minute far-tier passes never serve a stale unanchored prior
+    /// (`6.98m`, `pmf0=0.45`). Never mutates the retained cache itself, so a
+    /// cleared delay reverts cleanly until the next far-tier inference pass.
+    fn merge_into_with_rt(
+        &mut self,
+        source: &mut InMemoryForecastSource,
+        now: EpochSec,
+        tt: &Timetable,
+        overlay: &RtOverlay,
+    ) -> usize {
+        self.merge_into_inner(source, now, Some((tt, overlay)))
+    }
+
+    fn merge_into_inner(
+        &mut self,
+        source: &mut InMemoryForecastSource,
+        now: EpochSec,
+        rt_ctx: Option<(&Timetable, &RtOverlay)>,
+    ) -> usize {
         let cutoff = now.get().saturating_sub(FORECAST_HISTORY_TTL_SEC);
         self.entries.retain(|_, (ts, _)| ts.get() >= cutoff);
-        let fresh_keys: std::collections::HashSet<(JourneyUidV2, u32)> = source
+        let fresh_keys: HashSet<(JourneyUidV2, u32)> = source
             .iter_entries()
             .map(|(u, s, _)| (u.clone(), s))
             .collect();
@@ -2550,12 +2575,123 @@ impl ForecastRetention {
                 self.entries.remove(&(u, s));
             }
         }
+        let live_anchors = rt_ctx
+            .map(|(tt, overlay)| {
+                collect_retained_live_anchors(tt, overlay, &self.entries, &fresh_keys)
+            })
+            .unwrap_or_default();
+        let mut reanchored = 0usize;
         for ((u, s), (_, fc)) in &self.entries {
-            if !fresh_keys.contains(&(u.clone(), *s)) {
-                source.insert(u.clone(), *s, fc.clone());
+            let key = (u.clone(), *s);
+            if fresh_keys.contains(&key) {
+                continue;
+            }
+            if let Some(&(d_obs, run_min)) = live_anchors.get(&key) {
+                let raw = RecalibratedForecast {
+                    expected: fc.expected_delay_min,
+                    p50: fc.p50_delay_min,
+                    p80: fc.p80_delay_min,
+                    p90: fc.p90_delay_min,
+                    p95: fc.p95_delay_min,
+                    cvar90: fc.cvar90_delay_min,
+                    p_cancel: fc.p_cancel,
+                    pmf15: fc.pmf15,
+                    p_gt5: fc.p_gt5,
+                    p_gt15: fc.p_gt15,
+                };
+                let anchored = apply_live_delay_anchor_guard(raw, Some(d_obs), run_min, false);
+                if anchored != raw {
+                    reanchored = reanchored.saturating_add(1);
+                    source.insert(
+                        u.clone(),
+                        *s,
+                        StopEventForecast::from_factor_vec_with_stats(
+                            anchored.p_cancel,
+                            anchored.p_gt5,
+                            anchored.p_gt15,
+                            anchored.expected,
+                            anchored.p50,
+                            anchored.p80,
+                            anchored.p90,
+                            anchored.p95,
+                            anchored.cvar90,
+                            anchored.pmf15,
+                            fc.moln,
+                            fc.factor_vec,
+                        ),
+                    );
+                    continue;
+                }
+            }
+            source.insert(u.clone(), *s, fc.clone());
+        }
+        reanchored
+    }
+}
+
+/// Collects `(live_delay_min, anchor_run_min)` for retained far-tier stops whose
+/// trips currently carry a live delay `>= LIVE_ANCHOR_MIN_DELAY_MIN` in `overlay`.
+fn collect_retained_live_anchors(
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    retained: &HashMap<(JourneyUidV2, u32), (EpochSec, StopEventForecast)>,
+    fresh_keys: &HashSet<(JourneyUidV2, u32)>,
+) -> HashMap<(JourneyUidV2, u32), (f64, f64)> {
+    let mut out = HashMap::new();
+    let min_delay_sec = (LIVE_ANCHOR_MIN_DELAY_MIN * 60.0) as i32;
+    for (&tidx, tr) in &overlay.trips {
+        if tr.state.is_unavailable() {
+            continue;
+        }
+        let has_large_delay = tr.trip_delay_sec.is_some_and(|d| d >= min_delay_sec)
+            || tr.stop_events.iter().any(|ev| {
+                !ev.is_unavailable()
+                    && ev.state != RealtimeState::NoData
+                    && ev
+                        .arr_delay_sec
+                        .or(ev.dep_delay_sec)
+                        .is_some_and(|d| d >= min_delay_sec)
+            });
+        if !has_large_delay {
+            continue;
+        }
+        let stop_times = tt.stop_times_of_trip(tidx);
+        let Some(first_dep_sec) = stop_times.first().map(|s| s.dep.get()) else {
+            continue;
+        };
+        let Some(juid) = compute_trip_juid(tt, tidx) else {
+            continue;
+        };
+        let mut last_ris_delay: Option<f64> = None;
+        let mut last_ris_pos: Option<usize> = None;
+        for (pos, st) in stop_times.iter().enumerate() {
+            if overlay.stop_event(tidx, pos).is_unavailable() {
+                continue;
+            }
+            let direct_d = overlay
+                .arr_delay_sec(tidx, pos)
+                .or_else(|| overlay.dep_delay_sec(tidx, pos))
+                .map(|d| f64::from(d) / 60.0);
+            let d_obs = direct_d.or(last_ris_delay);
+            if let Some(d) = d_obs
+                && d >= LIVE_ANCHOR_MIN_DELAY_MIN
+            {
+                let key = (juid.clone(), st.seq);
+                if retained.contains_key(&key) && !fresh_keys.contains(&key) {
+                    let run_min = match last_ris_pos.and_then(|p| stop_times.get(p)) {
+                        Some(p_st) => ((st.arr.get() - p_st.dep.get()).max(0) as f64) / 60.0,
+                        None => ((st.arr.get() - first_dep_sec).max(0) as f64) / 60.0,
+                    };
+                    out.insert(key, (d, run_min));
+                }
+            }
+            if let Some(d) = direct_d {
+                last_ris_delay = Some(d);
+                last_ris_pos = Some(pos);
             }
         }
     }
+    out
 }
 
 /// Selects the RT overlay visible to ML inference, `rt_history`, WAL settlement,
@@ -2607,6 +2743,7 @@ fn run_inference_worker(
     let mut last_infer_champ_ml_trips: usize = 0;
     let mut last_infer_chall: Option<(EpochSec, u64, Option<String>)> = None;
     let mut last_far_infer: Option<(EpochSec, u64, Option<String>)> = None;
+    let mut last_far_infer_ml_trips: usize = 0;
 
     // Replay retained WAL segments on startup so online calibration survives restarts.
     if params.enable_recalibrator {
@@ -2765,7 +2902,12 @@ fn run_inference_worker(
                         active_recal,
                     ) {
                         Ok(Some((mut source, stats, candidates))) => {
-                            forecast_retention.merge_into(&mut source, now);
+                            let far_reanchored = forecast_retention.merge_into_with_rt(
+                                &mut source,
+                                now,
+                                &world_snap.timetable,
+                                &ml_overlay,
+                            );
                             let gen_id = state.world.next_forecast_generation();
                             state.world.publish_forecast(ForecastSnapshot::new(
                                 gen_id,
@@ -2800,6 +2942,7 @@ fn run_inference_worker(
                                 owner_unk_ratio = stats.owner_unk_ratio,
                                 ml_trips = ml_trip_count,
                                 cold_start_rt_jump = champ_rt_jump,
+                                far_reanchored,
                                 scored_n = score_summary.n,
                                 mae_min = score_summary.mae_min,
                                 brier_gt15 = score_summary.brier_gt15,
@@ -2831,11 +2974,14 @@ fn run_inference_worker(
                 if params.far_enabled()
                     && let Some(ref c) = champ
                 {
+                    let far_rt_jump = last_far_infer.is_some()
+                        && should_refresh_for_cold_start_rt(last_far_infer_ml_trips, ml_trip_count);
                     let far_due = match &last_far_infer {
                         None => true,
                         Some((prev_ts, prev_epoch, prev_sha)) => {
                             *prev_epoch != tt_epoch
                                 || *prev_sha != champ_sha
+                                || far_rt_jump
                                 || now.get().saturating_sub(prev_ts.get())
                                     >= i64::try_from(params.far_interval_secs).unwrap_or(i64::MAX)
                         }
@@ -2856,6 +3002,7 @@ fn run_inference_worker(
                             Ok(Some((far_source, stats, _))) => {
                                 let absorbed = forecast_retention.absorb(&far_source, now);
                                 last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
+                                last_far_infer_ml_trips = ml_trip_count;
                                 tracing::info!(
                                     role = "champion",
                                     tier = "far",
@@ -2863,6 +3010,8 @@ fn run_inference_worker(
                                     n_trips = stats.n_trips,
                                     n_batches = stats.n_batches,
                                     elapsed_ms = stats.elapsed_ms,
+                                    ml_trips = ml_trip_count,
+                                    cold_start_rt_jump = far_rt_jump,
                                     absorbed,
                                     retained = forecast_retention.len(),
                                     "far-tier forecasts retained"
@@ -2870,6 +3019,7 @@ fn run_inference_worker(
                             }
                             Ok(None) => {
                                 last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
+                                last_far_infer_ml_trips = ml_trip_count;
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -2880,6 +3030,7 @@ fn run_inference_worker(
                                 );
                                 // Back off one interval instead of retrying every cycle.
                                 last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
+                                last_far_infer_ml_trips = ml_trip_count;
                             }
                         }
                     }
@@ -9614,5 +9765,214 @@ mod tests {
 
         // Tiny test overlays (< 100 trips) never trigger spurious re-runs.
         assert!(!should_refresh_for_cold_start_rt(1, 2));
+    }
+
+    #[test]
+    fn retained_far_tier_forecast_reanchors_on_new_live_delay_without_mutating_cache() {
+        let now = 1_798_062_466i64;
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ef".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop = |id: &str, name: &str, lat: f64, lon: f64| RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.into(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        };
+        let s0 = b
+            .add_stop(mk_stop("de:05112:1", "Duisburg Hbf", 51.429, 6.775))
+            .unwrap();
+        let s1 = b
+            .add_stop(mk_stop("de:05113:1", "Essen Hbf", 51.451, 7.014))
+            .unwrap();
+        let s2 = b
+            .add_stop(mk_stop("de:05515:1", "Münster(Westf)Hbf", 51.956, 7.636))
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ICE33").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB Fernverkehr".into()),
+                operator_uid: None,
+                short_name: "ICE 33".into(),
+                long_name: "ICE 33".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        // Mirrors ICE 33 (7p6m) on 2026-12-24: Duisburg -> Essen (0m) -> Münster (+23m, 49m run).
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("7p6m_2026_12_24").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "ICE 33".into(),
+            headsign: "Hamburg".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s0,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 10 * 3600),
+                        dep: SchedEpoch::from_utc(now + 10 * 3600 + 60),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 10 * 3600 + 13 * 60),
+                        dep: SchedEpoch::from_utc(now + 10 * 3600 + 15 * 60),
+                        seq: 3,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(now + 10 * 3600 + 64 * 60), // 49m after Essen dep
+                        dep: SchedEpoch::from_utc(now + 10 * 3600 + 67 * 60),
+                        seq: 6,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let tidx = TripIdx(0);
+        let juid = compute_trip_juid(&tt, tidx).unwrap();
+
+        let (gt5, gt15) = tail_probs_from_pmf15(&FV_UNANCHORED_PMF15);
+        let unanchored_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.02,
+            gt5,
+            gt15,
+            pmf15_mean(&FV_UNANCHORED_PMF15),
+            pmf15_quantile(&FV_UNANCHORED_PMF15, 0.50),
+            pmf15_quantile(&FV_UNANCHORED_PMF15, 0.80),
+            pmf15_quantile(&FV_UNANCHORED_PMF15, 0.90),
+            pmf15_quantile(&FV_UNANCHORED_PMF15, 0.95),
+            pmf15_cvar90(&FV_UNANCHORED_PMF15),
+            FV_UNANCHORED_PMF15,
+            None,
+            FactorVec([0.0; FactorVec::DIM]),
+        );
+        let mut far_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(now)),
+            bundle_sha256: None,
+            copula_nu: rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+        });
+        far_src.insert(juid.clone(), 2, unanchored_fc.clone());
+        far_src.insert(juid.clone(), 3, unanchored_fc.clone());
+        far_src.insert(juid.clone(), 6, unanchored_fc.clone());
+
+        let mut retention = ForecastRetention::default();
+        assert_eq!(retention.absorb(&far_src, EpochSec::new(now)), 3);
+
+        // Live overlay later receives +23m delay at Münster (seq 6) while Duisburg/Essen are on time.
+        let mut overlay = RtOverlay::empty();
+        overlay.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(23 * 60),
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: Some(0),
+                        dep_delay_sec: Some(0),
+                        state: RealtimeState::Scheduled,
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: Some(-60),
+                        dep_delay_sec: Some(0),
+                        state: RealtimeState::Scheduled,
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: Some(23 * 60),
+                        dep_delay_sec: Some(23 * 60),
+                        state: RealtimeState::Delayed(23 * 60),
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                ],
+                update_ts: Some(EpochSec::new(now + 60)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut near_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(now + 60)),
+            bundle_sha256: None,
+            copula_nu: rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let n_reanchored =
+            retention.merge_into_with_rt(&mut near_src, EpochSec::new(now + 60), &tt, &overlay);
+        assert_eq!(n_reanchored, 1);
+
+        let by_seq: HashMap<u32, StopEventForecast> = near_src
+            .iter_entries()
+            .filter(|(u, _, _)| *u == &juid)
+            .map(|(_, s, fc)| (s, fc.clone()))
+            .collect();
+        // Duisburg (seq 2, 0m) untouched at FV prior 6.98m.
+        assert!((by_seq[&2].expected_delay_min - unanchored_fc.expected_delay_min).abs() < 1e-6);
+        assert_eq!(by_seq[&2].pmf15[0], 0.45);
+        // Münster (seq 6, +23m after 49m run -> floor = 23 - 9.8 = 13.2m) anchored cleanly!
+        let m_fc = &by_seq[&6];
+        assert_eq!(m_fc.pmf15[0], 0.0);
+        let sum: f64 = m_fc.pmf15.iter().map(|&v| f64::from(v)).sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        assert!(m_fc.expected_delay_min >= 13.2);
+        assert!(m_fc.p50_delay_min <= m_fc.p80_delay_min);
+        assert!(m_fc.p80_delay_min <= m_fc.p90_delay_min);
+        assert!(m_fc.p90_delay_min <= m_fc.p95_delay_min);
+        assert!(m_fc.p95_delay_min <= m_fc.cvar90_delay_min);
+
+        // If the delay later clears, the retained cache was NOT mutated so the original prior returns.
+        let mut cleared_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(now + 120)),
+            bundle_sha256: None,
+            copula_nu: rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let n_cleared = retention.merge_into_with_rt(
+            &mut cleared_src,
+            EpochSec::new(now + 120),
+            &tt,
+            &RtOverlay::empty(),
+        );
+        assert_eq!(n_cleared, 0);
+        let reverted = cleared_src
+            .iter_entries()
+            .find(|(u, s, _)| *u == &juid && *s == 6)
+            .unwrap()
+            .2;
+        assert!((reverted.expected_delay_min - unanchored_fc.expected_delay_min).abs() < 1e-6);
     }
 }
