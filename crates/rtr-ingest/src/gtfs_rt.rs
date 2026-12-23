@@ -395,20 +395,33 @@ fn decode_gtfs_rt_inner(
                 continue;
             }
 
-            let arr_delay = stu.arrival.as_ref().and_then(|ev| {
-                ev.delay.or_else(|| {
-                    ev.time
-                        .and_then(|t| t.checked_sub(sched.arr.get()))
-                        .and_then(|d| i32::try_from(d).ok())
+            // Filter implausible negative GTFS-RT deltas (< -15 min) that
+            // indicate mismatched trip/date timestamps and would otherwise
+            // allow time-travel connections in RAPTOR.
+            const MAX_PLAUSIBLE_EARLY_SEC: i32 = -900;
+            let sanitize_delay = |d: i32| (d >= MAX_PLAUSIBLE_EARLY_SEC).then_some(d);
+            let arr_delay = stu
+                .arrival
+                .as_ref()
+                .and_then(|ev| {
+                    ev.delay.or_else(|| {
+                        ev.time
+                            .and_then(|t| t.checked_sub(sched.arr.get()))
+                            .and_then(|d| i32::try_from(d).ok())
+                    })
                 })
-            });
-            let dep_delay = stu.departure.as_ref().and_then(|ev| {
-                ev.delay.or_else(|| {
-                    ev.time
-                        .and_then(|t| t.checked_sub(sched.dep.get()))
-                        .and_then(|d| i32::try_from(d).ok())
+                .and_then(sanitize_delay);
+            let dep_delay = stu
+                .departure
+                .as_ref()
+                .and_then(|ev| {
+                    ev.delay.or_else(|| {
+                        ev.time
+                            .and_then(|t| t.checked_sub(sched.dep.get()))
+                            .and_then(|d| i32::try_from(d).ok())
+                    })
                 })
-            });
+                .and_then(sanitize_delay);
             let uncertainty_sec = stu
                 .departure
                 .as_ref()
@@ -907,5 +920,76 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn implausible_negative_rt_delays_below_minus_15m_are_filtered() {
+        let (tt, date, t1, _t2) = mini_tt(false);
+        let fid = FeedId::new("fv_free").unwrap();
+        let mut hc = HealthCounters::new(180);
+        let msg = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(2_020),
+            },
+            entity: vec![FeedEntity {
+                id: "e1".into(),
+                is_deleted: None,
+                trip_update: Some(TripUpdate {
+                    trip: TripDescriptor {
+                        trip_id: Some(t1.to_string()),
+                        route_id: None,
+                        start_time: None,
+                        start_date: Some(date.format("%Y%m%d").to_string()),
+                        schedule_relationship: None,
+                    },
+                    stop_time_update: vec![
+                        StopTimeUpdate {
+                            stop_sequence: Some(1),
+                            stop_id: None,
+                            arrival: Some(StopTimeEvent {
+                                delay: Some(-3420),
+                                time: None,
+                                uncertainty: None,
+                            }),
+                            departure: Some(StopTimeEvent {
+                                delay: Some(-3420),
+                                time: None,
+                                uncertainty: None,
+                            }),
+                            schedule_relationship: None,
+                        },
+                        StopTimeUpdate {
+                            stop_sequence: Some(2),
+                            stop_id: None,
+                            arrival: Some(StopTimeEvent {
+                                delay: Some(-300),
+                                time: None,
+                                uncertainty: None,
+                            }),
+                            departure: None,
+                            schedule_relationship: None,
+                        },
+                    ],
+                    timestamp: Some(2_020),
+                    delay: None,
+                }),
+            }],
+        };
+        let ov = decode_gtfs_rt_into_overlay(
+            &msg.encode_to_vec(),
+            fid,
+            EpochSec::new(2_020),
+            &tt,
+            &mut hc,
+            1,
+        )
+        .unwrap();
+        let tidx = tt.trip_idx(&t1, date).unwrap();
+        // -3420s (-57m) dropped as implausible; -300s (-5m) preserved.
+        assert_eq!(ov.arr_delay_sec(tidx, 0), None);
+        assert_eq!(ov.dep_delay_sec(tidx, 0), None);
+        assert_eq!(ov.arr_delay_sec(tidx, 1), Some(-300));
     }
 }

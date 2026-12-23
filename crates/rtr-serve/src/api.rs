@@ -24,7 +24,7 @@ use rtr_core::{
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_routing::{
     CompiledHubTransfers, ForecastAvailability, ForecastSource, ResilientItinerary, RouteResponse,
-    TimetableRtView, route_query_in_pool,
+    TimetableRtView, compute_backward_corridor_bound, route_query_in_pool_with_corridor,
 };
 use rtr_timetable::station_search::{StationSuggestion, search_hubs};
 use rtr_timetable::{RtOverlay, Timetable, TripIdx};
@@ -523,6 +523,8 @@ fn compute_trip_juid(tt: &Timetable, trip_idx: TripIdx) -> Option<JourneyUidV2> 
 
 fn find_trip(
     tt: &Timetable,
+    trip_juids: &[Option<JourneyUidV2>],
+    trips_by_juid: &HashMap<JourneyUidV2, Vec<TripIdx>>,
     trip_id_raw: Option<&str>,
     juid_raw: Option<&str>,
     date: Option<NaiveDate>,
@@ -545,29 +547,29 @@ fn find_trip(
             None => tt.trip_instances(&tid).first().copied(),
         };
         if let Some(tidx) = found {
-            let juid = compute_trip_juid(tt, tidx);
+            let juid = trip_juids
+                .get(tidx.idx())
+                .cloned()
+                .flatten()
+                .or_else(|| compute_trip_juid(tt, tidx));
             return Some((tidx, juid));
         }
     }
     let wanted_juid = juid_raw
         .or_else(|| trip_id_raw.filter(|s| s.starts_with("jv2_")))
         .and_then(|s| JourneyUidV2::parse(s).ok());
-    if let Some(ref target) = wanted_juid {
-        for i in 0..tt.n_trips() {
-            let Ok(idx_u32) = u32::try_from(i) else {
-                break;
-            };
-            let tidx = TripIdx(idx_u32);
-            if let Some(d) = date
-                && tt.trip(tidx).is_some_and(|t| t.service_date != d)
-            {
-                continue;
-            }
-            if let Some(uid) = compute_trip_juid(tt, tidx)
-                && &uid == target
-            {
-                return Some((tidx, Some(uid)));
-            }
+    if let Some(ref target) = wanted_juid
+        && let Some(matches) = trips_by_juid.get(target)
+    {
+        let picked = match date {
+            Some(d) => matches
+                .iter()
+                .copied()
+                .find(|&tidx| tt.trip(tidx).is_some_and(|t| t.service_date == d)),
+            None => matches.first().copied(),
+        };
+        if let Some(tidx) = picked {
+            return Some((tidx, Some(target.clone())));
         }
     }
     None
@@ -613,7 +615,15 @@ pub async fn trip(
     };
     let snapshot = snapshot_or_err(&state)?;
     let tt = &snapshot.timetable;
-    let (trip_idx, juid) = find_trip(tt, trip_id_raw, juid_raw, parsed_date).ok_or_else(|| {
+    let (trip_idx, juid) = find_trip(
+        tt,
+        &snapshot.trip_juids,
+        &snapshot.trips_by_juid,
+        trip_id_raw,
+        juid_raw,
+        parsed_date,
+    )
+    .ok_or_else(|| {
         ApiError::NotFound(format!(
             "unknown trip {:?}",
             trip_id_raw.or(juid_raw).unwrap_or("")
@@ -1978,14 +1988,35 @@ async fn execute_route(
     let route = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let view = TimetableRtView::new(&job_snapshot.timetable, &job_snapshot.overlay)
-            .with_hub_transfers(job_snapshot.hub_transfers.as_deref());
-        route_query_in_pool(
+            .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
+            .with_trip_juids(Some(&job_snapshot.trip_juids));
+        let dest_key = job_req.destination.canonical_key();
+        let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
+            if let Some(cached) = job_snapshot.corridor_cache.get(&dest_key, job_req.mode) {
+                Some(cached)
+            } else {
+                let built = Arc::new(compute_backward_corridor_bound(
+                    &view,
+                    &job_req.destination,
+                    job_req.mode,
+                    job_state.routing_config.raptor.corridor_config,
+                ));
+                job_snapshot
+                    .corridor_cache
+                    .insert(dest_key, job_req.mode, Arc::clone(&built));
+                Some(built)
+            }
+        } else {
+            None
+        };
+        route_query_in_pool_with_corridor(
             &job_state.pool,
             &view,
             &*job_snapshot.forecast,
             &job_req,
             now,
             &job_state.routing_config,
+            corridor.as_deref(),
         )
     })
     .await
@@ -2068,7 +2099,7 @@ async fn execute_route(
                 .min_by(f64::total_cmp)
         });
     let target_duration_bound_min = fastest_expected_duration_min.map(|d| d + 20.0);
-    let itineraries = build_itinerary_views(
+    let mut itineraries = build_itinerary_views(
         &snapshot.timetable,
         &snapshot.overlay,
         &*snapshot.forecast,
@@ -2078,6 +2109,50 @@ async fn execute_route(
         day_anchor,
         fastest_expected_duration_min,
     );
+    // Keep public /api/route payloads fast and focused: drop extreme detours
+    // (> 2.5x fastest + 45 min) and cap to MAX_API_ITINERARIES (40) while always
+    // retaining every `best_*` winner.
+    const MAX_API_ITINERARIES: usize = 40;
+    if req.include_alternatives && itineraries.len() > MAX_API_ITINERARIES {
+        let min_dur = itineraries
+            .iter()
+            .filter(|i| !i.is_canceled)
+            .map(|i| i.scheduled_duration_min)
+            .min_by(f64::total_cmp)
+            .unwrap_or(0.0);
+        let max_detour = min_dur * 2.5 + 45.0;
+        let is_winner = |id: &str| {
+            route.best_tradeoff_id.as_deref() == Some(id)
+                || route.best_reliable_id.as_deref() == Some(id)
+                || route.best_mean_id.as_deref() == Some(id)
+                || route.best_cvar90_id.as_deref() == Some(id)
+                || route.best_p90_id.as_deref() == Some(id)
+        };
+        let mut kept: Vec<ItineraryApiView> = itineraries
+            .into_iter()
+            .filter(|i| is_winner(&i.id) || i.scheduled_duration_min <= max_detour)
+            .collect();
+        kept.sort_by(|a, b| {
+            let aw = is_winner(&a.id);
+            let bw = is_winner(&b.id);
+            bw.cmp(&aw)
+                .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
+                .then_with(|| a.transfers.cmp(&b.transfers))
+                .then_with(|| {
+                    a.scheduled_duration_min
+                        .total_cmp(&b.scheduled_duration_min)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        kept.truncate(MAX_API_ITINERARIES);
+        kept.sort_by(|a, b| {
+            a.scheduled_dep_min
+                .cmp(&b.scheduled_dep_min)
+                .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        itineraries = kept;
+    }
     let miss_penalty_min = state
         .routing_config
         .miss_penalty_min

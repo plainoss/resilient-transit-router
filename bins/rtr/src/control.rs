@@ -28,14 +28,14 @@ use rtr_ml::rtr_core::{
 };
 use rtr_ml::{
     CalibRecord, CancelCalibRecord, CancelCalibrator, CausalRecalibrator,
-    DEFAULT_MIN_RECALIB_SAMPLES, HURDLE_DELTA_F64, HourlyWal, LatestWinsTrigger,
-    MAX_RETENTION_HOURS, MIN_RETENTION_HOURS, ModelSpec, RECALIB_TAU_EFF, RtrmEngine, RtrmInputs,
-    RtrmOutputs, apply_cancel_prob, load_rtrm_v2, moln_cdf_f64, moln_mean_f64, moln_quantile_f64,
+    DEFAULT_MIN_RECALIB_SAMPLES, HourlyWal, LatestWinsTrigger, MAX_RETENTION_HOURS,
+    MIN_RETENTION_HOURS, ModelSpec, RECALIB_TAU_EFF, RtrmEngine, RtrmInputs, RtrmOutputs,
+    apply_cancel_prob, load_rtrm_v2, moln_cdf_f64, moln_mean_f64, moln_quantile_f64,
     parse_verifying_key,
 };
 use rtr_serve::rtr_routing::{
     DELAY_BIN_BOUNDS_MIN, ForecastAvailability, ForecastSnapshotMeta, HolidayCalendar,
-    InMemoryForecastSource, MolnParams, NUM_DELAY_BINS, StopEventForecast,
+    InMemoryForecastSource, NUM_DELAY_BINS, StopEventForecast,
 };
 use rtr_serve::rtr_timetable::{
     ClusterIdx, LineIdx, RouteIdx, RtOverlay, Timetable, TripIdx, haversine_m,
@@ -4953,23 +4953,12 @@ fn infer_snapshot_with_context(
                 *dst = src;
             }
 
-            let (mu_avg, sigma_avg, w_sum) = w_mix.iter().zip(mu.iter()).zip(sigma.iter()).fold(
-                (0.0f64, 0.0f64, 0.0f64),
-                |(ms, ss, ws), ((&w, &m), &s)| {
-                    let wf = f64::from(w).max(0.0);
-                    (ms + wf * f64::from(m), ss + wf * f64::from(s), ws + wf)
-                },
-            );
-            let moln = if w_sum > 0.0 && mu_avg.is_finite() && sigma_avg.is_finite() {
-                Some(MolnParams {
-                    p_zero: f64::from(w0).clamp(0.0, 1.0 - 1e-9),
-                    mu: mu_avg / w_sum,
-                    sigma: (sigma_avg / w_sum).max(1e-4),
-                    shift_min: HURDLE_DELTA_F64,
-                })
-            } else {
-                None
-            };
+            // Leave `moln: None` so `rtr-routing` MC samples directly from `pmf15`,
+            // which already integrates the exact multi-component `moln_cdf_f64`
+            // (with the `<= 0m` hurdle mapped to `0.0` rather than `HURDLE_DELTA_F64 = -15.0`).
+            // Passing `p_zero = w0` + `shift_min = -15.0` caused ~90% of on-time draws
+            // to teleport `-15.0` minutes early and grossly inflate tight transfer `catch_prob`.
+            let moln = None;
 
             source.insert(
                 meta.juid,

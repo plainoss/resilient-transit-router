@@ -659,7 +659,7 @@ impl<'a, F: ForecastSource> ForecastRiskCache<'a, F> {
         let juid = self
             .juid_by_trip
             .entry(trip)
-            .or_insert_with(|| view.trip_meta(trip).map(|m| m.journey_uid));
+            .or_insert_with(|| view.trip_juid(trip));
         let Some(uid) = juid.as_ref() else {
             return 0;
         };
@@ -2126,6 +2126,18 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
     req: &QueryRequest,
     config: &RaptorConfig,
 ) -> Result<Vec<CandidateItinerary>> {
+    discover_candidates_with_corridor(view, forecast, req, config, None)
+}
+
+/// Like [`discover_candidates`], reusing a precomputed [`BackwardCorridorBound`]
+/// when provided (e.g. from a generation-scoped LRU cache in `rtr-serve`).
+pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
+    view: &T,
+    forecast: &F,
+    req: &QueryRequest,
+    config: &RaptorConfig,
+    precomputed_corridor: Option<&BackwardCorridorBound>,
+) -> Result<Vec<CandidateItinerary>> {
     req.validate()?;
     let origin_access = view.cluster_access_stops(&req.origin);
     if origin_access.is_empty() {
@@ -2140,13 +2152,18 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
     let dest_access_map: HashMap<u32, u32> =
         dest_access.iter().map(|a| (a.stop, a.access_sec)).collect();
 
-    let corridor = if config.enable_corridor_pruning {
+    let owned_corridor = if config.enable_corridor_pruning && precomputed_corridor.is_none() {
         Some(compute_backward_corridor_bound(
             view,
             &req.destination,
             req.mode,
             config.corridor_config,
         ))
+    } else {
+        None
+    };
+    let corridor: Option<&BackwardCorridorBound> = if config.enable_corridor_pruning {
+        precomputed_corridor.or(owned_corridor.as_ref())
     } else {
         None
     };
@@ -2181,9 +2198,49 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
     // of thread scheduling.
     let mut r1_rt_scratch = acquire_scratch(view.n_stops(), req.max_transfers);
     let mut r1_st_scratch = acquire_scratch(view.n_stops(), req.max_transfers);
-    let r1_rt = {
+    use rayon::prelude::*;
+    let (r1_rt, r1_st) = if req.max_transfers > 0 {
+        rayon::join(
+            || {
+                let mut fc_cache = ForecastRiskCache::new(forecast);
+                run_round_1(
+                    view,
+                    &mut fc_cache,
+                    &mut r1_rt_scratch,
+                    &origin_access,
+                    &dest_access_map,
+                    &stop_clusters,
+                    origin_cluster,
+                    req.min_dep,
+                    req.max_dep,
+                    req.mode,
+                    true,
+                    config,
+                    corridor,
+                )
+            },
+            || {
+                let mut fc_cache = ForecastRiskCache::new(forecast);
+                run_round_1(
+                    view,
+                    &mut fc_cache,
+                    &mut r1_st_scratch,
+                    &origin_access,
+                    &dest_access_map,
+                    &stop_clusters,
+                    origin_cluster,
+                    req.min_dep,
+                    req.max_dep,
+                    req.mode,
+                    false,
+                    config,
+                    corridor,
+                )
+            },
+        )
+    } else {
         let mut fc_cache = ForecastRiskCache::new(forecast);
-        run_round_1(
+        let rt = run_round_1(
             view,
             &mut fc_cache,
             &mut r1_rt_scratch,
@@ -2196,12 +2253,9 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
             req.mode,
             true,
             config,
-            corridor.as_ref(),
-        )
-    };
-    let r1_st = {
-        let mut fc_cache = ForecastRiskCache::new(forecast);
-        run_round_1(
+            corridor,
+        );
+        let st = run_round_1(
             view,
             &mut fc_cache,
             &mut r1_st_scratch,
@@ -2214,8 +2268,9 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
             req.mode,
             false,
             config,
-            corridor.as_ref(),
-        )
+            corridor,
+        );
+        (rt, st)
     };
     let jobs: Vec<(bool, f64)> = scales
         .iter()
@@ -2223,7 +2278,6 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
         .chain(scales.iter().map(|&s| (false, s)))
         .collect();
 
-    use rayon::prelude::*;
     let pass_results: Vec<Vec<CandidateItinerary>> = if jobs.len() <= 1 || req.max_transfers == 0 {
         let mut fc_cache = ForecastRiskCache::new(forecast);
         let mut meta_cache: HashMap<u32, ViewTripMeta> = HashMap::new();
@@ -2249,7 +2303,7 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
                     scale,
                     use_rt,
                     config,
-                    corridor.as_ref(),
+                    corridor,
                     &mut meta_cache,
                 )
             })
@@ -2283,7 +2337,7 @@ pub fn discover_candidates<T: TimetableView, F: ForecastSource>(
                     scale,
                     use_rt,
                     config,
-                    corridor.as_ref(),
+                    corridor,
                     &mut meta_cache,
                 )
             })

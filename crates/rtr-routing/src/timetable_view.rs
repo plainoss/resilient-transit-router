@@ -170,6 +170,12 @@ pub trait TimetableView: Sync {
         self.trip_meta(trip).map(|m| m.is_long_distance)
     }
 
+    /// Lightweight `JourneyUidV2` lookup without building full `ViewTripMeta`.
+    #[inline]
+    fn trip_juid(&self, trip: u32) -> Option<JourneyUidV2> {
+        self.trip_meta(trip).map(|m| m.journey_uid)
+    }
+
     /// Lightweight check for `is_added_or_duplicated` without computing `JourneyUidV2`.
     #[inline]
     fn trip_is_added_or_duplicated(&self, trip: u32) -> bool {

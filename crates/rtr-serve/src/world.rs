@@ -11,14 +11,15 @@
 //! protected by a small seqlock (`swap_epoch`) so a request can never observe a
 //! *new* timetable paired with an *old* overlay (their `TripIdx` spaces differ).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use rtr_core::EpochSec;
+use rtr_core::{EpochSec, JourneyUidV2, TicketMode};
 use rtr_ingest::HealthCounters;
-use rtr_routing::CompiledHubTransfers;
-use rtr_timetable::{RtOverlay, Timetable};
+use rtr_routing::{BackwardCorridorBound, CompiledHubTransfers, TimetableRtView};
+use rtr_timetable::{RtOverlay, Timetable, TripIdx};
 use serde::Serialize;
 
 use crate::config::TransferTimesConfig;
@@ -128,14 +129,62 @@ pub enum SnapshotError {
     Busy,
 }
 
-/// Consistent clone of all three inner `Arc`s (plus compiled hub transfers
-/// and precomputed overlay counts) taken at request entry.
+/// Bounded LRU-like cache of `(dest_cluster, mode) -> Arc<BackwardCorridorBound>`
+/// scoped to one `(timetable, overlay)` generation. Automatically cleared on
+/// every `install_timetable` and `publish_overlay`.
+const CORRIDOR_CACHE_CAP: usize = 128;
+
+#[derive(Default)]
+pub struct CorridorCache {
+    entries: Mutex<Vec<(String, TicketMode, Arc<BackwardCorridorBound>)>>,
+}
+
+impl std::fmt::Debug for CorridorCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CorridorCache").finish_non_exhaustive()
+    }
+}
+
+impl CorridorCache {
+    pub fn get(&self, dest: &str, mode: TicketMode) -> Option<Arc<BackwardCorridorBound>> {
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let pos = guard.iter().position(|(d, m, _)| *m == mode && d == dest)?;
+        let item = guard.remove(pos);
+        let out = Arc::clone(&item.2);
+        guard.push(item);
+        Some(out)
+    }
+
+    pub fn insert(&self, dest: String, mode: TicketMode, bound: Arc<BackwardCorridorBound>) {
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(d, m, _)| *m == mode && d == &dest) {
+            guard.remove(pos);
+        } else if guard.len() >= CORRIDOR_CACHE_CAP {
+            guard.remove(0);
+        }
+        guard.push((dest, mode, bound));
+    }
+
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// Consistent clone of all three inner `Arc`s (plus compiled hub transfers,
+/// precomputed `JourneyUidV2` indices, and precomputed overlay counts) taken at
+/// request entry.
 #[derive(Debug, Clone)]
 pub struct WorldSnapshot {
     pub timetable: Arc<Timetable>,
     pub overlay: Arc<RtOverlay>,
     pub forecast: Arc<ForecastSnapshot>,
     pub hub_transfers: Option<Arc<CompiledHubTransfers>>,
+    pub trip_juids: Arc<Vec<Option<JourneyUidV2>>>,
+    pub trips_by_juid: Arc<HashMap<JourneyUidV2, Vec<TripIdx>>>,
+    pub corridor_cache: Arc<CorridorCache>,
     pub cancelled_trips: u64,
     pub generations: Generations,
 }
@@ -147,6 +196,9 @@ pub struct World {
     overlay_cancelled_trips: AtomicU64,
     forecast: Arc<ArcSwap<ForecastSnapshot>>,
     hub_transfers: ArcSwapOption<CompiledHubTransfers>,
+    trip_juids: ArcSwap<Vec<Option<JourneyUidV2>>>,
+    trips_by_juid: ArcSwap<HashMap<JourneyUidV2, Vec<TripIdx>>>,
+    corridor_cache: ArcSwap<CorridorCache>,
     health: ArcSwap<HealthCounters>,
     rt_freeze_threshold_sec: i64,
     swap_epoch: AtomicU64,
@@ -178,6 +230,9 @@ impl World {
             overlay_cancelled_trips: AtomicU64::new(0),
             forecast: Arc::new(ArcSwap::from_pointee(ForecastSnapshot::none(0, now))),
             hub_transfers: ArcSwapOption::from(None),
+            trip_juids: ArcSwap::from_pointee(Vec::new()),
+            trips_by_juid: ArcSwap::from_pointee(HashMap::new()),
+            corridor_cache: ArcSwap::from_pointee(CorridorCache::default()),
             health: ArcSwap::from_pointee(HealthCounters::new(rt_freeze_threshold_sec)),
             rt_freeze_threshold_sec,
             swap_epoch: AtomicU64::new(0),
@@ -483,7 +538,21 @@ impl World {
         let compiled_hubs = self
             .transfer_times()
             .map(|cfg| Arc::new(cfg.to_hub_transfer_rules().compile_for(&tt)));
+        let juids = TimetableRtView::precompute_trip_juids(&tt);
+        let mut by_juid: HashMap<JourneyUidV2, Vec<TripIdx>> = HashMap::new();
+        for (i, slot) in juids.iter().enumerate() {
+            if let Some(uid) = slot {
+                by_juid
+                    .entry(uid.clone())
+                    .or_default()
+                    .push(TripIdx(i as u32));
+            }
+        }
         self.hub_transfers.store(compiled_hubs);
+        self.trip_juids.store(Arc::new(juids));
+        self.trips_by_juid.store(Arc::new(by_juid));
+        self.corridor_cache
+            .store(Arc::new(CorridorCache::default()));
         self.timetable.store(Some(tt));
         let mut empty = RtOverlay::empty();
         empty.generation = self.next_overlay_generation();
@@ -515,6 +584,8 @@ impl World {
         self.overlay.store(Arc::new(overlay));
         self.overlay_cancelled_trips
             .store(cancelled, Ordering::Release);
+        self.corridor_cache
+            .store(Arc::new(CorridorCache::default()));
         self.health.store(Arc::new(health));
         true
     }
@@ -538,6 +609,9 @@ impl World {
             let cancelled_trips = self.overlay_cancelled_trips.load(Ordering::Acquire);
             let forecast = self.forecast.load_full();
             let hub_transfers = self.hub_transfers.load_full();
+            let trip_juids = self.trip_juids.load_full();
+            let trips_by_juid = self.trips_by_juid.load_full();
+            let corridor_cache = self.corridor_cache.load_full();
             let tt_generation = self.tt_generation.load(Ordering::SeqCst);
             if self.swap_epoch.load(Ordering::SeqCst) != e1 {
                 continue;
@@ -552,6 +626,9 @@ impl World {
                 overlay,
                 forecast,
                 hub_transfers,
+                trip_juids,
+                trips_by_juid,
+                corridor_cache,
                 cancelled_trips,
                 generations,
             });
