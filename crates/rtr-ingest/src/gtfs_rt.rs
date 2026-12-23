@@ -14,9 +14,13 @@ use std::collections::HashMap;
 
 use prost::Message;
 use rtr_core::{EpochSec, FeedId, OpenLicense, RealtimeState, SchedEpoch, StopId, TripId};
+pub use rtr_timetable::rt_overlay::{
+    INTERIOR_DIP_HALF_MIN_DROP_SEC, INTERIOR_DIP_MAX_CURR_DELAY_SEC,
+    INTERIOR_DIP_MAX_SCHED_DWELL_SEC, INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC,
+};
 use rtr_timetable::{
     AddedTrip, AddedTripSignature, FeedRtMeta, RtOverlay, StopEventRt, StopTime, Timetable,
-    TripIdx, TripRt,
+    TripIdx, TripRt, rt_overlay::suppress_bogus_interior_dips,
 };
 
 pub use crate::crosswalk::{clean_platform_label, normalize_platform_base};
@@ -29,28 +33,6 @@ use crate::time::parse_yyyymmdd;
 /// Delays more negative than this are dropped to prevent time-travel edges.
 /// There is intentionally **no** `+3 h` upper cap: real rail disruptions exceed `+200 min`.
 pub const MAX_PLAUSIBLE_EARLY_SEC: i32 = -900;
-
-/// Minimum neighbor delay (seconds) required on **both** immediate neighbors
-/// to treat a near-zero interior stop delay as bogus upstream telemetry (`+15 min`).
-///
-/// Confirmed live against `https://realtime.gtfs.de/realtime-free.pb`: upstream
-/// occasionally emits `0..+5 min` interior stop delays between strongly delayed
-/// stops (e.g. `+44m -> 0/0m -> +44m`).
-pub const INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC: i32 = 900;
-
-/// Maximum delay (seconds) of an interior stop considered a bogus near-zero dip (`+5 min`).
-pub const INTERIOR_DIP_MAX_CURR_DELAY_SEC: i32 = 300;
-
-/// Minimum sudden drop (seconds) on a single half-event (`arr_delay_sec` or
-/// `dep_delay_sec`) relative to **both** immediate adjacent references to be
-/// treated as a bogus half-event dip (`15 min`).
-pub const INTERIOR_DIP_HALF_MIN_DROP_SEC: i32 = 900;
-
-/// Maximum scheduled dwell (seconds) at an interior stop eligible for full-stop
-/// near-zero dip interpolation (`5 min`). Longer dwells (reversals, coupling,
-/// recovery buffers) are left untouched for full-stop dips; single-half dips
-/// still trigger when physically implausible relative to `dwell_sec`.
-pub const INTERIOR_DIP_MAX_SCHED_DWELL_SEC: i64 = 300;
 
 /// Filters implausible negative delays (`< -900 s`) while preserving arbitrarily
 /// large positive delays.
@@ -640,130 +622,6 @@ fn decode_gtfs_rt_inner(
         bogus_dips_suppressed,
     };
     Ok((overlay, stats))
-}
-
-/// Conservatively repairs bogus interior near-zero dips (and single-half dips)
-/// emitted by upstream `gtfs.de` between strongly delayed immediate neighbors.
-///
-/// Leaves 1-stop/2-stop trips, origin/terminus stops, and unavailable/`NoData`
-/// stops untouched. Full-stop dips require scheduled dwell `<= 5 min`;
-/// single-half dips at longer dwells only trigger when the gap greatly exceeds
-/// `dwell_sec` (arrival dip: `dep - arr >= dwell_sec + 15 min`; departure dip:
-/// `arr - dep > dwell_sec`, i.e. physically impossible `rt_dep < rt_arr`).
-fn suppress_bogus_interior_dips(stop_events: &mut [StopEventRt], sched_stops: &[StopTime]) -> u64 {
-    let n = stop_events.len();
-    if n < 3 || sched_stops.len() < n {
-        return 0;
-    }
-    // Read neighbors from an immutable snapshot so repairing stop `i` cannot
-    // cascade into stop `i + 1`.
-    let snap = stop_events.to_vec();
-    let mut suppressed = 0u64;
-
-    for pos in 1..(n - 1) {
-        let (Some(&prev), Some(&curr), Some(&next), Some(sched)) = (
-            snap.get(pos - 1),
-            snap.get(pos),
-            snap.get(pos + 1),
-            sched_stops.get(pos),
-        ) else {
-            continue;
-        };
-        if prev.is_unavailable()
-            || prev.state == RealtimeState::NoData
-            || curr.is_unavailable()
-            || curr.state == RealtimeState::NoData
-            || next.is_unavailable()
-            || next.state == RealtimeState::NoData
-        {
-            continue;
-        }
-        let dwell_sec = sched.dep.get().saturating_sub(sched.arr.get()).max(0);
-        let is_short_dwell = dwell_sec <= INTERIOR_DIP_MAX_SCHED_DWELL_SEC;
-        let Some(prev_d) = prev.dep_delay_sec.or(prev.arr_delay_sec) else {
-            continue;
-        };
-        let Some(next_d) = next.arr_delay_sec.or(next.dep_delay_sec) else {
-            continue;
-        };
-
-        let Some(slot) = stop_events.get_mut(pos) else {
-            continue;
-        };
-
-        // Case A: full-stop near-zero dip between two strongly delayed neighbors
-        // (e.g. +44m -> 0/0m -> +44m, +50m -> 0/+1m -> +49m) at short dwells.
-        let curr_rep = curr.dep_delay_sec.or(curr.arr_delay_sec);
-        let all_curr_low = curr_rep.is_some()
-            && curr
-                .arr_delay_sec
-                .is_none_or(|d| d <= INTERIOR_DIP_MAX_CURR_DELAY_SEC)
-            && curr
-                .dep_delay_sec
-                .is_none_or(|d| d <= INTERIOR_DIP_MAX_CURR_DELAY_SEC);
-        if is_short_dwell
-            && prev_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-            && next_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-            && all_curr_low
-        {
-            let interp = ((i64::from(prev_d) + i64::from(next_d)) / 2) as i32;
-            let arr_d = curr.arr_delay_sec.map(|_| interp);
-            let dep_d = curr.dep_delay_sec.map(|_| interp);
-            let mut repaired = StopEventRt::from_delays(arr_d, dep_d);
-            repaired.track_changed = curr.track_changed;
-            repaired.uncertainty_sec = None;
-            *slot = repaired;
-            suppressed = suppressed.saturating_add(1);
-            continue;
-        }
-
-        // Case B: single-half bogus dip where either arrival or departure drops
-        // by >= 15 min relative to BOTH adjacent references (e.g. prev_dep=+89m,
-        // curr_arr=+12m, curr_dep=+89m, next_arr=+89m). On longer dwells (> 5 min),
-        // require the intra-stop gap to clearly exceed scheduled dwell so planned
-        // dwell recovery is never clobbered.
-        let mut arr_d = curr.arr_delay_sec;
-        let mut dep_d = curr.dep_delay_sec;
-        let mut changed = false;
-
-        if let (Some(a), Some(d)) = (curr.arr_delay_sec, curr.dep_delay_sec) {
-            let min_arr_gap = if is_short_dwell {
-                i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
-            } else {
-                dwell_sec.saturating_add(i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC))
-            };
-            let arr_gap_sec = i64::from(d).saturating_sub(i64::from(a));
-            let dep_gap_sec = i64::from(a).saturating_sub(i64::from(d));
-            let dep_exceeds_dwell = is_short_dwell || dep_gap_sec > dwell_sec;
-
-            if prev_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-                && d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-                && prev_d.saturating_sub(a) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
-                && arr_gap_sec >= min_arr_gap
-            {
-                arr_d = Some(((i64::from(prev_d) + i64::from(d)) / 2) as i32);
-                changed = true;
-            } else if a >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-                && next_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-                && dep_gap_sec >= i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
-                && next_d.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
-                && dep_exceeds_dwell
-            {
-                dep_d = Some(((i64::from(a) + i64::from(next_d)) / 2) as i32);
-                changed = true;
-            }
-        }
-
-        if changed {
-            let mut repaired = StopEventRt::from_delays(arr_d, dep_d);
-            repaired.track_changed = curr.track_changed;
-            repaired.uncertainty_sec = None;
-            *slot = repaired;
-            suppressed = suppressed.saturating_add(1);
-        }
-    }
-
-    suppressed
 }
 
 fn build_trip_rt_from_updates(
