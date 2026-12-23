@@ -231,6 +231,17 @@ pub trait ForecastSource: Send + Sync {
         journey_uid: &JourneyUidV2,
         stop_seq: u32,
     ) -> Option<&StopEventForecast>;
+
+    /// Optional fast path returning all sorted `(stop_seq, StopEventForecast)`
+    /// entries for `journey_uid` so RAPTOR caches the slice once per trip and
+    /// skips per-stop hashing.
+    #[inline]
+    fn trip_events(
+        &self,
+        _journey_uid: &JourneyUidV2,
+    ) -> Option<Option<&[(u32, StopEventForecast)]>> {
+        None
+    }
 }
 
 /// Explicit empty forecast source returning `ForecastAvailability::Missing`.
@@ -316,6 +327,14 @@ impl ForecastSource for InMemoryForecastSource {
         let stops = self.events.get(journey_uid)?;
         let idx = stops.binary_search_by_key(&stop_seq, |&(s, _)| s).ok()?;
         stops.get(idx).map(|(_, fc)| fc)
+    }
+
+    #[inline]
+    fn trip_events(
+        &self,
+        journey_uid: &JourneyUidV2,
+    ) -> Option<Option<&[(u32, StopEventForecast)]>> {
+        Some(self.events.get(journey_uid).map(Vec::as_slice))
     }
 }
 
