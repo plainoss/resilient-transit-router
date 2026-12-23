@@ -21,6 +21,7 @@ import { forecastLabel, legNoLiveText } from '../forecast';
 import type { LegInfo, TripTrajectoryResponse } from '../types';
 import {
   buildCascadeScenarios,
+  canceledTimeFlags,
   classifyTransitProduct,
   connectionOkColor,
   fmtDelta,
@@ -352,6 +353,7 @@ export function ConnectionDetailRoute() {
   const okColor = it ? (it.is_canceled ? 'var(--bad)' : it.transfers === 0 ? 'var(--good)' : connectionOkColor(it)) : 'var(--good)';
   const okTone = okToneClass(okColor);
   const fcLabel = forecastLabel(it ?? {});
+  const cancelFlags = it ? canceledTimeFlags(it) : { strikeDep: false, strikeArr: false };
 
   const verdict = !it || !routeData
     ? null
@@ -612,12 +614,22 @@ export function ConnectionDetailRoute() {
 
                   <div className="hero-time-row">
                     <div>
-                      <strong className={`hero-times ${it.is_canceled ? 'u-times-canceled' : ''}`}>
-                        {it.is_canceled
-                          ? `${fmtTime(it.dep_min)} → ${fmtTime(it.scheduled_arr_min)}`
-                          : it.metrics?.expected_arr_min != null
-                          ? `${fmtTime(itinEstDepMin(it))} → ~${fmtTime(it.metrics.expected_arr_min)}`
-                          : `${fmtTime(itinEstDepMin(it))} → ${fmtTime(it.scheduled_arr_min)}`}
+                      <strong className="hero-times">
+                        {it.is_canceled ? (
+                          <>
+                            <span className={cancelFlags.strikeDep ? 'u-times-canceled' : undefined}>
+                              {fmtTime(it.dep_min)}
+                            </span>
+                            {' → '}
+                            <span className={cancelFlags.strikeArr ? 'u-times-canceled' : undefined}>
+                              {fmtTime(it.scheduled_arr_min)}
+                            </span>
+                          </>
+                        ) : it.metrics?.expected_arr_min != null ? (
+                          `${fmtTime(itinEstDepMin(it))} → ~${fmtTime(it.metrics.expected_arr_min)}`
+                        ) : (
+                          `${fmtTime(itinEstDepMin(it))} → ${fmtTime(it.scheduled_arr_min)}`
+                        )}
                       </strong>
                       <div className="hero-plan-dur">
                         {!it.is_canceled &&

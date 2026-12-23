@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  canceledTimeFlags,
   connectionOkColor,
   hasUnabsorbedChronicTrain,
   legResidualOverrun,
@@ -217,4 +218,21 @@ test('connectionOkColor uses neutral muted tone when forecast is unavailable', (
   const clr = connectionOkColor(it);
   assert.equal(clr, 'var(--muted)');
   assert.equal(okToneClass(clr), 'tone-neutral');
+});
+
+test('B-CANCEL1: canceledTimeFlags only strikes departure when leg 0 is canceled', () => {
+  const leg0 = makeLeg({ live_canceled: false });
+  const leg1 = makeLeg({ trip_id: 't2', live_canceled: true });
+  assert.deepEqual(
+    canceledTimeFlags(makeItinerary({ is_canceled: true, legs: [leg1, leg0] })),
+    { strikeDep: true, strikeArr: true }
+  );
+  assert.deepEqual(
+    canceledTimeFlags(makeItinerary({ is_canceled: true, legs: [leg0, leg1] })),
+    { strikeDep: false, strikeArr: true }
+  );
+  assert.deepEqual(
+    canceledTimeFlags(makeItinerary({ is_canceled: false, legs: [leg0, makeLeg({ trip_id: 't2' })] })),
+    { strikeDep: false, strikeArr: false }
+  );
 });

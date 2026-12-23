@@ -17,6 +17,7 @@ import { forecastLabel } from '../forecast';
 import type { PlannerSearch, SortMode } from '../types';
 import {
   addDaysISO,
+  canceledTimeFlags,
   computeWindowRanking,
   connectionOkColor,
   currentLocalMin,
@@ -594,6 +595,7 @@ export function PlannerPage() {
 
           {ordered.map((r) => {
             const isCanceled = Boolean(r.is_canceled);
+            const cancelFlags = canceledTimeFlags(r);
             const isGlobalBest = !isCanceled && r.id === routeData?.best_tradeoff_id;
             const isWinBest = !isCanceled && !isGlobalBest && wActive && r.id === bestInWinId;
             const prunedInfo = hiddenBy.get(r.id);
@@ -628,7 +630,8 @@ export function PlannerPage() {
 
             const firstLeg = (r.legs || [])[0];
             const lastLeg = (r.legs || [])[(r.legs || []).length - 1];
-            const dbDepD = !isCanceled && firstLeg ? legDbDepDelay(firstLeg) : null;
+            const firstLegDbDepD = firstLeg && !firstLeg.live_canceled ? legDbDepDelay(firstLeg) : null;
+            const dbDepD = !isCanceled ? firstLegDbDepD : null;
             const dbArrD = !isCanceled && lastLeg ? legDbArrDelay(lastLeg) : null;
             const estDepD = !isCanceled && firstLeg ? legEstDepDelay(firstLeg) : 0;
             const estArrD = !isCanceled && lastLeg ? legEstArrDelay(lastLeg) : 0;
@@ -652,7 +655,7 @@ export function PlannerPage() {
             const durExcess = !isCanceled && hasExpDur ? expDur - effDur : 0;
             const showDualDur = !isCanceled && hasExpDur && Math.abs(durExcess) >= 1;
             const durTone = durExcess >= 30 ? 'is-bad' : durExcess >= 4 ? 'is-mid' : '';
-            const depTrack = !isCanceled ? firstLeg?.dep_track : null;
+            const depTrack = !cancelFlags.strikeDep ? firstLeg?.dep_track : null;
             const ovX = (m: number) => relX(m - effDep);
 
             const dbDepEl =
@@ -699,9 +702,25 @@ export function PlannerPage() {
                 >
                   <div className="u4b-head">
                     {isCanceled ? (
-                      <span className="u4b-sched u-times-canceled">
-                        {fmtTime(schedDepMin)} – {fmtTime(schedArrMin)}
-                      </span>
+                      cancelFlags.strikeDep ? (
+                        <span className="u4b-sched u-times-canceled">
+                          {fmtTime(schedDepMin)} – {fmtTime(schedArrMin)}
+                        </span>
+                      ) : (
+                        <span className="u4b-sched">
+                          {fmtTime(schedDepMin)}
+                          {firstLegDbDepD != null && firstLegDbDepD !== 0 && (
+                            <>
+                              {' '}
+                              <span className={`u4b-sub is-${delayTone(firstLegDbDepD)}`}>
+                                ({fmtTime(schedDepMin + firstLegDbDepD)})
+                              </span>
+                            </>
+                          )}
+                          {' – '}
+                          <span className="u-times-canceled">{fmtTime(schedArrMin)}</span>
+                        </span>
+                      )
                     ) : needEstRow ? (
                       <div className="u4b-time-grid with-prefix">
                         <span className="u4b-prefix">

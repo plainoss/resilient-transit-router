@@ -261,6 +261,19 @@ export function itinEffDur(it: ResilientItinerary): number {
   return it.effective_duration_min ?? it.scheduled_duration_min;
 }
 
+export function canceledTimeFlags(it: {
+  is_canceled?: boolean;
+  legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
+}): { strikeDep: boolean; strikeArr: boolean } {
+  if (!it.is_canceled) {
+    return { strikeDep: false, strikeArr: false };
+  }
+  const legs = it.legs || [];
+  const firstLeg = legs[0];
+  const strikeDep = legs.length === 0 || Boolean(firstLeg?.live_canceled || firstLeg?.is_canceled);
+  return { strikeDep, strikeArr: true };
+}
+
 export type DelayTone = 'good' | 'mid' | 'bad';
 
 export function delayTone(delayMin: number): DelayTone {
