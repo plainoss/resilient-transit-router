@@ -1678,16 +1678,11 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                 {
                     continue;
                 }
-                let start_off = if view.route_is_fifo_static(route) {
-                    let early_pad = if use_rt {
-                        config.corridor_config.max_early_sec.max(900)
-                    } else {
-                        0
-                    };
+                let start_off = if !use_rt && view.route_is_fifo_static(route) {
                     view.first_route_trip_at_or_after(
                         route,
                         board_pos as usize,
-                        SchedEpoch::from_utc(min_ready.saturating_sub(early_pad)),
+                        SchedEpoch::from_utc(min_ready),
                     )
                     .unwrap_or(0)
                 } else {

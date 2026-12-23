@@ -38,7 +38,7 @@ use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request};
 use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess, assess_for_snapshot};
 use crate::reload::berlin_date;
-use crate::shadow::ShadowJob;
+use crate::shadow::{ShadowJob, prune_candidates_pre_mc};
 use crate::state::AppState;
 use crate::world::{Generations, SnapshotError, WorldSnapshot};
 
@@ -2022,29 +2022,7 @@ async fn execute_route(
                     &routing_cfg.raptor,
                     corridor.as_deref(),
                 )?;
-                // Pre-MC sanity bound: never burn 1,000 Student-t MC trials on extreme
-                // detours (> 2.5x fastest + 45m) when there are already plenty of candidates.
-                const MAX_PRE_MC_CANDIDATES: usize = 64;
-                if cands.len() > MAX_PRE_MC_CANDIDATES {
-                    let min_dur = cands
-                        .iter()
-                        .filter(|c| !c.legs.iter().any(|l| l.rt_state.is_unavailable()))
-                        .map(|c| ((c.arr_sched.get() - c.dep_sched.get()) as f64 / 60.0).max(0.0))
-                        .min_by(f64::total_cmp)
-                        .unwrap_or(0.0);
-                    let max_detour = min_dur * 2.5 + 45.0;
-                    cands.retain(|c| {
-                        let dur = ((c.arr_sched.get() - c.dep_sched.get()) as f64 / 60.0).max(0.0);
-                        dur <= max_detour
-                    });
-                    if cands.len() > MAX_PRE_MC_CANDIDATES {
-                        cands.sort_by_key(|c| {
-                            let dur = (c.arr_sched.get() - c.dep_sched.get()).max(0);
-                            (c.arr_sched.get(), c.transfers, dur, c.dep_sched.get())
-                        });
-                        cands.truncate(MAX_PRE_MC_CANDIDATES);
-                    }
-                }
+                prune_candidates_pre_mc(&mut cands);
                 Ok(score_candidates(
                     cands,
                     &*forecast,
@@ -2057,7 +2035,7 @@ async fn execute_route(
     .await
     .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
 
-    // Shadow challenger sees the *full* champion result and the same snapshot,
+    // Shadow challenger sees the same pre-MC pruned candidate cap and snapshot,
     // and is skipped when the route gate is saturated so it never contends with
     // live traffic.
     let champion_response = Arc::new(route);
@@ -2067,7 +2045,6 @@ async fn execute_route(
             request: req.clone(),
             now,
             champion_response: Arc::clone(&champion_response),
-            pool: Arc::clone(&state.pool),
             routing: Arc::clone(&state.routing_config),
             audit: state.audit.clone(),
         });
