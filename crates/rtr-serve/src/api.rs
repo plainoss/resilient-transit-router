@@ -706,8 +706,13 @@ pub async fn trip(
         let expected_delay_min = fc_exp.or(live_delay_min);
 
         let pos_u32 = u32::try_from(pos).unwrap_or(u32::MAX);
+        let ev_track_changed = snapshot.overlay.stop_event(trip_idx, pos).track_changed;
         let track = clean_platform_label(snapshot.overlay.live_track_at(trip_idx, pos_u32))
-            .or_else(|| clean_platform_label(stop.platform_code.as_deref()));
+            .or_else(|| {
+                (!ev_track_changed)
+                    .then(|| clean_platform_label(stop.platform_code.as_deref()))
+                    .flatten()
+            });
         let segment = if pos < seg_start {
             "upstream"
         } else if pos > seg_end {
@@ -1294,8 +1299,12 @@ fn lookup_leg_tracks_and_upstream(
         let stop_idx = *stops.get(pos)?;
         let stop = tt.stop(stop_idx)?;
         let pos_u32 = u32::try_from(pos).ok()?;
-        clean_platform_label(overlay.live_track_at(trip_idx, pos_u32))
-            .or_else(|| clean_platform_label(stop.platform_code.as_deref()))
+        let ev_track_changed = overlay.stop_event(trip_idx, pos).track_changed;
+        clean_platform_label(overlay.live_track_at(trip_idx, pos_u32)).or_else(|| {
+            (!ev_track_changed)
+                .then(|| clean_platform_label(stop.platform_code.as_deref()))
+                .flatten()
+        })
     };
     let dep_track = track_at(board_pos);
     let arr_track = track_at(alight_pos);
@@ -3427,6 +3436,151 @@ mod tests {
                 .iter()
                 .flat_map(|n| &n.fallbacks)
                 .all(|f| f.joint_prob >= 0.0)
+        );
+    }
+
+    #[test]
+    fn track_lookup_surfaces_live_override_and_suppresses_stale_static_on_track_change() {
+        use chrono::NaiveDate;
+        use rtr_core::{
+            AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RealtimeState,
+            RouteId, SchedEpoch, StopId, TripId, TzId,
+        };
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, RtOverlay, StopEventRt, StopTime,
+            TimetableBuilder, TransferPolicy, TripIdx, TripRt,
+        };
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ab".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s_a = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08111:6115:1:4").unwrap(),
+                name: "Stuttgart Hbf".into(),
+                lat: 48.784,
+                lon: 9.1816,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("4".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s_b = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08111:6000:1:2").unwrap(),
+                name: "Esslingen".into(),
+                lat: 48.742,
+                lon: 9.3,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("2".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let op = OperatorUid::from_parts(
+            &FeedId::new("delfi").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("R1").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: Some(op),
+                agency_name: None,
+                short_name: "RE 1".into(),
+                long_name: "RE 1".into(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let tid = TripId::new("T1").unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: tid.clone(),
+            service_date: date,
+            short_name: "RE 1".into(),
+            headsign: "Esslingen".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s_a,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(1_000),
+                        dep: SchedEpoch::from_utc(1_000),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s_b,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(2_000),
+                        dep: SchedEpoch::from_utc(2_000),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let tidx: TripIdx = tt.trip_idx(&tid, date).unwrap();
+
+        let mut ov = RtOverlay::default();
+        ov.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::TrackChanged,
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::TrackChanged,
+                        track_changed: true,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::TrackChanged,
+                        track_changed: true,
+                        uncertainty_sec: None,
+                    },
+                ],
+                update_ts: None,
+                // Position 0 has resolved clean track "7"; position 1 has track_changed=true
+                // with an IFOPT-only override that cleans to None.
+                track_overrides: vec![(0, "7".to_string()), (1, "de:08111:6000:1:9".to_string())],
+            },
+        );
+        let (dep_track, arr_track, _, _) =
+            lookup_leg_tracks_and_upstream(&tt, &ov, tidx, 1, 2, false);
+        assert_eq!(dep_track.as_deref(), Some("7"));
+        assert_eq!(
+            arr_track, None,
+            "track_changed=true with unresolvable track must not fall back to stale static '2' or leak 'de:...'"
         );
     }
 }

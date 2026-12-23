@@ -1324,8 +1324,8 @@ struct RouteMeta {
 pub(crate) fn classify_service_class_from_short_name(route_short: &str) -> Option<(String, bool)> {
     let up = route_short.trim().to_ascii_uppercase();
     for prefix in [
-        "ICE", "ECE", "IC", "EC", "NJ", "EN", "TGV", "THY", "EST", "ES", "FLX", "RJX", "RJ", "WB",
-        "IRX",
+        "ICE", "ECE", "ECM", "IC", "EC", "NJ", "EN", "TGV", "THA", "EST", "ES", "FLX", "RJX", "RJ",
+        "WB", "IRX",
     ] {
         if up.starts_with(prefix)
             && up
@@ -1367,7 +1367,8 @@ fn classify_service_class(
         return res;
     }
     match route_type {
-        101 | 102 => ("ICE".to_string(), true),
+        101 => ("ICE".to_string(), true),
+        102 => ("FV".to_string(), true),
         103 => ("IC".to_string(), true),
         106 => ("RE".to_string(), false),
         109 => ("S".to_string(), false),
@@ -2191,6 +2192,10 @@ mod tests {
             ("NJ 470", 105, "NJ", true),
             ("EN 420", 105, "EN", true),
             ("TGV 9570", 101, "TGV", true),
+            ("THA", 101, "THA", true),
+            ("THA 9400", 2, "THA", true),
+            ("ECM", 102, "ECM", true),
+            ("ECM 1", 2, "ECM", true),
             ("RJ 62", 101, "RJ", true),
             ("RJX 63", 101, "RJX", true),
             ("EST 9400", 101, "EST", true),
@@ -2205,7 +2210,8 @@ mod tests {
             ("STB 1", 106, "STB", false),
             ("ERX 4", 106, "ERX", false),
             ("X99", 101, "ICE", true),
-            ("X98", 102, "ICE", true),
+            ("X98", 102, "FV", true),
+            ("", 102, "FV", true),
             ("X97", 103, "IC", true),
             ("X96", 106, "RE", false),
             ("X95", 109, "S", false),

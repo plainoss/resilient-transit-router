@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   canceledTimeFlags,
+  classifyTransitProduct,
   compareItinerariesByTime,
   connectionOkColor,
   hasUnabsorbedChronicTrain,
@@ -262,4 +263,16 @@ test('B-CANCEL1: compareItinerariesByTime places viable rows before canceled row
     sorted.map((x) => x.id),
     ['it_early', 'it_viable', 'it_cancel']
   );
+});
+
+test('Slice 3: classifyTransitProduct handles THA, ECM, FV, EST, WB, and IRX', () => {
+  assert.equal(classifyTransitProduct('THA 9400', 'THA'), 'ice');
+  assert.equal(classifyTransitProduct('EST 9000', 'EST'), 'ice');
+  assert.equal(classifyTransitProduct('WB 900', 'WB'), 'ice');
+  assert.equal(classifyTransitProduct('ECM 1', 'ECM'), 'ic');
+  assert.equal(classifyTransitProduct('FV 82', 'FV'), 'ic');
+  assert.equal(classifyTransitProduct('82', 'FV'), 'ic');
+  assert.equal(classifyTransitProduct('IRX 100', 'IRX'), 'ic');
+  // Existing regional prefixes stay regional.
+  assert.equal(classifyTransitProduct('IRE 1', 'IRE'), 're');
 });

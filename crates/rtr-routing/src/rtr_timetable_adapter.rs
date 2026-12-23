@@ -758,12 +758,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .line
                 .as_ref()
                 .map(|l| l.is_long_distance)
-                .unwrap_or_else(|| {
-                    matches!(
-                        service_class.to_ascii_uppercase().as_str(),
-                        "ICE" | "IC" | "EC" | "ECE" | "NJ" | "EN" | "TGV" | "FLX" | "RJ" | "RJX"
-                    )
-                });
+                .unwrap_or_else(|| is_long_distance_service_class(&service_class));
             let op = match added.line.as_ref().and_then(|l| l.operator_uid.clone()) {
                 Some(op) => op,
                 None => Self::fallback_operator_uid(&added.feed)?,
@@ -888,19 +883,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                     .as_ref()
                     .map(|l| l.is_long_distance)
                     .unwrap_or_else(|| {
-                        matches!(
-                            added.signature.service_class.to_ascii_uppercase().as_str(),
-                            "ICE"
-                                | "IC"
-                                | "EC"
-                                | "ECE"
-                                | "NJ"
-                                | "EN"
-                                | "TGV"
-                                | "FLX"
-                                | "RJ"
-                                | "RJX"
-                        )
+                        is_long_distance_service_class(&added.signature.service_class)
                     }),
             )
         }
@@ -1215,6 +1198,29 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             out.extend_from_slice(extra);
         }
     }
+}
+
+fn is_long_distance_service_class(service_class: &str) -> bool {
+    matches!(
+        service_class.trim().to_ascii_uppercase().as_str(),
+        "ICE"
+            | "ECE"
+            | "IC"
+            | "EC"
+            | "ECM"
+            | "NJ"
+            | "EN"
+            | "TGV"
+            | "THA"
+            | "EST"
+            | "ES"
+            | "FLX"
+            | "RJX"
+            | "RJ"
+            | "WB"
+            | "IRX"
+            | "FV"
+    )
 }
 
 #[cfg(test)]
@@ -1826,5 +1832,126 @@ mod tests {
         assert_eq!(view.base_transfer_sec(s3, s2), 720);
         assert_eq!(view.min_policy_transfer_sec(), 120);
         assert!(compiled.matched_clusters() >= 2);
+    }
+
+    #[test]
+    fn added_trips_without_static_line_classify_all_ld_service_classes() {
+        use rtr_timetable::{AddedTrip, AddedTripSignature};
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ab".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S1").unwrap(),
+                name: "Köln Hbf".to_string(),
+                lat: 50.943,
+                lon: 6.958,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("1".to_string()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S2").unwrap(),
+                name: "Aachen Hbf".to_string(),
+                lat: 50.767,
+                lon: 6.091,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("2".to_string()),
+                global_ref: None,
+            })
+            .unwrap();
+        let tt = b.build().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let dep = SchedEpoch::from_utc(1_766_390_400);
+        let arr = SchedEpoch::from_utc(1_766_392_200);
+
+        let mk_added = |rt_id: &str, cls: &str, tok: &str| AddedTrip {
+            rt_trip_id: TripId::new(rt_id).unwrap(),
+            feed: FeedId::new("delfi").unwrap(),
+            signature: AddedTripSignature {
+                service_date: date,
+                service_class: cls.to_string(),
+                line_token: tok.to_string(),
+                origin_stop: StopId::new("S1").unwrap(),
+                dest_stop: StopId::new("S2").unwrap(),
+                first_dep: dep,
+            },
+            line: None,
+            stops: vec![StopIdx(s1), StopIdx(s2)],
+            sched_times: vec![
+                StopTime {
+                    arr: dep,
+                    dep,
+                    seq: 1,
+                    pickup: true,
+                    drop_off: false,
+                },
+                StopTime {
+                    arr,
+                    dep: arr,
+                    seq: 2,
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            rt_events: vec![rtr_timetable::StopEventRt::NO_DATA; 2],
+            state: RealtimeState::Added,
+            matched_static: None,
+        };
+
+        let mut ov = RtOverlay::empty();
+        ov.added_trips = vec![
+            mk_added("ADD_THA", "THA", "THA 9400"),
+            mk_added("ADD_ECM", "ECM", "ECM 1"),
+            mk_added("ADD_FV", "FV", "82"),
+            mk_added("ADD_EST", "EST", "EST 9000"),
+            mk_added("ADD_ES", "ES", "ES 12"),
+            mk_added("ADD_WB", "WB", "WB 900"),
+            mk_added("ADD_IRX", "IRX", "IRX 100"),
+            mk_added("ADD_RE", "RE", "RE 1"),
+        ];
+        let view = TimetableRtView::new(&tt, &ov);
+        let base_t = tt.n_trips() as u32;
+
+        for (offset, expected_ld, label) in [
+            (0u32, true, "THA"),
+            (1, true, "ECM"),
+            (2, true, "FV"),
+            (3, true, "EST"),
+            (4, true, "ES"),
+            (5, true, "WB"),
+            (6, true, "IRX"),
+            (7, false, "RE"),
+        ] {
+            let tidx = base_t + offset;
+            assert_eq!(
+                view.trip_is_long_distance(tidx),
+                Some(expected_ld),
+                "trip_is_long_distance mismatch for ADDED {label}"
+            );
+            assert_eq!(
+                view.trip_meta(tidx).map(|m| m.is_long_distance),
+                Some(expected_ld),
+                "trip_meta.is_long_distance mismatch for ADDED {label}"
+            );
+        }
     }
 }

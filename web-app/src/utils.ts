@@ -27,20 +27,41 @@ export function classifyTransitProduct(routeShort?: string, trainCat?: string): 
     raw.startsWith('ICE') ||
     raw.startsWith('ECE') ||
     raw.startsWith('TGV') ||
+    raw.startsWith('THA') ||
+    raw.startsWith('EST') ||
     raw.startsWith('RJ') ||
     raw.startsWith('ES') ||
-    cat === 'ICE'
+    raw.startsWith('WB') ||
+    cat === 'ICE' ||
+    cat === 'ECE' ||
+    cat === 'TGV' ||
+    cat === 'THA' ||
+    cat === 'EST' ||
+    cat === 'RJ' ||
+    cat === 'RJX' ||
+    cat === 'ES' ||
+    cat === 'WB'
   ) {
     return 'ice';
   }
   if (
     raw.startsWith('IC') ||
+    raw.startsWith('ECM') ||
     raw.startsWith('EC') ||
     raw.startsWith('FLX') ||
     raw.startsWith('NJ') ||
     raw.startsWith('EN') ||
     raw.startsWith('BTE') ||
-    cat === 'IC'
+    raw.startsWith('FV') ||
+    raw.startsWith('IRX') ||
+    cat === 'IC' ||
+    cat === 'ECM' ||
+    cat === 'EC' ||
+    cat === 'FLX' ||
+    cat === 'NJ' ||
+    cat === 'EN' ||
+    cat === 'FV' ||
+    cat === 'IRX'
   ) {
     return 'ic';
   }
