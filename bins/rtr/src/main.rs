@@ -651,11 +651,24 @@ async fn run(args: Args) -> Result<(), String> {
         ..ServeConfig::default()
     };
     #[cfg(feature = "control")]
+    let stations_csv_file = args
+        .gtfs_dir
+        .as_deref()
+        .map(|d| d.join("stations.csv"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            args.data_dir
+                .as_deref()
+                .map(|d| d.join("raw").join("stations.csv"))
+                .filter(|p| p.is_file())
+        });
+    #[cfg(feature = "control")]
     let openboards_rt_source = match openboards_creds {
         Some(creds) => Some(Arc::new(openboards_rt::OpenBoardsRtSource::new(
             openboards_rt::OpenBoardsRtConfig {
                 base_url: args.openboards_base_url.clone(),
                 stations_file: args.openboards_stations_file.clone(),
+                stations_csv_file: stations_csv_file.clone(),
                 feed_id: config.rt_openboards_feed_id.clone(),
                 max_rpm: args.openboards_max_rpm,
                 burst: args.openboards_burst,
@@ -689,6 +702,7 @@ async fn run(args: Args) -> Result<(), String> {
             let mut siri_cfg =
                 siri_rt::SiriRtConfig::new(url, Duration::from_secs(rt_siri_poll_secs.max(1)));
             siri_cfg.stations_file = Some(args.openboards_stations_file.clone());
+            siri_cfg.stations_csv_file = stations_csv_file;
             if let Some(host) = rt_siri_allow_http_host_copy {
                 siri_cfg.allow_insecure_http_hosts.push(host);
             }

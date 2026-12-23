@@ -41,6 +41,7 @@ pub struct SiriRtConfig {
     pub url: String,
     pub allow_insecure_http_hosts: Vec<String>,
     pub stations_file: Option<PathBuf>,
+    pub stations_csv_file: Option<PathBuf>,
     pub etag_file: Option<PathBuf>,
     pub poll: Duration,
     pub request_timeout: Duration,
@@ -55,6 +56,7 @@ impl SiriRtConfig {
             url: url.into(),
             allow_insecure_http_hosts: Vec::new(),
             stations_file: None,
+            stations_csv_file: None,
             etag_file: None,
             poll: poll.max(Duration::from_secs(1)),
             request_timeout: DEFAULT_SIRI_REQUEST_TIMEOUT,
@@ -108,7 +110,7 @@ impl std::fmt::Debug for SiriRtSource {
 
 impl SiriRtSource {
     pub fn new(cfg: SiriRtConfig) -> Result<Self, String> {
-        let crosswalk = match cfg.stations_file.as_deref() {
+        let mut crosswalk = match cfg.stations_file.as_deref() {
             Some(path) if path.is_file() => StationCrosswalk::load_hubs_json_file(path)
                 .map_err(|e| format!("failed to load SIRI stations catalog: {e}"))?,
             Some(path) => {
@@ -120,6 +122,31 @@ impl SiriRtSource {
             }
             None => StationCrosswalk::empty(),
         };
+        if let Some(csv_path) = cfg.stations_csv_file.as_deref() {
+            if csv_path.is_file() {
+                match crosswalk.load_stations_csv_db_id(csv_path) {
+                    Ok(loaded) => {
+                        tracing::info!(
+                            path = %csv_path.display(),
+                            loaded_stations = loaded,
+                            "loaded stations.csv (db_id join) into SIRI crosswalk"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %csv_path.display(),
+                            error = %e,
+                            "failed to load stations.csv into SIRI crosswalk; continuing with hubs catalog"
+                        );
+                    }
+                }
+            } else {
+                tracing::debug!(
+                    path = %csv_path.display(),
+                    "optional stations.csv not present for SIRI crosswalk"
+                );
+            }
+        }
 
         let redacted_url = redact_url_for_log(&cfg.url);
         let mut http_cfg = HttpFeedConfig::new(cfg.url.trim(), DEFAULT_USER_AGENT)
@@ -242,6 +269,21 @@ impl SiriRtSource {
         let changed = prev_hash.as_deref() != Some(decoded.content_sha256.as_str());
         let entity_count = decoded.stats.journey_count;
         let matched_trips = decoded.stats.matched_trips;
+        tracing::info!(
+            feed_id = %self.feed_id,
+            changed,
+            journeys = decoded.stats.journey_count,
+            calls = decoded.stats.call_count,
+            matched_trips = decoded.stats.matched_trips,
+            matched_calls = decoded.stats.matched_calls,
+            unmatched_journeys = decoded.stats.unmatched_journeys,
+            unmatched_calls = decoded.stats.unmatched_calls,
+            foreign_calls_skipped = decoded.stats.foreign_calls_skipped,
+            cancelled_trips = decoded.stats.cancelled_trips,
+            platform_swaps = decoded.stats.platform_swaps,
+            extra_calls = decoded.stats.extra_calls,
+            "decoded SIRI-ET XML frame"
+        );
 
         if !state.world.publish_siri_overlay(
             epoch,

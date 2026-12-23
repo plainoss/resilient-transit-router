@@ -88,6 +88,7 @@ impl OpenBoardsCredentials {
 pub struct OpenBoardsRtConfig {
     pub base_url: String,
     pub stations_file: PathBuf,
+    pub stations_csv_file: Option<PathBuf>,
     pub feed_id: String,
     pub max_rpm: u32,
     pub burst: u32,
@@ -157,8 +158,33 @@ impl std::fmt::Debug for OpenBoardsRtSource {
 
 impl OpenBoardsRtSource {
     pub fn new(cfg: OpenBoardsRtConfig, creds: OpenBoardsCredentials) -> Result<Self, String> {
-        let crosswalk = StationCrosswalk::load_hubs_json_file(&cfg.stations_file)
+        let mut crosswalk = StationCrosswalk::load_hubs_json_file(&cfg.stations_file)
             .map_err(|e| format!("failed to load OpenBoards stations catalog: {e}"))?;
+        if let Some(csv_path) = cfg.stations_csv_file.as_deref() {
+            if csv_path.is_file() {
+                match crosswalk.load_stations_csv_db_id(csv_path) {
+                    Ok(loaded) => {
+                        tracing::info!(
+                            path = %csv_path.display(),
+                            loaded_stations = loaded,
+                            "loaded stations.csv (db_id join) into OpenBoards crosswalk"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %csv_path.display(),
+                            error = %e,
+                            "failed to load stations.csv into OpenBoards crosswalk; continuing with hubs catalog"
+                        );
+                    }
+                }
+            } else {
+                tracing::debug!(
+                    path = %csv_path.display(),
+                    "optional stations.csv not present for OpenBoards crosswalk"
+                );
+            }
+        }
         let tier1_evas: Vec<String> = crosswalk
             .tier_hubs(1)
             .into_iter()
@@ -765,6 +791,7 @@ mod tests {
             OpenBoardsRtConfig {
                 base_url: format!("http://{addr}/open-boards/v1"),
                 stations_file: tmp.clone(),
+                stations_csv_file: None,
                 feed_id: "openboards".into(),
                 max_rpm: 40,
                 burst: 5,
