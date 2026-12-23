@@ -63,6 +63,12 @@ fn norm_station_with_umlaut_mode(raw: &str, fold_plain_umlaut: bool) -> String {
                     }
                 }
                 'ß' => "ss",
+                'à' | 'á' | 'â' | 'ã' => "a",
+                'è' | 'é' | 'ê' | 'ë' => "e",
+                'ì' | 'í' | 'î' | 'ï' => "i",
+                'ò' | 'ó' | 'ô' | 'õ' => "o",
+                'ù' | 'ú' | 'û' => "u",
+                'ç' => "c",
                 c if c.is_alphanumeric() => {
                     folded.push(c);
                     prev_space = false;
@@ -109,6 +115,33 @@ pub fn norm_station(raw: &str) -> String {
 /// `munster`, and `furth` match German station names.
 fn norm_station_ascii(raw: &str) -> String {
     norm_station_with_umlaut_mode(raw, true)
+}
+
+/// Maps common English/German whole-token city exonyms to their canonical
+/// normalized timetable spelling (e.g. `munich -> muenchen`, `genf -> geneve`).
+/// Whole-token only so unrelated substrings (e.g. `Langenfelde`) are unaffected.
+fn map_exonym_token(tok: &str) -> &str {
+    match tok {
+        "munich" => "muenchen",
+        "nuremberg" => "nuernberg",
+        "cologne" => "koeln",
+        "hanover" => "hannover",
+        "geneva" | "genf" => "geneve",
+        "zurich" => "zuerich",
+        other => other,
+    }
+}
+
+fn norm_query(raw: &str) -> String {
+    let base = norm_station(raw);
+    let mut out = String::with_capacity(base.len() + 8);
+    for tok in base.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(map_exonym_token(tok));
+    }
+    out
 }
 
 /// Strips leading standalone `s` / `u` transit-mode prefix tokens (e.g. from
@@ -180,7 +213,7 @@ fn is_su_prefixed(norm: &str) -> bool {
 fn sub_hub_penalty(q_norm: &str, hay_norm: &str) -> i32 {
     let mut penalty = 0i32;
     if has_token(hay_norm, "tief") && !has_token(q_norm, "tief") {
-        penalty += 30;
+        penalty += 100;
     }
     let is_kirchenallee_or_bus = has_token(hay_norm, "kirchenallee")
         || has_token(hay_norm, "bus")
@@ -194,14 +227,14 @@ fn sub_hub_penalty(q_norm: &str, hay_norm: &str) -> i32 {
         || has_token(q_norm, "busbf")
         || has_token(q_norm, "busbahnhof");
     if is_kirchenallee_or_bus && !q_asks_bus {
-        penalty += 65;
+        penalty += 120;
     } else if has_token(hay_norm, "zob") && !q_asks_bus {
         // Smaller penalty than pure bus stops because some major German rail hubs
         // (e.g. Bremen Hbf ZOB) carry `ZOB` in the cluster anchor name.
         penalty += 35;
     }
     if is_su_prefixed(hay_norm) && !is_su_prefixed(q_norm) {
-        penalty += 25;
+        penalty += 80;
     }
     penalty
 }
@@ -230,7 +263,10 @@ fn match_score_for_name_single(
     } else {
         100
     };
-    let hbf_bonus = if has_token(hay_norm, "hbf") { 40 } else { 0 };
+    // Strong Hbf bonus so major hubs like `Fürth (Bay) Hbf` (`starts` + Hbf)
+    // cleanly outrank small village exact matches like `Furth` (`exact`, non-Hbf)
+    // while exact non-umlaut matches still win near-ties.
+    let hbf_bonus = if has_token(hay_norm, "hbf") { 90 } else { 0 };
     let penalty = sub_hub_penalty(q_norm, hay_norm);
     Some(match_score + hbf_bonus - penalty)
 }
@@ -382,7 +418,7 @@ impl StationSearchIndex {
         if limit == 0 {
             return Vec::new();
         }
-        let q_norm = norm_station(query);
+        let q_norm = norm_query(query);
         if q_norm.is_empty() {
             return self.top_empty.iter().take(limit).cloned().collect();
         }
@@ -444,7 +480,7 @@ pub fn search_hubs(tt: &Timetable, query: &str, limit: usize) -> Vec<StationSugg
     if limit == 0 {
         return Vec::new();
     }
-    let q_norm = norm_station(query);
+    let q_norm = norm_query(query);
     if q_norm.is_empty() {
         let mut top: Vec<(u32, usize, ClusterIdx)> = tt
             .clusters()
@@ -1778,14 +1814,17 @@ mod tests {
             }
         };
 
-        // Umlaut hubs vs non-umlaut small towns
+        // Umlaut hubs vs non-umlaut small towns (including exact village "Furth" with
+        // substantial local departures vs major rail hub "Fürth (Bay) Hbf").
         add_hub("ms_hbf", "Münster Hauptbahnhof", 20);
         add_hub("ms_ortze", "Munster(Örtze)", 2);
-        add_hub("fu_hbf", "Fürth(Bay)Hbf", 20);
+        add_hub("fu_hbf", "Fürth (Bay) Hbf", 60);
+        add_hub("fu_exact", "Furth", 20);
         add_hub("fu_wald", "Furth im Wald", 2);
         add_hub("muc", "München Hbf", 10);
         add_hub("cgn", "Köln Hbf", 10);
         add_hub("nue", "Nürnberg Hbf", 10);
+        add_hub("han", "Hannover Hbf", 10);
         add_hub("wue", "Würzburg Hbf", 10);
         add_hub("dus", "Düsseldorf Hbf", 10);
         add_hub("goe", "Göttingen", 10);
@@ -1794,26 +1833,32 @@ mod tests {
         add_hub("tue", "Tübingen Hbf", 10);
         add_hub("osn", "Osnabrück Hbf", 10);
         add_hub("zrh", "Zürich HB", 10);
+        add_hub("gva", "Genève", 10);
+        add_hub("hh_lf", "Hamburg, Langenfelde", 40);
 
-        // Major hubs vs sub-levels / bus stops / S+U satellites (satellites have 2x more raw trips)
+        // Major hubs vs sub-levels / bus stops / S+U satellites (satellites have up to 10x more raw trips)
         add_hub("hh_hbf", "Hamburg Hbf", 10);
-        add_hub("hh_bus", "Hamburg, HBF/Kirchenallee", 40);
+        add_hub("hh_bus", "Hamburg, HBF/Kirchenallee", 100);
         add_hub("b_hbf", "Berlin Hbf", 10);
-        add_hub("b_su", "S+U Berlin Hauptbahnhof", 20);
+        add_hub("b_su", "S+U Berlin Hauptbahnhof", 100);
         add_hub("f_hbf", "Frankfurt (Main) Hbf", 10);
-        add_hub("f_tief", "Frankfurt (Main) Hauptbahnhof tief", 20);
+        add_hub("f_tief", "Frankfurt (Main) Hauptbahnhof tief", 100);
         add_hub("l_hbf", "Leipzig Hbf", 10);
-        add_hub("l_tief", "Leipzig Hbf (tief)", 20);
+        add_hub("l_tief", "Leipzig Hbf (tief)", 100);
 
         let tt = b.build().unwrap();
         let idx = StationSearchIndex::build(&tt);
 
         for (q, expected) in [
             ("munster", "Münster Hauptbahnhof"),
-            ("furth", "Fürth(Bay)Hbf"),
+            ("furth", "Fürth (Bay) Hbf"),
             ("munchen", "München Hbf"),
+            ("munich", "München Hbf"),
             ("koln", "Köln Hbf"),
+            ("cologne", "Köln Hbf"),
             ("nurnberg", "Nürnberg Hbf"),
+            ("nuremberg", "Nürnberg Hbf"),
+            ("hanover", "Hannover Hbf"),
             ("wurzburg", "Würzburg Hbf"),
             ("dusseldorf", "Düsseldorf Hbf"),
             ("gottingen", "Göttingen"),
@@ -1822,6 +1867,9 @@ mod tests {
             ("tubingen", "Tübingen Hbf"),
             ("osnabruck", "Osnabrück Hbf"),
             ("zurich", "Zürich HB"),
+            ("geneva", "Genève"),
+            ("genf", "Genève"),
+            ("Langenfelde", "Hamburg, Langenfelde"),
             ("Hamburg", "Hamburg Hbf"),
             ("Berlin", "Berlin Hbf"),
             ("Frankfurt", "Frankfurt (Main) Hbf"),

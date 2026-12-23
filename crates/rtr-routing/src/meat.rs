@@ -760,7 +760,7 @@ pub fn score_candidates<F: ForecastSource>(
     let best_mean_id = pick_best(&itineraries, |it| it.metrics.expected_duration_min);
     let best_cvar90_id = pick_best(&itineraries, |it| it.metrics.cvar90_duration_min);
     let best_p90_id = pick_best(&itineraries, |it| it.metrics.p90_duration_min);
-    let best_reliable_id = pick_best_reliable(&itineraries);
+    let best_reliable_id = pick_best_reliable(&itineraries, req.deadline_min.is_some());
 
     RouteResponse {
         origin: req.origin.to_string(),
@@ -825,7 +825,7 @@ fn pick_best_tradeoff_with_deadline(itins: &[ResilientItinerary]) -> Option<Stri
         .map(|(_, _, _, id)| id.to_string())
 }
 
-fn pick_best_reliable(itins: &[ResilientItinerary]) -> Option<String> {
+fn pick_best_reliable(itins: &[ResilientItinerary], has_deadline: bool) -> Option<String> {
     const RELIABLE_TIER_THRESHOLD: f64 = 0.99;
     let is_avail = |it: &ResilientItinerary| !it.legs.iter().any(|l| l.rt_state.is_unavailable());
     itins
@@ -837,11 +837,28 @@ fn pick_best_reliable(itins: &[ResilientItinerary]) -> Option<String> {
                 .expected_duration_min
                 .filter(|v| v.is_finite())
                 .unwrap_or(it.scheduled_duration_min);
+            let dl_tier: u8 = if !has_deadline {
+                0
+            } else {
+                let p_dl = it
+                    .metrics
+                    .prob_arrive_by_deadline
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                if p_dl >= 0.5 {
+                    0
+                } else if p_dl > 0.0 {
+                    1
+                } else {
+                    2
+                }
+            };
             // Any trip at >= 99% on-time is treated as practically certain; prefer the
             // fastest one instead of picking a 7h-31h itinerary for +0.1-0.2% MC noise.
             let is_top_tier = p >= RELIABLE_TIER_THRESHOLD;
             Some((
                 !is_avail(it),
+                dl_tier,
                 !is_top_tier,
                 is_top_tier,
                 p,
@@ -852,18 +869,19 @@ fn pick_best_reliable(itins: &[ResilientItinerary]) -> Option<String> {
         .min_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| {
-                    if a.2 {
+                    if a.3 {
                         // Both >= 99%: pick fastest first, then higher p.
-                        a.4.total_cmp(&b.4).then_with(|| b.3.total_cmp(&a.3))
+                        a.5.total_cmp(&b.5).then_with(|| b.4.total_cmp(&a.4))
                     } else {
                         // Both < 99%: pick highest p first, then faster duration.
-                        b.3.total_cmp(&a.3).then_with(|| a.4.total_cmp(&b.4))
+                        b.4.total_cmp(&a.4).then_with(|| a.5.total_cmp(&b.5))
                     }
                 })
-                .then_with(|| a.5.cmp(b.5))
+                .then_with(|| a.6.cmp(b.6))
         })
-        .map(|(_, _, _, _, _, id)| id.to_string())
+        .map(|(_, _, _, _, _, _, id)| id.to_string())
 }
 
 /// Executes an end-to-end routing query strictly on `view` + `forecast` + `req`.
@@ -1876,8 +1894,30 @@ mod tests {
             mk_itin("doomed_4h_000", 240.0, 300.0, 0.0, 0.0),
         ];
         assert_eq!(
-            pick_best_reliable(&rel_itins).as_deref(),
+            pick_best_reliable(&rel_itins, false).as_deref(),
             Some("fast_6h_994")
+        );
+
+        let dl_rel_itins = vec![
+            mk_itin("arr_0603", 300.0, 305.0, 0.998, 0.0),
+            mk_itin("arr_0517", 340.0, 345.0, 0.970, 0.997),
+        ];
+        assert_eq!(
+            pick_best_reliable(&dl_rel_itins, true).as_deref(),
+            Some("arr_0517")
+        );
+        assert_eq!(
+            pick_best_reliable(&dl_rel_itins, false).as_deref(),
+            Some("arr_0603")
+        );
+
+        let dl_partial_itins = vec![
+            mk_itin("arr_late", 300.0, 305.0, 0.998, 0.0),
+            mk_itin("arr_maybe", 360.0, 365.0, 0.920, 0.20),
+        ];
+        assert_eq!(
+            pick_best_reliable(&dl_partial_itins, true).as_deref(),
+            Some("arr_maybe")
         );
     }
 }
