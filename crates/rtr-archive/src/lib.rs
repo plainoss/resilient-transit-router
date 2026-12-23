@@ -54,7 +54,9 @@ pub enum ArchiveError {
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
 
-/// Exact 17-column Silver record mirroring `rtr_core::SILVER_SCHEMA`.
+/// Silver record mirroring `rtr_core::SILVER_SCHEMA` (17 canonical columns)
+/// plus the optional 18th provenance column `source_id` so `cc_by_4` vs
+/// `cc_by_sa_4` feed provenance is preserved per row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SilverRecord {
     pub pred_sec: Option<i32>,
@@ -74,10 +76,15 @@ pub struct SilverRecord {
     pub source_frame_ts_ms: i64,
     pub stop_sequence: i32,
     pub event_kind: String,
+    /// Optional feed/source identifier distinguishing e.g. `siri_has_a_name` (`cc_by_4`)
+    /// from `delfi_gtfs_rt` (`cc_by_sa_4`).
+    #[serde(default)]
+    pub source_id: Option<String>,
 }
 
 impl SilverRecord {
-    /// Validates non-null required strings and checks exact `license_tag` matches expectation.
+    /// Validates non-null required strings, optional `source_id`, and checks exact
+    /// `license_tag` matches expectation.
     pub fn validate(&self, expected_license: &str) -> Result<()> {
         if self.license_tag != expected_license {
             return Err(ArchiveError::License(format!(
@@ -98,6 +105,13 @@ impl SilverRecord {
                     "required Silver column {col:?} must not be empty"
                 )));
             }
+        }
+        if let Some(sid) = &self.source_id
+            && sid.trim().is_empty()
+        {
+            return Err(ArchiveError::Schema(
+                "optional Silver column \"source_id\" must not be empty when present".into(),
+            ));
         }
         Ok(())
     }
@@ -136,8 +150,18 @@ struct SchemaHeader {
     row_count: usize,
 }
 
+/// Optional provenance column appended by `rtr-archive` beyond the 17 canonical
+/// `rtr_core::SILVER_SCHEMA` columns.
+pub const SILVER_SOURCE_ID_COLUMN: &str = "source_id";
+
 fn canonical_column_names() -> Vec<String> {
     SILVER_SCHEMA.iter().map(|f| f.name.to_string()).collect()
+}
+
+fn archive_column_names() -> Vec<String> {
+    let mut cols = canonical_column_names();
+    cols.push(SILVER_SOURCE_ID_COLUMN.to_string());
+    cols
 }
 
 impl ArchiveCodec for ZstdNdjsonCodec {
@@ -148,7 +172,7 @@ impl ArchiveCodec for ZstdNdjsonCodec {
     fn encode(&self, records: &[SilverRecord]) -> Result<Vec<u8>> {
         let mut raw = Vec::new();
         let hdr = SchemaHeader {
-            columns: canonical_column_names(),
+            columns: archive_column_names(),
             row_count: records.len(),
         };
         serde_json::to_writer(&mut raw, &hdr)?;
@@ -180,7 +204,7 @@ impl ArchiveCodec for ZstdNdjsonCodec {
             .next()
             .ok_or_else(|| ArchiveError::Schema("missing schema header line".into()))?;
         let hdr: SchemaHeader = serde_json::from_str(hdr_line)?;
-        if hdr.columns != canonical_column_names() {
+        if hdr.columns != archive_column_names() && hdr.columns != canonical_column_names() {
             return Err(ArchiveError::Schema(
                 "Silver column header mismatch against SILVER_SCHEMA".into(),
             ));
@@ -229,7 +253,7 @@ impl ParquetCodec {
 
     pub fn arrow_schema() -> std::sync::Arc<arrow_schema::Schema> {
         use arrow_schema::{DataType, Field, Schema};
-        let fields: Vec<Field> = SILVER_SCHEMA
+        let mut fields: Vec<Field> = SILVER_SCHEMA
             .iter()
             .map(|f| {
                 let dt = match f.dtype {
@@ -244,6 +268,7 @@ impl ParquetCodec {
                 Field::new(f.name, dt, f.nullable)
             })
             .collect();
+        fields.push(Field::new(SILVER_SOURCE_ID_COLUMN, DataType::Utf8, true));
         std::sync::Arc::new(Schema::new(fields))
     }
 }
@@ -353,6 +378,12 @@ impl ArchiveCodec for ParquetCodec {
                     .map(|r| r.event_kind.as_str())
                     .collect::<Vec<_>>(),
             )),
+            Arc::new(StringArray::from(
+                records
+                    .iter()
+                    .map(|r| r.source_id.as_deref())
+                    .collect::<Vec<_>>(),
+            )),
         ];
         let batch = RecordBatch::try_new(schema.clone(), cols)
             .map_err(|e| ArchiveError::Schema(e.to_string()))?;
@@ -375,10 +406,168 @@ impl ArchiveCodec for ParquetCodec {
         Ok(buf)
     }
 
-    fn decode(&self, _bytes: &[u8]) -> Result<Vec<SilverRecord>> {
-        Err(ArchiveError::Codec(
-            "parquet decode not needed in write-only archive path".into(),
-        ))
+    fn decode(&self, bytes: &[u8]) -> Result<Vec<SilverRecord>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use arrow_array::{
+            Array, BooleanArray, Int8Array, Int32Array, Int64Array, RecordBatch, StringArray,
+        };
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        // parquet 53.x implements ChunkReader for std::fs::File and bytes::Bytes;
+        // materialize through an ephemeral temp file to avoid adding a direct `bytes` dep.
+        struct TempParquetGuard(PathBuf);
+        impl Drop for TempParquetGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        static DECODE_NONCE: AtomicU64 = AtomicU64::new(0);
+        let (tmp_path, mut tmp_file) = {
+            let mut attempt = 0u32;
+            loop {
+                let nonce = DECODE_NONCE.fetch_add(1, Ordering::Relaxed);
+                let candidate = std::env::temp_dir().join(format!(
+                    "rtr_archive_decode_{}_{nonce}.parquet",
+                    std::process::id()
+                ));
+                match fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(f) => break (candidate, f),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(ArchiveError::Io(e)),
+                }
+            }
+        };
+        let _guard = TempParquetGuard(tmp_path);
+        tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
+        use std::io::Seek;
+        tmp_file.rewind()?;
+
+        fn req_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a dyn Array> {
+            batch
+                .column_by_name(name)
+                .map(|c| c.as_ref())
+                .ok_or_else(|| ArchiveError::Schema(format!("missing Parquet column {name:?}")))
+        }
+        fn as_i32<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int32Array> {
+            req_col(batch, name)?
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| ArchiveError::Schema(format!("column {name:?} is not Int32")))
+        }
+        fn as_i64<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Array> {
+            req_col(batch, name)?
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| ArchiveError::Schema(format!("column {name:?} is not Int64")))
+        }
+        fn as_i8<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int8Array> {
+            req_col(batch, name)?
+                .as_any()
+                .downcast_ref::<Int8Array>()
+                .ok_or_else(|| ArchiveError::Schema(format!("column {name:?} is not Int8")))
+        }
+        fn as_bool<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a BooleanArray> {
+            req_col(batch, name)?
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| ArchiveError::Schema(format!("column {name:?} is not Boolean")))
+        }
+        fn as_utf8<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
+            req_col(batch, name)?
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| ArchiveError::Schema(format!("column {name:?} is not Utf8")))
+        }
+        fn req_str(arr: &StringArray, row: usize, name: &str) -> Result<String> {
+            if arr.is_null(row) {
+                return Err(ArchiveError::Schema(format!(
+                    "null value in required Parquet column {name:?} row {row}"
+                )));
+            }
+            Ok(arr.value(row).to_string())
+        }
+        fn opt_str(arr: &StringArray, row: usize) -> Option<String> {
+            (!arr.is_null(row)).then(|| arr.value(row).to_string())
+        }
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(tmp_file)
+            .map_err(|e| ArchiveError::Codec(e.to_string()))?
+            .build()
+            .map_err(|e| ArchiveError::Codec(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| ArchiveError::Codec(e.to_string()))?;
+            let pred_sec = as_i32(&batch, "pred_sec")?;
+            let actual_sec = as_i32(&batch, "actual_sec")?;
+            let delay_mod60_sec = as_i8(&batch, "delay_mod60_sec")?;
+            let obs_age_sec = as_i32(&batch, "obs_age_sec")?;
+            let is_no_data = as_bool(&batch, "is_no_data")?;
+            let journey_uid = as_utf8(&batch, "journey_uid")?;
+            let operator_uid = as_utf8(&batch, "operator_uid")?;
+            let split_role = as_utf8(&batch, "split_role")?;
+            let lineage_parent_uid = as_utf8(&batch, "lineage_parent_uid")?;
+            let split_group_id = as_utf8(&batch, "split_group_id")?;
+            let level_tag = as_utf8(&batch, "level_tag")?;
+            let stop_cluster_id = as_utf8(&batch, "stop_cluster_id")?;
+            let ifopt_id = as_utf8(&batch, "ifopt_id")?;
+            let license_tag = as_utf8(&batch, "license_tag")?;
+            let source_frame_ts_ms = as_i64(&batch, "source_frame_ts_ms")?;
+            let stop_sequence = as_i32(&batch, "stop_sequence")?;
+            let event_kind = as_utf8(&batch, "event_kind")?;
+            // Optional for backward compatibility with legacy 17-column Parquet files.
+            let source_id = match batch.column_by_name(SILVER_SOURCE_ID_COLUMN) {
+                Some(col) => Some(
+                    col.as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| ArchiveError::Schema("column \"source_id\" is not Utf8".into()))?,
+                ),
+                None => None,
+            };
+
+            for row in 0..batch.num_rows() {
+                if obs_age_sec.is_null(row)
+                    || is_no_data.is_null(row)
+                    || source_frame_ts_ms.is_null(row)
+                    || stop_sequence.is_null(row)
+                {
+                    return Err(ArchiveError::Schema(format!(
+                        "null value in required Parquet numeric/bool column at row {row}"
+                    )));
+                }
+                out.push(SilverRecord {
+                    pred_sec: (!pred_sec.is_null(row)).then(|| pred_sec.value(row)),
+                    actual_sec: (!actual_sec.is_null(row)).then(|| actual_sec.value(row)),
+                    delay_mod60_sec: (!delay_mod60_sec.is_null(row))
+                        .then(|| delay_mod60_sec.value(row)),
+                    obs_age_sec: obs_age_sec.value(row),
+                    is_no_data: is_no_data.value(row),
+                    journey_uid: req_str(journey_uid, row, "journey_uid")?,
+                    operator_uid: req_str(operator_uid, row, "operator_uid")?,
+                    split_role: req_str(split_role, row, "split_role")?,
+                    lineage_parent_uid: opt_str(lineage_parent_uid, row),
+                    split_group_id: opt_str(split_group_id, row),
+                    level_tag: req_str(level_tag, row, "level_tag")?,
+                    stop_cluster_id: req_str(stop_cluster_id, row, "stop_cluster_id")?,
+                    ifopt_id: opt_str(ifopt_id, row),
+                    license_tag: req_str(license_tag, row, "license_tag")?,
+                    source_frame_ts_ms: source_frame_ts_ms.value(row),
+                    stop_sequence: stop_sequence.value(row),
+                    event_kind: req_str(event_kind, row, "event_kind")?,
+                    source_id: source_id.and_then(|arr| opt_str(arr, row)),
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -611,6 +800,10 @@ mod tests {
     use super::*;
 
     fn sample_record(license_tag: &str) -> SilverRecord {
+        sample_record_with_source(license_tag, Some("delfi_gtfs_rt"))
+    }
+
+    fn sample_record_with_source(license_tag: &str, source_id: Option<&str>) -> SilverRecord {
         SilverRecord {
             pred_sec: Some(120),
             actual_sec: Some(180),
@@ -629,6 +822,7 @@ mod tests {
             source_frame_ts_ms: 1_766_397_600_000,
             stop_sequence: 1,
             event_kind: "dep".to_string(),
+            source_id: source_id.map(str::to_string),
         }
     }
 
@@ -730,13 +924,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ndjson_preserves_source_id_and_reads_legacy_17_col() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ArchiveWriter::new(dir.path(), ZstdNdjsonCodec::default());
+        let ts = 1_766_397_600i64;
+
+        let cc_by_recs = vec![sample_record_with_source("cc_by_4", Some("siri_has_a_name"))];
+        let cc_by_sa_recs = vec![sample_record_with_source("cc_by_sa_4", Some("delfi_gtfs_rt"))];
+        let r1 = writer
+            .write_silver(&OpenPayload::new(OpenLicense::CcBy4, cc_by_recs.as_slice()), ts)
+            .unwrap();
+        let r2 = writer
+            .write_silver(
+                &OpenPayload::new(OpenLicense::CcBySa4, cc_by_sa_recs.as_slice()),
+                ts,
+            )
+            .unwrap();
+        assert!(r1.path.to_string_lossy().contains("license=cc_by_4"));
+        assert!(r2.path.to_string_lossy().contains("license=cc_by_sa_4"));
+        let d1 = writer.codec().decode(&fs::read(&r1.path).unwrap()).unwrap();
+        let d2 = writer.codec().decode(&fs::read(&r2.path).unwrap()).unwrap();
+        assert_eq!(d1, cc_by_recs);
+        assert_eq!(d2, cc_by_sa_recs);
+
+        // Reject empty source_id.
+        let bad = vec![sample_record_with_source("cc_by_4", Some("   "))];
+        assert!(
+            writer
+                .write_silver(&OpenPayload::new(OpenLicense::CcBy4, bad.as_slice()), ts)
+                .is_err()
+        );
+
+        // Legacy 17-column NDJSON without source_id decodes cleanly with source_id = None.
+        let hdr = SchemaHeader {
+            columns: canonical_column_names(),
+            row_count: 1,
+        };
+        let mut legacy_rec = serde_json::to_value(sample_record("cc_by_sa_4")).unwrap();
+        legacy_rec.as_object_mut().unwrap().remove("source_id");
+        let mut raw = serde_json::to_vec(&hdr).unwrap();
+        raw.push(b'\n');
+        raw.extend_from_slice(&serde_json::to_vec(&legacy_rec).unwrap());
+        raw.push(b'\n');
+        let mut enc = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        enc.write_all(&raw).unwrap();
+        let compressed = enc.finish().unwrap();
+        let decoded = ZstdNdjsonCodec::default().decode(&compressed).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded.first().unwrap().source_id, None);
+    }
+
     #[cfg(feature = "parquet")]
     #[test]
     fn parquet_codec_encodes_exact_silver_schema_with_zstd() {
         let codec = ParquetCodec::default();
-        let recs = vec![sample_record("cc_by_sa_4")];
+        let recs = vec![
+            sample_record_with_source("cc_by_4", Some("siri_has_a_name")),
+            sample_record_with_source("cc_by_sa_4", None),
+        ];
         let bytes = codec.encode(&recs).unwrap();
         assert!(bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1"));
-        assert_eq!(ParquetCodec::arrow_schema().fields().len(), 17);
+        assert_eq!(ParquetCodec::arrow_schema().fields().len(), 18);
+        let decoded = codec.decode(&bytes).unwrap();
+        assert_eq!(decoded, recs);
     }
 }

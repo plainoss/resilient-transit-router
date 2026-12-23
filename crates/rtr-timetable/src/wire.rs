@@ -5,8 +5,13 @@
 //! `#![deny(clippy::indexing_slicing)]`.
 //!
 //! Two formats are supported:
-//! 1. **RTRD v1 (compact delta frame):** `b"RTRD" | version(u16=1) | base_gen(u64)
-//!    | new_gen(u64) | snapshot_ts(i64) | n_entries(u32) | entries... | crc32_le(u32)`.
+//! 1. **RTRD v1/v2 (compact delta frame):**
+//!    - v1 (legacy read-only): `b"RTRD" | version(u16=1) | base_gen(u64) | new_gen(u64)
+//!      | snapshot_ts(i64) | n_entries(u32) | entries... | crc32_le(u32)`.
+//!    - v2 (current): adds `flags(u16)` immediately after `n_entries` carrying
+//!      license/provenance bits (e.g. [`RTRD_FLAG_COMMERCIAL_GATED`]) so
+//!      control->edge replication cannot silently launder gated overlays as open.
+//!
 //!    Encodes changed `TripRt` / `StopEventRt` records relative to a base
 //!    generation using compact varint/fixed fields — designed for `rtr-edge`
 //!    streaming over small payloads without ML dependencies.
@@ -18,11 +23,11 @@
 
 use std::collections::HashMap;
 
-use rtr_core::{EpochSec, RealtimeState};
+use rtr_core::{COMMERCIAL_GATED_TAG, EpochSec, FeedId, RealtimeState};
 use thiserror::Error;
 
 use crate::idx::TripIdx;
-use crate::rt_overlay::{RtOverlay, StopEventRt, TripRt};
+use crate::rt_overlay::{FeedRtMeta, RtOverlay, StopEventRt, TripRt};
 
 // ---- Shared wire constants (matching engine/src/rtrp.rs) -----------------
 
@@ -43,7 +48,13 @@ pub const HEADER_FLAG_MOLN_SHIFT_M1: u16 = 0x0100;
 
 pub const RTRD_MAGIC: [u8; 4] = *b"RTRD";
 pub const RTRD_VERSION_V1: u16 = 1;
+pub const RTRD_VERSION_V2: u16 = 2;
 pub const RTRD_HEADER_BYTES: usize = 34;
+pub const RTRD_HEADER_V2_BYTES: usize = 36;
+/// Header flag bit set when the frame contains or derives from `commercial_gated` data.
+pub const RTRD_FLAG_COMMERCIAL_GATED: u16 = 0x0001;
+/// Mask of all recognized RTRD v2 header flag bits.
+pub const RTRD_KNOWN_FLAGS_MASK: u16 = RTRD_FLAG_COMMERCIAL_GATED;
 
 /// Maximum entries accepted from untrusted wire frames (DoS guard).
 pub const MAX_WIRE_ENTRIES: u32 = 2_000_000;
@@ -76,6 +87,9 @@ pub enum WireError {
 
     #[error("entry count {0} exceeds limit {MAX_WIRE_ENTRIES}")]
     TooManyEntries(u32),
+
+    #[error("commercial_gated RTRD frame rejected by open-only consumer")]
+    CommercialGatedRejected,
 }
 
 /// Pure-Rust IEEE 802.3 CRC32 (matches `crc32fast` used in legacy `rtrp.rs`).
@@ -217,11 +231,20 @@ pub struct RtDeltaFrame {
     pub base_gen: u64,
     pub new_gen: u64,
     pub snapshot_ts: Option<EpochSec>,
+    /// License/provenance header flags (e.g. [`RTRD_FLAG_COMMERCIAL_GATED`]).
+    pub flags: u16,
     pub entries: Vec<RtDeltaEntry>,
 }
 
 impl RtDeltaFrame {
-    /// Computes the minimal delta from `prev` to `next` (omits unchanged trips).
+    /// Returns `true` if [`RTRD_FLAG_COMMERCIAL_GATED`] is set on this frame.
+    #[inline]
+    pub const fn is_commercial_gated(&self) -> bool {
+        (self.flags & RTRD_FLAG_COMMERCIAL_GATED) != 0
+    }
+
+    /// Computes the minimal delta from `prev` to `next` (omits unchanged trips),
+    /// setting [`RTRD_FLAG_COMMERCIAL_GATED`] if either overlay contains gated data.
     pub fn diff(prev: &RtOverlay, next: &RtOverlay) -> Self {
         let mut entries: Vec<RtDeltaEntry> = Vec::new();
         for (&tidx, nrt) in &next.trips {
@@ -241,15 +264,33 @@ impl RtDeltaFrame {
             }
         }
         entries.sort_by_key(|e| e.trip);
+        let flags = if prev.contains_commercial_gated() || next.contains_commercial_gated() {
+            RTRD_FLAG_COMMERCIAL_GATED
+        } else {
+            0
+        };
         Self {
             base_gen: prev.generation,
             new_gen: next.generation,
             snapshot_ts: next.snapshot_ts,
+            flags,
             entries,
         }
     }
 
+    /// Computes an open-only delta, failing with [`WireError::CommercialGatedRejected`]
+    /// if either overlay contains `commercial_gated` data.
+    pub fn diff_open_only(prev: &RtOverlay, next: &RtOverlay) -> Result<Self, WireError> {
+        if prev.contains_commercial_gated() || next.contains_commercial_gated() {
+            return Err(WireError::CommercialGatedRejected);
+        }
+        Ok(Self::diff(prev, next))
+    }
+
     /// Applies this delta onto `overlay` in place, updating `generation` and `snapshot_ts`.
+    ///
+    /// If this frame carries [`RTRD_FLAG_COMMERCIAL_GATED`] and `overlay` is not yet
+    /// tagged gated, a marker [`FeedRtMeta`] is appended so license taint cannot be lost.
     pub fn apply(&self, overlay: &mut RtOverlay) -> Result<(), WireError> {
         if overlay.generation != self.base_gen {
             return Err(WireError::InvalidRecord(format!(
@@ -268,18 +309,73 @@ impl RtDeltaFrame {
                 }
             }
         }
+        if self.is_commercial_gated()
+            && !overlay.contains_commercial_gated()
+            && let Ok(feed_id) = FeedId::new("rtrd_commercial_gated")
+        {
+            let ts = self.snapshot_ts.unwrap_or_else(|| EpochSec::new(0));
+            overlay.feed_meta.push(FeedRtMeta {
+                feed_id,
+                feed_idx: None,
+                feed_timestamp: self.snapshot_ts,
+                last_fetched_ts: ts,
+                last_entity_change_ts: ts,
+                payload_sha256: String::new(),
+                entity_count: self.entries.len() as u64,
+                matched_trips: self.entries.len() as u64,
+                unmatched_entities: 0,
+                added_trips: 0,
+                cancelled_trips: 0,
+                license_tag: Some(COMMERCIAL_GATED_TAG.to_string()),
+            });
+        }
         overlay.generation = self.new_gen;
         overlay.snapshot_ts = self.snapshot_ts;
         Ok(())
     }
 
-    /// Encodes this delta frame with trailing IEEE CRC32.
+    /// Applies this delta only when both frame and target overlay are open-licensed.
+    pub fn apply_open_only(&self, overlay: &mut RtOverlay) -> Result<(), WireError> {
+        if self.is_commercial_gated() || overlay.contains_commercial_gated() {
+            return Err(WireError::CommercialGatedRejected);
+        }
+        self.apply(overlay)
+    }
+
+    /// Encodes this delta frame as RTRD v2 (with header `flags`) and trailing IEEE CRC32.
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        self.encode_with_flags(self.flags)
+    }
+
+    /// Encodes this delta frame ensuring [`RTRD_FLAG_COMMERCIAL_GATED`] is set whenever
+    /// `overlay.contains_commercial_gated()` is true (defense in depth).
+    pub fn encode_for_overlay(&self, overlay: &RtOverlay) -> Result<Vec<u8>, WireError> {
+        let mut flags = self.flags;
+        if overlay.contains_commercial_gated() {
+            flags |= RTRD_FLAG_COMMERCIAL_GATED;
+        }
+        self.encode_with_flags(flags)
+    }
+
+    /// Encodes this delta frame strictly for open-only consumers, rejecting gated frames.
+    pub fn encode_open_only(&self) -> Result<Vec<u8>, WireError> {
+        if self.is_commercial_gated() {
+            return Err(WireError::CommercialGatedRejected);
+        }
+        self.encode_with_flags(self.flags)
+    }
+
+    fn encode_with_flags(&self, flags: u16) -> Result<Vec<u8>, WireError> {
+        if flags & !RTRD_KNOWN_FLAGS_MASK != 0 {
+            return Err(WireError::InvalidRecord(format!(
+                "unknown RTRD header flags {flags:#06x}"
+            )));
+        }
         let n_entries =
             u32::try_from(self.entries.len()).map_err(|_| WireError::TooManyEntries(u32::MAX))?;
-        let mut buf = Vec::with_capacity(RTRD_HEADER_BYTES + self.entries.len() * 24 + 4);
+        let mut buf = Vec::with_capacity(RTRD_HEADER_V2_BYTES + self.entries.len() * 24 + 4);
         buf.extend_from_slice(&RTRD_MAGIC);
-        buf.extend_from_slice(&RTRD_VERSION_V1.to_le_bytes());
+        buf.extend_from_slice(&RTRD_VERSION_V2.to_le_bytes());
         buf.extend_from_slice(&self.base_gen.to_le_bytes());
         buf.extend_from_slice(&self.new_gen.to_le_bytes());
         buf.extend_from_slice(
@@ -289,6 +385,7 @@ impl RtDeltaFrame {
                 .to_le_bytes(),
         );
         buf.extend_from_slice(&n_entries.to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
 
         for e in &self.entries {
             buf.extend_from_slice(&e.trip.0.to_le_bytes());
@@ -349,7 +446,8 @@ impl RtDeltaFrame {
         Ok(buf)
     }
 
-    /// Decodes a delta frame, verifying magic, version, CRC32, and all bounds.
+    /// Decodes an RTRD v1 (legacy, `flags = 0`) or v2 (with header `flags`) frame,
+    /// verifying magic, version, CRC32, flag bits, and all bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         if bytes.len() < RTRD_HEADER_BYTES + 4 {
             return Err(WireError::TooShort(bytes.len()));
@@ -372,9 +470,23 @@ impl RtDeltaFrame {
             return Err(WireError::BadMagic(magic));
         }
         let version = read_u16_le(body, 4).ok_or(WireError::TooShort(bytes.len()))?;
-        if version != RTRD_VERSION_V1 {
-            return Err(WireError::UnsupportedVersion(version));
-        }
+        let (flags, mut off) = match version {
+            RTRD_VERSION_V1 => (0u16, RTRD_HEADER_BYTES),
+            RTRD_VERSION_V2 => {
+                if body.len() < RTRD_HEADER_V2_BYTES {
+                    return Err(WireError::TooShort(bytes.len()));
+                }
+                let f = read_u16_le(body, RTRD_HEADER_BYTES)
+                    .ok_or(WireError::TooShort(bytes.len()))?;
+                if f & !RTRD_KNOWN_FLAGS_MASK != 0 {
+                    return Err(WireError::InvalidRecord(format!(
+                        "unknown RTRD header flags {f:#06x}"
+                    )));
+                }
+                (f, RTRD_HEADER_V2_BYTES)
+            }
+            other => return Err(WireError::UnsupportedVersion(other)),
+        };
         let base_gen = read_u64_le(body, 6).ok_or(WireError::TooShort(bytes.len()))?;
         let new_gen = read_u64_le(body, 14).ok_or(WireError::TooShort(bytes.len()))?;
         let raw_ts = read_i64_le(body, 22).ok_or(WireError::TooShort(bytes.len()))?;
@@ -384,7 +496,6 @@ impl RtDeltaFrame {
             return Err(WireError::TooManyEntries(n_entries));
         }
 
-        let mut off = RTRD_HEADER_BYTES;
         let mut entries = Vec::with_capacity((n_entries as usize).min(4096));
         for _ in 0..n_entries {
             let trip_raw = read_u32_le(body, off).ok_or(WireError::TooShort(bytes.len()))?;
@@ -489,8 +600,19 @@ impl RtDeltaFrame {
             base_gen,
             new_gen,
             snapshot_ts,
+            flags,
             entries,
         })
+    }
+
+    /// Decodes an RTRD frame strictly for open-only consumers, rejecting any frame
+    /// carrying [`RTRD_FLAG_COMMERCIAL_GATED`].
+    pub fn decode_open_only(bytes: &[u8]) -> Result<Self, WireError> {
+        let frame = Self::decode(bytes)?;
+        if frame.is_commercial_gated() {
+            return Err(WireError::CommercialGatedRejected);
+        }
+        Ok(frame)
     }
 }
 
@@ -928,5 +1050,132 @@ mod tests {
             let _ = RtDeltaFrame::decode(sample);
             let _ = LegacyRtrpSnapshot::from_bytes(sample);
         }
+    }
+
+    #[test]
+    fn rtrd_v2_commercial_gated_flag_roundtrip_and_open_only_rejection() {
+        let mut prev = RtOverlay::empty();
+        prev.generation = 1;
+        prev.snapshot_ts = Some(EpochSec::new(1000));
+
+        let mut next = RtOverlay::empty();
+        next.generation = 2;
+        next.snapshot_ts = Some(EpochSec::new(1060));
+        next.feed_meta.push(FeedRtMeta {
+            feed_id: FeedId::new("openboards").unwrap(),
+            feed_idx: None,
+            feed_timestamp: Some(EpochSec::new(1060)),
+            last_fetched_ts: EpochSec::new(1060),
+            last_entity_change_ts: EpochSec::new(1060),
+            payload_sha256: "sha_gated".to_string(),
+            entity_count: 1,
+            matched_trips: 1,
+            unmatched_entities: 0,
+            added_trips: 0,
+            cancelled_trips: 0,
+            license_tag: Some(COMMERCIAL_GATED_TAG.to_string()),
+        });
+        next.set_trip(
+            TripIdx(3),
+            TripRt {
+                trip_delay_sec: Some(120),
+                state: RealtimeState::Delayed(120),
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(1060)),
+                track_overrides: Vec::new(),
+            },
+        );
+
+        // diff sets FLAG_COMMERCIAL_GATED; diff_open_only rejects.
+        assert_eq!(
+            RtDeltaFrame::diff_open_only(&prev, &next),
+            Err(WireError::CommercialGatedRejected)
+        );
+        let gated_frame = RtDeltaFrame::diff(&prev, &next);
+        assert!(gated_frame.is_commercial_gated());
+        assert_eq!(gated_frame.flags, RTRD_FLAG_COMMERCIAL_GATED);
+
+        // encode_open_only rejects gated frame.
+        assert_eq!(
+            gated_frame.encode_open_only(),
+            Err(WireError::CommercialGatedRejected)
+        );
+
+        // Defense in depth: encode_for_overlay forces the flag even if cleared.
+        let mut forged = gated_frame.clone();
+        forged.flags = 0;
+        let encoded = forged.encode_for_overlay(&next).unwrap();
+        let decoded = RtDeltaFrame::decode(&encoded).unwrap();
+        assert!(decoded.is_commercial_gated());
+        assert_eq!(decoded.flags, RTRD_FLAG_COMMERCIAL_GATED);
+
+        // Open-only decode strictly rejects commercial_gated frame.
+        assert_eq!(
+            RtDeltaFrame::decode_open_only(&encoded),
+            Err(WireError::CommercialGatedRejected)
+        );
+
+        // apply_open_only rejects; apply taints target overlay so license is not lost.
+        let mut open_target = RtOverlay::empty();
+        open_target.generation = 1;
+        assert_eq!(
+            decoded.apply_open_only(&mut open_target),
+            Err(WireError::CommercialGatedRejected)
+        );
+        decoded.apply(&mut open_target).unwrap();
+        assert!(open_target.contains_commercial_gated());
+    }
+
+    #[test]
+    fn rtrd_legacy_v1_header_decodes_as_open() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&RTRD_MAGIC);
+        buf.extend_from_slice(&RTRD_VERSION_V1.to_le_bytes());
+        buf.extend_from_slice(&10u64.to_le_bytes()); // base_gen
+        buf.extend_from_slice(&11u64.to_le_bytes()); // new_gen
+        buf.extend_from_slice(&1_766_398_800i64.to_le_bytes()); // snapshot_ts
+        buf.extend_from_slice(&1u32.to_le_bytes()); // n_entries
+        assert_eq!(buf.len(), RTRD_HEADER_BYTES);
+        buf.extend_from_slice(&7u32.to_le_bytes()); // trip 7
+        buf.push(0); // tombstone
+        let crc = crc32_ieee(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+
+        let decoded = RtDeltaFrame::decode_open_only(&buf).unwrap();
+        assert!(!decoded.is_commercial_gated());
+        assert_eq!(decoded.flags, 0);
+        assert_eq!(decoded.base_gen, 10);
+        assert_eq!(decoded.new_gen, 11);
+        assert_eq!(decoded.entries.len(), 1);
+    }
+
+    #[test]
+    fn rtrd_v2_rejects_unknown_flag_bits() {
+        let bad_frame = RtDeltaFrame {
+            base_gen: 1,
+            new_gen: 2,
+            snapshot_ts: None,
+            flags: 0x0080,
+            entries: Vec::new(),
+        };
+        assert!(matches!(
+            bad_frame.encode(),
+            Err(WireError::InvalidRecord(_))
+        ));
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&RTRD_MAGIC);
+        buf.extend_from_slice(&RTRD_VERSION_V2.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        buf.extend_from_slice(&i64::MIN.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0x0080u16.to_le_bytes());
+        let crc = crc32_ieee(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            RtDeltaFrame::decode(&buf),
+            Err(WireError::InvalidRecord(_))
+        ));
     }
 }
