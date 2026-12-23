@@ -43,6 +43,11 @@ pub const INTERIOR_DIP_HALF_MIN_DROP_SEC: i32 = 900;
 /// still trigger when physically implausible relative to `dwell_sec`.
 pub const INTERIOR_DIP_MAX_SCHED_DWELL_SEC: i64 = 300;
 
+/// Minimum delay (seconds) on both the opposite half-event and nearest active
+/// neighbor required to repair an exact-zero (`== 0`) interior single-half dip
+/// on a short dwell (`<= 5 min`, `8 min`).
+pub const INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC: i32 = 480;
+
 /// Conservatively repairs bogus interior near-zero dips (and single-half dips)
 /// emitted by upstream feeds or formed by cross-feed merging between strongly
 /// delayed immediate neighbors.
@@ -176,20 +181,31 @@ pub fn suppress_bogus_interior_dips(
             let dep_gap_sec = i64::from(a).saturating_sub(i64::from(d));
             let dep_exceeds_dwell = is_short_dwell || dep_gap_sec > dwell_sec;
 
+            let zero_arr_dip = is_short_dwell
+                && a == 0
+                && d >= INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC
+                && prev_obs_d.is_some_and(|pd| pd >= INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC);
+            let zero_dep_dip = is_short_dwell
+                && d == 0
+                && a >= INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC
+                && next_obs_d.is_some_and(|nd| nd >= INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC);
+
             if let Some(pd) = prev_obs_d
-                && pd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-                && d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-                && pd.saturating_sub(a) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
-                && arr_gap_sec >= min_arr_gap
+                && ((pd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                    && d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                    && pd.saturating_sub(a) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                    && arr_gap_sec >= min_arr_gap)
+                    || zero_arr_dip)
             {
                 arr_d = Some(((i64::from(pd) + i64::from(d)) / 2) as i32);
                 changed = true;
             } else if let Some(nd) = next_obs_d
-                && a >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-                && nd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-                && dep_gap_sec >= i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
-                && nd.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
-                && dep_exceeds_dwell
+                && ((a >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                    && nd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+                    && dep_gap_sec >= i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
+                    && nd.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                    && dep_exceeds_dwell)
+                    || zero_dep_dip)
             {
                 dep_d = Some(((i64::from(a) + i64::from(nd)) / 2) as i32);
                 changed = true;
@@ -2743,5 +2759,70 @@ mod tests {
         ];
         assert_eq!(suppress_bogus_interior_dips(&mut ev_skip, &sched(240)), 0);
         assert_eq!(ev_skip[2].arr_delay_sec, Some(720));
+    }
+
+    #[test]
+    fn repairs_exact_zero_half_dip_at_8m_ref_and_guards_nonzero_or_lower_delays() {
+        let sched = |dwell: i64| -> Vec<StopTime> {
+            (0..3)
+                .map(|i| {
+                    let arr = 1_766_398_800 + (i as i64) * 600;
+                    StopTime {
+                        arr: SchedEpoch::from_utc(arr),
+                        dep: SchedEpoch::from_utc(arr + dwell),
+                        seq: i as u32,
+                        pickup: true,
+                        drop_off: true,
+                    }
+                })
+                .collect()
+        };
+
+        // 1. ICE 43 (8ejl) Bochum Hbf: prev=9m, curr=9m/0m (dwell=60s), next=10m -> dep repaired to midpoint 570s (9.5m).
+        let mut ev_dep = vec![
+            StopEventRt::from_delays(Some(540), Some(540)),
+            StopEventRt::from_delays(Some(540), Some(0)),
+            StopEventRt::from_delays(Some(600), None),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_dep, &sched(60)), 1);
+        assert_eq!(ev_dep[1].arr_delay_sec, Some(540));
+        assert_eq!(ev_dep[1].dep_delay_sec, Some(570));
+
+        // 2. Mirror exact-zero arrival dip: prev=9m, curr=0m/9m (dwell=60s), next=10m -> arr repaired to 540s (9m).
+        let mut ev_arr = vec![
+            StopEventRt::from_delays(Some(540), Some(540)),
+            StopEventRt::from_delays(Some(0), Some(540)),
+            StopEventRt::from_delays(Some(600), None),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_arr, &sched(60)), 1);
+        assert_eq!(ev_arr[1].arr_delay_sec, Some(540));
+        assert_eq!(ev_arr[1].dep_delay_sec, Some(540));
+
+        // 3. Non-zero dip (la=9m, ld=3m) -> NOT touched (threshold not lowered for non-zero dips).
+        let mut ev_nonzero = vec![
+            StopEventRt::from_delays(Some(540), Some(540)),
+            StopEventRt::from_delays(Some(540), Some(180)),
+            StopEventRt::from_delays(Some(600), None),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_nonzero, &sched(60)), 0);
+        assert_eq!(ev_nonzero[1].dep_delay_sec, Some(180));
+
+        // 4. Below 8m reference (la=4m, ld=0m) -> NOT touched.
+        let mut ev_low = vec![
+            StopEventRt::from_delays(Some(240), Some(240)),
+            StopEventRt::from_delays(Some(240), Some(0)),
+            StopEventRt::from_delays(Some(600), None),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_low, &sched(60)), 0);
+        assert_eq!(ev_low[1].dep_delay_sec, Some(0));
+
+        // 5. Long dwell (> 300s) -> NOT touched by exact-zero 8m rule.
+        let mut ev_long = vec![
+            StopEventRt::from_delays(Some(540), Some(540)),
+            StopEventRt::from_delays(Some(540), Some(0)),
+            StopEventRt::from_delays(Some(600), None),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_long, &sched(600)), 0);
+        assert_eq!(ev_long[1].dep_delay_sec, Some(0));
     }
 }
