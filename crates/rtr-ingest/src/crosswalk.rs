@@ -16,6 +16,7 @@ use std::fs;
 use std::path::Path;
 
 use chrono::NaiveDate;
+use rtr_core::EpochSec;
 use rtr_timetable::{ClusterIdx, StopIdx, Timetable, TripIdx, haversine_m};
 
 use crate::error::IngestError;
@@ -1008,6 +1009,304 @@ impl TripMatcher {
 
         if ambiguous { None } else { best_match }
     }
+
+    /// Fallback multi-stop matcher for opaque GTFS feeds (such as `gtfs.de`
+    /// `fv_free.zip`, which lacks `trip_short_name` and stores line numbers
+    /// rather than train numbers).
+    ///
+    /// Matches candidates that share a compatible category family and hit at
+    /// least two resolved calls in monotonic `stop_pos` order within
+    /// `± tolerance_sec`. Returns `Some(tidx)` **only** when a single trip is
+    /// strictly unique at the maximum matched-call count (never guesses ties).
+    pub fn match_by_stops(
+        &self,
+        tt: &Timetable,
+        calls: &[(ClusterIdx, TripEventKind, EpochSec)],
+        category: &str,
+        tolerance_sec: i64,
+    ) -> Option<TripIdx> {
+        if calls.len() < 2 || tolerance_sec < 0 {
+            return None;
+        }
+        let norm_cat = normalize_train_category(category);
+        let norm_fam = train_category_family(&norm_cat);
+        if norm_cat.is_empty() && norm_fam == "OTHER" {
+            return None;
+        }
+        let min_span = (tolerance_sec.saturating_add(59) / 60).saturating_add(1);
+
+        // Map TripIdx -> Vec<(call_idx, best_stop_pos, best_diff_i64)> (at most one per call).
+        let mut by_trip: HashMap<TripIdx, Vec<(usize, u32, i64)>> = HashMap::new();
+        for (call_idx, &(cluster, kind, aimed_ts)) in calls.iter().enumerate() {
+            let center_min = aimed_ts.get().div_euclid(60);
+            let map = match kind {
+                TripEventKind::Departure => &self.by_cluster_dep_min,
+                TripEventKind::Arrival => &self.by_cluster_arr_min,
+            };
+            for dm in -min_span..=min_span {
+                let Some(bucket) = map.get(&(cluster, center_min + dm)) else {
+                    continue;
+                };
+                for &(tidx, pos_u32) in bucket {
+                    let pos = pos_u32 as usize;
+                    let (Some(tr), Some(st)) = (tt.trip(tidx), tt.stop_time(tidx, pos)) else {
+                        continue;
+                    };
+                    let Some(line) = tt.line(tr.line) else {
+                        continue;
+                    };
+                    if !categories_compatible(&norm_cat, norm_fam, &line.service_class) {
+                        continue;
+                    }
+                    let sched_sec = match kind {
+                        TripEventKind::Departure => st.dep.get(),
+                        TripEventKind::Arrival => st.arr.get(),
+                    };
+                    let Ok(diff_i64) = i64::try_from(sched_sec.abs_diff(aimed_ts.get())) else {
+                        continue;
+                    };
+                    if diff_i64 > tolerance_sec {
+                        continue;
+                    }
+                    let entries = by_trip.entry(tidx).or_default();
+                    if let Some(existing) = entries.iter_mut().find(|(ci, _, _)| *ci == call_idx) {
+                        if diff_i64 < existing.2 {
+                            existing.1 = pos_u32;
+                            existing.2 = diff_i64;
+                        }
+                    } else {
+                        entries.push((call_idx, pos_u32, diff_i64));
+                    }
+                }
+            }
+        }
+
+        let mut best_count: usize = 0;
+        let mut best_trip: Option<TripIdx> = None;
+        let mut tied = false;
+
+        for (tidx, hits) in by_trip {
+            if hits.len() < 2 {
+                continue;
+            }
+            // Longest non-decreasing `stop_pos` chain preserves chronological order.
+            let chain_len = longest_nondecreasing_pos_chain(&hits);
+            if chain_len < 2 {
+                continue;
+            }
+            if chain_len > best_count {
+                best_count = chain_len;
+                best_trip = Some(tidx);
+                tied = false;
+            } else if chain_len == best_count {
+                tied = true;
+            }
+        }
+
+        if tied { None } else { best_trip }
+    }
+
+    /// Fallback single-stop matcher for board APIs (such as DB OpenBoards on
+    /// opaque `gtfs.de` `fv_free.zip`) when `match_trip` misses because the
+    /// timetable lacks `trip_short_name`.
+    ///
+    /// Requires at least one resolved endpoint (`origin_cluster` or
+    /// `dest_cluster`) and a compatible category family. Prefers exact
+    /// `(stops[0] == origin, stops[last] == dest)` over sub-path endpoint
+    /// containment (`origin_pos <= pos <= dest_pos`). Returns `Some(tidx)`
+    /// **only** when the best matching tier has a strict unique candidate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_by_single_stop_and_endpoints(
+        &self,
+        tt: &Timetable,
+        cluster: ClusterIdx,
+        kind: TripEventKind,
+        aimed_ts: EpochSec,
+        category: &str,
+        origin_cluster: Option<ClusterIdx>,
+        dest_cluster: Option<ClusterIdx>,
+        tolerance_sec: i64,
+    ) -> Option<TripIdx> {
+        if (origin_cluster.is_none() && dest_cluster.is_none()) || tolerance_sec < 0 {
+            return None;
+        }
+        let norm_cat = normalize_train_category(category);
+        let norm_fam = train_category_family(&norm_cat);
+        if norm_cat.is_empty() && norm_fam == "OTHER" {
+            return None;
+        }
+        let min_span = (tolerance_sec.saturating_add(59) / 60).saturating_add(1);
+        let center_min = aimed_ts.get().div_euclid(60);
+        let map = match kind {
+            TripEventKind::Departure => &self.by_cluster_dep_min,
+            TripEventKind::Arrival => &self.by_cluster_arr_min,
+        };
+
+        // Rank: (endpoint_tier: 0 = exact first/last, 1 = sub-path containment).
+        let mut best_tier: Option<u8> = None;
+        let mut best_trip: Option<TripIdx> = None;
+        let mut tied = false;
+
+        for dm in -min_span..=min_span {
+            let Some(bucket) = map.get(&(cluster, center_min + dm)) else {
+                continue;
+            };
+            for &(tidx, pos_u32) in bucket {
+                let pos = pos_u32 as usize;
+                let (Some(tr), Some(st)) = (tt.trip(tidx), tt.stop_time(tidx, pos)) else {
+                    continue;
+                };
+                let Some(line) = tt.line(tr.line) else {
+                    continue;
+                };
+                if !categories_compatible(&norm_cat, norm_fam, &line.service_class) {
+                    continue;
+                }
+                let sched_sec = match kind {
+                    TripEventKind::Departure => st.dep.get(),
+                    TripEventKind::Arrival => st.arr.get(),
+                };
+                let Ok(diff_i64) = i64::try_from(sched_sec.abs_diff(aimed_ts.get())) else {
+                    continue;
+                };
+                if diff_i64 > tolerance_sec {
+                    continue;
+                }
+
+                let stops = tt.stops_of_trip(tidx);
+                if stops.is_empty() {
+                    continue;
+                }
+                let exact_origin = origin_cluster.is_none_or(|o| {
+                    stops
+                        .first()
+                        .and_then(|&s| tt.cluster_of(s))
+                        .is_some_and(|c| c == o)
+                });
+                let exact_dest = dest_cluster.is_none_or(|d| {
+                    stops
+                        .last()
+                        .and_then(|&s| tt.cluster_of(s))
+                        .is_some_and(|c| c == d)
+                });
+                let tier = if exact_origin && exact_dest {
+                    0u8
+                } else {
+                    let sub_origin = origin_cluster.is_none_or(|o| {
+                        stops
+                            .get(..=pos)
+                            .is_some_and(|sl| sl.iter().any(|&s| tt.cluster_of(s) == Some(o)))
+                    });
+                    let sub_dest = dest_cluster.is_none_or(|d| {
+                        stops
+                            .get(pos..)
+                            .is_some_and(|sl| sl.iter().any(|&s| tt.cluster_of(s) == Some(d)))
+                    });
+                    if sub_origin && sub_dest {
+                        1u8
+                    } else {
+                        continue;
+                    }
+                };
+
+                match best_tier {
+                    None => {
+                        best_tier = Some(tier);
+                        best_trip = Some(tidx);
+                        tied = false;
+                    }
+                    Some(cur) if tier < cur => {
+                        best_tier = Some(tier);
+                        best_trip = Some(tidx);
+                        tied = false;
+                    }
+                    Some(cur) if tier == cur => {
+                        if best_trip != Some(tidx) {
+                            tied = true;
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        if tied { None } else { best_trip }
+    }
+
+    /// Finds the stop position on `tidx` matching `cluster` and `aimed_ts`
+    /// within `± tolerance_sec`.
+    pub fn find_stop_pos_near(
+        &self,
+        tt: &Timetable,
+        tidx: TripIdx,
+        cluster: ClusterIdx,
+        kind: TripEventKind,
+        aimed_ts: EpochSec,
+        tolerance_sec: i64,
+    ) -> Option<usize> {
+        if tolerance_sec < 0 {
+            return None;
+        }
+        let stops = tt.stops_of_trip(tidx);
+        let times = tt.stop_times_of_trip(tidx);
+        let mut best: Option<(i64, usize)> = None;
+        for (pos, (&sidx, st)) in stops.iter().zip(times.iter()).enumerate() {
+            if tt.cluster_of(sidx) != Some(cluster) {
+                continue;
+            }
+            let sched_sec = match kind {
+                TripEventKind::Departure => st.dep.get(),
+                TripEventKind::Arrival => st.arr.get(),
+            };
+            let Ok(diff_i64) = i64::try_from(sched_sec.abs_diff(aimed_ts.get())) else {
+                continue;
+            };
+            if diff_i64 <= tolerance_sec && best.is_none_or(|(bd, _)| diff_i64 < bd) {
+                best = Some((diff_i64, pos));
+            }
+        }
+        best.map(|(_, pos)| pos)
+    }
+}
+
+fn categories_compatible(norm_cat: &str, norm_fam: &str, tr_service_class: &str) -> bool {
+    let tr_cat = normalize_train_category(tr_service_class);
+    let tr_fam = train_category_family(&tr_cat);
+    if norm_fam != "OTHER" {
+        norm_fam == tr_fam
+    } else {
+        !norm_cat.is_empty() && norm_cat == tr_cat
+    }
+}
+
+fn longest_nondecreasing_pos_chain(hits: &[(usize, u32, i64)]) -> usize {
+    let n = hits.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut dp = vec![1usize; n];
+    let mut best = 1usize;
+    for i in 0..n {
+        let Some(&(_, pos_i, _)) = hits.get(i) else {
+            continue;
+        };
+        let mut cur = 1usize;
+        for j in 0..i {
+            let Some(&(_, pos_j, _)) = hits.get(j) else {
+                continue;
+            };
+            if pos_j <= pos_i
+                && let Some(&dp_j) = dp.get(j)
+            {
+                cur = cur.max(dp_j.saturating_add(1));
+            }
+        }
+        if let Some(slot) = dp.get_mut(i) {
+            *slot = cur;
+        }
+        best = best.max(cur);
+    }
+    best
 }
 
 #[cfg(test)]

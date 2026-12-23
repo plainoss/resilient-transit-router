@@ -202,7 +202,13 @@ Note on `live_overlay.last_refresh_source`: mapped directly from `active_sources
 - `openboards` / `commercial_gated` files anywhere in `bronze/` (and `silver/` absent): **`0`**
 
 ### Operational Follow-Ups Observed
-- **`rtr_siri_matched_trips` = `20` (of `1,519` live journeys):** `siri_rt.rs` currently populates `StationCrosswalk` from `data/openboards_hubs.json` (63 hubs) only; also loading `data/raw/stations.csv` will expand IFOPT/EVA resolution across the full German rail network.
+- **Opaque `gtfs.de` `fv_free.zip` LD trip matching (`match_by_stops` + `match_by_single_stop_and_endpoints`) — FIXED:**
+  - `fv_free.zip` lacks `trip_short_name` in `trips.txt` and stores line numbers (`ICE 11`) instead of train numbers (`990`) in `routes.txt`, while `stations.csv` has no `ifopt` column.
+  - Wired optional `stations.csv` (`db_id` join, **`29,364`** stations loaded) into both `siri_rt.rs` and `openboards_rt.rs`, plus added strict unambiguous `TripMatcher::match_by_stops` (`>= 2` chronological calls within `±60 s`, compatible `cat_family`, zero ties) in `eu_xml.rs` and `TripMatcher::match_by_single_stop_and_endpoints` (exact-endpoint priority + sub-path containment, zero ties) + `transport.direction` fallback in `openboards.rs`.
+  - **Live Mode 1 BEFORE vs AFTER (single OB cycle, `0` errors, `0` 429s):**
+    - `rtr_siri_matched_trips`: `20` -> **`1,009`** (**50.5x**, `matched_calls`: `30` -> **`6,140`**, `unmatched_journeys`: `1,350` -> **`345`**, `cancelled_trips`: `0` -> **`3`**)
+    - `rtr_openboards_matched_trips`: `602` -> **`793`** (`+31.7%`; `platform_swaps`: `18` -> **`38`**, `cancels`: `12` -> **`25`**)
+    - `rtr_rt_matched_trips` (combined): `8,086` (vs `7,464` `:8084` baseline) -> **`9,056`** (**`+1,592` / `+21.3%`** over `:8084` baseline!)
 - **OpenBoards `CITY_TRAIN` truncations:** `6` warnings in Mode 1 (all `8011162` Berlin S-Bahn) and `5` in Mode 2 (`8011162`, `8000261`) with `0` HTTP `429`s — consider a shorter `lookahead_min` (e.g., `30`) or separate S-Bahn handling if S-Bahn completeness beyond 50 entries matters.
 
 ### Teardown Verification

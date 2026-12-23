@@ -313,6 +313,29 @@ pub fn decode_siri_et_into_overlay(
             }
         }
 
+        // Fallback for opaque GTFS feeds (e.g. `gtfs.de` `fv_free.zip`, which
+        // lacks `trip_short_name` and stores line numbers rather than train
+        // numbers): unambiguous multi-stop `(cluster, aimed_time, cat_family)`.
+        if matched_trip.is_none() {
+            let sig_calls: Vec<(rtr_timetable::ClusterIdx, TripEventKind, EpochSec)> =
+                resolved_calls
+                    .iter()
+                    .filter(|(_, call)| !call.extra_call)
+                    .filter_map(|&(cluster, call)| {
+                        if let Some(dep_sec) = call.aimed_departure_sec {
+                            Some((cluster, TripEventKind::Departure, EpochSec::new(dep_sec)))
+                        } else {
+                            call.aimed_arrival_sec.map(|arr_sec| {
+                                (cluster, TripEventKind::Arrival, EpochSec::new(arr_sec))
+                            })
+                        }
+                    })
+                    .collect();
+            if sig_calls.len() >= 2 {
+                matched_trip = matcher.match_by_stops(tt, &sig_calls, &norm_cat, 60);
+            }
+        }
+
         let Some(tidx) = matched_trip else {
             if journey_had_de_call {
                 stats.unmatched_journeys = stats.unmatched_journeys.saturating_add(1);
@@ -2107,5 +2130,176 @@ mod tests {
         assert_eq!(tr.stop_events[1].arr_delay_sec, Some(420));
         assert_eq!(res.stats.matched_calls, 2);
         assert_eq!(res.stats.unmatched_calls, 0);
+    }
+
+    #[test]
+    fn fv_free_line_only_ice_matches_by_stops_and_rejects_ties() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mut add_stop = |id: &str, name: &str, lat: f64, lon: f64| {
+            b.add_stop(RawStop {
+                feed,
+                id: StopId::new(id).unwrap(),
+                name: name.to_string(),
+                lat,
+                lon,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap()
+        };
+        let s_fra = add_stop("de:06412:10", "Frankfurt (Main) Hbf", 50.107, 8.663);
+        let s_man = add_stop("de:08222:2417", "Mannheim Hbf", 49.479, 8.469);
+        let s_stg = add_stop("de:08111:6115", "Stuttgart Hbf", 48.784, 9.181);
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("R_ICE11").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: Some("DB Fernverkehr AG".to_string()),
+                short_name: "ICE 11".to_string(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".to_string(),
+                is_long_distance: true,
+            })
+            .unwrap();
+
+        let d22 = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let st = |ts: &str, seq: u32| StopTime {
+            arr: iso(ts),
+            dep: iso(ts),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        // Unique trip: FRA 20:00 -> MAN 20:40 -> STG 21:20 (NO trip_short_name!).
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("fv_ice_990").unwrap(),
+            service_date: d22,
+            short_name: String::new(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (s_fra, st("2026-12-22T20:00:00+00:00", 0)),
+                (
+                    s_man,
+                    StopTime {
+                        arr: iso("2026-12-22T20:40:00+00:00"),
+                        dep: iso("2026-12-22T20:41:00+00:00"),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (s_stg, st("2026-12-22T21:20:00+00:00", 2)),
+            ],
+        });
+        // Add two identical tied trips at 22:00 -> 22:40 to prove tie rejection.
+        for tid in ["fv_tie_a", "fv_tie_b"] {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: line,
+                id: TripId::new(tid).unwrap(),
+                service_date: d22,
+                short_name: String::new(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (s_fra, st("2026-12-22T22:00:00+00:00", 0)),
+                    (s_man, st("2026-12-22T22:40:00+00:00", 1)),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        let cw = StationCrosswalk::empty();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut hc = HealthCounters::with_defaults();
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Siri><ServiceDelivery>
+  <ResponseTimestamp>2026-12-22T19:50:00+00:00</ResponseTimestamp>
+  <EstimatedVehicleJourney>
+    <FramedVehicleJourneyRef><DataFrameRef>2026-12-22T20:00:00+00:00</DataFrameRef><DatedVehicleJourneyRef>j-990</DatedVehicleJourneyRef></FramedVehicleJourneyRef>
+    <ProductCategoryRef>ICE</ProductCategoryRef>
+    <LineRef>990</LineRef>
+    <EstimatedCalls>
+      <EstimatedCall>
+        <StopPointRef>de:06412:10_G</StopPointRef>
+        <VisitNumber>1</VisitNumber>
+        <AimedDepartureTime>2026-12-22T20:00:00+00:00</AimedDepartureTime>
+        <ExpectedDepartureTime>2026-12-22T20:04:00+00:00</ExpectedDepartureTime>
+      </EstimatedCall>
+      <EstimatedCall>
+        <StopPointRef>de:08222:2417_G</StopPointRef>
+        <VisitNumber>2</VisitNumber>
+        <AimedDepartureTime>2026-12-22T20:41:00+00:00</AimedDepartureTime>
+        <ExpectedDepartureTime>2026-12-22T20:46:00+00:00</ExpectedDepartureTime>
+      </EstimatedCall>
+    </EstimatedCalls>
+    <IsCompleteStopSequence>false</IsCompleteStopSequence>
+  </EstimatedVehicleJourney>
+  <EstimatedVehicleJourney>
+    <FramedVehicleJourneyRef><DataFrameRef>2026-12-22T22:00:00+00:00</DataFrameRef><DatedVehicleJourneyRef>j-tied</DatedVehicleJourneyRef></FramedVehicleJourneyRef>
+    <ProductCategoryRef>ICE</ProductCategoryRef>
+    <LineRef>991</LineRef>
+    <EstimatedCalls>
+      <EstimatedCall>
+        <StopPointRef>de:06412:10_G</StopPointRef>
+        <VisitNumber>1</VisitNumber>
+        <AimedDepartureTime>2026-12-22T22:00:00+00:00</AimedDepartureTime>
+        <ExpectedDepartureTime>2026-12-22T22:05:00+00:00</ExpectedDepartureTime>
+      </EstimatedCall>
+      <EstimatedCall>
+        <StopPointRef>de:08222:2417_G</StopPointRef>
+        <VisitNumber>2</VisitNumber>
+        <AimedArrivalTime>2026-12-22T22:40:00+00:00</AimedArrivalTime>
+        <ExpectedArrivalTime>2026-12-22T22:46:00+00:00</ExpectedArrivalTime>
+      </EstimatedCall>
+    </EstimatedCalls>
+    <IsCompleteStopSequence>false</IsCompleteStopSequence>
+  </EstimatedVehicleJourney>
+</ServiceDelivery></Siri>"#;
+
+        let res = decode_siri_et_into_overlay(
+            xml.as_bytes(),
+            FeedId::new("siri_hasaname").unwrap(),
+            EpochSec::new(1_766_433_000),
+            &tt,
+            &cw,
+            &resolver,
+            &matcher,
+            &mut hc,
+            1,
+        )
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(res.stats.matched_trips, 1);
+        assert_eq!(res.stats.unmatched_journeys, 1);
+        let t990 = tt
+            .trip_idx(&TripId::new("fv_ice_990").unwrap(), d22)
+            .unwrap();
+        let tr = res.overlay.trips.get(&t990).unwrap();
+        assert_eq!(tr.stop_events[0].dep_delay_sec, Some(240));
+        assert_eq!(tr.stop_events[1].dep_delay_sec, Some(300));
     }
 }

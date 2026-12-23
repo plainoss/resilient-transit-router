@@ -1609,7 +1609,13 @@ pub fn decode_openboards_into_overlay(
                 dest_eva: jinfo
                     .and_then(|ji| ji.destination.as_ref())
                     .and_then(|d| d.eva_number.as_deref())
-                    .and_then(normalize_eva_ref),
+                    .and_then(normalize_eva_ref)
+                    .or_else(|| {
+                        tr.and_then(|t| t.direction.as_ref())
+                            .and_then(|dir| dir.stop_places.first())
+                            .and_then(|sp| sp.eva_number.as_deref())
+                            .and_then(normalize_eva_ref)
+                    }),
                 scheduled_start_epoch,
             };
 
@@ -1707,19 +1713,60 @@ pub fn decode_openboards_into_overlay(
             BoardDirection::Departure => TripEventKind::Departure,
             BoardDirection::Arrival => TripEventKind::Arrival,
         };
-        let matched = matcher.match_trip(
-            tt,
-            &TripMatchKey {
-                service_date: ev.service_date,
-                category: &ev.category,
-                train_number: ev.train_number.as_deref(),
-                line_name: ev.line_name.as_deref(),
-                cluster,
-                sched_epoch_sec: ev.time_schedule_epoch,
-                event_kind,
-                tolerance_sec: DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
-            },
-        );
+        let matched = matcher
+            .match_trip(
+                tt,
+                &TripMatchKey {
+                    service_date: ev.service_date,
+                    category: &ev.category,
+                    train_number: ev.train_number.as_deref(),
+                    line_name: ev.line_name.as_deref(),
+                    cluster,
+                    sched_epoch_sec: ev.time_schedule_epoch,
+                    event_kind,
+                    tolerance_sec: DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
+                },
+            )
+            .or_else(|| {
+                // Fallback for opaque GTFS feeds lacking `trip_short_name`
+                // (e.g. `gtfs.de` `fv_free.zip` where routes store line numbers
+                // like `ICE 11` rather than train numbers like `ICE 929`).
+                let origin_cluster = ev.origin_eva.as_deref().and_then(|e| {
+                    match resolver.resolve(Some(e), None, None, None, crosswalk) {
+                        StopResolveOutcome::Resolved { cluster, .. } => Some(cluster),
+                        _ => None,
+                    }
+                });
+                let dest_cluster = ev.dest_eva.as_deref().and_then(|e| {
+                    match resolver.resolve(Some(e), None, None, None, crosswalk) {
+                        StopResolveOutcome::Resolved { cluster, .. } => Some(cluster),
+                        _ => None,
+                    }
+                });
+                let aimed_ts = EpochSec::new(ev.time_schedule_epoch);
+                let tidx = matcher.match_by_single_stop_and_endpoints(
+                    tt,
+                    cluster,
+                    event_kind,
+                    aimed_ts,
+                    &ev.category,
+                    origin_cluster,
+                    dest_cluster,
+                    DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
+                )?;
+                let stop_pos = matcher.find_stop_pos_near(
+                    tt,
+                    tidx,
+                    cluster,
+                    event_kind,
+                    aimed_ts,
+                    DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
+                )?;
+                Some(crate::crosswalk::TripMatch {
+                    trip_idx: tidx,
+                    stop_pos,
+                })
+            });
 
         let Some(m) = matched else {
             if ev.is_extra {
@@ -3014,5 +3061,226 @@ mod tests {
             RealtimeState::Cancelled
         );
         assert_eq!(out_bc.inner().stats.trip_cancels, 1);
+    }
+
+    #[test]
+    fn fv_free_line_only_ice_matches_by_single_stop_and_endpoints_and_rejects_ties() {
+        use rtr_core::{LevelTag, RouteId, SchedEpoch, StopId, TripId, TzId};
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+        };
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s_fra = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8000105").unwrap(),
+                name: "Frankfurt (Main) Hbf".into(),
+                lat: 50.107,
+                lon: 8.663,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("9".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s_bln = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8011160").unwrap(),
+                name: "Berlin Hbf".into(),
+                lat: 52.525,
+                lon: 13.369,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("12".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s_mun = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8000261").unwrap(),
+                name: "München Hbf".into(),
+                lat: 48.140,
+                lon: 11.558,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("20".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("R_ICE11").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: Some("DB Fernverkehr AG".into()),
+                short_name: "ICE 11".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let d23 = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let t_dep = parse_rfc3339_epoch_sec("2026-12-23T20:30:00+01:00")
+            .unwrap()
+            .0;
+        let t_arr = t_dep + 14_400;
+        let mk_st = |ts: i64, seq: u32| StopTime {
+            arr: SchedEpoch::from_epoch(EpochSec::new(ts)),
+            dep: SchedEpoch::from_epoch(EpochSec::new(ts)),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        // Two ICE trips depart FRA at exact same minute (different destinations -> disambiguated by dest_eva!).
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("fv_ice_bln").unwrap(),
+            service_date: d23,
+            short_name: String::new(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![(s_fra, mk_st(t_dep, 0)), (s_bln, mk_st(t_arr, 1))],
+        });
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("fv_ice_mun").unwrap(),
+            service_date: d23,
+            short_name: String::new(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![(s_fra, mk_st(t_dep, 0)), (s_mun, mk_st(t_arr, 1))],
+        });
+        // Add an exact duplicate tied trip to Berlin at t_dep + 3600 to prove tie rejection.
+        let t_tie = t_dep + 3600;
+        for tid in ["fv_ice_tie_1", "fv_ice_tie_2"] {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: line,
+                id: TripId::new(tid).unwrap(),
+                service_date: d23,
+                short_name: String::new(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![(s_fra, mk_st(t_tie, 0)), (s_bln, mk_st(t_tie + 14_400, 1))],
+            });
+        }
+        let tt = b.build().unwrap();
+        let mut cw = StationCrosswalk::empty();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut health = HealthCounters::with_defaults();
+
+        let resp = BoardResponse {
+            departures: vec![
+                BoardEntry {
+                    eva_number: Some("8000105".into()),
+                    journey_id: Some("J_ICE929".into()),
+                    time_schedule: Some("2026-12-23T20:30:00+01:00".into()),
+                    time: Some("2026-12-23T20:37:00+01:00".into()),
+                    time_type: Some("REAL".into()),
+                    journey_info: Some(JourneyInfo {
+                        origin: Some(StopPlaceRef {
+                            eva_number: Some("8000105".into()),
+                            ..Default::default()
+                        }),
+                        destination: Some(StopPlaceRef {
+                            eva_number: Some("8011160".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    transport: Some(TransportInfo {
+                        category: Some("ICE".into()),
+                        journey_number: Some(929),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                BoardEntry {
+                    eva_number: Some("8000105".into()),
+                    journey_id: Some("J_ICE930_TIE".into()),
+                    time_schedule: Some("2026-12-23T21:30:00+01:00".into()),
+                    time: Some("2026-12-23T21:35:00+01:00".into()),
+                    time_type: Some("REAL".into()),
+                    journey_info: Some(JourneyInfo {
+                        origin: Some(StopPlaceRef {
+                            eva_number: Some("8000105".into()),
+                            ..Default::default()
+                        }),
+                        destination: Some(StopPlaceRef {
+                            eva_number: Some("8011160".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    transport: Some(TransportInfo {
+                        category: Some("ICE".into()),
+                        journey_number: Some(930),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let batches = vec![GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
+            direction: BoardDirection::Departure,
+            requested_evas: vec!["8000105".into()],
+            board_config: BoardConfiguration::Direct,
+            response: resp,
+            raw_sha256: "aa".repeat(32),
+            truncated_types: vec![],
+            elapsed: Duration::from_millis(1),
+        })];
+        let out = decode_openboards_into_overlay(
+            &batches,
+            FeedId::new("openboards").unwrap(),
+            EpochSec::new(t_dep),
+            &tt,
+            &mut cw,
+            &resolver,
+            &matcher,
+            &mut health,
+            1,
+        );
+        assert_eq!(out.inner().stats.matched_trips, 1);
+        assert_eq!(out.inner().stats.unmatched_entries, 1);
+        let t_bln = tt
+            .trip_idx(&TripId::new("fv_ice_bln").unwrap(), d23)
+            .unwrap();
+        assert_eq!(
+            out.inner()
+                .overlay
+                .trips
+                .get(&t_bln)
+                .and_then(|t| t.stop_events.first())
+                .and_then(|e| e.dep_delay_sec),
+            Some(420)
+        );
     }
 }
