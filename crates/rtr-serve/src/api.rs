@@ -1926,19 +1926,24 @@ fn reconcile_metrics_with_fallbacks(
     };
     let on_plan_dur = (plan_sched_arr_min - dep_min_local_f64).max(0.0);
     let rem_mass = (1.0 - fb_sum).max(0.0);
-    let mut atoms: Vec<(f64, f64)> = Vec::with_capacity(fb_atoms.len() + 5);
+    let mut atoms: Vec<(f64, f64)> = Vec::with_capacity(fb_atoms.len() + 6);
     atoms.extend(fb_atoms);
     if rem_mass > 1e-9 {
-        let on_plan_q = [
-            metrics.p10_duration_min.unwrap_or(on_plan_dur),
-            metrics.p50_duration_min.unwrap_or(on_plan_dur),
-            metrics.p80_duration_min.unwrap_or(on_plan_dur),
-            metrics.p90_duration_min.unwrap_or(on_plan_dur),
-            metrics.p95_duration_min.unwrap_or(mc_exp),
-        ];
-        // Spread residual non-fallback mass across the MC quantiles so small/medium
-        // fallbacks retain full on-plan uncertainty without collapsing to a point mass.
-        let weights = [0.20, 0.30, 0.25, 0.15, 0.10];
+        let prev_p10 = metrics.p10_duration_min.unwrap_or(on_plan_dur);
+        let prev_p50 = metrics.p50_duration_min.unwrap_or(on_plan_dur);
+        let prev_p80 = metrics.p80_duration_min.unwrap_or(on_plan_dur);
+        let prev_p90 = metrics.p90_duration_min.unwrap_or(on_plan_dur);
+        let prev_p95 = metrics.p95_duration_min.unwrap_or(mc_exp).max(prev_p90);
+        let prev_cvar90 = metrics
+            .cvar90_duration_min
+            .unwrap_or(prev_p95)
+            .max(prev_p95);
+        // Represent the top 10% tail with (prev_p95 @ 0.05, 2*prev_cvar90 - prev_p95 @ 0.05)
+        // so both p95 and CVaR90 of the residual MC distribution are preserved exactly
+        // without crashing a real heavy delay tail on small/moderate fallbacks.
+        let tail_hi = (2.0 * prev_cvar90 - prev_p95).max(prev_cvar90);
+        let on_plan_q = [prev_p10, prev_p50, prev_p80, prev_p90, prev_p95, tail_hi];
+        let weights = [0.20, 0.30, 0.30, 0.10, 0.05, 0.05];
         for (q_dur, w) in on_plan_q.into_iter().zip(weights) {
             atoms.push((q_dur.max(0.0), rem_mass * w));
         }
@@ -2024,6 +2029,125 @@ fn mark_pareto_optimal(itineraries: &mut [ItineraryApiView]) {
             le_all && lt_one
         });
         it.metrics.is_pareto_optimal = !dominated;
+    }
+}
+
+struct ApiWinners {
+    tradeoff: Option<String>,
+    reliable: Option<String>,
+    mean: Option<String>,
+    cvar90: Option<String>,
+    p90: Option<String>,
+}
+
+/// Recomputes `best_*_id` winners from the post-reconciliation `ItineraryApiView`
+/// slice so headline badges always agree with fallback-adjusted metrics and
+/// `is_pareto_optimal` (excluding canceled itineraries whenever any viable exists).
+fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> ApiWinners {
+    let pick_min = |key: &dyn Fn(&ItineraryApiView) -> Option<f64>| -> Option<String> {
+        itineraries
+            .iter()
+            .filter_map(|it| key(it).map(|v| (it.is_canceled, v, it.id.as_str())))
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(b.2))
+            })
+            .map(|(_, _, id)| id.to_string())
+    };
+    let best_tradeoff_id = if has_deadline {
+        itineraries
+            .iter()
+            .filter_map(|it| {
+                if !it.metrics.has_forecast {
+                    return None;
+                }
+                let ent = finite_opt(it.metrics.entropic_score_min)?;
+                let p_dl = finite_opt(it.metrics.prob_arrive_by_deadline).unwrap_or(0.0);
+                let dl_tier: u8 = if p_dl >= 0.5 {
+                    0
+                } else if p_dl > 0.0 {
+                    1
+                } else {
+                    2
+                };
+                Some((it.is_canceled, dl_tier, ent, it.id.as_str()))
+            })
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.3.cmp(b.3))
+            })
+            .map(|(_, _, _, id)| id.to_string())
+    } else {
+        pick_min(&|it| {
+            it.metrics
+                .has_forecast
+                .then_some(it.metrics.entropic_score_min)
+                .flatten()
+                .filter(|v| v.is_finite())
+        })
+    };
+    let best_mean_id = pick_min(&|it| {
+        it.metrics
+            .has_forecast
+            .then_some(it.metrics.expected_duration_min)
+            .flatten()
+            .filter(|v| v.is_finite())
+    });
+    let best_cvar90_id = pick_min(&|it| {
+        it.metrics
+            .has_forecast
+            .then_some(it.metrics.cvar90_duration_min)
+            .flatten()
+            .filter(|v| v.is_finite())
+    });
+    let best_p90_id = pick_min(&|it| {
+        it.metrics
+            .has_forecast
+            .then_some(it.metrics.p90_duration_min)
+            .flatten()
+            .filter(|v| v.is_finite())
+    });
+    let best_reliable_id = itineraries
+        .iter()
+        .filter_map(|it| {
+            if !it.metrics.has_forecast {
+                return None;
+            }
+            let p = finite_opt(it.metrics.prob_on_time_15m)?;
+            let dur =
+                finite_opt(it.metrics.expected_duration_min).unwrap_or(it.scheduled_duration_min);
+            let is_top_tier = p >= 0.99;
+            Some((
+                it.is_canceled,
+                !is_top_tier,
+                is_top_tier,
+                p,
+                dur,
+                it.id.as_str(),
+            ))
+        })
+        .min_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| {
+                    if a.2 {
+                        a.4.total_cmp(&b.4).then_with(|| b.3.total_cmp(&a.3))
+                    } else {
+                        b.3.total_cmp(&a.3).then_with(|| a.4.total_cmp(&b.4))
+                    }
+                })
+                .then_with(|| a.5.cmp(b.5))
+        })
+        .map(|(_, _, _, _, _, id)| id.to_string());
+    ApiWinners {
+        tradeoff: best_tradeoff_id,
+        reliable: best_reliable_id,
+        mean: best_mean_id,
+        cvar90: best_cvar90_id,
+        p90: best_p90_id,
     }
 }
 
@@ -3251,12 +3375,13 @@ async fn execute_route(
     } else {
         None
     };
-    let reconcile_winner = |orig: &Option<String>| -> Option<String> {
-        match orig {
+    let winners = pick_api_winners(&itineraries, req.deadline_min.is_some());
+    let reconcile_winner = |recomp: Option<String>, orig: &Option<String>| -> Option<String> {
+        recomp.or_else(|| match orig {
             Some(id) if kept_ids.contains(id.as_str()) => Some(id.clone()),
             Some(_) => single_kept.clone(),
             None => None,
-        }
+        })
     };
     let best_tradeoff_id = if let Some(ref k) = single_kept {
         if route.best_tradeoff_id.is_some()
@@ -3267,12 +3392,12 @@ async fn execute_route(
             None
         }
     } else {
-        reconcile_winner(&route.best_tradeoff_id)
+        reconcile_winner(winners.tradeoff, &route.best_tradeoff_id)
     };
-    let best_reliable_id = reconcile_winner(&route.best_reliable_id);
-    let best_mean_id = reconcile_winner(&route.best_mean_id);
-    let best_cvar90_id = reconcile_winner(&route.best_cvar90_id);
-    let best_p90_id = reconcile_winner(&route.best_p90_id);
+    let best_reliable_id = reconcile_winner(winners.reliable, &route.best_reliable_id);
+    let best_mean_id = reconcile_winner(winners.mean, &route.best_mean_id);
+    let best_cvar90_id = reconcile_winner(winners.cvar90, &route.best_cvar90_id);
+    let best_p90_id = reconcile_winner(winners.p90, &route.best_p90_id);
 
     let miss_penalty_min = req
         .miss_penalty_min
@@ -4348,6 +4473,112 @@ mod tests {
         mark_pareto_optimal(&mut views);
         let flags: Vec<bool> = views.iter().map(|v| v.metrics.is_pareto_optimal).collect();
         assert_eq!(flags, vec![true, false, true]);
+
+        // Small 2% fallback at 120m must NOT crash a real heavy on-plan CVaR90 tail (110m).
+        let mut heavy = MetricsApiView {
+            has_forecast: true,
+            expected_arr_min: Some(60.0),
+            expected_duration_min: Some(60.0),
+            p10_duration_min: Some(50.0),
+            p50_duration_min: Some(58.0),
+            p80_duration_min: Some(70.0),
+            p90_duration_min: Some(80.0),
+            p95_duration_min: Some(90.0),
+            cvar90_duration_min: Some(110.0),
+            entropic_score_min: Some(64.0),
+            prob_no_missed_transfer: Some(0.98),
+            prob_origin_cancel: Some(0.02),
+            prob_on_time_10m: Some(0.90),
+            prob_on_time_15m: Some(0.95),
+            prob_zugbindung_lifted_20m: Some(0.0),
+            prob_fahrgastrechte_60m: Some(0.02),
+            p90_arr_min: Some(80.0),
+            cvar90_arr_min: Some(110.0),
+            delta_vs_fastest_min: None,
+            prob_within_fastest_20m: None,
+            prob_arrive_by_deadline: Some(1.0),
+            is_pareto_optimal: false,
+            is_fsd_dominated: false,
+            fsd_dominated_by: None,
+            arrival_peaks: Vec::new(),
+        };
+        let tiny_fb = FallbackOptionApiView {
+            trigger_label: "If canceled".to_string(),
+            next_trip_id: "b1".to_string(),
+            next_route_short: "ICE 2".to_string(),
+            next_dep_min: 15,
+            next_live_dep_delay_min: None,
+            next_eff_dep_min: 15.0,
+            wait_added_min: 15.0,
+            scheduled_final_arr_min: 120,
+            expected_final_arr_min: 120.0,
+            expected_added_delay_min: 60.0,
+            later_than_plan_min: 60,
+            trigger_prob: 0.02,
+            joint_prob: 0.02,
+            min_trigger_delay_min: 0,
+            max_trigger_delay_min: 0,
+            catch_prob: 1.0,
+            expected_trigger_arr_min: 0.0,
+            missed_route_short: "ICE 1".to_string(),
+            missed_dep_min: 0,
+            walk_min: 0,
+            fallback_legs: Vec::new(),
+        };
+        reconcile_metrics_with_fallbacks(&mut heavy, &[], &[tiny_fb], 0.0, 60.0, None, 0.025);
+        assert!(
+            heavy.cvar90_duration_min.unwrap() >= 110.0,
+            "2% fallback crashed cvar90 to {:?}",
+            heavy.cvar90_duration_min
+        );
+
+        // Post-reconciliation winner selection: late dominant fallback loses best_tradeoff_id
+        // and best_mean_id to the viable alternative.
+        let mut late_reconciled = mk_view("late_fb", 333.0, 338.0, 0.04);
+        late_reconciled.metrics.entropic_score_min = Some(334.0);
+        late_reconciled.metrics.prob_arrive_by_deadline = Some(1.0);
+        let fb_late = FallbackOptionApiView {
+            trigger_label: "If >=+1m late".to_string(),
+            next_trip_id: "ice11".to_string(),
+            next_route_short: "ICE 11".to_string(),
+            next_dep_min: 205,
+            next_live_dep_delay_min: None,
+            next_eff_dep_min: 205.0,
+            wait_added_min: 86.0,
+            scheduled_final_arr_min: 403,
+            expected_final_arr_min: 404.0,
+            expected_added_delay_min: 87.0,
+            later_than_plan_min: 86,
+            trigger_prob: 0.96,
+            joint_prob: 0.95,
+            min_trigger_delay_min: 1,
+            max_trigger_delay_min: 999,
+            catch_prob: 1.0,
+            expected_trigger_arr_min: 200.0,
+            missed_route_short: "RE 1".to_string(),
+            missed_dep_min: 119,
+            walk_min: 12,
+            fallback_legs: Vec::new(),
+        };
+        reconcile_metrics_with_fallbacks(
+            &mut late_reconciled.metrics,
+            &[],
+            &[fb_late],
+            0.0,
+            317.0,
+            Some(380.0),
+            0.025,
+        );
+        let viable_alt = mk_view("viable_alt", 360.0, 370.0, 0.99);
+        let mut viable_alt = viable_alt;
+        viable_alt.metrics.prob_arrive_by_deadline = Some(1.0);
+        let pool = vec![late_reconciled, viable_alt];
+        let w = pick_api_winners(&pool, true);
+        assert_eq!(w.tradeoff.as_deref(), Some("viable_alt"));
+        assert_eq!(w.reliable.as_deref(), Some("viable_alt"));
+        assert_eq!(w.mean.as_deref(), Some("viable_alt"));
+        assert_eq!(w.cvar90.as_deref(), Some("viable_alt"));
+        assert_eq!(w.p90.as_deref(), Some("viable_alt"));
     }
 
     #[test]

@@ -682,8 +682,11 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .into_iter()
                 .flatten()
                 .rev()
-                .find(|prev| !prev.is_unavailable() && prev.state != RealtimeState::NoData)
-                .and_then(|prev| prev.dep_delay_sec.or(prev.arr_delay_sec));
+                .find_map(|prev| {
+                    (!prev.is_unavailable() && prev.state != RealtimeState::NoData)
+                        .then_some(prev.dep_delay_sec.or(prev.arr_delay_sec))
+                        .flatten()
+                });
             if let Some(d) = upstream_d {
                 if state == RealtimeState::NoData {
                     state = if d > 0 {
