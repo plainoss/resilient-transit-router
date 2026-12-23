@@ -111,6 +111,30 @@ struct LiveOverlayBody {
     simulated_trip_ids: Vec<String>,
 }
 
+pub(crate) fn live_refresh_source_label(
+    active_sources: &[String],
+    matched_trips: u64,
+) -> &'static str {
+    if matched_trips == 0 {
+        return "none";
+    }
+    let has_ob = active_sources.iter().any(|s| s == "openboards");
+    let has_siri = active_sources
+        .iter()
+        .any(|s| s == "siri" || s == "siri-hasaname");
+    let has_gtfs = active_sources.iter().any(|s| s == "gtfs-rt");
+    match (has_ob, has_siri, has_gtfs) {
+        (true, true, true) => "live:openboards+siri+gtfs-rt",
+        (true, true, false) => "live:openboards+siri",
+        (true, false, true) => "live:openboards+gtfs-rt",
+        (true, false, false) => "live:openboards",
+        (false, true, true) => "live:siri+gtfs-rt",
+        (false, true, false) => "live:siri-hasaname",
+        (false, false, true) => "live:gtfs-rt",
+        (false, false, false) => "live:gtfs-rt",
+    }
+}
+
 fn build_live_overlay(
     a: &Assessment,
     cancelled_trips: u64,
@@ -194,11 +218,7 @@ pub async fn health(State(state): Shared) -> Response {
     let status = if a.ready { "ok" } else { "degraded" };
     let stations = timetable.clusters;
     let trips = timetable.trips;
-    let live_source = if a.rt.matched_trips > 0 {
-        "live:gtfs-rt"
-    } else {
-        "none"
-    };
+    let live_source = live_refresh_source_label(&a.rt.active_sources, a.rt.matched_trips);
     let live = build_live_overlay(
         &a,
         state.world.overlay_cancelled_trips(),
@@ -2795,11 +2815,7 @@ async fn execute_route(
     let manifest = stamp(state, &snapshot, now, route.rng_record.replay_stamp())?;
     let a = assess_for_snapshot(state, Some(&snapshot), now);
     let route_degraded = !route.forecast_availability.is_available();
-    let live_source = if a.rt.matched_trips > 0 {
-        "live:gtfs-rt"
-    } else {
-        "none"
-    };
+    let live_source = live_refresh_source_label(&a.rt.active_sources, a.rt.matched_trips);
     let live_cancelled = sim_rt
         .as_ref()
         .map_or(snapshot.cancelled_trips, |s| s.cancelled_trips);
@@ -3222,6 +3238,44 @@ mod tests {
             resolve_display_stop_name(&tt, Some(koeln), "Köln Hbf"),
             "Köln Hbf"
         );
+    }
+
+    #[test]
+    fn live_refresh_source_label_covers_all_combinations() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            live_refresh_source_label(&s(&["openboards", "siri", "gtfs-rt"]), 0),
+            "none"
+        );
+        assert_eq!(
+            live_refresh_source_label(&s(&["openboards", "siri", "gtfs-rt"]), 5),
+            "live:openboards+siri+gtfs-rt"
+        );
+        assert_eq!(
+            live_refresh_source_label(&s(&["openboards", "siri"]), 5),
+            "live:openboards+siri"
+        );
+        assert_eq!(
+            live_refresh_source_label(&s(&["openboards", "gtfs-rt"]), 5),
+            "live:openboards+gtfs-rt"
+        );
+        assert_eq!(
+            live_refresh_source_label(&s(&["openboards"]), 5),
+            "live:openboards"
+        );
+        assert_eq!(
+            live_refresh_source_label(&s(&["siri", "gtfs-rt"]), 5),
+            "live:siri+gtfs-rt"
+        );
+        assert_eq!(
+            live_refresh_source_label(&s(&["siri"]), 5),
+            "live:siri-hasaname"
+        );
+        assert_eq!(
+            live_refresh_source_label(&s(&["gtfs-rt"]), 5),
+            "live:gtfs-rt"
+        );
+        assert_eq!(live_refresh_source_label(&s(&[]), 5), "live:gtfs-rt");
     }
 
     #[test]

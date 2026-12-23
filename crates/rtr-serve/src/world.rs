@@ -12,11 +12,14 @@
 //! *new* timetable paired with an *old* overlay (their `TripIdx` spaces differ).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use rtr_core::{EpochSec, JourneyUidV2, RealtimeState, TicketMode};
+use rtr_core::{
+    COMMERCIAL_GATED_TAG, EpochSec, GatedPayload, JourneyUidV2, OpenPayload, RealtimeState,
+    TicketMode,
+};
 use rtr_ingest::HealthCounters;
 use rtr_routing::{
     BackwardCorridorBound, CompiledHubTransfers, OverlayExtraRoutes, StaticCorridorGraph,
@@ -24,7 +27,9 @@ use rtr_routing::{
     compute_route_delay_bounds,
 };
 use rtr_timetable::station_search::StationSearchIndex;
-use rtr_timetable::{RtOverlay, Timetable, TripIdx, TripRt};
+use rtr_timetable::{
+    RtOverlay, Timetable, TripIdx, TripRt, merge_open_rt_overlays, merge_rt_overlays,
+};
 use serde::Serialize;
 
 /// Retention window for last-known live RT observations (4 hours) so in-progress
@@ -95,9 +100,53 @@ impl StaticCorridorPair {
     }
 }
 
+fn is_reinstatement(tr: &TripRt) -> bool {
+    !tr.state.is_unavailable()
+        && (tr.state != RealtimeState::NoData
+            || tr
+                .stop_events
+                .iter()
+                .any(|e| e.state != RealtimeState::NoData && !e.is_unavailable()))
+}
+
+fn merge_non_unavailable(newer: &TripRt, older: &TripRt, merged_ts: EpochSec) -> TripRt {
+    let mut merged_events = newer.stop_events.clone();
+    if merged_events.is_empty() && !older.stop_events.is_empty() {
+        merged_events = older.stop_events.clone();
+    } else if !older.stop_events.is_empty() {
+        for (ne, oe) in merged_events.iter_mut().zip(older.stop_events.iter()) {
+            if ne.state == RealtimeState::NoData && oe.state != RealtimeState::NoData {
+                *ne = *oe;
+            }
+        }
+    }
+    let mut merged_tracks = newer.track_overrides.clone();
+    for (pos, trk) in &older.track_overrides {
+        if !merged_tracks.iter().any(|(np, _)| np == pos) {
+            merged_tracks.push((*pos, trk.clone()));
+        }
+    }
+    TripRt {
+        trip_delay_sec: newer.trip_delay_sec.or(older.trip_delay_sec),
+        state: if newer.state != RealtimeState::NoData {
+            newer.state
+        } else {
+            older.state
+        },
+        stop_events: merged_events,
+        update_ts: Some(merged_ts),
+        track_overrides: merged_tracks,
+    }
+}
+
 /// Merges fresh RT observations into `history`, prunes entries older than
 /// `RT_HISTORY_TTL_SEC`, and backfills missing/`NoData` trips and stops in
-/// `overlay` from `history` without overwriting any fresh observation.
+/// `overlay` from `history` without overwriting any fresher observation.
+///
+/// A fresher non-`NoData` observation (`fresh_ts > *prev_ts` or newer explicit
+/// reinstatement such as `Scheduled`/`Delayed`) overwrites a prior
+/// `Cancelled`/`Skipped` entry in both history and serving overlay; stale
+/// cancellations never resurrect over fresher live data.
 fn retain_and_backfill_rt(
     history: &mut HashMap<TripIdx, (EpochSec, TripRt)>,
     overlay: &mut RtOverlay,
@@ -117,36 +166,28 @@ fn retain_and_backfill_rt(
         }
         match history.get_mut(&tidx) {
             Some((prev_ts, prev)) => {
-                *prev_ts = fresh_ts.max(*prev_ts);
-                // Preserve previously observed non-NoData stop events when fresh drops them.
                 if fresh.state.is_unavailable() {
-                    *prev = fresh.clone();
-                } else if !prev.state.is_unavailable() {
-                    let mut merged_events = fresh.stop_events.clone();
-                    if merged_events.is_empty() && !prev.stop_events.is_empty() {
-                        merged_events = prev.stop_events.clone();
-                    } else if !prev.stop_events.is_empty() {
-                        for (fe, pe) in merged_events.iter_mut().zip(prev.stop_events.iter()) {
-                            if fe.state == RealtimeState::NoData
-                                && pe.state != RealtimeState::NoData
-                            {
-                                *fe = *pe;
-                            }
+                    if fresh_ts >= *prev_ts {
+                        *prev_ts = fresh_ts;
+                        let mut cancelled = fresh.clone();
+                        cancelled.update_ts = Some(fresh_ts);
+                        *prev = cancelled;
+                    }
+                } else if prev.state.is_unavailable() {
+                    if fresh_ts > *prev_ts && is_reinstatement(fresh) {
+                        *prev_ts = fresh_ts;
+                        let mut reinstated = fresh.clone();
+                        if reinstated.state == RealtimeState::NoData {
+                            reinstated.state = RealtimeState::Scheduled;
                         }
+                        reinstated.update_ts = Some(fresh_ts);
+                        *prev = reinstated;
                     }
-                    let mut merged_tracks = fresh.track_overrides.clone();
-                    for (pos, trk) in &prev.track_overrides {
-                        if !merged_tracks.iter().any(|(fp, _)| fp == pos) {
-                            merged_tracks.push((*pos, trk.clone()));
-                        }
-                    }
-                    prev.trip_delay_sec = fresh.trip_delay_sec.or(prev.trip_delay_sec);
-                    if fresh.state != RealtimeState::NoData {
-                        prev.state = fresh.state;
-                    }
-                    prev.stop_events = merged_events;
-                    prev.update_ts = Some(*prev_ts);
-                    prev.track_overrides = merged_tracks;
+                } else if fresh_ts >= *prev_ts {
+                    *prev_ts = fresh_ts;
+                    *prev = merge_non_unavailable(fresh, prev, fresh_ts);
+                } else {
+                    *prev = merge_non_unavailable(prev, fresh, *prev_ts);
                 }
             }
             None => {
@@ -169,42 +210,95 @@ fn retain_and_backfill_rt(
     }
 
     // 2. Backfill vanished trips and dropped stop events into serving overlay.
-    for (&tidx, (_, saved)) in history.iter() {
+    for (&tidx, (saved_ts, saved)) in history.iter() {
         match overlay.trips.get_mut(&tidx) {
             None => {
                 overlay.trips.insert(tidx, saved.clone());
             }
             Some(fresh) => {
-                if fresh.state.is_unavailable() || saved.state.is_unavailable() {
+                let fresh_ts = fresh.update_ts.unwrap_or(now_ts);
+                if fresh.state.is_unavailable() {
+                    if !saved.state.is_unavailable() && *saved_ts > fresh_ts {
+                        *fresh = saved.clone();
+                    }
                     continue;
                 }
-                if fresh.stop_events.is_empty() && !saved.stop_events.is_empty() {
-                    fresh.stop_events = saved.stop_events.clone();
+                if saved.state.is_unavailable() {
+                    continue;
+                }
+                if fresh_ts >= *saved_ts {
+                    *fresh = merge_non_unavailable(fresh, saved, fresh_ts);
                 } else {
-                    for (fe, se) in fresh.stop_events.iter_mut().zip(saved.stop_events.iter()) {
-                        if fe.state == RealtimeState::NoData && se.state != RealtimeState::NoData {
-                            *fe = *se;
-                        }
-                    }
-                }
-                for (pos, trk) in &saved.track_overrides {
-                    if !fresh.track_overrides.iter().any(|(fp, _)| fp == pos) {
-                        fresh.track_overrides.push((*pos, trk.clone()));
-                    }
-                }
-                if fresh.state == RealtimeState::NoData && saved.state != RealtimeState::NoData {
-                    fresh.state = saved.state;
-                }
-                if fresh.trip_delay_sec.is_none() {
-                    fresh.trip_delay_sec = saved.trip_delay_sec;
+                    *fresh = merge_non_unavailable(saved, fresh, *saved_ts);
                 }
             }
         }
     }
 }
 
-use crate::config::TransferTimesConfig;
+use crate::config::{DEFAULT_RT_OPENBOARDS_FEED_ID, RtMergeMode, TransferTimesConfig};
 use crate::forecast::ForecastSnapshot;
+
+/// Atomic observability counters for multi-source RT ingest (OpenBoards, SIRI-ET,
+/// and merge/fallback mode state).
+#[derive(Debug, Default)]
+struct RtSourcesObservability {
+    openboards_requests: AtomicU64,
+    openboards_errors: AtomicU64,
+    openboards_429s: AtomicU64,
+    openboards_truncations: AtomicU64,
+    openboards_circuit_open: AtomicBool,
+    openboards_matched_trips: AtomicU64,
+    openboards_platform_swaps: AtomicU64,
+    openboards_cancels: AtomicU64,
+    openboards_poll_duration_ms: AtomicU64,
+    openboards_last_success_ts: AtomicI64,
+    siri_requests: AtomicU64,
+    siri_errors: AtomicU64,
+    siri_degraded: AtomicBool,
+    siri_matched_trips: AtomicU64,
+    siri_last_success_ts: AtomicI64,
+    fallback_active: AtomicBool,
+    commercial_gated_active: AtomicBool,
+}
+
+/// Point-in-time snapshot of multi-source RT observability counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RtSourcesObservabilitySnapshot {
+    pub openboards_requests: u64,
+    pub openboards_errors: u64,
+    pub openboards_429s: u64,
+    pub openboards_truncations: u64,
+    pub openboards_circuit_open: bool,
+    pub openboards_matched_trips: u64,
+    pub openboards_platform_swaps: u64,
+    pub openboards_cancels: u64,
+    pub openboards_poll_duration_ms: u64,
+    pub openboards_last_success_ts: i64,
+    pub siri_requests: u64,
+    pub siri_errors: u64,
+    pub siri_degraded: bool,
+    pub siri_matched_trips: u64,
+    pub siri_last_success_ts: i64,
+    pub fallback_active: bool,
+    pub commercial_gated_active: bool,
+}
+
+fn overlay_ref_ts(overlay: &RtOverlay) -> EpochSec {
+    overlay
+        .feed_meta
+        .iter()
+        .map(|m| m.feed_timestamp.unwrap_or(m.last_fetched_ts))
+        .max()
+        .or(overlay.snapshot_ts)
+        .unwrap_or(EpochSec::new(0))
+}
+
+fn clone_overlay_with_gen(overlay: &RtOverlay, generation: u64) -> RtOverlay {
+    let mut cloned = overlay.clone();
+    cloned.generation = generation;
+    cloned
+}
 
 fn load_opt_f64(slot: &AtomicU64) -> Option<f64> {
     let v = f64::from_bits(slot.load(Ordering::Acquire));
@@ -378,8 +472,22 @@ pub struct WorldSnapshot {
 /// See module docs.
 pub struct World {
     timetable: ArcSwapOption<Timetable>,
+    /// Latest GTFS-RT base overlay (open license only).
+    rt_base_overlay: ArcSwap<RtOverlay>,
+    /// Latest optional SIRI-ET overlay (open license only).
+    rt_siri_overlay: ArcSwapOption<OpenPayload<RtOverlay>>,
+    /// Merged open-only overlay (`rt_base_overlay` + optional `rt_siri_overlay`).
+    /// Guaranteed free of `commercial_gated` data for ML/WAL/scoring consumers.
+    open_base_overlay: ArcSwap<RtOverlay>,
+    /// Optional commercial-gated overlay (e.g. DB OpenBoards), never unwrapped
+    /// outside private `publish_gated_overlay` retention and only borrowed via
+    /// [`GatedPayload::inner`] during serving merge.
+    gated_overlay: ArcSwapOption<GatedPayload<RtOverlay>>,
+    /// Served overlay bundle (open base merged with gated primary per `rt_merge_mode`).
     overlay_bundle: ArcSwap<OverlayBundle>,
-    rt_history: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
+    rt_history_base: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
+    rt_history_siri: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
+    rt_history_gated: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
     forecast: Arc<ArcSwap<ForecastSnapshot>>,
     hub_transfers: ArcSwapOption<CompiledHubTransfers>,
     coupling_index: ArcSwap<TimetableCouplingIndex>,
@@ -389,6 +497,11 @@ pub struct World {
     trips_by_juid: ArcSwap<HashMap<JourneyUidV2, Vec<TripIdx>>>,
     health: ArcSwap<HealthCounters>,
     rt_freeze_threshold_sec: i64,
+    rt_merge_mode: AtomicU8,
+    rt_openboards_enabled: AtomicBool,
+    rt_siri_configured: AtomicBool,
+    rt_openboards_feed_id: RwLock<String>,
+    rt_siri_feed_id: RwLock<Option<String>>,
     swap_epoch: AtomicU64,
     swap_lock: Mutex<()>,
     tt_generation: AtomicU64,
@@ -398,6 +511,7 @@ pub struct World {
     model_checksum_failed: AtomicBool,
     inference_failed: AtomicBool,
     observability: RuntimeObservability,
+    rt_sources: RtSourcesObservability,
 }
 
 impl std::fmt::Debug for World {
@@ -412,10 +526,17 @@ const SNAPSHOT_SPINS: usize = 10_000;
 
 impl World {
     pub fn new(rt_freeze_threshold_sec: i64, now: EpochSec) -> Self {
+        let empty_open = Arc::new(RtOverlay::empty());
         Self {
             timetable: ArcSwapOption::from(None),
+            rt_base_overlay: ArcSwap::from(Arc::clone(&empty_open)),
+            rt_siri_overlay: ArcSwapOption::from(None),
+            open_base_overlay: ArcSwap::from(empty_open),
+            gated_overlay: ArcSwapOption::from(None),
             overlay_bundle: ArcSwap::from_pointee(OverlayBundle::empty(0)),
-            rt_history: Mutex::new(HashMap::new()),
+            rt_history_base: Mutex::new(HashMap::new()),
+            rt_history_siri: Mutex::new(HashMap::new()),
+            rt_history_gated: Mutex::new(HashMap::new()),
             forecast: Arc::new(ArcSwap::from_pointee(ForecastSnapshot::none(0, now))),
             hub_transfers: ArcSwapOption::from(None),
             coupling_index: ArcSwap::from_pointee(TimetableCouplingIndex::default()),
@@ -425,6 +546,11 @@ impl World {
             trips_by_juid: ArcSwap::from_pointee(HashMap::new()),
             health: ArcSwap::from_pointee(HealthCounters::new(rt_freeze_threshold_sec)),
             rt_freeze_threshold_sec,
+            rt_merge_mode: AtomicU8::new(RtMergeMode::Layered.to_code()),
+            rt_openboards_enabled: AtomicBool::new(false),
+            rt_siri_configured: AtomicBool::new(false),
+            rt_openboards_feed_id: RwLock::new(DEFAULT_RT_OPENBOARDS_FEED_ID.to_string()),
+            rt_siri_feed_id: RwLock::new(None),
             swap_epoch: AtomicU64::new(0),
             swap_lock: Mutex::new(()),
             tt_generation: AtomicU64::new(0),
@@ -434,6 +560,7 @@ impl World {
             model_checksum_failed: AtomicBool::new(false),
             inference_failed: AtomicBool::new(false),
             observability: RuntimeObservability::default(),
+            rt_sources: RtSourcesObservability::default(),
         }
     }
 
@@ -456,6 +583,210 @@ impl World {
 
     pub fn overlay(&self) -> Arc<RtOverlay> {
         Arc::clone(&self.overlay_bundle.load().overlay)
+    }
+
+    /// Returns the open-only merged overlay (`gtfs_rt` + optional `siri`),
+    /// guaranteed free of `commercial_gated` data for ML/WAL/scoring consumers.
+    pub fn open_overlay(&self) -> Arc<RtOverlay> {
+        self.open_base_overlay.load_full()
+    }
+
+    pub fn rt_merge_mode(&self) -> RtMergeMode {
+        RtMergeMode::from_code(self.rt_merge_mode.load(Ordering::Acquire))
+    }
+
+    /// Updates the multi-source RT merge mode and rebuilds the served overlay.
+    pub fn set_rt_merge_mode(&self, mode: RtMergeMode) {
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.rt_merge_mode.store(mode.to_code(), Ordering::Release);
+        let next_gen = self.next_overlay_generation();
+        self.rebuild_served_overlay_locked(next_gen, None);
+    }
+
+    pub fn rt_openboards_enabled(&self) -> bool {
+        self.rt_openboards_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_rt_openboards_enabled(&self, enabled: bool) {
+        self.rt_openboards_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn rt_openboards_feed_id(&self) -> String {
+        self.rt_openboards_feed_id
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_rt_openboards_feed_id(&self, feed_id: impl Into<String>) {
+        *self
+            .rt_openboards_feed_id
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = feed_id.into();
+    }
+
+    pub fn rt_siri_configured(&self) -> bool {
+        self.rt_siri_configured.load(Ordering::Acquire)
+    }
+
+    pub fn set_rt_siri_configured(&self, configured: bool) {
+        self.rt_siri_configured.store(configured, Ordering::Release);
+    }
+
+    pub fn rt_siri_feed_id(&self) -> Option<String> {
+        self.rt_siri_feed_id
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn record_openboards_request(&self) {
+        self.rt_sources
+            .openboards_requests
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_openboards_error(&self) {
+        self.rt_sources
+            .openboards_errors
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_openboards_429(&self) {
+        self.rt_sources
+            .openboards_429s
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_openboards_truncation(&self) {
+        self.rt_sources
+            .openboards_truncations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_openboards_circuit_open(&self, open: bool) {
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev = self
+            .rt_sources
+            .openboards_circuit_open
+            .swap(open, Ordering::Release);
+        if prev != open {
+            let next_gen = self.next_overlay_generation();
+            self.rebuild_served_overlay_locked(next_gen, None);
+        }
+    }
+
+    pub fn set_openboards_stats(
+        &self,
+        matched_trips: u64,
+        platform_swaps: u64,
+        cancels: u64,
+        poll_duration_ms: u64,
+        last_success_ts: i64,
+    ) {
+        self.rt_sources
+            .openboards_matched_trips
+            .store(matched_trips, Ordering::Release);
+        self.rt_sources
+            .openboards_platform_swaps
+            .store(platform_swaps, Ordering::Release);
+        self.rt_sources
+            .openboards_cancels
+            .store(cancels, Ordering::Release);
+        self.rt_sources
+            .openboards_poll_duration_ms
+            .store(poll_duration_ms, Ordering::Release);
+        if last_success_ts > 0 {
+            self.rt_sources
+                .openboards_last_success_ts
+                .store(last_success_ts, Ordering::Release);
+        }
+    }
+
+    pub fn record_siri_request(&self) {
+        self.rt_sources
+            .siri_requests
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_siri_error(&self) {
+        self.rt_sources.siri_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_siri_degraded(&self, degraded: bool) {
+        self.rt_sources
+            .siri_degraded
+            .store(degraded, Ordering::Release);
+    }
+
+    pub fn set_siri_stats(&self, matched_trips: u64, last_success_ts: i64) {
+        self.rt_sources
+            .siri_matched_trips
+            .store(matched_trips, Ordering::Release);
+        if last_success_ts > 0 {
+            self.rt_sources
+                .siri_last_success_ts
+                .store(last_success_ts, Ordering::Release);
+        }
+    }
+
+    pub fn rt_fallback_active(&self) -> bool {
+        self.rt_sources.fallback_active.load(Ordering::Acquire)
+    }
+
+    pub fn rt_commercial_gated_active(&self) -> bool {
+        self.rt_sources
+            .commercial_gated_active
+            .load(Ordering::Acquire)
+    }
+
+    pub fn rt_sources_snapshot(&self) -> RtSourcesObservabilitySnapshot {
+        RtSourcesObservabilitySnapshot {
+            openboards_requests: self.rt_sources.openboards_requests.load(Ordering::Relaxed),
+            openboards_errors: self.rt_sources.openboards_errors.load(Ordering::Relaxed),
+            openboards_429s: self.rt_sources.openboards_429s.load(Ordering::Relaxed),
+            openboards_truncations: self
+                .rt_sources
+                .openboards_truncations
+                .load(Ordering::Relaxed),
+            openboards_circuit_open: self
+                .rt_sources
+                .openboards_circuit_open
+                .load(Ordering::Acquire),
+            openboards_matched_trips: self
+                .rt_sources
+                .openboards_matched_trips
+                .load(Ordering::Acquire),
+            openboards_platform_swaps: self
+                .rt_sources
+                .openboards_platform_swaps
+                .load(Ordering::Acquire),
+            openboards_cancels: self.rt_sources.openboards_cancels.load(Ordering::Acquire),
+            openboards_poll_duration_ms: self
+                .rt_sources
+                .openboards_poll_duration_ms
+                .load(Ordering::Acquire),
+            openboards_last_success_ts: self
+                .rt_sources
+                .openboards_last_success_ts
+                .load(Ordering::Acquire),
+            siri_requests: self.rt_sources.siri_requests.load(Ordering::Relaxed),
+            siri_errors: self.rt_sources.siri_errors.load(Ordering::Relaxed),
+            siri_degraded: self.rt_sources.siri_degraded.load(Ordering::Acquire),
+            siri_matched_trips: self.rt_sources.siri_matched_trips.load(Ordering::Acquire),
+            siri_last_success_ts: self.rt_sources.siri_last_success_ts.load(Ordering::Acquire),
+            fallback_active: self.rt_sources.fallback_active.load(Ordering::Acquire),
+            commercial_gated_active: self
+                .rt_sources
+                .commercial_gated_active
+                .load(Ordering::Acquire),
+        }
     }
 
     pub fn calib_wal_offset(&self) -> u64 {
@@ -772,11 +1103,32 @@ impl World {
         self.trip_juids.store(Arc::new(juids));
         self.trips_by_juid.store(Arc::new(by_juid));
         self.timetable.store(Some(tt));
-        self.rt_history
+        self.rt_history_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.rt_history_siri
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.rt_history_gated
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         let ov_gen = self.next_overlay_generation();
+        let mut empty_open = RtOverlay::empty();
+        empty_open.generation = ov_gen;
+        let empty_open = Arc::new(empty_open);
+        self.rt_base_overlay.store(Arc::clone(&empty_open));
+        self.rt_siri_overlay.store(None);
+        self.open_base_overlay.store(empty_open);
+        self.gated_overlay.store(None);
+        self.rt_sources
+            .fallback_active
+            .store(false, Ordering::Release);
+        self.rt_sources
+            .commercial_gated_active
+            .store(false, Ordering::Release);
         self.overlay_bundle
             .store(Arc::new(OverlayBundle::empty(ov_gen)));
         self.health
@@ -785,46 +1137,150 @@ impl World {
         generation
     }
 
-    /// Publishes a freshly decoded overlay (and updated health counters) only
-    /// if no timetable swap happened since `expected_epoch` was read. Returns
-    /// `false` (dropping the overlay) when the decode raced a reload.
+    /// Rebuilds `open_base_overlay` (GTFS-RT + optional SIRI, open-only) and
+    /// the served `overlay_bundle` (applying `gated_overlay` per `rt_merge_mode`).
     ///
-    /// Keeps `cancelled_trips` computed from the **fresh** feed while
-    /// backfilling departed/dropped stops and trips from a 4-hour in-memory
-    /// history so in-progress journeys retain live observations.
-    pub fn publish_overlay(
+    /// Caller MUST hold `self.swap_lock`.
+    fn rebuild_served_overlay_locked(
         &self,
-        expected_epoch: u64,
-        mut overlay: RtOverlay,
-        health: HealthCounters,
-    ) -> bool {
-        let _guard = self
-            .swap_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.swap_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return false;
-        }
-        let cancelled = overlay.count_cancelled();
-        let ref_ts = overlay
-            .feed_meta
-            .iter()
-            .map(|m| m.feed_timestamp.unwrap_or(m.last_fetched_ts))
-            .max()
-            .unwrap_or(EpochSec::new(0));
-        if ref_ts.get() > 0 {
-            let mut hist = self
-                .rt_history
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            retain_and_backfill_rt(&mut hist, &mut overlay, ref_ts);
-        }
+        served_gen: u64,
+        single_feed_fresh_cancelled: Option<u64>,
+    ) {
+        let tt_opt = self.timetable.load_full();
+        let base = self.rt_base_overlay.load_full();
+        let siri = self.rt_siri_overlay.load_full();
+        let gated = self.gated_overlay.load_full();
+        let mode = self.rt_merge_mode();
+
+        // 1. Build strictly open-only base overlay (never commercial_gated).
+        let open_base: Arc<RtOverlay> = match (&tt_opt, &siri) {
+            (Some(tt), Some(siri_payload)) => {
+                let siri_inner = siri_payload.inner();
+                let base_empty = base.trips.is_empty()
+                    && base.added_trips.is_empty()
+                    && base.feed_meta.is_empty();
+                if base_empty {
+                    if siri_inner.contains_commercial_gated() {
+                        tracing::warn!("rejecting commercial_gated SIRI overlay from open base");
+                        Arc::new(RtOverlay::empty())
+                    } else {
+                        Arc::new(clone_overlay_with_gen(siri_inner, served_gen))
+                    }
+                } else {
+                    match merge_open_rt_overlays(tt, &base, siri_inner, served_gen) {
+                        Ok(merged) => Arc::new(merged),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "merge_open_rt_overlays rejected tainted input");
+                            if !base.contains_commercial_gated() {
+                                Arc::clone(&base)
+                            } else if !siri_inner.contains_commercial_gated() {
+                                Arc::new(clone_overlay_with_gen(siri_inner, served_gen))
+                            } else {
+                                Arc::new(RtOverlay::empty())
+                            }
+                        }
+                    }
+                }
+            }
+            (None, Some(siri_payload)) => {
+                let siri_inner = siri_payload.inner();
+                if !siri_inner.contains_commercial_gated()
+                    && base.trips.is_empty()
+                    && base.added_trips.is_empty()
+                {
+                    Arc::new(clone_overlay_with_gen(siri_inner, served_gen))
+                } else if !base.contains_commercial_gated() {
+                    Arc::clone(&base)
+                } else {
+                    Arc::new(RtOverlay::empty())
+                }
+            }
+            (_, None) => {
+                if base.contains_commercial_gated() {
+                    tracing::warn!("rejecting commercial_gated base overlay from open base");
+                    Arc::new(RtOverlay::empty())
+                } else {
+                    Arc::clone(&base)
+                }
+            }
+        };
+        self.open_base_overlay.store(Arc::clone(&open_base));
+
+        // 2. Check freshness of the gated overlay (for Failover + fallback flag).
+        let openboards_enabled = self.rt_openboards_enabled.load(Ordering::Acquire);
+        let circuit_open = self
+            .rt_sources
+            .openboards_circuit_open
+            .load(Ordering::Acquire);
+        let gated_fresh = gated.as_ref().is_some_and(|g| {
+            if circuit_open {
+                return false;
+            }
+            let ob_ts = overlay_ref_ts(g.inner());
+            let open_ts = overlay_ref_ts(&open_base);
+            if open_ts.get() > 0 && ob_ts.get() > 0 {
+                open_ts.get().saturating_sub(ob_ts.get()) <= self.rt_freeze_threshold_sec.max(1)
+            } else {
+                true
+            }
+        });
+
+        // 3. Build served overlay borrowing gated via GatedPayload::inner().
+        let (mut served, fallback_active) = match (mode, &gated) {
+            (RtMergeMode::Layered, Some(g)) if !circuit_open => {
+                let merged = match &tt_opt {
+                    Some(tt) => merge_rt_overlays(tt, &open_base, g.inner(), served_gen),
+                    None => clone_overlay_with_gen(g.inner(), served_gen),
+                };
+                (merged, openboards_enabled && !gated_fresh)
+            }
+            (RtMergeMode::Layered, _) => (
+                clone_overlay_with_gen(&open_base, served_gen),
+                openboards_enabled,
+            ),
+            (RtMergeMode::Failover, Some(g)) if gated_fresh => {
+                (clone_overlay_with_gen(g.inner(), served_gen), false)
+            }
+            (RtMergeMode::Failover, _) => (
+                clone_overlay_with_gen(&open_base, served_gen),
+                openboards_enabled,
+            ),
+            (RtMergeMode::PrimaryOnly, Some(g)) => {
+                (clone_overlay_with_gen(g.inner(), served_gen), false)
+            }
+            (RtMergeMode::PrimaryOnly, None) => {
+                let mut empty = RtOverlay::empty();
+                empty.generation = served_gen;
+                (empty, false)
+            }
+        };
+
+        let commercial_gated_active = served.contains_commercial_gated()
+            || matches!(
+                (mode, &gated),
+                (RtMergeMode::Layered, Some(_)) if !circuit_open
+            )
+            || matches!((mode, &gated), (RtMergeMode::Failover, Some(_)) if gated_fresh)
+            || matches!((mode, &gated), (RtMergeMode::PrimaryOnly, Some(_)));
+        self.rt_sources
+            .fallback_active
+            .store(fallback_active, Ordering::Release);
+        self.rt_sources
+            .commercial_gated_active
+            .store(commercial_gated_active, Ordering::Release);
+
+        let cancelled = if siri.is_none() && gated.is_none() && mode != RtMergeMode::PrimaryOnly {
+            single_feed_fresh_cancelled.unwrap_or_else(|| served.count_cancelled())
+        } else {
+            served.count_cancelled()
+        };
+
         let (extra_routes, route_max_pos_delay, route_max_neg_delay) =
-            if let Some(tt) = self.timetable.load_full() {
-                overlay.rebuild_fast_index(tt.n_trips());
-                let (max_pos, max_neg) = compute_route_delay_bounds(&tt, &overlay);
+            if let Some(tt) = tt_opt.as_deref() {
+                served.rebuild_fast_index(tt.n_trips());
+                let (max_pos, max_neg) = compute_route_delay_bounds(tt, &served);
                 (
-                    Arc::new(OverlayExtraRoutes::build(&tt, &overlay)),
+                    Arc::new(OverlayExtraRoutes::build(tt, &served)),
                     Arc::new(max_pos),
                     Arc::new(max_neg),
                 )
@@ -835,16 +1291,198 @@ impl World {
                     Arc::new(Vec::new()),
                 )
             };
+
         self.overlay_bundle.store(Arc::new(OverlayBundle {
-            overlay: Arc::new(overlay),
+            overlay: Arc::new(served),
             extra_routes,
             route_max_pos_delay,
             route_max_neg_delay,
             cancelled_trips: cancelled,
             corridor_cache: Arc::new(CorridorCache::default()),
         }));
+    }
+
+    /// Publishes a freshly decoded GTFS-RT base overlay (and updated health
+    /// counters) only if no timetable swap happened since `expected_epoch` was
+    /// read. Returns `false` when the decode raced a reload or when a
+    /// `commercial_gated` overlay is mistakenly passed into the open base slot.
+    ///
+    /// Preserves any active SIRI-ET and `gated_overlay` layers by re-merging
+    /// under `swap_lock`.
+    ///
+    /// Keeps `cancelled_trips` computed from the **fresh** feed (when no other
+    /// layer is active) while backfilling departed/dropped stops and trips from
+    /// a 4-hour in-memory history so in-progress journeys retain live observations.
+    pub fn publish_overlay(
+        &self,
+        expected_epoch: u64,
+        mut overlay: RtOverlay,
+        health: HealthCounters,
+    ) -> bool {
+        if overlay.contains_commercial_gated() {
+            tracing::warn!("World::publish_overlay rejected commercial_gated overlay");
+            return false;
+        }
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.swap_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return false;
+        }
+        let cancelled = overlay.count_cancelled();
+        let ref_ts = overlay_ref_ts(&overlay);
+        if ref_ts.get() > 0 {
+            let mut hist = self
+                .rt_history_base
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            retain_and_backfill_rt(&mut hist, &mut overlay, ref_ts);
+        }
+        let served_gen = overlay.generation;
+        self.rt_base_overlay.store(Arc::new(overlay));
+        self.rebuild_served_overlay_locked(served_gen, Some(cancelled));
         self.health.store(Arc::new(health));
         true
+    }
+
+    /// Publishes an open-licensed SIRI-ET overlay (`OpenPayload<RtOverlay>`)
+    /// into the open SIRI lane, merges it into `open_base_overlay` via
+    /// [`merge_open_rt_overlays`], and re-merges the served overlay under
+    /// `swap_lock`.
+    pub fn publish_siri_overlay(
+        &self,
+        expected_epoch: u64,
+        payload: OpenPayload<RtOverlay>,
+        health: HealthCounters,
+    ) -> bool {
+        if payload.inner().contains_commercial_gated() {
+            tracing::warn!("World::publish_siri_overlay rejected commercial_gated overlay");
+            return false;
+        }
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.swap_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return false;
+        }
+        let license = payload.license();
+        let mut inner = payload.into_inner();
+        let ref_ts = overlay_ref_ts(&inner);
+        if ref_ts.get() > 0 {
+            let mut hist = self
+                .rt_history_siri
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            retain_and_backfill_rt(&mut hist, &mut inner, ref_ts);
+        }
+        let matched: u64 = inner.feed_meta.iter().map(|m| m.matched_trips).sum();
+        if let Some(first_meta) = inner.feed_meta.first() {
+            *self
+                .rt_siri_feed_id
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(first_meta.feed_id.to_string());
+        }
+        let served_gen = inner.generation;
+        self.rt_siri_overlay
+            .store(Some(Arc::new(OpenPayload::new(license, inner))));
+        self.rt_siri_configured.store(true, Ordering::Release);
+        self.set_siri_degraded(false);
+        self.set_siri_stats(matched, ref_ts.get());
+        self.rebuild_served_overlay_locked(served_gen, None);
+        self.health.store(Arc::new(health));
+        true
+    }
+
+    /// Publishes a commercial-gated overlay (`GatedPayload<RtOverlay>`, e.g. DB
+    /// OpenBoards) into the isolated gated lane.
+    ///
+    /// Runs 4-hour retention against the dedicated `rt_history_gated` map and
+    /// immediately re-wraps in `GatedPayload` inside `self.gated_overlay`.
+    /// Never writes to `open_base_overlay`.
+    pub fn publish_gated_overlay(
+        &self,
+        expected_epoch: u64,
+        payload: GatedPayload<RtOverlay>,
+        health: HealthCounters,
+    ) -> bool {
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.swap_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return false;
+        }
+        // Strictly private clone-and-rewrap inside `GatedPayload` boundary
+        // (rtr-core::GatedPayload intentionally exposes no `into_inner()`).
+        let mut inner = payload.inner().clone();
+        if !inner.contains_commercial_gated() {
+            for fm in &mut inner.feed_meta {
+                fm.license_tag = Some(COMMERCIAL_GATED_TAG.to_string());
+            }
+        }
+        let ref_ts = overlay_ref_ts(&inner);
+        if ref_ts.get() > 0 {
+            let mut hist = self
+                .rt_history_gated
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            retain_and_backfill_rt(&mut hist, &mut inner, ref_ts);
+        }
+        let matched: u64 = inner.feed_meta.iter().map(|m| m.matched_trips).sum();
+        let served_gen = inner.generation;
+        self.gated_overlay
+            .store(Some(Arc::new(GatedPayload::new_commercial_gated(inner))));
+        self.rt_sources
+            .openboards_matched_trips
+            .store(matched, Ordering::Release);
+        if ref_ts.get() > 0 {
+            self.rt_sources
+                .openboards_last_success_ts
+                .store(ref_ts.get(), Ordering::Release);
+        }
+        self.rebuild_served_overlay_locked(served_gen, None);
+        self.health.store(Arc::new(health));
+        true
+    }
+
+    /// Clears the commercial-gated overlay and its dedicated retention history,
+    /// cleanly falling back to the open base overlay.
+    pub fn clear_gated_overlay(&self) {
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.gated_overlay.store(None);
+        self.rt_history_gated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.rt_sources
+            .openboards_matched_trips
+            .store(0, Ordering::Release);
+        let next_gen = self.next_overlay_generation();
+        self.rebuild_served_overlay_locked(next_gen, None);
+    }
+
+    /// Clears the SIRI-ET overlay and its dedicated retention history without
+    /// touching the GTFS-RT base lane or the commercial-gated lane.
+    pub fn clear_siri_overlay(&self) {
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.rt_siri_overlay.store(None);
+        self.rt_history_siri
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.rt_sources
+            .siri_matched_trips
+            .store(0, Ordering::Release);
+        let next_gen = self.next_overlay_generation();
+        self.rebuild_served_overlay_locked(next_gen, None);
     }
 
     pub fn overlay_cancelled_trips(&self) -> u64 {
@@ -896,5 +1534,433 @@ impl World {
             });
         }
         Err(SnapshotError::Busy)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use rtr_core::{
+        ClusterEpoch, FeedId, LevelTag, OpenLicense, RouteId, SchedEpoch, StopId, TripId, TzId,
+    };
+    use rtr_timetable::{
+        FeedRtMeta, LocationKind, RawLine, RawStop, RawTrip, StopEventRt, StopTime,
+        TimetableBuilder, TransferPolicy,
+    };
+
+    fn test_timetable() -> (Arc<Timetable>, TripIdx) {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("S1").unwrap(),
+                name: "S1".into(),
+                lat: 50.0,
+                lon: 8.0,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("1".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("S2").unwrap(),
+                name: "S2".into(),
+                lat: 50.1,
+                lon: 8.1,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("2".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("R1").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: None,
+                short_name: "ICE 1".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        b.add_trip(RawTrip {
+            feed: fv,
+            line_key: line,
+            id: TripId::new("T1").unwrap(),
+            service_date: d,
+            short_name: "ICE 1".into(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(1_000),
+                        dep: SchedEpoch::from_utc(1_000),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(2_000),
+                        dep: SchedEpoch::from_utc(2_000),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = Arc::new(b.build().unwrap());
+        let tidx = tt.trip_idx(&TripId::new("T1").unwrap(), d).unwrap();
+        (tt, tidx)
+    }
+
+    fn make_overlay(
+        feed: &str,
+        license_tag: Option<&str>,
+        ts: i64,
+        tidx: TripIdx,
+        tr: TripRt,
+    ) -> RtOverlay {
+        let mut ov = RtOverlay::empty();
+        ov.snapshot_ts = Some(EpochSec::new(ts));
+        ov.set_trip(tidx, tr);
+        ov.feed_meta.push(FeedRtMeta {
+            feed_id: FeedId::new(feed).unwrap(),
+            feed_idx: None,
+            feed_timestamp: Some(EpochSec::new(ts)),
+            last_fetched_ts: EpochSec::new(ts),
+            last_entity_change_ts: EpochSec::new(ts),
+            payload_sha256: format!("sha-{feed}-{ts}"),
+            entity_count: 1,
+            matched_trips: 1,
+            unmatched_entities: 0,
+            added_trips: 0,
+            cancelled_trips: 0,
+            license_tag: license_tag.map(str::to_string),
+        });
+        ov
+    }
+
+    #[test]
+    fn retain_and_backfill_reinstates_cancelled_trip_on_fresher_observation() {
+        let mut hist = HashMap::new();
+        let tidx = TripIdx(0);
+
+        // t=1000: trip cancelled
+        let mut ov1 = RtOverlay::empty();
+        ov1.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Cancelled,
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        retain_and_backfill_rt(&mut hist, &mut ov1, EpochSec::new(1000));
+        assert_eq!(ov1.trips.get(&tidx).unwrap().state, RealtimeState::Cancelled);
+
+        // t=1060: fresher explicit reinstatement overwrites history and overlay
+        let mut ov2 = RtOverlay::empty();
+        ov2.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(120),
+                state: RealtimeState::Delayed(120),
+                stop_events: vec![StopEventRt::from_delays(Some(120), Some(120))],
+                update_ts: Some(EpochSec::new(1060)),
+                track_overrides: Vec::new(),
+            },
+        );
+        retain_and_backfill_rt(&mut hist, &mut ov2, EpochSec::new(1060));
+        assert_eq!(hist.get(&tidx).unwrap().1.state, RealtimeState::Delayed(120));
+        assert_eq!(ov2.trips.get(&tidx).unwrap().state, RealtimeState::Delayed(120));
+        assert_eq!(ov2.trips.get(&tidx).unwrap().trip_delay_sec, Some(120));
+
+        // t=1030 (stale cancel arriving late): must NOT resurrect cancel in history OR overlay
+        let mut ov3 = RtOverlay::empty();
+        ov3.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Cancelled,
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(1030)),
+                track_overrides: Vec::new(),
+            },
+        );
+        retain_and_backfill_rt(&mut hist, &mut ov3, EpochSec::new(1070));
+        assert_eq!(hist.get(&tidx).unwrap().1.state, RealtimeState::Delayed(120));
+        assert_eq!(ov3.trips.get(&tidx).unwrap().state, RealtimeState::Delayed(120));
+
+        // t=1070+TTL+1: expired entry is pruned from history
+        let mut ov4 = RtOverlay::empty();
+        retain_and_backfill_rt(
+            &mut hist,
+            &mut ov4,
+            EpochSec::new(1060 + RT_HISTORY_TTL_SEC + 1),
+        );
+        assert!(!hist.contains_key(&tidx));
+        assert!(!ov4.trips.contains_key(&tidx));
+    }
+
+    #[test]
+    fn open_overlay_stays_clean_across_gated_publishes_backfills_and_clears() {
+        let (tt, tidx) = test_timetable();
+        let world = World::new(900, EpochSec::new(1000));
+        world.install_timetable(tt);
+        world.set_rt_openboards_enabled(true);
+        let epoch = world.epoch();
+
+        // Publish GTFS-RT base (open).
+        let base_ov = make_overlay(
+            "gtfs_rt",
+            Some("cc_by_sa_4"),
+            1000,
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(60),
+                state: RealtimeState::Delayed(60),
+                stop_events: vec![StopEventRt::from_delays(Some(60), Some(60))],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        assert!(world.publish_overlay(epoch, base_ov, HealthCounters::new(900)));
+        assert!(!world.open_overlay().contains_commercial_gated());
+        assert!(!world.overlay().contains_commercial_gated());
+
+        // Publish gated OpenBoards overlay #1 (t=1010, delay=300, track=5).
+        let ob_ov1 = make_overlay(
+            "openboards",
+            Some(COMMERCIAL_GATED_TAG),
+            1010,
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(300),
+                state: RealtimeState::Delayed(300),
+                stop_events: vec![StopEventRt::from_delays(Some(300), Some(300))],
+                update_ts: Some(EpochSec::new(1010)),
+                track_overrides: vec![(0, "5".into())],
+            },
+        );
+        assert!(world.publish_gated_overlay(
+            epoch,
+            GatedPayload::new_commercial_gated(ob_ov1),
+            HealthCounters::new(900),
+        ));
+        assert!(!world.open_overlay().contains_commercial_gated());
+        assert!(world.overlay().contains_commercial_gated());
+        assert_eq!(world.overlay().live_track_at(tidx, 0), Some("5"));
+
+        // Publish gated OpenBoards overlay #2 (t=1020, empty trips -> backfilled from rt_history_gated).
+        let mut ob_ov2 = RtOverlay::empty();
+        ob_ov2.snapshot_ts = Some(EpochSec::new(1020));
+        ob_ov2.feed_meta.push(FeedRtMeta {
+            feed_id: FeedId::new("openboards").unwrap(),
+            feed_idx: None,
+            feed_timestamp: Some(EpochSec::new(1020)),
+            last_fetched_ts: EpochSec::new(1020),
+            last_entity_change_ts: EpochSec::new(1020),
+            payload_sha256: "sha-ob-1020".into(),
+            entity_count: 0,
+            matched_trips: 0,
+            unmatched_entities: 0,
+            added_trips: 0,
+            cancelled_trips: 0,
+            license_tag: Some(COMMERCIAL_GATED_TAG.into()),
+        });
+        assert!(world.publish_gated_overlay(
+            epoch,
+            GatedPayload::new_commercial_gated(ob_ov2),
+            HealthCounters::new(900),
+        ));
+        assert!(!world.open_overlay().contains_commercial_gated());
+        assert!(world.overlay().contains_commercial_gated());
+        assert_eq!(world.overlay().live_track_at(tidx, 0), Some("5"));
+
+        // Open base publish MUST preserve gated overlay AND reject gated payloads.
+        let base_ov2 = make_overlay(
+            "gtfs_rt",
+            Some("cc_by_sa_4"),
+            1030,
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(90),
+                state: RealtimeState::Delayed(90),
+                stop_events: vec![StopEventRt::from_delays(Some(90), Some(90))],
+                update_ts: Some(EpochSec::new(1030)),
+                track_overrides: Vec::new(),
+            },
+        );
+        assert!(world.publish_overlay(epoch, base_ov2, HealthCounters::new(900)));
+        assert!(!world.open_overlay().contains_commercial_gated());
+        assert!(world.overlay().contains_commercial_gated());
+        assert_eq!(world.overlay().live_track_at(tidx, 0), Some("5"));
+        assert_eq!(world.open_overlay().arr_delay_sec(tidx, 0), Some(90));
+
+        let tainted = make_overlay(
+            "evil",
+            Some(COMMERCIAL_GATED_TAG),
+            1040,
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(999),
+                state: RealtimeState::Delayed(999),
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(1040)),
+                track_overrides: Vec::new(),
+            },
+        );
+        assert!(!world.publish_overlay(epoch, tainted, HealthCounters::new(900)));
+
+        // Clearing gated overlay cleanly falls back to open base and wipes rt_history_gated.
+        world.clear_gated_overlay();
+        assert!(!world.open_overlay().contains_commercial_gated());
+        assert!(!world.overlay().contains_commercial_gated());
+        assert_eq!(world.overlay().live_track_at(tidx, 0), None);
+        assert_eq!(world.overlay().arr_delay_sec(tidx, 0), Some(90));
+        assert!(world.rt_fallback_active());
+        assert!(!world.rt_commercial_gated_active());
+        assert!(world.rt_history_gated.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn siri_merges_into_open_overlay_and_clears_independently() {
+        let (tt, tidx) = test_timetable();
+        let world = World::new(900, EpochSec::new(1000));
+        world.install_timetable(tt);
+        let epoch = world.epoch();
+
+        let base_ov = make_overlay(
+            "gtfs_rt",
+            Some("cc_by_sa_4"),
+            1000,
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(60),
+                state: RealtimeState::Delayed(60),
+                stop_events: vec![StopEventRt::from_delays(Some(60), Some(60))],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        assert!(world.publish_overlay(epoch, base_ov, HealthCounters::new(900)));
+
+        let siri_ov = make_overlay(
+            "siri_hasaname",
+            Some("cc_by_4"),
+            1010,
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(180),
+                state: RealtimeState::Delayed(180),
+                stop_events: vec![StopEventRt::from_delays(Some(180), Some(180))],
+                update_ts: Some(EpochSec::new(1010)),
+                track_overrides: vec![(0, "7".into())],
+            },
+        );
+        assert!(world.publish_siri_overlay(
+            epoch,
+            OpenPayload::new(OpenLicense::CcBy4, siri_ov),
+            HealthCounters::new(900),
+        ));
+        assert!(!world.open_overlay().contains_commercial_gated());
+        assert_eq!(world.open_overlay().live_track_at(tidx, 0), Some("7"));
+        assert_eq!(world.overlay().live_track_at(tidx, 0), Some("7"));
+        assert_eq!(world.rt_siri_feed_id().as_deref(), Some("siri_hasaname"));
+
+        world.clear_siri_overlay();
+        assert_eq!(world.open_overlay().live_track_at(tidx, 0), None);
+        assert_eq!(world.open_overlay().arr_delay_sec(tidx, 0), Some(60));
+    }
+
+    #[test]
+    fn merge_mode_failover_and_primary_only_switch_cleanly() {
+        let (tt, tidx) = test_timetable();
+        let world = World::new(900, EpochSec::new(1000));
+        world.install_timetable(tt);
+        world.set_rt_openboards_enabled(true);
+        let epoch = world.epoch();
+
+        let base_ov = make_overlay(
+            "gtfs_rt",
+            Some("cc_by_sa_4"),
+            1000,
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(60),
+                state: RealtimeState::Delayed(60),
+                stop_events: vec![StopEventRt::from_delays(Some(60), Some(60))],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        assert!(world.publish_overlay(epoch, base_ov, HealthCounters::new(900)));
+
+        let ob_ov = make_overlay(
+            "openboards",
+            Some(COMMERCIAL_GATED_TAG),
+            1010,
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(300),
+                state: RealtimeState::Delayed(300),
+                stop_events: vec![StopEventRt::from_delays(Some(300), Some(300))],
+                update_ts: Some(EpochSec::new(1010)),
+                track_overrides: vec![(0, "9".into())],
+            },
+        );
+        assert!(world.publish_gated_overlay(
+            epoch,
+            GatedPayload::new_commercial_gated(ob_ov),
+            HealthCounters::new(900),
+        ));
+
+        world.set_rt_merge_mode(RtMergeMode::Failover);
+        assert!(world.overlay().contains_commercial_gated());
+        assert!(!world.rt_fallback_active());
+
+        // Tripping OpenBoards circuit breaker falls back to open base in Failover mode.
+        world.set_openboards_circuit_open(true);
+        assert!(!world.overlay().contains_commercial_gated());
+        assert!(world.rt_fallback_active());
+        assert_eq!(world.overlay().arr_delay_sec(tidx, 0), Some(60));
+
+        // PrimaryOnly serves gated only (even when circuit breaker is tripped).
+        world.set_rt_merge_mode(RtMergeMode::PrimaryOnly);
+        assert!(world.overlay().contains_commercial_gated());
+        assert_eq!(world.overlay().live_track_at(tidx, 0), Some("9"));
+        assert!(!world.open_overlay().contains_commercial_gated());
     }
 }
