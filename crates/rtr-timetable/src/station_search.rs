@@ -206,6 +206,133 @@ fn to_suggestion(
     })
 }
 
+/// Pre-normalized hub autocomplete index built once per immutable [`Timetable`]
+/// so `/api/stations` skips re-normalizing every stop name and recounting
+/// departures on each request.
+#[derive(Debug, Clone)]
+pub struct StationSearchIndex {
+    entries: Vec<IndexedStation>,
+    top_empty: Vec<StationSuggestion>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedStation {
+    cluster: ClusterIdx,
+    anchor_stop_id: StopId,
+    name: String,
+    names_norm: Vec<String>,
+    served_stop_count: usize,
+    total_stop_count: usize,
+    departure_count: u32,
+    dep_bonus: i32,
+}
+
+impl StationSearchIndex {
+    pub fn build(tt: &Timetable) -> Self {
+        let mut entries = Vec::with_capacity(tt.clusters().len());
+        let mut top: Vec<(u32, usize, ClusterIdx)> = Vec::new();
+        for (i, cl) in tt.clusters().iter().enumerate() {
+            let Some(cidx) = ClusterIdx::from_usize(i) else {
+                continue;
+            };
+            let (deps, served) = cluster_departure_count(tt, cidx);
+            if deps == 0 {
+                continue;
+            }
+            let Some(anchor) = tt.stop(cl.anchor) else {
+                continue;
+            };
+            let mut seen_raw: Vec<&str> = Vec::new();
+            let mut names_norm: Vec<String> = Vec::new();
+            let cl_norm = norm_station(&cl.name);
+            seen_raw.push(cl.name.as_str());
+            names_norm.push(cl_norm);
+            for &sidx in &cl.members {
+                let Some(st) = tt.stop(sidx) else {
+                    continue;
+                };
+                if seen_raw.contains(&st.name.as_str()) {
+                    continue;
+                }
+                seen_raw.push(st.name.as_str());
+                let m_norm = norm_station(&st.name);
+                if !names_norm.iter().any(|n| n == &m_norm) {
+                    names_norm.push(m_norm);
+                }
+            }
+            let dep_bonus = ((f64::from(deps) + 1.0).log10() * 700.0).round() as i32;
+            top.push((deps, served, cidx));
+            entries.push(IndexedStation {
+                cluster: cidx,
+                anchor_stop_id: anchor.id.clone(),
+                name: cl.name.clone(),
+                names_norm,
+                served_stop_count: served,
+                total_stop_count: cl.members.len(),
+                departure_count: deps,
+                dep_bonus,
+            });
+        }
+        top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        let top_empty = top
+            .into_iter()
+            .take(50)
+            .filter_map(|(deps, served, cidx)| to_suggestion(tt, cidx, deps, served))
+            .collect();
+        Self { entries, top_empty }
+    }
+
+    pub fn search(&self, tt: &Timetable, query: &str, limit: usize) -> Vec<StationSuggestion> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let q_norm = norm_station(query);
+        if q_norm.is_empty() {
+            return self.top_empty.iter().take(limit).cloned().collect();
+        }
+        let q_core = strip_su_prefix(&q_norm);
+        let q_core_tokens: Vec<&str> = q_core.split_whitespace().collect();
+        let mut scored: Vec<(i32, u32, usize)> = Vec::new();
+        for (idx, e) in self.entries.iter().enumerate() {
+            let mut best_score: Option<i32> = None;
+            for name_norm in &e.names_norm {
+                if let Some(s) = match_score_for_name(&q_norm, q_core, &q_core_tokens, name_norm) {
+                    best_score = Some(best_score.map_or(s, |prev| prev.max(s)));
+                }
+            }
+            if let Some(name_score) = best_score {
+                scored.push((name_score * 10 + e.dep_bonus, e.departure_count, idx));
+            }
+        }
+        scored.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| self.entries[a.2].cluster.cmp(&self.entries[b.2].cluster))
+        });
+        if scored.is_empty()
+            && let Some(stripped) = strip_parenthetical_qualifiers(query)
+        {
+            return self.search(tt, &stripped, limit);
+        }
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, idx)| {
+                let e = &self.entries[idx];
+                StationSuggestion {
+                    cluster_id: ClusterId::new(tt.cluster_epoch(), e.anchor_stop_id.clone()),
+                    cluster: e.cluster,
+                    anchor_stop_id: e.anchor_stop_id.clone(),
+                    name: e.name.clone(),
+                    served_stop_count: e.served_stop_count,
+                    total_stop_count: e.total_stop_count,
+                    departure_count: e.departure_count,
+                }
+            })
+            .collect()
+    }
+}
+
 /// Deduplicated hub-level autocomplete over `tt.clusters()`.
 ///
 /// Only clusters with at least one served departure are returned, ranked by

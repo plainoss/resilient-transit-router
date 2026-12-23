@@ -2,6 +2,7 @@
 //! [`rtr_timetable::Timetable`] paired with a separate
 //! [`rtr_timetable::RtOverlay`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rtr_core::{
@@ -16,43 +17,16 @@ use crate::timetable_view::{
     ClusterAccess, TimetableView, ViewFootpath, ViewStopRt, ViewStopTime, ViewTripMeta,
 };
 
-/// Adapter wrapping `(Arc<Timetable>, Arc<RtOverlay>)` borrows for routing.
-///
-/// Unmatched `ADDED`/`DUPLICATED` overlay trips are appended as virtual routes
-/// and trips without mutating or cloning the immutable [`Timetable`].
-pub struct TimetableRtView<'a> {
-    timetable: &'a Timetable,
-    rt: &'a RtOverlay,
-    extra_trips: Vec<&'a AddedTrip>,
-    extra_stop_routes: HashMap<u32, Vec<(u32, u32)>>,
-    couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>>,
-    couplings_by_trip: HashMap<u32, Vec<u32>>,
-    hub_transfers: Option<&'a CompiledHubTransfers>,
-    trip_juids: Option<&'a [Option<JourneyUidV2>]>,
-    min_policy_transfer_sec: u32,
+/// Precomputed coupling maps derived solely from an immutable [`Timetable`].
+/// Built once per timetable reload so `/api/route` never allocates them.
+#[derive(Debug, Clone, Default)]
+pub struct TimetableCouplingIndex {
+    pub couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>>,
+    pub couplings_by_trip: HashMap<u32, Vec<u32>>,
 }
 
-impl<'a> TimetableRtView<'a> {
-    pub fn new(timetable: &'a Timetable, rt: &'a RtOverlay) -> Self {
-        let base_routes = timetable.n_routes() as u32;
-        let mut extra_trips = Vec::new();
-        let mut extra_stop_routes: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-        for added in &rt.added_trips {
-            if added.matched_static.is_some()
-                || added.stops.len() < 2
-                || added.stops.len() != added.sched_times.len()
-            {
-                continue;
-            }
-            let v_route = base_routes.saturating_add(extra_trips.len() as u32);
-            for (pos, &s) in added.stops.iter().enumerate() {
-                extra_stop_routes
-                    .entry(s.0)
-                    .or_default()
-                    .push((v_route, pos as u32));
-            }
-            extra_trips.push(added);
-        }
+impl TimetableCouplingIndex {
+    pub fn build(timetable: &Timetable) -> Self {
         let mut couplings_by_trip_stop: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
         let mut couplings_by_trip: HashMap<u32, Vec<u32>> = HashMap::new();
         for c in timetable.couplings() {
@@ -71,22 +45,159 @@ impl<'a> TimetableRtView<'a> {
                     .push(c.a.0);
             }
         }
+        Self {
+            couplings_by_trip_stop,
+            couplings_by_trip,
+        }
+    }
+}
+
+/// Precomputed virtual-route index for unmatched `ADDED`/`DUPLICATED` trips on
+/// one [`RtOverlay`]. Built once per RT publish so `/api/route` never rebuilds it.
+#[derive(Debug, Clone, Default)]
+pub struct OverlayExtraRoutes {
+    /// Indices into `rt.added_trips` for unmatched virtual trips.
+    pub extra_trip_indices: Vec<usize>,
+    /// Map from `stop_idx` to `(virtual_route_idx, stop_pos)`.
+    pub extra_stop_routes: HashMap<u32, Vec<(u32, u32)>>,
+}
+
+impl OverlayExtraRoutes {
+    pub fn build(timetable: &Timetable, rt: &RtOverlay) -> Self {
+        let base_routes = timetable.n_routes() as u32;
+        let mut extra_trip_indices = Vec::new();
+        let mut extra_stop_routes: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        for (raw_idx, added) in rt.added_trips.iter().enumerate() {
+            if added.matched_static.is_some()
+                || added.stops.len() < 2
+                || added.stops.len() != added.sched_times.len()
+            {
+                continue;
+            }
+            let v_route = base_routes.saturating_add(extra_trip_indices.len() as u32);
+            for (pos, &s) in added.stops.iter().enumerate() {
+                extra_stop_routes
+                    .entry(s.0)
+                    .or_default()
+                    .push((v_route, pos as u32));
+            }
+            extra_trip_indices.push(raw_idx);
+        }
+        Self {
+            extra_trip_indices,
+            extra_stop_routes,
+        }
+    }
+}
+
+/// Computes per-route upper bounds (seconds, `>= 0`) on positive RT delays for
+/// lossless RT FIFO binary search in RAPTOR.
+pub fn compute_route_max_pos_delay(timetable: &Timetable, rt: &RtOverlay) -> Vec<i32> {
+    let mut max_delay = vec![0i32; timetable.n_routes()];
+    for (&tidx, tr) in &rt.trips {
+        if tr.state.is_unavailable() {
+            continue;
+        }
+        let Some(trip) = timetable.trip(tidx) else {
+            continue;
+        };
+        let mut trip_max = tr.trip_delay_sec.unwrap_or(0).max(0);
+        for ev in &tr.stop_events {
+            if ev.is_unavailable() || ev.state == RealtimeState::NoData {
+                continue;
+            }
+            if let Some(d) = ev.dep_delay_sec
+                && d > trip_max
+            {
+                trip_max = d;
+            }
+            if let Some(d) = ev.arr_delay_sec
+                && d > trip_max
+            {
+                trip_max = d;
+            }
+        }
+        if trip_max > 0
+            && let Some(slot) = max_delay.get_mut(trip.route.0 as usize)
+            && trip_max > *slot
+        {
+            *slot = trip_max;
+        }
+    }
+    max_delay
+}
+
+/// Adapter wrapping `(Arc<Timetable>, Arc<RtOverlay>)` borrows for routing.
+///
+/// Unmatched `ADDED`/`DUPLICATED` overlay trips are appended as virtual routes
+/// and trips without mutating or cloning the immutable [`Timetable`].
+pub struct TimetableRtView<'a> {
+    timetable: &'a Timetable,
+    rt: &'a RtOverlay,
+    extra: Cow<'a, OverlayExtraRoutes>,
+    couplings: Cow<'a, TimetableCouplingIndex>,
+    route_max_pos_delay: Option<&'a [i32]>,
+    hub_transfers: Option<&'a CompiledHubTransfers>,
+    trip_juids: Option<&'a [Option<JourneyUidV2>]>,
+    min_policy_transfer_sec: u32,
+}
+
+impl<'a> TimetableRtView<'a> {
+    pub fn new(timetable: &'a Timetable, rt: &'a RtOverlay) -> Self {
+        let extra = OverlayExtraRoutes::build(timetable, rt);
+        let couplings = TimetableCouplingIndex::build(timetable);
+        let min_policy_transfer_sec = Self::compute_min_policy(timetable);
+        Self {
+            timetable,
+            rt,
+            extra: Cow::Owned(extra),
+            couplings: Cow::Owned(couplings),
+            route_max_pos_delay: None,
+            hub_transfers: None,
+            trip_juids: None,
+            min_policy_transfer_sec,
+        }
+    }
+
+    /// Zero-allocation constructor using indices cached on `World` / `OverlayBundle`.
+    pub fn new_cached(
+        timetable: &'a Timetable,
+        rt: &'a RtOverlay,
+        couplings: &'a TimetableCouplingIndex,
+        extra: &'a OverlayExtraRoutes,
+        route_max_pos_delay: &'a [i32],
+    ) -> Self {
+        let min_policy_transfer_sec = Self::compute_min_policy(timetable);
+        Self {
+            timetable,
+            rt,
+            extra: Cow::Borrowed(extra),
+            couplings: Cow::Borrowed(couplings),
+            route_max_pos_delay: Some(route_max_pos_delay),
+            hub_transfers: None,
+            trip_juids: None,
+            min_policy_transfer_sec,
+        }
+    }
+
+    fn compute_min_policy(timetable: &Timetable) -> u32 {
         let p = timetable.transfer_policy();
         let mut min_policy_transfer_sec = p.same_stop_sec.min(p.same_cluster_sec);
         for &(_, s) in &p.cluster_overrides {
             min_policy_transfer_sec = min_policy_transfer_sec.min(s);
         }
-        Self {
-            timetable,
-            rt,
-            extra_trips,
-            extra_stop_routes,
-            couplings_by_trip_stop,
-            couplings_by_trip,
-            hub_transfers: None,
-            trip_juids: None,
-            min_policy_transfer_sec,
-        }
+        min_policy_transfer_sec
+    }
+
+    #[inline]
+    fn extra_trip(&self, idx: usize) -> Option<&'a AddedTrip> {
+        let &raw = self.extra.extra_trip_indices.get(idx)?;
+        self.rt.added_trips.get(raw)
+    }
+
+    #[inline]
+    fn extra_trips_len(&self) -> usize {
+        self.extra.extra_trip_indices.len()
     }
 
     /// Attaches precomputed per-`TripIdx` `JourneyUidV2` table so RAPTOR never
@@ -235,11 +346,11 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     }
 
     fn n_routes(&self) -> usize {
-        self.timetable.n_routes() + self.extra_trips.len()
+        self.timetable.n_routes() + self.extra_trips_len()
     }
 
     fn n_trips(&self) -> usize {
-        self.timetable.n_trips() + self.extra_trips.len()
+        self.timetable.n_trips() + self.extra_trips_len()
     }
 
     fn stop_id(&self, stop: u32) -> Option<&StopId> {
@@ -309,7 +420,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         // same-cluster / same-level access_sec = 0 invariants stay unchanged.
         let mut upsert = |to: StopIdx, walk_sec: u32, step_free: bool| {
             let has_routes = !self.timetable.routes_at_stop(to).is_empty()
-                || self.extra_stop_routes.contains_key(&to.0);
+                || self.extra.extra_stop_routes.contains_key(&to.0);
             if !has_routes {
                 return;
             }
@@ -352,7 +463,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             .iter()
             .map(|rs| (rs.route.0, rs.pos))
             .collect();
-        if let Some(extra) = self.extra_stop_routes.get(&stop) {
+        if let Some(extra) = self.extra.extra_stop_routes.get(&stop) {
             out.extend_from_slice(extra);
         }
         out
@@ -367,8 +478,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .unwrap_or_default()
         } else {
             let idx = (route - base) as usize;
-            self.extra_trips
-                .get(idx)
+            self.extra_trip(idx)
                 .map(|t| t.stops.iter().map(|s| s.0).collect())
                 .unwrap_or_default()
         }
@@ -384,7 +494,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .unwrap_or_default()
         } else {
             let idx = route - base_r;
-            if (idx as usize) < self.extra_trips.len() {
+            if (idx as usize) < self.extra_trips_len() {
                 vec![base_t.saturating_add(idx)]
             } else {
                 Vec::new()
@@ -412,7 +522,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .collect()
         } else {
             let idx = (trip - base_t) as usize;
-            let Some(added) = self.extra_trips.get(idx) else {
+            let Some(added) = self.extra_trip(idx) else {
                 return Vec::new();
             };
             added
@@ -441,8 +551,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         } else {
             let idx = (trip - base_t) as usize;
             let (ev, st) = self
-                .extra_trips
-                .get(idx)
+                .extra_trip(idx)
                 .map(|t| (t.rt_events.get(pos).copied().unwrap_or_default(), t.state))
                 .unwrap_or((Default::default(), RealtimeState::NoData));
             (ev, None, st)
@@ -476,8 +585,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             self.rt.trip_state(TripIdx(trip))
         } else {
             let idx = (trip - base_t) as usize;
-            self.extra_trips
-                .get(idx)
+            self.extra_trip(idx)
                 .map(|t| t.state)
                 .unwrap_or(RealtimeState::Added)
         }
@@ -530,6 +638,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .map(|b| b.id.clone());
             let stay_seated_next = self.timetable.stay_seated_next(tidx).map(|nt| nt.0);
             let coupling_peers = self
+                .couplings
                 .couplings_by_trip
                 .get(&trip)
                 .cloned()
@@ -548,7 +657,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             })
         } else {
             let idx = (trip - base_t) as usize;
-            let added = self.extra_trips.get(idx)?;
+            let added = self.extra_trip(idx)?;
             let line_name = added.signature.line_token.clone();
             let service_class = added.signature.service_class.clone();
             let is_ld = added
@@ -628,7 +737,8 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     }
 
     fn coupling_peers_at(&self, trip: u32, at_stop: u32) -> Vec<u32> {
-        self.couplings_by_trip_stop
+        self.couplings
+            .couplings_by_trip_stop
             .get(&(trip, at_stop))
             .cloned()
             .unwrap_or_default()
@@ -650,7 +760,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             self.timetable.line(t.line).map(|l| l.is_long_distance)
         } else {
             let idx = (trip - base_t) as usize;
-            let added = self.extra_trips.get(idx)?;
+            let added = self.extra_trip(idx)?;
             Some(
                 added
                     .line
@@ -708,7 +818,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     }
 
     fn has_any_couplings(&self) -> bool {
-        !self.couplings_by_trip_stop.is_empty()
+        !self.couplings.couplings_by_trip_stop.is_empty()
     }
 
     fn route_trip_range(&self, route: u32) -> Option<(u32, u32)> {
@@ -718,7 +828,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             Some((r.first_trip.0, r.n_trips))
         } else {
             let idx = route - base_r;
-            if (idx as usize) < self.extra_trips.len() {
+            if (idx as usize) < self.extra_trips_len() {
                 let base_t = self.timetable.n_trips() as u32;
                 Some((base_t.saturating_add(idx), 1))
             } else {
@@ -729,6 +839,23 @@ impl<'a> TimetableView for TimetableRtView<'a> {
 
     fn route_is_fifo_static(&self, route: u32) -> bool {
         route < self.timetable.n_routes() as u32
+    }
+
+    #[inline]
+    fn route_max_pos_delay_sec(&self, route: u32) -> Option<i32> {
+        let slice = self.route_max_pos_delay?;
+        slice.get(route as usize).copied()
+    }
+
+    fn visit_rt_trip_ids(&self, f: &mut dyn FnMut(u32)) -> bool {
+        for &tidx in self.rt.trips.keys() {
+            f(tidx.0);
+        }
+        let base_t = self.timetable.n_trips() as u32;
+        for i in 0..self.extra_trips_len() {
+            f(base_t.saturating_add(i as u32));
+        }
+        true
     }
 
     fn route_is_long_distance(&self, route: u32) -> Option<bool> {
@@ -750,7 +877,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .map_or(0, |r| r.stops.len())
         } else {
             let idx = (route - base_r) as usize;
-            self.extra_trips.get(idx).map_or(0, |t| t.stops.len())
+            self.extra_trip(idx).map_or(0, |t| t.stops.len())
         }
     }
 
@@ -762,8 +889,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                 .map(|st| st.dep)
         } else {
             let idx = (trip - base_t) as usize;
-            self.extra_trips
-                .get(idx)
+            self.extra_trip(idx)
                 .and_then(|t| t.sched_times.get(pos))
                 .map(|st| st.dep)
         }
@@ -785,7 +911,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             })
         } else {
             let idx = (trip - base_t) as usize;
-            let added = self.extra_trips.get(idx)?;
+            let added = self.extra_trip(idx)?;
             let s = *added.stops.get(pos)?;
             let st = added.sched_times.get(pos)?;
             Some(ViewStopTime {
@@ -803,7 +929,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         for rs in self.timetable.routes_at_stop(StopIdx(stop)) {
             f(rs.route.0, rs.pos);
         }
-        if let Some(extra) = self.extra_stop_routes.get(&stop) {
+        if let Some(extra) = self.extra.extra_stop_routes.get(&stop) {
             for &(r, p) in extra {
                 f(r, p);
             }
@@ -849,7 +975,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             }
         } else {
             let idx = (trip - base_t) as usize;
-            if let Some(added) = self.extra_trips.get(idx) {
+            if let Some(added) = self.extra_trip(idx) {
                 for (&s, st) in added.stops.iter().zip(added.sched_times.iter()) {
                     out.push(ViewStopTime {
                         stop: s.0,
@@ -866,7 +992,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
 
     fn fill_coupling_peers_at(&self, trip: u32, at_stop: u32, out: &mut Vec<u32>) {
         out.clear();
-        if let Some(list) = self.couplings_by_trip_stop.get(&(trip, at_stop)) {
+        if let Some(list) = self.couplings.couplings_by_trip_stop.get(&(trip, at_stop)) {
             out.extend_from_slice(list);
         }
     }
@@ -888,7 +1014,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         for rs in self.timetable.routes_at_stop(StopIdx(stop)) {
             out.push((rs.route.0, rs.pos));
         }
-        if let Some(extra) = self.extra_stop_routes.get(&stop) {
+        if let Some(extra) = self.extra.extra_stop_routes.get(&stop) {
             out.extend_from_slice(extra);
         }
     }
