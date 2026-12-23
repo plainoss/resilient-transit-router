@@ -14,7 +14,7 @@ import { HotspotsPage } from './routes/HotspotsPage';
 import { PlannerPage } from './routes/PlannerPage';
 import { TripTrajectoryRoute } from './routes/TripTrajectoryRoute';
 import type { PlannerSearch, SortMode, StylePreset, TicketMode, TimeMode, WalkPace } from './types';
-import { DEFAULT_FROM, DEFAULT_TO, liveBadgeState, todayLocalISO } from './utils';
+import { DEFAULT_FROM, DEFAULT_TO, liveBadgeState, todayLocalISO, useCompactView } from './utils';
 
 function formatFeedAge(feedTs?: number, nowMs: number = Date.now()): string {
   if (!feedTs) return '';
@@ -45,6 +45,7 @@ function RootLayout() {
   const [refreshing, setRefreshing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const liveWrapRef = useRef<HTMLDivElement>(null);
+  const compact = useCompactView(720);
   const matchRoute = useMatchRoute();
   const isHotspots = Boolean(matchRoute({ to: '/hotspots' }));
   const savedPlannerSearch = isHotspots ? activeSearch : undefined;
@@ -149,8 +150,9 @@ function RootLayout() {
               onClick={() => setRtOpen((v) => !v)}
             >
               <span className="live-dot" aria-hidden="true" />
-              <span className="live-label-full">{liveBadge.fullLabel}</span>
-              <span className="live-label-short">{liveBadge.shortLabel}</span>
+              <span className={compact ? 'live-label-short' : 'live-label-full'}>
+                {compact ? liveBadge.shortLabel : liveBadge.fullLabel}
+              </span>
             </button>
 
             {rtOpen && (

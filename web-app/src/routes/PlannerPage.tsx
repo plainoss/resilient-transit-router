@@ -461,6 +461,16 @@ export function PlannerPage() {
         lg.live_canceled
     )
   );
+  const isFutureNoLiveRt =
+    isDataFutureDate &&
+    (routeData?.live?.matched_trips || 0) === 0 &&
+    (!routeData?.live?.last_refresh_source || routeData.live.last_refresh_source === 'none');
+  const hasAnyForecastVisible = ordered.some(
+    (r) =>
+      r.metrics?.has_forecast === true ||
+      r.metrics?.expected_duration_min != null ||
+      r.forecast_status === 'full'
+  );
   const beyondHorizonRows = ordered.filter((r) => r.forecast_status === 'beyond_horizon');
   const partialRows = ordered.filter((r) => r.forecast_status === 'partial');
   const minOpensIn = beyondHorizonRows.reduce<number | null>(
@@ -666,7 +676,13 @@ export function PlannerPage() {
         {!compact && ordered.length > 0 && (
           <div id="timeline-axis" className="unified-axis">
             <span className="axis-pad">
-              {isDataFutureDate && !hasAnyLiveVisible ? 'Scheduled plan' : 'DB live & Our Est'}
+              {isFutureNoLiveRt
+                ? hasAnyForecastVisible
+                  ? 'Schedule & Our Est'
+                  : 'Schedule'
+                : isDataFutureDate && !hasAnyLiveVisible
+                ? 'Schedule'
+                : 'DB live & Our Est'}
             </span>
             <svg viewBox={`0 0 ${vbW} 20`} aria-hidden="true">
               {durTicks.map((d) => (
