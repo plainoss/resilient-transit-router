@@ -46,9 +46,10 @@ pub const INTERIOR_DIP_MAX_CURR_DELAY_SEC: i32 = 300;
 /// treated as a bogus half-event dip (`15 min`).
 pub const INTERIOR_DIP_HALF_MIN_DROP_SEC: i32 = 900;
 
-/// Maximum scheduled dwell (seconds) at an interior stop eligible for dip
-/// interpolation (`5 min`). Longer dwells (reversals, coupling, recovery buffers)
-/// are left untouched.
+/// Maximum scheduled dwell (seconds) at an interior stop eligible for full-stop
+/// near-zero dip interpolation (`5 min`). Longer dwells (reversals, coupling,
+/// recovery buffers) are left untouched for full-stop dips; single-half dips
+/// still trigger when physically implausible relative to `dwell_sec`.
 pub const INTERIOR_DIP_MAX_SCHED_DWELL_SEC: i64 = 300;
 
 /// Filters implausible negative delays (`< -900 s`) while preserving arbitrarily
@@ -644,8 +645,11 @@ fn decode_gtfs_rt_inner(
 /// Conservatively repairs bogus interior near-zero dips (and single-half dips)
 /// emitted by upstream `gtfs.de` between strongly delayed immediate neighbors.
 ///
-/// Leaves 1-stop/2-stop trips, origin/terminus stops, unavailable/`NoData`
-/// stops, and stops with scheduled dwell `> 5 min` untouched.
+/// Leaves 1-stop/2-stop trips, origin/terminus stops, and unavailable/`NoData`
+/// stops untouched. Full-stop dips require scheduled dwell `<= 5 min`;
+/// single-half dips at longer dwells only trigger when the gap greatly exceeds
+/// `dwell_sec` (arrival dip: `dep - arr >= dwell_sec + 15 min`; departure dip:
+/// `arr - dep > dwell_sec`, i.e. physically impossible `rt_dep < rt_arr`).
 fn suppress_bogus_interior_dips(stop_events: &mut [StopEventRt], sched_stops: &[StopTime]) -> u64 {
     let n = stop_events.len();
     if n < 3 || sched_stops.len() < n {
@@ -674,10 +678,8 @@ fn suppress_bogus_interior_dips(stop_events: &mut [StopEventRt], sched_stops: &[
         {
             continue;
         }
-        let dwell_sec = sched.dep.get().saturating_sub(sched.arr.get());
-        if dwell_sec > INTERIOR_DIP_MAX_SCHED_DWELL_SEC {
-            continue;
-        }
+        let dwell_sec = sched.dep.get().saturating_sub(sched.arr.get()).max(0);
+        let is_short_dwell = dwell_sec <= INTERIOR_DIP_MAX_SCHED_DWELL_SEC;
         let Some(prev_d) = prev.dep_delay_sec.or(prev.arr_delay_sec) else {
             continue;
         };
@@ -690,7 +692,7 @@ fn suppress_bogus_interior_dips(stop_events: &mut [StopEventRt], sched_stops: &[
         };
 
         // Case A: full-stop near-zero dip between two strongly delayed neighbors
-        // (e.g. +44m -> 0/0m -> +44m, +50m -> 0/+1m -> +49m).
+        // (e.g. +44m -> 0/0m -> +44m, +50m -> 0/+1m -> +49m) at short dwells.
         let curr_rep = curr.dep_delay_sec.or(curr.arr_delay_sec);
         let all_curr_low = curr_rep.is_some()
             && curr
@@ -699,7 +701,8 @@ fn suppress_bogus_interior_dips(stop_events: &mut [StopEventRt], sched_stops: &[
             && curr
                 .dep_delay_sec
                 .is_none_or(|d| d <= INTERIOR_DIP_MAX_CURR_DELAY_SEC);
-        if prev_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
+        if is_short_dwell
+            && prev_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
             && next_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
             && all_curr_low
         {
@@ -715,24 +718,36 @@ fn suppress_bogus_interior_dips(stop_events: &mut [StopEventRt], sched_stops: &[
         }
 
         // Case B: single-half bogus dip where either arrival or departure drops
-        // by >= 15 min relative to BOTH adjacent references across a <= 5 min dwell
-        // (e.g. prev_dep=+89m, curr_arr=+12m, curr_dep=+89m, next_arr=+89m).
+        // by >= 15 min relative to BOTH adjacent references (e.g. prev_dep=+89m,
+        // curr_arr=+12m, curr_dep=+89m, next_arr=+89m). On longer dwells (> 5 min),
+        // require the intra-stop gap to clearly exceed scheduled dwell so planned
+        // dwell recovery is never clobbered.
         let mut arr_d = curr.arr_delay_sec;
         let mut dep_d = curr.dep_delay_sec;
         let mut changed = false;
 
         if let (Some(a), Some(d)) = (curr.arr_delay_sec, curr.dep_delay_sec) {
+            let min_arr_gap = if is_short_dwell {
+                i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
+            } else {
+                dwell_sec.saturating_add(i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC))
+            };
+            let arr_gap_sec = i64::from(d).saturating_sub(i64::from(a));
+            let dep_gap_sec = i64::from(a).saturating_sub(i64::from(d));
+            let dep_exceeds_dwell = is_short_dwell || dep_gap_sec > dwell_sec;
+
             if prev_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
                 && d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
                 && prev_d.saturating_sub(a) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
-                && d.saturating_sub(a) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                && arr_gap_sec >= min_arr_gap
             {
                 arr_d = Some(((i64::from(prev_d) + i64::from(d)) / 2) as i32);
                 changed = true;
             } else if a >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
                 && next_d >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
-                && a.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                && dep_gap_sec >= i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
                 && next_d.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                && dep_exceeds_dwell
             {
                 dep_d = Some(((i64::from(a) + i64::from(next_d)) / 2) as i32);
                 changed = true;
@@ -2154,5 +2169,102 @@ mod tests {
         .unwrap();
         assert_eq!(stats2.bogus_dips_suppressed, 0);
         assert_eq!(ov2.arr_delay_sec(tidx2, 1), Some(0));
+    }
+
+    #[test]
+    fn repairs_long_dwell_physically_impossible_single_half_dips_without_clobbering_recovery() {
+        let fid = FeedId::new("gtfs_de").unwrap();
+        let mut hc = HealthCounters::new(900);
+
+        // 1. ICE 10 Berlin Hbf style: 7 min (420s > 300s) scheduled dwell,
+        //    +89m -> arr +12m / dep +89m -> +89m. Repaired to +89m.
+        let (tt_hbf, d_hbf, tid_hbf) = make_multi_stop_tt(420, 3);
+        let tidx_hbf = tt_hbf.trip_idx(&tid_hbf, d_hbf).unwrap();
+        let pb_hbf = encode_delays_msg(
+            &tid_hbf,
+            d_hbf,
+            &[(1, 5340, 5340), (2, 720, 5340), (3, 5340, 5340)],
+        );
+        let (ov_hbf, stats_hbf) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_hbf,
+            fid.clone(),
+            EpochSec::new(12_000),
+            &tt_hbf,
+            &mut hc,
+            10,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats_hbf.bogus_dips_suppressed, 1);
+        assert_eq!(ov_hbf.arr_delay_sec(tidx_hbf, 1), Some(5340));
+        assert_eq!(ov_hbf.dep_delay_sec(tidx_hbf, 1), Some(5340));
+
+        // 2. Mirror departure dip at 10 min (600s) dwell: arr +60m, dep +5m
+        //    implies rt_dep 45 min BEFORE rt_arr -> repaired to +60m.
+        let (tt_dep, d_dep, tid_dep) = make_multi_stop_tt(600, 3);
+        let tidx_dep = tt_dep.trip_idx(&tid_dep, d_dep).unwrap();
+        let pb_dep = encode_delays_msg(
+            &tid_dep,
+            d_dep,
+            &[(1, 3600, 3600), (2, 3600, 300), (3, 3600, 3600)],
+        );
+        let (ov_dep, stats_dep) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_dep,
+            fid.clone(),
+            EpochSec::new(12_000),
+            &tt_dep,
+            &mut hc,
+            11,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats_dep.bogus_dips_suppressed, 1);
+        assert_eq!(ov_dep.arr_delay_sec(tidx_dep, 1), Some(3600));
+        assert_eq!(ov_dep.dep_delay_sec(tidx_dep, 1), Some(3600));
+
+        // 3. Legitimate long-dwell recovery (15 min = 900s dwell, +30m -> arr +30m / dep +15m -> +15m)
+        //    must stay untouched.
+        let (tt_rec, d_rec, tid_rec) = make_multi_stop_tt(900, 3);
+        let tidx_rec = tt_rec.trip_idx(&tid_rec, d_rec).unwrap();
+        let pb_rec = encode_delays_msg(
+            &tid_rec,
+            d_rec,
+            &[(1, 1800, 1800), (2, 1800, 900), (3, 900, 900)],
+        );
+        let (ov_rec, stats_rec) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_rec,
+            fid.clone(),
+            EpochSec::new(12_000),
+            &tt_rec,
+            &mut hc,
+            12,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats_rec.bogus_dips_suppressed, 0);
+        assert_eq!(ov_rec.arr_delay_sec(tidx_rec, 1), Some(1800));
+        assert_eq!(ov_rec.dep_delay_sec(tidx_rec, 1), Some(900));
+
+        // 4. Exact zero-dwell departure at 30 min (1800s) dwell (arr +30m / dep 0m -> rt_dep == rt_arr)
+        //    must stay untouched.
+        let (tt_zd, d_zd, tid_zd) = make_multi_stop_tt(1800, 3);
+        let tidx_zd = tt_zd.trip_idx(&tid_zd, d_zd).unwrap();
+        let pb_zd = encode_delays_msg(
+            &tid_zd,
+            d_zd,
+            &[(1, 1800, 1800), (2, 1800, 0), (3, 1800, 1800)],
+        );
+        let (ov_zd, stats_zd) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_zd,
+            fid,
+            EpochSec::new(12_000),
+            &tt_zd,
+            &mut hc,
+            13,
+            OpenLicense::CcBy4,
+        )
+        .unwrap();
+        assert_eq!(stats_zd.bogus_dips_suppressed, 0);
+        assert_eq!(ov_zd.dep_delay_sec(tidx_zd, 1), Some(0));
     }
 }
