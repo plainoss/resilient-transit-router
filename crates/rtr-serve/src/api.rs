@@ -24,7 +24,8 @@ use rtr_core::{
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_routing::{
     CompiledHubTransfers, ForecastAvailability, ForecastSource, ResilientItinerary, RouteResponse,
-    TimetableRtView, compute_backward_corridor_bound, route_query_in_pool_with_corridor,
+    TimetableRtView, compute_backward_corridor_bound, discover_candidates_with_corridor,
+    score_candidates,
 };
 use rtr_timetable::station_search::{StationSuggestion, search_hubs};
 use rtr_timetable::{RtOverlay, Timetable, TripIdx};
@@ -2009,15 +2010,49 @@ async fn execute_route(
         } else {
             None
         };
-        route_query_in_pool_with_corridor(
-            &job_state.pool,
-            &view,
-            &*job_snapshot.forecast,
-            &job_req,
-            now,
-            &job_state.routing_config,
-            corridor.as_deref(),
-        )
+        let routing_cfg = Arc::clone(&job_state.routing_config);
+        let forecast = Arc::clone(&job_snapshot.forecast);
+        job_state
+            .pool
+            .install(|| -> Result<RouteResponse, ApiError> {
+                let mut cands = discover_candidates_with_corridor(
+                    &view,
+                    &*forecast,
+                    &job_req,
+                    &routing_cfg.raptor,
+                    corridor.as_deref(),
+                )?;
+                // Pre-MC sanity bound: never burn 1,000 Student-t MC trials on extreme
+                // detours (> 2.5x fastest + 45m) when there are already plenty of candidates.
+                const MAX_PRE_MC_CANDIDATES: usize = 64;
+                if cands.len() > MAX_PRE_MC_CANDIDATES {
+                    let min_dur = cands
+                        .iter()
+                        .filter(|c| !c.legs.iter().any(|l| l.rt_state.is_unavailable()))
+                        .map(|c| ((c.arr_sched.get() - c.dep_sched.get()) as f64 / 60.0).max(0.0))
+                        .min_by(f64::total_cmp)
+                        .unwrap_or(0.0);
+                    let max_detour = min_dur * 2.5 + 45.0;
+                    cands.retain(|c| {
+                        let dur = ((c.arr_sched.get() - c.dep_sched.get()) as f64 / 60.0).max(0.0);
+                        dur <= max_detour
+                    });
+                    if cands.len() > MAX_PRE_MC_CANDIDATES {
+                        cands.sort_by_key(|c| {
+                            let dur = (c.arr_sched.get() - c.dep_sched.get()).max(0);
+                            (c.arr_sched.get(), c.transfers, dur, c.dep_sched.get())
+                        });
+                        cands.truncate(MAX_PRE_MC_CANDIDATES);
+                    }
+                }
+                Ok(score_candidates(
+                    cands,
+                    &*forecast,
+                    &job_req,
+                    now,
+                    &routing_cfg,
+                ))
+            })
     })
     .await
     .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;

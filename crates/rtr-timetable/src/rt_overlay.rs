@@ -287,6 +287,10 @@ pub struct RtOverlay {
     pub added_by_signature: HashMap<AddedTripSignature, usize>,
     /// Per-feed metadata including content-hash change timestamps.
     pub feed_meta: Vec<FeedRtMeta>,
+    /// Dense bitset (`1 bit per TripIdx`) skipping SipHash on the ~96% of trips
+    /// with no realtime record. Populated by [`Self::rebuild_fast_index`].
+    #[serde(skip)]
+    has_rt_bits: Vec<u64>,
 }
 
 impl RtOverlay {
@@ -295,9 +299,38 @@ impl RtOverlay {
         Self::default()
     }
 
+    /// Builds the dense `has_rt_bits` index for `n_trips` static trips so
+    /// absent-trip checks execute in a single bit test instead of SipHash.
+    pub fn rebuild_fast_index(&mut self, n_trips: usize) {
+        let words = n_trips.div_ceil(64);
+        let mut bits = vec![0u64; words];
+        for &tidx in self.trips.keys() {
+            let i = tidx.idx();
+            let w = i / 64;
+            if let Some(word) = bits.get_mut(w) {
+                *word |= 1u64 << (i & 63);
+            }
+        }
+        self.has_rt_bits = bits;
+    }
+
+    #[inline]
+    fn may_have_trip(&self, trip: TripIdx) -> bool {
+        if self.has_rt_bits.is_empty() {
+            return true;
+        }
+        let i = trip.idx();
+        self.has_rt_bits
+            .get(i / 64)
+            .is_some_and(|&w| (w & (1u64 << (i & 63))) != 0)
+    }
+
     /// Returns the realtime state for a trip (`NoData` if absent).
     #[inline]
     pub fn trip_state(&self, trip: TripIdx) -> RealtimeState {
+        if !self.may_have_trip(trip) {
+            return RealtimeState::NoData;
+        }
         self.trips
             .get(&trip)
             .map_or(RealtimeState::NoData, |t| t.state)
@@ -306,12 +339,18 @@ impl RtOverlay {
     /// Returns the `TripRt` record if present.
     #[inline]
     pub fn trip_rt(&self, trip: TripIdx) -> Option<&TripRt> {
+        if !self.may_have_trip(trip) {
+            return None;
+        }
         self.trips.get(&trip)
     }
 
     /// Returns the `StopEventRt` at `(trip, pos)` (`NO_DATA` if absent).
     #[inline]
     pub fn stop_event(&self, trip: TripIdx, pos: usize) -> StopEventRt {
+        if !self.may_have_trip(trip) {
+            return StopEventRt::NO_DATA;
+        }
         self.trips
             .get(&trip)
             .map_or(StopEventRt::NO_DATA, |t| t.event_at(pos))

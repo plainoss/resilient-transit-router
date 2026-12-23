@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtr_core::{EpochSec, QueryRequest};
 use rtr_routing::{
-    RouteResponse, RoutingConfig, RoutingPool, TimetableRtView, route_query_in_pool,
+    RouteResponse, RoutingConfig, RoutingPool, TimetableRtView, route_query_in_pool_with_corridor,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -112,13 +112,15 @@ pub struct ShadowJob {
     pub audit: AuditBus,
 }
 
-/// `[champion, challenger]` slots + comparison counters.
+/// `[champion, challenger]` slots + comparison counters + isolated 1-thread pool
+/// so shadow evaluations never contend with foreground `/api/route` traffic.
 pub struct ShadowForecastSlots {
     champion: Arc<ArcSwap<ForecastSnapshot>>,
     challenger: ArcSwapOption<ForecastSnapshot>,
     previous: ArcSwapOption<ForecastSnapshot>,
     transition_lock: Mutex<()>,
     gate: Arc<Semaphore>,
+    shadow_pool: Arc<RoutingPool>,
     counters: Counters,
 }
 
@@ -131,12 +133,18 @@ impl std::fmt::Debug for ShadowForecastSlots {
 
 impl ShadowForecastSlots {
     pub fn new(champion: Arc<ArcSwap<ForecastSnapshot>>) -> Self {
+        let shadow_pool = RoutingPool::new(1).unwrap_or_else(|_| {
+            // Unreachable unless OS refuses thread creation; fall back safely via pool_size=1.
+            #[allow(clippy::expect_used)]
+            RoutingPool::new(1).expect("shadow RoutingPool")
+        });
         Self {
             champion,
             challenger: ArcSwapOption::from(None),
             previous: ArcSwapOption::from(None),
             transition_lock: Mutex::new(()),
             gate: Arc::new(Semaphore::new(1)),
+            shadow_pool: Arc::new(shadow_pool),
             counters: Counters::default(),
         }
     }
@@ -261,18 +269,22 @@ impl ShadowForecastSlots {
             return;
         };
         let slots = Arc::clone(self);
+        let bg_pool = Arc::clone(&self.shadow_pool);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let view = TimetableRtView::new(&job.snapshot.timetable, &job.snapshot.overlay)
                 .with_hub_transfers(job.snapshot.hub_transfers.as_deref())
                 .with_trip_juids(Some(&job.snapshot.trip_juids));
-            let result = route_query_in_pool(
-                &job.pool,
+            let dest_key = job.request.destination.canonical_key();
+            let cached_corr = job.snapshot.corridor_cache.get(&dest_key, job.request.mode);
+            let result = route_query_in_pool_with_corridor(
+                &bg_pool,
                 &view,
                 &*challenger,
                 &job.request,
                 job.now,
                 &job.routing,
+                cached_corr.as_deref(),
             );
             match result {
                 Ok(challenger_resp) => {

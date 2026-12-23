@@ -733,6 +733,9 @@ impl World {
                 .unwrap_or_else(PoisonError::into_inner);
             retain_and_backfill_rt(&mut hist, &mut overlay, ref_ts);
         }
+        if let Some(tt) = self.timetable.load_full() {
+            overlay.rebuild_fast_index(tt.n_trips());
+        }
         self.overlay_bundle.store(Arc::new(OverlayBundle {
             overlay: Arc::new(overlay),
             cancelled_trips: cancelled,
