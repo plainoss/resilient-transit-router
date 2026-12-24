@@ -47,6 +47,19 @@ impl RoutingPool {
     {
         self.pool.install(op)
     }
+
+    /// Maps `op` over `items` in parallel on this isolated thread pool,
+    /// preserving input order deterministically.
+    pub fn map_parallel<T, U, F>(&self, items: Vec<T>, op: F) -> Vec<U>
+    where
+        T: Send,
+        U: Send,
+        F: Fn(T) -> U + Sync + Send,
+    {
+        use rayon::prelude::*;
+        self.pool
+            .install(|| items.into_par_iter().map(op).collect())
+    }
 }
 
 #[cfg(test)]
@@ -71,5 +84,7 @@ mod tests {
             thread_name.starts_with("rtr-routing-"),
             "unexpected thread name: {thread_name}"
         );
+        let mapped = pool.map_parallel(vec![3, 1, 4, 1, 5], |x| x * 10);
+        assert_eq!(mapped, vec![30, 10, 40, 10, 50]);
     }
 }

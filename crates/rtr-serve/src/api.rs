@@ -1819,12 +1819,12 @@ type ClusterLegIndex = HashMap<rtr_timetable::ClusterIdx, Vec<(i64, u32, usize, 
 /// discovered outside the 40-capped origin `route.itineraries` slice.
 type HubFallbackMap = HashMap<rtr_timetable::ClusterIdx, Vec<ResilientItinerary>>;
 
-const MAX_HUB_FALLBACK_QUERIES: usize = 8;
+const MAX_HUB_FALLBACK_QUERIES: usize = 12;
 const HUB_FALLBACK_WINDOW_SEC: i64 = 180 * 60;
 const HUB_FALLBACK_MAX_SPAN_SEC: i64 = 240 * 60;
 const HUB_FALLBACK_LOOKBACK_SEC: i64 = 15 * 60;
 const HUB_FALLBACK_MAX_CANDS_PER_HUB: usize = 16;
-const HUB_FALLBACK_MAX_LABELS_PER_BAG: usize = 6;
+const HUB_FALLBACK_MAX_LABELS_PER_BAG: usize = 16;
 const HUB_FALLBACK_RISK_SLACK_SEC: i64 = 1800;
 const HUB_FALLBACK_MAX_TRANSFER_WAIT_SEC: i64 = 3600;
 const HUB_FALLBACK_FIRST_GAP_SEC: i64 = 45 * 60;
@@ -2134,7 +2134,7 @@ fn pack_hub_fallback_windows(deps_and_gaps: &[(i64, i64)]) -> Vec<(i64, i64, i64
 /// Reuses the precomputed destination `corridor` and caps unique hub sub-queries to
 /// [`MAX_HUB_FALLBACK_QUERIES`] for bounded latency.
 #[allow(clippy::too_many_arguments)]
-fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSource>(
+fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView + Sync, F: ForecastSource>(
     tt: &Timetable,
     view: &T,
     forecast: &F,
@@ -2143,6 +2143,7 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSou
     corridor: Option<&rtr_routing::BackwardCorridorBound>,
     route: &RouteResponse,
     keep_id: Option<&str>,
+    pool: Option<&rtr_routing::RoutingPool>,
 ) -> HubFallbackMap {
     let cluster_index = build_cluster_index(tt, route);
     // Track `(cluster_id, Vec<(dep_sec, gap_score)>)` per needing hub.
@@ -2288,9 +2289,21 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSou
     );
     sub_cfg.adaptive_extra_rounds = Some(1);
 
-    let mut out = HubFallbackMap::with_capacity(ranked.len());
-    let mut win_seq_by_hub: HashMap<rtr_timetable::ClusterIdx, usize> = HashMap::new();
-    for (hub_idx, hub_id, win_min, win_max, _, _) in ranked {
+    let jobs: Vec<(usize, rtr_timetable::ClusterIdx, ClusterId, i64, i64)> = ranked
+        .into_iter()
+        .enumerate()
+        .map(|(win_idx, (hub_idx, hub_id, win_min, win_max, _, _))| {
+            (win_idx, hub_idx, hub_id, win_min, win_max)
+        })
+        .collect();
+    let run_one = |(win_idx, hub_idx, hub_id, win_min, win_max): (
+        usize,
+        rtr_timetable::ClusterIdx,
+        ClusterId,
+        i64,
+        i64,
+    )|
+     -> Option<(rtr_timetable::ClusterIdx, Vec<ResilientItinerary>)> {
         let sub_req = QueryRequest {
             origin: hub_id,
             destination: req.destination.clone(),
@@ -2307,18 +2320,14 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSou
             limit: None,
             sim: Vec::new(),
         };
-        let Ok(cands) =
-            discover_candidates_with_corridor(view, forecast, &sub_req, &sub_cfg, corridor)
-        else {
-            continue;
-        };
-        let base_seq = win_seq_by_hub.entry(hub_idx).or_insert(0);
+        let cands =
+            discover_candidates_with_corridor(view, forecast, &sub_req, &sub_cfg, corridor).ok()?;
         let mut synth: Vec<ResilientItinerary> = Vec::with_capacity(cands.len());
         let mut seen_dep_arr: HashMap<(i64, i64), usize> = HashMap::new();
-        for cand in &cands {
-            let seq = *base_seq;
-            *base_seq = base_seq.saturating_add(1);
-            let Some(it) = candidate_to_fallback_itinerary(cand, forecast, hub_idx, seq) else {
+        for (seq, cand) in cands.iter().enumerate() {
+            let unique_seq = win_idx.saturating_mul(10_000).saturating_add(seq);
+            let Some(it) = candidate_to_fallback_itinerary(cand, forecast, hub_idx, unique_seq)
+            else {
                 continue;
             };
             let dep_m = it
@@ -2353,40 +2362,47 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSou
             (d, a)
         });
         synth.truncate(HUB_FALLBACK_MAX_CANDS_PER_HUB);
-        if !synth.is_empty() {
-            let merged = out.entry(hub_idx).or_default();
-            let mut merged_seen: HashSet<(i64, i64)> = merged
-                .iter()
-                .map(|it| {
-                    (
-                        it.dep_rt
-                            .map_or(it.dep_sched.get(), RtEpoch::get)
-                            .div_euclid(60),
-                        it.arr_rt
-                            .map_or(it.arr_sched.get(), RtEpoch::get)
-                            .div_euclid(60),
-                    )
-                })
-                .collect();
-            for it in synth {
-                let key = (
+        (!synth.is_empty()).then_some((hub_idx, synth))
+    };
+    let batch_results: Vec<Option<(rtr_timetable::ClusterIdx, Vec<ResilientItinerary>)>> =
+        match pool {
+            Some(p) if jobs.len() > 1 => p.map_parallel(jobs, run_one),
+            _ => jobs.into_iter().map(run_one).collect(),
+        };
+    let mut out = HubFallbackMap::with_capacity(batch_results.len());
+    for (hub_idx, synth) in batch_results.into_iter().flatten() {
+        let merged = out.entry(hub_idx).or_default();
+        let mut merged_seen: HashSet<(i64, i64)> = merged
+            .iter()
+            .map(|it| {
+                (
                     it.dep_rt
                         .map_or(it.dep_sched.get(), RtEpoch::get)
                         .div_euclid(60),
                     it.arr_rt
                         .map_or(it.arr_sched.get(), RtEpoch::get)
                         .div_euclid(60),
-                );
-                if merged_seen.insert(key) {
-                    merged.push(it);
-                }
+                )
+            })
+            .collect();
+        for it in synth {
+            let key = (
+                it.dep_rt
+                    .map_or(it.dep_sched.get(), RtEpoch::get)
+                    .div_euclid(60),
+                it.arr_rt
+                    .map_or(it.arr_sched.get(), RtEpoch::get)
+                    .div_euclid(60),
+            );
+            if merged_seen.insert(key) {
+                merged.push(it);
             }
-            merged.sort_by_key(|it| {
-                let d = it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get);
-                let a = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
-                (d, a)
-            });
         }
+        merged.sort_by_key(|it| {
+            let d = it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get);
+            let a = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
+            (d, a)
+        });
     }
     out
 }
@@ -4753,6 +4769,7 @@ async fn execute_route(
                             corridor.as_deref(),
                             &resp,
                             resp_keep_id,
+                            Some(job_state.pool.as_ref()),
                         ),
                         None => collect_timetable_hub_fallbacks(
                             &job_snapshot.timetable,
@@ -4763,6 +4780,7 @@ async fn execute_route(
                             corridor.as_deref(),
                             &resp,
                             resp_keep_id,
+                            Some(job_state.pool.as_ref()),
                         ),
                     };
                     let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
@@ -9042,6 +9060,7 @@ mod tests {
             &rtr_routing::RaptorConfig::default(),
             None,
             &route,
+            None,
             None,
         );
         assert!(hub_fbs.contains_key(&st_cl_idx));
