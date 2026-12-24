@@ -559,39 +559,95 @@ fn strip_baked_track_suffix(name: &str) -> &str {
     trimmed
 }
 
+/// Normalizes inverted DELFI station names of the form
+/// `"Hauptbahnhof, <City>"`, `"Hbf, <City>"`, `"Hauptbahnhof (tief), <City>"`,
+/// `"Bahnhof, <City>"`, or `"Bf, <City>"` into natural `"<City> Hbf"` /
+/// `"<City> Bf"` display names (display-only; never changes IDs or aliases).
+fn normalize_inverted_station_name(name: &str) -> Option<String> {
+    let (raw_head, raw_city) = name.split_once(',')?;
+    if raw_city.contains(',') {
+        return None;
+    }
+    let city = raw_city.trim();
+    if city.is_empty() {
+        return None;
+    }
+    let head = raw_head.trim();
+    let head_low = head.to_ascii_lowercase();
+    let (kind_base, level_suffix) = if let Some(rest) = head_low.strip_suffix(" (tief)") {
+        (rest.trim_end(), " (tief)")
+    } else if let Some(rest) = head_low.strip_suffix(" (oben)") {
+        (rest.trim_end(), " (oben)")
+    } else {
+        (head_low.as_str(), "")
+    };
+    let short_kind = match kind_base {
+        "hauptbahnhof" | "hbf" => "Hbf",
+        "bahnhof" | "bf" => "Bf",
+        _ => return None,
+    };
+    Some(format!("{city} {short_kind}{level_suffix}"))
+}
+
+/// True when a raw stop name carries English/operator/forecourt junk that
+/// should defer to the enclosing cluster's clean display name.
+fn is_display_junk_stop_name(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    low.contains("(flixtrain)")
+        || low.contains("central station")
+        || low.contains("hbf /europaplatz")
+        || low.contains("hbf/europaplatz")
+}
+
 fn resolve_display_stop_name(
     tt: &Timetable,
     stop_idx: Option<rtr_timetable::StopIdx>,
     raw_name: &str,
 ) -> String {
     let cleaned_raw = strip_baked_track_suffix(raw_name);
-    let Some(suffix) = generic_hauptbahnhof_level_suffix(cleaned_raw) else {
-        return cleaned_raw.to_string();
-    };
-    let Some(cluster_name) = stop_idx
+    let cluster_name_opt = stop_idx
         .and_then(|s| tt.cluster_of(s))
         .and_then(|c| tt.cluster(c))
         .map(|c| strip_baked_track_suffix(&c.name))
-        .filter(|cn| !cn.is_empty() && !is_bare_generic_stop_name(cn))
-    else {
-        return cleaned_raw.to_string();
-    };
-    if suffix.is_empty() {
-        cluster_name.to_string()
-    } else {
-        let lower_cluster = cluster_name.to_ascii_lowercase();
-        let needle = suffix.trim().to_ascii_lowercase();
-        let word = needle.trim_matches(|c| c == '(' || c == ')');
-        if lower_cluster.contains(&needle)
-            || lower_cluster
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|tok| tok == word)
-        {
-            cluster_name.to_string()
+        .filter(|cn| !cn.is_empty() && !is_bare_generic_stop_name(cn));
+
+    if let Some(suffix) = generic_hauptbahnhof_level_suffix(cleaned_raw) {
+        let Some(cluster_name) = cluster_name_opt else {
+            return cleaned_raw.to_string();
+        };
+        let normalized_cluster = normalize_inverted_station_name(cluster_name);
+        let display_cluster = normalized_cluster.as_deref().unwrap_or(cluster_name);
+        return if suffix.is_empty() {
+            display_cluster.to_string()
         } else {
-            format!("{cluster_name}{suffix}")
-        }
+            let lower_cluster = display_cluster.to_ascii_lowercase();
+            let needle = suffix.trim().to_ascii_lowercase();
+            let word = needle.trim_matches(|c| c == '(' || c == ')');
+            if lower_cluster.contains(&needle)
+                || lower_cluster
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|tok| tok == word)
+            {
+                display_cluster.to_string()
+            } else {
+                format!("{display_cluster}{suffix}")
+            }
+        };
     }
+
+    if is_display_junk_stop_name(cleaned_raw)
+        && let Some(cluster_name) = cluster_name_opt
+        && !is_display_junk_stop_name(cluster_name)
+    {
+        return normalize_inverted_station_name(cluster_name)
+            .unwrap_or_else(|| cluster_name.to_string());
+    }
+
+    if let Some(flipped) = normalize_inverted_station_name(cleaned_raw) {
+        return flipped;
+    }
+
+    cleaned_raw.to_string()
 }
 
 fn compute_trip_juid(tt: &Timetable, trip_idx: TripIdx) -> Option<JourneyUidV2> {
@@ -3435,13 +3491,13 @@ async fn execute_route(
         .timetable
         .cluster_idx(&req.origin)
         .and_then(|c| snapshot.timetable.cluster(c))
-        .map(|c| c.name.clone())
+        .map(|c| resolve_display_stop_name(&snapshot.timetable, Some(c.anchor), &c.name))
         .unwrap_or_else(|| route.origin.clone());
     let dest_name = snapshot
         .timetable
         .cluster_idx(&req.destination)
         .and_then(|c| snapshot.timetable.cluster(c))
-        .map(|c| c.name.clone())
+        .map(|c| resolve_display_stop_name(&snapshot.timetable, Some(c.anchor), &c.name))
         .unwrap_or_else(|| route.destination.clone());
     let fastest_expected_duration_min = route
         .itineraries
@@ -3981,6 +4037,50 @@ mod tests {
         assert_eq!(
             resolve_display_stop_name(&tt, Some(s_tief), "Hauptbahnhof (tief) Gl. 102"),
             "Stuttgart Hauptbahnhof (tief)"
+        );
+        // Inverted "Hauptbahnhof, <City>" / "Bahnhof, <City>" names and junk operator/forecourt names.
+        for (input, expected) in [
+            ("Hauptbahnhof, Düsseldorf", "Düsseldorf Hbf"),
+            ("Hbf, Düsseldorf", "Düsseldorf Hbf"),
+            ("Hauptbahnhof (tief), Düsseldorf", "Düsseldorf Hbf (tief)"),
+            ("Hauptbahnhof (oben), Stuttgart", "Stuttgart Hbf (oben)"),
+            ("Bahnhof, Borkheide", "Borkheide Bf"),
+            ("Bahnhof, Gransee", "Gransee Bf"),
+            ("Bahnhof, Teltow", "Teltow Bf"),
+            ("Bahnhof, Elsterwerda", "Elsterwerda Bf"),
+            ("Bahnhof, Ludwigsfelde", "Ludwigsfelde Bf"),
+            ("Bf, Potsdam", "Potsdam Bf"),
+        ] {
+            assert_eq!(
+                resolve_display_stop_name(&tt, None, input),
+                expected,
+                "inverted input={input:?}"
+            );
+        }
+        // Negative guards: non-inverted, multi-comma, empty city, or street names stay untouched.
+        for untouched in [
+            "Düsseldorf, Hauptbahnhof",
+            "Mainz, Hauptbahnhof",
+            "Bahnhofstraße, Berlin",
+            "Bahnhof,",
+            "Hauptbahnhof, A, B",
+            "S+U Berlin Hauptbahnhof",
+            "Berlin Hbf (tief)",
+        ] {
+            assert_eq!(
+                resolve_display_stop_name(&tt, None, untouched),
+                untouched,
+                "should not rewrite {untouched:?}"
+            );
+        }
+        // Junk operator/English/forecourt names defer to clean enclosing cluster display name.
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(koeln), "Köln Central Station (FlixTrain)"),
+            "Köln Hbf"
+        );
+        assert_eq!(
+            resolve_display_stop_name(&tt, Some(koeln), "MG Hbf /Europaplatz"),
+            "Köln Hbf"
         );
         for (input, expected) in [
             (
