@@ -3417,14 +3417,23 @@ fn sort_candidates_deterministic(out: &mut [CandidateItinerary]) {
     });
 }
 
-/// Prunes overshoot-and-backtrack candidates where a non-final leg (`i < legs.len() - 1`)
-/// passes through a stop in the destination cluster strictly between its boarding and
-/// alighting stops where alighting (`drop_off`) is allowed and the stop event is not
-/// selectively skipped/unavailable in live RT.
+/// Prunes overshoot-and-backtrack candidates where:
+/// - a non-final leg (`i < legs.len() - 1`) passes strictly through the destination
+///   cluster with `drop_off` allowed and not selectively skipped/unavailable in live RT;
+/// - a non-initial leg (`i > 0`) passes strictly through the origin cluster with
+///   `pickup` allowed and not selectively skipped/unavailable in live RT (e.g.
+///   `Schifferstadt -> Speyer -> S3 (calling at Schifferstadt) -> Mannheim`); or
+/// - a later leg (`i > 1`) passes strictly through an earlier transfer hub cluster
+///   (`j < i - 1`) with `pickup` allowed, not skipped/unavailable in live RT, and
+///   departing late enough that the traveler could have transferred directly there.
+#[allow(clippy::too_many_arguments)]
 fn prune_overshoot_backtrack<T: TimetableView>(
     view: &T,
+    is_origin_stop: &[bool],
+    origin_cluster: &rtr_core::ClusterId,
     is_dest_stop: &[bool],
     dest_cluster: &rtr_core::ClusterId,
+    walk_pace: WalkPace,
     mut candidates: Vec<CandidateItinerary>,
 ) -> Vec<CandidateItinerary> {
     candidates.retain(|cand| {
@@ -3432,11 +3441,24 @@ fn prune_overshoot_backtrack<T: TimetableView>(
             return true;
         }
         let non_final_len = cand.legs.len() - 1;
-        for l in &cand.legs[..non_final_len] {
+        // Precompute each leg's alighting cluster for earlier-hub pass-through checks.
+        let alight_clusters: Vec<Option<&rtr_core::ClusterId>> = cand
+            .legs
+            .iter()
+            .map(|l| view.cluster_of_stop(l.alight_stop_idx))
+            .collect();
+
+        for (li, l) in cand.legs.iter().enumerate() {
+            let check_dest = li < non_final_len;
+            let check_origin = li > 0;
+            let check_earlier_hubs = li > 1;
+            if !check_dest && !check_origin && !check_earlier_hubs {
+                continue;
+            }
             let trip_unavail = view.trip_state(l.trip_idx).is_unavailable();
             let trip_has_rt = view.has_trip_rt(l.trip_idx);
             let leg_state_unavail = l.rt_state.is_unavailable();
-            let mut has_overshoot = false;
+            let mut has_backtrack = false;
             view.with_trip_stop_times(l.trip_idx, |sts| {
                 let mut bp_opt: Option<usize> = None;
                 let mut leg_viable = !trip_unavail && !leg_state_unavail;
@@ -3465,25 +3487,77 @@ fn prune_overshoot_backtrack<T: TimetableView>(
                     {
                         break;
                     }
-                    if !st.drop_off {
+
+                    let st_cluster = view.cluster_of_stop(st.stop);
+                    let matches_dest = check_dest
+                        && st.drop_off
+                        && (is_dest_stop_at(is_dest_stop, st.stop)
+                            || st_cluster == Some(dest_cluster));
+                    let matches_origin = check_origin
+                        && st.pickup
+                        && (is_dest_stop_at(is_origin_stop, st.stop)
+                            || st_cluster == Some(origin_cluster));
+                    let matching_earlier_hub = if check_earlier_hubs && st.pickup {
+                        let hub_match = |j: usize| -> bool {
+                            let Some(prev_leg) = cand.legs.get(j) else {
+                                return false;
+                            };
+                            if st.stop == prev_leg.alight_stop_idx {
+                                return true;
+                            }
+                            matches!(
+                                (st_cluster, alight_clusters.get(j).copied().flatten()),
+                                (Some(a), Some(b)) if a == b
+                            )
+                        };
+                        (0..(li - 1)).find(|&j| hub_match(j))
+                    } else {
+                        None
+                    };
+                    if !matches_dest && !matches_origin && matching_earlier_hub.is_none() {
                         continue;
                     }
-                    let in_dest_cluster = is_dest_stop_at(is_dest_stop, st.stop)
-                        || view.cluster_of_stop(st.stop) == Some(dest_cluster);
-                    if !in_dest_cluster {
+
+                    let stop_rt = if trip_has_rt {
+                        view.trip_stop_rt(l.trip_idx, pos)
+                    } else {
+                        crate::timetable_view::ViewStopRt::NO_DATA
+                    };
+                    if leg_viable && trip_has_rt && stop_rt.is_unavailable() {
                         continue;
                     }
-                    if leg_viable
-                        && trip_has_rt
-                        && view.trip_stop_rt(l.trip_idx, pos).is_unavailable()
+                    if matches_dest || matches_origin {
+                        has_backtrack = true;
+                        break;
+                    }
+                    if let Some(j) = matching_earlier_hub
+                        && let Some(prev_leg) = cand.legs.get(j)
                     {
-                        continue;
+                        let min_tx = scale_intermediate_transfer_sec(
+                            view.base_transfer_sec(prev_leg.alight_stop_idx, st.stop),
+                            walk_pace,
+                            1.0,
+                        );
+                        let st_eff_dep = if trip_has_rt && !stop_rt.is_unavailable() {
+                            stop_rt
+                                .rt_dep(st.sched_dep)
+                                .map_or(st.sched_dep.get(), RtEpoch::get)
+                        } else {
+                            st.sched_dep.get()
+                        };
+                        let eff_ok =
+                            st_eff_dep >= prev_leg.eff_arr_sec().saturating_add(i64::from(min_tx));
+                        let sched_ok = !cand.from_static_pass
+                            || st.sched_dep.get()
+                                >= prev_leg.sched_arr.get().saturating_add(i64::from(min_tx));
+                        if eff_ok && sched_ok {
+                            has_backtrack = true;
+                            break;
+                        }
                     }
-                    has_overshoot = true;
-                    break;
                 }
             });
-            if has_overshoot {
+            if has_backtrack {
                 return false;
             }
         }
@@ -4414,6 +4488,12 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     }
     let dest_access_map: HashMap<u32, u32> =
         dest_access.iter().map(|a| (a.stop, a.access_sec)).collect();
+    let mut is_origin_stop = vec![false; view.n_stops()];
+    for oa in &origin_access {
+        if let Some(slot) = is_origin_stop.get_mut(oa.stop as usize) {
+            *slot = true;
+        }
+    }
     let mut is_dest_stop = vec![false; view.n_stops()];
     for da in &dest_access {
         if let Some(slot) = is_dest_stop.get_mut(da.stop as usize) {
@@ -4761,8 +4841,15 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
 
     let deduped = deduplicate_candidates(all_candidates);
     let display_deduped = deduplicate_display_candidates(view, forecast, deduped);
-    let no_overshoot =
-        prune_overshoot_backtrack(view, &is_dest_stop, &req.destination, display_deduped);
+    let no_overshoot = prune_overshoot_backtrack(
+        view,
+        &is_origin_stop,
+        &req.origin,
+        &is_dest_stop,
+        &req.destination,
+        req.walk_pace,
+        display_deduped,
+    );
     let collapsed =
         collapse_self_shortcuts(view, forecast, &req.origin, req.walk_pace, no_overshoot);
     let re_deduped =
@@ -8253,5 +8340,511 @@ mod tests {
         assert_eq!(cands_p.len(), 1);
         assert_eq!(cands_p[0].legs.len(), 2);
         assert!(cands_p[0].legs[1].transfer_is_same_platform);
+    }
+
+    #[test]
+    fn prunes_origin_backtrack_and_earlier_hub_passthrough_with_negative_guards() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("rv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let c_schiff = SyntheticTimetable::cluster("schiff").unwrap();
+        let c_speyer = SyntheticTimetable::cluster("speyer").unwrap();
+        let c_mann = SyntheticTimetable::cluster("mann").unwrap();
+        let c_bond = SyntheticTimetable::cluster("bond").unwrap();
+
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "S".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: c_schiff.clone(),
+                dest_cluster: c_bond.clone(),
+                service_date: "2026-12-24".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst =
+            |stop: u32, seq: u32, arr: i64, dep: i64, pickup: bool, drop_off: bool| ViewStopTime {
+                stop,
+                seq,
+                sched_arr: SchedEpoch::from_utc(arr),
+                sched_dep: SchedEpoch::from_utc(dep),
+                pickup,
+                drop_off,
+            };
+
+        let t0 = 1_798_095_000i64; // base epoch
+        let m = |min: i64| t0 + min * 60;
+
+        // 1. Live repro: Schifferstadt 07:50 -> Speyer 07:59 -> S3(m3zp) Speyer 08:02
+        //    -> Schifferstadt 08:11 -> Mannheim 08:26 -> Bondorf 10:10
+        let build_origin_tt = |pickup_at_schiff: bool,
+                               skip_schiff_rt: bool,
+                               nonstop_express: bool,
+                               cancel_m3zp: bool| {
+            let mut tt = SyntheticTimetable::new().with_policy(120, 120);
+            let s_sch = tt.add_stop(
+                StopId::new("schiff").unwrap(),
+                "Schifferstadt",
+                c_schiff.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let s_sch_p2 = tt.add_stop(
+                StopId::new("schiff_p2").unwrap(),
+                "Schifferstadt Gl.2",
+                c_schiff.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let s_spe = tt.add_stop(
+                StopId::new("speyer").unwrap(),
+                "Speyer Hbf",
+                c_speyer.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let s_man = tt.add_stop(
+                StopId::new("mann").unwrap(),
+                "Mannheim Hbf",
+                c_mann.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let s_bon = tt.add_stop(
+                StopId::new("bond").unwrap(),
+                "Bondorf",
+                c_bond.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+
+            // S3 x75: Schifferstadt (0) -> Speyer (9)
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    "S3_x75",
+                    "S",
+                    false,
+                    op.clone(),
+                    mk_uid("S3_x75"),
+                    false,
+                ),
+                vec![
+                    vst(s_sch, 1, m(0), m(0), true, true),
+                    vst(s_spe, 2, m(9), m(9), true, true),
+                ],
+                vec![ViewStopRt::NO_DATA; 2],
+                RealtimeState::NoData,
+            );
+
+            // S3 m3zp: Speyer (12) -> [Schifferstadt (21)] -> Mannheim (36)
+            let (m3_stops, m3_rt) = if nonstop_express {
+                (
+                    vec![
+                        vst(s_spe, 1, m(12), m(12), true, true),
+                        vst(s_man, 2, m(36), m(36), true, true),
+                    ],
+                    vec![ViewStopRt::NO_DATA; 2],
+                )
+            } else {
+                let sch_rt = if skip_schiff_rt {
+                    ViewStopRt {
+                        state: RealtimeState::Skipped,
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        track_changed: false,
+                    }
+                } else {
+                    ViewStopRt::NO_DATA
+                };
+                let trip_rt = if cancel_m3zp {
+                    ViewStopRt {
+                        state: RealtimeState::Cancelled,
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        track_changed: false,
+                    }
+                } else {
+                    ViewStopRt::NO_DATA
+                };
+                (
+                    vec![
+                        vst(s_spe, 1, m(12), m(12), true, true),
+                        vst(s_sch_p2, 2, m(21), m(21), pickup_at_schiff, true),
+                        vst(s_man, 3, m(36), m(36), true, true),
+                    ],
+                    if cancel_m3zp {
+                        vec![trip_rt; 3]
+                    } else {
+                        vec![ViewStopRt::NO_DATA, sch_rt, ViewStopRt::NO_DATA]
+                    },
+                )
+            };
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    "S3_m3zp",
+                    "S",
+                    false,
+                    op.clone(),
+                    mk_uid("S3_m3zp"),
+                    false,
+                ),
+                m3_stops,
+                m3_rt,
+                if cancel_m3zp {
+                    RealtimeState::Cancelled
+                } else {
+                    RealtimeState::NoData
+                },
+            );
+
+            // ICE11: Mannheim (46) -> Bondorf (140)
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    "ICE11",
+                    "ICE",
+                    true,
+                    op.clone(),
+                    mk_uid("ICE11"),
+                    false,
+                ),
+                vec![
+                    vst(s_man, 1, m(46), m(46), true, true),
+                    vst(s_bon, 2, m(140), m(140), true, true),
+                ],
+                vec![ViewStopRt::NO_DATA; 2],
+                RealtimeState::NoData,
+            );
+            tt
+        };
+
+        let mk_req = |max_min: i64| QueryRequest {
+            origin: c_schiff.clone(),
+            destination: c_bond.clone(),
+            min_dep: SchedEpoch::from_utc(m(-10)),
+            max_dep: SchedEpoch::from_utc(m(max_min)),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 4,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let has_speyer_loop = |cands: &[CandidateItinerary]| {
+            cands
+                .iter()
+                .any(|c| c.legs.iter().any(|l| l.line_name == "S3_x75"))
+        };
+
+        // Wide window: Speyer loop pruned, direct S3_m3zp -> ICE11 retained.
+        let tt_repro = build_origin_tt(true, false, false, false);
+        let cands_wide = discover_candidates(
+            &tt_repro,
+            &NoForecastSource,
+            &mk_req(60),
+            &RaptorConfig::default(),
+        )
+        .unwrap();
+        assert!(!has_speyer_loop(&cands_wide));
+        assert!(
+            cands_wide
+                .iter()
+                .any(|c| c.legs.len() == 2 && c.legs[0].line_name == "S3_m3zp")
+        );
+
+        // Narrow window where 08:11 > max_dep (08:00): Speyer loop STILL pruned!
+        let cands_narrow = discover_candidates(
+            &tt_repro,
+            &NoForecastSource,
+            &mk_req(10),
+            &RaptorConfig::default(),
+        )
+        .unwrap();
+        assert!(!has_speyer_loop(&cands_narrow));
+
+        // Negative guards: pickup=false, RT Skipped, and non-stop express stay allowed.
+        let tt_no_pickup = build_origin_tt(false, false, false, false);
+        let cands_np = discover_candidates(
+            &tt_no_pickup,
+            &NoForecastSource,
+            &mk_req(60),
+            &RaptorConfig::default(),
+        )
+        .unwrap();
+        assert!(has_speyer_loop(&cands_np));
+
+        let tt_skipped = build_origin_tt(true, true, false, false);
+        let cands_sk = discover_candidates(
+            &tt_skipped,
+            &NoForecastSource,
+            &mk_req(60),
+            &RaptorConfig::default(),
+        )
+        .unwrap();
+        assert!(has_speyer_loop(&cands_sk));
+
+        let tt_express = build_origin_tt(true, false, true, false);
+        let cands_ex = discover_candidates(
+            &tt_express,
+            &NoForecastSource,
+            &mk_req(60),
+            &RaptorConfig::default(),
+        )
+        .unwrap();
+        assert!(has_speyer_loop(&cands_ex));
+
+        // Canceled S3_m3zp calling at Schifferstadt still prunes the useless Speyer loop.
+        let tt_cancel = build_origin_tt(true, false, false, true);
+        let cands_can = discover_candidates(
+            &tt_cancel,
+            &NoForecastSource,
+            &mk_req(60),
+            &RaptorConfig::default(),
+        )
+        .unwrap();
+        assert!(!has_speyer_loop(&cands_can));
+
+        // Direct train (li == 0) passing through a second platform in origin_cluster is KEPT.
+        let mut tt_direct = SyntheticTimetable::new().with_policy(120, 120);
+        let s_o1 = tt_direct.add_stop(
+            StopId::new("schiff").unwrap(),
+            "Schifferstadt",
+            c_schiff.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_o2 = tt_direct.add_stop(
+            StopId::new("schiff_p2").unwrap(),
+            "Schifferstadt Gl.2",
+            c_schiff.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_m = tt_direct.add_stop(
+            StopId::new("mann").unwrap(),
+            "Mannheim Hbf",
+            c_mann.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_b = tt_direct.add_stop(
+            StopId::new("bond").unwrap(),
+            "Bondorf",
+            c_bond.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        tt_direct.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "DIR1",
+                "S",
+                false,
+                op.clone(),
+                mk_uid("DIR1"),
+                false,
+            ),
+            vec![
+                vst(s_o1, 1, m(0), m(0), true, true),
+                vst(s_o2, 2, m(2), m(2), true, true),
+                vst(s_m, 3, m(20), m(20), true, true),
+            ],
+            vec![ViewStopRt::NO_DATA; 3],
+            RealtimeState::NoData,
+        );
+        tt_direct.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "DIR2",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("DIR2"),
+                false,
+            ),
+            vec![
+                vst(s_m, 1, m(30), m(30), true, true),
+                vst(s_b, 2, m(90), m(90), true, true),
+            ],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::NoData,
+        );
+        let cands_dir = discover_candidates(
+            &tt_direct,
+            &NoForecastSource,
+            &mk_req(60),
+            &RaptorConfig::default(),
+        )
+        .unwrap();
+        assert!(!cands_dir.is_empty());
+
+        // 2. Earlier-transfer hub pass-through (li > 1):
+        //    A -> B (arr 08:00) -> C -> (leg 2 calls at B at b_pass_min, pickup=true, min_tx=5m) -> D
+        let check_earlier_hub = |b_pass_min: i64| -> bool {
+            let c_a = SyntheticTimetable::cluster("hub_a").unwrap();
+            let c_b = SyntheticTimetable::cluster("hub_b").unwrap();
+            let c_c = SyntheticTimetable::cluster("hub_c").unwrap();
+            let c_d = SyntheticTimetable::cluster("hub_d").unwrap();
+            let mut tt = SyntheticTimetable::new().with_policy(300, 300);
+            let sa = tt.add_stop(
+                StopId::new("a").unwrap(),
+                "A",
+                c_a.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let sb = tt.add_stop(
+                StopId::new("b").unwrap(),
+                "B",
+                c_b.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let sc = tt.add_stop(
+                StopId::new("c").unwrap(),
+                "C",
+                c_c.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            let sd = tt.add_stop(
+                StopId::new("d").unwrap(),
+                "D",
+                c_d.clone(),
+                LevelTag::Surface,
+                0,
+                true,
+            );
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    "L1",
+                    "RE",
+                    false,
+                    op.clone(),
+                    mk_uid("L1"),
+                    false,
+                ),
+                vec![
+                    vst(sa, 1, m(0), m(0), true, true),
+                    vst(sb, 2, m(10), m(10), true, true),
+                ],
+                vec![ViewStopRt::NO_DATA; 2],
+                RealtimeState::NoData,
+            );
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    "L2",
+                    "RE",
+                    false,
+                    op.clone(),
+                    mk_uid("L2"),
+                    false,
+                ),
+                vec![
+                    vst(sb, 1, m(16), m(16), true, true),
+                    vst(sc, 2, m(20), m(20), true, true),
+                ],
+                vec![ViewStopRt::NO_DATA; 2],
+                RealtimeState::NoData,
+            );
+            tt.add_route_with_trip(
+                SyntheticTimetable::make_trip_meta(
+                    "L3",
+                    "RE",
+                    false,
+                    op.clone(),
+                    mk_uid("L3"),
+                    false,
+                ),
+                vec![
+                    vst(sc, 1, m(26), m(26), true, true),
+                    vst(sb, 2, m(b_pass_min), m(b_pass_min), true, true),
+                    vst(sd, 3, m(60), m(60), true, true),
+                ],
+                vec![ViewStopRt::NO_DATA; 3],
+                RealtimeState::NoData,
+            );
+            let mk_leg =
+                |line: &str, bs: u32, as_: u32, bseq: u32, aseq: u32, dep: i64, arr: i64| {
+                    let base = mk_cand(line, false, dep, arr, None, 10_000);
+                    CandidateTransitLeg {
+                        trip_idx: 0,
+                        line_name: line.to_string(),
+                        service_class: "RE".to_string(),
+                        is_long_distance: false,
+                        board_stop_idx: bs,
+                        alight_stop_idx: as_,
+                        board_stop: StopId::new("a").unwrap(),
+                        alight_stop: StopId::new("b").unwrap(),
+                        board_stop_name: "A".to_string(),
+                        alight_stop_name: "B".to_string(),
+                        board_seq: bseq,
+                        alight_seq: aseq,
+                        sched_dep: SchedEpoch::from_utc(dep),
+                        sched_arr: SchedEpoch::from_utc(arr),
+                        rt_dep: None,
+                        rt_arr: None,
+                        dep_delay_sec: None,
+                        arr_delay_sec: None,
+                        rt_state: RealtimeState::NoData,
+                        track_changed: false,
+                        is_stay_seated_from_prev: false,
+                        transfer_walk_before_sec: 0,
+                        base_transfer_walk_before_sec: 0,
+                        is_user_override: false,
+                        default_transfer_walk_before_sec: 0,
+                        transfer_is_same_platform: false,
+                        transfer_is_same_island: false,
+                        transfer_distance_m: None,
+                        run_key: base.transit_keys[0].clone(),
+                    }
+                };
+            let mut l1 = mk_leg("L1", sa, sb, 1, 2, m(0), m(10));
+            l1.trip_idx = 0;
+            let mut l2 = mk_leg("L2", sb, sc, 1, 2, m(16), m(20));
+            l2.trip_idx = 1;
+            let mut l3 = mk_leg("L3", sc, sd, 1, 3, m(26), m(60));
+            l3.trip_idx = 2;
+            let mut cand = mk_cand("L1", false, m(0), m(60), None, 10_000);
+            cand.legs = vec![l1, l2, l3];
+            let is_orig = vec![true, false, false, false];
+            let is_dest = vec![false, false, false, true];
+            let kept = prune_overshoot_backtrack(
+                &tt,
+                &is_orig,
+                &c_a,
+                &is_dest,
+                &c_d,
+                WalkPace::Normal,
+                vec![cand],
+            );
+            !kept.is_empty()
+        };
+
+        // At 35m (>= 10m + 5m min_tx): traveler could wait at B -> PRUNED.
+        assert!(!check_earlier_hub(35));
+        // If pass-through at B were before L1 arrived + min_tx (e.g. 12m < 15m): KEPT.
+        assert!(check_earlier_hub(12));
     }
 }
