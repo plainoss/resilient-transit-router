@@ -2342,15 +2342,15 @@ fn reconcile_metrics_with_fallbacks(
         .flat_map(|tn| tn.fallbacks.iter_mut())
         .chain(origin_cancel_fallbacks.iter_mut())
     {
-        if fb.joint_prob <= 1e-9 || !fb.joint_prob.is_finite() {
-            continue;
-        }
         let dist_opt = fb.source_it_id.as_deref().and_then(|id| fb_dists.get(id));
         if let Some(dist) = dist_opt
             && dist.expected_arr_min.is_finite()
         {
             fb.expected_final_arr_min = dist.expected_arr_min;
             fb.expected_added_delay_min = dist.expected_arr_min - plan_sched_arr_min;
+        }
+        if fb.joint_prob <= 1e-9 || !fb.joint_prob.is_finite() {
+            continue;
         }
         if !fb.expected_final_arr_min.is_finite() {
             continue;
@@ -2597,6 +2597,73 @@ fn reconcile_all_views_topologically(
             );
         }
     }
+    for v in views.iter_mut() {
+        prune_dominated_origin_cancel_post_reconcile(&mut v.origin_cancel_fallbacks);
+    }
+}
+
+/// Drops earlier `origin_cancel_fallbacks` strictly dominated after topological
+/// reconciliation by a later-departing viable option with lower `expected_final_arr_min`
+/// (by `> 0.5m` to ignore Monte Carlo noise) and equal-or-better `catch_prob`.
+/// Transfers any dropped probability mass onto the dominating later option so total
+/// cancel share stays conserved.
+fn prune_dominated_origin_cancel_post_reconcile(fbs: &mut Vec<FallbackOptionApiView>) {
+    let n = fbs.len();
+    if n <= 1 {
+        return;
+    }
+    let mut keep = vec![false; n];
+    let mut kept_later: Vec<usize> = Vec::with_capacity(n);
+    let mut drop_to: Vec<(usize, usize)> = Vec::new();
+    for i in (0..n).rev() {
+        let Some(cur) = fbs.get(i) else {
+            continue;
+        };
+        let mut best_dom: Option<(usize, f64)> = None;
+        if cur.expected_final_arr_min.is_finite() {
+            for &j in &kept_later {
+                let Some(later) = fbs.get(j) else {
+                    continue;
+                };
+                if later.next_eff_dep_min >= cur.next_eff_dep_min - 1e-6
+                    && later.expected_final_arr_min.is_finite()
+                    && later.catch_prob >= 0.05
+                    && later.expected_final_arr_min + 0.5 < cur.expected_final_arr_min
+                    && later.catch_prob + 1e-6 >= cur.catch_prob
+                    && best_dom.is_none_or(|(_, exp)| later.expected_final_arr_min < exp)
+                {
+                    best_dom = Some((j, later.expected_final_arr_min));
+                }
+            }
+        }
+        if let Some((dom_j, _)) = best_dom {
+            drop_to.push((i, dom_j));
+        } else {
+            if let Some(k) = keep.get_mut(i) {
+                *k = true;
+            }
+            kept_later.push(i);
+        }
+    }
+    if drop_to.is_empty() {
+        return;
+    }
+    for (src_i, dst_j) in drop_to {
+        let (src_jp, src_tp) = match fbs.get(src_i) {
+            Some(s) => (s.joint_prob.max(0.0), s.trigger_prob.max(0.0)),
+            None => continue,
+        };
+        if let Some(dst) = fbs.get_mut(dst_j) {
+            dst.joint_prob = (dst.joint_prob + src_jp).clamp(0.0, 1.0);
+            dst.trigger_prob = (dst.trigger_prob + src_tp).clamp(0.0, 1.0);
+        }
+    }
+    let mut idx = 0usize;
+    fbs.retain(|_| {
+        let k = keep.get(idx).copied().unwrap_or(false);
+        idx = idx.saturating_add(1);
+        k
+    });
 }
 
 /// Marks the non-dominated Pareto frontier across viable forecasted itineraries
@@ -2745,6 +2812,96 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
         cvar90: best_cvar90_id,
         p90: best_p90_id,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AliasLegKey {
+    route_key: String,
+    service_class: String,
+    from_stop: String,
+    to_stop: String,
+    sched_dep: i64,
+    sched_arr: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AliasItineraryKey {
+    dep_sched: i64,
+    arr_sched: i64,
+    legs: Vec<AliasLegKey>,
+}
+
+/// Deduplicates display-identical cross-feed alias itineraries whose labels differ
+/// only by whitespace/casing (e.g. `"IC 87"` from `fv_free` vs `"IC87"` from `rv_free`).
+/// Upstream `raptor.rs::display_signature` hashes un-normalized `route_label`.
+fn deduplicate_alias_itinerary_views(views: Vec<ItineraryApiView>) -> Vec<ItineraryApiView> {
+    if views.len() <= 1 {
+        return views;
+    }
+    fn rank(v: &ItineraryApiView) -> (bool, bool, bool, bool, i64, u32, u8, i64, bool, &str) {
+        let has_active_rt = v.legs.iter().any(leg_has_active_live_rt);
+        let eff_arr_sec = v.arr_rt.map_or(v.arr_sched.get(), RtEpoch::get);
+        let total_walk: u32 = v.legs.iter().map(|l| l.transfer_walk_before_sec).sum();
+        let has_spaced_label = v.legs.iter().any(|l| l.route_short.contains(' '));
+        (
+            v.is_canceled,
+            v.from_static_pass,
+            !v.metrics.has_forecast,
+            !has_active_rt,
+            eff_arr_sec,
+            total_walk,
+            v.transfers,
+            v.risk_upper_bound,
+            !has_spaced_label,
+            v.id.as_str(),
+        )
+    }
+    let mut best_by_key: HashMap<AliasItineraryKey, usize> = HashMap::with_capacity(views.len());
+    let mut keep = vec![true; views.len()];
+    for (i, v) in views.iter().enumerate() {
+        if v.legs.is_empty() {
+            continue;
+        }
+        let key = AliasItineraryKey {
+            dep_sched: v.dep_sched.get(),
+            arr_sched: v.arr_sched.get(),
+            legs: v
+                .legs
+                .iter()
+                .map(|l| AliasLegKey {
+                    route_key: canonical_route_short_key(&l.route_short),
+                    service_class: l.service_class.trim().to_ascii_uppercase(),
+                    from_stop: l.from_stop.clone(),
+                    to_stop: l.to_stop.clone(),
+                    sched_dep: l.sched_dep.get(),
+                    sched_arr: l.sched_arr.get(),
+                })
+                .collect(),
+        };
+        match best_by_key.get_mut(&key) {
+            None => {
+                best_by_key.insert(key, i);
+            }
+            Some(best_idx) => {
+                let replace = views
+                    .get(*best_idx)
+                    .is_some_and(|existing| rank(v) < rank(existing));
+                if replace {
+                    if let Some(k) = keep.get_mut(*best_idx) {
+                        *k = false;
+                    }
+                    *best_idx = i;
+                } else if let Some(k) = keep.get_mut(i) {
+                    *k = false;
+                }
+            }
+        }
+    }
+    views
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| keep.get(i).copied().unwrap_or(false).then_some(v))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3276,7 +3433,7 @@ fn build_itinerary_views(
         deadline_min,
         f64::from(route.theta.max(0.0)),
     );
-    views
+    deduplicate_alias_itinerary_views(views)
 }
 
 /// Returns `true` only when a leg carries a genuinely active live RT observation
@@ -7545,5 +7702,376 @@ mod tests {
             .filter_map(|f| f.source_it_id.as_deref())
             .collect();
         assert_eq!(oc_ids, vec!["later_ic"]);
+    }
+
+    #[test]
+    fn ic87_alias_itin_dedup_and_post_reconcile_oc_dominance() {
+        use rtr_core::OpenLicense;
+        use rtr_routing::{ItineraryMetrics, RngSeedRecord};
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+        };
+
+        // 1) Itinerary-level IC87 vs IC 87 cross-feed alias dedup via build_itinerary_views.
+        let anchor = 1_798_066_800i64;
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                rtr_core::FeedId::new("fv").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ef".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop = |id: &str, name: &str, lat: f64, lon: f64| RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.into(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        };
+        let s0 = b
+            .add_stop(mk_stop("ST", "Stuttgart Hbf", 48.784, 9.182))
+            .unwrap();
+        let s1 = b.add_stop(mk_stop("BO", "Bondorf", 48.523, 8.831)).unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: rtr_core::RouteId::new("IC87").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB".into()),
+                operator_uid: None,
+                short_name: "IC 87".into(),
+                long_name: "IC 87".into(),
+                route_type: 101,
+                service_class: "IC".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t0").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "IC 87".into(),
+            headsign: "Bondorf".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s0,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(anchor + 975 * 60),
+                        dep: SchedEpoch::from_utc(anchor + 975 * 60),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(anchor + 1123 * 60),
+                        dep: SchedEpoch::from_utc(anchor + 1123 * 60),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let mk_leg = |trip_idx: u32,
+                      label: &str,
+                      cat: &str,
+                      from: &str,
+                      to: &str,
+                      dep_m: i64,
+                      arr_m: i64,
+                      dep_delay_m: Option<i64>|
+         -> rtr_routing::LegSummary {
+            rtr_routing::LegSummary {
+                trip_idx,
+                line_name: label.into(),
+                service_class: cat.into(),
+                is_long_distance: cat == "IC",
+                from_stop: from.into(),
+                to_stop: to.into(),
+                from_name: from.into(),
+                to_name: to.into(),
+                board_stop_idx: 0,
+                alight_stop_idx: 1,
+                board_seq: 1,
+                alight_seq: 2,
+                sched_dep: SchedEpoch::from_utc(anchor + dep_m * 60),
+                sched_arr: SchedEpoch::from_utc(anchor + arr_m * 60),
+                rt_dep: dep_delay_m.map(|d| RtEpoch::from_utc(anchor + (dep_m + d) * 60)),
+                rt_arr: dep_delay_m.map(|d| RtEpoch::from_utc(anchor + (arr_m + d) * 60)),
+                dep_delay_sec: dep_delay_m.map(|d| (d * 60) as i32),
+                arr_delay_sec: dep_delay_m.map(|d| (d * 60) as i32),
+                rt_state: match dep_delay_m {
+                    Some(d) if d > 0 => RealtimeState::Delayed((d * 60) as i32),
+                    _ => RealtimeState::Scheduled,
+                },
+                track_changed: false,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                is_user_override: false,
+                default_transfer_walk_before_sec: 0,
+                has_forecast: true,
+                p_cancel: Some(0.01),
+                p_delay_gt5: Some(0.0),
+                p_delay_gt15: Some(0.0),
+                expected_delay_min: Some(0.0),
+            }
+        };
+        let mk_it = |id: &str, legs: Vec<rtr_routing::LegSummary>| -> ResilientItinerary {
+            let first = legs.first().unwrap();
+            let last = legs.last().unwrap();
+            let dep_sched = first.sched_dep;
+            let arr_sched = last.sched_arr;
+            let dep_rt = first.rt_dep;
+            let arr_rt = last.rt_arr;
+            let exp_dur = ((arr_rt.map_or(arr_sched.get(), RtEpoch::get)
+                - dep_rt.map_or(dep_sched.get(), RtEpoch::get))
+                / 60)
+                .max(0) as f64;
+            ResilientItinerary {
+                id: id.into(),
+                dep_sched,
+                arr_sched,
+                dep_rt,
+                arr_rt,
+                dep_min: (dep_sched.get() - anchor) / 60,
+                arr_min: (arr_sched.get() - anchor) / 60,
+                scheduled_duration_min: ((arr_sched.get() - dep_sched.get()) / 60) as f64,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: legs.len().saturating_sub(1) as u8,
+                transit_keys: Vec::new(),
+                legs,
+                from_static_pass: false,
+                metrics: ItineraryMetrics {
+                    has_forecast: true,
+                    expected_duration_min: Some(exp_dur),
+                    prob_no_missed_transfer: Some(0.9),
+                    prob_origin_cancel: Some(0.01),
+                    ..ItineraryMetrics::default()
+                },
+                risk_upper_bound: 0,
+            }
+        };
+
+        // Tie on RT/forecast: prefers spaced "IC 87" over "IC87".
+        let it_nospace = mk_it(
+            "it_nospace",
+            vec![
+                mk_leg(10, "RE2", "RE", "964k", "ak7f", 975, 998, None),
+                mk_leg(11, "IC87", "IC", "5o99", "7dul", 1005, 1123, None),
+            ],
+        );
+        let it_spaced = mk_it(
+            "it_spaced",
+            vec![
+                mk_leg(10, "RE2", "RE", "964k", "ak7f", 975, 998, None),
+                mk_leg(12, "IC 87", "IC", "5o99", "7dul", 1005, 1123, None),
+            ],
+        );
+        // Active live RT on "IC87" beats un-annotated "IC 87".
+        let it_rt_nospace = mk_it(
+            "it_rt_nospace",
+            vec![
+                mk_leg(20, "RB42", "RB", "c33r", "e47c", 976, 1032, None),
+                mk_leg(21, "IC87", "IC", "57ri", "7dul", 1039, 1123, Some(2)),
+            ],
+        );
+        let it_nort_spaced = mk_it(
+            "it_nort_spaced",
+            vec![
+                mk_leg(20, "RB42", "RB", "c33r", "e47c", 976, 1032, None),
+                mk_leg(22, "IC 87", "IC", "57ri", "7dul", 1039, 1123, None),
+            ],
+        );
+        // Distinct arrival minute stays intact.
+        let it_distinct_arr = mk_it(
+            "it_distinct_arr",
+            vec![
+                mk_leg(20, "RB42", "RB", "c33r", "e47c", 976, 1032, None),
+                mk_leg(23, "IC 87", "IC", "57ri", "7dul", 1039, 1128, None),
+            ],
+        );
+
+        let route = RouteResponse {
+            origin: "Stuttgart Hbf".into(),
+            destination: "Bondorf".into(),
+            mode: TicketMode::Flex,
+            risk_profile: RiskProfile::Balanced,
+            walk_pace: WalkPace::Normal,
+            theta: 0.05,
+            forecast_availability: ForecastAvailability::Available,
+            rng_record: RngSeedRecord::new(1, 1000),
+            itineraries: vec![
+                it_nospace,
+                it_spaced,
+                it_rt_nospace,
+                it_nort_spaced,
+                it_distinct_arr,
+            ],
+            best_mean_id: None,
+            best_cvar90_id: None,
+            best_p90_id: None,
+            best_reliable_id: None,
+            best_tradeoff_id: None,
+        };
+        let boarding_empty = HashMap::new();
+        let views = build_itinerary_views(
+            &tt,
+            &RtOverlay::empty(),
+            &rtr_routing::NoForecastSource,
+            None,
+            &route,
+            &boarding_empty,
+            None,
+            anchor,
+            None,
+            None,
+            ForecastCtx {
+                now_sec: anchor + 900 * 60,
+                horizon_sec: 3600,
+                model_available: true,
+                forecast_warming: false,
+            },
+        );
+        let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["it_spaced", "it_rt_nospace", "it_distinct_arr"]);
+
+        // 2) Post-reconciliation origin_cancel expected-arrival dominance + mass conservation.
+        let mk_fb = |route: &str,
+                     eff_dep: f64,
+                     exp_arr: f64,
+                     catch: f64,
+                     jp: f64,
+                     id: &str|
+         -> FallbackOptionApiView {
+            FallbackOptionApiView {
+                trigger_label: "If canceled".into(),
+                next_trip_id: id.into(),
+                next_route_short: route.into(),
+                next_dep_min: eff_dep as i64,
+                next_live_dep_delay_min: None,
+                next_eff_dep_min: eff_dep,
+                wait_added_min: 10.0,
+                scheduled_final_arr_min: 1120,
+                expected_final_arr_min: exp_arr,
+                expected_added_delay_min: 10.0,
+                later_than_plan_min: 10,
+                trigger_prob: jp,
+                joint_prob: jp,
+                min_trigger_delay_min: 0,
+                max_trigger_delay_min: 0,
+                catch_prob: catch,
+                expected_trigger_arr_min: eff_dep,
+                missed_route_short: "ICE".into(),
+                missed_dep_min: 840,
+                walk_min: 0,
+                fallback_legs: Vec::new(),
+                is_delayed_earlier_catch: false,
+                source_it_id: Some(id.into()),
+            }
+        };
+
+        // RE50 (1126.51) is strictly dominated by later viable RE1 (1123.68): RE50 dropped, jp transferred.
+        let mut fbs = vec![
+            mk_fb("RE50", 858.0, 1126.51, 0.99, 0.002, "re50"),
+            mk_fb("RE1", 880.0, 1123.68, 0.99, 0.001, "re1"),
+        ];
+        prune_dominated_origin_cancel_post_reconcile(&mut fbs);
+        assert_eq!(fbs.len(), 1);
+        let survivor = fbs.first().unwrap();
+        assert_eq!(survivor.next_route_short, "RE1");
+        assert!((survivor.joint_prob - 0.003).abs() < 1e-9);
+        assert!((survivor.trigger_prob - 0.003).abs() < 1e-9);
+
+        // Negative guards: doomed later, lower catch_prob later, and <=0.5m MC noise keep both.
+        let mut doomed = vec![
+            mk_fb("RE50", 858.0, 1126.51, 0.99, 0.002, "re50"),
+            mk_fb("RE1", 880.0, 1120.00, 0.02, 0.001, "re1"),
+        ];
+        prune_dominated_origin_cancel_post_reconcile(&mut doomed);
+        assert_eq!(doomed.len(), 2);
+
+        let mut less_reliable = vec![
+            mk_fb("RE50", 858.0, 1126.51, 0.99, 0.002, "re50"),
+            mk_fb("RE1", 880.0, 1120.00, 0.80, 0.001, "re1"),
+        ];
+        prune_dominated_origin_cancel_post_reconcile(&mut less_reliable);
+        assert_eq!(less_reliable.len(), 2);
+
+        let mut noise = vec![
+            mk_fb("RE50", 858.0, 1126.51, 0.99, 0.002, "re50"),
+            mk_fb("RE1", 880.0, 1126.20, 0.99, 0.001, "re1"),
+        ];
+        prune_dominated_origin_cancel_post_reconcile(&mut noise);
+        assert_eq!(noise.len(), 2);
+
+        // 3) reconcile_metrics_with_fallbacks refreshes zero-mass origin_cancel exp_arr from fb_dists.
+        let mut metrics = MetricsApiView {
+            has_forecast: true,
+            expected_arr_min: Some(900.0),
+            expected_duration_min: Some(100.0),
+            p10_duration_min: None,
+            p50_duration_min: None,
+            p80_duration_min: None,
+            p90_duration_min: None,
+            p95_duration_min: None,
+            cvar90_duration_min: None,
+            entropic_score_min: None,
+            prob_no_missed_transfer: Some(0.9),
+            prob_origin_cancel: Some(0.01),
+            prob_on_time_10m: None,
+            prob_on_time_15m: None,
+            prob_zugbindung_lifted_20m: None,
+            prob_fahrgastrechte_60m: None,
+            p90_arr_min: None,
+            cvar90_arr_min: None,
+            delta_vs_fastest_min: None,
+            prob_within_fastest_20m: None,
+            prob_arrive_by_deadline: None,
+            is_pareto_optimal: false,
+            is_fsd_dominated: false,
+            fsd_dominated_by: None,
+            arrival_peaks: Vec::new(),
+        };
+        let mut oc_zero = vec![mk_fb("RE50", 858.0, 1120.0, 0.99, 0.0, "re50")];
+        let mut fb_dists = HashMap::new();
+        fb_dists.insert(
+            "re50".to_string(),
+            FallbackArrDist {
+                expected_arr_min: 1126.51,
+                arr_sched_min: 1120.0,
+                arr_atoms: vec![(1126.51, 1.0)],
+                prob_fahrgastrechte_60m: 0.0,
+                prob_arrive_by_deadline: None,
+            },
+        );
+        reconcile_metrics_with_fallbacks(
+            &mut metrics,
+            &mut [],
+            &mut oc_zero,
+            800.0,
+            1110.0,
+            None,
+            0.05,
+            &fb_dists,
+        );
+        assert!((oc_zero.first().unwrap().expected_final_arr_min - 1126.51).abs() < 1e-6);
     }
 }
