@@ -11,10 +11,12 @@ import {
   computeTimelineTicks,
   computeWindowRanking,
   connectionOkColor,
+  customWalkInfeasibleSummary,
   deadlineBannerState,
   detailVerdict,
   displayLegEstArrDelay,
   extractApiErrorMessage,
+  fastestFilterLabel,
   fmtTime,
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
@@ -854,5 +856,34 @@ test('displayLegEstArrDelay floors simulated what-if delay without touching real
       heroExpectedArrMin: 812.3366,
     }),
     6
+  );
+});
+
+test('fastestFilterLabel never prints All loaded when truncated', () => {
+  assert.equal(fastestFilterLabel(true, 0, false), 'Fastest');
+  assert.equal(fastestFilterLabel(true, 5, true), 'Fastest (5 hidden)');
+  assert.equal(fastestFilterLabel(false, 0, false), 'Showing all');
+  assert.equal(fastestFilterLabel(false, 4, false), 'Showing all (+4)');
+  assert.equal(fastestFilterLabel(false, 0, true), 'All in window');
+  assert.equal(fastestFilterLabel(false, 4, true), 'All in window (+4)');
+  assert.doesNotMatch(fastestFilterLabel(false, 0, true), /All loaded/i);
+});
+
+test('customWalkInfeasibleSummary names the offending hub walk over the transfer gap', () => {
+  const tn = makeTransfer({
+    station_id: 'hh',
+    station_name: 'Hamburg Hbf',
+    override_key: 'hh',
+    scheduled_buffer_min: 8,
+    effective_buffer_min: 8,
+  });
+  const it = makeItinerary({ transfer_nodes: [tn] });
+  assert.equal(
+    customWalkInfeasibleSummary(it, { hh: { walkMin: 13, label: 'Hamburg' } }),
+    'Hamburg 13m > 8m'
+  );
+  assert.equal(
+    customWalkInfeasibleSummary(it, { other: { walkMin: 12, label: 'Lübeck' } }),
+    'Lübeck 12m'
   );
 });

@@ -18,12 +18,13 @@ import { LedgerTimeCells } from '../components/LedgerStopCells';
 import { UnifiedHistograms } from '../components/UnifiedHistograms';
 import { useRouteData } from '../context/RouteDataContext';
 import { forecastLabel, legNoLiveText } from '../forecast';
-import type { LegInfo, TripTrajectoryResponse } from '../types';
+import type { LegInfo, ResilientItinerary, TripTrajectoryResponse } from '../types';
 import {
   buildCascadeScenarios,
   canceledTimeFlags,
   classifyTransitProduct,
   connectionOkColor,
+  customWalkInfeasibleSummary,
   deadlineBannerState,
   detailVerdict,
   displayLegEstArrDelay,
@@ -76,10 +77,24 @@ export function ConnectionDetailRoute() {
   const restoreRafRef = useRef<number | null>(null);
   const wasTripViewRef = useRef(false);
 
-  const it = useMemo(
+  const lastItinRef = useRef<{ key: string; it: ResilientItinerary } | null>(null);
+  const itinKey = JSON.stringify([depId, search.from || '', search.to || '', tripDate]);
+  const hasCustomWalks = Object.keys(hubWalks).length > 0;
+
+  const foundIt = useMemo(
     () => (routeData?.itineraries || []).find((x) => x.id === depId) || null,
     [routeData, depId]
   );
+  if (foundIt) {
+    lastItinRef.current = { key: itinKey, it: foundIt };
+  }
+  const isInfeasibleCustomWalk = Boolean(
+    !foundIt && !loading && hasCustomWalks && lastItinRef.current?.key === itinKey
+  );
+  const it =
+    foundIt || (hasCustomWalks && lastItinRef.current?.key === itinKey ? lastItinRef.current.it : null);
+  const infeasibleWalkDetail =
+    it && isInfeasibleCustomWalk ? customWalkInfeasibleSummary(it, hubWalks) : '';
   const isFutureDate = tripDate > todayLocalISO();
   const hasAnyLiveLeg = useMemo(
     () =>
@@ -379,7 +394,7 @@ export function ConnectionDetailRoute() {
   const fcLabel = forecastLabel(it ?? {});
   const cancelFlags = it ? canceledTimeFlags(it) : { strikeDep: false, strikeArr: false };
 
-  const verdict = detailVerdict(it, routeData, dlImpossible, dlStr);
+  const verdict = isInfeasibleCustomWalk ? null : detailVerdict(it, routeData, dlImpossible, dlStr);
   const ledgerLabels = ledgerColumnLabels(hasAnyLiveLeg);
 
   return (
@@ -591,7 +606,23 @@ export function ConnectionDetailRoute() {
               <div className="u-drawer u-drawer-modal" data-drawer={it.id}>
                 {/* ZONE 1: Hero Summary Card */}
                 <section className="detail-hero" aria-label="Connection summary">
-                  {it.is_canceled && (() => {
+                  {isInfeasibleCustomWalk && (
+                    <div className="status-banner status-banner-bad" role="alert" style={{ marginBottom: '0.5rem' }}>
+                      <IconWarning size={16} />
+                      <span>
+                        <strong>Infeasible with custom walk</strong> · {infeasibleWalkDetail}. Lower the walk time or reset to default.
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-tonal btn-sm"
+                        style={{ marginLeft: 'auto', flexShrink: 0 }}
+                        onClick={() => clearAllHubWalks()}
+                      >
+                        Reset custom walks
+                      </button>
+                    </div>
+                  )}
+                  {it.is_canceled && !isInfeasibleCustomWalk && (() => {
                     const isSimCanceled = it.legs.some((lg) => simOverrides[lg.trip_id]?.canceled);
                     return (
                       <div className="status-banner status-banner-bad" style={{ marginBottom: '0.5rem' }}>
@@ -676,11 +707,16 @@ export function ConnectionDetailRoute() {
                     </div>
                     {!verdict && !it.is_canceled && (
                       <div className="hero-eyebrow">
-                        {it.has_delayed_earlier_catch && (
+                        {!isInfeasibleCustomWalk && it.has_delayed_earlier_catch && (
                           <span className="badge badge-mid">Late catch</span>
                         )}
-                        <span id="detail-modal-ok" className={`hero-ok-pill ${okTone}`}>
-                          {it.transfers === 0
+                        <span
+                          id="detail-modal-ok"
+                          className={`hero-ok-pill ${isInfeasibleCustomWalk ? 'tone-bad' : okTone}`}
+                        >
+                          {isInfeasibleCustomWalk
+                            ? 'Infeasible with custom walk'
+                            : it.transfers === 0
                             ? 'Direct train'
                             : it.metrics?.prob_no_missed_transfer != null
                             ? `${pct(it.metrics.prob_no_missed_transfer)} on plan`
@@ -697,7 +733,7 @@ export function ConnectionDetailRoute() {
                     </div>
                   )}
 
-                  {!it.is_canceled && (
+                  {!it.is_canceled && !isInfeasibleCustomWalk && (
                     <div className="hero-kpis">
                       <div className="hero-kpi">
                         <span className="hero-kpi-lbl">
@@ -1166,9 +1202,12 @@ export function ConnectionDetailRoute() {
                             // planning margin next to the announced one so both agree with the %.
                             const modelPuf =
                               tn.credited_buffer_min != null ? tn.credited_buffer_min - tn.min_transfer_min : null;
+                            const isWalkTooLong = isInfeasibleCustomWalk && isCustomWalk && activeWalkMin > effBuf;
                             const hasCanceledLeg = Boolean(nextLg?.live_canceled || lg.live_canceled);
                             const marginLabel = hasCanceledLeg
                               ? ''
+                              : isWalkTooLong
+                              ? `Needs ${activeWalkMin}m (only ${effBuf}m gap)`
                               : `${fmtMargin(puf)} ${
                                   tn.is_delayed_earlier_catch ? 'live margin' : 'buffer'
                                 }${modelPuf != null && modelPuf < puf ? ` (model plans ${fmtMargin(modelPuf)})` : ''}`;
@@ -1244,11 +1283,13 @@ export function ConnectionDetailRoute() {
                                       </div>
                                         <button
                                           type="button"
-                                          className={`itin-catch-pill ${trTone} itin-catch-btn`}
+                                          className={`itin-catch-pill ${isWalkTooLong ? 'badge-bad' : trTone} itin-catch-btn`}
                                           onClick={selectTransfer}
                                           aria-label={`Select ${hubShort} transfer risk (${
                                             hasCanceledLeg
                                               ? risk?.reason || 'Canceled'
+                                              : isWalkTooLong
+                                              ? 'Infeasible with custom walk'
                                               : tn.catch_prob != null
                                               ? `${pct(tn.catch_prob)} catch`
                                               : fcLabel.short
@@ -1256,6 +1297,8 @@ export function ConnectionDetailRoute() {
                                         >
                                           {hasCanceledLeg
                                             ? 'Unavailable'
+                                            : isWalkTooLong
+                                            ? 'Too tight'
                                             : tn.catch_prob != null
                                             ? `${pct(tn.catch_prob)} catch`
                                             : fcLabel.short}
@@ -1267,13 +1310,17 @@ export function ConnectionDetailRoute() {
                                       data-tr-idx={li}
                                       aria-pressed={li === selectedTransferIdx}
                                       aria-label={`Inspect ${hubShort} transfer risk: ${
-                                        hasCanceledLeg ? risk?.reason || 'Canceled' : `${effBuf}m transfer, ${marginLabel}`
+                                        hasCanceledLeg
+                                          ? risk?.reason || 'Canceled'
+                                          : isWalkTooLong
+                                          ? marginLabel
+                                          : `${effBuf}m transfer, ${marginLabel}`
                                       }`}
                                       onClick={selectTransfer}
                                     >
                                       <div className="itin-tr-split-bar" aria-hidden="true">
                                         <span className="itin-tr-bar-walk" style={{ width: `${walkPct}%` }} />
-                                        {!hasCanceledLeg && marginPct > 0 && (
+                                        {!hasCanceledLeg && !isWalkTooLong && marginPct > 0 && (
                                           <span
                                             className={`itin-tr-bar-margin is-${
                                               risk?.level === 'bad'
@@ -1290,6 +1337,10 @@ export function ConnectionDetailRoute() {
                                         {hasCanceledLeg ? (
                                           <span style={{ color: trClr, fontWeight: 600 }}>
                                             {barNote?.text || 'Canceled onward train'}
+                                          </span>
+                                        ) : isWalkTooLong ? (
+                                          <span style={{ color: 'var(--bad)', fontWeight: 600 }}>
+                                            {marginLabel}
                                           </span>
                                         ) : (
                                           <>
@@ -1377,7 +1428,7 @@ export function ConnectionDetailRoute() {
                 </section>
 
                 {/* ZONE 3: Fallback Cascade Scenarios */}
-                {!it.is_canceled && (
+                {!it.is_canceled && !isInfeasibleCustomWalk && (
                   <CascadeSection
                     it={it}
                     scenarios={scenarios}
@@ -1391,7 +1442,7 @@ export function ConnectionDetailRoute() {
                 )}
 
                 {/* ZONE 4: Unified Bottom Probability Histograms */}
-                {!it.is_canceled && (
+                {!it.is_canceled && !isInfeasibleCustomWalk && (
                   <UnifiedHistograms
                     it={it}
                     data={routeData}

@@ -401,6 +401,37 @@ export function itinEffDur(it: ResilientItinerary): number {
   return it.effective_duration_min ?? it.scheduled_duration_min;
 }
 
+export function fastestFilterLabel(
+  fastestOnly: boolean,
+  hiddenInWin: number,
+  isTruncated: boolean
+): string {
+  if (fastestOnly) {
+    return hiddenInWin > 0 ? `Fastest (${hiddenInWin} hidden)` : 'Fastest';
+  }
+  const extra = hiddenInWin > 0 ? ` (+${hiddenInWin})` : '';
+  return isTruncated ? `All in window${extra}` : `Showing all${extra}`;
+}
+
+export function customWalkInfeasibleSummary(
+  it: Pick<ResilientItinerary, 'transfer_nodes'>,
+  hubWalks: Record<string, { walkMin: number; label: string }>
+): string {
+  const offenders: string[] = [];
+  for (const tn of it.transfer_nodes || []) {
+    const ovKey = tn.override_key || tn.station_id;
+    const ov = hubWalks[ovKey];
+    if (!ov) continue;
+    const effBuf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
+    if (ov.walkMin > effBuf) {
+      offenders.push(`${shortHubName(tn.hub_name || tn.station_name)} ${ov.walkMin}m > ${effBuf}m`);
+    }
+  }
+  if (offenders.length > 0) return offenders.join(' · ');
+  const all = Object.values(hubWalks).map((w) => `${w.label} ${w.walkMin}m`);
+  return all.join(' · ');
+}
+
 export function legTrackChanged(
   lg?: {
     track_changed?: boolean;

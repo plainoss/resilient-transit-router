@@ -28,6 +28,7 @@ interface SearchBarProps {
   compact: boolean;
   hasResults: boolean;
   onUpdateSearch: (patch: Partial<PlannerSearch>) => void;
+  onOptionsOpenChange?: (open: boolean) => void;
 }
 
 function useStationAutocomplete() {
@@ -89,7 +90,7 @@ function useStationAutocomplete() {
   return { items, setItems, hasSearched, loading, reset, query };
 }
 
-export function SearchBar({ search, compact, hasResults, onUpdateSearch }: SearchBarProps) {
+export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptionsOpenChange }: SearchBarProps) {
   const [fromVal, setFromVal] = useState(search.from || DEFAULT_FROM);
   const [toVal, setToVal] = useState(search.to || DEFAULT_TO);
   const [dateVal, setDateVal] = useState(search.date || todayLocalISO());
@@ -108,6 +109,11 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch }: Searc
   const fromInputRef = useRef<HTMLInputElement>(null);
   const toInputRef = useRef<HTMLInputElement>(null);
   const suppressOpenOnFocusRef = useRef<'from' | 'to' | null>(null);
+
+  const isMobileCollapsed = compact && hasResults && !mobileExpanded;
+  useEffect(() => {
+    onOptionsOpenChange?.(optionsOpen && !isMobileCollapsed);
+  }, [optionsOpen, isMobileCollapsed, onOptionsOpenChange]);
 
   useEffect(() => {
     setFromVal(search.from || DEFAULT_FROM);

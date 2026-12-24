@@ -28,6 +28,7 @@ import {
   deadlineBannerState,
   deduplicateItineraries,
   delayTone,
+  fastestFilterLabel,
   fmtDayLabel,
   fmtDur,
   fmtShortTime,
@@ -72,6 +73,7 @@ export function PlannerPage() {
   } = useRouteData();
   const [pagerBusy, setPagerBusy] = useState<'earlier' | 'later' | null>(null);
   const [pagerError, setPagerError] = useState<{ dir: 'earlier' | 'later'; msg: string } | null>(null);
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const compact = useCompactView(720);
   const phoneCompact = useCompactView(480);
   /** Row whose on-screen offset is held constant while pages are merged in (scroll anchoring). */
@@ -506,9 +508,10 @@ export function PlannerPage() {
         compact={compact}
         hasResults={Boolean(routeData && allItins.length > 0)}
         onUpdateSearch={updateSearch}
+        onOptionsOpenChange={setOptionsOpen}
       />
 
-      {hubWalkEntries.length > 0 && (
+      {hubWalkEntries.length > 0 && !optionsOpen && (
         <div className="custom-walk-bar" role="status" aria-label="Active custom hub walk overrides">
           <span className="custom-walk-text">
             Custom walk{hubWalkEntries.length === 1 ? '' : 's'}:{' '}
@@ -584,15 +587,7 @@ export function PlannerPage() {
               onClick={() => updateSearch({ fastest: fastestOnly ? false : undefined })}
             >
               {fastestOnly && <IconCheck size={16} />}
-              <span>
-                {fastestOnly
-                  ? hiddenInWin > 0
-                    ? `Fastest (${hiddenInWin} hidden)`
-                    : 'Fastest'
-                  : isTruncated
-                  ? `All loaded${hiddenInWin > 0 ? ` (+${hiddenInWin})` : ''}`
-                  : `Showing all${hiddenInWin > 0 ? ` (+${hiddenInWin})` : ''}`}
-              </span>
+              <span>{fastestFilterLabel(fastestOnly, hiddenInWin, isTruncated)}</span>
             </button>
             <button
               id="chart-toggle-btn"
