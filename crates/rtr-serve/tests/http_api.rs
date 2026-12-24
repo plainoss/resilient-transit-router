@@ -3833,3 +3833,274 @@ async fn same_cluster_ifopt_track_swap_surfaces_target_platform_code_on_route_an
     );
     h.stop().await;
 }
+
+#[tokio::test]
+async fn hub_matching_resolves_unprefixed_stuttgart_and_plus_berlin_with_transfer_times() {
+    use chrono::NaiveDate;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, EpochSec, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId,
+        StopId, TripId, TzId,
+    };
+    use rtr_routing::{ServiceDate, TimetableRtView, TimetableView};
+    use rtr_serve::parse_transfer_times_json;
+    use rtr_timetable::{
+        LocationKind, RawInterLevelEdge, RawLine, RawStop, RawTrip, RtOverlay, StopIdx, StopTime,
+        TimetableBuilder, TransferPolicy,
+    };
+
+    let tt_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/transfer_times.json");
+    let transfer_cfg = parse_transfer_times_json(&tt_path).unwrap();
+
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("delfi").unwrap(),
+            OpenLicense::CcBySa4,
+            None,
+            "ef".repeat(32),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let mk_stop = |b: &mut TimetableBuilder,
+                   id: &str,
+                   name: &str,
+                   lat: f64,
+                   lon: f64,
+                   level: LevelTag,
+                   plat: &str| {
+        b.add_stop(RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.to_string(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level,
+            platform_code: Some(plat.to_string()),
+            global_ref: None,
+        })
+        .unwrap()
+    };
+
+    // Real DELFI names: unprefixed "Hauptbahnhof" / "Hauptbahnhof (tief)" at Stuttgart
+    // (> 260 m apart -> 2 separate clusters) and "S+U Berlin Hauptbahnhof".
+    let s_str_surf = mk_stop(
+        &mut b,
+        "de:08111:6115:0:15",
+        "Hauptbahnhof",
+        48.7834,
+        9.1802,
+        LevelTag::Surface,
+        "15",
+    );
+    let s_str_tief = mk_stop(
+        &mut b,
+        "de:08111:6118:0:101",
+        "Hauptbahnhof (tief)",
+        48.78576,
+        9.1802,
+        LevelTag::Tief,
+        "101",
+    );
+    let s_ber_oben = mk_stop(
+        &mut b,
+        "de:11000:900003201:0:1",
+        "S+U Berlin Hauptbahnhof",
+        52.5250,
+        13.3694,
+        LevelTag::Oben,
+        "1",
+    );
+    let s_ber_tief = mk_stop(
+        &mut b,
+        "de:11000:900003201:0:5",
+        "S+U Berlin Hauptbahnhof",
+        52.5251,
+        13.3695,
+        LevelTag::Tief,
+        "5",
+    );
+    let s_bondorf = mk_stop(
+        &mut b,
+        "de:08115:100:0:2",
+        "Bondorf (b Herrenberg)",
+        48.5186,
+        8.8364,
+        LevelTag::Surface,
+        "2",
+    );
+
+    b.add_inter_level_edge(RawInterLevelEdge {
+        from: s_str_surf,
+        to: s_str_tief,
+        walk_sec: 720,
+        step_free: true,
+    });
+    b.add_inter_level_edge(RawInterLevelEdge {
+        from: s_ber_oben,
+        to: s_ber_tief,
+        walk_sec: 540,
+        step_free: true,
+    });
+
+    let op = OperatorUid::from_parts(
+        &FeedId::new("delfi").unwrap(),
+        &AgencyId::new("DB").unwrap(),
+    )
+    .unwrap();
+    let l_ice = b
+        .add_line(RawLine {
+            feed,
+            id: RouteId::new("ice").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op.clone()),
+            agency_name: None,
+            short_name: "ICE 101".to_string(),
+            long_name: "ICE 101".to_string(),
+            route_type: 101,
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+        })
+        .unwrap();
+    let l_sb = b
+        .add_line(RawLine {
+            feed,
+            id: RouteId::new("s1").unwrap(),
+            agency: Some(AgencyId::new("DB").unwrap()),
+            operator_uid: Some(op),
+            agency_name: None,
+            short_name: "S1".to_string(),
+            long_name: "S1".to_string(),
+            route_type: 109,
+            service_class: "S".to_string(),
+            is_long_distance: false,
+        })
+        .unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let st_ev = |t: i64, seq: u32, p: bool, d: bool| StopTime {
+        arr: SchedEpoch::from_utc(t),
+        dep: SchedEpoch::from_utc(t),
+        seq,
+        pickup: p,
+        drop_off: d,
+    };
+    b.add_trip(RawTrip {
+        feed,
+        line_key: l_ice,
+        id: TripId::new("t_ber_str").unwrap(),
+        service_date: date,
+        short_name: "101".to_string(),
+        headsign: "Stuttgart".to_string(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (s_ber_oben, st_ev(at(7, 0), 1, true, false)),
+            (s_ber_tief, st_ev(at(7, 30), 2, true, true)),
+            (s_str_surf, st_ev(at(10, 0), 3, false, true)),
+        ],
+    });
+    b.add_trip(RawTrip {
+        feed,
+        line_key: l_sb,
+        id: TripId::new("t_str_bon").unwrap(),
+        service_date: date,
+        short_name: "S1".to_string(),
+        headsign: "Bondorf".to_string(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (s_str_tief, st_ev(at(10, 20), 1, true, false)),
+            (s_bondorf, st_ev(at(10, 55), 2, false, true)),
+        ],
+    });
+    let tt = Arc::new(b.build().unwrap());
+
+    // Direct compiler verification for both unprefixed Stuttgart and S+U Berlin.
+    let compiled = transfer_cfg.to_hub_transfer_rules().compile_for(&tt);
+    let d2026 = ServiceDate::from_ymd(2026, 12, 22);
+    assert_eq!(
+        compiled.resolve_transfer_on(&tt, StopIdx(s_str_surf), StopIdx(s_str_tief), d2026),
+        Some((720, 420)),
+        "unprefixed Stuttgart Hauptbahnhof -> Hauptbahnhof (tief) must resolve 12m/7m via IFOPT"
+    );
+    assert_eq!(
+        compiled.resolve_transfer_on(&tt, StopIdx(s_ber_oben), StopIdx(s_ber_tief), d2026),
+        Some((540, 300)),
+        "S+U Berlin Hauptbahnhof oben -> tief must resolve 9m/5m"
+    );
+
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        config: ServeConfig {
+            allow_no_forecast: true,
+            ..ServeConfig::default()
+        },
+        ..HarnessOpts::default()
+    })
+    .await;
+    h.state.world.install_timetable(Arc::clone(&tt));
+    h.state.world.set_transfer_times(transfer_cfg);
+    let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+        availability: ForecastAvailability::Available,
+        generated_at: Some(EpochSec::new(at(6, 50))),
+        bundle_sha256: Some("hub-match".to_string()),
+        copula_nu: StudentNu::new(4.5).unwrap(),
+    });
+    for tid in ["t_ber_str", "t_str_bon"] {
+        let tidx = tt.trip_idx(&TripId::new(tid).unwrap(), date).unwrap();
+        let juid = TimetableRtView::new(&tt, &RtOverlay::empty())
+            .trip_meta(tidx.0)
+            .unwrap()
+            .journey_uid;
+        for st in tt.stop_times_of_trip(tidx) {
+            fc_src.insert(juid.clone(), st.seq, stop_forecast(0.0, 0.05, 2.0, 6.0));
+        }
+    }
+    install_forecast(&h.state, fc_src);
+
+    let ov = RtOverlay::empty();
+    let view = TimetableRtView::new(&tt, &ov);
+    let ber_c = view.cluster_of_stop(s_ber_oben).unwrap().canonical_key();
+    let bon_c = view.cluster_of_stop(s_bondorf).unwrap().canonical_key();
+    let r = h
+        .get(&format!(
+            "/api/route?from={ber_c}&to={bon_c}&min_dep={}&max_dep={}",
+            at(6, 50),
+            at(7, 30)
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let its = j["itineraries"].as_array().unwrap();
+    assert!(
+        !its.is_empty(),
+        "expected Berlin -> Stuttgart(surf)->Stuttgart(tief)->Bondorf itinerary"
+    );
+    let tn = &its[0]["transfer_nodes"][0];
+    assert_eq!(tn["default_walk_min"], 12);
+    assert_eq!(tn["floor_walk_min"], 7);
+    assert_eq!(
+        tn["override_key"], "stuttgart hbf",
+        "cross-cluster Stuttgart surface <-> tief transfer must expose shared override_key: {tn}"
+    );
+
+    // Passing hub_walks=<override_key>=7 must override the cross-cluster transfer walk time.
+    let ovr_key = tn["override_key"].as_str().unwrap().replace(' ', "%20");
+    let r_ovr = h
+        .get(&format!(
+            "/api/route?from={ber_c}&to={bon_c}&min_dep={}&max_dep={}&hub_walks={ovr_key}=7",
+            at(6, 50),
+            at(7, 30)
+        ))
+        .await;
+    assert_eq!(r_ovr.status, 200, "{}", r_ovr.body);
+    let tn_ovr = &r_ovr.json()["itineraries"][0]["transfer_nodes"][0];
+    assert_eq!(tn_ovr["override_key"], "stuttgart hbf");
+    assert_eq!(tn_ovr["is_user_override"], true);
+    assert_eq!(tn_ovr["min_transfer_min"], 7);
+    assert_eq!(tn_ovr["default_walk_min"], 12);
+    h.stop().await;
+}

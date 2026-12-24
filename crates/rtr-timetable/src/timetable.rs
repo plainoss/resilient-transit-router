@@ -7,8 +7,8 @@ use rtr_core::{ClusterEpoch, ClusterId, RouteId, SchedEpoch, StopId, TripId, TzI
 
 use crate::idx::{BlockIdx, ClusterIdx, FeedIdx, LineIdx, RouteIdx, StopIdx, TripIdx};
 use crate::model::{
-    Block, Cluster, Coupling, FeedInfo, Footpath, InterLevelEdge, Line, Route, Stop, StopTime,
-    TransferPolicy, Trip,
+    Block, Cluster, Coupling, FeedInfo, Footpath, InterLevelEdge, Line, PathwayPrior, Route, Stop,
+    StopTime, TransferPolicy, Trip,
 };
 
 /// A `(route, position)` pair: route `route` calls at the stop at index `pos`.
@@ -70,6 +70,8 @@ pub struct Timetable {
     pub(crate) footpaths: Vec<Footpath>,
     /// Sorted by `from`.
     pub(crate) inter_level: Vec<InterLevelEdge>,
+    /// Contracted `pathways.txt` priors sorted by `(from, to)`.
+    pub(crate) pathway_priors: Vec<PathwayPrior>,
     pub(crate) blocks: Vec<Block>,
     pub(crate) stay_seated_next: Vec<Option<TripIdx>>,
     pub(crate) stay_seated_prev: Vec<Option<TripIdx>>,
@@ -366,6 +368,33 @@ impl Timetable {
         let lo = self.inter_level.partition_point(|e| e.from < s);
         let hi = self.inter_level.partition_point(|e| e.from <= s);
         self.inter_level.get(lo..hi).unwrap_or(&[])
+    }
+
+    /// All contracted GTFS `pathways.txt` priors (sorted by `(from, to)`).
+    pub fn pathway_priors(&self) -> &[PathwayPrior] {
+        &self.pathway_priors
+    }
+
+    /// Contracted GTFS `pathways.txt` priors leaving stop `s`.
+    pub fn pathway_priors_from(&self, s: StopIdx) -> &[PathwayPrior] {
+        let lo = self.pathway_priors.partition_point(|p| p.from < s);
+        let hi = self.pathway_priors.partition_point(|p| p.from <= s);
+        self.pathway_priors.get(lo..hi).unwrap_or(&[])
+    }
+
+    /// Contracted GTFS `pathways.txt` prior for `(from, to)`, if present.
+    pub fn pathway_prior(&self, from: StopIdx, to: StopIdx) -> Option<&PathwayPrior> {
+        let slice = self.pathway_priors_from(from);
+        slice
+            .binary_search_by_key(&to, |p| p.to)
+            .ok()
+            .and_then(|idx| slice.get(idx))
+    }
+
+    /// Contracted GTFS `pathways.txt` length (metres) for `(from, to)`, if recorded.
+    pub fn pathway_length_m(&self, from: StopIdx, to: StopIdx) -> Option<f32> {
+        self.pathway_prior(from, to)
+            .and_then(|p| p.pathway_length_m)
     }
 
     /// Minimum change seconds between arriving at `from` and departing at `to`

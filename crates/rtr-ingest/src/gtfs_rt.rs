@@ -13,7 +13,9 @@
 use std::collections::HashMap;
 
 use prost::Message;
-use rtr_core::{EpochSec, FeedId, OpenLicense, RealtimeState, SchedEpoch, StopId, TripId};
+use rtr_core::{
+    EpochSec, FeedId, OpenLicense, OpenPayload, RealtimeState, SchedEpoch, StopId, TripId,
+};
 pub use rtr_timetable::rt_overlay::{
     INTERIOR_DIP_HALF_MIN_DROP_SEC, INTERIOR_DIP_MAX_CURR_DELAY_SEC,
     INTERIOR_DIP_MAX_SCHED_DWELL_SEC, INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC,
@@ -23,11 +25,13 @@ use rtr_timetable::{
     TripIdx, TripRt, rt_overlay::suppress_bogus_interior_dips,
 };
 
+use crate::crosswalk::{StationCrosswalk, TieredStopResolver, TripMatcher, normalize_ifopt_ref};
 pub use crate::crosswalk::{clean_platform_label, normalize_platform_base};
 use crate::error::IngestError;
 use crate::gtfs::classify_service_class_from_short_name;
 use crate::health::HealthCounters;
 use crate::time::parse_yyyymmdd;
+use crate::{LicensedRtOverlay, LiveRtAdapter};
 
 /// Minimum plausible signed GTFS-RT / OpenBoards delay in seconds (`-15 min`).
 /// Delays more negative than this are dropped to prevent time-travel edges.
@@ -574,6 +578,7 @@ fn decode_gtfs_rt_inner(
                     stop_events: Vec::new(),
                     update_ts: tu_ts,
                     track_overrides: Vec::new(),
+                    ..TripRt::NO_DATA
                 },
             );
             continue;
@@ -587,6 +592,7 @@ fn decode_gtfs_rt_inner(
                     stop_events: Vec::new(),
                     update_ts: tu_ts,
                     track_overrides: Vec::new(),
+                    ..TripRt::NO_DATA
                 },
             );
             continue;
@@ -644,6 +650,7 @@ fn build_trip_rt_from_updates(
         vec![default_ev; sched_stops.len()]
     };
     let mut track_overrides: Vec<(u32, String)> = Vec::new();
+    let mut platform_ifopt_overrides: Vec<(u32, String)> = Vec::new();
     let mut any_track_changed = false;
     let mut max_pos_delay: Option<i32> = trip_delay.filter(|&d| d > 0);
     let mut min_neg_delay: Option<i32> = trip_delay.filter(|&d| d < 0);
@@ -735,6 +742,11 @@ fn build_trip_rt_from_updates(
             {
                 track_overrides.push((pos as u32, platform));
             }
+            if let Some(ifopt) = normalize_ifopt_ref(sid_raw)
+                && ifopt.matches(':').count() >= 4
+            {
+                platform_ifopt_overrides.push((pos as u32, ifopt));
+            }
         }
 
         for d in [arr_delay, dep_delay].into_iter().flatten() {
@@ -779,9 +791,71 @@ fn build_trip_rt_from_updates(
             stop_events,
             update_ts: tu_ts,
             track_overrides,
+            platform_ifopt_overrides,
+            ..TripRt::NO_DATA
         },
         dips_suppressed,
     )
+}
+
+/// [`LiveRtAdapter`] implementation for GTFS-RT v2 feeds (e.g. `realtime.gtfs.de`, `CcBySa4`).
+#[derive(Debug, Clone)]
+pub struct GtfsRtAdapter {
+    pub feed_id: FeedId,
+    pub license: OpenLicense,
+}
+
+impl GtfsRtAdapter {
+    pub fn new(feed_id: FeedId, license: OpenLicense) -> Self {
+        Self { feed_id, license }
+    }
+
+    pub fn realtime_gtfs_de(feed_id: FeedId) -> Self {
+        Self {
+            feed_id,
+            license: OpenLicense::CcBySa4,
+        }
+    }
+}
+
+impl LiveRtAdapter for GtfsRtAdapter {
+    fn feed_id(&self) -> &str {
+        self.feed_id.as_str()
+    }
+
+    fn is_commercial_gated(&self) -> bool {
+        false
+    }
+
+    fn license_tag(&self) -> &'static str {
+        self.license.as_tag()
+    }
+
+    fn decode_bytes_into_overlay(
+        &self,
+        bytes: &[u8],
+        fetched_ts: EpochSec,
+        tt: &Timetable,
+        _crosswalk: &mut StationCrosswalk,
+        _resolver: &TieredStopResolver,
+        _matcher: &TripMatcher,
+        health: &mut HealthCounters,
+        generation: u64,
+    ) -> Result<LicensedRtOverlay, IngestError> {
+        let overlay = decode_gtfs_rt_into_overlay_with_license(
+            bytes,
+            self.feed_id.clone(),
+            fetched_ts,
+            tt,
+            health,
+            generation,
+            self.license,
+        )?;
+        Ok(LicensedRtOverlay::Open(OpenPayload::new(
+            self.license,
+            overlay,
+        )))
+    }
 }
 
 fn infer_class_from_token(token: &str) -> String {
@@ -2124,5 +2198,39 @@ mod tests {
         .unwrap();
         assert_eq!(stats_zd.bogus_dips_suppressed, 0);
         assert_eq!(ov_zd.dep_delay_sec(tidx_zd, 1), Some(0));
+    }
+
+    #[test]
+    fn gtfs_rt_adapter_emits_open_cc_by_sa_4_licensed_overlay() {
+        let (tt, d, tid) = make_multi_stop_tt(60, 2);
+        let pb = encode_delays_msg(&tid, d, &[(1, 120, 120), (2, 180, 180)]);
+        let adapter = GtfsRtAdapter::realtime_gtfs_de(FeedId::new("gtfs_de").unwrap());
+        assert_eq!(adapter.feed_id(), "gtfs_de");
+        assert!(!adapter.is_commercial_gated());
+        assert_eq!(adapter.license_tag(), OpenLicense::CcBySa4.as_tag());
+
+        let mut cw = StationCrosswalk::empty();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut hc = HealthCounters::with_defaults();
+
+        let licensed = adapter
+            .decode_bytes_into_overlay(
+                &pb,
+                EpochSec::new(12_000),
+                &tt,
+                &mut cw,
+                &resolver,
+                &matcher,
+                &mut hc,
+                1,
+            )
+            .unwrap();
+        assert!(!licensed.is_commercial_gated());
+        assert_eq!(licensed.license_tag(), "cc_by_sa_4");
+        let tidx = tt.trip_idx(&tid, d).unwrap();
+        assert_eq!(licensed.overlay().dep_delay_sec(tidx, 0), Some(120));
+        let open = licensed.into_open().unwrap();
+        assert_eq!(open.license(), OpenLicense::CcBySa4);
     }
 }

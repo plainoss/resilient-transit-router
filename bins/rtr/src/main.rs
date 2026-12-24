@@ -33,7 +33,8 @@ use clap::{Parser, ValueEnum};
 use rtr_core::{Clock, EpochSec, SystemClock};
 use rtr_serve::{
     AppState, AuditBus, FileRtSource, ReloadSource, RtFrameSource, ServeConfig,
-    load_static_config_hashes, reload_timetable, run_refresh_loop_with_observer, spawn_servers,
+    load_platform_layouts_for_state, load_static_config_hashes, reload_timetable,
+    run_refresh_loop_with_observer, spawn_servers,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -143,6 +144,10 @@ struct Args {
     /// Optional path to curated `transfer_times.json` (defaults to `<data-dir>/transfer_times.json`).
     #[arg(long, env = "RTR_TRANSFER_TIMES")]
     transfer_times: Option<PathBuf>,
+
+    /// Optional path to 1D `platform_layouts.json` (defaults to `<data-dir>/platform_layouts.json`).
+    #[arg(long, env = "RTR_PLATFORM_LAYOUTS")]
+    platform_layouts: Option<PathBuf>,
 
     /// Directory holding static JSON configs (`transfer_times`,
     /// `systemanschluss_holds`, `hub_platforms`, `calendar_ferien_de`); hashed
@@ -639,6 +644,8 @@ async fn run(args: Args) -> Result<(), String> {
         rail_only: args.rail_only,
         single_gtfs_feed: args.single_gtfs_feed,
         transfer_times_path,
+        platform_layouts_path: args.platform_layouts.clone(),
+        data_dir: args.data_dir.clone(),
         calendar_json_path: calendar_json_for_config.clone(),
         rt_fallback_url: rt_fallback_first,
         forecast_horizon_sec,
@@ -779,6 +786,9 @@ async fn run(args: Args) -> Result<(), String> {
             Err(err) => tracing::error!(%err, "initial timetable load failed; serving unready"),
         }
     } else {
+        if let Err(err) = load_platform_layouts_for_state(&state, None) {
+            tracing::error!(%err, "initial platform_layouts load failed");
+        }
         tracing::warn!("no --gtfs-dir: timetable unloaded; /readyz will report missing_feed");
     }
 

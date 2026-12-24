@@ -10,6 +10,14 @@
   },
   "hubs": {
     "stuttgart hbf": {
+      "ifopt_prefixes": [
+        "de:08111:6115",
+        "de:08111:6118"
+      ],
+      "evas": [
+        "8000096",
+        "8098096"
+      ],
       "same_zone_min": 7,
       "same_zone_floor_min": 4,
       "zone_same_min": {
@@ -27,6 +35,15 @@
       ]
     },
     "muenchen hbf": {
+      "ifopt_prefixes": [
+        "de:09162:100"
+      ],
+      "evas": [
+        "8000261",
+        "8098261",
+        "8098262",
+        "8098263"
+      ],
       "same_zone_min": 8,
       "same_zone_floor_min": 4,
       "zone_same_min": {
@@ -80,6 +97,14 @@
       ]
     },
     "frankfurt main hbf": {
+      "ifopt_prefixes": [
+        "de:06412:10",
+        "de:06412:20"
+      ],
+      "evas": [
+        "8000105",
+        "8098105"
+      ],
       "same_zone_min": 9,
       "same_zone_floor_min": 5,
       "zone_same_min": {
@@ -96,6 +121,13 @@
       ]
     },
     "hamburg hbf": {
+      "ifopt_prefixes": [
+        "de:02000:10950"
+      ],
+      "evas": [
+        "8002549",
+        "8098549"
+      ],
       "same_zone_min": 11,
       "same_zone_floor_min": 6,
       "zone_same_min": {
@@ -112,6 +144,15 @@
       ]
     },
     "berlin hbf": {
+      "ifopt_prefixes": [
+        "de:11000:900003201"
+      ],
+      "evas": [
+        "8011160",
+        "8089021",
+        "8089522",
+        "8098160"
+      ],
       "same_zone_min": 6,
       "same_zone_floor_min": 3,
       "zone_same_min": {
@@ -129,6 +170,14 @@
       ]
     },
     "leipzig hbf": {
+      "ifopt_prefixes": [
+        "de:14713:8010205",
+        "de:14713:8098205"
+      ],
+      "evas": [
+        "8010205",
+        "8098205"
+      ],
       "same_zone_min": 8,
       "same_zone_floor_min": 4,
       "zone_same_min": {
@@ -145,12 +194,26 @@
       ]
     },
     "koeln hbf": {
+      "ifopt_prefixes": [
+        "de:05315:11201"
+      ],
+      "evas": [
+        "8000207"
+      ],
       "same_zone_min": 9,
       "same_zone_floor_min": 5,
       "zone_same_min": {},
       "zone_pairs": []
     },
     "koeln messe deutz": {
+      "ifopt_prefixes": [
+        "de:05315:11901"
+      ],
+      "evas": [
+        "8003368",
+        "8073368",
+        "8083368"
+      ],
       "same_zone_min": 5,
       "same_zone_floor_min": 3,
       "zone_same_min": {
@@ -167,30 +230,60 @@
       ]
     },
     "hannover hbf": {
+      "ifopt_prefixes": [
+        "de:03241:31"
+      ],
+      "evas": [
+        "8000152"
+      ],
       "same_zone_min": 8,
       "same_zone_floor_min": 4,
       "zone_same_min": {},
       "zone_pairs": []
     },
     "nuernberg hbf": {
+      "ifopt_prefixes": [
+        "de:09564:510"
+      ],
+      "evas": [
+        "8000284"
+      ],
       "same_zone_min": 8,
       "same_zone_floor_min": 4,
       "zone_same_min": {},
       "zone_pairs": []
     },
     "mannheim hbf": {
+      "ifopt_prefixes": [
+        "de:08222:2417"
+      ],
+      "evas": [
+        "8000244"
+      ],
       "same_zone_min": 7,
       "same_zone_floor_min": 4,
       "zone_same_min": {},
       "zone_pairs": []
     },
     "duesseldorf hbf": {
+      "ifopt_prefixes": [
+        "de:05111:18235"
+      ],
+      "evas": [
+        "8000085"
+      ],
       "same_zone_min": 8,
       "same_zone_floor_min": 4,
       "zone_same_min": {},
       "zone_pairs": []
     },
     "karlsruhe hbf": {
+      "ifopt_prefixes": [
+        "de:08212:90"
+      ],
+      "evas": [
+        "8000191"
+      ],
       "same_zone_min": 6,
       "same_zone_floor_min": 3,
       "zone_same_min": {
@@ -222,30 +315,60 @@
       ]
     },
     "dresden hbf": {
+      "ifopt_prefixes": [
+        "de:14612:28"
+      ],
+      "evas": [
+        "8010085"
+      ],
       "same_zone_min": 7,
       "same_zone_floor_min": 4,
       "zone_same_min": {},
       "zone_pairs": []
     },
     "essen hbf": {
+      "ifopt_prefixes": [
+        "de:05113:9289"
+      ],
+      "evas": [
+        "8000098"
+      ],
       "same_zone_min": 7,
       "same_zone_floor_min": 4,
       "zone_same_min": {},
       "zone_pairs": []
     },
     "dortmund hbf": {
+      "ifopt_prefixes": [
+        "de:05913:131"
+      ],
+      "evas": [
+        "8000080"
+      ],
       "same_zone_min": 8,
       "same_zone_floor_min": 4,
       "zone_same_min": {},
       "zone_pairs": []
     },
     "frankfurt am main flughafen fernbahnhof": {
+      "ifopt_prefixes": [
+        "de:06412:11511"
+      ],
+      "evas": [
+        "8070003"
+      ],
       "same_zone_min": 5,
       "same_zone_floor_min": 3,
       "zone_same_min": {},
       "zone_pairs": []
     },
     "frankfurt main flughafen regionalbahnhof": {
+      "ifopt_prefixes": [
+        "de:06412:2930"
+      ],
+      "evas": [
+        "8070004"
+      ],
       "same_zone_min": 4,
       "same_zone_floor_min": 2,
       "zone_same_min": {},

@@ -23,6 +23,7 @@ import {
 } from '../utils';
 
 const HUB_WALKS_STORAGE_KEY = 'resilient_rail_hub_walks_v1';
+const BOARDING_TIPS_STORAGE_KEY = 'resilient_rail_boarding_tips_v1';
 
 export interface SimOverride {
   delayMin: number;
@@ -103,6 +104,24 @@ function serializeHubWalksParam(map: HubWalkMap): string {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${Math.round(v.walkMin)}`)
     .join(',');
+}
+
+function loadStoredBoardingTips(): boolean {
+  try {
+    const raw = window.localStorage.getItem(BOARDING_TIPS_STORAGE_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function saveStoredBoardingTips(enabled: boolean) {
+  try {
+    window.localStorage.setItem(BOARDING_TIPS_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
 }
 
 function resolveWalkPace(search: PlannerSearch): WalkPace {
@@ -292,6 +311,8 @@ interface RouteDataContextValue {
   loadedMinDepMin: number | null;
   activeSearch: PlannerSearch;
   hubWalks: HubWalkMap;
+  showBoardingTips: boolean;
+  setShowBoardingTips: (enabled: boolean) => void;
   simOverrides: SimMap;
   simParam: string;
   setHubWalk: (key: string, walkMin: number, label: string) => void;
@@ -331,6 +352,13 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   const [loadedDataKey, setDataKey] = useState<string | null>(null);
   const [rtRefreshSeq, setRtRefreshSeq] = useState(0);
   const [hubWalks, setHubWalksState] = useState<HubWalkMap>(() => loadStoredHubWalks());
+  const [showBoardingTips, setShowBoardingTipsState] = useState<boolean>(() =>
+    loadStoredBoardingTips()
+  );
+  const setShowBoardingTips = useCallback((enabled: boolean) => {
+    setShowBoardingTipsState(enabled);
+    saveStoredBoardingTips(enabled);
+  }, []);
   const [simOverrides, setSimOverrides] = useState<SimMap>(() =>
     parseSimParam(
       typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('sim') || undefined : undefined
@@ -892,6 +920,8 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         loadedMinDepMin,
         activeSearch,
         hubWalks,
+        showBoardingTips,
+        setShowBoardingTips,
         simOverrides,
         simParam,
         setHubWalk,

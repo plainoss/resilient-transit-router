@@ -12,7 +12,8 @@
 //! - `#![deny(clippy::indexing_slicing)]` is active across the entire crate.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ use zip::ZipArchive;
 
 use rtr_timetable::{
     BuildReport, LocationKind, RawCoupling, RawInterLevelEdge, RawLine, RawStop, RawTransfer,
-    RawTrip, StopTime, Timetable, TimetableBuilder, TransferPolicy,
+    RawTrip, StopTime, Timetable, TimetableBuilder, TransferPolicy, builder::RawPathwayPrior,
 };
 
 use crate::error::IngestError;
@@ -327,6 +328,7 @@ pub struct ParseReport {
     pub bad_stop_time_rows: u64,
     pub bad_transfer_rows: u64,
     pub bad_level_rows: u64,
+    pub bad_pathway_rows: u64,
     pub build: BuildReport,
 }
 
@@ -526,6 +528,7 @@ pub fn ingest_gtfs_feeds(
     // Keep track of per-feed parsed inter-level / transfer stop id pairs until all stops exist.
     let mut pending_transfers: Vec<(StopId, StopId, u32)> = Vec::new();
     let mut pending_levels: Vec<InterLevelCsvRow> = opts.extra_inter_level.clone();
+    let mut pending_pathway_priors: Vec<(StopId, StopId, u32, bool, Option<f32>)> = Vec::new();
 
     for feed_in in feeds {
         let mut reader = FeedReader::open(&feed_in.id, &feed_in.source)?;
@@ -595,6 +598,10 @@ pub fn ingest_gtfs_feeds(
             }
         }
 
+        // 6b. Optional standard GTFS levels.txt (`level_id`, `level_index: i16`).
+        let (levels_map, bad_levels_txt) = parse_levels_txt(&mut reader, &feed_in.id)?;
+        report.bad_level_rows = report.bad_level_rows.saturating_add(bad_levels_txt);
+
         // 7. trips.txt -> active trips only.
         let (active_trips, bad_trips) = parse_trips(
             &mut reader,
@@ -605,89 +612,118 @@ pub fn ingest_gtfs_feeds(
         )?;
         report.bad_trip_rows = report.bad_trip_rows.saturating_add(bad_trips);
 
-        // 8. stops.txt + stop_times.txt.
-        // When `rail_only` is enabled, stage stops first so unreferenced non-rail
-        // stops (e.g. ~490k bus stops in unified DELFI feeds) are never added to
-        // the TimetableBuilder. Parent stations of referenced stops are preserved.
+        // 8. stops.txt + stop_times.txt + optional pathways.txt contraction.
+        // Stage stops first so pathways.txt can contract across `Entrance` /
+        // `GenericNode` nodes BEFORE `rail_only` drops unreferenced stops.
+        let (staged_stops, staged_keys, bad_stops) = read_stops(
+            &mut reader,
+            &feed_in.id,
+            feed_idx,
+            &default_feed_tz,
+            &levels_map,
+        )?;
+        report.bad_stop_rows = report.bad_stop_rows.saturating_add(bad_stops);
+
         let mut trip_stop_times: RawStopTimeMap = HashMap::new();
-        let stop_tzs: HashMap<u32, TzId>;
-        if opts.rail_only {
-            let (staged_stops, staged_keys, bad_stops) =
-                read_stops(&mut reader, &feed_in.id, feed_idx, &default_feed_tz)?;
-            report.bad_stop_rows = report.bad_stop_rows.saturating_add(bad_stops);
+        let bad_st = parse_stop_times(
+            &mut reader,
+            &feed_in.id,
+            &active_trips,
+            &staged_keys,
+            &mut trip_stop_times,
+        )?;
+        report.bad_stop_time_rows = report.bad_stop_time_rows.saturating_add(bad_st);
 
-            let bad_st = parse_stop_times(
-                &mut reader,
-                &feed_in.id,
-                &active_trips,
-                &staged_keys,
-                &mut trip_stop_times,
-            )?;
-            report.bad_stop_time_rows = report.bad_stop_time_rows.saturating_add(bad_st);
-
-            let mut used_staged: HashSet<u32> = HashSet::new();
+        let used_staged: Option<HashSet<u32>> = if opts.rail_only {
+            let mut used: HashSet<u32> = HashSet::new();
             for rows in trip_stop_times.values() {
                 for &(staged_idx, ..) in rows {
-                    used_staged.insert(staged_idx);
+                    used.insert(staged_idx);
                 }
             }
             // Transitively retain parent_station entries for all referenced stops.
-            let mut stack: Vec<u32> = used_staged.iter().copied().collect();
+            let mut stack: Vec<u32> = used.iter().copied().collect();
             while let Some(idx) = stack.pop() {
                 let Some((raw, _)) = staged_stops.get(idx as usize) else {
                     continue;
                 };
                 if let Some(ref pid) = raw.parent_id
                     && let Some(&pidx) = staged_keys.get(pid.as_str())
-                    && used_staged.insert(pidx)
+                    && used.insert(pidx)
                 {
                     stack.push(pidx);
                 }
             }
-
-            let mut staged_to_builder: HashMap<u32, u32> =
-                HashMap::with_capacity(used_staged.len());
-            let mut tzs: HashMap<u32, TzId> = HashMap::new();
-            for (idx, (raw_stop, explicit_tz)) in staged_stops.into_iter().enumerate() {
-                let Ok(staged_idx) = u32::try_from(idx) else {
-                    continue;
-                };
-                if !used_staged.contains(&staged_idx) {
-                    continue;
-                }
-                let key = builder.add_stop(raw_stop)?;
-                staged_to_builder.insert(staged_idx, key);
-                if let Some(t) = explicit_tz {
-                    tzs.insert(key, t);
-                }
-            }
-            for rows in trip_stop_times.values_mut() {
-                for row in rows.iter_mut() {
-                    if let Some(&mapped) = staged_to_builder.get(&row.0) {
-                        row.0 = mapped;
-                    }
-                }
-            }
-            stop_tzs = tzs;
+            Some(used)
         } else {
-            let (stop_keys, tzs, bad_stops) = parse_stops(
-                &mut reader,
-                &feed_in.id,
-                feed_idx,
-                &default_feed_tz,
-                &mut builder,
-            )?;
-            report.bad_stop_rows = report.bad_stop_rows.saturating_add(bad_stops);
-            stop_tzs = tzs;
+            None
+        };
 
-            let bad_st = parse_stop_times(
-                &mut reader,
-                &feed_in.id,
-                &active_trips,
-                &stop_keys,
-                &mut trip_stop_times,
-            )?;
-            report.bad_stop_time_rows = report.bad_stop_time_rows.saturating_add(bad_st);
+        // Contract pathways.txt before dropping unreferenced Entrance/GenericNode stops.
+        let walk_speed_mps =
+            if opts.policy.walk_speed_mps.is_finite() && opts.policy.walk_speed_mps > 0.0 {
+                opts.policy.walk_speed_mps
+            } else {
+                1.0
+            };
+        let (contracted_pathways, bad_pw) = parse_and_contract_pathways(
+            &mut reader,
+            &feed_in.id,
+            &staged_stops,
+            &staged_keys,
+            used_staged.as_ref(),
+            walk_speed_mps,
+        )?;
+        report.bad_pathway_rows = report.bad_pathway_rows.saturating_add(bad_pw);
+        for cp in contracted_pathways {
+            if cp.is_inter_level {
+                pending_levels.push(InterLevelCsvRow {
+                    from_stop_id: cp.from_id.clone(),
+                    from_level: cp.from_level,
+                    to_stop_id: cp.to_id.clone(),
+                    to_level: cp.to_level,
+                    walk_sec: cp.walk_sec,
+                    step_free: cp.step_free,
+                });
+            } else {
+                pending_transfers.push((cp.from_id.clone(), cp.to_id.clone(), cp.walk_sec));
+            }
+            pending_pathway_priors.push((
+                cp.from_id,
+                cp.to_id,
+                cp.walk_sec,
+                cp.step_free,
+                cp.length_m,
+            ));
+        }
+
+        let mut staged_to_builder: HashMap<u32, u32> = HashMap::with_capacity(
+            used_staged
+                .as_ref()
+                .map_or(staged_stops.len(), HashSet::len),
+        );
+        let mut stop_tzs: HashMap<u32, TzId> = HashMap::new();
+        for (idx, (raw_stop, explicit_tz)) in staged_stops.into_iter().enumerate() {
+            let Ok(staged_idx) = u32::try_from(idx) else {
+                continue;
+            };
+            if let Some(ref used) = used_staged
+                && !used.contains(&staged_idx)
+            {
+                continue;
+            }
+            let key = builder.add_stop(raw_stop)?;
+            staged_to_builder.insert(staged_idx, key);
+            if let Some(t) = explicit_tz {
+                stop_tzs.insert(key, t);
+            }
+        }
+        for rows in trip_stop_times.values_mut() {
+            for row in rows.iter_mut() {
+                if let Some(&mapped) = staged_to_builder.get(&row.0) {
+                    row.0 = mapped;
+                }
+            }
         }
 
         // Cache parsed chrono_tz::Tz values so resolution is fast on 1M+ rows.
@@ -785,6 +821,20 @@ pub fn ingest_gtfs_feeds(
                 to,
                 walk_sec: row.walk_sec,
                 step_free: row.step_free,
+            });
+        }
+    }
+    for (from_id, to_id, walk_sec, step_free, pathway_length_m) in pending_pathway_priors {
+        if let (Some(from), Some(to)) = (
+            builder.find_stop_key(&from_id),
+            builder.find_stop_key(&to_id),
+        ) {
+            builder.add_pathway_prior(RawPathwayPrior {
+                from,
+                to,
+                walk_sec,
+                step_free,
+                pathway_length_m,
             });
         }
     }
@@ -1475,12 +1525,58 @@ fn parse_routes(
     Ok((out, filtered_routes, bad))
 }
 
+fn parse_levels_txt(
+    reader: &mut FeedReader,
+    feed_id: &FeedId,
+) -> Result<(HashMap<String, i16>, u64), IngestError> {
+    let mut map: HashMap<String, i16> = HashMap::new();
+    let mut bad = 0u64;
+    let Some(bytes) = reader.read_optional("levels.txt")? else {
+        return Ok((map, 0));
+    };
+    let mut rdr = ReaderBuilder::new()
+        .has_headers(true)
+        .flexible(true)
+        .from_reader(bytes.as_slice());
+    let headers = match rdr.headers() {
+        Ok(h) => h.clone(),
+        Err(e) if matches!(e.kind(), csv::ErrorKind::Io(_)) => {
+            return Err(IngestError::Csv {
+                feed: feed_id.as_str().to_string(),
+                file: "levels.txt".to_string(),
+                reason: e.to_string(),
+            });
+        }
+        Err(_) => return Ok((map, 1)),
+    };
+    let hmap = header_index(&headers);
+    for rec in rdr.records() {
+        let Ok(rec) = rec else {
+            bad = bad.saturating_add(1);
+            continue;
+        };
+        let level_id = col(&rec, &hmap, "level_id");
+        let idx_raw = col(&rec, &hmap, "level_index");
+        if level_id.is_empty() {
+            bad = bad.saturating_add(1);
+            continue;
+        }
+        let Ok(idx) = idx_raw.parse::<i16>() else {
+            bad = bad.saturating_add(1);
+            continue;
+        };
+        map.insert(level_id.to_string(), idx);
+    }
+    Ok((map, bad))
+}
+
 #[allow(clippy::type_complexity)]
 fn read_stops(
     reader: &mut FeedReader,
     feed_id: &FeedId,
     feed_idx: rtr_timetable::FeedIdx,
     default_tz: &TzId,
+    levels_map: &HashMap<String, i16>,
 ) -> Result<(Vec<(RawStop, Option<TzId>)>, HashMap<String, u32>, u64), IngestError> {
     reader.with_required_entry_reader("stops.txt", |r| {
         let mut rdr = ReaderBuilder::new()
@@ -1545,7 +1641,21 @@ fn read_stops(
                 .filter(|t| parse_tz(t).is_ok());
             let tz_for_stop = explicit_tz.clone().unwrap_or_else(|| default_tz.clone());
             let level_col = col(&rec, &hmap, "level_id");
-            let level = LevelTag::parse(Some(&name), (!level_col.is_empty()).then_some(level_col));
+            let level = if !level_col.is_empty()
+                && let Some(&idx) = levels_map.get(level_col)
+            {
+                if idx < 0 {
+                    LevelTag::Tief
+                } else if idx > 1 {
+                    LevelTag::Oben
+                } else if idx == 0 {
+                    LevelTag::Surface
+                } else {
+                    LevelTag::parse(Some(&name), None)
+                }
+            } else {
+                LevelTag::parse(Some(&name), (!level_col.is_empty()).then_some(level_col))
+            };
             let platform_code = {
                 let p = col(&rec, &hmap, "platform_code");
                 (!p.is_empty()).then(|| p.to_string())
@@ -1582,28 +1692,428 @@ fn read_stops(
     })
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_stops(
+const MAX_PATHWAY_HOPS: u8 = 8;
+const MAX_PATHWAY_SEC: u32 = 1800;
+
+#[derive(Clone, Copy)]
+struct PathwayEdge {
+    to: u32,
+    walk_sec: u32,
+    step_free: bool,
+    length_m: Option<f32>,
+    pathway_mode: u8,
+}
+
+struct ContractedPathway {
+    from_id: StopId,
+    from_level: LevelTag,
+    to_id: StopId,
+    to_level: LevelTag,
+    walk_sec: u32,
+    step_free: bool,
+    length_m: Option<f32>,
+    is_inter_level: bool,
+}
+
+fn combine_pathway_length(acc: Option<f32>, edge_len: Option<f32>, mode: u8) -> Option<f32> {
+    match (acc, edge_len) {
+        (Some(a), Some(b)) => {
+            let sum = a + b;
+            sum.is_finite().then_some(sum)
+        }
+        // Elevators (mode 5) bridge vertical levels without horizontal length.
+        (Some(a), None) if mode == 5 => Some(a),
+        _ => None,
+    }
+}
+
+fn parse_and_contract_pathways(
     reader: &mut FeedReader,
     feed_id: &FeedId,
-    feed_idx: rtr_timetable::FeedIdx,
-    default_tz: &TzId,
-    builder: &mut TimetableBuilder,
-) -> Result<(HashMap<String, u32>, HashMap<u32, TzId>, u64), IngestError> {
-    let (staged, _staged_keys, bad) = read_stops(reader, feed_id, feed_idx, default_tz)?;
-    let mut keys: HashMap<String, u32> = HashMap::with_capacity(staged.len());
-    let mut tzs: HashMap<u32, TzId> = HashMap::new();
-    for (raw_stop, explicit_tz) in staged {
-        let sid_str = raw_stop.id.as_str().to_string();
-        let key = builder.add_stop(raw_stop)?;
-        keys.insert(sid_str, key);
-        // Only record explicit stop_timezone so blank values fall back to the
-        // serving route's agency_timezone (`rm.tz`) rather than the first agency.
-        if let Some(t) = explicit_tz {
-            tzs.insert(key, t);
+    staged_stops: &[(RawStop, Option<TzId>)],
+    staged_keys: &HashMap<String, u32>,
+    used_staged: Option<&HashSet<u32>>,
+    walk_speed_mps: f64,
+) -> Result<(Vec<ContractedPathway>, u64), IngestError> {
+    let n = staged_stops.len();
+    let Some(parsed) = reader.with_entry_reader("pathways.txt", |r| {
+        let mut rdr = ReaderBuilder::new()
+            .has_headers(true)
+            .flexible(true)
+            .buffer_capacity(CSV_BUF_BYTES)
+            .from_reader(r);
+        let headers = match rdr.byte_headers() {
+            Ok(h) => h.clone(),
+            Err(e) if matches!(e.kind(), csv::ErrorKind::Io(_)) => {
+                return Err(IngestError::Csv {
+                    feed: feed_id.as_str().to_string(),
+                    file: "pathways.txt".to_string(),
+                    reason: e.to_string(),
+                });
+            }
+            Err(_) => return Ok((Vec::new(), 1)),
+        };
+        let hmap = header_index_bytes(&headers);
+        let col_from = hmap.get("from_stop_id").copied();
+        let col_to = hmap.get("to_stop_id").copied();
+        let col_mode = hmap.get("pathway_mode").copied();
+        let col_bidir = hmap.get("is_bidirectional").copied();
+        let col_time = hmap.get("traversal_time").copied();
+        let col_len = hmap.get("length").copied();
+        let col_stairs = hmap.get("stair_count").copied();
+
+        let mut adj: Vec<Vec<PathwayEdge>> = vec![Vec::new(); n];
+        let mut bad = 0u64;
+        let mut rec = ByteRecord::new();
+
+        loop {
+            match rdr.read_byte_record(&mut rec) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) if matches!(e.kind(), csv::ErrorKind::Io(_)) => {
+                    return Err(IngestError::Csv {
+                        feed: feed_id.as_str().to_string(),
+                        file: "pathways.txt".to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+                Err(_) => {
+                    bad = bad.saturating_add(1);
+                    continue;
+                }
+            }
+
+            let Some(from_str) = col_bytes_str(&rec, col_from) else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+            let Some(to_str) = col_bytes_str(&rec, col_to) else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+            if from_str.is_empty() || to_str.is_empty() {
+                bad = bad.saturating_add(1);
+                continue;
+            }
+            let (Some(&u), Some(&v)) = (staged_keys.get(from_str), staged_keys.get(to_str)) else {
+                continue;
+            };
+            if u == v {
+                continue;
+            }
+
+            let mode_str = col_bytes_str(&rec, col_mode).unwrap_or("");
+            let pathway_mode = if mode_str.is_empty() {
+                1u8
+            } else if let Ok(m) = mode_str.parse::<u8>() {
+                m
+            } else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+
+            let bidir_str = col_bytes_str(&rec, col_bidir).unwrap_or("");
+            let is_bidirectional = match bidir_str {
+                "1" => true,
+                "" | "0" => false,
+                _ => {
+                    bad = bad.saturating_add(1);
+                    continue;
+                }
+            };
+
+            let time_str = col_bytes_str(&rec, col_time).unwrap_or("");
+            let traversal_time_sec = if time_str.is_empty() {
+                None
+            } else if let Ok(t) = time_str.parse::<f64>()
+                && t.is_finite()
+                && t >= 0.0
+            {
+                if t > 0.0 {
+                    Some(t.ceil().max(1.0).min(f64::from(u32::MAX)) as u32)
+                } else {
+                    None
+                }
+            } else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+
+            let len_str = col_bytes_str(&rec, col_len).unwrap_or("");
+            let length_m = if len_str.is_empty() {
+                None
+            } else if let Ok(l) = len_str.parse::<f64>()
+                && l.is_finite()
+                && l >= 0.0
+            {
+                (l > 0.0).then_some(l)
+            } else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+
+            let walk_sec = match traversal_time_sec {
+                Some(t) if t > 0 => t,
+                _ => match length_m {
+                    Some(l) if l > 0.0 => (l / walk_speed_mps)
+                        .ceil()
+                        .max(1.0)
+                        .min(f64::from(u32::MAX)) as u32,
+                    _ => continue,
+                },
+            };
+
+            let stair_str = col_bytes_str(&rec, col_stairs).unwrap_or("");
+            let stair_count = if stair_str.is_empty() {
+                0u32
+            } else if let Ok(c) = stair_str.parse::<f64>()
+                && c.is_finite()
+                && c >= 0.0
+            {
+                c.ceil().min(f64::from(u32::MAX)) as u32
+            } else {
+                bad = bad.saturating_add(1);
+                continue;
+            };
+
+            let step_free = pathway_mode != 2 && stair_count == 0;
+            let edge_len_m = length_m.and_then(|l| (l > 0.0).then_some(l as f32));
+
+            if let Some(list) = adj.get_mut(u as usize) {
+                list.push(PathwayEdge {
+                    to: v,
+                    walk_sec,
+                    step_free,
+                    length_m: edge_len_m,
+                    pathway_mode,
+                });
+            }
+            if is_bidirectional && let Some(list) = adj.get_mut(v as usize) {
+                list.push(PathwayEdge {
+                    to: u,
+                    walk_sec,
+                    step_free,
+                    length_m: edge_len_m,
+                    pathway_mode,
+                });
+            }
+        }
+        Ok((adj, bad))
+    })?
+    else {
+        return Ok((Vec::new(), 0));
+    };
+
+    let (adj, bad) = parsed;
+    if adj.iter().all(Vec::is_empty) {
+        return Ok((Vec::new(), bad));
+    }
+
+    let is_retained_boardable = |idx: u32| -> bool {
+        let Some((raw, _)) = staged_stops.get(idx as usize) else {
+            return false;
+        };
+        if !raw.kind.is_boardable() {
+            return false;
+        }
+        used_staged.is_none_or(|used| used.contains(&idx))
+    };
+    let is_pathway_intermediate = |idx: u32| -> bool {
+        staged_stops.get(idx as usize).is_some_and(|(raw, _)| {
+            matches!(raw.kind, LocationKind::Entrance | LocationKind::GenericNode)
+        })
+    };
+
+    // Bounded shortest-path contraction from each retained boardable stop over
+    // Entrance / GenericNode nodes only (max 8 hops, max 1800 s).
+    type PathwayHeapItem = (u32, bool, u8, u32, Option<u32>);
+    type PathwayTargetVal = (u32, bool, Option<f32>);
+
+    let mut contracted: Vec<ContractedPathway> = Vec::new();
+    let mut gen_stamp = vec![0u32; n];
+    let mut best_cost = vec![u32::MAX; n];
+    let mut best_sf = vec![false; n];
+    let mut best_hops = vec![u8::MAX; n];
+    let mut cur_gen = 0u32;
+    let mut heap: BinaryHeap<Reverse<PathwayHeapItem>> = BinaryHeap::new();
+    let mut len_bits_store: Vec<Option<f32>> = Vec::new();
+    let mut targets: HashMap<u32, PathwayTargetVal> = HashMap::new();
+
+    for (src_usize, src_edges) in adj.iter().enumerate() {
+        let Ok(src) = u32::try_from(src_usize) else {
+            continue;
+        };
+        if src_edges.is_empty() || !is_retained_boardable(src) {
+            continue;
+        }
+
+        cur_gen = cur_gen.wrapping_add(1);
+        if cur_gen == 0 {
+            gen_stamp.fill(0);
+            cur_gen = 1;
+        }
+        heap.clear();
+        len_bits_store.clear();
+        targets.clear();
+
+        let relax_target = |targets: &mut HashMap<u32, PathwayTargetVal>,
+                            dst: u32,
+                            walk_sec: u32,
+                            step_free: bool,
+                            length_m: Option<f32>| {
+            if dst == src || walk_sec > MAX_PATHWAY_SEC {
+                return;
+            }
+            match targets.get_mut(&dst) {
+                None => {
+                    targets.insert(dst, (walk_sec, step_free, length_m));
+                }
+                Some(existing) => {
+                    let (ew, esf, elen) = *existing;
+                    let better = walk_sec < ew
+                        || (walk_sec == ew && step_free && !esf)
+                        || (walk_sec == ew
+                            && step_free == esf
+                            && elen.is_none()
+                            && length_m.is_some());
+                    if better {
+                        *existing = (walk_sec, step_free, length_m);
+                    }
+                }
+            }
+        };
+
+        for &edge in src_edges {
+            if edge.walk_sec > MAX_PATHWAY_SEC {
+                continue;
+            }
+            let edge_len = combine_pathway_length(Some(0.0), edge.length_m, edge.pathway_mode);
+            if is_retained_boardable(edge.to) {
+                relax_target(
+                    &mut targets,
+                    edge.to,
+                    edge.walk_sec,
+                    edge.step_free,
+                    edge_len.filter(|&l| l > 0.0),
+                );
+            } else if is_pathway_intermediate(edge.to) && MAX_PATHWAY_HOPS > 1 {
+                let tidx = edge.to as usize;
+                let not_visited = gen_stamp.get(tidx).copied() != Some(cur_gen);
+                let prev_cost = best_cost.get(tidx).copied().unwrap_or(u32::MAX);
+                let prev_sf = best_sf.get(tidx).copied().unwrap_or(false);
+                let improve = not_visited
+                    || edge.walk_sec < prev_cost
+                    || (edge.walk_sec == prev_cost && edge.step_free && !prev_sf);
+                if improve {
+                    if let Some(s) = gen_stamp.get_mut(tidx) {
+                        *s = cur_gen;
+                    }
+                    if let Some(c) = best_cost.get_mut(tidx) {
+                        *c = edge.walk_sec;
+                    }
+                    if let Some(sf_slot) = best_sf.get_mut(tidx) {
+                        *sf_slot = edge.step_free;
+                    }
+                    if let Some(h_slot) = best_hops.get_mut(tidx) {
+                        *h_slot = 1;
+                    }
+                    let len_idx = u32::try_from(len_bits_store.len()).ok();
+                    if len_idx.is_some() {
+                        len_bits_store.push(edge_len);
+                    }
+                    heap.push(Reverse((
+                        edge.walk_sec,
+                        !edge.step_free,
+                        1,
+                        edge.to,
+                        len_idx,
+                    )));
+                }
+            }
+        }
+
+        while let Some(Reverse((cost, not_sf, hops, u, u_len_idx))) = heap.pop() {
+            let sf = !not_sf;
+            let u_usize = u as usize;
+            if gen_stamp.get(u_usize).copied() == Some(cur_gen) {
+                let bc = best_cost.get(u_usize).copied().unwrap_or(u32::MAX);
+                let bsf = best_sf.get(u_usize).copied().unwrap_or(false);
+                let bh = best_hops.get(u_usize).copied().unwrap_or(u8::MAX);
+                if cost > bc || (cost == bc && !sf && bsf) || (cost == bc && sf == bsf && hops > bh)
+                {
+                    continue;
+                }
+            }
+            let u_len = u_len_idx.and_then(|i| len_bits_store.get(i as usize).copied().flatten());
+            let Some(nexts) = adj.get(u_usize) else {
+                continue;
+            };
+            for &edge in nexts {
+                let ncost = cost.saturating_add(edge.walk_sec);
+                let nhops = hops.saturating_add(1);
+                if ncost > MAX_PATHWAY_SEC || nhops > MAX_PATHWAY_HOPS {
+                    continue;
+                }
+                let nsf = sf && edge.step_free;
+                let nlen = combine_pathway_length(u_len, edge.length_m, edge.pathway_mode);
+                if is_retained_boardable(edge.to) {
+                    relax_target(&mut targets, edge.to, ncost, nsf, nlen.filter(|&l| l > 0.0));
+                } else if nhops < MAX_PATHWAY_HOPS && is_pathway_intermediate(edge.to) {
+                    let tidx = edge.to as usize;
+                    let not_visited = gen_stamp.get(tidx).copied() != Some(cur_gen);
+                    let prev_cost = best_cost.get(tidx).copied().unwrap_or(u32::MAX);
+                    let prev_sf = best_sf.get(tidx).copied().unwrap_or(false);
+                    let prev_hops = best_hops.get(tidx).copied().unwrap_or(u8::MAX);
+                    let improve = not_visited
+                        || ncost < prev_cost
+                        || (ncost == prev_cost && nsf && !prev_sf)
+                        || (ncost == prev_cost && nsf == prev_sf && nhops < prev_hops);
+                    if improve {
+                        if let Some(s) = gen_stamp.get_mut(tidx) {
+                            *s = cur_gen;
+                        }
+                        if let Some(c) = best_cost.get_mut(tidx) {
+                            *c = ncost;
+                        }
+                        if let Some(sf_slot) = best_sf.get_mut(tidx) {
+                            *sf_slot = nsf;
+                        }
+                        if let Some(h_slot) = best_hops.get_mut(tidx) {
+                            *h_slot = nhops;
+                        }
+                        let len_idx = u32::try_from(len_bits_store.len()).ok();
+                        if len_idx.is_some() {
+                            len_bits_store.push(nlen);
+                        }
+                        heap.push(Reverse((ncost, !nsf, nhops, edge.to, len_idx)));
+                    }
+                }
+            }
+        }
+
+        let Some((from_raw, _)) = staged_stops.get(src_usize) else {
+            continue;
+        };
+        let mut dst_list: Vec<(u32, PathwayTargetVal)> = targets.drain().collect();
+        dst_list.sort_by_key(|&(dst, _)| dst);
+        for (dst, (walk_sec, step_free, length_m)) in dst_list {
+            let Some((to_raw, _)) = staged_stops.get(dst as usize) else {
+                continue;
+            };
+            contracted.push(ContractedPathway {
+                from_id: from_raw.id.clone(),
+                from_level: from_raw.level,
+                to_id: to_raw.id.clone(),
+                to_level: to_raw.level,
+                walk_sec,
+                step_free,
+                length_m,
+                is_inter_level: from_raw.level != to_raw.level,
+            });
         }
     }
-    Ok((keys, tzs, bad))
+
+    Ok((contracted, bad))
 }
 
 type RawStopTimeRow = (u32, Option<i64>, Option<i64>, u32, bool, bool);
@@ -2411,5 +2921,138 @@ mod tests {
             Err(IngestError::MissingFile { .. })
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn levels_txt_and_pathways_contraction_work_under_rail_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "rtr_gtfs_levels_pathways_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("delfi_test.zip");
+
+        let files = [
+            (
+                "agency.txt",
+                "agency_id,agency_name,agency_timezone\nA,DB,Europe/Berlin\n",
+            ),
+            (
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nD,1,1,1,1,1,1,1,20260101,20261231\n",
+            ),
+            (
+                "levels.txt",
+                "\"level_id\",\"level_index\"\n\"5\",1\n\"6\",2\n\"2\",0\n\"3\",-3\n",
+            ),
+            (
+                "stops.txt",
+                concat!(
+                    "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,level_id,platform_code\n",
+                    "de:08111:6115,Hauptbahnhof,48.78473,9.183172,1,,,\n",
+                    "de:08111:6115:1:1,Hauptbahnhof,48.78473,9.183172,0,de:08111:6115,5,1\n",
+                    "de:08111:6115:1:2,Hauptbahnhof,48.78474,9.183180,0,de:08111:6115,5,2\n",
+                    "de:08111:6115:1:99,Hauptbahnhof,48.78475,9.183190,0,de:08111:6115,5,99\n",
+                    "de:08111:6115:66,Hauptbahnhof,48.78450,9.182800,3,de:08111:6115,2,\n",
+                    "de:08111:6115:65,Hauptbahnhof,48.78410,9.182000,2,de:08111:6115,2,\n",
+                    "de:08111:6118,Hauptbahnhof (tief),48.783386,9.180225,1,,,\n",
+                    "de:08111:6118:1:101,Hauptbahnhof (tief),48.783386,9.180225,0,de:08111:6118,3,101\n",
+                    "de:11000:900003201:3:54,S+U Berlin Hauptbahnhof,52.5251,13.3694,0,,6,15\n",
+                    "DEST,Dest,48.9000,9.2000,0,,2,1\n",
+                ),
+            ),
+            (
+                "routes.txt",
+                "route_id,agency_id,route_short_name,route_type\nR_ICE,A,ICE 1,101\nR_S,A,S 1,109\n",
+            ),
+            (
+                "trips.txt",
+                "route_id,service_id,trip_id\nR_ICE,D,T_ICE\nR_S,D,T_S\n",
+            ),
+            (
+                "stop_times.txt",
+                concat!(
+                    "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n",
+                    "T_ICE,10:00:00,10:00:00,de:08111:6115:1:1,1\n",
+                    "T_ICE,10:15:00,10:15:00,de:11000:900003201:3:54,2\n",
+                    "T_ICE,10:30:00,10:30:00,DEST,3\n",
+                    "T_S,10:20:00,10:20:00,de:08111:6118:1:101,1\n",
+                    "T_S,10:30:00,10:30:00,de:08111:6115:1:2,2\n",
+                    "T_S,10:45:00,10:45:00,DEST,3\n",
+                ),
+            ),
+            (
+                "pathways.txt",
+                concat!(
+                    "pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,traversal_time,length,stair_count\n",
+                    // 1 -> 66 (GenericNode) -> 65 (Entrance) -> 101 (Tief), with stairs on 65->101
+                    "P1,de:08111:6115:1:1,de:08111:6115:66,1,1,80,100.0,0\n",
+                    "P2,de:08111:6115:66,de:08111:6115:65,1,1,100,150.0,0\n",
+                    // Parallel mode=2 (stairs, 60s) vs mode=4 (escalator, 60s) -> escalator wins tie
+                    "P3a,de:08111:6115:65,de:08111:6118:1:101,2,1,60,40.0,20\n",
+                    "P3b,de:08111:6115:65,de:08111:6118:1:101,4,1,60,40.0,0\n",
+                    // Length-only fallback (traversal_time=0, length=55.0 -> ceil(55 / 1.1) = 50s)
+                    "P4,de:08111:6115:1:1,de:08111:6115:1:2,2,0,0,55.0,15\n",
+                ),
+            ),
+        ];
+        write_zip(&zip_path, &files);
+
+        let date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let mut opts = IngestOptions::for_date(date).with_rail_only(true);
+        opts.allow_single_feed_override = true;
+        let (tt, report) = ingest_gtfs_pair_from_dir(&dir, &opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(report.bad_level_rows, 0);
+        assert_eq!(report.bad_pathway_rows, 0);
+
+        let s1 = tt.stop_idx_str("de:08111:6115:1:1").unwrap();
+        let s2 = tt.stop_idx_str("de:08111:6115:1:2").unwrap();
+        let s101 = tt.stop_idx_str("de:08111:6118:1:101").unwrap();
+        let s_ber_oben = tt.stop_idx_str("de:11000:900003201:3:54").unwrap();
+        // level_index=1 with name "Hauptbahnhof" -> Surface; level_index=2 -> Oben; level_index=-3 -> Tief.
+        assert_eq!(tt.stop(s1).unwrap().level, LevelTag::Surface);
+        assert_eq!(tt.stop(s_ber_oben).unwrap().level, LevelTag::Oben);
+        assert_eq!(tt.stop(s101).unwrap().level, LevelTag::Tief);
+        // Entrance & GenericNode stops were pruned by rail_only after contraction.
+        assert!(tt.stop_idx_str("de:08111:6115:66").is_none());
+        assert!(tt.stop_idx_str("de:08111:6115:65").is_none());
+        // Unreferenced platform 1:99 was pruned by rail_only.
+        assert!(tt.stop_idx_str("de:08111:6115:1:99").is_none());
+
+        // Same-level pathway fallback from length=55.0m (55/1.1 = 50s), mode=2 (step_free=false).
+        let same_lvl = tt
+            .pathway_prior(s1, s2)
+            .expect("missing same-level pathway prior");
+        assert_eq!(same_lvl.walk_sec, 50);
+        assert!(!same_lvl.step_free);
+        assert_eq!(same_lvl.pathway_length_m, Some(55.0));
+        let fp_12 = tt
+            .footpaths_from(s1)
+            .iter()
+            .find(|f| f.to == s2)
+            .expect("missing s1->s2 footpath");
+        assert_eq!(fp_12.walk_sec, 50);
+
+        // Contracted inter-level edge s1 <-> s101 preserves 240s, step_free=true, and 290m length.
+        let edge = tt
+            .inter_level_from(s1)
+            .iter()
+            .find(|e| e.to == s101)
+            .expect("missing contracted surface->tief inter-level edge");
+        assert_eq!(edge.walk_sec, 240);
+        assert!(edge.step_free);
+        assert_eq!(tt.pathway_length_m(s1, s101), Some(290.0));
+        assert_eq!(tt.pathway_length_m(s101, s1), Some(290.0));
+
+        let fp = tt
+            .footpaths_from(s1)
+            .iter()
+            .find(|f| f.to == s101)
+            .expect("missing contracted footpath");
+        assert_eq!(fp.walk_sec, 240);
+        assert!(fp.step_free);
     }
 }

@@ -355,6 +355,34 @@ impl StopEventRt {
     }
 }
 
+/// Kind of realtime coupling / replacement relationship reported by live boards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtCouplingKind {
+    TravelsWith,
+    ContinuationFor,
+    ReplacementFor,
+    ReplacedBy,
+}
+
+/// Realtime coupling or replacement hint attached to a trip stop position.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RtCouplingHint {
+    pub kind: RtCouplingKind,
+    pub at_pos: u32,
+    pub partner_category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_dest_eva: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separation_eva: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_partner_trip: Option<TripIdx>,
+}
+
 /// Realtime status for one trip in the timetable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TripRt {
@@ -370,6 +398,16 @@ pub struct TripRt {
     pub update_ts: Option<EpochSec>,
     /// Live track overrides keyed by stop position (`pos`).
     pub track_overrides: Vec<(u32, String)>,
+    /// Live quay IFOPT IDs keyed by stop position (`pos`), kept strictly
+    /// separate from `track_overrides` so UI `Gl.` labels never leak raw IFOPTs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platform_ifopt_overrides: Vec<(u32, String)>,
+    /// Live coupling/replacement hints (`travelsWith`, `continuationFor`, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coupling_hints: Vec<RtCouplingHint>,
+    /// Whether live vehicle sequence / coach consist is available upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vehicle_sequence_available: Option<bool>,
 }
 
 impl Default for TripRt {
@@ -385,6 +423,9 @@ impl TripRt {
         stop_events: Vec::new(),
         update_ts: None,
         track_overrides: Vec::new(),
+        platform_ifopt_overrides: Vec::new(),
+        coupling_hints: Vec::new(),
+        vehicle_sequence_available: None,
     };
 
     /// Looks up the stop event at `pos`, synthesizing from trip-level state
@@ -853,6 +894,16 @@ impl RtOverlay {
             .find(|(p, _)| *p == pos)
             .map(|(_, s)| s.as_str())
     }
+
+    /// Looks up a trip's live quay IFOPT override at stop position `pos`.
+    pub fn live_platform_ifopt_at(&self, trip: TripIdx, pos: u32) -> Option<&str> {
+        self.trips
+            .get(&trip)?
+            .platform_ifopt_overrides
+            .iter()
+            .find(|(p, _)| *p == pos)
+            .map(|(_, s)| s.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1129,6 +1180,69 @@ fn merge_added_trips(
     (out, by_sig)
 }
 
+fn hint_key(h: &RtCouplingHint) -> (RtCouplingKind, u32, &str, Option<&str>, Option<&str>) {
+    (
+        h.kind,
+        h.at_pos,
+        h.partner_category.as_str(),
+        h.partner_number.as_deref(),
+        h.partner_line.as_deref(),
+    )
+}
+
+fn merge_coupling_hints(
+    base: &[RtCouplingHint],
+    base_update_ts: Option<EpochSec>,
+    primary: &[RtCouplingHint],
+    primary_update_ts: Option<EpochSec>,
+) -> Vec<RtCouplingHint> {
+    if base.is_empty() && primary.is_empty() {
+        return Vec::new();
+    }
+    let primary_stale = is_primary_stale(base_update_ts, primary_update_ts);
+    let mut out: Vec<RtCouplingHint> = Vec::with_capacity(base.len() + primary.len());
+    let merge_fields = |dst: &mut RtCouplingHint, fallback: &RtCouplingHint| {
+        if dst.partner_dest_eva.is_none() {
+            dst.partner_dest_eva = fallback.partner_dest_eva.clone();
+        }
+        if dst.separation_eva.is_none() {
+            dst.separation_eva = fallback.separation_eva.clone();
+        }
+        if dst.matched_partner_trip.is_none() {
+            dst.matched_partner_trip = fallback.matched_partner_trip;
+        }
+    };
+    let (first, second) = if primary_stale {
+        (base, primary)
+    } else {
+        (primary, base)
+    };
+    for hint in first.iter().chain(second.iter()) {
+        if let Some(existing) = out.iter_mut().find(|e| hint_key(e) == hint_key(hint)) {
+            merge_fields(existing, hint);
+        } else {
+            out.push(hint.clone());
+        }
+    }
+    out.sort_by(|a, b| {
+        (
+            a.at_pos,
+            a.kind,
+            a.partner_category.as_str(),
+            a.partner_number.as_deref(),
+            a.partner_line.as_deref(),
+        )
+            .cmp(&(
+                b.at_pos,
+                b.kind,
+                b.partner_category.as_str(),
+                b.partner_number.as_deref(),
+                b.partner_line.as_deref(),
+            ))
+    });
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_trip_rt(
     sched_stops: &[StopTime],
@@ -1148,6 +1262,29 @@ fn merge_trip_rt(
         primary_rt.update_ts,
         primary_provs,
     );
+    let platform_ifopt_overrides = merge_track_overrides(
+        &base_rt.platform_ifopt_overrides,
+        base_rt.update_ts,
+        base_provs,
+        &primary_rt.platform_ifopt_overrides,
+        primary_rt.update_ts,
+        primary_provs,
+    );
+    let coupling_hints = merge_coupling_hints(
+        &base_rt.coupling_hints,
+        base_rt.update_ts,
+        &primary_rt.coupling_hints,
+        primary_rt.update_ts,
+    );
+    let vehicle_sequence_available = if is_primary_stale(base_rt.update_ts, primary_rt.update_ts) {
+        base_rt
+            .vehicle_sequence_available
+            .or(primary_rt.vehicle_sequence_available)
+    } else {
+        primary_rt
+            .vehicle_sequence_available
+            .or(base_rt.vehicle_sequence_available)
+    };
     let update_ts = match (base_rt.update_ts, primary_rt.update_ts) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
@@ -1179,6 +1316,9 @@ fn merge_trip_rt(
                 stop_events: Vec::new(),
                 update_ts,
                 track_overrides,
+                platform_ifopt_overrides,
+                coupling_hints,
+                vehicle_sequence_available,
             },
             None,
         );
@@ -1315,6 +1455,9 @@ fn merge_trip_rt(
         stop_events: merged_events,
         update_ts,
         track_overrides,
+        platform_ifopt_overrides,
+        coupling_hints,
+        vehicle_sequence_available,
     };
     (trip, any_prov.then_some(merged_provs))
 }
@@ -1543,6 +1686,7 @@ mod tests {
                 ],
                 track_overrides: Vec::new(),
                 update_ts: None,
+                ..TripRt::NO_DATA
             },
         );
         // Normal event with explicit delays uses its own values.
@@ -1579,6 +1723,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(120), Some(180))],
                 track_overrides: Vec::new(),
                 update_ts: None,
+                ..TripRt::NO_DATA
             },
         );
         assert_eq!(ov.arr_delay_sec(cancelled, 0), None);
@@ -1594,6 +1739,7 @@ mod tests {
                 stop_events: Vec::new(),
                 track_overrides: Vec::new(),
                 update_ts: None,
+                ..TripRt::NO_DATA
             },
         );
         assert_eq!(ov.arr_delay_sec(trip_only, 0), Some(240));
@@ -1635,6 +1781,7 @@ mod tests {
                 ],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         // Second non-cancelled trip with 1 skipped stop.
@@ -1646,6 +1793,7 @@ mod tests {
                 stop_events: vec![skipped, StopEventRt::NO_DATA],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         // Non-cancelled trip without skipped stops (only stop-level Cancelled / NoData).
@@ -1657,6 +1805,7 @@ mod tests {
                 stop_events: vec![stop_cancelled, StopEventRt::NO_DATA],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         // Trip-level Cancelled trip carrying Skipped stop events must NOT be double-counted.
@@ -1668,6 +1817,7 @@ mod tests {
                 stop_events: vec![skipped, skipped],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
 
@@ -1691,6 +1841,7 @@ mod tests {
             stop_events: Vec::new(),
             update_ts: None,
             track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
         };
         // In-bounds mutation updates bitset.
         ov.set_trip(TripIdx(5), rt.clone());
@@ -1846,6 +1997,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: vec![(1, "4".to_string()), (2, "9".to_string())],
+                ..TripRt::NO_DATA
             },
         );
 
@@ -1870,6 +2022,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1060)),
                 track_overrides: vec![(2, "7".to_string()), (3, "12".to_string())],
+                ..TripRt::NO_DATA
             },
         );
 
@@ -1948,6 +2101,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut fresher_primary = RtOverlay::empty();
@@ -1964,6 +2118,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1200)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let reinstated = merge_rt_overlays(&tt, &base, &fresher_primary, 2);
@@ -1981,6 +2136,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(900)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let still_cancelled = merge_rt_overlays(&tt, &base, &stale_primary, 3);
@@ -2002,6 +2158,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(950)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         for pos in 0..4 {
@@ -2029,6 +2186,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut nodata_primary = RtOverlay::empty();
@@ -2040,6 +2198,7 @@ mod tests {
                 stop_events: vec![StopEventRt::NO_DATA; 4],
                 update_ts: Some(EpochSec::new(2000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let kept = merge_rt_overlays(&tt, &base_delayed, &nodata_primary, 5);
@@ -2158,6 +2317,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
 
@@ -2178,6 +2338,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1100)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
 
@@ -2209,6 +2370,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(900)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let kept = merge_rt_overlays(&tt, &base, &stale_primary, 3);
@@ -2230,6 +2392,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(2000)),
                 track_overrides: vec![(1, "4".to_string()), (2, "9".to_string())],
+                ..TripRt::NO_DATA
             },
         );
         // Primary is older overall (1500 < 2000), except stop 2 has fresher obs_ts (2500).
@@ -2246,6 +2409,7 @@ mod tests {
                     (2, "7".to_string()),
                     (3, "12".to_string()),
                 ],
+                ..TripRt::NO_DATA
             },
         );
         primary.set_stop_provenance(
@@ -2273,6 +2437,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: None,
                 track_overrides: vec![(1, "UNTS".to_string())],
+                ..TripRt::NO_DATA
             },
         );
         let kept = merge_rt_overlays(&tt, &base, &unts_primary, 5);
@@ -2298,6 +2463,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut primary = RtOverlay::empty();
@@ -2314,6 +2480,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1100)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let merged = merge_rt_overlays(&tt, &base_short, &primary, 2);
@@ -2335,6 +2502,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut primary_one = RtOverlay::empty();
@@ -2351,6 +2519,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1100)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let merged_sched = merge_rt_overlays(&tt, &base_sched, &primary_one, 3);
@@ -2388,6 +2557,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(2000)),
                 track_overrides: vec![(1, "5".to_string()), (2, "17".to_string())],
+                ..TripRt::NO_DATA
             },
         );
 
@@ -2431,6 +2601,7 @@ mod tests {
                     (1, "5".to_string()),
                     (2, "5".to_string()),
                 ],
+                ..TripRt::NO_DATA
             },
         );
 
@@ -2472,6 +2643,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut primary_split = RtOverlay::empty();
@@ -2488,6 +2660,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1100)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let merged_split = merge_rt_overlays(&tt, &base_split, &primary_split, 1);
@@ -2510,6 +2683,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut primary_bogus_arr = RtOverlay::empty();
@@ -2526,6 +2700,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1100)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let merged_repaired = merge_rt_overlays(&tt, &base_clean, &primary_bogus_arr, 2);
@@ -2548,6 +2723,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut primary_touch = RtOverlay::empty();
@@ -2559,6 +2735,7 @@ mod tests {
                 stop_events: vec![StopEventRt::NO_DATA; 4],
                 update_ts: Some(EpochSec::new(1100)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let merged_no_next = merge_rt_overlays(&tt, &base_no_next, &primary_touch, 3);
@@ -2587,6 +2764,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let merged_restart = merge_rt_overlays(&tt, &base_restart, &primary_touch, 4);
@@ -2713,6 +2891,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut primary_nj = RtOverlay::empty();
@@ -2729,6 +2908,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1100)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let merged_nj = merge_rt_overlays(&tt, &base_nj, &primary_nj, 1);
@@ -3048,6 +3228,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let empty_primary = RtOverlay::empty();
@@ -3073,9 +3254,177 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let merged_mod = merge_rt_overlays(&tt, &base_mod, &empty_primary, 3);
         assert_eq!(merged_mod.dep_delay_sec(tidx, 3), Some(-600));
+    }
+
+    #[test]
+    fn merge_overlays_propagates_ifopt_coupling_hints_vehicle_seq_and_blocks_gated_from_open() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        let mut base = RtOverlay::empty();
+        base.snapshot_ts = Some(EpochSec::new(1000));
+        base.feed_meta.push(make_feed_meta(
+            "gtfs_de",
+            "sha_base",
+            Some("cc_by_sa_4"),
+            1000,
+        ));
+        base.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(60),
+                state: RealtimeState::Delayed(60),
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: vec![(1, "8".to_string())],
+                platform_ifopt_overrides: vec![
+                    (0, "de:06412:10:15:1".to_string()),
+                    (1, "de:06412:10:15:2".to_string()),
+                ],
+                coupling_hints: vec![RtCouplingHint {
+                    kind: RtCouplingKind::TravelsWith,
+                    at_pos: 1,
+                    partner_category: "RE".to_string(),
+                    partner_number: Some("4682".to_string()),
+                    partner_line: Some("RE60".to_string()),
+                    partner_dest_eva: Some("8000244".to_string()),
+                    separation_eva: None,
+                    matched_partner_trip: None,
+                }],
+                vehicle_sequence_available: Some(false),
+            },
+        );
+
+        let mut primary = RtOverlay::empty();
+        primary.snapshot_ts = Some(EpochSec::new(1100));
+        primary.feed_meta.push(make_feed_meta(
+            "openboards",
+            "sha_ob",
+            Some("commercial_gated"),
+            1100,
+        ));
+        primary.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(120),
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(Some(120), Some(120)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1100)),
+                track_overrides: vec![(1, "9".to_string())],
+                platform_ifopt_overrides: vec![
+                    (1, "de:06412:10:15:9".to_string()),
+                    (2, "de:08222:2417:1:2".to_string()),
+                ],
+                coupling_hints: vec![
+                    RtCouplingHint {
+                        kind: RtCouplingKind::TravelsWith,
+                        at_pos: 1,
+                        partner_category: "RE".to_string(),
+                        partner_number: Some("4682".to_string()),
+                        partner_line: Some("RE60".to_string()),
+                        partner_dest_eva: None,
+                        separation_eva: Some("8000124".to_string()),
+                        matched_partner_trip: None,
+                    },
+                    RtCouplingHint {
+                        kind: RtCouplingKind::ReplacedBy,
+                        at_pos: 2,
+                        partner_category: "ICE".to_string(),
+                        partner_number: Some("2804".to_string()),
+                        partner_line: None,
+                        partner_dest_eva: None,
+                        separation_eva: None,
+                        matched_partner_trip: None,
+                    },
+                ],
+                vehicle_sequence_available: Some(true),
+            },
+        );
+        primary.set_stop_provenance(
+            tidx,
+            1,
+            StopProvenance {
+                obs_ts: Some(EpochSec::new(1100)),
+                source_id: Some(FeedId::new("openboards").unwrap()),
+                license_tag: Some(COMMERCIAL_GATED_TAG.to_string()),
+            },
+        );
+
+        let merged = merge_rt_overlays(&tt, &base, &primary, 3);
+        // Primary wins pos 1, base kept at pos 0, primary added at pos 2.
+        assert_eq!(
+            merged.live_platform_ifopt_at(tidx, 0),
+            Some("de:06412:10:15:1")
+        );
+        assert_eq!(
+            merged.live_platform_ifopt_at(tidx, 1),
+            Some("de:06412:10:15:9")
+        );
+        assert_eq!(
+            merged.live_platform_ifopt_at(tidx, 2),
+            Some("de:08222:2417:1:2")
+        );
+        let merged_trip = merged.trip_rt(tidx).unwrap();
+        assert_eq!(merged_trip.vehicle_sequence_available, Some(true));
+        assert_eq!(merged_trip.coupling_hints.len(), 2);
+        // Deduped TravelsWith merged partner_dest_eva from base + separation_eva from primary.
+        let tw = &merged_trip.coupling_hints[0];
+        assert_eq!(tw.kind, RtCouplingKind::TravelsWith);
+        assert_eq!(tw.partner_dest_eva.as_deref(), Some("8000244"));
+        assert_eq!(tw.separation_eva.as_deref(), Some("8000124"));
+        assert_eq!(
+            merged_trip.coupling_hints[1].kind,
+            RtCouplingKind::ReplacedBy
+        );
+        assert_eq!(
+            merged
+                .stop_provenance_at(tidx, 1)
+                .and_then(|p| p.license_tag.as_deref()),
+            Some(COMMERCIAL_GATED_TAG)
+        );
+        // merge_open_rt_overlays strictly rejects commercial_gated overlay.
+        assert!(merge_open_rt_overlays(&tt, &base, &primary, 4).is_err());
+
+        // Open-only merge succeeds cleanly with open hints.
+        let mut siri = RtOverlay::empty();
+        siri.snapshot_ts = Some(EpochSec::new(1150));
+        siri.feed_meta.push(make_feed_meta(
+            "siri_has_a_name",
+            "sha_siri",
+            Some("cc_by_4"),
+            1150,
+        ));
+        siri.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(90),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(90), Some(90)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1150)),
+                platform_ifopt_overrides: vec![(0, "de:06412:10:15:4".to_string())],
+                ..TripRt::NO_DATA
+            },
+        );
+        let open_merged = merge_open_rt_overlays(&tt, &base, &siri, 5).unwrap();
+        assert!(!open_merged.contains_commercial_gated());
+        assert_eq!(
+            open_merged.live_platform_ifopt_at(tidx, 0),
+            Some("de:06412:10:15:4")
+        );
     }
 }

@@ -530,6 +530,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(600), Some(600))],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         // Active trip whose only positive delay is on a Skipped stop must NOT count.
@@ -547,6 +548,7 @@ mod tests {
                 }],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut hc = HealthCounters::with_defaults();

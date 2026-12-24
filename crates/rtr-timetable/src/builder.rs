@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::idx::{BlockIdx, ClusterIdx, FeedIdx, LineIdx, RouteIdx, StopIdx, TripIdx, TzIdx};
 use crate::model::{
     Block, Cluster, Coupling, CouplingKind, FeedInfo, Footpath, FootpathKind, InterLevelEdge, Line,
-    LocationKind, Route, Stop, StopTime, TransferPolicy, Trip,
+    LocationKind, PathwayPrior, Route, Stop, StopTime, TransferPolicy, Trip,
 };
 use crate::timetable::{BuildReport, RouteStop, Timetable};
 
@@ -111,6 +111,16 @@ pub struct RawTransfer {
     pub min_transfer_sec: u32,
 }
 
+/// Raw contracted GTFS `pathways.txt` prior fed into [`TimetableBuilder`].
+#[derive(Debug, Clone, Copy)]
+pub struct RawPathwayPrior {
+    pub from: u32,
+    pub to: u32,
+    pub walk_sec: u32,
+    pub step_free: bool,
+    pub pathway_length_m: Option<f32>,
+}
+
 /// Raw wing-train split/join coupling fed into [`TimetableBuilder`].
 #[derive(Debug, Clone)]
 pub struct RawCoupling {
@@ -135,6 +145,7 @@ pub struct TimetableBuilder {
     trips: Vec<RawTrip>,
     inter_level: Vec<RawInterLevelEdge>,
     transfers: Vec<RawTransfer>,
+    pathway_priors: Vec<RawPathwayPrior>,
     couplings: Vec<RawCoupling>,
     cluster_override_anchors: HashMap<StopId, u32>,
     report: BuildReport,
@@ -154,6 +165,7 @@ impl TimetableBuilder {
             trips: Vec::new(),
             inter_level: Vec::new(),
             transfers: Vec::new(),
+            pathway_priors: Vec::new(),
             couplings: Vec::new(),
             cluster_override_anchors: HashMap::new(),
             report: BuildReport::default(),
@@ -222,6 +234,10 @@ impl TimetableBuilder {
 
     pub fn add_transfer(&mut self, transfer: RawTransfer) {
         self.transfers.push(transfer);
+    }
+
+    pub fn add_pathway_prior(&mut self, prior: RawPathwayPrior) {
+        self.pathway_priors.push(prior);
     }
 
     pub fn add_coupling(&mut self, coupling: RawCoupling) {
@@ -640,6 +656,42 @@ impl TimetableBuilder {
         self.report.footpaths_base = base_count;
         self.report.footpaths_closed = closed_count;
 
+        // 8b. Normalize and deduplicate contracted pathway priors (sorted by (from, to)).
+        let mut pathway_priors: Vec<PathwayPrior> = self
+            .pathway_priors
+            .into_iter()
+            .filter_map(|p| {
+                if (p.from as usize) >= n_stops || (p.to as usize) >= n_stops || p.from == p.to {
+                    return None;
+                }
+                let length_m = p.pathway_length_m.filter(|l| l.is_finite() && *l > 0.0);
+                Some(PathwayPrior {
+                    from: StopIdx(p.from),
+                    to: StopIdx(p.to),
+                    walk_sec: p.walk_sec,
+                    step_free: p.step_free,
+                    pathway_length_m: length_m,
+                })
+            })
+            .collect();
+        pathway_priors.sort_by(|a, b| {
+            (
+                a.from,
+                a.to,
+                a.walk_sec,
+                !a.step_free,
+                a.pathway_length_m.is_none(),
+            )
+                .cmp(&(
+                    b.from,
+                    b.to,
+                    b.walk_sec,
+                    !b.step_free,
+                    b.pathway_length_m.is_none(),
+                ))
+        });
+        pathway_priors.dedup_by(|a, b| a.from == b.from && a.to == b.to);
+
         // 9. Resolve split/join couplings.
         let couplings: Vec<Coupling> = self
             .couplings
@@ -684,6 +736,7 @@ impl TimetableBuilder {
             fp_offsets,
             footpaths,
             inter_level,
+            pathway_priors,
             blocks,
             stay_seated_next,
             stay_seated_prev,

@@ -9,10 +9,11 @@ use crate::error::{Result, RtrError};
 pub const COMMERCIAL_GATED_TAG: &str = "commercial_gated";
 
 /// Open-license lattice ordered strictly by Share-Alike obligation:
-/// `CcBySa4 (3) > Odbl1 (2) > CcBy4 (1)`.
+/// `CcBySa4 (3) > Odbl1 (2) > CcBy4 (1) > Cc0 (0)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum OpenLicense {
+    Cc0 = 0,
     CcBy4 = 1,
     Odbl1 = 2,
     CcBySa4 = 3,
@@ -23,6 +24,7 @@ impl OpenLicense {
     pub fn from_tag(tag: &str) -> Result<Self> {
         let norm = tag.trim().to_ascii_lowercase();
         match norm.as_str() {
+            "cc0" => Ok(Self::Cc0),
             "cc_by_4" => Ok(Self::CcBy4),
             "odbl_1" => Ok(Self::Odbl1),
             "cc_by_sa_4" => Ok(Self::CcBySa4),
@@ -33,13 +35,14 @@ impl OpenLicense {
             }),
             _ => Err(RtrError::InvalidLicense {
                 tag: tag.to_string(),
-                reason: "expected one of: cc_by_4, odbl_1, cc_by_sa_4".to_string(),
+                reason: "expected one of: cc0, cc_by_4, odbl_1, cc_by_sa_4".to_string(),
             }),
         }
     }
 
     pub const fn as_tag(self) -> &'static str {
         match self {
+            Self::Cc0 => "cc0",
             Self::CcBy4 => "cc_by_4",
             Self::Odbl1 => "odbl_1",
             Self::CcBySa4 => "cc_by_sa_4",
@@ -157,6 +160,27 @@ mod tests {
 
     #[test]
     fn open_license_lattice_promotes_share_alike() {
+        assert!(OpenLicense::Cc0 < OpenLicense::CcBy4);
+        assert!(OpenLicense::CcBy4 < OpenLicense::Odbl1);
+        assert!(OpenLicense::Odbl1 < OpenLicense::CcBySa4);
+
+        assert_eq!(OpenLicense::Cc0.merge(OpenLicense::Cc0), OpenLicense::Cc0);
+        assert_eq!(
+            OpenLicense::Cc0.merge(OpenLicense::CcBy4),
+            OpenLicense::CcBy4
+        );
+        assert_eq!(
+            OpenLicense::CcBy4.merge(OpenLicense::Cc0),
+            OpenLicense::CcBy4
+        );
+        assert_eq!(
+            OpenLicense::Cc0.merge(OpenLicense::Odbl1),
+            OpenLicense::Odbl1
+        );
+        assert_eq!(
+            OpenLicense::Cc0.merge(OpenLicense::CcBySa4),
+            OpenLicense::CcBySa4
+        );
         assert_eq!(
             OpenLicense::CcBy4.merge(OpenLicense::CcBy4),
             OpenLicense::CcBy4
@@ -177,9 +201,30 @@ mod tests {
             OpenLicense::CcBySa4.merge(OpenLicense::CcBy4),
             OpenLicense::CcBySa4
         );
+        assert!(!OpenLicense::Cc0.requires_share_alike());
         assert!(!OpenLicense::CcBy4.requires_share_alike());
         assert!(OpenLicense::Odbl1.requires_share_alike());
         assert!(OpenLicense::CcBySa4.requires_share_alike());
+    }
+
+    #[test]
+    fn open_license_cc0_tags_and_serialization() {
+        assert_eq!(OpenLicense::from_tag("cc0").unwrap(), OpenLicense::Cc0);
+        assert_eq!(OpenLicense::from_tag("CC0").unwrap(), OpenLicense::Cc0);
+        assert_eq!(OpenLicense::from_tag(" cc0 ").unwrap(), OpenLicense::Cc0);
+        assert_eq!(OpenLicense::Cc0.as_tag(), "cc0");
+        assert_eq!(OpenLicense::Cc0.to_string(), "cc0");
+
+        let json = serde_json::to_string(&OpenLicense::Cc0).unwrap();
+        assert_eq!(json, "\"Cc0\"");
+        let parsed: OpenLicense = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, OpenLicense::Cc0);
+
+        let payload = OpenPayload::from_tag("cc0", 7u32).unwrap();
+        assert_eq!(payload.license(), OpenLicense::Cc0);
+        let promoted = payload.merge(OpenPayload::new(OpenLicense::CcBy4, 3u32), |a, b| a + b);
+        assert_eq!(promoted.license(), OpenLicense::CcBy4);
+        assert_eq!(*promoted.inner(), 10);
     }
 
     #[test]

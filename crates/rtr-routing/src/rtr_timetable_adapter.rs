@@ -10,12 +10,14 @@ use rtr_core::{
     RealtimeState, StopId,
 };
 use rtr_timetable::idx::{RouteIdx, StopIdx, TripIdx};
+use rtr_timetable::rt_overlay::RtCouplingHint;
 use rtr_timetable::{AddedTrip, CouplingKind, RtOverlay, Timetable};
 
-use crate::hub_transfers::{CompiledHubTransfers, UserHubWalks};
+use crate::boarding::PlatformLayoutIndex;
+use crate::hub_transfers::{CompiledHubTransfers, ServiceDate, UserHubWalks};
 use crate::timetable_view::{
-    ClusterAccess, TimetableView, TripStopTimes, ViewFootpath, ViewStopRt, ViewStopTime,
-    ViewTripMeta,
+    ClusterAccess, TimetableView, TripStopTimes, ViewCoupling, ViewCouplingKind, ViewFootpath,
+    ViewStopRt, ViewStopTime, ViewTripMeta,
 };
 
 /// Precomputed coupling maps derived solely from an immutable [`Timetable`].
@@ -171,6 +173,7 @@ pub struct TimetableRtView<'a> {
     route_max_neg_delay: Option<&'a [i32]>,
     hub_transfers: Option<&'a CompiledHubTransfers>,
     user_walks: Option<&'a UserHubWalks>,
+    platform_layouts: Option<&'a PlatformLayoutIndex>,
     trip_juids: Option<&'a [Option<JourneyUidV2>]>,
     min_policy_transfer_sec: u32,
 }
@@ -189,6 +192,7 @@ impl<'a> TimetableRtView<'a> {
             route_max_neg_delay: None,
             hub_transfers: None,
             user_walks: None,
+            platform_layouts: None,
             trip_juids: None,
             min_policy_transfer_sec,
         }
@@ -213,6 +217,7 @@ impl<'a> TimetableRtView<'a> {
             route_max_neg_delay: Some(route_max_neg_delay),
             hub_transfers: None,
             user_walks: None,
+            platform_layouts: None,
             trip_juids: None,
             min_policy_transfer_sec,
         }
@@ -273,6 +278,16 @@ impl<'a> TimetableRtView<'a> {
         self
     }
 
+    /// Attaches compiled 1D platform/island layouts so RAPTOR can populate
+    /// `transfer_is_same_island` directly from `PlatformLayoutIndex`.
+    pub fn with_platform_layouts(
+        mut self,
+        platform_layouts: Option<&'a PlatformLayoutIndex>,
+    ) -> Self {
+        self.platform_layouts = platform_layouts;
+        self
+    }
+
     #[inline]
     fn user_walk_sec(&self, from_stop: u32, to_stop: u32) -> Option<u32> {
         self.user_walks?
@@ -286,6 +301,7 @@ impl<'a> TimetableRtView<'a> {
             rtr_timetable::FootpathKind::SameCluster
                 | rtr_timetable::FootpathKind::InterLevel
                 | rtr_timetable::FootpathKind::GtfsTransfer
+                | rtr_timetable::FootpathKind::Closure
         )
     }
 
@@ -909,6 +925,152 @@ impl<'a> TimetableView for TimetableRtView<'a> {
         self.rt
             .live_track_at(TripIdx(trip), pos as u32)
             .map(str::to_string)
+    }
+
+    fn stop_global_ref(&self, stop: u32) -> Option<&str> {
+        self.timetable
+            .stop(StopIdx(stop))
+            .and_then(|s| s.global_ref.as_deref())
+    }
+
+    fn stop_platform_code(&self, stop: u32) -> Option<&str> {
+        self.timetable
+            .stop(StopIdx(stop))
+            .and_then(|s| s.platform_code.as_deref())
+    }
+
+    fn stop_coords(&self, stop: u32) -> Option<(f64, f64)> {
+        self.timetable.stop(StopIdx(stop)).map(|s| (s.lat, s.lon))
+    }
+
+    fn pathway_length_m(&self, from_stop: u32, to_stop: u32) -> Option<f32> {
+        self.timetable
+            .pathway_length_m(StopIdx(from_stop), StopIdx(to_stop))
+    }
+
+    fn platform_ifopt_at(&self, trip: u32, pos: usize) -> Option<String> {
+        if trip >= self.timetable.n_trips() as u32 {
+            return None;
+        }
+        self.rt
+            .live_platform_ifopt_at(TripIdx(trip), pos as u32)
+            .map(str::to_string)
+    }
+
+    fn trip_service_date(&self, trip: u32) -> Option<ServiceDate> {
+        let base_t = self.timetable.n_trips() as u32;
+        if trip < base_t {
+            self.timetable
+                .trip(TripIdx(trip))
+                .and_then(|t| ServiceDate::from_display(&t.service_date))
+        } else {
+            let idx = (trip - base_t) as usize;
+            self.extra_trip(idx)
+                .and_then(|a| ServiceDate::from_display(&a.signature.service_date))
+        }
+    }
+
+    fn trip_headsign(&self, trip: u32) -> Option<&str> {
+        if trip >= self.timetable.n_trips() as u32 {
+            return None;
+        }
+        self.timetable
+            .trip(TripIdx(trip))
+            .map(|t| t.headsign.as_str())
+    }
+
+    fn trip_direction_id(&self, trip: u32) -> Option<u8> {
+        if trip >= self.timetable.n_trips() as u32 {
+            return None;
+        }
+        self.timetable
+            .trip(TripIdx(trip))
+            .and_then(|t| t.direction_id)
+    }
+
+    fn trip_couplings(&self, trip: u32) -> Vec<ViewCoupling> {
+        if trip >= self.timetable.n_trips() as u32 {
+            return Vec::new();
+        }
+        self.timetable
+            .couplings_of(TripIdx(trip))
+            .filter_map(|c| {
+                let kind = match c.kind {
+                    CouplingKind::Split => ViewCouplingKind::Split,
+                    CouplingKind::Join => ViewCouplingKind::Join,
+                };
+                let peer_trip = if c.a.0 == trip {
+                    c.b.0
+                } else if c.b.0 == trip {
+                    c.a.0
+                } else {
+                    return None;
+                };
+                Some(ViewCoupling {
+                    kind,
+                    at_stop: c.at_stop.0,
+                    peer_trip,
+                })
+            })
+            .collect()
+    }
+
+    fn trip_rt_coupling_hints(&self, trip: u32) -> Vec<RtCouplingHint> {
+        if trip >= self.timetable.n_trips() as u32 {
+            return Vec::new();
+        }
+        self.rt
+            .trip_rt(TripIdx(trip))
+            .map(|tr| tr.coupling_hints.clone())
+            .unwrap_or_default()
+    }
+
+    fn trip_vehicle_sequence_available(&self, trip: u32) -> Option<bool> {
+        if trip >= self.timetable.n_trips() as u32 {
+            return None;
+        }
+        self.rt
+            .trip_rt(TripIdx(trip))
+            .and_then(|tr| tr.vehicle_sequence_available)
+    }
+
+    fn cluster_name(&self, stop: u32) -> Option<&str> {
+        self.timetable
+            .cluster_of(StopIdx(stop))
+            .and_then(|c| self.timetable.cluster(c))
+            .map(|cl| cl.name.as_str())
+    }
+
+    fn same_island_for_tracks(
+        &self,
+        stop_a: u32,
+        track_a: Option<&str>,
+        stop_b: u32,
+        track_b: Option<&str>,
+    ) -> bool {
+        let date = self
+            .timetable
+            .service_dates()
+            .first()
+            .and_then(ServiceDate::from_display);
+        if let Some(pl) = self.platform_layouts {
+            return pl.is_same_island(self, stop_a, track_a, stop_b, track_b, date);
+        }
+        if stop_a == stop_b || self.stop_level(stop_a) != self.stop_level(stop_b) {
+            return false;
+        }
+        let raw_a = track_a.or_else(|| self.stop_platform_code(stop_a));
+        let raw_b = track_b.or_else(|| self.stop_platform_code(stop_b));
+        if let (Some(ca), Some(cb)) = (self.cluster_of_stop(stop_a), self.cluster_of_stop(stop_b))
+            && ca == cb
+            && let (Some(ra), Some(rb)) = (raw_a, raw_b)
+            && let (Some((ia, ta)), Some((ib, tb))) = (ra.split_once(':'), rb.split_once(':'))
+            && !ta.contains(':')
+            && !tb.contains(':')
+        {
+            return ia.trim() == ib.trim() && !ia.trim().is_empty() && ta.trim() != tb.trim();
+        }
+        false
     }
 
     fn trip_is_long_distance(&self, trip: u32) -> Option<bool> {
@@ -1850,7 +2012,9 @@ mod tests {
                     to_zone: "tief".to_string(),
                     walk_sec: 720,
                     floor_sec: 420,
+                    ..crate::hub_transfers::HubZonePairRule::default()
                 }],
+                ..crate::hub_transfers::HubTransferRule::default()
             },
         );
         rules.insert(
@@ -1860,6 +2024,7 @@ mod tests {
                 same_zone_floor_sec: 240,
                 zone_same_sec: Default::default(),
                 zone_pairs: Vec::new(),
+                ..crate::hub_transfers::HubTransferRule::default()
             },
         );
         let compiled = rules.compile_for(&tt);

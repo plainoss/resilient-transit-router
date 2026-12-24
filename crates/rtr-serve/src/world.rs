@@ -11,7 +11,7 @@
 //! protected by a small seqlock (`swap_epoch`) so a request can never observe a
 //! *new* timetable paired with an *old* overlay (their `TripIdx` spaces differ).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -22,11 +22,12 @@ use rtr_core::{
 };
 use rtr_ingest::HealthCounters;
 use rtr_routing::{
-    BackwardCorridorBound, CompiledHubTransfers, OverlayExtraRoutes, StaticCorridorGraph,
-    TimetableCouplingIndex, TimetableRtView, build_static_corridor_graph,
-    compute_route_delay_bounds,
+    BackwardCorridorBound, CompiledHubTransfers, OverlayExtraRoutes, PlatformLayoutIndex,
+    PlatformLayoutsConfig, StaticCorridorGraph, TimetableCouplingIndex, TimetableRtView,
+    build_static_corridor_graph, compute_route_delay_bounds, normalize_hub_name,
+    normalize_platform_base,
 };
-use rtr_timetable::rt_overlay::sanitize_overlay;
+use rtr_timetable::rt_overlay::{RtCouplingHint, RtCouplingKind, sanitize_overlay};
 use rtr_timetable::station_search::StationSearchIndex;
 use rtr_timetable::{
     FeedRtMeta, RtOverlay, Timetable, TripIdx, TripRt, merge_open_rt_overlays, merge_rt_overlays,
@@ -110,6 +111,44 @@ fn is_reinstatement(tr: &TripRt) -> bool {
                 .any(|e| e.state != RealtimeState::NoData && !e.is_unavailable()))
 }
 
+fn coupling_hint_key(
+    h: &RtCouplingHint,
+) -> (RtCouplingKind, u32, &str, Option<&str>, Option<&str>) {
+    (
+        h.kind,
+        h.at_pos,
+        h.partner_category.as_str(),
+        h.partner_number.as_deref(),
+        h.partner_line.as_deref(),
+    )
+}
+
+fn merge_coupling_hints(newer: &[RtCouplingHint], older: &[RtCouplingHint]) -> Vec<RtCouplingHint> {
+    if newer.is_empty() && older.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<RtCouplingHint> = Vec::with_capacity(newer.len() + older.len());
+    for hint in newer.iter().chain(older.iter()) {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|e| coupling_hint_key(e) == coupling_hint_key(hint))
+        {
+            if existing.partner_dest_eva.is_none() {
+                existing.partner_dest_eva = hint.partner_dest_eva.clone();
+            }
+            if existing.separation_eva.is_none() {
+                existing.separation_eva = hint.separation_eva.clone();
+            }
+            if existing.matched_partner_trip.is_none() {
+                existing.matched_partner_trip = hint.matched_partner_trip;
+            }
+        } else {
+            out.push(hint.clone());
+        }
+    }
+    out
+}
+
 fn merge_non_unavailable(newer: &TripRt, older: &TripRt, merged_ts: EpochSec) -> TripRt {
     let mut merged_events = newer.stop_events.clone();
     if merged_events.is_empty() {
@@ -143,6 +182,13 @@ fn merge_non_unavailable(newer: &TripRt, older: &TripRt, merged_ts: EpochSec) ->
             merged_tracks.push((*pos, trk.clone()));
         }
     }
+    let mut merged_ifopts = newer.platform_ifopt_overrides.clone();
+    for (pos, ifopt) in &older.platform_ifopt_overrides {
+        if !merged_ifopts.iter().any(|(np, _)| np == pos) {
+            merged_ifopts.push((*pos, ifopt.clone()));
+        }
+    }
+    let merged_hints = merge_coupling_hints(&newer.coupling_hints, &older.coupling_hints);
     TripRt {
         trip_delay_sec: newer.trip_delay_sec.or(older.trip_delay_sec),
         state: if newer.state != RealtimeState::NoData {
@@ -153,6 +199,11 @@ fn merge_non_unavailable(newer: &TripRt, older: &TripRt, merged_ts: EpochSec) ->
         stop_events: merged_events,
         update_ts: Some(merged_ts),
         track_overrides: merged_tracks,
+        platform_ifopt_overrides: merged_ifopts,
+        coupling_hints: merged_hints,
+        vehicle_sequence_available: newer
+            .vehicle_sequence_available
+            .or(older.vehicle_sequence_available),
     }
 }
 
@@ -178,6 +229,9 @@ fn retain_and_backfill_rt(
         if fresh.state == RealtimeState::NoData
             && fresh.stop_events.is_empty()
             && fresh.track_overrides.is_empty()
+            && fresh.platform_ifopt_overrides.is_empty()
+            && fresh.coupling_hints.is_empty()
+            && fresh.vehicle_sequence_available.is_none()
         {
             continue;
         }
@@ -520,9 +574,50 @@ impl CorridorCache {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PlatformLayoutsExtras {
+    pub p_swap_by_hub_cat: Option<HashMap<String, HashMap<String, f64>>>,
+    pub hub_islands: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    pub kopfbahnhof_keys: Option<HashSet<String>>,
+}
+
+fn compile_platform_layouts(
+    config: &PlatformLayoutsConfig,
+    extras: &PlatformLayoutsExtras,
+) -> PlatformLayoutIndex {
+    let mut cfg = config.clone();
+    if let Some(islands) = &extras.hub_islands {
+        for st in &mut cfg.stations {
+            let hk = st
+                .hub_key
+                .as_deref()
+                .map(normalize_hub_name)
+                .unwrap_or_else(|| normalize_hub_name(&st.name));
+            if let Some(track_map) = islands.get(&hk) {
+                for tr in &mut st.tracks {
+                    if tr.island_group.is_none() {
+                        let tb = normalize_platform_base(&tr.track);
+                        if let Some(ig) = track_map.get(&tb) {
+                            tr.island_group = Some(ig.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut idx = PlatformLayoutIndex::compile(cfg);
+    if let Some(p_swap) = &extras.p_swap_by_hub_cat {
+        idx = idx.with_p_swap(p_swap.clone());
+    }
+    if let Some(keys) = &extras.kopfbahnhof_keys {
+        idx = idx.with_kopfbahnhof_keys(keys.clone());
+    }
+    idx
+}
+
 /// Consistent clone of all three inner `Arc`s (plus compiled hub transfers,
-/// precomputed `JourneyUidV2` indices, and precomputed overlay counts) taken at
-/// request entry.
+/// platform layouts, precomputed `JourneyUidV2` indices, and precomputed overlay counts)
+/// taken at request entry.
 #[derive(Debug, Clone)]
 pub struct WorldSnapshot {
     pub timetable: Arc<Timetable>,
@@ -534,6 +629,7 @@ pub struct WorldSnapshot {
     pub static_corridors: Arc<StaticCorridorPair>,
     pub forecast: Arc<ForecastSnapshot>,
     pub hub_transfers: Option<Arc<CompiledHubTransfers>>,
+    pub platform_layouts: Option<Arc<PlatformLayoutIndex>>,
     pub trip_juids: Arc<Vec<Option<JourneyUidV2>>>,
     pub trips_by_juid: Arc<HashMap<JourneyUidV2, Vec<TripIdx>>>,
     pub corridor_cache: Arc<CorridorCache>,
@@ -562,6 +658,9 @@ pub struct World {
     rt_history_gated: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
     forecast: Arc<ArcSwap<ForecastSnapshot>>,
     hub_transfers: ArcSwapOption<CompiledHubTransfers>,
+    platform_layouts: ArcSwapOption<PlatformLayoutIndex>,
+    platform_layouts_config: RwLock<Option<PlatformLayoutsConfig>>,
+    platform_layouts_extras: RwLock<PlatformLayoutsExtras>,
     coupling_index: ArcSwap<TimetableCouplingIndex>,
     station_index: ArcSwapOption<StationSearchIndex>,
     static_corridors: ArcSwap<StaticCorridorPair>,
@@ -613,6 +712,9 @@ impl World {
             rt_history_gated: Mutex::new(HashMap::new()),
             forecast: Arc::new(ArcSwap::from_pointee(ForecastSnapshot::none(0, now))),
             hub_transfers: ArcSwapOption::from(None),
+            platform_layouts: ArcSwapOption::from(None),
+            platform_layouts_config: RwLock::new(None),
+            platform_layouts_extras: RwLock::new(PlatformLayoutsExtras::default()),
             coupling_index: ArcSwap::from_pointee(TimetableCouplingIndex::default()),
             station_index: ArcSwapOption::from(None),
             static_corridors: ArcSwap::from_pointee(StaticCorridorPair::default()),
@@ -1043,6 +1145,53 @@ impl World {
             .load(Ordering::Acquire)
     }
 
+    pub fn set_platform_layouts(&self, config: PlatformLayoutsConfig) {
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst);
+        let extras = self
+            .platform_layouts_extras
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let compiled = Arc::new(compile_platform_layouts(&config, &extras));
+        *self
+            .platform_layouts_config
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(config);
+        self.platform_layouts.store(Some(compiled));
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn set_platform_layouts_with_extras(
+        &self,
+        config: PlatformLayoutsConfig,
+        extras: PlatformLayoutsExtras,
+    ) {
+        let _guard = self
+            .swap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst);
+        let compiled = Arc::new(compile_platform_layouts(&config, &extras));
+        *self
+            .platform_layouts_extras
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = extras;
+        *self
+            .platform_layouts_config
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(config);
+        self.platform_layouts.store(Some(compiled));
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn platform_layouts(&self) -> Option<Arc<PlatformLayoutIndex>> {
+        self.platform_layouts.load_full()
+    }
+
     pub fn set_rt_unmatched_ratio(&self, ratio: Option<f64>) {
         store_opt_f64(&self.observability.rt_unmatched_ratio_bits, ratio);
     }
@@ -1167,6 +1316,19 @@ impl World {
         let compiled_hubs = self
             .transfer_times()
             .map(|cfg| Arc::new(cfg.to_hub_transfer_rules().compile_for(&tt)));
+        let compiled_layouts = {
+            let cfg_opt = self
+                .platform_layouts_config
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let extras = self
+                .platform_layouts_extras
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            cfg_opt.map(|cfg| Arc::new(compile_platform_layouts(&cfg, &extras)))
+        };
         let couplings = Arc::new(TimetableCouplingIndex::build(&tt));
         let station_idx = Arc::new(StationSearchIndex::build(&tt));
         let corridors = Arc::new(StaticCorridorPair::build(
@@ -1185,6 +1347,9 @@ impl World {
             }
         }
         self.hub_transfers.store(compiled_hubs);
+        if compiled_layouts.is_some() {
+            self.platform_layouts.store(compiled_layouts);
+        }
         self.coupling_index.store(couplings);
         self.station_index.store(Some(station_idx));
         self.static_corridors.store(corridors);
@@ -1767,6 +1932,7 @@ impl World {
             let bundle = self.overlay_bundle.load_full();
             let forecast = self.forecast.load_full();
             let hub_transfers = self.hub_transfers.load_full();
+            let platform_layouts = self.platform_layouts.load_full();
             let coupling_index = self.coupling_index.load_full();
             let static_corridors = self.static_corridors.load_full();
             let trip_juids = self.trip_juids.load_full();
@@ -1790,6 +1956,7 @@ impl World {
                 static_corridors,
                 forecast,
                 hub_transfers,
+                platform_layouts,
                 trip_juids,
                 trips_by_juid,
                 corridor_cache: Arc::clone(&bundle.corridor_cache),
@@ -1949,6 +2116,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         retain_and_backfill_rt(&mut hist, &mut ov1, EpochSec::new(1000));
@@ -1967,6 +2135,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(120), Some(120))],
                 update_ts: Some(EpochSec::new(1060)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         retain_and_backfill_rt(&mut hist, &mut ov2, EpochSec::new(1060));
@@ -1990,6 +2159,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1030)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         retain_and_backfill_rt(&mut hist, &mut ov3, EpochSec::new(1070));
@@ -2033,6 +2203,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(60), Some(60))],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_overlay(epoch, base_ov, HealthCounters::new(900)));
@@ -2051,6 +2222,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(300), Some(300))],
                 update_ts: Some(EpochSec::new(1010)),
                 track_overrides: vec![(0, "5".into())],
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_gated_overlay(
@@ -2100,6 +2272,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(90), Some(90))],
                 update_ts: Some(EpochSec::new(1030)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_overlay(epoch, base_ov2, HealthCounters::new(900)));
@@ -2119,6 +2292,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1040)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(!world.publish_overlay(epoch, tainted, HealthCounters::new(900)));
@@ -2152,6 +2326,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(60), Some(60))],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_overlay(epoch, base_ov, HealthCounters::new(900)));
@@ -2167,6 +2342,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(180), Some(180))],
                 update_ts: Some(EpochSec::new(1010)),
                 track_overrides: vec![(0, "7".into())],
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_siri_overlay(
@@ -2203,6 +2379,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(60), Some(60))],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_overlay(epoch, base_ov, HealthCounters::new(900)));
@@ -2218,6 +2395,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(300), Some(300))],
                 update_ts: Some(EpochSec::new(1010)),
                 track_overrides: vec![(0, "9".into())],
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_gated_overlay(
@@ -2271,6 +2449,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(60), Some(60))],
                 update_ts: Some(EpochSec::new(2000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_overlay(epoch, base_ov, hc_base));
@@ -2294,6 +2473,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(120), Some(120))],
                 update_ts: Some(EpochSec::new(2005)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_siri_overlay(
@@ -2327,6 +2507,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(180), Some(180))],
                 update_ts: Some(EpochSec::new(2010)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_gated_overlay(
@@ -2367,6 +2548,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(60), Some(60))],
                 update_ts: Some(EpochSec::new(2020)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(world.publish_overlay(epoch, base_ov2, hc_base2));
@@ -2412,6 +2594,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         ov1.generation = 10;
@@ -2431,6 +2614,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1005)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         ov2.generation = 0;
@@ -2454,6 +2638,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1010)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         ov3.generation = 5;
@@ -2478,6 +2663,7 @@ mod tests {
             ],
             update_ts: Some(EpochSec::new(1000)),
             track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
         };
         let newer_trip_delay = TripRt {
             trip_delay_sec: Some(300),
@@ -2485,6 +2671,7 @@ mod tests {
             stop_events: Vec::new(),
             update_ts: Some(EpochSec::new(1060)),
             track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
         };
         let merged1 = merge_non_unavailable(&newer_trip_delay, &older, EpochSec::new(1060));
         assert!(merged1.stop_events.is_empty());
@@ -2506,6 +2693,7 @@ mod tests {
             ],
             update_ts: Some(EpochSec::new(1000)),
             track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
         };
         let newer_half = TripRt {
             trip_delay_sec: None,
@@ -2519,6 +2707,7 @@ mod tests {
             }],
             update_ts: Some(EpochSec::new(1060)),
             track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
         };
         let merged2 = merge_non_unavailable(&newer_half, &older_full, EpochSec::new(1060));
         assert_eq!(merged2.stop_events.len(), 2);
@@ -2549,6 +2738,7 @@ mod tests {
                 stop_events: vec![StopEventRt::from_delays(Some(240), Some(240))],
                 update_ts: Some(EpochSec::new(1010)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(bare_ob.feed_meta.is_empty());
@@ -2580,6 +2770,7 @@ mod tests {
                     ],
                     update_ts: Some(EpochSec::new(ts)),
                     track_overrides: Vec::new(),
+                    ..TripRt::NO_DATA
                 },
             );
             ov
@@ -2646,6 +2837,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1010)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut t2 = RtOverlay::empty();
@@ -2661,6 +2853,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1020)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         assert!(w_cb.publish_overlay(ep, t1, HealthCounters::new(900)));
@@ -2670,5 +2863,116 @@ mod tests {
         assert_eq!(ov_cb.dep_delay_sec(tidx, 1), None);
         assert_eq!(ov_cb.stop_event(tidx, 1).state, RealtimeState::Scheduled);
         assert_eq!(ov_cb.trip_state(tidx), RealtimeState::Scheduled);
+    }
+
+    #[test]
+    fn retain_and_backfill_preserves_ifopt_coupling_hints_and_isolates_gated_history() {
+        let (tt, tidx) = test_timetable();
+        let world = World::new(900, EpochSec::new(1000));
+        world.install_timetable(tt);
+        world.set_rt_openboards_enabled(true);
+        let epoch = world.epoch();
+
+        let ob_ov1 = make_overlay(
+            "openboards",
+            Some(COMMERCIAL_GATED_TAG),
+            1010,
+            tidx,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                update_ts: Some(EpochSec::new(1010)),
+                platform_ifopt_overrides: vec![(0, "de:08111:6115:0:15".to_string())],
+                coupling_hints: vec![RtCouplingHint {
+                    kind: RtCouplingKind::TravelsWith,
+                    at_pos: 0,
+                    partner_category: "RE".to_string(),
+                    partner_number: Some("17697".to_string()),
+                    partner_line: Some("RE 14b".to_string()),
+                    partner_dest_eva: Some("8000096".to_string()),
+                    separation_eva: Some("8001071".to_string()),
+                    matched_partner_trip: None,
+                }],
+                vehicle_sequence_available: Some(true),
+                ..TripRt::NO_DATA
+            },
+        );
+        assert!(world.publish_gated_overlay(
+            epoch,
+            GatedPayload::new_commercial_gated(ob_ov1),
+            HealthCounters::new(900),
+        ));
+
+        // Newer gated update at pos=0 with another pos=1 IFOPT must keep pos=0 IFOPT,
+        // coupling_hints, and vehicle_sequence_available, while keeping open_overlay clean.
+        let ob_ov2 = make_overlay(
+            "openboards",
+            Some(COMMERCIAL_GATED_TAG),
+            1020,
+            tidx,
+            TripRt {
+                state: RealtimeState::Delayed(60),
+                trip_delay_sec: Some(60),
+                update_ts: Some(EpochSec::new(1020)),
+                platform_ifopt_overrides: vec![(1, "de:08111:6115:0:16".to_string())],
+                ..TripRt::NO_DATA
+            },
+        );
+        assert!(world.publish_gated_overlay(
+            epoch,
+            GatedPayload::new_commercial_gated(ob_ov2),
+            HealthCounters::new(900),
+        ));
+
+        let served = world.overlay();
+        assert_eq!(
+            served.live_platform_ifopt_at(tidx, 0),
+            Some("de:08111:6115:0:15")
+        );
+        assert_eq!(
+            served.live_platform_ifopt_at(tidx, 1),
+            Some("de:08111:6115:0:16")
+        );
+        let tr = served.trip_rt(tidx).unwrap();
+        assert_eq!(tr.coupling_hints.len(), 1);
+        assert_eq!(tr.vehicle_sequence_available, Some(true));
+
+        let open = world.open_overlay();
+        assert!(!open.contains_commercial_gated());
+        assert_eq!(open.live_platform_ifopt_at(tidx, 0), None);
+        assert!(open.trip_rt(tidx).is_none());
+    }
+
+    #[test]
+    fn world_platform_layouts_recompiles_on_install_timetable_with_extras() {
+        let (tt, _) = test_timetable();
+        let world = World::new(900, EpochSec::new(1000));
+        let raw_pl = include_str!("../../../data/platform_layouts.json");
+        let cfg = PlatformLayoutsConfig::from_json_str(raw_pl).unwrap();
+        let p_swap = PlatformLayoutIndex::parse_hub_platforms_p_swap(include_str!(
+            "../../../data/hub_platforms.json"
+        ))
+        .unwrap();
+        let hub_islands =
+            crate::config::parse_hub_islands_json(include_str!("../../../data/hub_platforms.json"))
+                .unwrap();
+        let kopf_keys = PlatformLayoutIndex::parse_kopfbahnhof_keys(include_str!(
+            "../../../data/cross_border_stations.json"
+        ))
+        .unwrap();
+
+        world.set_platform_layouts_with_extras(
+            cfg,
+            PlatformLayoutsExtras {
+                p_swap_by_hub_cat: Some(p_swap),
+                hub_islands: Some(hub_islands),
+                kopfbahnhof_keys: Some(kopf_keys),
+            },
+        );
+        assert!(world.platform_layouts().is_some());
+
+        world.install_timetable(tt);
+        let snap = world.snapshot().unwrap();
+        let pl = snap.platform_layouts.as_ref().expect("compiled layouts");
+        assert!(pl.stations().len() >= 37);
     }
 }

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use rtr_core::sha256_hex;
 use rtr_routing::{
-    HubTransferRule, HubTransferRules, HubZonePairRule, RoutingConfig, normalize_hub_name,
+    HubTransferRule, HubTransferRules, HubZonePairRule, PlatformLayoutsConfig, RoutingConfig,
+    ValidityWindow, normalize_hub_name, normalize_platform_base,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +32,8 @@ pub const MAX_TRANSFERS_CAP: u8 = 8;
 pub const DEFAULT_SERVICE_DAYS_AHEAD: u32 = 2;
 /// Maximum accepted `transfer_times.json` file size (16 MiB).
 pub const MAX_TRANSFER_TIMES_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum accepted `platform_layouts.json` file size (16 MiB).
+pub const MAX_PLATFORM_LAYOUTS_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Parametric fallback transfer walk model from `transfer_times.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +55,8 @@ pub struct ZonePairTransfer {
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
     pub valid_until: Option<String>,
 }
 
@@ -64,6 +69,14 @@ pub struct HubTransferOverride {
     pub zone_same_min: BTreeMap<String, [u32; 2]>,
     #[serde(default)]
     pub zone_pairs: Vec<ZonePairTransfer>,
+    #[serde(default)]
+    pub ifopt_prefixes: Vec<String>,
+    #[serde(default)]
+    pub evas: Vec<String>,
+    #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub valid_until: Option<String>,
 }
 
 /// Transfer link between two distinct station keys (e.g. airport terminals).
@@ -136,6 +149,8 @@ impl TransferTimesConfig {
                     to_zone: zp.to_zone.trim().to_ascii_lowercase(),
                     walk_sec: zp.walk_min.saturating_mul(60),
                     floor_sec: zp.floor_min.saturating_mul(60),
+                    valid_from: zp.valid_from.clone(),
+                    valid_until: zp.valid_until.clone(),
                 })
                 .collect();
             out.insert(
@@ -145,6 +160,10 @@ impl TransferTimesConfig {
                     same_zone_floor_sec: entry.same_zone_floor_min.saturating_mul(60),
                     zone_same_sec,
                     zone_pairs,
+                    ifopt_prefixes: entry.ifopt_prefixes.clone(),
+                    evas: entry.evas.clone(),
+                    valid_from: entry.valid_from.clone(),
+                    valid_until: entry.valid_until.clone(),
                 },
             );
         }
@@ -181,6 +200,8 @@ pub fn parse_transfer_times_json(path: &Path) -> Result<TransferTimesConfig, Str
     let cfg: TransferTimesConfig =
         serde_json::from_slice(&buf).map_err(|e| format!("transfer_times invalid JSON: {e}"))?;
     for (hub, entry) in &cfg.hubs {
+        ValidityWindow::parse(entry.valid_from.as_deref(), entry.valid_until.as_deref())
+            .map_err(|e| format!("transfer_times hub '{hub}': {e}"))?;
         if entry.same_zone_floor_min > entry.same_zone_min {
             return Err(format!(
                 "transfer_times hub '{hub}': same_zone_floor_min > same_zone_min"
@@ -194,6 +215,14 @@ pub fn parse_transfer_times_json(path: &Path) -> Result<TransferTimesConfig, Str
             }
         }
         for zp in &entry.zone_pairs {
+            ValidityWindow::parse(zp.valid_from.as_deref(), zp.valid_until.as_deref()).map_err(
+                |e| {
+                    format!(
+                        "transfer_times hub '{hub}' pair '{}->{}': {e}",
+                        zp.from_zone, zp.to_zone
+                    )
+                },
+            )?;
             if zp.floor_min > zp.walk_min {
                 return Err(format!(
                     "transfer_times hub '{hub}' pair '{}->{}': floor_min > walk_min",
@@ -211,6 +240,78 @@ pub fn parse_transfer_times_json(path: &Path) -> Result<TransferTimesConfig, Str
         }
     }
     Ok(cfg)
+}
+
+/// Resolves the `platform_layouts.json` path from an explicit override or by
+/// auto-discovering `<data_dir>/platform_layouts.json` when present.
+pub fn resolve_platform_layouts_path(
+    explicit: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    let candidate = data_dir?.join("platform_layouts.json");
+    candidate.is_file().then_some(candidate)
+}
+
+/// Reads and validates a `platform_layouts.json` file with a 16 MiB size cap.
+pub fn parse_platform_layouts_json(path: &Path) -> Result<PlatformLayoutsConfig, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("platform_layouts unreadable: {}", e.kind()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_PLATFORM_LAYOUTS_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("platform_layouts read failed: {}", e.kind()))?;
+    if (buf.len() as u64) > MAX_PLATFORM_LAYOUTS_BYTES {
+        return Err(format!(
+            "platform_layouts exceeds max size cap ({MAX_PLATFORM_LAYOUTS_BYTES} bytes)"
+        ));
+    }
+    let cfg: PlatformLayoutsConfig =
+        serde_json::from_slice(&buf).map_err(|e| format!("platform_layouts invalid JSON: {e}"))?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+/// Parses `hub_islands` (`hub_key -> (track_base -> island_group_id)`) from
+/// `data/hub_platforms.json` content.
+pub fn parse_hub_islands_json(
+    raw_json: &str,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    #[derive(Deserialize)]
+    struct HubIslandsDoc {
+        #[serde(default)]
+        hub_islands: BTreeMap<String, Vec<Vec<String>>>,
+    }
+    let doc: HubIslandsDoc =
+        serde_json::from_str(raw_json).map_err(|e| format!("hub_platforms hub_islands: {e}"))?;
+    let mut out = BTreeMap::new();
+    for (hub, groups) in doc.hub_islands {
+        let norm_hub = normalize_hub_name(&hub);
+        if norm_hub.is_empty() {
+            continue;
+        }
+        let mut map = BTreeMap::new();
+        for group in groups {
+            let clean_tracks: Vec<String> = group
+                .iter()
+                .map(|t| normalize_platform_base(t))
+                .filter(|t| !t.is_empty())
+                .collect();
+            if clean_tracks.is_empty() {
+                continue;
+            }
+            let group_id = clean_tracks.join("_");
+            for tr in clean_tracks {
+                map.insert(tr, group_id.clone());
+            }
+        }
+        if !map.is_empty() {
+            out.insert(norm_hub, map);
+        }
+    }
+    Ok(out)
 }
 
 /// Default live inference horizon (36 h: 6 h near tier + far tier), mirrored from the control
@@ -308,6 +409,12 @@ pub struct ServeConfig {
     /// Optional explicit path to `transfer_times.json` (fallback auto-discovers
     /// `<data_dir>/transfer_times.json` if it exists).
     pub transfer_times_path: Option<PathBuf>,
+    /// Optional explicit path to `platform_layouts.json` (fallback auto-discovers
+    /// `<data_dir>/platform_layouts.json` if it exists).
+    pub platform_layouts_path: Option<PathBuf>,
+    /// Optional static data directory (`--data-dir`) for auto-discovering
+    /// `platform_layouts.json`, `hub_platforms.json`, and `cross_border_stations.json`.
+    pub data_dir: Option<PathBuf>,
     /// Optional explicit path to `calendar_ferien_de.json`.
     pub calendar_json_path: Option<PathBuf>,
     /// Optional fallback GTFS-RT feed URL.
@@ -359,6 +466,8 @@ impl Default for ServeConfig {
             rail_only: false,
             single_gtfs_feed: false,
             transfer_times_path: None,
+            platform_layouts_path: None,
+            data_dir: None,
             calendar_json_path: None,
             rt_fallback_url: None,
             forecast_horizon_sec: DEFAULT_FORECAST_HORIZON_SEC,
@@ -411,6 +520,8 @@ mod tests {
         assert!(!cfg.rail_only);
         assert!(!cfg.single_gtfs_feed);
         assert!(cfg.transfer_times_path.is_none());
+        assert!(cfg.platform_layouts_path.is_none());
+        assert!(cfg.data_dir.is_none());
         assert!(cfg.calendar_json_path.is_none());
         assert!(cfg.rt_fallback_url.is_none());
         assert!(!cfg.rt_openboards_enabled);
@@ -498,6 +609,67 @@ mod tests {
             Some(fallback)
         );
         assert_eq!(resolve_transfer_times_path(None, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_and_parse_platform_layouts_json_validates_bounds_and_caps() {
+        let repo_pl =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/platform_layouts.json");
+        let cfg = parse_platform_layouts_json(&repo_pl).expect("repo platform_layouts.json");
+        assert!(cfg.stations.len() >= 37);
+
+        let dir = std::env::temp_dir().join(format!(
+            "rtr-serve-pl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let explicit = dir.join("custom_pl.json");
+        assert_eq!(
+            resolve_platform_layouts_path(Some(&explicit), Some(&dir)),
+            Some(explicit)
+        );
+        assert_eq!(resolve_platform_layouts_path(None, Some(&dir)), None);
+        let auto = dir.join("platform_layouts.json");
+        std::fs::write(&auto, "{}").unwrap();
+        assert_eq!(resolve_platform_layouts_path(None, Some(&dir)), Some(auto));
+        assert_eq!(resolve_platform_layouts_path(None, None), None);
+
+        let bad_cases = [
+            // length_m <= 0
+            r#"{"stations":[{"name":"A","tracks":[{"track":"1","length_m":0.0}]}]}"#,
+            // portal s_m > length_m
+            r#"{"stations":[{"name":"A","tracks":[{"track":"1","length_m":100.0,"portals":[{"s_m":101.0,"kind":"Underpass"}]}]}]}"#,
+            // ne5 s_m < 0
+            r#"{"stations":[{"name":"A","tracks":[{"track":"1","length_m":100.0,"ne5_boards":[{"s_m":-1.0,"toward_increasing_s":true}]}]}]}"#,
+            // sector start >= end
+            r#"{"stations":[{"name":"A","tracks":[{"track":"1","length_m":100.0,"sectors":[{"label":"A","s_start_m":50.0,"s_end_m":50.0}]}]}]}"#,
+            // axis_bearing_deg == 360.0 (must be < 360.0)
+            r#"{"stations":[{"name":"A","tracks":[{"track":"1","length_m":100.0,"axis_bearing_deg":360.0}]}]}"#,
+            // valid_from > valid_until
+            r#"{"stations":[{"name":"A","valid_from":"2028-01","valid_until":"2027-12","tracks":[{"track":"1","length_m":100.0}]}]}"#,
+        ];
+        for (idx, body) in bad_cases.iter().enumerate() {
+            let p = dir.join(format!("bad_pl_{idx}.json"));
+            std::fs::write(&p, body).unwrap();
+            assert!(
+                parse_platform_layouts_json(&p).is_err(),
+                "expected validation failure for case {idx}"
+            );
+        }
+
+        // Enforce 16 MiB size cap.
+        let oversized = dir.join("oversized_pl.json");
+        let f = std::fs::File::create(&oversized).unwrap();
+        f.set_len(MAX_PLATFORM_LAYOUTS_BYTES + 1).unwrap();
+        let err = parse_platform_layouts_json(&oversized).unwrap_err();
+        assert!(err.contains("max size cap"), "unexpected err: {err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

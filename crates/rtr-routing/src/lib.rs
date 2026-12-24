@@ -3,6 +3,7 @@
 //! stochastic-safe dominance retention, joint MEAT DP, and Student-`t` copula
 //! Monte Carlo for Resilient Transit Router v2.
 
+pub mod boarding;
 pub mod calendar;
 pub mod copula;
 pub mod corridor;
@@ -17,6 +18,14 @@ pub mod rng;
 pub mod rtr_timetable_adapter;
 pub mod timetable_view;
 
+pub use boarding::{
+    BoardingBucket, BoardingPositionSuggestion, BoardingScoringContext, BoardingTier, CoachSpan,
+    ExitPortal, FormationProvider, ImplicitWingCoupling, LayoutProvenance, LegBoardingAdvice,
+    LicensedFormation, Ne5Board, NoopFormationProvider, PlatformLayoutIndex, PlatformLayoutsConfig,
+    PortalKind, SectorSpan, StationLayout, TrackLayout, TrainFormation, UnitTopology,
+    compute_itinerary_boarding_advice, compute_leg_boarding_advice, count_segment_reversals,
+    detect_implicit_wing_couplings, platform_s_for_u, resolve_ne5_s_front,
+};
 pub use calendar::{CalendarFeatures, HolidayCalendar};
 pub use copula::{
     Chi2Params, StudentTCdfParams, credited_live_dep_delay_min, entropic_combine_slices,
@@ -37,14 +46,16 @@ pub use forecast::{
     MolnParams, NUM_DELAY_BINS, NoForecastSource, StopEventForecast,
 };
 pub use hub_transfers::{
-    CompiledHubTransfers, HubTransferRule, HubTransferRules, HubZonePairRule,
-    USER_HUB_WALK_MAX_MINUTES, USER_HUB_WALK_MIN_MINUTES, UserHubWalks, detect_station_zone,
-    detect_station_zone_with_platform, normalize_hub_name, override_key_for_cluster,
+    CompiledHubTransfers, HubTransferRule, HubTransferRules, HubZonePairRule, ServiceDate,
+    USER_HUB_WALK_MAX_MINUTES, USER_HUB_WALK_MIN_MINUTES, UserHubWalks, ValidityWindow,
+    detect_station_zone, detect_station_zone_with_platform, ifopt_station_prefix,
+    normalize_eva_ref, normalize_hub_name, normalize_ifopt_ref, normalize_platform_base,
+    override_key_for_cluster, parse_track_number,
 };
 pub use meat::{
     ItineraryMetrics, LegSummary, ResilientItinerary, RouteResponse, RoutingConfig,
     evaluate_joint_meat_dp, route_query, route_query_in_pool, route_query_in_pool_with_corridor,
-    score_candidates,
+    score_candidates, score_candidates_with_context,
 };
 pub use oracle::{
     NigiriOracleFixture, NigiriRecordedItinerary, NigiriRecordedLeg, NormalizedTransitLeg,
@@ -67,6 +78,6 @@ pub use rtr_timetable_adapter::{
     compute_route_max_pos_delay,
 };
 pub use timetable_view::{
-    ClusterAccess, SyntheticStop, SyntheticTimetable, TimetableView, TripStopTimes, ViewFootpath,
-    ViewStopRt, ViewStopTime, ViewTripMeta, mode_allows_service,
+    ClusterAccess, SyntheticStop, SyntheticTimetable, TimetableView, TripStopTimes, ViewCoupling,
+    ViewCouplingKind, ViewFootpath, ViewStopRt, ViewStopTime, ViewTripMeta, mode_allows_service,
 };

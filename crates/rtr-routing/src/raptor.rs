@@ -97,7 +97,7 @@ impl Default for RaptorConfig {
 /// One transit leg inside a discovered [`CandidateItinerary`].
 ///
 /// Scheduled and realtime epochs remain strictly separate types.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CandidateTransitLeg {
     pub trip_idx: u32,
     pub line_name: String,
@@ -136,6 +136,15 @@ pub struct CandidateTransitLeg {
     /// (`0` when `is_user_override` is `false`), so APIs can report `default_walk_min`.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub default_transfer_walk_before_sec: u32,
+    /// `true` when the transfer before this leg stays on the exact same platform/track.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transfer_is_same_platform: bool,
+    /// `true` when the transfer before this leg crosses to the opposite track of one island platform.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transfer_is_same_island: bool,
+    /// Best-available physical transfer distance (metres) before this leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_distance_m: Option<f64>,
     pub run_key: TransitRunKey,
 }
 
@@ -168,7 +177,7 @@ impl CandidateTransitLeg {
 }
 
 /// Deduplicated candidate itinerary returned by RAPTOR prior to MEAT DP / MC scoring.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CandidateItinerary {
     /// First non-footpath (transit) leg scheduled departure.
     pub dep_sched: SchedEpoch,
@@ -968,6 +977,48 @@ fn resolve_leg_rt_state(
     }
 }
 
+/// Computes `(transfer_is_same_platform, transfer_is_same_island, transfer_distance_m)`
+/// for a non-stay-seated transfer from `(prev_trip, prev_ap, prev_stop)` to
+/// `(next_trip, next_bp, next_stop)`.
+fn compute_transfer_platform_info<T: TimetableView>(
+    view: &T,
+    prev_trip: u32,
+    prev_ap: usize,
+    prev_stop: u32,
+    next_trip: u32,
+    next_bp: usize,
+    next_stop: u32,
+) -> (bool, bool, Option<f64>) {
+    let prev_track = view
+        .platform_ifopt_at(prev_trip, prev_ap)
+        .or_else(|| view.track_at(prev_trip, prev_ap))
+        .or_else(|| view.stop_platform_code(prev_stop).map(str::to_string));
+    let next_track = view
+        .platform_ifopt_at(next_trip, next_bp)
+        .or_else(|| view.track_at(next_trip, next_bp))
+        .or_else(|| view.stop_platform_code(next_stop).map(str::to_string));
+    let same_plat = view.stop_level(prev_stop) == view.stop_level(next_stop)
+        && (prev_stop == next_stop
+            || (view.cluster_of_stop(prev_stop).is_some()
+                && view.cluster_of_stop(prev_stop) == view.cluster_of_stop(next_stop)))
+        && matches!(
+            (prev_track.as_deref(), next_track.as_deref()),
+            (Some(a), Some(b)) if {
+                let na = crate::hub_transfers::normalize_platform_base(a);
+                !na.is_empty() && na == crate::hub_transfers::normalize_platform_base(b)
+            }
+        );
+    let same_island = !same_plat
+        && view.same_island_for_tracks(
+            prev_stop,
+            prev_track.as_deref(),
+            next_stop,
+            next_track.as_deref(),
+        );
+    let dist = view.transfer_distance_m(prev_stop, next_stop);
+    (same_plat, same_island, dist)
+}
+
 /// Materializes a surviving deduplicated [`RawDestCandidate`] into a full
 /// [`CandidateItinerary`] using a shared per-query `meta_cache`.
 fn materialize_raw_candidate<T: TimetableView>(
@@ -1047,6 +1098,22 @@ fn materialize_raw_candidate<T: TimetableView>(
                 }
                 _ => (false, 0),
             };
+        let (transfer_is_same_platform, transfer_is_same_island, transfer_distance_m) = if ci > 0
+            && !is_stay_seated
+            && let (Some(prev_leg), Some(&(_, _, prev_ap16))) = (legs.last(), raw.chain.get(ci - 1))
+        {
+            compute_transfer_platform_info(
+                view,
+                prev_leg.trip_idx,
+                usize::from(prev_ap16),
+                prev_leg.alight_stop_idx,
+                trip,
+                bp,
+                board_st.stop,
+            )
+        } else {
+            (false, false, None)
+        };
         let run_key = TransitRunKey::try_new(
             LegKind::Transit,
             meta.operator_uid.clone(),
@@ -1096,6 +1163,9 @@ fn materialize_raw_candidate<T: TimetableView>(
             base_transfer_walk_before_sec: base_walk,
             is_user_override,
             default_transfer_walk_before_sec,
+            transfer_is_same_platform,
+            transfer_is_same_island,
+            transfer_distance_m,
             run_key,
         });
     }
@@ -3686,6 +3756,9 @@ fn collapse_self_shortcuts<T: TimetableView, F: ForecastSource>(
                 new_y_base_walk_sec: u32,
                 new_y_is_user_override: bool,
                 new_y_default_walk_sec: u32,
+                new_y_transfer_is_same_platform: bool,
+                new_y_transfer_is_same_island: bool,
+                new_y_transfer_distance_m: Option<f64>,
                 new_y_run_key: TransitRunKey,
                 new_k_bps: u32,
                 new_risk: i64,
@@ -4010,6 +4083,23 @@ fn collapse_self_shortcuts<T: TimetableView, F: ForecastSource>(
                                     (false, 0)
                                 };
 
+                            let (
+                                new_y_transfer_is_same_platform,
+                                new_y_transfer_is_same_island,
+                                new_y_transfer_distance_m,
+                            ) = if is_stay_seated {
+                                (false, false, None)
+                            } else {
+                                compute_transfer_platform_info(
+                                    view,
+                                    x_leg.trip_idx,
+                                    xp,
+                                    x_st.stop,
+                                    y_leg.trip_idx,
+                                    yp,
+                                    y_st.stop,
+                                )
+                            };
                             let removed_legs = j - i - 1;
                             let rank = (
                                 x_new_unavail || y_new_unavail,
@@ -4049,6 +4139,9 @@ fn collapse_self_shortcuts<T: TimetableView, F: ForecastSource>(
                                     new_y_base_walk_sec: base_walk,
                                     new_y_is_user_override,
                                     new_y_default_walk_sec,
+                                    new_y_transfer_is_same_platform,
+                                    new_y_transfer_is_same_island,
+                                    new_y_transfer_distance_m,
                                     new_y_run_key,
                                     new_k_bps,
                                     new_risk,
@@ -4090,6 +4183,9 @@ fn collapse_self_shortcuts<T: TimetableView, F: ForecastSource>(
                 yl.base_transfer_walk_before_sec = plan.new_y_base_walk_sec;
                 yl.is_user_override = plan.new_y_is_user_override;
                 yl.default_transfer_walk_before_sec = plan.new_y_default_walk_sec;
+                yl.transfer_is_same_platform = plan.new_y_transfer_is_same_platform;
+                yl.transfer_is_same_island = plan.new_y_transfer_is_same_island;
+                yl.transfer_distance_m = plan.new_y_transfer_distance_m;
                 yl.run_key = plan.new_y_run_key.clone();
             }
             cand.legs.drain((plan.i + 1)..plan.j);
@@ -7949,6 +8045,9 @@ mod tests {
                 base_transfer_walk_before_sec: 0,
                 is_user_override: false,
                 default_transfer_walk_before_sec: 0,
+                transfer_is_same_platform: false,
+                transfer_is_same_island: false,
+                transfer_distance_m: None,
                 run_key: key,
             }
         };
@@ -7986,5 +8085,173 @@ mod tests {
             mk_leg("ICE 10", 2_200, 3_000, None, Some(3_000)),
         ];
         assert!(is_temporally_valid_candidate(&static_warn));
+    }
+
+    #[test]
+    fn transfer_is_same_platform_requires_known_matching_tracks() {
+        use crate::forecast::NoForecastSource;
+        use crate::rtr_timetable_adapter::TimetableRtView;
+        use chrono::NaiveDate;
+        use rtr_core::{LevelTag, OpenLicense, RiskProfile, RouteId, TripId, TzId};
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, RtOverlay, StopIdx, StopTime,
+            TimetableBuilder, TransferPolicy,
+        };
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+
+        let mk_stop = |b: &mut TimetableBuilder,
+                       id: &str,
+                       name: &str,
+                       lat: f64,
+                       lon: f64,
+                       plat: Option<&str>| {
+            b.add_stop(RawStop {
+                feed,
+                id: StopId::new(id).unwrap(),
+                name: name.to_string(),
+                lat,
+                lon,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: plat.map(str::to_string),
+                global_ref: None,
+            })
+            .unwrap()
+        };
+        let s_o = mk_stop(&mut b, "s_o", "Origin", 49.30, 8.30, None);
+        let s_hub_no_plat = mk_stop(&mut b, "s_hub_np", "Mannheim Hbf", 49.4793, 8.4689, None);
+        let s_hub_gl4 = mk_stop(
+            &mut b,
+            "s_hub_4",
+            "Mannheim Hbf",
+            49.4794,
+            8.4690,
+            Some("4"),
+        );
+        let s_d = mk_stop(&mut b, "s_d", "Dest", 48.50, 8.80, None);
+
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("RE1").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: None,
+                agency_name: None,
+                short_name: "RE 1".to_string(),
+                long_name: "RE 1".to_string(),
+                route_type: 106,
+                service_class: "RE".to_string(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let st = |t: i64, seq: u32| StopTime {
+            arr: SchedEpoch::from_utc(1_766_390_400 + t),
+            dep: SchedEpoch::from_utc(1_766_390_400 + t),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        // Unplatformed transfer at the same StopIdx (`s_hub_np == s_hub_np`, platform_code = None)
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t_np_1").unwrap(),
+            service_date: date,
+            short_name: "RE 1".to_string(),
+            headsign: "Mannheim".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![(s_o, st(0, 1)), (s_hub_no_plat, st(600, 2))],
+        });
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t_np_2").unwrap(),
+            service_date: date,
+            short_name: "RE 1".to_string(),
+            headsign: "Dest".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![(s_hub_no_plat, st(1200, 1)), (s_d, st(2400, 2))],
+        });
+        // Platformed transfer on the same track (`Some("4") == Some("4")`)
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t_p_1").unwrap(),
+            service_date: date,
+            short_name: "RE 1".to_string(),
+            headsign: "Mannheim".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![(s_o, st(3000, 1)), (s_hub_gl4, st(3600, 2))],
+        });
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t_p_2").unwrap(),
+            service_date: date,
+            short_name: "RE 1".to_string(),
+            headsign: "Dest".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![(s_hub_gl4, st(4200, 1)), (s_d, st(5400, 2))],
+        });
+
+        let tt = b.build().unwrap();
+        let rt = RtOverlay::empty();
+        let view = TimetableRtView::new(&tt, &rt);
+        let o_clu = tt.cluster_id_of(StopIdx(s_o)).unwrap().clone();
+        let d_clu = tt.cluster_id_of(StopIdx(s_d)).unwrap().clone();
+
+        // 1. Same StopIdx with platform_code: None must yield transfer_is_same_platform == false
+        let req_np = QueryRequest {
+            origin: o_clu.clone(),
+            destination: d_clu.clone(),
+            min_dep: SchedEpoch::from_utc(1_766_390_400 - 60),
+            max_dep: SchedEpoch::from_utc(1_766_390_400 + 60),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 2,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands_np =
+            discover_candidates(&view, &NoForecastSource, &req_np, &RaptorConfig::default())
+                .unwrap();
+        assert_eq!(cands_np.len(), 1);
+        assert_eq!(cands_np[0].legs.len(), 2);
+        assert!(!cands_np[0].legs[1].transfer_is_same_platform);
+
+        // 2. Same StopIdx with verified matching platform_code: Some("4") yields true
+        let req_p = QueryRequest {
+            min_dep: SchedEpoch::from_utc(1_766_390_400 + 2900),
+            max_dep: SchedEpoch::from_utc(1_766_390_400 + 3100),
+            ..req_np
+        };
+        let cands_p =
+            discover_candidates(&view, &NoForecastSource, &req_p, &RaptorConfig::default())
+                .unwrap();
+        assert_eq!(cands_p.len(), 1);
+        assert_eq!(cands_p[0].legs.len(), 2);
+        assert!(cands_p[0].legs[1].transfer_is_same_platform);
     }
 }

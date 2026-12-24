@@ -24,10 +24,12 @@ use rtr_core::{
 };
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_routing::{
-    CandidateItinerary, CompiledHubTransfers, ForecastAvailability, ForecastSource,
+    BoardingPositionSuggestion, BoardingScoringContext, CandidateItinerary, CompiledHubTransfers,
+    ForecastAvailability, ForecastSource, LegBoardingAdvice, NoopFormationProvider,
     OverlayExtraRoutes, ResilientItinerary, RouteResponse, TimetableRtView, UserHubWalks,
     compute_backward_corridor_bound, compute_backward_corridor_bound_with_static,
-    compute_route_delay_bounds, discover_candidates_with_corridor, score_candidates,
+    compute_itinerary_boarding_advice, compute_route_delay_bounds,
+    discover_candidates_with_corridor, score_candidates_with_context,
 };
 use rtr_timetable::station_search::{StationSuggestion, search_hubs};
 use rtr_timetable::{RtOverlay, StopEventRt, Timetable, TripIdx, TripRt};
@@ -1216,6 +1218,10 @@ struct LegApiView {
     to_bottleneck_added_delay: f64,
     to_station_rho: f64,
     is_bottleneck_hub: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boarding_suggestion: Option<BoardingPositionSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    portion_warning: Option<String>,
 }
 
 /// HTTP view of itinerary Monte Carlo metrics.
@@ -1328,6 +1334,10 @@ struct TransferNodeApiView {
     /// that leave the cluster (an override cannot apply there).
     #[serde(skip_serializing_if = "Option::is_none")]
     override_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boarding_suggestion: Option<BoardingPositionSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guided_catch_prob: Option<f64>,
     fallbacks: Vec<FallbackOptionApiView>,
 }
 
@@ -2375,6 +2385,7 @@ fn build_itinerary_views(
     forecast: &dyn ForecastSource,
     hub_transfers: Option<&CompiledHubTransfers>,
     route: &RouteResponse,
+    boarding_by_itin: &HashMap<String, Vec<LegBoardingAdvice>>,
     keep_id: Option<&str>,
     day_anchor: i64,
     fastest_exp_dur: Option<f64>,
@@ -2437,6 +2448,11 @@ fn build_itinerary_views(
                         .unwrap_or_default()
                 })
                 .collect();
+
+            let advices = boarding_by_itin
+                .get(&it.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             let mut scheduled_wait_min = 0.0f64;
             let mut transfer_nodes = Vec::with_capacity(it.legs.len().saturating_sub(1));
@@ -2513,6 +2529,23 @@ fn build_itinerary_views(
                         (Some(a), Some(b)) if a == b => {
                             rtr_routing::override_key_for_cluster(tt, hub_transfers, a)
                         }
+                        (Some(a), Some(b)) => {
+                            let same_hub = hub_transfers.is_some_and(|ht| {
+                                matches!(
+                                    (ht.hub_key_of(a), ht.hub_key_of(b)),
+                                    (Some(ka), Some(kb)) if ka == kb
+                                )
+                            });
+                            if same_hub {
+                                let oa =
+                                    rtr_routing::override_key_for_cluster(tt, hub_transfers, a);
+                                let ob =
+                                    rtr_routing::override_key_for_cluster(tt, hub_transfers, b);
+                                oa.filter(|k| ob.as_ref() == Some(k))
+                            } else {
+                                None
+                            }
+                        }
                         _ => None,
                     }
                 };
@@ -2545,6 +2578,27 @@ fn build_itinerary_views(
                                 .then(|| finite_opt(it.metrics.prob_no_missed_transfer))
                                 .flatten()
                         })
+                } else {
+                    None
+                };
+                let tn_boarding_suggestion = if next.is_stay_seated_from_prev
+                    || prev.rt_state.is_unavailable()
+                    || next.rt_state.is_unavailable()
+                {
+                    None
+                } else {
+                    advices.get(ti).and_then(|a| a.boarding_suggestion.clone())
+                };
+                let guided_catch_prob = if it.metrics.has_forecast
+                    && !is_user_override
+                    && tn_boarding_suggestion.is_some()
+                {
+                    it.metrics
+                        .guided_transfer_catch_probs
+                        .get(ti)
+                        .copied()
+                        .flatten()
+                        .and_then(|p| finite_opt(Some(p)))
                 } else {
                     None
                 };
@@ -2592,6 +2646,8 @@ fn build_itinerary_views(
                     catch_prob,
                     is_user_override,
                     override_key,
+                    boarding_suggestion: tn_boarding_suggestion,
+                    guided_catch_prob,
                     fallbacks,
                 });
             }
@@ -2663,6 +2719,17 @@ fn build_itinerary_views(
                     let expected_arr_delay_min =
                         finite_opt(l.expected_delay_min).or(live_arr_delay_min);
                     let arr_delay_pmf = leg_pmfs.get(li).cloned().unwrap_or_default();
+                    let advice = advices.get(li);
+                    let boarding_suggestion = if live_canceled {
+                        None
+                    } else {
+                        advice.and_then(|a| a.boarding_suggestion.clone())
+                    };
+                    let portion_warning = if live_canceled {
+                        None
+                    } else {
+                        advice.and_then(|a| a.portion_warning.clone())
+                    };
                     LegApiView {
                         trip_idx: l.trip_idx,
                         line_name: l.line_name.clone(),
@@ -2733,6 +2800,8 @@ fn build_itinerary_views(
                         to_bottleneck_added_delay: 0.0,
                         to_station_rho: 0.0,
                         is_bottleneck_hub: false,
+                        boarding_suggestion,
+                        portion_warning,
                     }
                 })
                 .collect();
@@ -3080,10 +3149,20 @@ fn build_simulated_rt(
         for tidx in matched_tidxs {
             simulated_trip_idxs.insert(tidx.0);
             let existing = overlay.trip_rt(tidx).cloned();
-            let track_overrides = existing
-                .as_ref()
-                .map(|tr| tr.track_overrides.clone())
-                .unwrap_or_default();
+            let (
+                track_overrides,
+                platform_ifopt_overrides,
+                coupling_hints,
+                vehicle_sequence_available,
+            ) = match existing.as_ref() {
+                Some(tr) => (
+                    tr.track_overrides.clone(),
+                    tr.platform_ifopt_overrides.clone(),
+                    tr.coupling_hints.clone(),
+                    tr.vehicle_sequence_available,
+                ),
+                None => (Vec::new(), Vec::new(), Vec::new(), None),
+            };
             if adj.cancel {
                 overlay.set_trip(
                     tidx,
@@ -3093,6 +3172,9 @@ fn build_simulated_rt(
                         stop_events: Vec::new(),
                         update_ts: Some(now),
                         track_overrides,
+                        platform_ifopt_overrides,
+                        coupling_hints,
+                        vehicle_sequence_available,
                     },
                 );
             } else {
@@ -3132,6 +3214,9 @@ fn build_simulated_rt(
                         stop_events,
                         update_ts: Some(now),
                         track_overrides,
+                        platform_ifopt_overrides,
+                        coupling_hints,
+                        vehicle_sequence_available,
                     },
                 );
             }
@@ -3354,123 +3439,180 @@ async fn execute_route(
     let job_state = Arc::clone(state);
     let job_snapshot = snapshot.clone();
     let job_req = req.clone();
-    let (route, phase_timings, anchored_overrides) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let t_corr = Instant::now();
-        let view = TimetableRtView::new_cached(
-            &job_snapshot.timetable,
-            &job_overlay,
-            &job_snapshot.coupling_index,
-            &job_extra,
-            &job_pos,
-            &job_neg,
-        )
-        .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
-        .with_user_hub_walks(has_user_walks.then_some(&*job_user_walks))
-        .with_trip_juids(Some(&job_snapshot.trip_juids));
-        let dest_key = job_req.destination.canonical_key();
-        let bypass_corridor_cache = has_user_walks || has_sim;
-        let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
-            // Requests WITH user walk overrides or stateless `sim` bypass `CorridorCache`
-            // entirely (neither read nor written): the cache key is `(destination, mode)`.
-            let cached = if bypass_corridor_cache {
-                None
-            } else {
-                job_snapshot.corridor_cache.get(&dest_key, job_req.mode)
-            };
-            if let Some(cached) = cached {
-                Some(cached)
-            } else {
-                let built = match job_snapshot.static_corridors.for_mode(job_req.mode) {
-                    Some(static_g) if !has_sim => {
-                        Arc::new(compute_backward_corridor_bound_with_static(
-                            &view,
-                            &static_g,
-                            &job_req.destination,
-                            job_state.routing_config.raptor.corridor_config,
-                        ))
-                    }
-                    _ => Arc::new(compute_backward_corridor_bound(
-                        &view,
-                        &job_req.destination,
-                        job_req.mode,
-                        job_state.routing_config.raptor.corridor_config,
-                    )),
+    let (route, boarding_by_itin, phase_timings, anchored_overrides) =
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let t_corr = Instant::now();
+            let view = TimetableRtView::new_cached(
+                &job_snapshot.timetable,
+                &job_overlay,
+                &job_snapshot.coupling_index,
+                &job_extra,
+                &job_pos,
+                &job_neg,
+            )
+            .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
+            .with_user_hub_walks(has_user_walks.then_some(&*job_user_walks))
+            .with_platform_layouts(job_snapshot.platform_layouts.as_deref())
+            .with_trip_juids(Some(&job_snapshot.trip_juids));
+            let dest_key = job_req.destination.canonical_key();
+            let bypass_corridor_cache = has_user_walks || has_sim;
+            let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
+                // Requests WITH user walk overrides or stateless `sim` bypass `CorridorCache`
+                // entirely (neither read nor written): the cache key is `(destination, mode)`.
+                let cached = if bypass_corridor_cache {
+                    None
+                } else {
+                    job_snapshot.corridor_cache.get(&dest_key, job_req.mode)
                 };
-                if !bypass_corridor_cache {
-                    job_snapshot
-                        .corridor_cache
-                        .insert(dest_key, job_req.mode, Arc::clone(&built));
+                if let Some(cached) = cached {
+                    Some(cached)
+                } else {
+                    let built = match job_snapshot.static_corridors.for_mode(job_req.mode) {
+                        Some(static_g) if !has_sim => {
+                            Arc::new(compute_backward_corridor_bound_with_static(
+                                &view,
+                                &static_g,
+                                &job_req.destination,
+                                job_state.routing_config.raptor.corridor_config,
+                            ))
+                        }
+                        _ => Arc::new(compute_backward_corridor_bound(
+                            &view,
+                            &job_req.destination,
+                            job_req.mode,
+                            job_state.routing_config.raptor.corridor_config,
+                        )),
+                    };
+                    if !bypass_corridor_cache {
+                        job_snapshot.corridor_cache.insert(
+                            dest_key,
+                            job_req.mode,
+                            Arc::clone(&built),
+                        );
+                    }
+                    Some(built)
                 }
-                Some(built)
-            }
-        } else {
-            None
-        };
-        struct PhaseTimings {
-            corridor_ms: f64,
-            discover_ms: f64,
-            prune_ms: f64,
-            mc_ms: f64,
-            n_raw: usize,
-            n_pruned: usize,
-        }
-        let corridor_ms = t_corr.elapsed().as_secs_f64() * 1e3;
-        let mut routing_cfg = (*job_state.routing_config).clone();
-        if job_req.deadline_min.is_some() {
-            routing_cfg.day_anchor = Some(EpochSec::new(day_anchor));
-        }
-        let forecast = Arc::clone(&job_snapshot.forecast);
-        job_state.pool.install(|| {
-            let t_disc = Instant::now();
-            let mut cands = discover_candidates_with_corridor(
-                &view,
-                &*forecast,
-                &job_req,
-                &routing_cfg.raptor,
-                corridor.as_deref(),
-            )?;
-            let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
-            let n_raw = cands.len();
-            let t_prune = Instant::now();
-            let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
-            let has_resolved_sim = !job_sim_trip_idxs.is_empty() || !job_sim_juids.is_empty();
-            if pre_mc_cap <= MAX_PRE_MC_CANDIDATES && !has_resolved_sim {
-                prune_candidates_pre_mc(&mut cands);
             } else {
-                prune_candidates_pre_mc_to_cap(
-                    &mut cands,
-                    pre_mc_cap,
-                    &job_sim_trip_idxs,
-                    &job_sim_juids,
-                );
-            }
-            let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
-            let n_pruned = cands.len();
-            let t_mc = Instant::now();
-            let anchored =
-                build_anchored_forecast(&job_snapshot.timetable, &job_overlay, &cands, &*forecast);
-            let resp = match anchored {
-                Some(ref a) => score_candidates(cands, a, &job_req, now, &routing_cfg),
-                None => score_candidates(cands, &*forecast, &job_req, now, &routing_cfg),
+                None
             };
-            let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
-            Ok::<_, ApiError>((
-                resp,
-                PhaseTimings {
-                    corridor_ms,
-                    discover_ms,
-                    prune_ms,
-                    mc_ms,
-                    n_raw,
-                    n_pruned,
-                },
-                anchored.map(AnchoredForecastSource::into_overrides),
-            ))
+            struct PhaseTimings {
+                corridor_ms: f64,
+                discover_ms: f64,
+                prune_ms: f64,
+                mc_ms: f64,
+                n_raw: usize,
+                n_pruned: usize,
+            }
+            let corridor_ms = t_corr.elapsed().as_secs_f64() * 1e3;
+            let mut routing_cfg = (*job_state.routing_config).clone();
+            if job_req.deadline_min.is_some() {
+                routing_cfg.day_anchor = Some(EpochSec::new(day_anchor));
+            }
+            let forecast = Arc::clone(&job_snapshot.forecast);
+            let noop_formation = NoopFormationProvider;
+            let boarding_ctx = job_snapshot.platform_layouts.as_deref().map(|pl| {
+                BoardingScoringContext::new(&view, pl, &noop_formation)
+                    .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
+            });
+            type RoutePoolOutcome = (
+                RouteResponse,
+                HashMap<String, Vec<LegBoardingAdvice>>,
+                PhaseTimings,
+                Option<HashMap<(JourneyUidV2, u32), rtr_routing::StopEventForecast>>,
+            );
+            job_state
+                .pool
+                .install(|| -> Result<RoutePoolOutcome, ApiError> {
+                    let t_disc = Instant::now();
+                    let mut cands = discover_candidates_with_corridor(
+                        &view,
+                        &*forecast,
+                        &job_req,
+                        &routing_cfg.raptor,
+                        corridor.as_deref(),
+                    )?;
+                    let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
+                    let n_raw = cands.len();
+                    let t_prune = Instant::now();
+                    let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
+                    let has_resolved_sim =
+                        !job_sim_trip_idxs.is_empty() || !job_sim_juids.is_empty();
+                    if pre_mc_cap <= MAX_PRE_MC_CANDIDATES && !has_resolved_sim {
+                        prune_candidates_pre_mc(&mut cands);
+                    } else {
+                        prune_candidates_pre_mc_to_cap(
+                            &mut cands,
+                            pre_mc_cap,
+                            &job_sim_trip_idxs,
+                            &job_sim_juids,
+                        );
+                    }
+                    let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
+                    let n_pruned = cands.len();
+                    let t_mc = Instant::now();
+                    let advices_per_cand: Vec<Vec<LegBoardingAdvice>> = match boarding_ctx.as_ref()
+                    {
+                        Some(bctx) => cands
+                            .iter()
+                            .map(|cand| {
+                                compute_itinerary_boarding_advice(
+                                    bctx,
+                                    &cand.legs,
+                                    job_req.walk_pace,
+                                )
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    let anchored = build_anchored_forecast(
+                        &job_snapshot.timetable,
+                        &job_overlay,
+                        &cands,
+                        &*forecast,
+                    );
+                    let resp = match anchored {
+                        Some(ref a) => score_candidates_with_context(
+                            cands,
+                            a,
+                            &job_req,
+                            now,
+                            &routing_cfg,
+                            boarding_ctx.as_ref(),
+                        ),
+                        None => score_candidates_with_context(
+                            cands,
+                            &*forecast,
+                            &job_req,
+                            now,
+                            &routing_cfg,
+                            boarding_ctx.as_ref(),
+                        ),
+                    };
+                    let boarding_by_itin: HashMap<String, Vec<LegBoardingAdvice>> = resp
+                        .itineraries
+                        .iter()
+                        .zip(advices_per_cand)
+                        .map(|(it, adv)| (it.id.clone(), adv))
+                        .collect();
+                    let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
+                    Ok((
+                        resp,
+                        boarding_by_itin,
+                        PhaseTimings {
+                            corridor_ms,
+                            discover_ms,
+                            prune_ms,
+                            mc_ms,
+                            n_raw,
+                            n_pruned,
+                        },
+                        anchored.map(AnchoredForecastSource::into_overrides),
+                    ))
+                })
         })
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
+        .await
+        .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
 
     // Shadow challenger sees the same pre-MC pruned candidate cap and snapshot,
     // and is skipped when the route gate is saturated so it never contends with
@@ -3564,6 +3706,7 @@ async fn execute_route(
         view_forecast,
         snapshot.hub_transfers.as_deref(),
         &route,
+        &boarding_by_itin,
         keep_id.as_deref(),
         day_anchor,
         fastest_expected_duration_min,
@@ -4346,6 +4489,8 @@ mod tests {
             catch_prob: Some(catch),
             is_user_override: false,
             override_key: None,
+            boarding_suggestion: None,
+            guided_catch_prob: None,
             fallbacks: vec![
                 mk_fb(trig * 0.7, joint * 0.7),
                 mk_fb(trig * 0.3, joint * 0.3),
@@ -4544,6 +4689,7 @@ mod tests {
                 // Position 0 has resolved clean track "7"; position 1 has track_changed=true
                 // with an IFOPT-only override that cleans to None.
                 track_overrides: vec![(0, "7".to_string()), (1, "de:08111:6000:1:9".to_string())],
+                ..TripRt::NO_DATA
             },
         );
         let info = lookup_leg_tracks_and_upstream(&tt, &ov, tidx, 1, 2, false);
@@ -4580,6 +4726,7 @@ mod tests {
                 ],
                 update_ts: None,
                 track_overrides: vec![(0, "7".to_string())],
+                ..TripRt::NO_DATA
             },
         );
         let dep_only = lookup_leg_tracks_and_upstream(&tt, &ov, tidx, 1, 2, false);
@@ -4843,12 +4990,14 @@ mod tests {
             best_cvar90_id: None,
             best_p90_id: None,
         };
+        let empty_boarding = HashMap::new();
         let views = build_itinerary_views(
             &tt,
             &ov,
             &NoForecastSource,
             None,
             &route,
+            &empty_boarding,
             None,
             0,
             None,
@@ -5377,6 +5526,8 @@ mod tests {
             to_bottleneck_added_delay: 0.0,
             to_station_rho: 0.0,
             is_bottleneck_hub: false,
+            boarding_suggestion: None,
+            portion_warning: None,
         };
 
         // Stray 0/0 scheduled RT entries must NOT trigger live summary leak on future dates.
@@ -5804,6 +5955,7 @@ mod tests {
                     stop_events: Vec::new(),
                     update_ts: None,
                     track_overrides: Vec::new(),
+                    ..TripRt::NO_DATA
                 },
             );
         };
@@ -5820,6 +5972,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         // Tomorrow: wdc8 delayed +10m, r5d2 stray 0/0 scheduled entry.
@@ -6106,6 +6259,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(now)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let juid = JourneyUidV2::parse("jv2_bebf610852e8b32d").unwrap();
@@ -6161,6 +6315,9 @@ mod tests {
                 base_transfer_walk_before_sec: 0,
                 is_user_override: false,
                 default_transfer_walk_before_sec: 0,
+                transfer_is_same_platform: false,
+                transfer_is_same_island: false,
+                transfer_distance_m: None,
                 run_key,
             }],
             from_static_pass: false,

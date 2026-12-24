@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtr_core::{EpochSec, QueryRequest};
 use rtr_routing::{
-    CandidateItinerary, RouteResponse, RoutingConfig, RoutingPool, TimetableRtView,
-    discover_candidates_with_corridor, score_candidates,
+    BoardingScoringContext, CandidateItinerary, NoopFormationProvider, RouteResponse,
+    RoutingConfig, RoutingPool, TimetableRtView, discover_candidates_with_corridor,
+    score_candidates_with_context,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -381,6 +382,7 @@ impl ShadowForecastSlots {
                 &job.snapshot.route_max_neg_delay,
             )
             .with_hub_transfers(job.snapshot.hub_transfers.as_deref())
+            .with_platform_layouts(job.snapshot.platform_layouts.as_deref())
             .with_trip_juids(Some(&job.snapshot.trip_juids));
             let cached_corr = if job.routing.raptor.enable_corridor_pruning {
                 let dest_key = job.request.destination.canonical_key();
@@ -388,6 +390,11 @@ impl ShadowForecastSlots {
             } else {
                 None
             };
+            let noop_formation = NoopFormationProvider;
+            let boarding_ctx = job.snapshot.platform_layouts.as_deref().map(|pl| {
+                BoardingScoringContext::new(&view, pl, &noop_formation)
+                    .with_hub_transfers(job.snapshot.hub_transfers.as_deref())
+            });
             let result = bg_pool.install(|| {
                 let mut cands = discover_candidates_with_corridor(
                     &view,
@@ -397,12 +404,13 @@ impl ShadowForecastSlots {
                     cached_corr.as_deref(),
                 )?;
                 prune_candidates_pre_mc(&mut cands);
-                Ok::<RouteResponse, rtr_routing::RoutingError>(score_candidates(
+                Ok::<RouteResponse, rtr_routing::RoutingError>(score_candidates_with_context(
                     cands,
                     &*challenger,
                     &job.request,
                     job.now,
                     &job.routing,
+                    boarding_ctx.as_ref(),
                 ))
             });
             match result {
@@ -481,6 +489,9 @@ mod tests {
             base_transfer_walk_before_sec: 0,
             is_user_override: false,
             default_transfer_walk_before_sec: 0,
+            transfer_is_same_platform: false,
+            transfer_is_same_island: false,
+            transfer_distance_m: None,
             run_key,
         };
         Ok(CandidateItinerary {

@@ -6770,6 +6770,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         overlay.trips.insert(
@@ -6785,6 +6786,7 @@ mod tests {
                 ],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         (tt, overlay)
@@ -7131,6 +7133,7 @@ mod tests {
                 ],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
 
@@ -7354,6 +7357,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         overlay.trips.insert(
@@ -7373,6 +7377,7 @@ mod tests {
                 ],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
 
@@ -7533,6 +7538,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         overlay.trips.insert(
@@ -7549,6 +7555,7 @@ mod tests {
                 }],
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
 
@@ -7573,6 +7580,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
 
@@ -8065,6 +8073,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let clock = FixedClock((hr + 1) * 3600 + 300);
@@ -8120,6 +8129,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: None,
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let clock = FixedClock((hr + 1) * 3600 + 300);
@@ -8142,6 +8152,7 @@ mod tests {
             stop_events: Vec::new(),
             update_ts: Some(EpochSec::new(now - 120)),
             track_overrides: vec![(0, "5 A".to_string())],
+            ..TripRt::NO_DATA
         };
         overlay.trips.insert(TripIdx(0), t0_rt.clone());
 
@@ -8801,6 +8812,7 @@ mod tests {
             ],
             update_ts: Some(EpochSec::new(shifted_now - ris_age_target_sec)),
             track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
         };
         overlay.trips.insert(TripIdx(0), t0_rt);
 
@@ -9041,6 +9053,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(now)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         open_ov.feed_meta.push(FeedRtMeta {
@@ -9074,6 +9087,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(now + 10)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         gated_ov.feed_meta.push(FeedRtMeta {
@@ -9395,6 +9409,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(now)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut spec = tiny_spec();
@@ -9614,6 +9629,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(now)),
                 track_overrides: vec![(0, "5".to_string())],
+                ..TripRt::NO_DATA
             },
         );
         // TrackChanged-only update with zero delay observations.
@@ -9634,6 +9650,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(now)),
                 track_overrides: vec![(0, "7".to_string())],
+                ..TripRt::NO_DATA
             },
         );
         // Delay observation only at stop 1 (stop 0 is NoData).
@@ -9654,6 +9671,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(now)),
                 track_overrides: vec![(0, "4".to_string())],
+                ..TripRt::NO_DATA
             },
         );
 
@@ -9930,6 +9948,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(now + 60)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let mut near_src = InMemoryForecastSource::new(ForecastSnapshotMeta {

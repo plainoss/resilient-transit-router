@@ -220,6 +220,17 @@ pub struct InterLevelEdge {
     pub step_free: bool,
 }
 
+/// Contracted GTFS `pathways.txt` walking prior between two boardable stops.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PathwayPrior {
+    pub from: StopIdx,
+    pub to: StopIdx,
+    pub walk_sec: u32,
+    pub step_free: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pathway_length_m: Option<f32>,
+}
+
 /// A GTFS `block_id` on one service date: trips run by the same vehicle,
 /// sorted by first departure. Passengers may stay seated between consecutive
 /// trips whose last/first stops coincide (same cluster) in time order.

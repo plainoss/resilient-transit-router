@@ -580,6 +580,7 @@ impl RtDeltaFrame {
                             stop_events,
                             update_ts: snapshot_ts,
                             track_overrides: Vec::new(),
+                            ..TripRt::NO_DATA
                         }),
                     });
                 }
@@ -925,6 +926,7 @@ mod tests {
                 stop_events: vec![],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: vec![],
+                ..TripRt::NO_DATA
             },
         );
         prev.set_trip(
@@ -935,6 +937,7 @@ mod tests {
                 stop_events: vec![],
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: vec![],
+                ..TripRt::NO_DATA
             },
         );
 
@@ -956,6 +959,7 @@ mod tests {
                 }],
                 update_ts: Some(EpochSec::new(1060)),
                 track_overrides: vec![],
+                ..TripRt::NO_DATA
             },
         );
 
@@ -1083,6 +1087,7 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1060)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
 

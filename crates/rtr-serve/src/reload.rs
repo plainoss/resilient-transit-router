@@ -3,18 +3,24 @@
 //! Runs on `spawn_blocking` (never on the routing pool) under a single-flight
 //! gate. The swap is atomic w.r.t. request snapshots ([`crate::World`]).
 
+use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, Days, NaiveDate};
 use chrono_tz::Europe::Berlin;
 use rtr_core::EpochSec;
 use rtr_ingest::{IngestOptions, ingest_gtfs_pair_from_dir};
+use rtr_routing::{PlatformLayoutIndex, PlatformLayoutsConfig};
 use serde::Serialize;
 
 use crate::audit::AuditEvent;
-use crate::config::{parse_transfer_times_json, resolve_transfer_times_path};
+use crate::config::{
+    ServeConfig, TransferTimesConfig, parse_hub_islands_json, parse_platform_layouts_json,
+    parse_transfer_times_json, resolve_platform_layouts_path, resolve_transfer_times_path,
+};
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::world::PlatformLayoutsExtras;
 
 /// Summary of a completed reload.
 #[derive(Debug, Clone, Serialize)]
@@ -81,6 +87,110 @@ pub fn summarize_service_dates(
     (formatted, min_date, max_date, days_remaining)
 }
 
+fn find_existing_file(file_name: &str, candidates: &[Option<&Path>]) -> Option<std::path::PathBuf> {
+    candidates.iter().flatten().find_map(|dir| {
+        let p = dir.join(file_name);
+        p.is_file().then_some(p)
+    })
+}
+
+fn read_transfer_times_config(
+    config: &ServeConfig,
+    fallback_dir: Option<&Path>,
+) -> Result<Option<TransferTimesConfig>, ApiError> {
+    let explicit_tt = config.transfer_times_path.as_deref();
+    let resolved_tt = resolve_transfer_times_path(explicit_tt, config.data_dir.as_deref())
+        .or_else(|| resolve_transfer_times_path(None, fallback_dir));
+    let Some(tt_path) = resolved_tt else {
+        return Ok(None);
+    };
+    match parse_transfer_times_json(&tt_path) {
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(err) if explicit_tt.is_some() => Err(ApiError::Internal(err)),
+        Err(err) => {
+            tracing::warn!(%err, "ignoring unreadable auto-discovered transfer_times.json");
+            Ok(None)
+        }
+    }
+}
+
+fn read_platform_layouts_with_extras(
+    config: &ServeConfig,
+    fallback_dir: Option<&Path>,
+) -> Result<Option<(PlatformLayoutsConfig, PlatformLayoutsExtras)>, ApiError> {
+    let explicit_pl = config.platform_layouts_path.as_deref();
+    let resolved_pl = resolve_platform_layouts_path(explicit_pl, config.data_dir.as_deref())
+        .or_else(|| fallback_dir.and_then(|d| resolve_platform_layouts_path(None, Some(d))));
+    let Some(pl_path) = resolved_pl else {
+        return Ok(None);
+    };
+    let cfg = match parse_platform_layouts_json(&pl_path) {
+        Ok(cfg) => cfg,
+        Err(err) if explicit_pl.is_some() => {
+            return Err(ApiError::Internal(err));
+        }
+        Err(err) => {
+            tracing::warn!(%err, path = %pl_path.display(), "ignoring unreadable auto-discovered platform_layouts.json");
+            return Ok(None);
+        }
+    };
+
+    let search_dirs = [config.data_dir.as_deref(), pl_path.parent(), fallback_dir];
+    let mut extras = PlatformLayoutsExtras::default();
+    if let Some(hp_path) = find_existing_file("hub_platforms.json", &search_dirs) {
+        match std::fs::read_to_string(&hp_path) {
+            Ok(raw) => {
+                match PlatformLayoutIndex::parse_hub_platforms_p_swap(&raw) {
+                    Ok(p_swap) => extras.p_swap_by_hub_cat = Some(p_swap),
+                    Err(err) => {
+                        tracing::warn!(%err, path = %hp_path.display(), "failed to parse hub_platforms p_swap")
+                    }
+                }
+                match parse_hub_islands_json(&raw) {
+                    Ok(islands) => extras.hub_islands = Some(islands),
+                    Err(err) => {
+                        tracing::warn!(%err, path = %hp_path.display(), "failed to parse hub_platforms hub_islands")
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, path = %hp_path.display(), "unreadable hub_platforms.json");
+            }
+        }
+    }
+    if let Some(cb_path) = find_existing_file("cross_border_stations.json", &search_dirs) {
+        match std::fs::read_to_string(&cb_path) {
+            Ok(raw) => match PlatformLayoutIndex::parse_kopfbahnhof_keys(&raw) {
+                Ok(keys) => extras.kopfbahnhof_keys = Some(keys),
+                Err(err) => {
+                    tracing::warn!(%err, path = %cb_path.display(), "failed to parse kopfbahnhof_keys")
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, path = %cb_path.display(), "unreadable cross_border_stations.json");
+            }
+        }
+    }
+
+    Ok(Some((cfg, extras)))
+}
+
+/// Loads and validates `platform_layouts.json` (plus optional `hub_platforms.json`
+/// `p_swap_by_hub_cat` / `hub_islands` and `cross_border_stations.json`
+/// `kopfbahnhof_keys`) into `state.world`.
+///
+/// Returns `Err` when an explicit `platform_layouts_path` fails validation/read,
+/// and logs a warning while ignoring an unreadable auto-discovered file.
+pub fn load_platform_layouts_for_state(
+    state: &AppState,
+    fallback_dir: Option<&Path>,
+) -> Result<(), ApiError> {
+    if let Some((cfg, extras)) = read_platform_layouts_with_extras(&state.config, fallback_dir)? {
+        state.world.set_platform_layouts_with_extras(cfg, extras);
+    }
+    Ok(())
+}
+
 /// Loads the static GTFS pair from the configured [`crate::ReloadSource`] and
 /// swaps it in (resetting the overlay), then triggers an RT refresh.
 pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, ApiError> {
@@ -102,19 +212,12 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
         source.service_dates.clone()
     };
 
-    let explicit_tt = state.config.transfer_times_path.as_deref();
-    let resolved_tt = resolve_transfer_times_path(explicit_tt, Some(source.gtfs_dir.as_path()));
-    if let Some(tt_path) = resolved_tt {
-        match parse_transfer_times_json(&tt_path) {
-            Ok(cfg) => state.world.set_transfer_times(cfg),
-            Err(err) if explicit_tt.is_some() => {
-                return Err(ApiError::Internal(err));
-            }
-            Err(err) => {
-                tracing::warn!(%err, "ignoring unreadable auto-discovered transfer_times.json");
-            }
-        }
-    }
+    // Parse & validate sidecar configs up front so a bad explicit file rejects
+    // before ingest and a failed ingest leaves `state.world` untouched.
+    let pending_transfer_times =
+        read_transfer_times_config(&state.config, Some(source.gtfs_dir.as_path()))?;
+    let pending_platform_layouts =
+        read_platform_layouts_with_extras(&state.config, Some(source.gtfs_dir.as_path()))?;
 
     let started = std::time::Instant::now();
     let dir = source.gtfs_dir.clone();
@@ -150,6 +253,12 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
     };
     let (loaded_dates, min_date, max_date, days_remaining) =
         summarize_service_dates(effective_dates, today);
+    if let Some(cfg) = pending_transfer_times {
+        state.world.set_transfer_times(cfg);
+    }
+    if let Some((cfg, extras)) = pending_platform_layouts {
+        state.world.set_platform_layouts_with_extras(cfg, extras);
+    }
     let transfer_times_hubs = state.world.transfer_times_hubs();
     let tt = Arc::new(tt);
     let out = ReloadReport {

@@ -133,6 +133,7 @@ fn hub_rules(tt: &Timetable) -> rtr_routing::CompiledHubTransfers {
             same_zone_floor_sec: 240,
             zone_same_sec: Default::default(),
             zone_pairs: Vec::new(),
+            ..HubTransferRule::default()
         },
     );
     rules.compile_for(tt)

@@ -8,7 +8,10 @@ use rtr_core::{
     ClusterEpoch, ClusterId, JourneyUidV2, LevelTag, OperatorUid, RealtimeState, RtEpoch,
     SchedEpoch, StopId, TicketMode,
 };
+use rtr_timetable::{haversine_m, rt_overlay::RtCouplingHint};
 use serde::{Deserialize, Serialize};
+
+use crate::hub_transfers::ServiceDate;
 
 /// Origin/destination cluster member platform with UNSCALED `access_sec`.
 ///
@@ -82,6 +85,21 @@ impl ViewStopRt {
     pub const fn is_unavailable(self) -> bool {
         self.state.is_unavailable()
     }
+}
+
+/// Wing-train coupling kind exposed through [`TimetableView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ViewCouplingKind {
+    Split,
+    Join,
+}
+
+/// Static split/join coupling link between two trips at `at_stop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewCoupling {
+    pub kind: ViewCouplingKind,
+    pub at_stop: u32,
+    pub peer_trip: u32,
 }
 
 /// Static route/trip metadata required by RAPTOR, mode masking, and dedup.
@@ -250,6 +268,126 @@ pub trait TimetableView: Sync {
         None
     }
 
+    // ---- Boarding position & platform/pathway hooks (defaulted for compat) ----
+
+    /// Canonical IFOPT or EVA/UIC identifier for `stop`, if known.
+    #[inline]
+    fn stop_global_ref(&self, _stop: u32) -> Option<&str> {
+        None
+    }
+
+    /// Static `platform_code` (or `<island>:<track>`) for `stop`, if known.
+    #[inline]
+    fn stop_platform_code(&self, _stop: u32) -> Option<&str> {
+        None
+    }
+
+    /// WGS84 `(lat, lon)` coordinates for `stop`, if known.
+    #[inline]
+    fn stop_coords(&self, _stop: u32) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Contracted GTFS `pathways.txt` length (metres) between `from_stop` and `to_stop`.
+    #[inline]
+    fn pathway_length_m(&self, _from_stop: u32, _to_stop: u32) -> Option<f32> {
+        None
+    }
+
+    /// Live quay IFOPT override at `(trip, pos)`, if available.
+    #[inline]
+    fn platform_ifopt_at(&self, _trip: u32, _pos: usize) -> Option<String> {
+        None
+    }
+
+    /// Static `platform_code` at `(trip, pos)`.
+    #[inline]
+    fn static_track_at(&self, trip: u32, pos: usize) -> Option<String> {
+        self.trip_stop_at(trip, pos)
+            .and_then(|st| self.stop_platform_code(st.stop).map(str::to_string))
+    }
+
+    /// Service date of `trip`.
+    #[inline]
+    fn trip_service_date(&self, _trip: u32) -> Option<ServiceDate> {
+        None
+    }
+
+    /// Static headsign (`trip_headsign`) of `trip`.
+    #[inline]
+    fn trip_headsign(&self, _trip: u32) -> Option<&str> {
+        None
+    }
+
+    /// Static `direction_id` of `trip`.
+    #[inline]
+    fn trip_direction_id(&self, _trip: u32) -> Option<u8> {
+        None
+    }
+
+    /// Static split/join couplings involving `trip`.
+    #[inline]
+    fn trip_couplings(&self, _trip: u32) -> Vec<ViewCoupling> {
+        Vec::new()
+    }
+
+    /// Live coupling/replacement hints attached to `trip`.
+    #[inline]
+    fn trip_rt_coupling_hints(&self, _trip: u32) -> Vec<RtCouplingHint> {
+        Vec::new()
+    }
+
+    /// Whether upstream live vehicle-sequence / consist data is flagged available for `trip`.
+    #[inline]
+    fn trip_vehicle_sequence_available(&self, _trip: u32) -> Option<bool> {
+        None
+    }
+
+    /// Cluster display name of `stop`'s cluster, if known.
+    #[inline]
+    fn cluster_name(&self, _stop: u32) -> Option<&str> {
+        None
+    }
+
+    /// Best-available physical transfer distance (metres) between `from_stop` and `to_stop`
+    /// (`pathway_length_m` first, then `haversine_m` between stop coordinates).
+    #[inline]
+    fn transfer_distance_m(&self, from_stop: u32, to_stop: u32) -> Option<f64> {
+        if from_stop == to_stop {
+            return Some(0.0);
+        }
+        if let Some(len) = self.pathway_length_m(from_stop, to_stop)
+            && len.is_finite()
+            && len >= 0.0
+        {
+            return Some(f64::from(len));
+        }
+        let (lat1, lon1) = self.stop_coords(from_stop)?;
+        let (lat2, lon2) = self.stop_coords(to_stop)?;
+        let d = haversine_m(lat1, lon1, lat2, lon2);
+        (d.is_finite() && d >= 0.0).then_some(d)
+    }
+
+    /// Coordinates of stop at `(trip, pos)`.
+    #[inline]
+    fn trip_stop_coords(&self, trip: u32, pos: usize) -> Option<(f64, f64)> {
+        self.trip_stop_at(trip, pos)
+            .and_then(|st| self.stop_coords(st.stop))
+    }
+
+    /// Returns `true` when `stop_a` (with optional resolved `track_a`) and `stop_b`
+    /// (with optional resolved `track_b`) share the same physical platform island.
+    #[inline]
+    fn same_island_for_tracks(
+        &self,
+        _stop_a: u32,
+        _track_a: Option<&str>,
+        _stop_b: u32,
+        _track_b: Option<&str>,
+    ) -> bool {
+        false
+    }
+
     // ---- Fast zero-allocation / metadata-light hooks (defaulted for compat) ----
 
     /// Lightweight check for `is_long_distance` without computing `JourneyUidV2`.
@@ -386,7 +524,10 @@ pub trait TimetableView: Sync {
 
     /// Invokes `f` with a zero-copy [`TripStopTimes`] view of `trip`.
     #[inline]
-    fn with_trip_stop_times<R>(&self, trip: u32, f: impl FnOnce(TripStopTimes<'_>) -> R) -> R {
+    fn with_trip_stop_times<R>(&self, trip: u32, f: impl FnOnce(TripStopTimes<'_>) -> R) -> R
+    where
+        Self: Sized,
+    {
         let owned = self.trip_stop_times(trip);
         f(TripStopTimes::Flat(&owned))
     }
@@ -399,7 +540,10 @@ pub trait TimetableView: Sync {
         route: u32,
         k: u32,
         f: impl FnOnce(TripStopTimes<'_>) -> R,
-    ) -> R {
+    ) -> R
+    where
+        Self: Sized,
+    {
         if let Some((first, _)) = self.route_trip_range(route) {
             self.with_trip_stop_times(first.saturating_add(k), f)
         } else {

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CascadeSection } from '../components/CascadeSection';
 import {
   IconArrowBack,
+  IconBoarding,
   IconBolt,
   IconCheck,
   IconChevronRight,
@@ -11,6 +12,7 @@ import {
   IconExpandLess,
   IconExpandMore,
   IconSparkle,
+  IconTrendingUp,
   IconWalk,
   IconWarning,
 } from '../components/Icons';
@@ -20,6 +22,7 @@ import { useRouteData } from '../context/RouteDataContext';
 import { forecastLabel, legNoLiveText } from '../forecast';
 import type { LegInfo, ResilientItinerary, TripTrajectoryResponse } from '../types';
 import {
+  boardingTierLabel,
   buildCascadeScenarios,
   canceledTimeFlags,
   classifyTransitProduct,
@@ -32,6 +35,9 @@ import {
   fmtDur,
   fmtFeedFreshness,
   fmtTime,
+  formatBoardingBucket,
+  formatBoardingLabel,
+  formatBoardingSavings,
   formatTrainLabel,
   itinEffDur,
   itinEstArrMin,
@@ -40,12 +46,14 @@ import {
   legDbArrDelay,
   legDbDepDelay,
   legEstDepDelay,
+  legPortionWarningText,
   legTrackChanged,
   okToneClass,
   pct,
   pct1,
   productColors,
   shortHubName,
+  shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
   targetProb,
   todayLocalISO,
@@ -63,7 +71,7 @@ export function ConnectionDetailRoute() {
   const navigate = useNavigate();
   const matchRoute = useMatchRoute();
   const isTripView = Boolean(matchRoute({ to: '/connection/$depId/trip/$tripId', fuzzy: true }));
-  const { routeData, loading, live, simParam, rtRefreshSeq, hubWalks, simOverrides, injectDisruption, clearSim, setHubWalk, resetHubWalk, clearAllHubWalks } = useRouteData();
+  const { routeData, loading, live, simParam, rtRefreshSeq, hubWalks, showBoardingTips, simOverrides, injectDisruption, clearSim, setHubWalk, resetHubWalk, clearAllHubWalks } = useRouteData();
   const compact = useCompactView(720);
   const tripDate = search.date || todayLocalISO();
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -864,6 +872,9 @@ export function ConnectionDetailRoute() {
                       });
                       const trackChg = legTrackChanged(lg);
                       const schedDur = Math.max(1, lg.arr_min - lg.dep_min);
+                      const boardingSug =
+                        showBoardingTips && !lg.live_canceled ? lg.boarding_suggestion ?? null : null;
+                      const portionWarn = legPortionWarningText(lg, showBoardingTips);
                       const interCount = lg.intermediate_stops_count;
                       const hasInlineStops = interCount == null || interCount > 0;
                       const isInlineOpen = Boolean(expandedInlineLegs[li]);
@@ -936,6 +947,50 @@ export function ConnectionDetailRoute() {
                                     </span>
                                   )}
                                 </div>
+                                {boardingSug ? (() => {
+                                  const sector = boardingSug.sector_range?.trim();
+                                  const coach = boardingSug.coach_range?.trim();
+                                  const portionNote = boardingSug.portion_note?.trim();
+                                  const savingsTxt = formatBoardingSavings(boardingSug);
+                                  return (
+                                    <div
+                                      className="itin-boarding-strip"
+                                      role="note"
+                                      data-testid="boarding-suggestion"
+                                      data-boarding-tier={boardingSug.tier}
+                                      title={boardingSug.rationale || undefined}
+                                      aria-label={`${formatBoardingLabel(boardingSug)}, ${savingsTxt}`}
+                                    >
+                                      <div className="itin-boarding-main">
+                                        <span className="itin-boarding-primary">
+                                          <IconBoarding size={13} />
+                                          <span>{formatBoardingBucket(boardingSug.bucket)}</span>
+                                        </span>
+                                        {sector && (
+                                          <span className="itin-boarding-detail">Sectors {sector}</span>
+                                        )}
+                                        {coach && (
+                                          <span className="itin-boarding-detail">Coaches {coach}</span>
+                                        )}
+                                        <span className="itin-boarding-savings">{savingsTxt}</span>
+                                        <span className={`itin-boarding-tier is-${boardingSug.tier}`}>
+                                          {boardingTierLabel(boardingSug.tier)}
+                                        </span>
+                                        {portionNote && (
+                                          <span className="itin-boarding-portion">{portionNote}</span>
+                                        )}
+                                      </div>
+                                      {boardingSug.rationale && (
+                                        <div className="itin-boarding-rationale">{boardingSug.rationale}</div>
+                                      )}
+                                    </div>
+                                  );
+                                })() : portionWarn ? (
+                                  <div className="itin-portion-warning" data-testid="portion-warning" role="note">
+                                    <IconWarning size={13} />
+                                    <span>{portionWarn}</span>
+                                  </div>
+                                ) : null}
                               </div>
                             </div>
 
@@ -1313,28 +1368,40 @@ export function ConnectionDetailRoute() {
                                           </span>
                                         ) : null}
                                       </div>
-                                        <button
-                                          type="button"
-                                          className={`itin-catch-pill ${isWalkTooLong ? 'badge-bad' : trTone} itin-catch-btn`}
-                                          onClick={selectTransfer}
-                                          aria-label={`Select ${hubShort} transfer risk (${
-                                            hasCanceledLeg
-                                              ? risk?.reason || 'Canceled'
+                                        <div className="itin-catch-group">
+                                          <button
+                                            type="button"
+                                            className={`itin-catch-pill ${isWalkTooLong ? 'badge-bad' : trTone} itin-catch-btn`}
+                                            onClick={selectTransfer}
+                                            aria-label={`Select ${hubShort} transfer risk (${
+                                              hasCanceledLeg
+                                                ? risk?.reason || 'Canceled'
+                                                : isWalkTooLong
+                                                ? 'Infeasible with custom walk'
+                                                : tn.catch_prob != null
+                                                ? `${pct(tn.catch_prob)} catch`
+                                                : fcLabel.short
+                                            })`}
+                                          >
+                                            {hasCanceledLeg
+                                              ? 'Unavailable'
                                               : isWalkTooLong
-                                              ? 'Infeasible with custom walk'
+                                              ? 'Too tight'
                                               : tn.catch_prob != null
                                               ? `${pct(tn.catch_prob)} catch`
-                                              : fcLabel.short
-                                          })`}
-                                        >
-                                          {hasCanceledLeg
-                                            ? 'Unavailable'
-                                            : isWalkTooLong
-                                            ? 'Too tight'
-                                            : tn.catch_prob != null
-                                            ? `${pct(tn.catch_prob)} catch`
-                                            : fcLabel.short}
-                                        </button>
+                                              : fcLabel.short}
+                                          </button>
+                                          {!hasCanceledLeg && !isWalkTooLong && showBoardingTips && shouldShowGuidedCatchHint(tn) && (
+                                            <span
+                                              className="itin-guided-catch-hint"
+                                              data-testid="guided-catch-hint"
+                                              title={`Baseline ${pct(tn.catch_prob)} catch without boarding guidance; ${pct(tn.guided_catch_prob)} if you ${formatBoardingLabel(tn.boarding_suggestion!).toLowerCase()}`}
+                                            >
+                                              <IconTrendingUp size={12} />
+                                              <span>{pct(tn.guided_catch_prob)} w/ boarding tip</span>
+                                            </span>
+                                          )}
+                                        </div>
                                     </div>
                                     <button
                                       type="button"

@@ -551,6 +551,7 @@ mod tests {
         Clock, ClusterEpoch, EpochSec, LevelTag, OpenLicense, RouteId, SchedEpoch, StopId, TripId,
         TzId,
     };
+    use rtr_ingest::{BoardConfiguration, LiveRtAdapter, OpenBoardsAdapter};
     use rtr_serve::{AuditBus, ServeConfig};
     use rtr_timetable::{
         LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
@@ -830,6 +831,202 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&tmp);
+        drop(state);
+        audit_task.abort();
+        let _ = audit_task.await;
+    }
+
+    #[tokio::test]
+    async fn openboards_ifopt_coupling_and_vehicle_seq_stay_gated_and_never_leak_to_open_overlay() {
+        let ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 23)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("S1").unwrap(),
+                name: "Frankfurt(Main)Hbf".into(),
+                lat: 50.107,
+                lon: 8.663,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("6".into()),
+                global_ref: Some("de:06412:10:0:6".into()),
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("S2").unwrap(),
+                name: "Mannheim Hbf".into(),
+                lat: 49.4793,
+                lon: 8.4689,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("4".into()),
+                global_ref: Some("de:08222:2417:0:4".into()),
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed: fv,
+                id: RouteId::new("R1").unwrap(),
+                agency: None,
+                operator_uid: None,
+                agency_name: None,
+                short_name: "RE 14".into(),
+                long_name: String::new(),
+                route_type: 106,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let t_id = TripId::new("T_RE14A").unwrap();
+        b.add_trip(RawTrip {
+            feed: fv,
+            line_key: line,
+            id: t_id.clone(),
+            service_date: d,
+            short_name: "17699".into(),
+            headsign: "Mannheim".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(ts),
+                        dep: SchedEpoch::from_utc(ts),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(ts + 3600),
+                        dep: SchedEpoch::from_utc(ts + 3600),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = Arc::new(b.build().unwrap());
+        let tidx = tt.trip_idx(&t_id, d).unwrap();
+
+        let raw_json = br#"{
+            "departures":[{
+                "journeyId":"j1",
+                "evaNumber":"8000105",
+                "time":"2026-12-23T12:03:00Z",
+                "timeSchedule":"2026-12-23T12:00:00Z",
+                "timeType":"REAL",
+                "transport":{"category":"RE","journeyNumber":17699,"line":{"name":"RE 14"},"type":"REGIONAL_TRAIN"},
+                "platform":{"name":"7","ifopt":"de:06412:10:0:7"},
+                "platformSchedule":{"name":"6","ifopt":"de:06412:10:0:6"},
+                "vehicleSequenceAvailable":true,
+                "travelsWith":[{
+                    "journeyID":"j2",
+                    "category":"RE",
+                    "journeyNumber":17697,
+                    "line":{"name":"RE 14"},
+                    "destination":{"evaNumber":"8000244","name":"Mannheim Hbf"},
+                    "separationAt":{"evaNumber":"8000244","name":"Mannheim Hbf"}
+                }]
+            }],
+            "stopPlaces":[{"evaNumber":"8000105","ifopt":"de:06412:10","localizedNames":[{"name":"Frankfurt(Main)Hbf"}]}]
+        }"#;
+
+        let mut crosswalk = StationCrosswalk::default();
+        let resolver = TieredStopResolver::build(&tt, &crosswalk);
+        let matcher = TripMatcher::build(&tt);
+        let mut health = HealthCounters::new(900);
+        let adapter = OpenBoardsAdapter::new(
+            FeedId::new("openboards").unwrap(),
+            BoardDirection::Departure,
+            vec!["8000105".to_string()],
+            BoardConfiguration::Direct,
+        );
+        assert!(adapter.is_commercial_gated());
+        let licensed = adapter
+            .decode_bytes_into_overlay(
+                raw_json,
+                EpochSec::new(ts),
+                &tt,
+                &mut crosswalk,
+                &resolver,
+                &matcher,
+                &mut health,
+                1,
+            )
+            .unwrap();
+        let gated_payload = match licensed {
+            rtr_ingest::LicensedRtOverlay::Gated(g) => g,
+            rtr_ingest::LicensedRtOverlay::Open(_) => panic!("must be commercial_gated"),
+        };
+
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock(AtomicI64::new(ts)));
+        let (audit, audit_task) = AuditBus::spawn(16, Arc::clone(&clock), None);
+        let state = AppState::new(
+            ServeConfig {
+                rt_openboards_enabled: true,
+                allow_no_forecast: true,
+                ..ServeConfig::default()
+            },
+            clock,
+            audit,
+            None,
+        )
+        .unwrap();
+        state.world.install_timetable(tt);
+        let epoch = state.world.epoch();
+        assert!(
+            state
+                .world
+                .publish_gated_overlay(epoch, gated_payload, health)
+        );
+
+        let served = state.world.overlay();
+        assert!(served.contains_commercial_gated());
+        assert_eq!(
+            served.live_platform_ifopt_at(tidx, 0),
+            Some("de:06412:10:0:7")
+        );
+        let tr = served.trip_rt(tidx).unwrap();
+        assert_eq!(tr.vehicle_sequence_available, Some(true));
+        assert_eq!(tr.coupling_hints.len(), 1);
+        assert_eq!(
+            tr.coupling_hints[0].kind,
+            rtr_timetable::rt_overlay::RtCouplingKind::TravelsWith
+        );
+
+        // Open overlay (used by ML/WAL/Bronze) MUST remain completely clean.
+        let open = state.world.open_overlay();
+        assert!(!open.contains_commercial_gated());
+        assert!(open.trips.is_empty());
+        assert_eq!(open.live_platform_ifopt_at(tidx, 0), None);
+
         drop(state);
         audit_task.abort();
         let _ = audit_task.await;
