@@ -23,8 +23,8 @@ use crate::error::Result;
 use crate::forecast::{ForecastAvailability, ForecastSource, StopEventForecast};
 use crate::pool::RoutingPool;
 use crate::raptor::{
-    CandidateItinerary, RaptorConfig, discover_candidates, discover_candidates_with_corridor,
-    is_false, is_zero_u32, scale_intermediate_transfer_sec,
+    CandidateItinerary, CandidateTransitLeg, RaptorConfig, discover_candidates,
+    discover_candidates_with_corridor, is_false, is_zero_u32, scale_intermediate_transfer_sec,
 };
 use crate::rng::{AntitheticTrialRng, DEFAULT_MC_TRIALS, DeterministicRng, RngSeedRecord};
 use crate::timetable_view::TimetableView;
@@ -155,6 +155,18 @@ pub struct ResilientItinerary {
     pub risk_upper_bound: i64,
 }
 
+#[inline]
+fn is_delayed_earlier_catch_pair(
+    prev_sched_arr: SchedEpoch,
+    next_sched_dep: SchedEpoch,
+    next_rt_dep: Option<RtEpoch>,
+    next_rt_state: RealtimeState,
+) -> bool {
+    next_sched_dep.get() < prev_sched_arr.get()
+        && !next_rt_state.is_unavailable()
+        && next_rt_dep.is_some_and(|d| d.get() > next_sched_dep.get())
+}
+
 /// Returns `true` when any transfer is only feasible because the onward
 /// train runs late (`next.sched_dep < prev.sched_arr` with `next` available
 /// and actually departing later than scheduled).
@@ -164,9 +176,17 @@ fn legs_have_delayed_earlier_catch(legs: &[LegSummary]) -> bool {
         let (Some(prev), Some(next)) = (w.first(), w.get(1)) else {
             return false;
         };
-        next.sched_dep.get() < prev.sched_arr.get()
-            && !next.rt_state.is_unavailable()
-            && next.rt_dep.is_some_and(|d| d.get() > next.sched_dep.get())
+        is_delayed_earlier_catch_pair(prev.sched_arr, next.sched_dep, next.rt_dep, next.rt_state)
+    })
+}
+
+#[inline]
+fn candidate_legs_have_delayed_earlier_catch(legs: &[CandidateTransitLeg]) -> bool {
+    legs.windows(2).any(|w| {
+        let (Some(prev), Some(next)) = (w.first(), w.get(1)) else {
+            return false;
+        };
+        is_delayed_earlier_catch_pair(prev.sched_arr, next.sched_dep, next.rt_dep, next.rt_state)
     })
 }
 
@@ -481,7 +501,15 @@ fn rescore_candidate(
     let theta = f64::from(req.theta.max(0.0));
     let dep0_min = cand.dep_sched.get() as f64 / 60.0;
     let cand_arr_min = cand.arr_sched.get() as f64 / 60.0;
-    let sched_dur_min = (cand_arr_min - dep0_min).max(0.0);
+    let has_delayed_catch = cand.arr_sched.get() < cand.dep_sched.get()
+        || candidate_legs_have_delayed_earlier_catch(&cand.legs);
+    let (plan_arr_min, sched_dur_min) = if has_delayed_catch {
+        let dep_eff_min = cand.dep_rt.map_or(cand.dep_sched.get(), RtEpoch::get) as f64 / 60.0;
+        let arr_eff_min = cand.arr_rt.map_or(cand.arr_sched.get(), RtEpoch::get) as f64 / 60.0;
+        (arr_eff_min, (arr_eff_min - dep_eff_min).max(0.0))
+    } else {
+        (cand_arr_min, (cand_arr_min - dep0_min).max(0.0))
+    };
     let miss_pen_tr = miss_penalty_min.max(0.0);
     let miss_pen_cancel = miss_penalty_min.max(0.0);
 
@@ -564,7 +592,7 @@ fn rescore_candidate(
                         trial_missed = true;
                     }
                     miss_extra_penalty += miss_pen_cancel;
-                    cur_arr_min = cur_arr_min.max(cand_arr_min);
+                    cur_arr_min = cur_arr_min.max(plan_arr_min);
                     break;
                 }
 
@@ -586,7 +614,7 @@ fn rescore_candidate(
                             trial_missed = true;
                         }
                         miss_extra_penalty += miss_pen_cancel;
-                        cur_arr_min = cur_arr_min.max(cand_arr_min);
+                        cur_arr_min = cur_arr_min.max(plan_arr_min);
                         break;
                     } else {
                         let u_cond = (u / fc.surv).clamp(0.0, 1.0 - 1e-12);
@@ -1873,6 +1901,207 @@ mod tests {
         let it_early = &resp.itineraries[3];
         assert!(!it_early.has_delayed_earlier_catch());
         assert!((it_early.scheduled_duration_min - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rescore_delayed_earlier_catch_aligns_baseline_and_cancel_floor() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "nj_feeder");
+        let u2 = make_uid(&op, "ice22_late");
+        let u3 = make_uid(&op, "ice20_feeder");
+
+        // Feeder arrives at +25m (well before credited live departure -25 + (74-1)*0.85 = +37.05m)
+        // so MC trials catch cleanly and measure delay against effective 66m/78m, not 0m/6m.
+        let nj = test_leg(&op, &u1, "han", "goe", 0, 25 * 60, None, 0, 0);
+        let mut ice22 = test_leg(
+            &op,
+            &u2,
+            "goe",
+            "ks",
+            -25 * 60,
+            -6 * 60,
+            Some(66 * 60),
+            84,
+            84,
+        );
+        ice22.rt_dep = Some(RtEpoch::from_utc(49 * 60));
+        ice22.dep_delay_sec = Some(4440);
+        ice22.arr_delay_sec = Some(4320);
+        ice22.rt_state = RealtimeState::Delayed(4320);
+        let cand_zero_clamp = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(-6 * 60),
+            dep_rt: None,
+            arr_rt: Some(RtEpoch::from_utc(66 * 60)),
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![nj.run_key.clone(), ice22.run_key.clone()],
+            legs: vec![nj.clone(), ice22.clone()],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+
+        let ice20 = test_leg(&op, &u3, "han", "goe", -12 * 60, 20 * 60, None, 0, 0);
+        let cand_six_clamp = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(-12 * 60),
+            arr_sched: SchedEpoch::from_utc(-6 * 60),
+            dep_rt: None,
+            arr_rt: Some(RtEpoch::from_utc(66 * 60)),
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![ice20.run_key.clone(), ice22.run_key.clone()],
+            legs: vec![ice20, ice22.clone()],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let zero_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_src.insert(u1.clone(), 2, zero_fc.clone());
+        fc_src.insert(u2.clone(), 2, zero_fc.clone());
+        fc_src.insert(u3, 2, zero_fc);
+
+        let cfg = RoutingConfig {
+            mc_trials: 200,
+            ..RoutingConfig::default()
+        };
+        let resp = score_candidates(
+            vec![cand_zero_clamp.clone(), cand_six_clamp],
+            &fc_src,
+            &make_req(),
+            EpochSec::new(1000),
+            &cfg,
+        );
+        for (idx, it) in resp.itineraries.iter().enumerate() {
+            let m = &it.metrics;
+            assert!(
+                (m.prob_on_time_10m.unwrap() - 1.0).abs() < 1e-6,
+                "case {idx}: expected on_time_10 == 1.0, got {:?}",
+                m.prob_on_time_10m
+            );
+            assert!(
+                (m.prob_on_time_15m.unwrap() - 1.0).abs() < 1e-6,
+                "case {idx}: expected on_time_15 == 1.0, got {:?}",
+                m.prob_on_time_15m
+            );
+            assert!(
+                m.prob_zugbindung_lifted_20m.unwrap().abs() < 1e-6,
+                "case {idx}: expected zug_lift_20 == 0.0, got {:?}",
+                m.prob_zugbindung_lifted_20m
+            );
+            assert!(
+                m.prob_fahrgastrechte_60m.unwrap().abs() < 1e-6,
+                "case {idx}: expected fgr_60 == 0.0, got {:?}",
+                m.prob_fahrgastrechte_60m
+            );
+        }
+
+        // Canceled origin leg (meat.rs unavailable branch): floor uses plan_arr_min (66m),
+        // not cand.arr_sched (-6m).
+        let mut nj_cancel = nj.clone();
+        nj_cancel.rt_state = RealtimeState::Cancelled;
+        let mut cand_orig_cancel = cand_zero_clamp.clone();
+        cand_orig_cancel.legs = vec![nj_cancel, ice22];
+        let orig_cancel_resp = score_candidates(
+            vec![cand_orig_cancel],
+            &fc_src,
+            &make_req(),
+            EpochSec::new(1000),
+            &cfg,
+        );
+        let orig_exp = orig_cancel_resp.itineraries[0]
+            .metrics
+            .expected_duration_min
+            .unwrap();
+        assert!(
+            (orig_exp - 76.0).abs() < 1e-6,
+            "expected origin-canceled delayed-catch floor 66+10=76m, got {orig_exp}"
+        );
+
+        // Forecast-sampled canceled onward leg (meat.rs copula cancel branch): floor also 66m.
+        let mut fc_onward_cancel = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(1000)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let zero_fc2 = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        let cancel_fc = StopEventForecast::from_factor_vec_with_stats(
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_onward_cancel.insert(u1, 2, zero_fc2);
+        fc_onward_cancel.insert(u2, 2, cancel_fc);
+        let onward_cancel_resp = score_candidates(
+            vec![cand_zero_clamp],
+            &fc_onward_cancel,
+            &make_req(),
+            EpochSec::new(1000),
+            &cfg,
+        );
+        let onward_exp = onward_cancel_resp.itineraries[0]
+            .metrics
+            .expected_duration_min
+            .unwrap();
+        assert!(
+            (onward_exp - 76.0).abs() < 1e-6,
+            "expected onward-canceled delayed-catch floor 66+10=76m, got {onward_exp}"
+        );
     }
 
     #[test]
