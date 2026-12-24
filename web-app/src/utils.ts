@@ -1448,6 +1448,14 @@ export function pruneSlowerConnections(
         arrExpDiff <= 2 &&
         arrCvarDiff <= 5 &&
         okGain < 0.1;
+      const sameMinStrictDom =
+        depDiff === 0 &&
+        !bIsLateCatchOverNormal &&
+        arrSchedDiff <= 0 &&
+        arrExpDiff <= 0 &&
+        okGain <= 0 &&
+        a.transfers >= b.transfers &&
+        (pOkA < 0.05 || arrCvarDiff <= 15);
       const blockStochOvertake =
         (arrSchedDiff >= 15 && aCatchable) || bIsLateCatchOverNormal;
       const stochOvertake =
@@ -1456,7 +1464,7 @@ export function pruneSlowerConnections(
         arrExpDiff <= 2 &&
         arrCvarDiff <= 5 &&
         okGain <= 0.03;
-      if (sameMinDup || stochOvertake) {
+      if (sameMinDup || sameMinStrictDom || stochOvertake) {
         pruned = { witness: b, reason: 'overtaken' };
         break;
       }

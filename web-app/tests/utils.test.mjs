@@ -1370,6 +1370,67 @@ test('pruneSlowerConnections keeps normal train when same-minute sibling is a de
   const control = pruneSlowerConnections([normal, normalDup]);
   assert.equal(control.kept.length, 1);
   assert.equal(control.hiddenBy.size, 1);
+
+  // Same-minute 0% 3-transfer detour is pruned behind faster 75% 2-transfer sibling
+  // even when a fallback/quantile artifact makes its CVaR90 much lower.
+  const fast1611 = makeItinerary({
+    id: 'it_fast_1611',
+    dep_min: 971,
+    scheduled_arr_min: 1090,
+    scheduled_duration_min: 119,
+    effective_arr_min: 1090,
+    effective_duration_min: 119,
+    transfers: 2,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 1114,
+      expected_duration_min: 143,
+      cvar90_arr_min: 1163,
+      cvar90_duration_min: 192,
+      prob_no_missed_transfer: 0.75,
+    },
+  });
+  const dom0pct = makeItinerary({
+    id: 'it_dom_0pct',
+    dep_min: 971,
+    scheduled_arr_min: 1126,
+    scheduled_duration_min: 155,
+    effective_arr_min: 1126,
+    effective_duration_min: 155,
+    transfers: 3,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 1142,
+      expected_duration_min: 171,
+      cvar90_arr_min: 1135,
+      cvar90_duration_min: 164,
+      prob_no_missed_transfer: 0,
+    },
+  });
+  const resDom = pruneSlowerConnections([dom0pct, fast1611]);
+  assert.deepEqual(resDom.kept.map((x) => x.id), ['it_fast_1611']);
+  assert.equal(resDom.hiddenBy.get('it_dom_0pct')?.witness.id, 'it_fast_1611');
+
+  // Viable same-minute tail hedge (p_ok >= 5%, CVaR90 > 15m better) stays visible.
+  const tailHedge = {
+    ...fast1611,
+    id: 'it_tail_hedge',
+    scheduled_arr_min: 1095,
+    scheduled_duration_min: 124,
+    effective_arr_min: 1095,
+    effective_duration_min: 124,
+    metrics: {
+      ...fast1611.metrics,
+      expected_arr_min: 1116,
+      expected_duration_min: 145,
+      cvar90_arr_min: 1130,
+      cvar90_duration_min: 159,
+    },
+  };
+  const resHedge = pruneSlowerConnections([tailHedge, fast1611]);
+  assert.equal(resHedge.kept.length, 2);
 });
 
 test('resetSearchToNow clears date/time/window fields while preserving corridor and preferences', () => {

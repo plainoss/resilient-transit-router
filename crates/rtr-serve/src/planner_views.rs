@@ -156,6 +156,18 @@ pub fn prune_slower_connections(
                 && arr_exp_diff <= 2.0
                 && arr_cvar_diff <= 5.0
                 && ok_gain < 0.1;
+            // Same-minute strict Pareto dominance: prune slower, less-reliable,
+            // >= transfer siblings even when a fallback/quantile artifact makes
+            // their CVaR90 look >5m lower (e.g. a 0% 3-transfer detour whose
+            // fallback lands on the faster sibling's own train). Keep genuine
+            // viable tail hedges (`p_ok_a >= 0.05 && arr_cvar_diff > 15m`).
+            let same_min_strict_dom = dep_diff == 0.0
+                && !b_is_late_catch_over_normal
+                && arr_sched_diff <= 0.0
+                && arr_exp_diff <= 0.0
+                && ok_gain <= 0.0
+                && a.transfers >= b.transfers
+                && (p_ok_a < 0.05 || arr_cvar_diff <= 15.0);
             let block_stoch_overtake =
                 (arr_sched_diff >= 15.0 && a_catchable) || b_is_late_catch_over_normal;
             let stoch_overtake = !block_stoch_overtake
@@ -163,7 +175,7 @@ pub fn prune_slower_connections(
                 && arr_exp_diff <= 2.0
                 && arr_cvar_diff <= 5.0
                 && ok_gain <= 0.03;
-            if same_min_dup || stoch_overtake {
+            if same_min_dup || same_min_strict_dom || stoch_overtake {
                 pruned = Some(PrunedWitnessView {
                     witness_id: b.id.clone(),
                     reason: PruneReason::Overtaken,
@@ -791,6 +803,31 @@ mod tests {
             dup_res.get("dup_normal").map(|w| w.witness_id.as_str()),
             Some("normal")
         );
+
+        // Same-minute 0% 3-transfer detour (e.g. S3->ICE 599->IC 2081 0%->Horb->RE14a)
+        // must be pruned behind the faster 75% 2-transfer sibling even when a
+        // fallback/quantile artifact gives it a much lower CVaR90.
+        let mut fast_1611 = mk_prune_item("fast_1611", 971, 1090, false, 0.75);
+        fast_1611.transfers = 2;
+        fast_1611.expected_arr_min = Some(1114.0);
+        fast_1611.cvar90_arr_min = Some(1163.0);
+        let mut dom_0pct = mk_prune_item("dom_0pct", 971, 1126, false, 0.0);
+        dom_0pct.transfers = 3;
+        dom_0pct.expected_arr_min = Some(1142.0);
+        dom_0pct.cvar90_arr_min = Some(1135.0);
+        let res_dom = prune_slower_connections(&[dom_0pct, fast_1611.clone()], None, None);
+        assert_eq!(
+            res_dom.get("dom_0pct").map(|w| w.witness_id.as_str()),
+            Some("fast_1611")
+        );
+
+        // Viable same-minute tail hedge (p_ok >= 5%, CVaR90 > 15m better) stays visible.
+        let mut tail_hedge = mk_prune_item("tail_hedge", 971, 1095, false, 0.75);
+        tail_hedge.transfers = 2;
+        tail_hedge.expected_arr_min = Some(1116.0);
+        tail_hedge.cvar90_arr_min = Some(1130.0);
+        let res_hedge = prune_slower_connections(&[tail_hedge, fast_1611], None, None);
+        assert!(res_hedge.is_empty());
     }
 
     #[test]
