@@ -1319,6 +1319,32 @@ fn merge_trip_rt(
     (trip, any_prov.then_some(merged_provs))
 }
 
+/// Runs [`suppress_bogus_interior_dips`] on a single trip's `stop_events` and
+/// recomputes `state` when any stop is repaired (zero-allocation fast path
+/// when no repair is needed).
+pub fn sanitize_trip_rt(tt: &Timetable, tidx: TripIdx, tr: &mut TripRt) -> u64 {
+    if tr.stop_events.is_empty() || tr.state.is_unavailable() {
+        return 0;
+    }
+    let sched_stops = tt.stop_times_of_trip(tidx);
+    let repaired = suppress_bogus_interior_dips(&mut tr.stop_events, sched_stops);
+    if repaired > 0 {
+        tr.state = derive_trip_state(&tr.stop_events, &tr.track_overrides);
+    }
+    repaired
+}
+
+/// Sanitizes every non-unavailable trip in `overlay` using
+/// [`sanitize_trip_rt`] (reused by `Failover` / `PrimaryOnly` / circuit-open
+/// serving paths that bypass [`merge_rt_overlays`]).
+pub fn sanitize_overlay(tt: &Timetable, overlay: &mut RtOverlay) -> u64 {
+    let mut total = 0u64;
+    for (&tidx, tr) in &mut overlay.trips {
+        total = total.saturating_add(sanitize_trip_rt(tt, tidx, tr));
+    }
+    total
+}
+
 /// Merges `base` (fallback) and `primary` (higher-precedence) realtime overlays
 /// against an immutable [`Timetable`], returning a new overlay with `generation`
 /// and a rebuilt dense fast-lookup index.
@@ -1397,12 +1423,7 @@ pub fn merge_rt_overlays(
             }
         } else {
             let mut cloned = base_rt.clone();
-            if !cloned.stop_events.is_empty() && !cloned.state.is_unavailable() {
-                let sched_stops = tt.stop_times_of_trip(tidx);
-                if suppress_bogus_interior_dips(&mut cloned.stop_events, sched_stops) > 0 {
-                    cloned.state = derive_trip_state(&cloned.stop_events, &cloned.track_overrides);
-                }
-            }
+            sanitize_trip_rt(tt, tidx, &mut cloned);
             trips.insert(tidx, cloned);
             if let Some(provs) = base.stop_provenance.get(&tidx) {
                 stop_provenance.insert(tidx, provs.clone());
@@ -1413,12 +1434,7 @@ pub fn merge_rt_overlays(
     for (&tidx, primary_rt) in &primary.trips {
         if !base.trips.contains_key(&tidx) {
             let mut cloned = primary_rt.clone();
-            if !cloned.stop_events.is_empty() && !cloned.state.is_unavailable() {
-                let sched_stops = tt.stop_times_of_trip(tidx);
-                if suppress_bogus_interior_dips(&mut cloned.stop_events, sched_stops) > 0 {
-                    cloned.state = derive_trip_state(&cloned.stop_events, &cloned.track_overrides);
-                }
-            }
+            sanitize_trip_rt(tt, tidx, &mut cloned);
             trips.insert(tidx, cloned);
             if let Some(provs) = primary.stop_provenance.get(&tidx) {
                 stop_provenance.insert(tidx, provs.clone());
