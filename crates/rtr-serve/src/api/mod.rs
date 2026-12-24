@@ -2803,6 +2803,22 @@ fn fallback_max_internal_wait_sec(alt: &ResilientItinerary, li: usize) -> i64 {
     max_wait
 }
 
+/// Returns `true` when an onward fallback chain starts on a *different* trip
+/// than `prev_trip_idx` and later transfers *back* onto `prev_trip_idx` (e.g.
+/// leaving `ICE 28` at Berlin Südkreuz for `ICE 12` to Erfurt only to re-board
+/// the exact same `ICE 28`). Direct stay-on-board fallbacks where the first leg
+/// IS `prev_trip_idx` return `false`.
+fn fallback_reboards_incoming_trip(alt: &ResilientItinerary, li: usize, prev_trip_idx: u32) -> bool {
+    alt.legs
+        .get(li)
+        .is_some_and(|first| first.trip_idx != prev_trip_idx)
+        && alt
+            .legs
+            .iter()
+            .skip(li.saturating_add(1))
+            .any(|lg| lg.trip_idx == prev_trip_idx)
+}
+
 /// Returns `true` when an onward fallback chain starting at `alt.legs[li]`
 /// loops back to the itinerary's `origin_cluster` (after transferring away from
 /// it), returns to the transfer hub `t_cluster` itself (including intermediate
@@ -3052,6 +3068,12 @@ fn build_transfer_fallbacks(
                 t_cluster,
             )
         });
+    }
+    let has_non_reboard = deduped
+        .iter()
+        .any(|c| !fallback_reboards_incoming_trip(c.alt, c.li, prev.trip_idx));
+    if has_non_reboard {
+        deduped.retain(|c| !fallback_reboards_incoming_trip(c.alt, c.li, prev.trip_idx));
     }
     // Never pick an absurd overnight layover (e.g. 560m Basel layover via Halle(Saale))
     // as a fallback when reasonable onward connections exist.
@@ -12863,5 +12885,15 @@ mod tests {
         assert!(!fallback_revisits_origin_or_transfer_cluster(
             &tt, &normal, 0, fra_cl, ful_cl
         ));
+
+        // 4) Incoming trip overtake/re-board (ICE 28 -> ICE 12 -> ICE 28) rejected;
+        //    direct stay-on-board (ICE 28 ...) and unrelated fallbacks kept.
+        let reboard = mk_it(vec![
+            mk_leg(t_ice672, fsd, kas, 0, 1),
+            mk_leg(t_re50, kas, haj, 0, 1),
+        ]);
+        assert!(fallback_reboards_incoming_trip(&reboard, 0, t_re50));
+        assert!(!fallback_reboards_incoming_trip(&reboard, 0, t_ice672));
+        assert!(!fallback_reboards_incoming_trip(&normal, 0, t_re50));
     }
 }
