@@ -38,11 +38,41 @@ use crate::{LicensedRtOverlay, LiveRtAdapter};
 /// There is intentionally **no** `+3 h` upper cap: real rail disruptions exceed `+200 min`.
 pub const MAX_PLAUSIBLE_EARLY_SEC: i32 = -900;
 
+/// Tighter early-arrival guard (`-5 min`) for lower-trust scraped GTFS-RT
+/// feeds (`gtfs.de`), which frequently emit corrupted `-6..-43 min` early
+/// offsets (e.g. Arverio `RE80`/`RB86`/`RE9`/`MEX16`).
+pub const MAX_GTFS_RT_EARLY_ARR_SEC: i32 = -300;
+
+/// Tighter early-departure guard (`-3 min`) for lower-trust scraped GTFS-RT
+/// feeds (`gtfs.de`), since scheduled German passenger trains wait for
+/// `Planabfahrt` and never legitimately depart >3 min early in normal service.
+pub const MAX_GTFS_RT_EARLY_DEP_SEC: i32 = -180;
+
 /// Filters implausible negative delays (`< -900 s`) while preserving arbitrarily
 /// large positive delays.
 #[inline]
 pub const fn sanitize_delay(delay_sec: i32) -> Option<i32> {
     if delay_sec >= MAX_PLAUSIBLE_EARLY_SEC {
+        Some(delay_sec)
+    } else {
+        None
+    }
+}
+
+/// Filters implausible negative GTFS-RT arrival delays (`< -300 s`).
+#[inline]
+pub const fn sanitize_gtfs_rt_arr_delay(delay_sec: i32) -> Option<i32> {
+    if delay_sec >= MAX_GTFS_RT_EARLY_ARR_SEC {
+        Some(delay_sec)
+    } else {
+        None
+    }
+}
+
+/// Filters implausible negative GTFS-RT departure delays (`< -180 s`).
+#[inline]
+pub const fn sanitize_gtfs_rt_dep_delay(delay_sec: i32) -> Option<i32> {
+    if delay_sec >= MAX_GTFS_RT_EARLY_DEP_SEC {
         Some(delay_sec)
     } else {
         None
@@ -459,12 +489,12 @@ fn decode_gtfs_rt_inner(
                     .arrival
                     .as_ref()
                     .and_then(|a| a.delay)
-                    .and_then(sanitize_delay);
+                    .and_then(sanitize_gtfs_rt_arr_delay);
                 let dep_delay = stu
                     .departure
                     .as_ref()
                     .and_then(|d| d.delay)
-                    .and_then(sanitize_delay);
+                    .and_then(sanitize_gtfs_rt_dep_delay);
                 let fallback_st =
                     matched_sched_stops.and_then(|ss| ss.get(matched_pos.unwrap_or(pos)));
                 let arr_sched = stu
@@ -638,22 +668,26 @@ fn build_trip_rt_from_updates(
 ) -> (TripRt, u64) {
     let sched_stops = tt.stop_times_of_trip(trip_idx);
     let trip_stops = tt.stops_of_trip(trip_idx);
-    let trip_delay = tu.delay.and_then(sanitize_delay);
+    let trip_delay_arr = tu.delay.and_then(sanitize_gtfs_rt_arr_delay);
+    let trip_delay_dep = tu.delay.and_then(sanitize_gtfs_rt_dep_delay);
+    let trip_delay = trip_delay_arr;
 
     let mut stop_events = if tu.stop_time_update.is_empty() {
         Vec::new()
     } else {
-        let default_ev = match trip_delay {
-            Some(d) => StopEventRt::from_delays(Some(d), Some(d)),
-            None => StopEventRt::NO_DATA,
+        let default_ev = match (trip_delay_arr, trip_delay_dep) {
+            (None, None) => StopEventRt::NO_DATA,
+            (a, d) => StopEventRt::from_delays(a, d),
         };
         vec![default_ev; sched_stops.len()]
     };
     let mut track_overrides: Vec<(u32, String)> = Vec::new();
     let mut platform_ifopt_overrides: Vec<(u32, String)> = Vec::new();
     let mut any_track_changed = false;
-    let mut max_pos_delay: Option<i32> = trip_delay.filter(|&d| d > 0);
-    let mut min_neg_delay: Option<i32> = trip_delay.filter(|&d| d < 0);
+    let mut max_pos_delay: Option<i32> = trip_delay_arr.filter(|&d| d > 0);
+    let mut min_neg_delay: Option<i32> = trip_delay_dep
+        .filter(|&d| d < 0)
+        .or_else(|| trip_delay_arr.filter(|&d| d < 0));
 
     for stu in &tu.stop_time_update {
         let pos = stu
@@ -708,7 +742,7 @@ fn build_trip_rt_from_updates(
                         .and_then(|d| i32::try_from(d).ok())
                 })
             })
-            .and_then(sanitize_delay);
+            .and_then(sanitize_gtfs_rt_arr_delay);
         let dep_delay = stu
             .departure
             .as_ref()
@@ -719,7 +753,7 @@ fn build_trip_rt_from_updates(
                         .and_then(|d| i32::try_from(d).ok())
                 })
             })
-            .and_then(sanitize_delay);
+            .and_then(sanitize_gtfs_rt_dep_delay);
         let uncertainty_sec = stu
             .departure
             .as_ref()
@@ -765,6 +799,15 @@ fn build_trip_rt_from_updates(
         }
         *slot = ev;
     }
+
+    // Also sanitize `trip_delay_sec` with the tighter departure bound when
+    // stop_events is empty, because `expand_trip_stops` expands it into both
+    // arrival and departure delays.
+    let trip_delay = if stop_events.is_empty() {
+        trip_delay_dep
+    } else {
+        trip_delay
+    };
 
     let dips_suppressed = suppress_bogus_interior_dips(&mut stop_events, sched_stops);
 
@@ -2232,5 +2275,74 @@ mod tests {
         assert_eq!(licensed.overlay().dep_delay_sec(tidx, 0), Some(120));
         let open = licensed.into_open().unwrap();
         assert_eq!(open.license(), OpenLicense::CcBySa4);
+    }
+
+    #[test]
+    fn gtfs_rt_tight_early_guards_drop_bogus_negative_delays() {
+        assert_eq!(sanitize_gtfs_rt_arr_delay(-300), Some(-300));
+        assert_eq!(sanitize_gtfs_rt_arr_delay(-301), None);
+        assert_eq!(sanitize_gtfs_rt_arr_delay(-720), None);
+        assert_eq!(sanitize_gtfs_rt_arr_delay(14_400), Some(14_400));
+        assert_eq!(sanitize_gtfs_rt_dep_delay(-180), Some(-180));
+        assert_eq!(sanitize_gtfs_rt_dep_delay(-181), None);
+        assert_eq!(sanitize_gtfs_rt_dep_delay(-480), None);
+        assert_eq!(sanitize_gtfs_rt_dep_delay(-600), None);
+        assert_eq!(sanitize_gtfs_rt_dep_delay(14_400), Some(14_400));
+
+        // End-to-end decode: -8m dep dropped, -4m arr kept, +2m dep kept.
+        let (tt, d, tid) = make_multi_stop_tt(60, 2);
+        let pb = encode_delays_msg(&tid, d, &[(1, 0, -480), (2, -240, -600)]);
+        let mut hc = HealthCounters::with_defaults();
+        let (ov, _) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb,
+            FeedId::new("gtfs_rt").unwrap(),
+            EpochSec::new(12_000),
+            &tt,
+            &mut hc,
+            1,
+            OpenLicense::CcBySa4,
+        )
+        .unwrap();
+        let tidx = tt.trip_idx(&tid, d).unwrap();
+        assert_eq!(ov.dep_delay_sec(tidx, 0), None);
+        assert_eq!(ov.arr_delay_sec(tidx, 1), Some(-240));
+        assert_eq!(ov.dep_delay_sec(tidx, 1), None);
+
+        // Trip-level delay -240s with empty stop_time_update must also honor -180s dep bound.
+        let pb_trip_delay = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(12_000),
+            },
+            entity: vec![FeedEntity {
+                id: "e_trip_early".into(),
+                is_deleted: None,
+                trip_update: Some(TripUpdate {
+                    trip: TripDescriptor {
+                        trip_id: Some(tid.as_str().to_string()),
+                        route_id: None,
+                        start_time: None,
+                        start_date: Some(d.format("%Y%m%d").to_string()),
+                        schedule_relationship: Some(0),
+                    },
+                    stop_time_update: Vec::new(),
+                    timestamp: Some(12_000),
+                    delay: Some(-240),
+                }),
+            }],
+        }
+        .encode_to_vec();
+        let (ov_td, _) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb_trip_delay,
+            FeedId::new("gtfs_rt").unwrap(),
+            EpochSec::new(12_000),
+            &tt,
+            &mut hc,
+            2,
+            OpenLicense::CcBySa4,
+        )
+        .unwrap();
+        assert_eq!(ov_td.trip_rt(tidx).and_then(|t| t.trip_delay_sec), None);
     }
 }

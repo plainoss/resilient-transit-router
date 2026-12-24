@@ -1047,8 +1047,65 @@ fn expand_trip_stops(tr: &TripRt, n_stops: usize) -> Vec<StopEventRt> {
 /// feed (`gtfs.de` polled every `30s`) reports `Scheduled`/`Delayed` in between
 /// primary poll cycles (`105s` Tier-1 / `240s` Tier-2). If `base` stays strictly
 /// newer past this window, `base` reinstates the stop.
-/// `base` poll (`gtfs.de` 30s) from erasing an authoritative primary cancel.
 pub const PRIMARY_CANCEL_STICKY_SEC: i64 = 300;
+
+/// Freshness grace window (seconds) keeping an authoritative primary
+/// (`openboards` / `siri_hasaname`) stop delay sticky between Tier-1 polls
+/// (`105s`) so higher-frequency `gtfs.de` (`30s`) ticks cannot clobber DB
+/// OpenBoards delays with stale or noisy values. Once `base` is newer by more
+/// than this window, `base` takes over normally.
+pub const PRIMARY_DELAY_STICKY_SEC: i64 = 180;
+
+/// Extended guard window (seconds) protecting an authoritative non-early
+/// primary observation (`>= -120s`, e.g. Tier-2 OpenBoards polled every
+/// `~23 min`) from being overwritten by a suspicious early `base` delay
+/// (`< -180s`, e.g. `gtfs.de` Arverio `-8..-14m` corruption).
+pub const PRIMARY_EARLY_GUARD_SEC: i64 = 1800;
+
+const BASE_SUSPICIOUS_EARLY_SEC: i32 = -180;
+const PRIMARY_NON_EARLY_FLOOR_SEC: i32 = -120;
+
+fn is_authoritative_primary_source(
+    prov: Option<&StopProvenance>,
+    default: Option<&(Option<FeedId>, Option<String>)>,
+) -> bool {
+    let source_match = |s: &str| s.starts_with("openboards") || s == "siri_hasaname";
+    // When per-stop provenance explicitly identifies source or license, honor
+    // it directly without falling through to a single-feed overlay default.
+    if let Some(p) = prov
+        && (p.source_id.is_some() || p.license_tag.is_some())
+    {
+        return p
+            .source_id
+            .as_ref()
+            .is_some_and(|f| source_match(f.as_str()))
+            || is_commercial_gated_tag(p.license_tag.as_deref());
+    }
+    if let Some((src, tag)) = default {
+        return src.as_ref().is_some_and(|f| source_match(f.as_str()))
+            || is_commercial_gated_tag(tag.as_deref());
+    }
+    false
+}
+
+fn is_primary_non_early(ev: StopEventRt) -> bool {
+    !ev.is_unavailable()
+        && ev.state != RealtimeState::NoData
+        && ev
+            .arr_delay_sec
+            .is_none_or(|d| d >= PRIMARY_NON_EARLY_FLOOR_SEC)
+        && ev
+            .dep_delay_sec
+            .is_none_or(|d| d >= PRIMARY_NON_EARLY_FLOOR_SEC)
+}
+
+fn has_suspicious_early(ev: StopEventRt) -> bool {
+    ev.arr_delay_sec
+        .is_some_and(|d| d < BASE_SUSPICIOUS_EARLY_SEC)
+        || ev
+            .dep_delay_sec
+            .is_some_and(|d| d < BASE_SUSPICIOUS_EARLY_SEC)
+}
 
 /// Single source of truth for per-stop RT winner selection shared by
 /// cross-feed [`merge_rt_overlays`] and per-lane history retention.
@@ -1524,14 +1581,33 @@ fn merge_trip_rt(
         let base_ts = base_prov.and_then(|p| p.obs_ts).or(base_rt.update_ts);
         let primary_ts = primary_prov.and_then(|p| p.obs_ts).or(primary_rt.update_ts);
 
-        let winner = choose_stop_winner(base_ev.state, base_ts, primary_ev.state, primary_ts);
+        let mut winner = choose_stop_winner(base_ev.state, base_ts, primary_ev.state, primary_ts);
+        let primary_is_auth = is_authoritative_primary_source(primary_prov, primary_default);
+        if winner == StopWinner::Base
+            && primary_is_auth
+            && !primary_ev.is_unavailable()
+            && primary_ev.state != RealtimeState::NoData
+            && !base_ev.is_unavailable()
+            && base_ev.state != RealtimeState::NoData
+            && let (Some(bt), Some(pt)) = (base_ts, primary_ts)
+        {
+            let age_sec = bt.get().saturating_sub(pt.get());
+            let sticky_hit = age_sec <= PRIMARY_DELAY_STICKY_SEC;
+            let early_guard_hit = age_sec <= PRIMARY_EARLY_GUARD_SEC
+                && is_primary_non_early(primary_ev)
+                && has_suspicious_early(base_ev);
+            if sticky_hit || early_guard_hit {
+                winner = StopWinner::Primary;
+            }
+        }
         let primary_is_stale = is_primary_stale(base_ts, primary_ts);
         let mut ev = match winner {
             StopWinner::Primary => {
                 let mut chosen = primary_ev;
                 // Preserve missing half-event delays, uncertainty, and track_changed
                 // from an active base stop so /departures- or /arrivals-only updates
-                // never erase the complementary half-event.
+                // never erase the complementary half-event. Do not backfill suspicious
+                // early (< -180s) base half-events onto an authoritative non-early primary.
                 if !chosen.is_unavailable()
                     && !base_ev.is_unavailable()
                     && base_ev.state != RealtimeState::NoData
@@ -1539,12 +1615,22 @@ fn merge_trip_rt(
                     let is_track_only = chosen.state == RealtimeState::TrackChanged
                         && primary_ev.arr_delay_sec.is_none()
                         && primary_ev.dep_delay_sec.is_none();
-                    chosen.arr_delay_sec = chosen.arr_delay_sec.or(base_ev.arr_delay_sec);
-                    chosen.dep_delay_sec = chosen.dep_delay_sec.or(base_ev.dep_delay_sec);
+                    let block_early_backfill = primary_is_auth && is_primary_non_early(primary_ev);
+                    let safe_base_arr = base_ev
+                        .arr_delay_sec
+                        .filter(|&d| !block_early_backfill || d >= BASE_SUSPICIOUS_EARLY_SEC);
+                    let safe_base_dep = base_ev
+                        .dep_delay_sec
+                        .filter(|&d| !block_early_backfill || d >= BASE_SUSPICIOUS_EARLY_SEC);
+                    chosen.arr_delay_sec = chosen.arr_delay_sec.or(safe_base_arr);
+                    chosen.dep_delay_sec = chosen.dep_delay_sec.or(safe_base_dep);
                     chosen.uncertainty_sec = chosen.uncertainty_sec.or(base_ev.uncertainty_sec);
                     chosen.track_changed |= base_ev.track_changed;
                     if is_track_only {
-                        chosen.state = base_ev.state;
+                        chosen.state = match (chosen.arr_delay_sec, chosen.dep_delay_sec) {
+                            (None, None) => RealtimeState::TrackChanged,
+                            (a, d) => StopEventRt::from_delays(a, d).state,
+                        };
                         chosen.track_changed = true;
                     }
                 }
@@ -3885,5 +3971,161 @@ mod tests {
         assert_eq!(tr.track_overrides, vec![(0, "9".to_string())]);
         assert_eq!(tr.track_override_provenance[0].1.source_id, "siri_et");
         assert_eq!(tr.track_override_provenance[0].1.license_tag, "cc-by-4.0");
+    }
+
+    #[test]
+    fn authoritative_primary_delay_is_sticky_and_blocks_bogus_early_base() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        let mut primary = RtOverlay::empty();
+        primary.snapshot_ts = Some(EpochSec::new(1000));
+        primary.feed_meta.push(make_feed_meta(
+            "openboards",
+            "sha_ob_1",
+            Some(COMMERCIAL_GATED_TAG),
+            1000,
+        ));
+        primary.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Delayed(480),
+                stop_events: vec![
+                    StopEventRt::from_delays(None, Some(480)), // OB /departures: +8m
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                ..TripRt::NO_DATA
+            },
+        );
+
+        // 45s later, gtfs.de reports bogus -4m arr / -8m dep (within PRIMARY_DELAY_STICKY_SEC).
+        let mut base_recent = RtOverlay::empty();
+        base_recent.snapshot_ts = Some(EpochSec::new(1045));
+        base_recent.feed_meta.push(make_feed_meta(
+            "gtfs_rt",
+            "sha_gtfs_1",
+            Some("cc_by_sa_4"),
+            1045,
+        ));
+        base_recent.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Early(-480),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(-240), Some(-480)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1045)),
+                ..TripRt::NO_DATA
+            },
+        );
+
+        let merged_sticky = merge_rt_overlays(&tt, &base_recent, &primary, 1);
+        assert_eq!(merged_sticky.dep_delay_sec(tidx, 0), Some(480));
+        // Bogus -4m arrival must not backfill onto DB OpenBoards' +8m departure.
+        assert_eq!(merged_sticky.arr_delay_sec(tidx, 0), None);
+
+        // 900s later (Tier-2 OB age), gtfs.de bogus -4m/-8m still blocked by early guard.
+        let mut base_tier2 = base_recent.clone();
+        base_tier2.snapshot_ts = Some(EpochSec::new(1900));
+        if let Some(tr) = base_tier2.trips.get_mut(&tidx) {
+            tr.update_ts = Some(EpochSec::new(1900));
+        }
+        let merged_guarded = merge_rt_overlays(&tt, &base_tier2, &primary, 2);
+        assert_eq!(merged_guarded.dep_delay_sec(tidx, 0), Some(480));
+        assert_eq!(merged_guarded.arr_delay_sec(tidx, 0), None);
+
+        // 900s later, a normal (non-early) gtfs.de update takes over past PRIMARY_DELAY_STICKY_SEC.
+        let mut base_normal = base_tier2;
+        if let Some(tr) = base_normal.trips.get_mut(&tidx) {
+            tr.state = RealtimeState::Delayed(600);
+            tr.stop_events[0] = StopEventRt::from_delays(Some(600), Some(600));
+        }
+        let merged_takeover = merge_rt_overlays(&tt, &base_normal, &primary, 3);
+        assert_eq!(merged_takeover.dep_delay_sec(tidx, 0), Some(600));
+        assert_eq!(merged_takeover.arr_delay_sec(tidx, 0), Some(600));
+    }
+
+    #[test]
+    fn explicit_non_auth_stop_prov_and_track_only_early_guard_stay_consistent() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        // Single-feed authoritative default, but stop 0 explicitly names gtfs_rt.
+        let mut primary = RtOverlay::empty();
+        primary.snapshot_ts = Some(EpochSec::new(1000));
+        primary.feed_meta.push(make_feed_meta(
+            "openboards",
+            "sha_ob_1",
+            Some(COMMERCIAL_GATED_TAG),
+            1000,
+        ));
+        primary.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::TrackChanged,
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::TrackChanged,
+                        track_changed: true,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt::from_delays(None, Some(120)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                ..TripRt::NO_DATA
+            },
+        );
+        primary.set_stop_provenance(
+            tidx,
+            1,
+            StopProvenance {
+                obs_ts: Some(EpochSec::new(1000)),
+                source_id: Some(FeedId::new("gtfs_rt").unwrap()),
+                license_tag: Some("cc_by_sa_4".to_string()),
+            },
+        );
+
+        let mut base = RtOverlay::empty();
+        base.snapshot_ts = Some(EpochSec::new(1045));
+        base.feed_meta.push(make_feed_meta(
+            "gtfs_rt",
+            "sha_gtfs_1",
+            Some("cc_by_sa_4"),
+            1045,
+        ));
+        base.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Delayed(240),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(-240), None),
+                    StopEventRt::from_delays(None, Some(240)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1045)),
+                ..TripRt::NO_DATA
+            },
+        );
+
+        let merged = merge_rt_overlays(&tt, &base, &primary, 1);
+        // Stop 0: track-only authoritative primary blocks -240s backfill and stays TrackChanged.
+        let ev0 = merged.stop_event(tidx, 0);
+        assert_eq!(ev0.arr_delay_sec, None);
+        assert_eq!(ev0.dep_delay_sec, None);
+        assert_eq!(ev0.state, RealtimeState::TrackChanged);
+        assert!(ev0.track_changed);
+        // Stop 1: explicit gtfs_rt provenance does NOT inherit openboards stickiness.
+        assert_eq!(merged.dep_delay_sec(tidx, 1), Some(240));
     }
 }
