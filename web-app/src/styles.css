@@ -1689,6 +1689,19 @@ a {
   flex-shrink: 0;
 }
 
+.u4b-track-pair {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.u4b-track-sep {
+  color: var(--muted);
+  font-weight: 400;
+}
+
 .u4b-track {
   font-weight: 600;
   color: var(--text);
