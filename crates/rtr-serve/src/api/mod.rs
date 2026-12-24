@@ -2805,8 +2805,11 @@ fn fallback_max_internal_wait_sec(alt: &ResilientItinerary, li: usize) -> i64 {
 
 /// Returns `true` when an onward fallback chain starting at `alt.legs[li]`
 /// loops back to the itinerary's `origin_cluster` (after transferring away from
-/// it) or returns to the transfer hub `t_cluster` itself — e.g.
-/// `Frankfurt Süd -> Langen(Hess) -> Frankfurt(Main)Hbf -> Nürnberg`.
+/// it), returns to the transfer hub `t_cluster` itself (including intermediate
+/// stops, e.g. `Fulda -> Frankfurt Süd -> ICE 672 -> Fulda -> Hannover` or
+/// `Kassel -> Frankfurt West -> NJ 60470 -> Kassel -> Hannover`), or contains an
+/// internal self-loop across legs (e.g.
+/// `Würzburg -> Hanau -> Frankfurt Süd -> Hanau -> Hannover`).
 fn fallback_revisits_origin_or_transfer_cluster(
     tt: &Timetable,
     alt: &ResilientItinerary,
@@ -2819,17 +2822,82 @@ fn fallback_revisits_origin_or_transfer_cluster(
         .last()
         .and_then(|l| tt.cluster_of(rtr_timetable::StopIdx(l.alight_stop_idx)));
     let check_origin = origin_cluster.filter(|&oc| oc != t_cluster && Some(oc) != dest_cluster);
+    let mut prior_clusters: HashSet<rtr_timetable::ClusterIdx> = HashSet::new();
+    let mut prev_alight_cl: Option<rtr_timetable::ClusterIdx> = None;
+
     for (offset, lg) in alt.legs.iter().skip(li).enumerate() {
+        let board_cl = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx));
         let alight_cl = tt.cluster_of(rtr_timetable::StopIdx(lg.alight_stop_idx));
         if alight_cl == Some(t_cluster) || (check_origin.is_some() && alight_cl == check_origin) {
             return true;
         }
-        if offset > 0 {
-            let board_cl = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx));
-            if board_cl == Some(t_cluster) || (check_origin.is_some() && board_cl == check_origin) {
-                return true;
+        if offset > 0
+            && (board_cl == Some(t_cluster) || (check_origin.is_some() && board_cl == check_origin))
+        {
+            return true;
+        }
+
+        // Collect the ordered cluster sequence traversed by this leg (using
+        // intermediate stop_times when available, else endpoints only).
+        let tidx = rtr_timetable::TripIdx(lg.trip_idx);
+        let stops = tt.stops_of_trip(tidx);
+        let times = tt.stop_times_of_trip(tidx);
+        let mut leg_clusters: Vec<rtr_timetable::ClusterIdx> = Vec::new();
+        for (&sidx, st) in stops.iter().zip(times.iter()) {
+            if st.seq >= lg.board_seq
+                && st.seq <= lg.alight_seq
+                && let Some(cl) = tt.cluster_of(sidx)
+                && leg_clusters.last() != Some(&cl)
+            {
+                leg_clusters.push(cl);
             }
         }
+        // Only trust trip stop_times when their endpoints actually match this
+        // leg's board/alight clusters; otherwise fall back to leg endpoints.
+        let stops_match =
+            leg_clusters.first().copied() == board_cl && leg_clusters.last().copied() == alight_cl;
+        if !stops_match || leg_clusters.is_empty() {
+            leg_clusters.clear();
+            if let Some(bc) = board_cl {
+                leg_clusters.push(bc);
+            }
+            if let Some(ac) = alight_cl
+                && leg_clusters.last() != Some(&ac)
+            {
+                leg_clusters.push(ac);
+            }
+        }
+
+        // Check every stop after leaving the initial boarding cluster of this leg
+        // (and after the transfer hub on offset > 0) against `t_cluster`,
+        // `check_origin`, and earlier legs' clusters.
+        let mut left_board = false;
+        let first_cl = leg_clusters.first().copied();
+        for &cl in &leg_clusters {
+            if Some(cl) != first_cl {
+                left_board = true;
+            }
+            if offset == 0 && !left_board {
+                continue;
+            }
+            if cl == t_cluster || check_origin == Some(cl) {
+                return true;
+            }
+            if offset > 0 {
+                // Allow transferring within `prev_alight_cl` / `first_cl` right
+                // at the boundary, but reject revisiting any earlier cluster.
+                let is_boundary = !left_board && prev_alight_cl == Some(cl);
+                if !is_boundary && prior_clusters.contains(&cl) {
+                    return true;
+                }
+            }
+        }
+        // Record clusters visited strictly before this leg's final alight cluster
+        // (and include the alight cluster too for subsequent legs after leaving it).
+        for cl in leg_clusters {
+            prior_clusters.insert(cl);
+        }
+        prev_alight_cl = alight_cl;
     }
     false
 }
@@ -12594,5 +12662,203 @@ mod tests {
             conditioned_suffix_arr_dist(&nan_src, 0, 1, None, &HashMap::new(), &HashMap::new())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fallback_revisits_detects_intermediate_and_internal_self_loops() {
+        use rtr_core::OpenLicense;
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+        };
+
+        let anchor = 1_798_066_800i64;
+        let svc_date = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                rtr_core::FeedId::new("fv").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "12".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop = |id: &str, name: &str, lat: f64, lon: f64| RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.into(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        };
+        let fra = b
+            .add_stop(mk_stop("FRA", "Frankfurt(Main)Hbf", 50.107, 8.663))
+            .unwrap();
+        let fsd = b
+            .add_stop(mk_stop("FSD", "Frankfurt(Main)Süd", 50.099, 8.686))
+            .unwrap();
+        let han = b
+            .add_stop(mk_stop("HAN", "Hanau Hbf", 50.121, 8.929))
+            .unwrap();
+        let ful = b.add_stop(mk_stop("FUL", "Fulda", 50.554, 9.683)).unwrap();
+        let wur = b
+            .add_stop(mk_stop("WUR", "Würzburg Hbf", 49.801, 9.936))
+            .unwrap();
+        let kas = b
+            .add_stop(mk_stop("KAS", "Kassel-Wilhelmshöhe", 51.313, 9.446))
+            .unwrap();
+        let haj = b
+            .add_stop(mk_stop("HAJ", "Hannover Hbf", 52.377, 9.741))
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: rtr_core::RouteId::new("ICE").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB".into()),
+                operator_uid: None,
+                short_name: "ICE".into(),
+                long_name: "ICE".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let add_trip = |b: &mut TimetableBuilder, id: &str, stops: &[u32]| {
+            let stop_times: Vec<(u32, StopTime)> = stops
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    let t = anchor + (i as i64) * 1800;
+                    (
+                        s,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(t),
+                            dep: SchedEpoch::from_utc(t),
+                            seq: i as u32,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    )
+                })
+                .collect();
+            b.add_trip(RawTrip {
+                feed,
+                line_key: line,
+                id: TripId::new(id).unwrap(),
+                service_date: svc_date,
+                short_name: id.into(),
+                headsign: "Hannover".into(),
+                direction_id: Some(0),
+                block_id: None,
+                stop_times,
+            });
+        };
+        add_trip(&mut b, "re50", &[ful, fsd]);
+        add_trip(&mut b, "ice672", &[fsd, han, ful, haj]);
+        add_trip(&mut b, "re54", &[wur, han, fsd]);
+        add_trip(&mut b, "norm0", &[ful, kas]);
+        add_trip(&mut b, "norm1", &[kas, haj]);
+        let tt = b.build().unwrap();
+        let find_trip = |name: &str| -> u32 {
+            (0..tt.n_trips())
+                .find(|&i| {
+                    tt.trip(rtr_timetable::TripIdx(i as u32))
+                        .is_some_and(|t| t.short_name == name)
+                })
+                .expect("trip found") as u32
+        };
+        let t_re50 = find_trip("re50");
+        let t_ice672 = find_trip("ice672");
+        let t_re54 = find_trip("re54");
+        let t_norm0 = find_trip("norm0");
+        let t_norm1 = find_trip("norm1");
+
+        let mk_leg =
+            |tidx: u32, board: u32, alight: u32, bseq: u32, aseq: u32| rtr_routing::LegSummary {
+                trip_idx: tidx,
+                line_name: "ICE".into(),
+                service_class: "ICE".into(),
+                is_long_distance: true,
+                from_stop: "a".into(),
+                to_stop: "b".into(),
+                from_name: "A".into(),
+                to_name: "B".into(),
+                board_stop_idx: board,
+                alight_stop_idx: alight,
+                board_seq: bseq,
+                alight_seq: aseq,
+                sched_dep: SchedEpoch::from_utc(anchor),
+                sched_arr: SchedEpoch::from_utc(anchor + 1800),
+                rt_dep: None,
+                rt_arr: None,
+                dep_delay_sec: None,
+                arr_delay_sec: None,
+                rt_state: RealtimeState::Scheduled,
+                track_changed: false,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                is_user_override: false,
+                default_transfer_walk_before_sec: 0,
+                has_forecast: false,
+                p_cancel: None,
+                p_delay_gt5: None,
+                p_delay_gt15: None,
+                expected_delay_min: None,
+            };
+        let mk_it = |legs: Vec<rtr_routing::LegSummary>| ResilientItinerary {
+            id: "it".into(),
+            dep_sched: SchedEpoch::from_utc(anchor),
+            arr_sched: SchedEpoch::from_utc(anchor + 7200),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: 0,
+            arr_min: 120,
+            scheduled_duration_min: 120.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: legs.len().saturating_sub(1) as u8,
+            transit_keys: Vec::new(),
+            legs,
+            from_static_pass: false,
+            metrics: rtr_routing::ItineraryMetrics::default(),
+            risk_upper_bound: 0,
+        };
+        let fra_cl = tt.cluster_of(rtr_timetable::StopIdx(fra));
+        let ful_cl = tt.cluster_of(rtr_timetable::StopIdx(ful)).unwrap();
+        let wur_cl = tt.cluster_of(rtr_timetable::StopIdx(wur)).unwrap();
+
+        // 1) Fulda -> Frankfurt Süd -> ICE 672 -> [Fulda] -> Hannover: intermediate stop hits t_cluster.
+        let ful_loop = mk_it(vec![
+            mk_leg(t_re50, ful, fsd, 0, 1),
+            mk_leg(t_ice672, fsd, haj, 0, 3),
+        ]);
+        assert!(fallback_revisits_origin_or_transfer_cluster(
+            &tt, &ful_loop, 0, fra_cl, ful_cl
+        ));
+
+        // 2) Würzburg -> [Hanau] -> Frankfurt Süd -> [Hanau] -> Hannover: internal self-loop.
+        let wur_loop = mk_it(vec![
+            mk_leg(t_re54, wur, fsd, 0, 2),
+            mk_leg(t_ice672, fsd, haj, 0, 3),
+        ]);
+        assert!(fallback_revisits_origin_or_transfer_cluster(
+            &tt, &wur_loop, 0, fra_cl, wur_cl
+        ));
+
+        // 3) Fulda -> Kassel -> Hannover: normal onward fallback allowed.
+        let normal = mk_it(vec![
+            mk_leg(t_norm0, ful, kas, 0, 1),
+            mk_leg(t_norm1, kas, haj, 0, 1),
+        ]);
+        assert!(!fallback_revisits_origin_or_transfer_cluster(
+            &tt, &normal, 0, fra_cl, ful_cl
+        ));
     }
 }
