@@ -270,10 +270,11 @@ pub fn train_category_family(raw: &str) -> &'static str {
     let cat = normalize_train_category(raw);
     match cat.as_str() {
         "ICE" | "ECE" | "TGV" | "EST" | "ES" | "RJ" | "RJX" => "HS",
-        "IC" | "EC" | "EN" | "NJ" | "FLX" | "THA" | "WB" => "IC",
+        "IC" | "EC" | "EN" | "NJ" | "FLX" | "THA" | "EUR" | "WB" => "IC",
         "RE" | "RB" | "REG" | "IRE" | "REX" | "MEX" | "RRX" | "VIA" | "HLB" | "ERX" | "ERB"
-        | "ME" | "MRB" | "ALX" | "ARV" | "BRB" | "NEB" | "ODE" | "ODEG" | "SWE" | "BOB" | "WFB"
-        | "NWB" | "ENB" | "NX" | "NXR" | "TR" | "TRI" | "AG" | "VBG" | "CAN" | "GAB" => "REG",
+        | "ME" | "MRB" | "ALX" | "ARV" | "ABR" | "BRB" | "NEB" | "ODE" | "ODEG" | "OE" | "SWE"
+        | "BOB" | "WFB" | "NWB" | "ENB" | "NX" | "NXR" | "TR" | "TRI" | "AG" | "VBG" | "CAN"
+        | "GAB" => "REG",
         "S" => "S",
         _ => "OTHER",
     }
@@ -2272,6 +2273,214 @@ mod tests {
                         line_name: Some("IC87"),
                         cluster,
                         sched_epoch_sec: base + 3000,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn aachen_eur_tha_kassel_abr_re9_and_berlin_oe_re1_match_safely() {
+        use rtr_core::{ClusterEpoch, LevelTag, OpenLicense, RouteId, TzId};
+        use rtr_timetable::{RawLine, RawStop, RawTrip, StopTime, TimetableBuilder};
+
+        let mut b =
+            TimetableBuilder::new(ClusterEpoch(1), rtr_timetable::TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "sha_fv3".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s_a = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("A_HBF").unwrap(),
+                name: "Hub A".into(),
+                lat: 50.7678,
+                lon: 6.0915,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s_b = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("B_HBF").unwrap(),
+                name: "Hub B".into(),
+                lat: 50.8,
+                lon: 6.1,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let base = 1_798_104_000i64;
+        let add_trip =
+            |b: &mut TimetableBuilder, id: &str, short: &str, cls: &str, ln: &str, off: i64| {
+                let l = b
+                    .add_line(RawLine {
+                        feed: fv,
+                        id: RouteId::new(format!("L3_{id}")).unwrap(),
+                        agency: None,
+                        operator_uid: None,
+                        agency_name: None,
+                        short_name: ln.into(),
+                        long_name: String::new(),
+                        route_type: 109,
+                        service_class: cls.into(),
+                        is_long_distance: cls == "THA",
+                    })
+                    .unwrap();
+                b.add_trip(RawTrip {
+                    feed: fv,
+                    line_key: l,
+                    id: TripId::new(id).unwrap(),
+                    service_date: d,
+                    short_name: short.into(),
+                    headsign: "Dest".into(),
+                    direction_id: None,
+                    block_id: None,
+                    stop_times: vec![
+                        (
+                            s_a,
+                            StopTime {
+                                arr: SchedEpoch::from_utc(base + off),
+                                dep: SchedEpoch::from_utc(base + off),
+                                seq: 1,
+                                pickup: true,
+                                drop_off: false,
+                            },
+                        ),
+                        (
+                            s_b,
+                            StopTime {
+                                arr: SchedEpoch::from_utc(base + off + 600),
+                                dep: SchedEpoch::from_utc(base + off + 600),
+                                seq: 2,
+                                pickup: false,
+                                drop_off: true,
+                            },
+                        ),
+                    ],
+                });
+            };
+        add_trip(&mut b, "tha9411", "THA 9411", "THA", "THA", 0);
+        add_trip(&mut b, "re9", "re9", "RE", "RE9", 600);
+        add_trip(&mut b, "re1", "re1", "RE", "RE1", 1200);
+        add_trip(&mut b, "rb5", "rb5", "RB", "RB5", 1800);
+        add_trip(&mut b, "tha9412", "THA 9412", "THA", "THA", 2400);
+        let tt = b.build().unwrap();
+        let cluster = tt.cluster_of(rtr_timetable::StopIdx(s_a)).unwrap();
+        let matcher = TripMatcher::build(&tt);
+
+        assert_eq!(train_category_family("EUR"), "IC");
+        assert_eq!(train_category_family("ABR"), "REG");
+        assert_eq!(train_category_family("OE"), "REG");
+
+        // 1. Aachen OpenBoards EUR 9411 -> static THA 9411.
+        assert_eq!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "EUR",
+                        train_number: Some("9411"),
+                        line_name: None,
+                        cluster,
+                        sched_epoch_sec: base,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .unwrap()
+                .trip_idx,
+            tt.trip_idx(&TripId::new("tha9411").unwrap(), d).unwrap()
+        );
+        // 2. Kassel OpenBoards ABR RE9, CAN RB5, Berlin OE RE1.
+        assert_eq!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "ABR",
+                        train_number: Some("74709"),
+                        line_name: Some("RE9"),
+                        cluster,
+                        sched_epoch_sec: base + 600,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .unwrap()
+                .trip_idx,
+            tt.trip_idx(&TripId::new("re9").unwrap(), d).unwrap()
+        );
+        assert_eq!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "OE",
+                        train_number: Some("73726"),
+                        line_name: Some("RE1"),
+                        cluster,
+                        sched_epoch_sec: base + 1200,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .unwrap()
+                .trip_idx,
+            tt.trip_idx(&TripId::new("re1").unwrap(), d).unwrap()
+        );
+        assert_eq!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "CAN",
+                        train_number: Some("24216"),
+                        line_name: Some("RB5"),
+                        cluster,
+                        sched_epoch_sec: base + 1800,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .unwrap()
+                .trip_idx,
+            tt.trip_idx(&TripId::new("rb5").unwrap(), d).unwrap()
+        );
+        // 3. Negative guard: EUR 9411 must NOT match THA 9412.
+        assert!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "EUR",
+                        train_number: Some("9411"),
+                        line_name: None,
+                        cluster,
+                        sched_epoch_sec: base + 2400,
                         event_kind: TripEventKind::Departure,
                         tolerance_sec: 120,
                     },
