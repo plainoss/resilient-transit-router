@@ -6,6 +6,23 @@ import { matchesStationFilter } from '../utils';
 
 type HotspotSortKey = 'avg_added_delay' | 'avg_delay' | 'p_gt15' | 'cancel_rate';
 
+const VALID_HOTSPOT_SORTS = new Set<HotspotSortKey>([
+  'avg_added_delay',
+  'avg_delay',
+  'p_gt15',
+  'cancel_rate',
+]);
+
+function readInitialHotspotParams(): { q: string; sort: HotspotSortKey } {
+  if (typeof window === 'undefined') return { q: '', sort: 'avg_added_delay' };
+  const sp = new URLSearchParams(window.location.search);
+  const rawSort = sp.get('sort') as HotspotSortKey | null;
+  return {
+    q: sp.get('q') ?? '',
+    sort: rawSort && VALID_HOTSPOT_SORTS.has(rawSort) ? rawSort : 'avg_added_delay',
+  };
+}
+
 export function HotspotsPage() {
   const { subscribeWorld } = useLiveSync();
   const [rows, setRows] = useState<BottleneckRow[]>([]);
@@ -13,9 +30,25 @@ export function HotspotsPage() {
   const [isRevalidating, setIsRevalidating] = useState(false);
   const [hasDeferredUpdate, setHasDeferredUpdate] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const [query, setQuery] = useState('');
-  const [sortBy, setSortBy] = useState<HotspotSortKey>('avg_added_delay');
+  const initialParams = useMemo(() => readInitialHotspotParams(), []);
+  const [query, setQuery] = useState(initialParams.q);
+  const [sortBy, setSortBy] = useState<HotspotSortKey>(initialParams.sort);
   const [minEventsUsed, setMinEventsUsed] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sp = new URLSearchParams(window.location.search);
+    const trimmed = query.trim();
+    if (trimmed) sp.set('q', trimmed);
+    else sp.delete('q');
+    if (sortBy !== 'avg_added_delay') sp.set('sort', sortBy);
+    else sp.delete('sort');
+    const qs = sp.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+    if (nextUrl !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  }, [query, sortBy]);
   const abortRef = useRef<AbortController | null>(null);
   const etagRef = useRef<string | null>(null);
   const queryRef = useRef(query);

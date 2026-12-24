@@ -1672,6 +1672,11 @@ struct FallbackOptionApiView {
     fallback_legs: Vec<FallbackLegApiView>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_delayed_earlier_catch: bool,
+    /// Explicit origin of this backup option (`"transfer"` or `"origin_cancel"`).
+    fallback_kind: &'static str,
+    /// True when synthesized outside the top-N primary candidate list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_synthesized: bool,
     #[serde(skip)]
     source_it_id: Option<String>,
 }
@@ -1751,6 +1756,8 @@ struct ItineraryApiView {
     bottleneck_warnings: Vec<String>,
     is_canceled: bool,
     canceled_reason: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canceled_source: Option<&'static str>,
     score: Option<f64>,
     /// Truthful availability of ML forecasts for this itinerary: `full`, `partial` (some legs
     /// uncovered), `completed` (every leg already ran), `in_progress` (running but uncovered),
@@ -3065,6 +3072,8 @@ fn build_transfer_fallbacks(
             walk_min: min_transfer_min,
             fallback_legs: build_fallback_legs(tt, overlay, alt, *li, day_anchor),
             is_delayed_earlier_catch: is_delayed_earlier_catch_pair(prev, al),
+            fallback_kind: "transfer",
+            is_synthesized: *is_synth,
             source_it_id: (!is_synth).then(|| alt.id.clone()),
         });
         cursor_min = max_trigger_delay_min.saturating_add(1);
@@ -3257,6 +3266,8 @@ fn build_origin_cancel_fallbacks(
             walk_min: 0,
             fallback_legs: build_fallback_legs(tt, overlay, alt, 0, day_anchor),
             is_delayed_earlier_catch: false,
+            fallback_kind: "origin_cancel",
+            is_synthesized: false,
             source_it_id: Some(alt.id.clone()),
         });
     }
@@ -4478,6 +4489,7 @@ fn build_itinerary_views_with_hub_fallbacks(
             let plan_sched_arr_min = plan_arrival_min(it, day_anchor);
             let is_canceled = it.legs.iter().any(|l| l.rt_state.is_unavailable());
             let canceled_reason = is_canceled.then_some("Canceled or skipped in live feed");
+            let canceled_source = is_canceled.then_some("live_feed");
             let (forecast_status, forecast_opens_in_min) = itinerary_forecast_status(it, fctx);
             let score = if is_canceled {
                 None
@@ -4514,6 +4526,7 @@ fn build_itinerary_views_with_hub_fallbacks(
                     bottleneck_warnings: Vec::new(),
                     is_canceled,
                     canceled_reason,
+                    canceled_source,
                     score,
                     forecast_status,
                     forecast_opens_in_min,
@@ -6270,6 +6283,8 @@ mod tests {
             walk_min: 5,
             fallback_legs: Vec::new(),
             is_delayed_earlier_catch: false,
+            fallback_kind: "transfer",
+            is_synthesized: false,
             source_it_id: None,
         };
         let mk_node = |catch: f64, trig: f64, joint: f64| TransferNodeApiView {
@@ -6892,6 +6907,8 @@ mod tests {
             walk_min: 12,
             fallback_legs: Vec::new(),
             is_delayed_earlier_catch: false,
+            fallback_kind: "transfer",
+            is_synthesized: false,
             source_it_id: None,
         };
         reconcile_metrics_with_fallbacks(
@@ -6970,6 +6987,7 @@ mod tests {
             bottleneck_warnings: Vec::new(),
             is_canceled: false,
             canceled_reason: None,
+            canceled_source: None,
             score: Some(exp),
             forecast_status: "full",
             forecast_opens_in_min: None,
@@ -7034,6 +7052,8 @@ mod tests {
             walk_min: 0,
             fallback_legs: Vec::new(),
             is_delayed_earlier_catch: false,
+            fallback_kind: "transfer",
+            is_synthesized: false,
             source_it_id: None,
         };
         reconcile_metrics_with_fallbacks(
@@ -7080,6 +7100,8 @@ mod tests {
             walk_min: 12,
             fallback_legs: Vec::new(),
             is_delayed_earlier_catch: false,
+            fallback_kind: "transfer",
+            is_synthesized: false,
             source_it_id: None,
         };
         reconcile_metrics_with_fallbacks(
@@ -7172,6 +7194,7 @@ mod tests {
             bottleneck_warnings: Vec::new(),
             is_canceled: false,
             canceled_reason: None,
+            canceled_source: None,
             score: Some(exp_arr - dep_min as f64 + 2.0),
             forecast_status: "full",
             forecast_opens_in_min: None,
@@ -7226,6 +7249,8 @@ mod tests {
                 walk_min: 5,
                 fallback_legs: Vec::new(),
                 is_delayed_earlier_catch: false,
+                fallback_kind: "transfer",
+                is_synthesized: false,
                 source_it_id: None,
             }],
         });
@@ -7278,6 +7303,8 @@ mod tests {
                 walk_min: 5,
                 fallback_legs: Vec::new(),
                 is_delayed_earlier_catch: false,
+                fallback_kind: "transfer",
+                is_synthesized: false,
                 source_it_id: Some("it_ice42".to_string()),
             }],
         });
@@ -7742,6 +7769,7 @@ mod tests {
                 bottleneck_warnings: Vec::new(),
                 is_canceled,
                 canceled_reason: is_canceled.then_some("Canceled"),
+                canceled_source: is_canceled.then_some("live_feed"),
                 score: (!is_canceled).then_some(dur),
                 forecast_status: "full",
                 forecast_opens_in_min: None,
@@ -9254,6 +9282,8 @@ mod tests {
                 walk_min: 0,
                 fallback_legs: Vec::new(),
                 is_delayed_earlier_catch: false,
+                fallback_kind: "transfer",
+                is_synthesized: false,
                 source_it_id: Some(id.into()),
             }
         };
@@ -10117,6 +10147,7 @@ mod tests {
             bottleneck_warnings: Vec::new(),
             is_canceled,
             canceled_reason: is_canceled.then_some("cancelled"),
+            canceled_source: is_canceled.then_some("live_feed"),
             score: None,
             forecast_status: "not_covered",
             forecast_opens_in_min: None,

@@ -128,6 +128,7 @@ export interface RtRefreshResponse {
 export interface HealthResponse {
   status: string;
   boot_id?: string;
+  build_sha?: string;
   default_date: string;
   berlin_date?: string;
   stations: number;
@@ -303,6 +304,8 @@ export interface FallbackOption {
   missed_dep_min: number;
   walk_min?: number;
   is_delayed_earlier_catch?: boolean;
+  fallback_kind?: 'transfer' | 'origin_cancel';
+  is_synthesized?: boolean;
   is_recovery_fallback?: boolean;
   is_crowded_fallback?: boolean;
   fallback_legs: FallbackLeg[];
@@ -364,6 +367,7 @@ export interface ResilientItinerary {
   bottleneck_warnings: string[];
   is_canceled?: boolean;
   canceled_reason?: string | null;
+  canceled_source?: 'live_feed' | null;
   metrics: McMetrics;
   score: number | null;
   /** Why (or whether) ML forecasts exist for this itinerary. Absent on older servers. */

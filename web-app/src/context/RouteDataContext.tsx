@@ -25,6 +25,29 @@ import {
 
 const HUB_WALKS_STORAGE_KEY = 'resilient_rail_hub_walks_v1';
 const BOARDING_TIPS_STORAGE_KEY = 'resilient_rail_boarding_tips_v1';
+const LAST_SEARCH_STORAGE_KEY = 'resilient_rail_last_search_v1';
+
+function loadStoredSearch(): PlannerSearch | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.sessionStorage.getItem(LAST_SEARCH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed as PlannerSearch;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredSearch(search: PlannerSearch) {
+  try {
+    if (typeof window === 'undefined') return;
+    window.sessionStorage.setItem(LAST_SEARCH_STORAGE_KEY, JSON.stringify(search));
+  } catch {
+    // ignore quota / privacy errors
+  }
+}
 
 export interface SimOverride {
   delayMin: number;
@@ -437,9 +460,12 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     )
   );
 
-  const [activeSearch, setActiveSearch] = useState<PlannerSearch>({
-    from: DEFAULT_FROM,
-    to: DEFAULT_TO,
+  const [activeSearch, setActiveSearch] = useState<PlannerSearch>(() => {
+    const stored = loadStoredSearch();
+    if (stored && (stored.from || stored.to)) {
+      return stored;
+    }
+    return { from: DEFAULT_FROM, to: DEFAULT_TO };
   });
   const reqSeqRef = useRef(0);
   const activeFetchAbortRef = useRef<AbortController | null>(null);
@@ -448,6 +474,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
 
   const commitActiveSearch = useCallback((next: PlannerSearch) => {
     activeSearchRef.current = next;
+    saveStoredSearch(next);
     setActiveSearch((prev) => (shallowSearchEqual(prev, next) ? prev : next));
   }, []);
   const minDepOverrideRef = useRef<number | null>(null);
