@@ -147,12 +147,7 @@ export function PlannerPage() {
   const fastestOnly = search.fastest !== false;
   const { kept: fastestPool, hiddenBy } = useMemo(() => {
     const serverPruned = routeData?.pruned_by;
-    if (
-      serverPruned &&
-      routeData &&
-      allItins.length === routeData.itineraries.length &&
-      Object.keys(serverPruned).length > 0
-    ) {
+    if (serverPruned !== undefined && routeData && allItins.length === routeData.itineraries.length) {
       const byId = new Map(allItins.map((x) => [x.id, x]));
       const hMap = new Map<string, { witness: (typeof allItins)[number]; reason: 'overtaken' | 'slower' }>();
       for (const [id, entry] of Object.entries(serverPruned)) {

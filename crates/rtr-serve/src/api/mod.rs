@@ -31,10 +31,10 @@ use rtr_routing::{
     compute_itinerary_boarding_advice, compute_route_delay_bounds,
     discover_candidates_with_corridor, score_candidates_with_advices,
 };
-use rtr_timetable::station_search::{StationSuggestion, search_hubs};
-use rtr_timetable::{RtOverlay, StopEventRt, Timetable, TripIdx};
 #[cfg(test)]
 use rtr_timetable::TripRt;
+use rtr_timetable::station_search::{StationSuggestion, search_hubs};
+use rtr_timetable::{RtOverlay, StopEventRt, Timetable, TripIdx};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -1568,7 +1568,7 @@ struct RouteApiResponse<'a> {
     delay_bin_upper: &'static [f64],
     delay_bin_labels: &'static [&'static str],
     /// Server-side order-independent Fastest Connections witness map (`itin_id -> witness`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     pruned_by: BTreeMap<String, crate::planner_views::PrunedWitnessView>,
     live: LiveOverlayBody,
 }
@@ -2521,11 +2521,13 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView + Sync, F: Fore
     };
     let windows: Vec<rtr_routing::HubRecourseWindow> = ranked
         .iter()
-        .map(|(_, hub_id, win_min, win_max, _, _)| rtr_routing::HubRecourseWindow {
-            hub_cluster: hub_id.clone(),
-            win_min_sec: *win_min,
-            win_max_sec: (*win_max).max(*win_min),
-        })
+        .map(
+            |(_, hub_id, win_min, win_max, _, _)| rtr_routing::HubRecourseWindow {
+                hub_cluster: hub_id.clone(),
+                win_min_sec: *win_min,
+                win_max_sec: (*win_max).max(*win_min),
+            },
+        )
         .collect();
     let batch_cands = rtr_routing::compute_hub_suffix_recourse(
         view,
@@ -2854,8 +2856,9 @@ fn build_transfer_fallbacks(
         .iter()
         .any(|c| fallback_max_internal_wait_sec(c.alt, c.li) <= MAX_FALLBACK_INTERNAL_WAIT_SEC);
     if has_reasonable_wait {
-        deduped
-            .retain(|c| fallback_max_internal_wait_sec(c.alt, c.li) <= MAX_FALLBACK_INTERNAL_WAIT_SEC);
+        deduped.retain(|c| {
+            fallback_max_internal_wait_sec(c.alt, c.li) <= MAX_FALLBACK_INTERNAL_WAIT_SEC
+        });
     }
     let prune_keys: Vec<(i64, i64, bool)> = deduped
         .iter()
@@ -7669,7 +7672,7 @@ mod tests {
                 score: (!is_canceled).then_some(dur),
                 forecast_status: "full",
                 forecast_opens_in_min: None,
-            cascade_scenarios: Vec::new(),
+                cascade_scenarios: Vec::new(),
             }
         };
 
@@ -8294,8 +8297,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
-            board_pos: None,
-            alight_pos: None,
+                board_pos: None,
+                alight_pos: None,
                 run_key,
             }],
             from_static_pass: false,

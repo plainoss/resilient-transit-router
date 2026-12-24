@@ -405,7 +405,42 @@ export function ConnectionDetailRoute() {
     return () => window.removeEventListener('keydown', onKey);
   }, [handleClose, isTripView]);
 
-  const scenarios = useMemo(() => (it ? buildCascadeScenarios(it) : []), [it]);
+  const scenarios = useMemo(() => {
+    if (!it) return [];
+    const srv = it.cascade_scenarios;
+    const hasClientOnlyFallbackFlags =
+      (it.transfer_nodes || []).some((tn) =>
+        (tn.fallbacks || []).some((fb) => fb.is_recovery_fallback || fb.is_crowded_fallback)
+      );
+    if (srv && srv.length > 0 && !hasClientOnlyFallbackFlags && srv.every((s) => s.impact !== undefined)) {
+      return srv.map((s) => ({
+        id: s.id,
+        title: s.title,
+        sub: s.sub,
+        probVal: s.prob_val,
+        prob: s.prob,
+        arrMin: s.arr_min,
+        expArrMin: s.exp_arr_min,
+        totalDurMin: s.total_dur_min,
+        delta: s.delta,
+        isRare: s.is_rare,
+        impact: s.impact ?? '',
+        branchMin: s.branch_min,
+        keepPrefix: s.keep_prefix,
+        segs: s.segs,
+        waits: s.waits,
+        delayExt: s.delay_ext
+          ? {
+              a: s.delay_ext.a,
+              b: s.delay_ext.b,
+              minDelay: s.delay_ext.min_delay,
+              missedCuts: s.delay_ext.missed_cuts,
+            }
+          : undefined,
+      }));
+    }
+    return buildCascadeScenarios(it);
+  }, [it]);
 
   const handleSelectCase = (caseId: string) => {
     setSelectedCaseId(caseId);

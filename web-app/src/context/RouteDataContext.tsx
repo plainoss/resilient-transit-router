@@ -464,10 +464,13 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     (value: string | null) => dispatchData({ type: 'set_data_key', value }),
     []
   );
-  const setRtRefreshSeq = useCallback(
-    (_updater: number | ((prev: number) => number)) => dispatchData({ type: 'bump_rt_refresh_seq' }),
-    []
-  );
+  const setRtRefreshSeq = useCallback((updater: number | ((prev: number) => number)) => {
+    if (typeof updater === 'number') {
+      dispatchData({ type: 'set_rt_refresh_seq', value: updater });
+    } else {
+      dispatchData({ type: 'bump_rt_refresh_seq' });
+    }
+  }, []);
   const deferReasonsRef = useRef<Set<string>>(new Set());
   const dirtyWhileHiddenRef = useRef(false);
   const lastRouteEtagRef = useRef<{ queryKey: string; etag: string } | null>(null);
@@ -782,17 +785,28 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         if (silent && dataSearchKeyRef.current === dataKey && prevRouteData && !anyRouteChange) {
           return;
         }
+        const exhausted = through >= SERVICE_DAY_END_MIN;
         routeDataRef.current = dedupedData;
         dataSearchRef.current = search;
         dataDateRef.current = date;
         dataSearchKeyRef.current = dataKey;
         loadedThroughRef.current = through;
-        setLaterExhausted(through >= SERVICE_DAY_END_MIN);
+        setLaterExhausted(exhausted);
         setDataKey(dataKey);
         setRouteData(dedupedData);
         setLive(dedupedData.live ?? null);
         loadedMinDepMinRef.current = minDepMin;
         setLoadedMinDepMin(minDepMin);
+        dispatchData({
+          type: 'put_cache',
+          key: dataKey,
+          entry: {
+            data: dedupedData,
+            minDepMin,
+            laterExhausted: exhausted,
+            committedAtMs: Date.now(),
+          },
+        });
         if (silent && anyRouteChange) {
           setRtRefreshSeq((n) => n + 1);
         }

@@ -1192,14 +1192,19 @@ fn derive_trip_state(
     }
 }
 
-fn merge_track_overrides(
+type MergedTrackOverrides = (Vec<(u32, String)>, Vec<(u32, OverrideProvenance)>);
+
+#[allow(clippy::too_many_arguments)]
+fn merge_track_overrides_with_provenance(
     base: &[(u32, String)],
+    base_override_provs: &[(u32, OverrideProvenance)],
     base_update_ts: Option<EpochSec>,
     base_provs: Option<&[StopProvenance]>,
     primary: &[(u32, String)],
+    primary_override_provs: &[(u32, OverrideProvenance)],
     primary_update_ts: Option<EpochSec>,
     primary_provs: Option<&[StopProvenance]>,
-) -> Vec<(u32, String)> {
+) -> MergedTrackOverrides {
     let mut base_map: BTreeMap<u32, String> = BTreeMap::new();
     for (pos, track) in base {
         let trimmed = track.trim();
@@ -1207,6 +1212,10 @@ fn merge_track_overrides(
             base_map.insert(*pos, trimmed.to_string());
         }
     }
+    let mut base_prov_map: BTreeMap<u32, OverrideProvenance> = base_override_provs
+        .iter()
+        .map(|(p, pr)| (*p, pr.clone()))
+        .collect();
     let mut primary_map: BTreeMap<u32, String> = BTreeMap::new();
     for (pos, track) in primary {
         let trimmed = track.trim();
@@ -1214,9 +1223,16 @@ fn merge_track_overrides(
             primary_map.insert(*pos, trimmed.to_string());
         }
     }
+    let primary_prov_map: BTreeMap<u32, OverrideProvenance> = primary_override_provs
+        .iter()
+        .map(|(p, pr)| (*p, pr.clone()))
+        .collect();
     for (pos, p_track) in primary_map {
         let Some(existing) = base_map.get_mut(&pos) else {
             base_map.insert(pos, p_track);
+            if let Some(pp) = primary_prov_map.get(&pos) {
+                base_prov_map.insert(pos, pp.clone());
+            }
             continue;
         };
         let p_idx = pos as usize;
@@ -1230,9 +1246,22 @@ fn merge_track_overrides(
             .or(primary_update_ts);
         if !is_primary_stale(base_ts, primary_ts) {
             *existing = p_track;
+            if let Some(pp) = primary_prov_map.get(&pos) {
+                base_prov_map.insert(pos, pp.clone());
+            } else {
+                base_prov_map.remove(&pos);
+            }
         }
     }
-    base_map.into_iter().collect()
+    for (pos, pp) in primary_prov_map {
+        if base_map.contains_key(&pos) && !base_prov_map.contains_key(&pos) {
+            base_prov_map.insert(pos, pp);
+        }
+    }
+    (
+        base_map.into_iter().collect(),
+        base_prov_map.into_iter().collect(),
+    )
 }
 
 fn merge_feed_meta(base: &[FeedRtMeta], primary: &[FeedRtMeta]) -> Vec<FeedRtMeta> {
@@ -1358,19 +1387,23 @@ fn merge_trip_rt(
     primary_default: Option<&(Option<FeedId>, Option<String>)>,
 ) -> (TripRt, Option<Vec<StopProvenance>>) {
     let n_stops = sched_stops.len();
-    let track_overrides = merge_track_overrides(
+    let (track_overrides, track_override_provenance) = merge_track_overrides_with_provenance(
         &base_rt.track_overrides,
+        &base_rt.track_override_provenance,
         base_rt.update_ts,
         base_provs,
         &primary_rt.track_overrides,
+        &primary_rt.track_override_provenance,
         primary_rt.update_ts,
         primary_provs,
     );
-    let platform_ifopt_overrides = merge_track_overrides(
+    let (platform_ifopt_overrides, _) = merge_track_overrides_with_provenance(
         &base_rt.platform_ifopt_overrides,
+        &[],
         base_rt.update_ts,
         base_provs,
         &primary_rt.platform_ifopt_overrides,
+        &[],
         primary_rt.update_ts,
         primary_provs,
     );
@@ -1426,21 +1459,6 @@ fn merge_trip_rt(
     for c in other_coupled {
         if !coupled_train_numbers.contains(c) {
             coupled_train_numbers.push(c.clone());
-        }
-    }
-    let mut track_override_provenance = if primary_stale {
-        base_rt.track_override_provenance.clone()
-    } else {
-        primary_rt.track_override_provenance.clone()
-    };
-    let other_track_prov = if primary_stale {
-        &primary_rt.track_override_provenance
-    } else {
-        &base_rt.track_override_provenance
-    };
-    for (pos, prov) in other_track_prov {
-        if !track_override_provenance.iter().any(|(p, _)| p == pos) {
-            track_override_provenance.push((*pos, prov.clone()));
         }
     }
     let update_ts = match (base_rt.update_ts, primary_rt.update_ts) {
@@ -3784,15 +3802,88 @@ mod tests {
         let tr = merged.trip_rt(tidx).expect("merged trip");
         assert_eq!(tr.effective_train_numbers(), vec!["593", "1993"]);
         assert_eq!(
-            tr.train_number_provenance.as_ref().map(|p| p.source_id.as_str()),
+            tr.train_number_provenance
+                .as_ref()
+                .map(|p| p.source_id.as_str()),
             Some("openboards")
         );
         assert_eq!(
-            tr.train_number_provenance.as_ref().map(|p| p.license_tag.as_str()),
+            tr.train_number_provenance
+                .as_ref()
+                .map(|p| p.license_tag.as_str()),
             Some(COMMERCIAL_GATED_TAG)
         );
         assert_eq!(tr.track_override_provenance.len(), 1);
         assert_eq!(tr.track_override_provenance[0].0, 0);
         assert_eq!(tr.track_override_provenance[0].1.source_id, "openboards");
+    }
+
+    #[test]
+    fn merge_track_override_provenance_follows_per_stop_winner() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+        // Primary trip timestamp is NEWER overall (primary_stale == false),
+        // but stop 0's per-stop provenance obs_ts is NEWER on base.
+        let mut primary = RtOverlay::empty();
+        primary.snapshot_ts = Some(EpochSec::new(2000));
+        primary.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                update_ts: Some(EpochSec::new(2000)),
+                track_overrides: vec![(0, "4".to_string())],
+                track_override_provenance: vec![(
+                    0,
+                    OverrideProvenance {
+                        source_id: "openboards".to_string(),
+                        license_tag: COMMERCIAL_GATED_TAG.to_string(),
+                        recorded_at: Some(EpochSec::new(1000)),
+                    },
+                )],
+                ..TripRt::NO_DATA
+            },
+        );
+        primary.set_stop_provenance(
+            tidx,
+            0,
+            StopProvenance {
+                obs_ts: Some(EpochSec::new(1000)),
+                source_id: None,
+                license_tag: None,
+            },
+        );
+        let mut base = RtOverlay::empty();
+        base.snapshot_ts = Some(EpochSec::new(1500));
+        base.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                update_ts: Some(EpochSec::new(1500)),
+                track_overrides: vec![(0, "9".to_string())],
+                track_override_provenance: vec![(
+                    0,
+                    OverrideProvenance {
+                        source_id: "siri_et".to_string(),
+                        license_tag: "cc-by-4.0".to_string(),
+                        recorded_at: Some(EpochSec::new(1800)),
+                    },
+                )],
+                ..TripRt::NO_DATA
+            },
+        );
+        base.set_stop_provenance(
+            tidx,
+            0,
+            StopProvenance {
+                obs_ts: Some(EpochSec::new(1800)),
+                source_id: None,
+                license_tag: None,
+            },
+        );
+        let merged = merge_rt_overlays(&tt, &base, &primary, 1);
+        let tr = merged.trip_rt(tidx).expect("merged trip");
+        assert_eq!(tr.track_overrides, vec![(0, "9".to_string())]);
+        assert_eq!(tr.track_override_provenance[0].1.source_id, "siri_et");
+        assert_eq!(tr.track_override_provenance[0].1.license_tag, "cc-by-4.0");
     }
 }

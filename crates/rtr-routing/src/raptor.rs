@@ -3295,7 +3295,9 @@ pub fn format_display_train_label(raw_short: &str, train_cat: &str) -> String {
     }
     if !raw.is_empty() {
         for &fv in SPACED_FV_CATEGORIES {
-            let matches_cat = cat.is_empty() || cat.eq_ignore_ascii_case(fv);
+            let matches_cat = cat.is_empty()
+                || cat.eq_ignore_ascii_case(fv)
+                || matches!(cat.to_ascii_uppercase().as_str(), "FV" | "HS" | "IC");
             if matches_cat
                 && raw.len() > fv.len()
                 && raw
@@ -4767,8 +4769,8 @@ fn canonical_major_city_key(raw: &str) -> Option<String> {
     }
     const GENERIC_PREFIXES: &[&str] = &[
         "bad", "sankt", "st", "neu", "alt", "groß", "gross", "klein", "ober", "unter", "nieder",
-        "hohen", "kirch", "burg", "stein", "walde", "bahnhof", "hbf", "nord", "west", "ost",
-        "süd", "sued", "mitte", "dorf", "markt", "feld", "berg", "haus", "halle",
+        "hohen", "kirch", "burg", "stein", "walde", "bahnhof", "hbf", "nord", "west", "ost", "süd",
+        "sued", "mitte", "dorf", "markt", "feld", "berg", "haus", "halle",
     ];
     if GENERIC_PREFIXES.contains(&trimmed) {
         return None;
@@ -4838,7 +4840,8 @@ fn candidate_has_non_adjacent_city_loopback<T: TimetableView>(
                         let d_am = haversine_m_local(alat, alon, mlat, mlon);
                         let d_mb = haversine_m_local(mlat, mlon, blat, blon);
                         let d_ab = haversine_m_local(alat, alon, blat, blon);
-                        if d_am < 3_000.0 || d_mb < 3_000.0 {
+                        // Guard against homonymous distant cities (e.g. Frankfurt(Main) vs Frankfurt(Oder)).
+                        if d_ab > 40_000.0 || d_am < 3_000.0 || d_mb < 3_000.0 {
                             continue;
                         }
                         let cos_lat = mlat.to_radians().cos();
@@ -8660,8 +8663,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
-            board_pos: None,
-            alight_pos: None,
+                board_pos: None,
+                alight_pos: None,
                 run_key: key,
             }
         };
@@ -9344,8 +9347,8 @@ mod tests {
                         transfer_is_same_platform: false,
                         transfer_is_same_island: false,
                         transfer_distance_m: None,
-            board_pos: None,
-            alight_pos: None,
+                        board_pos: None,
+                        alight_pos: None,
                         run_key: base.transit_keys[0].clone(),
                     }
                 };
@@ -9456,8 +9459,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
-            board_pos: None,
-            alight_pos: None,
+                board_pos: None,
+                alight_pos: None,
                 run_key: base.transit_keys[0].clone(),
             }
         };
@@ -10149,8 +10152,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
-            board_pos: None,
-            alight_pos: None,
+                board_pos: None,
+                alight_pos: None,
                 run_key: base.transit_keys[0].clone(),
             }
         };
@@ -10294,8 +10297,8 @@ mod tests {
                     transfer_is_same_platform: false,
                     transfer_is_same_island: false,
                     transfer_distance_m: None,
-            board_pos: None,
-            alight_pos: None,
+                    board_pos: None,
+                    alight_pos: None,
                     run_key: rk,
                 }],
                 from_static_pass: false,
@@ -10548,9 +10551,12 @@ mod tests {
     #[test]
     fn format_display_train_label_spaces_unspaced_fv_and_preserves_flx_regional() {
         assert_eq!(format_display_train_label("ICE1651", "ICE"), "ICE 1651");
+        assert_eq!(format_display_train_label("ICE1651", "FV"), "ICE 1651");
+        assert_eq!(format_display_train_label("ICE1651", "HS"), "ICE 1651");
         assert_eq!(format_display_train_label("ICE1651", ""), "ICE 1651");
         assert_eq!(format_display_train_label("IC0087", "IC"), "IC 87");
         assert_eq!(format_display_train_label("EC8", "EC"), "EC 8");
+        assert_eq!(format_display_train_label("EC8", "IC"), "EC 8");
         assert_eq!(format_display_train_label("ECE151", "ECE"), "ECE 151");
         assert_eq!(format_display_train_label("RJX63", "RJX"), "RJX 63");
         assert_eq!(format_display_train_label("000695", "ICE"), "ICE 695");
@@ -10671,8 +10677,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
-            board_pos: None,
-            alight_pos: None,
+                board_pos: None,
+                alight_pos: None,
                 run_key: rk,
             }
         };
@@ -10810,5 +10816,70 @@ mod tests {
         // If ONLY loopback exists, preserve it rather than returning empty.
         let only_loop = prune_city_loopback_detours(&tt, vec![loopback]);
         assert_eq!(only_loop.len(), 1);
+
+        // Homonymous distant cities (Frankfurt(Main) vs Frankfurt(Oder), >40km apart)
+        // must NOT trigger a same-city U-turn loopback.
+        let s_fra_oder = tt.add_stop(
+            StopId::new("fra_oder").unwrap(),
+            "Frankfurt (Oder)",
+            ClusterId::new(ClusterEpoch(1), StopId::new("fra_oder").unwrap()),
+            rtr_core::LevelTag::Surface,
+            0,
+            true,
+        );
+        tt.set_stop_coords(s_fra_oder, 52.337, 14.546);
+        let s_kassel = tt.add_stop(
+            StopId::new("kassel").unwrap(),
+            "Kassel-Wilhelmshöhe",
+            ClusterId::new(ClusterEpoch(1), StopId::new("kassel").unwrap()),
+            rtr_core::LevelTag::Surface,
+            0,
+            true,
+        );
+        tt.set_stop_coords(s_kassel, 51.313, 9.446);
+        assert!(!candidate_has_non_adjacent_city_loopback(
+            &tt,
+            &CandidateItinerary {
+                dep_sched: SchedEpoch::from_utc(1000),
+                arr_sched: SchedEpoch::from_utc(20000),
+                dep_rt: None,
+                arr_rt: None,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: 1,
+                transit_keys: vec![],
+                legs: vec![
+                    mk_leg(
+                        7,
+                        "ICE 1",
+                        "ICE",
+                        s_hbf,
+                        "fra_hbf",
+                        "Frankfurt Hbf (tief)",
+                        s_kassel,
+                        "kassel",
+                        "Kassel-Wilhelmshöhe",
+                        1000,
+                        6000,
+                    ),
+                    mk_leg(
+                        8,
+                        "ICE 2",
+                        "ICE",
+                        s_kassel,
+                        "kassel",
+                        "Kassel-Wilhelmshöhe",
+                        s_fra_oder,
+                        "fra_oder",
+                        "Frankfurt (Oder)",
+                        6600,
+                        20000,
+                    ),
+                ],
+                from_static_pass: false,
+                risk_upper_bound: 0,
+                k_sweep_scale_bps: 10_000,
+            }
+        ));
     }
 }

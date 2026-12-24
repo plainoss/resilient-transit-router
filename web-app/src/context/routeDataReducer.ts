@@ -47,6 +47,7 @@ export type RouteDataAction =
   | { type: 'set_later_exhausted'; value: boolean }
   | { type: 'set_data_key'; value: string | null }
   | { type: 'bump_rt_refresh_seq' }
+  | { type: 'set_rt_refresh_seq'; value: number }
   | { type: 'put_cache'; key: string; entry: CachedRouteEntry }
   | { type: 'hydrate_from_cache'; key: string };
 
@@ -74,6 +75,8 @@ export function routeDataReducer(state: RouteDataState, action: RouteDataAction)
       return action.value === state.loadedDataKey ? state : { ...state, loadedDataKey: action.value };
     case 'bump_rt_refresh_seq':
       return { ...state, rtRefreshSeq: state.rtRefreshSeq + 1 };
+    case 'set_rt_refresh_seq':
+      return action.value === state.rtRefreshSeq ? state : { ...state, rtRefreshSeq: action.value };
     case 'put_cache': {
       const nextCache: Record<string, CachedRouteEntry> = { ...state.queryCache, [action.key]: action.entry };
       const filtered = state.queryCacheOrder.filter((k) => k !== action.key);

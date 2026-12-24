@@ -86,8 +86,10 @@ pub fn prune_slower_connections(
             x.prob_no_missed_transfer.unwrap_or(0.0)
         }
     };
-    let exp_arr_of = |x: &PruneCandidateInput| -> f64 { x.expected_arr_min.unwrap_or(x.eff_arr_min) };
-    let cvar_arr_of = |x: &PruneCandidateInput| -> f64 { x.cvar90_arr_min.unwrap_or(exp_arr_of(x)) };
+    let exp_arr_of =
+        |x: &PruneCandidateInput| -> f64 { x.expected_arr_min.unwrap_or(x.eff_arr_min) };
+    let cvar_arr_of =
+        |x: &PruneCandidateInput| -> f64 { x.cvar90_arr_min.unwrap_or(exp_arr_of(x)) };
     let exp_dur_of =
         |x: &PruneCandidateInput| -> f64 { x.expected_duration_min.unwrap_or(x.eff_dur_min) };
 
@@ -118,9 +120,7 @@ pub fn prune_slower_connections(
                     let eff_buf = tn.effective_buffer_min.unwrap_or(tn.scheduled_buffer_min) as f64;
                     let floor_walk = tn.floor_walk_min.unwrap_or(tn.min_transfer_min) as f64;
                     let live_d = leg.and_then(|l| l.live_delay_min).unwrap_or(0.0).max(0.0);
-                    let extra_shift = (leg
-                        .and_then(|l| l.expected_arr_delay_min)
-                        .unwrap_or(0.0)
+                    let extra_shift = (leg.and_then(|l| l.expected_arr_delay_min).unwrap_or(0.0)
                         - live_d)
                         .max(0.0);
                     eff_buf >= floor_walk && eff_buf - extra_shift >= -3.0
@@ -271,6 +271,7 @@ pub struct CascadeScenarioView {
     pub total_dur_min: i64,
     pub delta: String,
     pub is_rare: bool,
+    pub impact: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_min: Option<f64>,
     pub keep_prefix: usize,
@@ -426,6 +427,16 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
             "On plan".to_string()
         },
         is_rare: false,
+        impact: if it.transfers > 0 {
+            let names: Vec<&str> = it
+                .transfer_nodes
+                .iter()
+                .map(|t| t.station_name.as_str())
+                .collect();
+            format!("Holds if you catch {}", names.join(" and "))
+        } else {
+            "Direct train to destination".to_string()
+        },
         branch_min: None,
         keep_prefix: it.legs.len(),
         segs: it
@@ -513,6 +524,7 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
             total_dur_min: (sched_arr_m as f64 - it.eff_dep_min).round().max(1.0) as i64,
             delta: fmt_later(ocf.later_than_plan_min),
             is_rare: has_cancel_fc && jp < 0.05,
+            impact: ocf.trigger_label.clone(),
             branch_min: Some(it.eff_dep_min),
             keep_prefix: 0,
             segs: f_segs,
@@ -562,8 +574,9 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
             let mut prev_tail_b = prev_arr;
             let mut tail_segs = Vec::with_capacity(fb.fallback_legs.len());
             for (k, fl) in fb.fallback_legs.iter().enumerate() {
-                let is_live_later =
-                    k > 0 && fl.live_dep_delay_min.unwrap_or(0.0) > 0.0 && (fl.dep_min as f64) < prev_tail_b;
+                let is_live_later = k > 0
+                    && fl.live_dep_delay_min.unwrap_or(0.0) > 0.0
+                    && (fl.dep_min as f64) < prev_tail_b;
                 let shift_live = (k == 0 && fb.is_delayed_earlier_catch) || is_live_later;
                 let shift_dep = if shift_live {
                     fl.live_dep_delay_min.unwrap_or(0.0).max(0.0)
@@ -596,11 +609,9 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
 
             let mut waits = Vec::new();
             for k in 0..ti {
-                let (Some(tn_k), Some(prev_k), Some(next_k)) = (
-                    it.transfer_nodes.get(k),
-                    it.legs.get(k),
-                    it.legs.get(k + 1),
-                ) else {
+                let (Some(tn_k), Some(prev_k), Some(next_k)) =
+                    (it.transfer_nodes.get(k), it.legs.get(k), it.legs.get(k + 1))
+                else {
                     continue;
                 };
                 let buf_k = tn_k
@@ -667,7 +678,12 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
             } else if min_d >= 10 {
                 format!("If ≥+{min_d}m late")
             } else {
-                format!("departs {headway}m after {}", fb.missed_route_short)
+                let missed_lbl = if fb.missed_route_short.trim().is_empty() {
+                    "the missed train"
+                } else {
+                    fb.missed_route_short.as_str()
+                };
+                format!("departs {headway}m after {missed_lbl}")
             };
             segs.extend(tail_segs);
             scens.push(CascadeScenarioView {
@@ -689,6 +705,7 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
                 total_dur_min: (sched_arr_m as f64 - it.eff_dep_min).round().max(1.0) as i64,
                 delta: fmt_later(fb.later_than_plan_min),
                 is_rare: has_itin_fc && jp < 0.05,
+                impact: fb.trigger_label.clone(),
                 branch_min: Some(prev_arr),
                 keep_prefix: ti + 1,
                 segs,
@@ -707,7 +724,12 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 mod tests {
     use super::*;
 
@@ -744,18 +766,31 @@ mod tests {
         let slower_early = mk_prune_item("slower_early", 570, 722, false, 0.85);
         let dup_normal = mk_prune_item("dup_normal", 600, 721, false, 0.90);
 
-        let a = prune_slower_connections(&[normal.clone(), late_catch.clone(), slower_early.clone()], None, None);
+        let a = prune_slower_connections(
+            &[normal.clone(), late_catch.clone(), slower_early.clone()],
+            None,
+            None,
+        );
         let b = prune_slower_connections(&[slower_early, late_catch, normal.clone()], None, None);
         assert_eq!(a, b, "pruning must be strictly order-independent");
-        assert!(!a.contains_key("normal"), "normal sibling must not be hidden by late_catch");
-        assert!(!a.contains_key("late_catch"), "late_catch sibling must stay visible");
+        assert!(
+            !a.contains_key("normal"),
+            "normal sibling must not be hidden by late_catch"
+        );
+        assert!(
+            !a.contains_key("late_catch"),
+            "late_catch sibling must stay visible"
+        );
         assert_eq!(
             a.get("slower_early").map(|w| w.reason),
             Some(PruneReason::Overtaken)
         );
 
         let dup_res = prune_slower_connections(&[normal, dup_normal], None, None);
-        assert_eq!(dup_res.get("dup_normal").map(|w| w.witness_id.as_str()), Some("normal"));
+        assert_eq!(
+            dup_res.get("dup_normal").map(|w| w.witness_id.as_str()),
+            Some("normal")
+        );
     }
 
     #[test]
@@ -811,7 +846,10 @@ mod tests {
         assert_eq!(scens[0].prob, "—");
         assert_eq!(scens[1].id, "C0");
         assert_eq!(scens[1].prob, "—");
-        assert!(!scens[1].is_rare, "beyond_horizon must never flag C0 as rare");
+        assert!(
+            !scens[1].is_rare,
+            "beyond_horizon must never flag C0 as rare"
+        );
         assert_eq!(scens[1].delta, "+60m later");
 
         let transfer_it = CascadeItineraryInput {
@@ -885,6 +923,18 @@ mod tests {
         assert_eq!(t_scens[1].prob, "18%");
         assert_eq!(t_scens[1].exp_arr_min, Some(754));
         assert_eq!(t_scens[1].delta, "+30m later");
+        assert_eq!(t_scens[1].impact, "If ≥+6m late");
         assert!(t_scens[1].delay_ext.is_some());
+
+        // Empty missed_route_short must fall back to "the missed train" without trailing space.
+        let mut empty_missed = transfer_it;
+        empty_missed.transfer_nodes[0].fallbacks[0].missed_route_short = String::new();
+        empty_missed.transfer_nodes[0].fallbacks[0].min_trigger_delay_min = 5;
+        let em_scens = build_cascade_scenarios(&empty_missed);
+        assert!(
+            em_scens[1].sub.ends_with("after the missed train"),
+            "unexpected sub: {}",
+            em_scens[1].sub
+        );
     }
 }

@@ -77,30 +77,44 @@ struct SuffixState {
     legs: Vec<SuffixLegRef>,
 }
 
-/// Returns `true` when `a` safely dominates `b` under `max_transfer_wait_sec`:
-/// departing at or later (without jumping past the waiting window) and arriving
-/// at or earlier at the destination.
+/// Returns `true` when `a` safely dominates `b` inside a **fixed hub window**
+/// bucket (rider starts at the hub and has already committed to `[wmin, wmax]`):
+/// departing at or later and arriving at or earlier at the destination.
 #[inline]
-fn suffix_dominates(a: &SuffixState, b: &SuffixState, max_wait_sec: i64) -> bool {
+fn suffix_window_dominates(a: &SuffixState, b: &SuffixState) -> bool {
     a.eff_dep >= b.eff_dep
-        && a.eff_dep.saturating_sub(b.eff_dep) <= max_wait_sec
         && a.eff_arr <= b.eff_arr
         && (a.eff_dep > b.eff_dep || a.eff_arr < b.eff_arr || a.legs.len() <= b.legs.len())
+}
+
+/// Strict wait-window-safe dominance for **intermediate** frontiers:
+/// When `max_transfer_wait_sec` is finite, a later departure `d1 > d2` must NOT
+/// dominate `d2` because an incoming feeder may catch `d2` within `max_wait`
+/// while violating `max_wait` for `d1`. Only equal-departure states can dominate.
+#[inline]
+fn intermediate_dominates(a: &SuffixState, b: &SuffixState) -> bool {
+    a.eff_dep == b.eff_dep
+        && a.eff_arr <= b.eff_arr
+        && (a.eff_arr < b.eff_arr || a.legs.len() <= b.legs.len())
 }
 
 fn insert_frontier(
     bucket: &mut Vec<SuffixState>,
     cand: SuffixState,
-    max_wait_sec: i64,
+    window_mode: bool,
     max_len: usize,
 ) -> bool {
-    if bucket
-        .iter()
-        .any(|existing| suffix_dominates(existing, &cand, max_wait_sec))
-    {
+    let dom = |x: &SuffixState, y: &SuffixState| {
+        if window_mode {
+            suffix_window_dominates(x, y)
+        } else {
+            intermediate_dominates(x, y)
+        }
+    };
+    if bucket.iter().any(|existing| dom(existing, &cand)) {
         return false;
     }
-    bucket.retain(|existing| !suffix_dominates(&cand, existing, max_wait_sec));
+    bucket.retain(|existing| !dom(&cand, existing));
     bucket.push(cand);
     bucket.sort_unstable_by_key(|s| (s.eff_dep, s.eff_arr, s.legs.len()));
     if bucket.len() > max_len {
@@ -216,7 +230,7 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                 insert_frontier(
                     bucket,
                     state.clone(),
-                    cfg.max_transfer_wait_sec,
+                    true,
                     cfg.max_cands_per_hub.saturating_mul(2).max(16),
                 );
             }
@@ -281,14 +295,21 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                             stop_eff_times(trip_has_rt, rt, st.sched_dep, st.sched_arr);
                         let is_dest = is_dest_stop.get(st.stop as usize).copied().unwrap_or(false)
                             || view.cluster_of_stop(st.stop) == Some(destination);
-                        if is_dest && st.drop_off && eff_arr >= global_min_dep && eff_arr <= global_max_arr {
+                        if is_dest
+                            && st.drop_off
+                            && eff_arr >= global_min_dep
+                            && eff_arr <= global_max_arr
+                        {
                             best_alight = Some((pos, st.stop, eff_arr));
                             continue;
                         }
                         let Some((apos, astop, a_eff_arr)) = best_alight else {
                             continue;
                         };
-                        if !st.pickup || eff_dep < global_min_dep || eff_dep > global_max_dep {
+                        // Intermediate legs may depart after `global_max_dep` (up to `global_max_arr`)
+                        // so 1-/2-transfer backups departing near the end of a hub window are kept.
+                        // `record_if_hub` still enforces exact `[win_min_sec, win_max_sec]` bounds.
+                        if !st.pickup || eff_dep < global_min_dep || eff_dep > global_max_arr {
                             continue;
                         }
                         if eff_dep > a_eff_arr || is_dest {
@@ -314,12 +335,7 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                         record_if_hub(st.stop, &state, &mut out_raw);
                         if cfg.max_transfers > 0 {
                             let bucket = cur_frontier.entry(st.stop).or_default();
-                            if insert_frontier(
-                                bucket,
-                                state,
-                                cfg.max_transfer_wait_sec,
-                                cfg.max_frontier_per_stop,
-                            ) {
+                            if insert_frontier(bucket, state, false, cfg.max_frontier_per_stop) {
                                 marked_stops.push(st.stop);
                             }
                         }
@@ -366,11 +382,8 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                     continue;
                 }
                 let base_w = view.base_transfer_sec(v, u);
-                let scaled_w = i64::from(scale_intermediate_transfer_sec(
-                    base_w,
-                    cfg.walk_pace,
-                    1.0,
-                ));
+                let scaled_w =
+                    i64::from(scale_intermediate_transfer_sec(base_w, cfg.walk_pace, 1.0));
                 let entry = arrival_targets.entry(v).or_default();
                 for s in suffixes {
                     entry.push((base_w, scaled_w, s.clone()));
@@ -396,8 +409,11 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                     continue;
                 }
                 let trip_has_rt = view.has_trip_rt(trip);
-                // Track active best continuation suffix `(alight_pos, alight_stop, eff_arr, walk_base, onward_suffix)`.
-                let mut best_cont: Option<(usize, u32, i64, u32, SuffixState)> = None;
+                // Retain a bounded list of distinct onward continuations so a faster
+                // continuation that later revisits a boarding hub cluster cannot shadow
+                // a slightly slower clean continuation discovered earlier on the trip.
+                const MAX_CONT_PER_TRIP: usize = 8;
+                let mut conts: Vec<(usize, u32, i64, u32, SuffixState)> = Vec::new();
                 view.with_trip_stop_times(trip, |sts| {
                     for pos in (0..sts.len()).rev() {
                         let Some(st) = sts.get(pos) else {
@@ -436,35 +452,55 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                                 }
                                 // Avoid revisiting this transfer cluster later in `onward`.
                                 if let Some(cl) = al_cl
-                                    && onward.legs.iter().any(|l| {
-                                        view.cluster_of_stop(l.alight_stop) == Some(cl)
-                                    })
+                                    && onward
+                                        .legs
+                                        .iter()
+                                        .any(|l| view.cluster_of_stop(l.alight_stop) == Some(cl))
                                 {
                                     continue;
                                 }
-                                let replace = match best_cont.as_ref() {
-                                    None => true,
-                                    Some((_, _, _, _, cur)) => {
-                                        (onward.eff_arr, onward.legs.len())
-                                            < (cur.eff_arr, cur.legs.len())
-                                    }
-                                };
-                                if replace {
-                                    best_cont =
-                                        Some((pos, st.stop, eff_arr, *base_w, onward.clone()));
+                                let onward_clusters: Vec<Option<&ClusterId>> = onward
+                                    .legs
+                                    .iter()
+                                    .flat_map(|l| {
+                                        [
+                                            view.cluster_of_stop(l.board_stop),
+                                            view.cluster_of_stop(l.alight_stop),
+                                        ]
+                                    })
+                                    .collect();
+                                let dominated_by_existing =
+                                    conts.iter().any(|(_, _, _, _, cur)| {
+                                        if (cur.eff_arr, cur.legs.len())
+                                            > (onward.eff_arr, onward.legs.len())
+                                        {
+                                            return false;
+                                        }
+                                        // `cur` dominates `onward` only if every cluster touched by `cur`
+                                        // is already touched by `onward` (so `cur` never fails a loop
+                                        // check that `onward` would pass).
+                                        cur.legs.iter().all(|l| {
+                                            onward_clusters
+                                                .contains(&view.cluster_of_stop(l.board_stop))
+                                                && onward_clusters
+                                                    .contains(&view.cluster_of_stop(l.alight_stop))
+                                        })
+                                    });
+                                if !dominated_by_existing {
+                                    conts.push((pos, st.stop, eff_arr, *base_w, onward.clone()));
+                                    conts.sort_unstable_by_key(|(_, _, _, _, c)| {
+                                        (c.eff_arr, c.legs.len())
+                                    });
+                                    conts.truncate(MAX_CONT_PER_TRIP);
                                 }
                             }
                         }
 
-                        let Some((apos, astop, a_eff_arr, base_w, ref onward)) = best_cont else {
-                            continue;
-                        };
-                        if pos >= apos
+                        if conts.is_empty()
                             || is_dest
                             || !st.pickup
                             || eff_dep < global_min_dep
-                            || eff_dep > global_max_dep
-                            || eff_dep > a_eff_arr
+                            || eff_dep > global_max_arr
                         {
                             continue;
                         }
@@ -473,47 +509,51 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                         {
                             continue;
                         }
-                        // Reject cycling back to an already-visited cluster later in the suffix.
-                        if let Some(bcl) = view.cluster_of_stop(st.stop)
-                            && onward.legs.iter().any(|l| {
-                                view.cluster_of_stop(l.board_stop) == Some(bcl)
-                                    || view.cluster_of_stop(l.alight_stop) == Some(bcl)
-                            })
-                        {
-                            continue;
-                        }
-                        let mut legs = Vec::with_capacity(1 + onward.legs.len());
-                        legs.push(SuffixLegRef {
-                            trip_idx: trip,
-                            board_pos: pos as u16,
-                            alight_pos: apos as u16,
-                            board_stop: st.stop,
-                            alight_stop: astop,
-                            base_walk_before_sec: 0,
-                        });
-                        for (oi, oleg) in onward.legs.iter().enumerate() {
-                            let mut cloned = oleg.clone();
-                            if oi == 0 {
-                                cloned.base_walk_before_sec = base_w;
+                        let bcl = view.cluster_of_stop(st.stop);
+                        for (apos, astop, a_eff_arr, base_w, onward) in &conts {
+                            if pos >= *apos || eff_dep > *a_eff_arr {
+                                continue;
                             }
-                            legs.push(cloned);
-                        }
-                        let state = SuffixState {
-                            eff_dep,
-                            eff_arr: onward.eff_arr,
-                            legs,
-                        };
-                        record_if_hub(st.stop, &state, &mut out_raw);
-                        if _round < cfg.max_transfers {
-                            let bucket = next_frontier.entry(st.stop).or_default();
-                            if insert_frontier(
-                                bucket,
-                                state,
-                                cfg.max_transfer_wait_sec,
-                                cfg.max_frontier_per_stop,
-                            ) {
-                                next_marked.push(st.stop);
+                            // Reject cycling back to an already-visited cluster later in the suffix.
+                            if let Some(bcl_id) = bcl
+                                && onward.legs.iter().any(|l| {
+                                    view.cluster_of_stop(l.board_stop) == Some(bcl_id)
+                                        || view.cluster_of_stop(l.alight_stop) == Some(bcl_id)
+                                })
+                            {
+                                continue;
                             }
+                            let mut legs = Vec::with_capacity(1 + onward.legs.len());
+                            legs.push(SuffixLegRef {
+                                trip_idx: trip,
+                                board_pos: pos as u16,
+                                alight_pos: *apos as u16,
+                                board_stop: st.stop,
+                                alight_stop: *astop,
+                                base_walk_before_sec: 0,
+                            });
+                            for (oi, oleg) in onward.legs.iter().enumerate() {
+                                let mut cloned = oleg.clone();
+                                if oi == 0 {
+                                    cloned.base_walk_before_sec = *base_w;
+                                }
+                                legs.push(cloned);
+                            }
+                            let state = SuffixState {
+                                eff_dep,
+                                eff_arr: onward.eff_arr,
+                                legs,
+                            };
+                            record_if_hub(st.stop, &state, &mut out_raw);
+                            if _round < cfg.max_transfers {
+                                let bucket = next_frontier.entry(st.stop).or_default();
+                                if insert_frontier(bucket, state, false, cfg.max_frontier_per_stop)
+                                {
+                                    next_marked.push(st.stop);
+                                }
+                            }
+                            // Continuations are sorted fastest-first; take the first clean one per boarding stop.
+                            break;
                         }
                     }
                 });
@@ -707,8 +747,7 @@ mod tests {
     use super::*;
     use crate::timetable_view::{SyntheticTimetable, ViewStopTime};
     use rtr_core::{
-        AgencyId, ClusterEpoch, FeedId, JourneyUidKey, JourneyUidV2, LevelTag, OperatorUid,
-        StopId,
+        AgencyId, ClusterEpoch, FeedId, JourneyUidKey, JourneyUidV2, LevelTag, OperatorUid, StopId,
     };
 
     fn mk_meta(
@@ -927,10 +966,7 @@ mod tests {
             .iter()
             .map(|c| c.legs.iter().map(|l| l.line_name.as_str()).collect())
             .collect();
-        assert_eq!(
-            hub_lines,
-            vec![vec!["RE 60", "ICE 503"], vec!["ICE 501"]]
-        );
+        assert_eq!(hub_lines, vec![vec!["RE 60", "ICE 503"], vec!["ICE 501"]]);
         // Every leg carries exact (board_pos, alight_pos).
         assert_eq!(res[0][0].legs[0].board_pos, Some(0));
         assert_eq!(res[0][0].legs[0].alight_pos, Some(1));
@@ -1004,5 +1040,401 @@ mod tests {
             assert_eq!(hub_cands.len(), 1, "hub {i} must not be truncated");
             assert_eq!(hub_cands[0].legs[0].line_name, format!("RE {i}"));
         }
+    }
+
+    #[test]
+    fn reverse_suffix_sweep_keeps_transfer_onward_after_global_max_dep() {
+        let mut tt = SyntheticTimetable::new().with_policy(120, 180);
+        let c_hub = ClusterId::new(ClusterEpoch(1), StopId::new("hub").unwrap());
+        let c_mid = ClusterId::new(ClusterEpoch(1), StopId::new("mid").unwrap());
+        let c_dest = ClusterId::new(ClusterEpoch(1), StopId::new("dest").unwrap());
+        let s_hub = tt.add_stop(
+            StopId::new("hub").unwrap(),
+            "Hub",
+            c_hub.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_mid = tt.add_stop(
+            StopId::new("mid").unwrap(),
+            "Mid",
+            c_mid.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_dest = tt.add_stop(
+            StopId::new("dest").unwrap(),
+            "Dest",
+            c_dest.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let base = 1_766_500_000i64;
+        // Feeder departs hub at +55m (inside [0, 60m] window), arrives mid at +80m.
+        tt.add_route_with_trip(
+            mk_meta(0, "RE 1", "RE", false, &c_hub, &c_mid),
+            vec![
+                ViewStopTime {
+                    stop: s_hub,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(base + 55 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 55 * 60),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: s_mid,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(base + 80 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 80 * 60),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::Scheduled,
+        );
+        // Onward departs mid at +90m (AFTER global_max_dep = +60m!), arrives dest at +150m.
+        tt.add_route_with_trip(
+            mk_meta(1, "ICE 2", "ICE", true, &c_mid, &c_dest),
+            vec![
+                ViewStopTime {
+                    stop: s_mid,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(base + 90 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 90 * 60),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: s_dest,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(base + 150 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 150 * 60),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::Scheduled,
+        );
+        let windows = vec![HubRecourseWindow {
+            hub_cluster: c_hub,
+            win_min_sec: base,
+            win_max_sec: base + 60 * 60,
+        }];
+        let res = compute_hub_suffix_recourse(
+            &tt,
+            &c_dest,
+            &windows,
+            &SuffixRecourseConfig::default(),
+            None,
+        );
+        assert_eq!(
+            res[0].len(),
+            1,
+            "onward leg after global_max_dep must remain reachable"
+        );
+        assert_eq!(res[0][0].legs.len(), 2);
+        assert_eq!(res[0][0].legs[0].line_name, "RE 1");
+        assert_eq!(res[0][0].legs[1].line_name, "ICE 2");
+    }
+
+    #[test]
+    fn reverse_suffix_sweep_does_not_dominate_earlier_onward_past_max_wait() {
+        let mut tt = SyntheticTimetable::new().with_policy(120, 180);
+        let c_hub = ClusterId::new(ClusterEpoch(1), StopId::new("hub").unwrap());
+        let c_mid = ClusterId::new(ClusterEpoch(1), StopId::new("mid").unwrap());
+        let c_dest = ClusterId::new(ClusterEpoch(1), StopId::new("dest").unwrap());
+        let s_hub = tt.add_stop(
+            StopId::new("hub").unwrap(),
+            "Hub",
+            c_hub.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_mid = tt.add_stop(
+            StopId::new("mid").unwrap(),
+            "Mid",
+            c_mid.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_dest = tt.add_stop(
+            StopId::new("dest").unwrap(),
+            "Dest",
+            c_dest.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let base = 1_766_500_000i64;
+        // Feeder arrives mid at +50m. With max_transfer_wait=60m, valid onward dep is [+52m, +112m].
+        tt.add_route_with_trip(
+            mk_meta(0, "RE 1", "RE", false, &c_hub, &c_mid),
+            vec![
+                ViewStopTime {
+                    stop: s_hub,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(base + 10 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 10 * 60),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: s_mid,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(base + 50 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 50 * 60),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::Scheduled,
+        );
+        // Suffix B: departs mid at +60m (wait 10m -> VALID!), arrives dest at +210m.
+        tt.add_route_with_trip(
+            mk_meta(1, "RE B", "RE", false, &c_mid, &c_dest),
+            vec![
+                ViewStopTime {
+                    stop: s_mid,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(base + 60 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 60 * 60),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: s_dest,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(base + 210 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 210 * 60),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::Scheduled,
+        );
+        // Suffix A: departs mid at +120m (wait 70m -> TOO LATE!), arrives dest at +180m (faster).
+        // Old `suffix_dominates` let A kill B because 120m-60m == 60m <= max_wait.
+        tt.add_route_with_trip(
+            mk_meta(2, "ICE A", "ICE", true, &c_mid, &c_dest),
+            vec![
+                ViewStopTime {
+                    stop: s_mid,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(base + 120 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 120 * 60),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: s_dest,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(base + 180 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 180 * 60),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::Scheduled,
+        );
+        let windows = vec![HubRecourseWindow {
+            hub_cluster: c_hub,
+            win_min_sec: base,
+            win_max_sec: base + 60 * 60,
+        }];
+        let res = compute_hub_suffix_recourse(
+            &tt,
+            &c_dest,
+            &windows,
+            &SuffixRecourseConfig {
+                max_transfer_wait_sec: 3600,
+                ..SuffixRecourseConfig::default()
+            },
+            None,
+        );
+        assert_eq!(
+            res[0].len(),
+            1,
+            "Suffix B must survive intermediate frontier pruning"
+        );
+        assert_eq!(res[0][0].legs[1].line_name, "RE B");
+    }
+
+    #[test]
+    fn reverse_suffix_sweep_falls_back_from_looping_continuation_to_clean_one() {
+        let mut tt = SyntheticTimetable::new().with_policy(120, 180);
+        let c_hub = ClusterId::new(ClusterEpoch(1), StopId::new("hub").unwrap());
+        let c_m1 = ClusterId::new(ClusterEpoch(1), StopId::new("m1").unwrap());
+        let c_m2 = ClusterId::new(ClusterEpoch(1), StopId::new("m2").unwrap());
+        let c_dest = ClusterId::new(ClusterEpoch(1), StopId::new("dest").unwrap());
+        let s_hub = tt.add_stop(
+            StopId::new("hub").unwrap(),
+            "Hub",
+            c_hub.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_m1 = tt.add_stop(
+            StopId::new("m1").unwrap(),
+            "Mid1",
+            c_m1.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_m2 = tt.add_stop(
+            StopId::new("m2").unwrap(),
+            "Mid2",
+            c_m2.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_dest = tt.add_stop(
+            StopId::new("dest").unwrap(),
+            "Dest",
+            c_dest.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let base = 1_766_500_000i64;
+        // Trip 0: Hub (+10m) -> Mid1 (+20m) -> Mid2 (+30m)
+        tt.add_route_with_trip(
+            mk_meta(0, "RE 0", "RE", false, &c_hub, &c_m2),
+            vec![
+                ViewStopTime {
+                    stop: s_hub,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(base + 10 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 10 * 60),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: s_m1,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(base + 20 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 21 * 60),
+                    pickup: true,
+                    drop_off: true,
+                },
+                ViewStopTime {
+                    stop: s_m2,
+                    seq: 3,
+                    sched_arr: SchedEpoch::from_utc(base + 30 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 30 * 60),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA; 3],
+            RealtimeState::Scheduled,
+        );
+        // Faster 2-leg suffix from Mid2 (+40m) -> Hub (+48m) -> Dest (+80m): explicitly loops through Hub!
+        tt.add_route_with_trip(
+            mk_meta(1, "RE LOOP1", "RE", false, &c_m2, &c_hub),
+            vec![
+                ViewStopTime {
+                    stop: s_m2,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(base + 40 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 40 * 60),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: s_hub,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(base + 48 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 48 * 60),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::Scheduled,
+        );
+        tt.add_route_with_trip(
+            mk_meta(3, "ICE LOOP2", "ICE", true, &c_hub, &c_dest),
+            vec![
+                ViewStopTime {
+                    stop: s_hub,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(base + 55 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 55 * 60),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: s_dest,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(base + 80 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 80 * 60),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::Scheduled,
+        );
+        // Clean slower continuation from Mid1 (+35m) -> Dest (+95m).
+        tt.add_route_with_trip(
+            mk_meta(2, "ICE CLEAN", "ICE", true, &c_m1, &c_dest),
+            vec![
+                ViewStopTime {
+                    stop: s_m1,
+                    seq: 1,
+                    sched_arr: SchedEpoch::from_utc(base + 35 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 35 * 60),
+                    pickup: true,
+                    drop_off: false,
+                },
+                ViewStopTime {
+                    stop: s_dest,
+                    seq: 2,
+                    sched_arr: SchedEpoch::from_utc(base + 95 * 60),
+                    sched_dep: SchedEpoch::from_utc(base + 95 * 60),
+                    pickup: false,
+                    drop_off: true,
+                },
+            ],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::Scheduled,
+        );
+        let windows = vec![HubRecourseWindow {
+            hub_cluster: c_hub,
+            win_min_sec: base,
+            win_max_sec: base + 30 * 60,
+        }];
+        let res = compute_hub_suffix_recourse(
+            &tt,
+            &c_dest,
+            &windows,
+            &SuffixRecourseConfig {
+                max_transfers: 2,
+                ..SuffixRecourseConfig::default()
+            },
+            None,
+        );
+        let lines: Vec<Vec<&str>> = res[0]
+            .iter()
+            .map(|c| c.legs.iter().map(|l| l.line_name.as_str()).collect())
+            .collect();
+        assert!(
+            lines.contains(&vec!["RE 0", "ICE CLEAN"]),
+            "clean Mid1 continuation must not be shadowed by faster looping Mid2 suffix; got {lines:?}"
+        );
     }
 }

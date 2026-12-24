@@ -1487,9 +1487,7 @@ impl TripMatcher {
             let tr_cat = normalize_train_category(tr_cls);
             let cat_tier: u8 = if !norm_cat.is_empty() && norm_cat == tr_cat {
                 0
-            } else if !norm_cat.is_empty()
-                && categories_compatible(&norm_cat, norm_fam, tr_cls)
-            {
+            } else if !norm_cat.is_empty() && categories_compatible(&norm_cat, norm_fam, tr_cls) {
                 1
             } else {
                 2
@@ -1795,7 +1793,8 @@ pub fn build_canonical_station_crosswalk(
     max_geo_match_m: f64,
 ) -> Vec<CanonicalStationRow> {
     let resolver = TieredStopResolver::build_with_radius(tt, max_geo_match_m);
-    let mut best_by_cluster: BTreeMap<ClusterIdx, (u8, f64, String, String)> = BTreeMap::new();
+    let mut best_by_cluster: BTreeMap<ClusterIdx, (u8, f64, String, String, Option<String>)> =
+        BTreeMap::new();
 
     for (eva, lat, lon, name, ifopt_opt) in cw.iter_all_stations() {
         let outcome = resolver.resolve(Some(eva), ifopt_opt, Some(name), Some((lat, lon)), cw);
@@ -1813,25 +1812,35 @@ pub fn build_canonical_station_crosswalk(
             .map_or(f64::MAX, |c| haversine_m(c.lat, c.lon, lat, lon));
         let replace = match best_by_cluster.get(&cluster) {
             None => true,
-            Some(&(prev_rank, prev_d, _, _)) => (tier_rank, dist) < (prev_rank, prev_d),
+            Some(&(prev_rank, prev_d, _, _, _)) => (tier_rank, dist) < (prev_rank, prev_d),
         };
         if replace {
-            best_by_cluster.insert(cluster, (tier_rank, dist, eva.to_string(), method.to_string()));
+            best_by_cluster.insert(
+                cluster,
+                (
+                    tier_rank,
+                    dist,
+                    eva.to_string(),
+                    method.to_string(),
+                    ifopt_opt.map(ToString::to_string),
+                ),
+            );
         }
     }
 
     let mut rows = Vec::with_capacity(tt.clusters().len());
     for (ci, cl) in tt.clusters().iter().enumerate() {
         let cidx = ClusterIdx(ci as u32);
-        let ifopt = cl.members.iter().find_map(|&sidx| {
+        let gtfs_ifopt = cl.members.iter().find_map(|&sidx| {
             tt.stop(sidx)
                 .and_then(|s| s.global_ref.as_deref())
                 .and_then(ifopt_station_prefix)
         });
-        let (eva, method) = match best_by_cluster.get(&cidx) {
-            Some((_, _, e, m)) => (Some(e.clone()), m.clone()),
-            None => (None, "unmatched".to_string()),
+        let (eva, method, cw_ifopt) = match best_by_cluster.get(&cidx) {
+            Some((_, _, e, m, i)) => (Some(e.clone()), m.clone(), i.clone()),
+            None => (None, "unmatched".to_string(), None),
         };
+        let ifopt = gtfs_ifopt.or(cw_ifopt);
         rows.push(CanonicalStationRow {
             eva,
             ifopt,
@@ -3569,5 +3578,42 @@ mod tests {
         assert_eq!(muc.eva.as_deref(), Some("8000261"));
         assert_eq!(muc.ifopt.as_deref(), Some("de:09162:100"));
         assert!(muc.gtfs_parent.contains("S1"));
+
+        // When GTFS stops lack `global_ref`, preserve `ifopt_prefix` from `StationCrosswalk`.
+        let mut b2 = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed2 = b2
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz2 = TzId::new("Europe/Berlin").unwrap();
+        b2.add_stop(RawStop {
+            feed: feed2,
+            id: StopId::new("MUC_NO_REF").unwrap(),
+            name: "München Hbf".into(),
+            lat: 48.1402,
+            lon: 11.5583,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz2,
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap();
+        let tt2 = b2.build().unwrap();
+        let cw2 = StationCrosswalk::from_hubs_json_str(
+            r#"{"hubs":[{"eva":"8000261","name":"München Hbf","lat":48.1402,"lon":11.5583,"tier":1,"hub_key":"muenchen","ifopt_prefix":"de:09162:100"}]}"#,
+        )
+        .unwrap();
+        let rows2 = build_canonical_station_crosswalk(&tt2, &cw2, 500.0);
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(
+            rows2.first().unwrap().ifopt.as_deref(),
+            Some("de:09162:100")
+        );
     }
 }

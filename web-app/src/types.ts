@@ -386,6 +386,7 @@ export interface ResilientItinerary {
     total_dur_min: number;
     delta: string;
     is_rare: boolean;
+    impact?: string;
     branch_min?: number;
     keep_prefix: number;
     segs: Array<{ a: number; b: number; l: number; t: string; dim?: boolean }>;

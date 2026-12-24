@@ -1263,7 +1263,8 @@ mod tests {
                 req_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
-                let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let resp =
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
             }
@@ -1313,10 +1314,8 @@ mod tests {
         state.world.set_rt_openboards_enabled(true);
         state.world.install_timetable(tt);
 
-        let tmp = std::env::temp_dir().join(format!(
-            "rtr_ob_circuit_cursor_{}.json",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("rtr_ob_circuit_cursor_{}.json", std::process::id()));
         std::fs::write(
             &tmp,
             r#"{"hubs":[
@@ -1369,7 +1368,10 @@ mod tests {
         assert!(err1.contains("401"), "unexpected first error: {err1}");
         {
             let g = src.inner.lock().unwrap();
-            assert_eq!(g.tier2_cursor, 2, "401 before network completion must preserve cursor");
+            assert_eq!(
+                g.tier2_cursor, 2,
+                "401 before network completion must preserve cursor"
+            );
             assert!(g.last_tier2_poll.is_none());
         }
 
