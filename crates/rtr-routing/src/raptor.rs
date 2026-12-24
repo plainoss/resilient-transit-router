@@ -111,6 +111,12 @@ pub struct CandidateTransitLeg {
     pub alight_stop_name: String,
     pub board_seq: u32,
     pub alight_seq: u32,
+    /// Stop-array index along `trip_idx` for O(1) stop lookups in post-filters
+    /// (populated by `materialize_raw_candidate`; `None` for legacy deserialized legs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_pos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alight_pos: Option<u32>,
     pub sched_dep: SchedEpoch,
     pub sched_arr: SchedEpoch,
     pub rt_dep: Option<RtEpoch>,
@@ -1137,6 +1143,8 @@ fn materialize_raw_candidate<T: TimetableView>(
             alight_stop_name: view.stop_name(alight_st.stop).to_string(),
             board_seq: board_st.seq,
             alight_seq: alight_st.seq,
+            board_pos: Some(u32::from(bp16)),
+            alight_pos: Some(u32::from(ap16)),
             sched_dep: board_st.sched_dep,
             sched_arr: alight_st.sched_arr,
             rt_dep,
@@ -3511,7 +3519,23 @@ fn prune_overshoot_backtrack<T: TimetableView>(
             view.with_trip_stop_times(l.trip_idx, |sts| {
                 let mut bp_opt: Option<usize> = None;
                 let mut leg_viable = !trip_unavail && !leg_state_unavail;
-                for pos in 0..sts.len() {
+                let (scan_start, scan_end) = match (l.board_pos, l.alight_pos) {
+                    (Some(bp), Some(ap))
+                        if (bp as usize) < (ap as usize) && (ap as usize) < sts.len() =>
+                    {
+                        let bp_u = bp as usize;
+                        bp_opt = Some(bp_u);
+                        if leg_viable
+                            && trip_has_rt
+                            && view.trip_stop_rt(l.trip_idx, bp_u).is_unavailable()
+                        {
+                            leg_viable = false;
+                        }
+                        (bp_u + 1, ap as usize)
+                    }
+                    _ => (0, sts.len()),
+                };
+                for pos in scan_start..scan_end {
                     let Some(st) = sts.get(pos) else {
                         continue;
                     };
@@ -3663,8 +3687,11 @@ fn prune_same_train_bypass<T: TimetableView>(
 
             let mut has_bypass = false;
             view.with_trip_stop_times(l_i.trip_idx, |sts| {
-                let mut past_alight = false;
-                for pos in 0..sts.len() {
+                let (mut past_alight, scan_start) = match l_i.alight_pos {
+                    Some(ap) if (ap as usize) < sts.len() => (true, ap as usize + 1),
+                    _ => (false, 0),
+                };
+                for pos in scan_start..sts.len() {
                     let Some(st) = sts.get(pos) else {
                         continue;
                     };
@@ -8633,6 +8660,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
                 run_key: key,
             }
         };
@@ -9315,6 +9344,8 @@ mod tests {
                         transfer_is_same_platform: false,
                         transfer_is_same_island: false,
                         transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
                         run_key: base.transit_keys[0].clone(),
                     }
                 };
@@ -9425,6 +9456,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
                 run_key: base.transit_keys[0].clone(),
             }
         };
@@ -10116,6 +10149,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
                 run_key: base.transit_keys[0].clone(),
             }
         };
@@ -10259,6 +10294,8 @@ mod tests {
                     transfer_is_same_platform: false,
                     transfer_is_same_island: false,
                     transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
                     run_key: rk,
                 }],
                 from_static_pass: false,
@@ -10396,6 +10433,8 @@ mod tests {
             transfer_is_same_platform: false,
             transfer_is_same_island: false,
             transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
             run_key: TransitRunKey::try_new(
                 LegKind::Transit,
                 op.clone(),
@@ -10435,6 +10474,8 @@ mod tests {
             transfer_is_same_platform: false,
             transfer_is_same_island: false,
             transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
             run_key: TransitRunKey::try_new(
                 LegKind::Transit,
                 op.clone(),
@@ -10630,6 +10671,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
                 run_key: rk,
             }
         };

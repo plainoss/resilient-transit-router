@@ -2604,6 +2604,8 @@ mod tests {
             transfer_is_same_platform: is_same_platform,
             transfer_is_same_island: false,
             transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
             run_key: rk,
         }
     }

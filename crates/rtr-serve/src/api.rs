@@ -4099,6 +4099,100 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AliasLegKey {
+    route_key: String,
+    service_class: String,
+    from_stop: String,
+    to_stop: String,
+    sched_dep: i64,
+    sched_arr: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AliasItineraryKey {
+    dep_sched: i64,
+    arr_sched: i64,
+    legs: Vec<AliasLegKey>,
+}
+
+/// Defense-in-depth deduplication for display-identical alias itineraries whose labels
+/// differ only by whitespace/casing (e.g. `"IC 87"` vs `"IC87"`).
+///
+/// Upstream `raptor.rs::display_signature` is now canonical for both whitespace/casing
+/// and live `train_number_override` (via `TimetableView::display_train_label`); this
+/// pass remains so `build_itinerary_views` stays idempotent for display-stop-name
+/// aliasing and pre-built `ResilientItinerary` inputs.
+fn deduplicate_alias_itinerary_views(views: Vec<ItineraryApiView>) -> Vec<ItineraryApiView> {
+    if views.len() <= 1 {
+        return views;
+    }
+    fn rank(v: &ItineraryApiView) -> (bool, bool, bool, bool, i64, u32, u8, i64, bool, &str) {
+        let has_active_rt = v.legs.iter().any(leg_has_active_live_rt);
+        let eff_arr_sec = v.arr_rt.map_or(v.arr_sched.get(), RtEpoch::get);
+        let total_walk: u32 = v.legs.iter().map(|l| l.transfer_walk_before_sec).sum();
+        let has_spaced_label = v.legs.iter().any(|l| l.route_short.contains(' '));
+        (
+            v.is_canceled,
+            v.from_static_pass,
+            !v.metrics.has_forecast,
+            !has_active_rt,
+            eff_arr_sec,
+            total_walk,
+            v.transfers,
+            v.risk_upper_bound,
+            !has_spaced_label,
+            v.id.as_str(),
+        )
+    }
+    let mut best_by_key: HashMap<AliasItineraryKey, usize> = HashMap::with_capacity(views.len());
+    let mut keep = vec![true; views.len()];
+    for (i, v) in views.iter().enumerate() {
+        if v.legs.is_empty() {
+            continue;
+        }
+        let key = AliasItineraryKey {
+            dep_sched: v.dep_sched.get(),
+            arr_sched: v.arr_sched.get(),
+            legs: v
+                .legs
+                .iter()
+                .map(|l| AliasLegKey {
+                    route_key: canonical_route_short_key(&l.route_short),
+                    service_class: l.service_class.trim().to_ascii_uppercase(),
+                    from_stop: l.from_stop.clone(),
+                    to_stop: l.to_stop.clone(),
+                    sched_dep: l.sched_dep.get(),
+                    sched_arr: l.sched_arr.get(),
+                })
+                .collect(),
+        };
+        match best_by_key.get_mut(&key) {
+            None => {
+                best_by_key.insert(key, i);
+            }
+            Some(best_idx) => {
+                let replace = views
+                    .get(*best_idx)
+                    .is_some_and(|existing| rank(v) < rank(existing));
+                if replace {
+                    if let Some(k) = keep.get_mut(*best_idx) {
+                        *k = false;
+                    }
+                    *best_idx = i;
+                } else if let Some(k) = keep.get_mut(i) {
+                    *k = false;
+                }
+            }
+        }
+    }
+    views
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| keep.get(i).copied().unwrap_or(false).then_some(v))
+        .collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_itinerary_views(
@@ -4653,7 +4747,7 @@ fn build_itinerary_views_with_hub_fallbacks(
         deadline_min,
         f64::from(route.theta.max(0.0)),
     );
-    views
+    deduplicate_alias_itinerary_views(views)
 }
 
 /// Returns `true` only when a leg carries a genuinely active live RT observation
@@ -8408,6 +8502,8 @@ mod tests {
                 transfer_is_same_platform: false,
                 transfer_is_same_island: false,
                 transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
                 run_key,
             }],
             from_static_pass: false,
@@ -9260,7 +9356,12 @@ mod tests {
             },
         );
         let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
-        assert_eq!(ids, vec!["it_spaced", "it_rt_nospace", "it_distinct_arr"]);
+        // `format_display_train_label` now canonicalizes `"IC87"` -> `"IC 87"` upstream,
+        // so `it_nospace` and `it_spaced` tie on spaced label and both render `"IC 87"`;
+        // deterministic id tie-break keeps `it_nospace`, while active RT keeps `it_rt_nospace`.
+        assert_eq!(ids, vec!["it_nospace", "it_rt_nospace", "it_distinct_arr"]);
+        assert_eq!(views[0].legs[1].route_short, "IC 87");
+        assert_eq!(views[1].legs[1].route_short, "IC 87");
 
         // 2) Post-reconciliation origin_cancel expected-arrival dominance + mass conservation.
         let mk_fb = |route: &str,
@@ -9808,6 +9909,8 @@ mod tests {
             transfer_is_same_platform: false,
             transfer_is_same_island: false,
             transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
             run_key: rtr_core::TransitRunKey::try_new(
                 rtr_core::LegKind::Transit,
                 rtr_core::OperatorUid::parse("rv:DB").unwrap(),
@@ -10951,6 +11054,8 @@ mod tests {
             transfer_is_same_platform: false,
             transfer_is_same_island: false,
             transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
             run_key: rk.clone(),
         };
         let cand = CandidateItinerary {

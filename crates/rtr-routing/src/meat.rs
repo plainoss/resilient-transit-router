@@ -1204,6 +1204,8 @@ mod tests {
             transfer_is_same_platform: false,
             transfer_is_same_island: false,
             transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
             run_key: key,
         }
     }
@@ -2526,6 +2528,8 @@ mod tests {
             transfer_is_same_platform: false,
             transfer_is_same_island: false,
             transfer_distance_m: None,
+            board_pos: None,
+            alight_pos: None,
             run_key: TransitRunKey::try_new(
                 LegKind::Transit,
                 m1.operator_uid,
@@ -2565,6 +2569,8 @@ mod tests {
             transfer_is_same_platform: false,
             transfer_is_same_island: false,
             transfer_distance_m: Some(120.0),
+            board_pos: None,
+            alight_pos: None,
             run_key: TransitRunKey::try_new(
                 LegKind::Transit,
                 m2.operator_uid,
