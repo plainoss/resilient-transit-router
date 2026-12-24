@@ -1820,10 +1820,13 @@ type ClusterLegIndex = HashMap<rtr_timetable::ClusterIdx, Vec<(i64, u32, usize, 
 type HubFallbackMap = HashMap<rtr_timetable::ClusterIdx, Vec<ResilientItinerary>>;
 
 const MAX_HUB_FALLBACK_QUERIES: usize = 8;
-const HUB_FALLBACK_WINDOW_SEC: i64 = 240 * 60;
-const HUB_FALLBACK_MAX_SPAN_SEC: i64 = 360 * 60;
-const HUB_FALLBACK_LOOKBACK_SEC: i64 = 30 * 60;
-const HUB_FALLBACK_MAX_CANDS_PER_HUB: usize = 24;
+const HUB_FALLBACK_WINDOW_SEC: i64 = 180 * 60;
+const HUB_FALLBACK_MAX_SPAN_SEC: i64 = 240 * 60;
+const HUB_FALLBACK_LOOKBACK_SEC: i64 = 15 * 60;
+const HUB_FALLBACK_MAX_CANDS_PER_HUB: usize = 16;
+const HUB_FALLBACK_MAX_LABELS_PER_BAG: usize = 6;
+const HUB_FALLBACK_RISK_SLACK_SEC: i64 = 1800;
+const HUB_FALLBACK_MAX_TRANSFER_WAIT_SEC: i64 = 3600;
 const HUB_FALLBACK_FIRST_GAP_SEC: i64 = 45 * 60;
 const HUB_FALLBACK_STEP_GAP_SEC: i64 = 65 * 60;
 
@@ -2092,6 +2095,40 @@ fn candidate_to_fallback_itinerary<F: ForecastSource>(
     })
 }
 
+/// Groups sorted `(dep_sec, gap_score)` requests at a single transfer hub into
+/// compact non-starving query windows `(win_min, win_max, max_gap_sec)` each
+/// spanning at most `HUB_FALLBACK_MAX_SPAN_SEC` so late-day transfers (e.g.
+/// `18:01` / `20:00` after a morning transfer) are never truncated off.
+fn pack_hub_fallback_windows(deps_and_gaps: &[(i64, i64)]) -> Vec<(i64, i64, i64)> {
+    if deps_and_gaps.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(i64, i64)> = deps_and_gaps.to_vec();
+    sorted.sort_unstable_by_key(|&(dep, _)| dep);
+    let mut windows: Vec<(i64, i64, i64)> = Vec::new();
+    let max_group_dep_span = HUB_FALLBACK_MAX_SPAN_SEC.saturating_sub(HUB_FALLBACK_WINDOW_SEC);
+    for (dep, gap) in sorted {
+        let win_min = dep.saturating_sub(HUB_FALLBACK_LOOKBACK_SEC);
+        let win_max = dep.saturating_add(HUB_FALLBACK_WINDOW_SEC);
+        match windows.last_mut() {
+            Some(cur)
+                if dep.saturating_sub(cur.0.saturating_add(HUB_FALLBACK_LOOKBACK_SEC))
+                    <= max_group_dep_span =>
+            {
+                cur.1 = cur
+                    .1
+                    .max(win_max)
+                    .min(cur.0.saturating_add(HUB_FALLBACK_MAX_SPAN_SEC));
+                cur.2 = cur.2.max(gap);
+            }
+            _ => {
+                windows.push((win_min, win_max, gap));
+            }
+        }
+    }
+    windows
+}
+
 /// Discovers supplemental timetable-backed onward itineraries for transfer hubs
 /// where the 40-capped origin `route.itineraries` slice leaves empty slots or big gaps.
 /// Reuses the precomputed destination `corridor` and caps unique hub sub-queries to
@@ -2108,8 +2145,9 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSou
     keep_id: Option<&str>,
 ) -> HubFallbackMap {
     let cluster_index = build_cluster_index(tt, route);
-    // Track `(cluster_id, min_dep_sec, max_dep_sec, max_gap_sec)` per needing transfer hub.
-    let mut needs: HashMap<rtr_timetable::ClusterIdx, (ClusterId, i64, i64, i64)> = HashMap::new();
+    // Track `(cluster_id, Vec<(dep_sec, gap_score)>)` per needing hub.
+    let mut needs: HashMap<rtr_timetable::ClusterIdx, (ClusterId, Vec<(i64, i64)>)> =
+        HashMap::new();
     for it in &route.itineraries {
         if let Some(kid) = keep_id
             && it.id != kid
@@ -2209,35 +2247,50 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSou
             needs
                 .entry(t_cluster)
                 .and_modify(|entry| {
-                    entry.1 = entry.1.min(next_eff_dep_sec);
-                    entry.2 = entry.2.max(next_eff_dep_sec);
-                    entry.3 = entry.3.max(gap_score);
+                    entry.1.push((next_eff_dep_sec, gap_score));
                 })
-                .or_insert((t_cl_id, next_eff_dep_sec, next_eff_dep_sec, gap_score));
+                .or_insert_with(|| (t_cl_id, vec![(next_eff_dep_sec, gap_score)]));
         }
     }
     if needs.is_empty() {
         return HubFallbackMap::new();
     }
-    let mut ranked: Vec<(rtr_timetable::ClusterIdx, ClusterId, i64, i64, i64)> = needs
-        .into_iter()
-        .map(|(idx, (cid, mn, mx, gap))| (idx, cid, mn, mx, gap))
-        .collect();
-    ranked.sort_by_key(|&(idx, _, mn, _, gap)| (std::cmp::Reverse(gap), mn, idx.0));
+    let mut ranked: Vec<(rtr_timetable::ClusterIdx, ClusterId, i64, i64, i64, usize)> = Vec::new();
+    for (idx, (cid, items)) in needs {
+        let hits = items.len();
+        for (win_min, win_max, gap) in pack_hub_fallback_windows(&items) {
+            ranked.push((idx, cid.clone(), win_min, win_max, gap, hits));
+        }
+    }
+    ranked.sort_by_key(|&(idx, _, win_min, _, gap, hits)| {
+        (
+            std::cmp::Reverse(hits >= 2),
+            std::cmp::Reverse(gap),
+            win_min,
+            idx.0,
+        )
+    });
     ranked.truncate(MAX_HUB_FALLBACK_QUERIES);
 
     let mut sub_cfg = raptor_cfg.clone();
     sub_cfg.k_sweep_scales = vec![1.0];
     sub_cfg.static_k_sweep_scales = vec![1.0];
-    sub_cfg.max_labels_per_bag = sub_cfg.max_labels_per_bag.min(12);
+    sub_cfg.max_labels_per_bag = sub_cfg
+        .max_labels_per_bag
+        .min(HUB_FALLBACK_MAX_LABELS_PER_BAG);
+    sub_cfg.risk_slack_sec = sub_cfg.risk_slack_sec.min(HUB_FALLBACK_RISK_SLACK_SEC);
+    sub_cfg.max_transfer_wait_sec = Some(
+        sub_cfg
+            .max_transfer_wait_sec
+            .map_or(HUB_FALLBACK_MAX_TRANSFER_WAIT_SEC, |w| {
+                w.min(HUB_FALLBACK_MAX_TRANSFER_WAIT_SEC)
+            }),
+    );
     sub_cfg.adaptive_extra_rounds = Some(1);
 
     let mut out = HubFallbackMap::with_capacity(ranked.len());
-    for (hub_idx, hub_id, min_dep_sec, max_dep_sec, _) in ranked {
-        let win_min = min_dep_sec.saturating_sub(HUB_FALLBACK_LOOKBACK_SEC);
-        let win_max = max_dep_sec
-            .saturating_add(HUB_FALLBACK_WINDOW_SEC)
-            .min(min_dep_sec.saturating_add(HUB_FALLBACK_MAX_SPAN_SEC));
+    let mut win_seq_by_hub: HashMap<rtr_timetable::ClusterIdx, usize> = HashMap::new();
+    for (hub_idx, hub_id, win_min, win_max, _, _) in ranked {
         let sub_req = QueryRequest {
             origin: hub_id,
             destination: req.destination.clone(),
@@ -2259,9 +2312,12 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSou
         else {
             continue;
         };
+        let base_seq = win_seq_by_hub.entry(hub_idx).or_insert(0);
         let mut synth: Vec<ResilientItinerary> = Vec::with_capacity(cands.len());
         let mut seen_dep_arr: HashMap<(i64, i64), usize> = HashMap::new();
-        for (seq, cand) in cands.iter().enumerate() {
+        for cand in &cands {
+            let seq = *base_seq;
+            *base_seq = base_seq.saturating_add(1);
             let Some(it) = candidate_to_fallback_itinerary(cand, forecast, hub_idx, seq) else {
                 continue;
             };
@@ -2298,7 +2354,38 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSou
         });
         synth.truncate(HUB_FALLBACK_MAX_CANDS_PER_HUB);
         if !synth.is_empty() {
-            out.insert(hub_idx, synth);
+            let merged = out.entry(hub_idx).or_default();
+            let mut merged_seen: HashSet<(i64, i64)> = merged
+                .iter()
+                .map(|it| {
+                    (
+                        it.dep_rt
+                            .map_or(it.dep_sched.get(), RtEpoch::get)
+                            .div_euclid(60),
+                        it.arr_rt
+                            .map_or(it.arr_sched.get(), RtEpoch::get)
+                            .div_euclid(60),
+                    )
+                })
+                .collect();
+            for it in synth {
+                let key = (
+                    it.dep_rt
+                        .map_or(it.dep_sched.get(), RtEpoch::get)
+                        .div_euclid(60),
+                    it.arr_rt
+                        .map_or(it.arr_sched.get(), RtEpoch::get)
+                        .div_euclid(60),
+                );
+                if merged_seen.insert(key) {
+                    merged.push(it);
+                }
+            }
+            merged.sort_by_key(|it| {
+                let d = it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get);
+                let a = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
+                (d, a)
+            });
         }
     }
     out
@@ -8651,6 +8738,13 @@ mod tests {
             600,
             &[600 + 15 * 60, 600 + 45 * 60, 600 + 75 * 60]
         ));
+
+        // Dense morning + late-day transfer at same hub split into 2 non-starving windows!
+        let packed =
+            pack_hub_fallback_windows(&[(600 * 60, 100), (645 * 60, 120), (1081 * 60, 300)]);
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed.first().copied(), Some((585 * 60, 825 * 60, 120)));
+        assert_eq!(packed.get(1).copied(), Some((1066 * 60, 1261 * 60, 300)));
 
         // 2) Build timetable: Origin (MA) -> Hub (ST) -> Dest (BO).
         // Origin route response only contains the plan (RE14a@12:29) and a +3h train
