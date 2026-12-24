@@ -1,5 +1,5 @@
 import { getRouteApi, useCanGoBack, useNavigate, useRouter } from '@tanstack/react-router';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconArrowBack,
   IconCheck,
@@ -9,8 +9,11 @@ import {
   IconWarning,
 } from '../components/Icons';
 import { LedgerTimeCells } from '../components/LedgerStopCells';
+import { useLiveSync, useNowMs } from '../context/LiveSyncContext';
 import { useRouteData } from '../context/RouteDataContext';
-import type { TripTrajectoryResponse } from '../types';
+import { rtFlashClass, useLiveFlashMap } from '../rtFlash';
+import { sharedTripCache, useEnsureTripLoaded } from '../tripCache';
+import { sliceTripStopsBySegment } from '../tripStops';
 import {
   classifyTransitProduct,
   fmtDbStatus,
@@ -24,7 +27,6 @@ import {
   legEstDepDelay,
   productColors,
   shortHubName,
-  todayLocalISO,
 } from '../utils';
 
 const routeApi = getRouteApi('/_planner/connection/$depId/trip/$tripId');
@@ -35,16 +37,9 @@ export function TripTrajectoryRoute() {
   const router = useRouter();
   const canGoBack = useCanGoBack();
   const navigate = useNavigate();
-  const { routeData, live, simParam, rtRefreshSeq } = useRouteData();
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
-    return () => window.clearInterval(id);
-  }, []);
-  const [trajectory, setTrajectory] = useState<TripTrajectoryResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [errMsg, setErrMsg] = useState<string | null>(null);
-  const [retrySeq, setRetrySeq] = useState(0);
+  const { routeData, live } = useRouteData();
+  const { worldMeta, berlinDate, subscribeWorld } = useLiveSync();
+  const nowMs = useNowMs();
   const [showUpstream, setShowUpstream] = useState(false);
   const [showOnward, setShowOnward] = useState(false);
   const [expandedStopSeq, setExpandedStopSeq] = useState<number | null>(null);
@@ -52,8 +47,16 @@ export function TripTrajectoryRoute() {
 
   const it = (routeData?.itineraries || []).find((x) => x.id === depId) || null;
   const leg = it?.legs.find((l) => l.trip_id === tripId) || null;
-  const date = search.date || todayLocalISO();
-  const isFutureDate = date > todayLocalISO();
+  const date = search.date || berlinDate;
+  const isFutureDate = date > berlinDate;
+
+  const expectedOverlayGen = isFutureDate ? null : (worldMeta?.overlay_gen ?? null);
+  const tripEntry = useEnsureTripLoaded(tripId, date, true, expectedOverlayGen);
+  const trajectory = tripEntry?.data ?? null;
+  const loading = Boolean(!trajectory && (!tripEntry || tripEntry.isRevalidating));
+  const isRevalidating = Boolean(trajectory && tripEntry?.isRevalidating);
+  const errMsg = tripEntry?.error ?? null;
+
   const hasAnyStopLive = (trajectory?.stops || []).some(
     (s) => s.live_arr_delay_min != null || s.live_dep_delay_min != null || s.live_delay_min != null || s.live_canceled
   );
@@ -61,46 +64,51 @@ export function TripTrajectoryRoute() {
 
   useEffect(() => {
     backBtnRef.current?.focus();
-  }, [tripId]);
+    setShowUpstream(false);
+    setShowOnward(false);
+    setExpandedStopSeq(null);
+  }, [tripId, date]);
 
-  const prevTripKeyRef = useRef<string>('');
+  // Revalidate this trip on semantic world changes (skip RT-only bumps on future dates) and on tab resume.
+  const dirtyWhileHiddenRef = useRef(false);
   useEffect(() => {
-    let active = true;
-    const tripKey = `${tripId}|${date}|${leg?.from_id || ''}|${leg?.to_id || ''}|${simParam}`;
-    const isFreshTrip = prevTripKeyRef.current !== tripKey;
-    prevTripKeyRef.current = tripKey;
-    if (isFreshTrip) {
-      setLoading(true);
-      setErrMsg(null);
-      setShowUpstream(false);
-      setShowOnward(false);
-      setExpandedStopSeq(null);
-    }
-    const qs = new URLSearchParams({ trip_id: tripId, date });
-    if (leg?.from_id) qs.set('from_id', leg.from_id);
-    if (leg?.to_id) qs.set('to_id', leg.to_id);
-    if (simParam) qs.set('sim', simParam);
-    fetch(`/api/trip?${qs.toString()}`, { cache: 'no-store' })
-      .then(async (res) => {
-        if (!res.ok) throw new Error('load_failed');
-        return res.json();
-      })
-      .then((d: TripTrajectoryResponse) => {
-        if (active) {
-          setTrajectory(d);
-          setErrMsg(null);
-        }
-      })
-      .catch(() => {
-        if (active && isFreshTrip) setErrMsg("Couldn't load stop sequence.");
-      })
-      .finally(() => {
-        if (active && isFreshTrip) setLoading(false);
-      });
-    return () => {
-      active = false;
+    const unsub = subscribeWorld((meta) => {
+      const needsRefetch =
+        meta.bootChanged ||
+        meta.ttChanged ||
+        meta.forecastChanged ||
+        (meta.overlayChanged && !isFutureDate);
+      if (!needsRefetch) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
+      dirtyWhileHiddenRef.current = false;
+      void sharedTripCache.fetchTrip(tripId, date, false, isFutureDate ? null : meta.snap.overlay_gen);
+    });
+    const onVis = () => {
+      if (document.visibilityState !== 'visible') return;
+      const curOv = isFutureDate ? null : (worldMeta?.overlay_gen ?? null);
+      if (dirtyWhileHiddenRef.current) {
+        dirtyWhileHiddenRef.current = false;
+        void sharedTripCache.fetchTrip(tripId, date, false, curOv);
+        return;
+      }
+      if (curOv == null) return;
+      const entry = sharedTripCache.get(tripId, date);
+      const seenOv = entry
+        ? Math.max(entry.checkedOverlayGen ?? -1, entry.data?.generations?.overlay ?? -1)
+        : -1;
+      if (!entry || (!entry.isRevalidating && seenOv < curOv)) {
+        void sharedTripCache.fetchTrip(tripId, date, false, curOv);
+      }
     };
-  }, [tripId, date, leg?.from_id, leg?.to_id, simParam, retrySeq, live?.feed_timestamp, live?.openboards_overlay_ts, rtRefreshSeq]);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      unsub();
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [subscribeWorld, tripId, date, isFutureDate, worldMeta?.overlay_gen]);
 
   const handleBackToItinerary = useCallback(() => {
     if (canGoBack) {
@@ -130,15 +138,47 @@ export function TripTrajectoryRoute() {
   const skippedStops = stops.filter((s) => s.live_canceled);
   const isAllStopsSkipped = !trajectory?.live_canceled && stops.length > 0 && skippedStops.length >= stops.length;
   const hasPartialBypass = !trajectory?.live_canceled && skippedStops.length > 0 && !isAllStopsSkipped;
-  const upstreamStops = stops.filter((s) => s.segment === 'upstream');
-  const riddenStops = stops.filter((s) => s.segment === 'ridden');
-  const onwardStops = stops.filter((s) => s.segment === 'onward');
+  const seg = sliceTripStopsBySegment(stops, leg?.from_id, leg?.to_id);
+  const upstreamStops = seg.upstream;
+  const riddenStops = seg.ridden;
+  const onwardStops = seg.onward;
 
   const visibleStops = [
     ...(showUpstream ? upstreamStops : []),
     ...riddenStops,
     ...(showOnward ? onwardStops : []),
   ];
+
+  const tripFlashValues = useMemo(() => {
+    const map: Record<string, string> = {};
+    if (!trajectory) return map;
+    map['trip:canceled'] = trajectory.live_canceled || isAllStopsSkipped ? '1' : '0';
+    for (const st of stops) {
+      const isBoard = riddenStops[0]?.seq === st.seq;
+      const isAlight = riddenStops[riddenStops.length - 1]?.seq === st.seq;
+      const arrLive = isAlight && leg
+        ? legDbArrDelay(leg)
+        : st.live_arr_delay_min !== undefined ? st.live_arr_delay_min : st.live_delay_min;
+      const arrEst = isAlight && leg
+        ? legEstArrDelay(leg)
+        : st.expected_arr_delay_min ?? (st.live_arr_delay_min != null ? st.live_arr_delay_min : st.expected_delay_min ?? 0);
+      const depLive = isBoard && leg
+        ? legDbDepDelay(leg)
+        : st.live_dep_delay_min !== undefined ? st.live_dep_delay_min : st.live_delay_min;
+      const depEst = isBoard && leg
+        ? legEstDepDelay(leg)
+        : st.expected_dep_delay_min ?? (st.live_dep_delay_min != null ? st.live_dep_delay_min : st.expected_delay_min ?? 0);
+      map[`stop:${st.seq}:arr:db`] = `${st.live_canceled ? 'X' : ''}|${arrLive == null ? '' : Math.round(arrLive)}`;
+      map[`stop:${st.seq}:arr:est`] = `${st.live_canceled ? 'X' : ''}|${Math.round(arrEst)}`;
+      map[`stop:${st.seq}:dep:db`] = `${st.live_canceled ? 'X' : ''}|${depLive == null ? '' : Math.round(depLive)}`;
+      map[`stop:${st.seq}:dep:est`] = `${st.live_canceled ? 'X' : ''}|${Math.round(depEst)}`;
+      map[`stop:${st.seq}:track`] = `${st.track || ''}|${st.track_changed ? 1 : 0}`;
+      map[`stop:${st.seq}:canceled`] = `${st.live_canceled ? 1 : 0}|${trajectory.live_canceled ? 1 : 0}`;
+    }
+    return map;
+  }, [trajectory, isAllStopsSkipped, stops, riddenStops, leg]);
+
+  const tripFlashMap = useLiveFlashMap(`${tripId}|${date}`, tripFlashValues);
 
   const renderStopRow = (st: (typeof stops)[number], idx: number) => {
     const isBoard = riddenStops[0]?.seq === st.seq;
@@ -210,6 +250,8 @@ export function TripTrajectoryRoute() {
             estDelayRaw={ev.expDelayRaw}
             dbDelayRaw={dbRaw}
             canceled={st.live_canceled}
+            flashDb={tripFlashMap[`stop:${st.seq}:${ev.kind}:db`]}
+            flashEst={tripFlashMap[`stop:${st.seq}:${ev.kind}:est`]}
           />
           <span className="trip-spine-cell" aria-hidden="true">
             {isFirstLine && <span className="trip-stop-dot" />}
@@ -222,7 +264,7 @@ export function TripTrajectoryRoute() {
                 {isAlight && <span className="badge badge-neutral">Get off</span>}
                 {st.track && (
                   <span
-                    className={`gl-pill${st.track_changed ? ' is-changed' : ''}`}
+                    className={`gl-pill${st.track_changed ? ' is-changed' : ''}${rtFlashClass(tripFlashMap[`stop:${st.seq}:track`])}`}
                     title={st.track_changed ? 'Platform changed' : undefined}
                     aria-label={st.track_changed ? `Platform changed to track ${st.track}` : undefined}
                   >
@@ -261,15 +303,21 @@ export function TripTrajectoryRoute() {
       );
     };
 
+    const stopSeg =
+      upstreamStops.some((u) => u.seq === st.seq)
+        ? 'upstream'
+        : onwardStops.some((o) => o.seq === st.seq)
+        ? 'onward'
+        : 'ridden';
     return (
       <div
         key={`${st.seq}-${st.station_id}-${idx}`}
         style={{ '--trip-spine-c': legColor } as React.CSSProperties}
-        className={`trip-stop-wrap seg-${st.segment} ${isBoard ? 'is-board' : ''} ${isAlight ? 'is-alight' : ''} ${st.live_canceled ? 'is-skipped' : ''}`}
+        className={`trip-stop-wrap seg-${stopSeg} ${isBoard ? 'is-board' : ''} ${isAlight ? 'is-alight' : ''} ${st.live_canceled ? 'is-skipped' : ''}`}
       >
         <button
           type="button"
-          className={`trip-stop-row trip-stop-ledger seg-${st.segment} ${isBoard ? 'is-board' : ''} ${isAlight ? 'is-alight' : ''} ${st.live_canceled ? 'is-skipped' : ''} ${isExpanded ? 'is-expanded' : ''}`}
+          className={`trip-stop-row trip-stop-ledger seg-${stopSeg} ${isBoard ? 'is-board' : ''} ${isAlight ? 'is-alight' : ''} ${st.live_canceled ? 'is-skipped' : ''} ${isExpanded ? 'is-expanded' : ''}`}
           aria-expanded={st.live_canceled ? undefined : isExpanded}
           onClick={() => {
             if (!st.live_canceled) {
@@ -280,7 +328,7 @@ export function TripTrajectoryRoute() {
           {events.map((ev, eIdx) => renderEventLine(ev, eIdx === 0, eIdx === 0))}
           {st.live_canceled && (
             <span className="trip-stop-canceled-row">
-              <span className="badge badge-bad">
+              <span className={`badge badge-bad${rtFlashClass(tripFlashMap[`stop:${st.seq}:canceled`])}`}>
                 {trajectory?.live_canceled ? 'Canceled' : 'Skipped / bypassed'}
               </span>
             </span>
@@ -299,6 +347,7 @@ export function TripTrajectoryRoute() {
   return (
     <div id="trip-subview" className="trip-subview">
       <header className="detail-modal-head trip-subview-head">
+        {isRevalidating && <div className="revalidate-hairline" aria-hidden="true" />}
         <button
           ref={backBtnRef}
           type="button"
@@ -369,30 +418,42 @@ export function TripTrajectoryRoute() {
       )}
 
       <div id="trip-modal-body" className="trip-modal-body">
-        {(trajectory?.live_canceled || isAllStopsSkipped) && (
-          <div className="status-banner status-banner-bad" style={{ marginBottom: '0.75rem' }}>
-            <IconWarning size={16} />
-            <strong>
-              {trajectory?.live_canceled
-                ? 'This train is marked canceled in live feeds.'
-                : `Full cancellation: all ${stops.length} stops skipped / canceled.`}
-            </strong>
+        <div className={`banner-reveal${trajectory?.live_canceled || isAllStopsSkipped ? '' : ' is-collapsed'}`}>
+          <div className="banner-reveal-inner">
+            {(trajectory?.live_canceled || isAllStopsSkipped) && (
+              <div className={`status-banner status-banner-bad${rtFlashClass(tripFlashMap['trip:canceled'])}`} style={{ marginBottom: '0.75rem' }}>
+                <IconWarning size={16} />
+                <strong>
+                  {trajectory?.live_canceled
+                    ? 'This train is marked canceled in live feeds.'
+                    : `Full cancellation: all ${stops.length} stops skipped / canceled.`}
+                </strong>
+              </div>
+            )}
           </div>
-        )}
-        {hasPartialBypass && (
-          <div className="status-banner" style={{ marginBottom: '0.75rem' }}>
-            <IconWarning size={16} />
-            <span>
-              <strong>Partial diversion:</strong> {skippedStops.length} of {stops.length} stops skipped / bypassed.
-            </span>
+        </div>
+        <div className={`banner-reveal${hasPartialBypass ? '' : ' is-collapsed'}`}>
+          <div className="banner-reveal-inner">
+            {hasPartialBypass && (
+              <div className="status-banner" style={{ marginBottom: '0.75rem' }}>
+                <IconWarning size={16} />
+                <span>
+                  <strong>Partial diversion:</strong> {skippedStops.length} of {stops.length} stops skipped / bypassed.
+                </span>
+              </div>
+            )}
           </div>
-        )}
+        </div>
 
         <div className="live-region-alert" role="alert" aria-live="assertive">
-          {!loading && errMsg && (
+          {!loading && !trajectory && errMsg && (
             <div className="empty-state">
               <p className="muted">{errMsg}</p>
-              <button type="button" className="btn btn-tonal btn-sm" onClick={() => setRetrySeq((n) => n + 1)}>
+              <button
+                type="button"
+                className="btn btn-tonal btn-sm"
+                onClick={() => void sharedTripCache.fetchTrip(tripId, date, true)}
+              >
                 Try again
               </button>
             </div>
@@ -469,6 +530,18 @@ export function TripTrajectoryRoute() {
               )}
             </div>
           </>
+        )}
+        {!loading && trajectory && errMsg && (
+          <div className="itin-inline-error-footer" style={{ marginTop: '0.5rem' }}>
+            <span className="muted">{errMsg}</span>
+            <button
+              type="button"
+              className="itin-link-btn"
+              onClick={() => void sharedTripCache.fetchTrip(tripId, date, true)}
+            >
+              Retry
+            </button>
+          </div>
         )}
       </div>
     </div>

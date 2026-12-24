@@ -10,4 +10,10 @@ ingress:
     originRequest:
       connectTimeout: 10s
       noTLSVerify: false
+      # Keep SSE (/api/events) unbuffered with no proxy compression / idle timeout drops.
+      # Disable HTTP/2 origin buffering if a reverse proxy (e.g. Caddy/nginx) sits in front:
+      #   nginx: proxy_buffering off; proxy_read_timeout 120s;
+      #   Caddy: flush_interval -1 on Content-Type text/event-stream
+      disableChunkedEncoding: false
+      keepAliveTimeout: 90s
   - service: http_status:404

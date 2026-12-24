@@ -385,6 +385,8 @@ pub struct ServeConfig {
     pub rt_freeze_threshold_sec: i64,
     /// Max in-flight `/api/route` computations (backpressure gate).
     pub max_concurrent_routes: usize,
+    /// Max concurrent SSE subscribers on `GET /api/events` (503 when full).
+    pub max_sse_clients: usize,
     /// Dedicated routing pool threads (`0` = auto).
     pub routing_threads: usize,
     pub routing: RoutingConfig,
@@ -454,6 +456,7 @@ impl Default for ServeConfig {
             require_rt: false,
             rt_freeze_threshold_sec: rtr_ingest::DEFAULT_RT_FREEZE_THRESHOLD_SEC,
             max_concurrent_routes: 16,
+            max_sse_clients: 256,
             routing_threads: 0,
             routing: RoutingConfig::default(),
             web_dist: None,

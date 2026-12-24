@@ -13,7 +13,7 @@ use std::time::Instant;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
 use rtr_core::dto::SimAdjustment;
@@ -35,6 +35,7 @@ use rtr_timetable::station_search::{StationSuggestion, search_hubs};
 use rtr_timetable::{RtOverlay, StopEventRt, Timetable, TripIdx, TripRt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::audit::AuditEvent;
 use crate::error::ApiError;
@@ -173,6 +174,86 @@ struct TimetableInfo {
     feeds: Vec<(String, String)>,
 }
 
+fn norm_etag(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+}
+
+/// Checks whether an HTTP `If-None-Match` header matches `etag` (handles weak
+/// tags, comma-separated tag lists, and `*`).
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = norm_etag(etag);
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|cand| {
+            let c = cand.trim();
+            c == "*" || norm_etag(c) == target
+        })
+}
+
+fn not_modified_response(etag: &str) -> Response {
+    let mut resp = StatusCode::NOT_MODIFIED.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if let Ok(val) = HeaderValue::from_str(etag) {
+        h.insert(header::ETAG, val);
+    }
+    resp
+}
+
+fn feed_str(hasher: &mut Sha256, s: &str) {
+    hasher.update((s.len() as u64).to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
+fn route_query_hash(req: &QueryRequest, hub_walks: &[(String, u32)], date: &str) -> String {
+    let mut hasher = Sha256::new();
+    feed_str(&mut hasher, &req.origin.canonical_key());
+    feed_str(&mut hasher, &req.destination.canonical_key());
+    feed_str(&mut hasher, date);
+    hasher.update(req.min_dep.get().to_le_bytes());
+    hasher.update(req.max_dep.get().to_le_bytes());
+    feed_str(&mut hasher, &format!("{:?}", req.mode));
+    feed_str(&mut hasher, &format!("{:?}", req.walk_pace));
+    feed_str(&mut hasher, &format!("{:?}", req.risk));
+    hasher.update(req.theta.to_bits().to_le_bytes());
+    if let Some(m) = req.miss_penalty_min {
+        hasher.update([1u8]);
+        hasher.update(m.to_bits().to_le_bytes());
+    } else {
+        hasher.update([0u8]);
+    }
+    if let Some(d) = req.deadline_min {
+        hasher.update([1u8]);
+        hasher.update(d.to_le_bytes());
+    } else {
+        hasher.update([0u8]);
+    }
+    hasher.update([req.max_transfers, u8::from(req.include_alternatives)]);
+    if let Some(lim) = req.limit {
+        hasher.update([1u8]);
+        hasher.update((lim as u64).to_le_bytes());
+    } else {
+        hasher.update([0u8]);
+    }
+    let mut sorted_walks = hub_walks.to_vec();
+    sorted_walks.sort();
+    for (k, v) in sorted_walks {
+        feed_str(&mut hasher, &k);
+        hasher.update(v.to_le_bytes());
+    }
+    let hex = hex::encode(hasher.finalize());
+    hex.chars().take(16).collect()
+}
+
 #[derive(Serialize)]
 struct HealthBody {
     active_delayed_trips: u64,
@@ -183,6 +264,16 @@ struct HealthBody {
     degraded: bool,
     degraded_flags: Vec<&'static str>,
     inference_failed: bool,
+    forecast_warming: bool,
+    boot_id: String,
+    berlin_date: String,
+    calib_wal_offset: u64,
+    health_rev: u64,
+    rt_changed_ts: i64,
+    sources: crate::world::LiveSourcesSnapshot,
+    refresh_in_flight: bool,
+    last_refresh_seq: u64,
+    last_refresh_outcome: &'static str,
     generations: Generations,
     forecast: ForecastStatus,
     rt: RtStatus,
@@ -206,6 +297,9 @@ pub async fn health(State(state): Shared) -> Response {
     let default_date = berlin_date(now)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default();
+    let lifecycle = state.refresh.lifecycle();
+    let sources = state.build_sources_snapshot(now);
+    let forecast_warming = !state.world.far_tier_ready();
     let timetable = match state.world.timetable() {
         Some(tt) => TimetableInfo {
             loaded: true,
@@ -247,6 +341,16 @@ pub async fn health(State(state): Shared) -> Response {
             degraded: a.degraded,
             degraded_flags: a.degraded_flags,
             inference_failed: a.inference_failed,
+            forecast_warming,
+            boot_id: state.world.boot_id().to_string(),
+            berlin_date: default_date.clone(),
+            calib_wal_offset: state.world.calib_wal_offset(),
+            health_rev: state.world.health_rev(),
+            rt_changed_ts: state.world.rt_changed_ts(),
+            sources,
+            refresh_in_flight: lifecycle.in_flight,
+            last_refresh_seq: lifecycle.last_refresh_seq,
+            last_refresh_outcome: lifecycle.last_refresh_outcome,
             generations: a.generations,
             forecast: a.forecast,
             rt: a.rt,
@@ -334,6 +438,9 @@ pub async fn stations(
 struct RtRefreshBody {
     status: &'static str,
     triggered: bool,
+    already_pending: bool,
+    refresh_seq: u64,
+    generations: Generations,
     feed_timestamp: i64,
     total_entities: u64,
     matched_trips: u64,
@@ -347,9 +454,10 @@ struct RtRefreshBody {
 }
 
 /// `POST /api/rt/refresh` — triggers a coalesced single-flight RT refresh and
-/// returns `202 Accepted` with the current overlay status.
+/// returns `202 Accepted` with the current overlay status and `refresh_seq`.
 pub async fn rt_refresh(State(state): Shared) -> Response {
-    state.refresh.trigger();
+    let (refresh_seq, already_pending) = state.refresh.trigger_with_seq();
+    state.emit_world_event();
     let now = state.now();
     let a = assess(&state, now);
     let overlay = state.world.overlay();
@@ -359,6 +467,9 @@ pub async fn rt_refresh(State(state): Shared) -> Response {
     let body = RtRefreshBody {
         status: "accepted",
         triggered: true,
+        already_pending,
+        refresh_seq,
+        generations: a.generations,
         feed_timestamp: a.rt.snapshot_ts.map_or(0, rtr_core::EpochSec::get),
         total_entities: a.rt.entity_count,
         matched_trips: a.rt.matched_trips,
@@ -424,6 +535,9 @@ struct TripTrajectoryResponse {
     terminus_name: String,
     total_stops: usize,
     live_canceled: bool,
+    generations: Generations,
+    trip_data_hash: String,
+    live_updated_ts: i64,
     stops: Vec<TripStopInfo>,
 }
 
@@ -826,8 +940,12 @@ fn match_stop_filter(tt: &Timetable, stop_idx: rtr_timetable::StopIdx, needle: &
 
 /// `GET /api/trip?trip_id=&journey_uid=&date=&from_id=&to_id=` — returns the
 /// real timetable + `RtOverlay` stop-time trajectory for a trip or journey id.
+///
+/// Emits a per-trip weak `ETag` based solely on this trip's stop/overlay/forecast
+/// data hash so unrelated RT changes return `304 Not Modified`.
 pub async fn trip(
     State(state): Shared,
+    headers: HeaderMap,
     Query(params): Query<TripParams>,
 ) -> Result<Response, ApiError> {
     let trip_id_raw = params
@@ -1022,6 +1140,73 @@ pub async fn trip(
         is_ld,
     );
     let total_stops = stops_out.len();
+    let live_updated_ts = trip_rt.and_then(|tr| tr.update_ts).map_or(0, EpochSec::get);
+    let trip_data_hash = {
+        let mut hasher = Sha256::new();
+        hasher.update(snapshot.generations.timetable.to_le_bytes());
+        hasher.update(trip_idx.0.to_le_bytes());
+        hasher.update(trip.service_date.to_string().as_bytes());
+        hasher.update([u8::from(trip_canceled)]);
+        hasher.update(live_updated_ts.to_le_bytes());
+        hasher.update(route_short.as_bytes());
+        hasher.update((seg_start as u64).to_le_bytes());
+        hasher.update((seg_end as u64).to_le_bytes());
+        let hash_rounded_sec = |h: &mut Sha256, v: f64| {
+            let rounded = (v * 60.0).round();
+            let norm = if rounded == 0.0 { 0.0f64 } else { rounded };
+            h.update(norm.to_bits().to_le_bytes());
+        };
+        for s in &stops_out {
+            hasher.update(s.seq.to_le_bytes());
+            hasher.update(s.arr_min.to_le_bytes());
+            hasher.update(s.dep_min.to_le_bytes());
+            hasher.update(s.segment.as_bytes());
+            hasher.update([
+                u8::from(s.live_canceled),
+                u8::from(s.track_changed),
+                u8::from(s.has_forecast),
+                u8::from(s.is_bottleneck_hub),
+            ]);
+            hash_rounded_sec(&mut hasher, s.avg_added_delay);
+            if let Some(t) = &s.track {
+                hasher.update(t.as_bytes());
+            }
+            hasher.update([0xff]);
+            for opt_f in [
+                s.expected_delay_min,
+                s.expected_arr_delay_min,
+                s.expected_dep_delay_min,
+                s.live_delay_min,
+                s.live_arr_delay_min,
+                s.live_dep_delay_min,
+            ] {
+                match opt_f {
+                    Some(v) => {
+                        hasher.update([1u8]);
+                        hash_rounded_sec(&mut hasher, v);
+                    }
+                    None => hasher.update([0u8]),
+                }
+            }
+        }
+        let hex = hex::encode(hasher.finalize());
+        hex.chars().take(16).collect::<String>()
+    };
+    let trip_id_hash = {
+        let mut h = Sha256::new();
+        h.update(trip.id.to_string().as_bytes());
+        hex::encode(h.finalize())
+            .chars()
+            .take(12)
+            .collect::<String>()
+    };
+    let etag = format!(
+        "W/\"trip-{}-{trip_id_hash}-{trip_data_hash}\"",
+        state.world.boot_id(),
+    );
+    if if_none_match_matches(&headers, &etag) {
+        return Ok(not_modified_response(&etag));
+    }
     let body = TripTrajectoryResponse {
         trip_id: trip.id.to_string(),
         journey_uid: juid.map(|u| u.to_string()),
@@ -1032,15 +1217,37 @@ pub async fn trip(
         terminus_name,
         total_stops,
         live_canceled: trip_canceled,
+        generations: snapshot.generations,
+        trip_data_hash,
+        live_updated_ts,
         stops: stops_out,
     };
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+    let mut resp = (StatusCode::OK, Json(body)).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(header::ETAG, val);
+    }
+    Ok(resp)
 }
 
 #[derive(Debug, Deserialize)]
 pub struct BottlenecksParams {
     pub limit: Option<usize>,
     pub min_events: Option<u64>,
+    pub auto_threshold: Option<bool>,
+}
+
+const AUTO_BOTTLENECK_THRESHOLDS: [u64; 5] = [2000, 200, 50, 10, 1];
+
+#[derive(Serialize)]
+struct BottlenecksEnvelope {
+    generations: Generations,
+    feed_ts: i64,
+    min_events_used: Option<u64>,
+    rows: Vec<BottleneckRow>,
 }
 
 #[derive(Serialize)]
@@ -1067,16 +1274,53 @@ struct StationAgg {
     n_canceled: u64,
 }
 
-/// `GET /api/bottlenecks?limit=&min_events=` — computes live top-delayed
-/// stations directly from the current `Timetable` + `RtOverlay` snapshot.
+/// `GET /api/bottlenecks?limit=&min_events=&auto_threshold=` — computes live
+/// top-delayed stations directly from the current `Timetable` + `RtOverlay`
+/// snapshot, memoized per `(tt_gen, overlay_gen, limit, min_events_or_auto)`.
 /// Historical spillover correlation (`rho`) is honestly `0.0` (no fake history).
+///
+/// When `auto_threshold=true`, picks the first non-empty threshold from
+/// `[2000, 200, 50, 10, 1]` server-side and returns the envelope
+/// `{ generations, feed_ts, min_events_used, rows }`. Legacy callers omitting
+/// `auto_threshold` receive the bare JSON array `rows`.
 pub async fn bottlenecks(
     State(state): Shared,
+    headers: HeaderMap,
     Query(params): Query<BottlenecksParams>,
 ) -> Result<Response, ApiError> {
     let snapshot = snapshot_or_err(&state)?;
     let limit = params.limit.unwrap_or(50).clamp(1, 200);
-    let min_events = params.min_events.unwrap_or(1);
+    let auto = params.auto_threshold.unwrap_or(false);
+    let cache_key = crate::world::BottlenecksCacheKey {
+        tt_gen: snapshot.generations.timetable,
+        overlay_gen: snapshot.generations.overlay,
+        limit,
+        min_events: if auto {
+            None
+        } else {
+            Some(params.min_events.unwrap_or(1))
+        },
+    };
+    if let Some((cached_json, cached_etag)) = state.world.get_bottlenecks_cached(&cache_key) {
+        if if_none_match_matches(&headers, &cached_etag) {
+            return Ok(not_modified_response(&cached_etag));
+        }
+        let mut resp = Response::new(axum::body::Body::from(cached_json.as_ref().to_owned()));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        );
+        if let Ok(val) = HeaderValue::from_str(&cached_etag) {
+            resp.headers_mut().insert(header::ETAG, val);
+        }
+        return Ok(resp);
+    }
+
     let tt = &snapshot.timetable;
     let overlay = &snapshot.overlay;
 
@@ -1124,10 +1368,20 @@ pub async fn bottlenecks(
         }
     }
 
+    let (chosen_min_events, min_events_filter) = if auto {
+        let picked = AUTO_BOTTLENECK_THRESHOLDS
+            .into_iter()
+            .find(|&thr| aggs.iter().any(|a| a.n_events >= thr));
+        (picked, picked.unwrap_or(u64::MAX))
+    } else {
+        let m = params.min_events.unwrap_or(1);
+        (Some(m), m)
+    };
+
     let mut rows: Vec<BottleneckRow> = aggs
         .into_iter()
         .enumerate()
-        .filter(|(_, a)| a.n_events >= min_events)
+        .filter(|(_, a)| a.n_events >= min_events_filter)
         .filter_map(|(ci, a)| {
             let cl = tt.cluster(rtr_timetable::ClusterIdx(ci as u32))?;
             let n_total = a.n_events.max(1) as f64;
@@ -1161,7 +1415,52 @@ pub async fn bottlenecks(
             .then_with(|| a.name.cmp(&b.name))
     });
     rows.truncate(limit);
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(rows)).into_response())
+
+    let mode_tag = if auto {
+        "auto".to_string()
+    } else {
+        min_events_filter.to_string()
+    };
+    let etag = format!(
+        "W/\"bn-{}-{}-{}-{limit}-{mode_tag}\"",
+        state.world.boot_id(),
+        snapshot.generations.timetable,
+        snapshot.generations.overlay,
+    );
+    let json_str = if auto {
+        let env = BottlenecksEnvelope {
+            generations: snapshot.generations,
+            feed_ts: overlay.snapshot_ts.map_or(0, EpochSec::get),
+            min_events_used: chosen_min_events,
+            rows,
+        };
+        serde_json::to_string(&env).map_err(|e| ApiError::Internal(e.to_string()))?
+    } else {
+        serde_json::to_string(&rows).map_err(|e| ApiError::Internal(e.to_string()))?
+    };
+    let json_arc: Arc<str> = Arc::from(json_str.as_str());
+    let etag_arc: Arc<str> = Arc::from(etag.as_str());
+    state
+        .world
+        .put_bottlenecks_cached(cache_key, json_arc, etag_arc);
+
+    if if_none_match_matches(&headers, &etag) {
+        return Ok(not_modified_response(&etag));
+    }
+    let mut resp = Response::new(axum::body::Body::from(json_str));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(header::ETAG, val);
+    }
+    Ok(resp)
 }
 
 const DELAY_BIN_LABELS: [&str; rtr_routing::NUM_DELAY_BINS] = [
@@ -4324,12 +4623,12 @@ fn snapshot_or_err(state: &AppState) -> Result<WorldSnapshot, ApiError> {
 
 /// `POST /api/route` — body is a typed [`QueryRequest`] (strict; `400` on any
 /// decode or validation failure).
-pub async fn route_post(State(state): Shared, body: Bytes) -> Response {
+pub async fn route_post(State(state): Shared, headers: HeaderMap, body: Bytes) -> Response {
     let outcome = async {
         let snapshot = snapshot_or_err(&state)?;
         let req: QueryRequest = serde_json::from_slice(&body)
             .map_err(|e| ApiError::BadRequest(format!("invalid QueryRequest JSON: {e}")))?;
-        execute_route(&state, snapshot, req, Vec::new(), None).await
+        execute_route(&state, snapshot, req, Vec::new(), None, &headers, false).await
     }
     .await;
     finish(&state, outcome)
@@ -4338,6 +4637,7 @@ pub async fn route_post(State(state): Shared, body: Bytes) -> Response {
 /// `GET /api/route?from=&to=&...` — adapter mapped into [`QueryRequest`].
 pub async fn route_get(
     State(state): Shared,
+    headers: HeaderMap,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
     let outcome = async {
@@ -4352,7 +4652,16 @@ pub async fn route_get(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|raw| NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok());
-        execute_route(&state, snapshot, req, hub_walks, requested_date).await
+        execute_route(
+            &state,
+            snapshot,
+            req,
+            hub_walks,
+            requested_date,
+            &headers,
+            true,
+        )
+        .await
     }
     .await;
     finish(&state, outcome)
@@ -4774,6 +5083,8 @@ async fn execute_route(
     req: QueryRequest,
     requested_hub_walks: Vec<(String, u32)>,
     requested_date: Option<NaiveDate>,
+    req_headers: &HeaderMap,
+    allow_etag: bool,
 ) -> Result<Response, ApiError> {
     guard_request(&req)?;
     if snapshot.timetable.cluster_idx(&req.origin).is_none() {
@@ -4794,6 +5105,25 @@ async fn execute_route(
         req.min_dep.get(),
         requested_date,
     )?;
+    let forecast_warming = !state.world.far_tier_ready();
+    let route_etag = if allow_etag && req.sim.is_empty() {
+        let qh = route_query_hash(&req, &requested_hub_walks, &date);
+        let etag = format!(
+            "W/\"{}-{}-{}-{}-{}-{}-{qh}\"",
+            state.world.boot_id(),
+            snapshot.generations.timetable,
+            snapshot.generations.overlay,
+            snapshot.generations.forecast,
+            state.world.calib_wal_offset(),
+            u8::from(forecast_warming),
+        );
+        if if_none_match_matches(req_headers, &etag) {
+            return Ok(not_modified_response(&etag));
+        }
+        Some(etag)
+    } else {
+        None
+    };
 
     // Backpressure: never queue unboundedly behind the routing pool.
     let permit = Arc::clone(&state.route_gate)
@@ -5136,7 +5466,6 @@ async fn execute_route(
                 .filter_map(|it| finite_opt(it.metrics.expected_duration_min))
                 .min_by(f64::total_cmp)
         });
-    let forecast_warming = !state.world.far_tier_ready();
     let view_anchored = anchored_overrides
         .map(|ov| AnchoredForecastSource::from_overrides(&*snapshot.forecast, ov));
     let view_forecast: &dyn ForecastSource = match &view_anchored {
@@ -5382,6 +5711,15 @@ async fn execute_route(
         total_ms,
     );
     let mut resp = (StatusCode::OK, Json(&body)).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if let Some(etag) = route_etag.as_deref()
+        && let Ok(val) = HeaderValue::from_str(etag)
+    {
+        resp.headers_mut().insert(header::ETAG, val);
+    }
     resp.headers_mut().insert(
         HeaderName::from_static(REPLAY_MANIFEST_HEADER),
         header_value,

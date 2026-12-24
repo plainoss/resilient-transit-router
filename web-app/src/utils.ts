@@ -162,9 +162,45 @@ export function useCompactView(maxWidth = 720): boolean {
   return compact;
 }
 
+const BERLIN_DATE_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Europe/Berlin',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const BERLIN_TIME_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Europe/Berlin',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+/** Current calendar date (`YYYY-MM-DD`) in `Europe/Berlin` (eliminates browser local-TZ drift). */
+export function berlinTodayISO(nowMs: number = Date.now()): string {
+  const parts = BERLIN_DATE_FMT.formatToParts(new Date(nowMs));
+  const y = parts.find((p) => p.type === 'year')?.value;
+  const m = parts.find((p) => p.type === 'month')?.value;
+  const d = parts.find((p) => p.type === 'day')?.value;
+  if (y && m && d) return `${y}-${m}-${d}`;
+  const fallback = new Date(nowMs);
+  return `${fallback.getFullYear()}-${String(fallback.getMonth() + 1).padStart(2, '0')}-${String(fallback.getDate()).padStart(2, '0')}`;
+}
+
+/** Current minutes since midnight (`0..=1439`) in `Europe/Berlin`. */
+export function berlinCurrentMin(nowMs: number = Date.now()): number {
+  const parts = BERLIN_TIME_FMT.formatToParts(new Date(nowMs));
+  const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? NaN);
+  const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? NaN);
+  if (Number.isFinite(hh) && Number.isFinite(mm)) {
+    return (hh % 24) * 60 + mm;
+  }
+  const fallback = new Date(nowMs);
+  return fallback.getHours() * 60 + fallback.getMinutes();
+}
+
 export function todayLocalISO(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return berlinTodayISO();
 }
 
 /** Shifts a `YYYY-MM-DD` calendar date by `days` (timezone-independent). */
@@ -184,8 +220,7 @@ export function fmtDayLabel(iso: string): string {
 }
 
 export function currentLocalMin(): number {
-  const d = new Date();
-  return d.getHours() * 60 + d.getMinutes();
+  return berlinCurrentMin();
 }
 
 export function parseHHMM(s?: string): number | null {

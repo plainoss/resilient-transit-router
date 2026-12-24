@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtr_core::{
@@ -33,6 +34,7 @@ use rtr_timetable::{
     FeedRtMeta, RtOverlay, Timetable, TripIdx, TripRt, merge_open_rt_overlays, merge_rt_overlays,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 /// Retention window for last-known live RT observations (4 hours) so in-progress
 /// and recently-departed trips keep displaying live DB delays/cancellations even
@@ -526,6 +528,129 @@ pub struct Generations {
     pub forecast: u64,
 }
 
+/// Per-source freshness summary exposed in SSE `world` events and `/api/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LiveSourceFreshness {
+    pub fresh: bool,
+    pub ts: i64,
+    pub matched_trips: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub circuit_open: bool,
+}
+
+/// Aggregate freshness across active RT lanes (license-clean aggregates only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LiveSourcesSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gtfs_rt: Option<LiveSourceFreshness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openboards: Option<LiveSourceFreshness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub siri: Option<LiveSourceFreshness>,
+}
+
+/// License-clean aggregate event snapshot pushed over `GET /api/events` (SSE).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorldEventSnapshot {
+    pub boot_id: String,
+    pub tt_gen: u64,
+    pub overlay_gen: u64,
+    pub forecast_gen: u64,
+    pub calib_wal_offset: u64,
+    pub health_rev: u64,
+    pub server_ts: i64,
+    pub berlin_date: String,
+    pub feed_ts: i64,
+    pub rt_changed_ts: i64,
+    pub matched_trips: u64,
+    pub delayed_trips: u64,
+    pub canceled_trips: u64,
+    pub source: String,
+    pub ready: bool,
+    pub degraded: bool,
+    pub degraded_reason: String,
+    pub degraded_flags: Vec<String>,
+    pub forecast_warming: bool,
+    pub sources: LiveSourcesSnapshot,
+    pub refresh_in_flight: bool,
+    pub last_refresh_seq: u64,
+    pub last_refresh_outcome: String,
+}
+
+impl WorldEventSnapshot {
+    /// Returns true if any client-meaningful field changed (ignoring wall-clock `server_ts`).
+    pub fn semantically_equal(&self, other: &Self) -> bool {
+        self.boot_id == other.boot_id
+            && self.tt_gen == other.tt_gen
+            && self.overlay_gen == other.overlay_gen
+            && self.forecast_gen == other.forecast_gen
+            && self.calib_wal_offset == other.calib_wal_offset
+            && self.health_rev == other.health_rev
+            && self.berlin_date == other.berlin_date
+            && self.feed_ts == other.feed_ts
+            && self.rt_changed_ts == other.rt_changed_ts
+            && self.matched_trips == other.matched_trips
+            && self.delayed_trips == other.delayed_trips
+            && self.canceled_trips == other.canceled_trips
+            && self.source == other.source
+            && self.ready == other.ready
+            && self.degraded == other.degraded
+            && self.degraded_reason == other.degraded_reason
+            && self.degraded_flags == other.degraded_flags
+            && self.forecast_warming == other.forecast_warming
+            && self.sources == other.sources
+            && self.refresh_in_flight == other.refresh_in_flight
+            && self.last_refresh_seq == other.last_refresh_seq
+            && self.last_refresh_outcome == other.last_refresh_outcome
+    }
+}
+
+/// Bundled OpenBoards stats stored atomically before SSE emission.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenBoardsPublishStats {
+    pub matched_trips: u64,
+    pub platform_swaps: u64,
+    pub cancels: u64,
+    pub poll_duration_ms: u64,
+    pub last_success_ts: i64,
+}
+
+/// Memoized `/api/bottlenecks` response JSON keyed by `(tt_gen, overlay_gen, limit, min_events_or_auto)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BottlenecksCacheKey {
+    pub tt_gen: u64,
+    pub overlay_gen: u64,
+    pub limit: usize,
+    /// `None` represents `auto_threshold=true`.
+    pub min_events: Option<u64>,
+}
+
+const BOTTLENECKS_CACHE_CAP: usize = 16;
+
+#[derive(Debug, Default)]
+struct BottlenecksMemoCache {
+    entries: Vec<(BottlenecksCacheKey, Arc<str>, Arc<str>)>, // (key, json, etag)
+}
+
+static BOOT_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn generate_boot_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let pid = std::process::id();
+    let seq = BOOT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let digest = hasher.finalize();
+    let encoded = hex::encode(digest);
+    encoded.chars().take(16).collect()
+}
+
 /// Why a [`WorldSnapshot`] could not be taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotError {
@@ -685,11 +810,16 @@ pub struct World {
     overlay_generation: AtomicU64,
     forecast_generation: AtomicU64,
     calib_wal_offset: AtomicU64,
+    health_rev: AtomicU64,
+    rt_changed_ts: AtomicI64,
+    boot_id: String,
     model_checksum_failed: AtomicBool,
     inference_failed: AtomicBool,
     far_tier_ready: AtomicBool,
     observability: RuntimeObservability,
     rt_sources: RtSourcesObservability,
+    event_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    bottlenecks_cache: Mutex<BottlenecksMemoCache>,
 }
 
 impl std::fmt::Debug for World {
@@ -739,12 +869,97 @@ impl World {
             overlay_generation: AtomicU64::new(0),
             forecast_generation: AtomicU64::new(0),
             calib_wal_offset: AtomicU64::new(0),
+            health_rev: AtomicU64::new(0),
+            rt_changed_ts: AtomicI64::new(0),
+            boot_id: generate_boot_id(),
             model_checksum_failed: AtomicBool::new(false),
             inference_failed: AtomicBool::new(false),
             far_tier_ready: AtomicBool::new(true),
             observability: RuntimeObservability::default(),
             rt_sources: RtSourcesObservability::default(),
+            event_hook: RwLock::new(None),
+            bottlenecks_cache: Mutex::new(BottlenecksMemoCache::default()),
         }
+    }
+
+    /// Unique identifier generated once per `World` instance (flushes client caches on restart).
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    pub fn health_rev(&self) -> u64 {
+        self.health_rev.load(Ordering::Acquire)
+    }
+
+    pub fn bump_health_rev(&self) -> u64 {
+        let rev = self.health_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify_event();
+        rev
+    }
+
+    pub fn rt_changed_ts(&self) -> i64 {
+        self.rt_changed_ts.load(Ordering::Acquire)
+    }
+
+    pub fn current_tt_generation(&self) -> u64 {
+        self.tt_generation.load(Ordering::Acquire)
+    }
+
+    pub fn current_overlay_generation(&self) -> u64 {
+        self.overlay_bundle.load().overlay.generation
+    }
+
+    pub fn current_forecast_generation(&self) -> u64 {
+        self.forecast.load().generation
+    }
+
+    pub fn set_event_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .event_hook
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    pub fn notify_event(&self) {
+        let hook = self
+            .event_hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    pub fn get_bottlenecks_cached(
+        &self,
+        key: &BottlenecksCacheKey,
+    ) -> Option<(Arc<str>, Arc<str>)> {
+        let guard = self
+            .bottlenecks_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .entries
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .map(|(_, json, etag)| (Arc::clone(json), Arc::clone(etag)))
+    }
+
+    pub fn put_bottlenecks_cached(&self, key: BottlenecksCacheKey, json: Arc<str>, etag: Arc<str>) {
+        let mut guard = self
+            .bottlenecks_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .entries
+            .retain(|(k, _, _)| k.tt_gen == key.tt_gen && k.overlay_gen == key.overlay_gen);
+        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| k == &key) {
+            guard.entries.remove(pos);
+        } else if guard.entries.len() >= BOTTLENECKS_CACHE_CAP {
+            guard.entries.remove(0);
+        }
+        guard.entries.push((key, json, etag));
     }
 
     /// Champion forecast slot shared with [`crate::ShadowForecastSlots`].
@@ -780,13 +995,24 @@ impl World {
 
     /// Updates the multi-source RT merge mode and rebuilds the served overlay.
     pub fn set_rt_merge_mode(&self, mode: RtMergeMode) {
-        let _guard = self
-            .swap_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.rt_merge_mode.store(mode.to_code(), Ordering::Release);
-        let next_gen = self.next_overlay_generation();
-        self.rebuild_served_overlay_locked(next_gen, None);
+        let changed = {
+            let _guard = self
+                .swap_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let prev = self.rt_merge_mode.swap(mode.to_code(), Ordering::AcqRel);
+            if prev != mode.to_code() {
+                let next_gen = self.next_overlay_generation();
+                self.rebuild_served_overlay_locked(next_gen, None);
+                self.health_rev.fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_event();
+        }
     }
 
     pub fn rt_openboards_enabled(&self) -> bool {
@@ -851,17 +1077,26 @@ impl World {
     }
 
     pub fn set_openboards_circuit_open(&self, open: bool) {
-        let _guard = self
-            .swap_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let prev = self
-            .rt_sources
-            .openboards_circuit_open
-            .swap(open, Ordering::Release);
-        if prev != open {
-            let next_gen = self.next_overlay_generation();
-            self.rebuild_served_overlay_locked(next_gen, None);
+        let changed = {
+            let _guard = self
+                .swap_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let prev = self
+                .rt_sources
+                .openboards_circuit_open
+                .swap(open, Ordering::Release);
+            if prev != open {
+                let next_gen = self.next_overlay_generation();
+                self.rebuild_served_overlay_locked(next_gen, None);
+                self.health_rev.fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_event();
         }
     }
 
@@ -903,9 +1138,14 @@ impl World {
     }
 
     pub fn set_siri_degraded(&self, degraded: bool) {
-        self.rt_sources
+        let prev = self
+            .rt_sources
             .siri_degraded
-            .store(degraded, Ordering::Release);
+            .swap(degraded, Ordering::Release);
+        if prev != degraded {
+            self.health_rev.fetch_add(1, Ordering::AcqRel);
+            self.notify_event();
+        }
     }
 
     pub fn set_siri_stats(&self, matched_trips: u64, last_success_ts: i64) {
@@ -977,7 +1217,10 @@ impl World {
     }
 
     pub fn set_calib_wal_offset(&self, offset: u64) {
-        self.calib_wal_offset.store(offset, Ordering::Release);
+        let prev = self.calib_wal_offset.swap(offset, Ordering::Release);
+        if prev != offset {
+            self.notify_event();
+        }
     }
 
     pub fn epoch(&self) -> u64 {
@@ -1009,7 +1252,11 @@ impl World {
     }
 
     pub fn set_inference_failed(&self, failed: bool) {
-        self.inference_failed.store(failed, Ordering::Release);
+        let prev = self.inference_failed.swap(failed, Ordering::Release);
+        if prev != failed {
+            self.health_rev.fetch_add(1, Ordering::AcqRel);
+            self.notify_event();
+        }
     }
 
     pub fn static_gtfs_loaded_ts(&self) -> i64 {
@@ -1292,8 +1539,12 @@ impl World {
     /// `inference_failed`. `model_checksum_failed` remains sticky until
     /// explicitly cleared by a verified model reload.
     pub fn publish_forecast(&self, snapshot: ForecastSnapshot) {
+        let prev_inf = self.inference_failed.swap(false, Ordering::Release);
         self.forecast.store(Arc::new(snapshot));
-        self.inference_failed.store(false, Ordering::Release);
+        if prev_inf {
+            self.health_rev.fetch_add(1, Ordering::AcqRel);
+        }
+        self.notify_event();
     }
 
     /// True once the initial far-tier inference pass has completed (or when
@@ -1305,7 +1556,11 @@ impl World {
 
     /// Updates whether the initial far-tier inference pass has completed.
     pub fn set_far_tier_ready(&self, ready: bool) {
-        self.far_tier_ready.store(ready, Ordering::Release);
+        let prev = self.far_tier_ready.swap(ready, Ordering::Release);
+        if prev != ready {
+            self.health_rev.fetch_add(1, Ordering::AcqRel);
+            self.notify_event();
+        }
     }
 
     /// Atomically (w.r.t. [`Self::snapshot`]) installs a new timetable together
@@ -1396,6 +1651,9 @@ impl World {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = LaneHealthState::default();
         self.swap_epoch.fetch_add(1, Ordering::SeqCst); // even: stable
+        self.health_rev.fetch_add(1, Ordering::AcqRel);
+        drop(_guard);
+        self.notify_event();
         generation
     }
 
@@ -1700,19 +1958,53 @@ impl World {
     pub fn publish_overlay(
         &self,
         expected_epoch: u64,
-        mut overlay: RtOverlay,
+        overlay: RtOverlay,
         health: HealthCounters,
     ) -> bool {
+        self.publish_overlay_with_meta(expected_epoch, overlay, health, true, None)
+            .is_some()
+    }
+
+    /// Publishes a GTFS-RT base overlay with semantic change detection and
+    /// atomic `unmatched_ratio` update before notifying SSE listeners.
+    ///
+    /// Returns `Some(served_gen)` when accepted, or `None` if rejected or raced.
+    /// When `changed == false` (and a base overlay already exists), `overlay_gen`
+    /// is **not** bumped — only health timestamps are refreshed.
+    pub fn publish_overlay_with_meta(
+        &self,
+        expected_epoch: u64,
+        mut overlay: RtOverlay,
+        health: HealthCounters,
+        changed: bool,
+        unmatched_ratio: Option<Option<f64>>,
+    ) -> Option<u64> {
         if overlay.contains_commercial_gated() {
             tracing::warn!("World::publish_overlay rejected commercial_gated overlay");
-            return false;
+            return None;
         }
-        let _guard = self
+        let guard = self
             .swap_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.swap_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return false;
+            return None;
+        }
+        if !changed && self.rt_base_overlay.load().generation > 0 {
+            let cur_gen = self.overlay_bundle.load().overlay.generation;
+            self.lane_health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .base = Some(health);
+            let tt_opt = self.timetable.load();
+            let served_arc = Arc::clone(&self.overlay_bundle.load().overlay);
+            self.rebuild_health_locked(tt_opt.as_deref(), &served_arc);
+            if let Some(ratio) = unmatched_ratio {
+                self.set_rt_unmatched_ratio(ratio);
+            }
+            drop(guard);
+            self.notify_event();
+            return Some(cur_gen);
         }
         let cancelled = overlay.count_cancelled();
         let ref_ts = overlay_ref_ts(&overlay);
@@ -1730,8 +2022,16 @@ impl World {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .base = Some(health);
+        if let Some(ratio) = unmatched_ratio {
+            self.set_rt_unmatched_ratio(ratio);
+        }
+        if ref_ts.get() > 0 {
+            self.rt_changed_ts.fetch_max(ref_ts.get(), Ordering::AcqRel);
+        }
         self.rebuild_served_overlay_locked(served_gen, Some(cancelled));
-        true
+        drop(guard);
+        self.notify_event();
+        Some(served_gen)
     }
 
     /// Publishes an open-licensed SIRI-ET overlay (`OpenPayload<RtOverlay>`)
@@ -1744,20 +2044,65 @@ impl World {
         payload: OpenPayload<RtOverlay>,
         health: HealthCounters,
     ) -> bool {
+        self.publish_siri_overlay_with_meta(expected_epoch, payload, health, true, None, None)
+            .is_some()
+    }
+
+    /// Same as [`Self::publish_siri_overlay`], preserving `overlay_gen` on
+    /// unchanged frames and updating SIRI stats *before* emitting SSE events.
+    pub fn publish_siri_overlay_with_meta(
+        &self,
+        expected_epoch: u64,
+        payload: OpenPayload<RtOverlay>,
+        health: HealthCounters,
+        changed: bool,
+        matched_override: Option<u64>,
+        stats_ts_override: Option<i64>,
+    ) -> Option<u64> {
         if payload.inner().contains_commercial_gated() {
             tracing::warn!("World::publish_siri_overlay rejected commercial_gated overlay");
-            return false;
+            return None;
         }
-        let _guard = self
+        let guard = self
             .swap_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.swap_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return false;
+            return None;
+        }
+        let ref_ts = overlay_ref_ts(payload.inner());
+        let matched = matched_override.unwrap_or_else(|| {
+            payload
+                .inner()
+                .feed_meta
+                .iter()
+                .map(|m| m.matched_trips)
+                .sum()
+        });
+        let stats_ts = stats_ts_override.unwrap_or_else(|| ref_ts.get());
+        if !changed && self.rt_siri_overlay.load().is_some() {
+            let cur_gen = self.overlay_bundle.load().overlay.generation;
+            self.rt_sources
+                .siri_degraded
+                .store(false, Ordering::Release);
+            self.set_siri_stats(matched, stats_ts);
+            {
+                let mut lanes = self
+                    .lane_health
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                lanes.siri = Some(health);
+                lanes.siri_seen_in_own_lane = true;
+            }
+            let tt_opt = self.timetable.load();
+            let served_arc = Arc::clone(&self.overlay_bundle.load().overlay);
+            self.rebuild_health_locked(tt_opt.as_deref(), &served_arc);
+            drop(guard);
+            self.notify_event();
+            return Some(cur_gen);
         }
         let license = payload.license();
         let mut inner = payload.into_inner();
-        let ref_ts = overlay_ref_ts(&inner);
         if ref_ts.get() > 0 {
             let mut hist = self
                 .rt_history_siri
@@ -1765,7 +2110,6 @@ impl World {
                 .unwrap_or_else(PoisonError::into_inner);
             retain_and_backfill_rt(&mut hist, &mut inner, ref_ts);
         }
-        let matched: u64 = inner.feed_meta.iter().map(|m| m.matched_trips).sum();
         if let Some(first_meta) = inner.feed_meta.first() {
             *self
                 .rt_siri_feed_id
@@ -1777,8 +2121,13 @@ impl World {
         self.rt_siri_overlay
             .store(Some(Arc::new(OpenPayload::new(license, inner))));
         self.rt_siri_configured.store(true, Ordering::Release);
-        self.set_siri_degraded(false);
-        self.set_siri_stats(matched, ref_ts.get());
+        self.rt_sources
+            .siri_degraded
+            .store(false, Ordering::Release);
+        self.set_siri_stats(matched, stats_ts);
+        if ref_ts.get() > 0 {
+            self.rt_changed_ts.fetch_max(ref_ts.get(), Ordering::AcqRel);
+        }
         {
             let mut lanes = self
                 .lane_health
@@ -1788,7 +2137,9 @@ impl World {
             lanes.siri_seen_in_own_lane = true;
         }
         self.rebuild_served_overlay_locked(served_gen, None);
-        true
+        drop(guard);
+        self.notify_event();
+        Some(served_gen)
     }
 
     /// Publishes a commercial-gated overlay (`GatedPayload<RtOverlay>`, e.g. DB
@@ -1803,12 +2154,57 @@ impl World {
         payload: GatedPayload<RtOverlay>,
         health: HealthCounters,
     ) -> bool {
-        let _guard = self
+        self.publish_gated_overlay_with_stats(expected_epoch, payload, health, true, None)
+            .is_some()
+    }
+
+    /// Same as [`Self::publish_gated_overlay`], preserving `overlay_gen` on
+    /// unchanged frames and storing OpenBoards stats *before* emitting SSE events.
+    pub fn publish_gated_overlay_with_stats(
+        &self,
+        expected_epoch: u64,
+        payload: GatedPayload<RtOverlay>,
+        health: HealthCounters,
+        changed: bool,
+        ob_stats: Option<OpenBoardsPublishStats>,
+    ) -> Option<u64> {
+        let guard = self
             .swap_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.swap_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return false;
+            return None;
+        }
+        let ref_ts_peek = overlay_ref_ts(payload.inner());
+        if !changed && self.gated_overlay.load().is_some() {
+            let cur_gen = self.overlay_bundle.load().overlay.generation;
+            if let Some(st) = ob_stats {
+                self.set_openboards_stats(
+                    st.matched_trips,
+                    st.platform_swaps,
+                    st.cancels,
+                    st.poll_duration_ms,
+                    st.last_success_ts,
+                );
+            } else if ref_ts_peek.get() > 0 {
+                self.rt_sources
+                    .openboards_last_success_ts
+                    .store(ref_ts_peek.get(), Ordering::Release);
+            }
+            {
+                let mut lanes = self
+                    .lane_health
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                lanes.gated = Some(health);
+                lanes.gated_seen_in_own_lane = true;
+            }
+            let tt_opt = self.timetable.load();
+            let served_arc = Arc::clone(&self.overlay_bundle.load().overlay);
+            self.rebuild_health_locked(tt_opt.as_deref(), &served_arc);
+            drop(guard);
+            self.notify_event();
+            return Some(cur_gen);
         }
         // Strictly private clone-and-rewrap inside `GatedPayload` boundary
         // (rtr-core::GatedPayload intentionally exposes no `into_inner()`).
@@ -1853,13 +2249,26 @@ impl World {
         inner.generation = served_gen;
         self.gated_overlay
             .store(Some(Arc::new(GatedPayload::new_commercial_gated(inner))));
-        self.rt_sources
-            .openboards_matched_trips
-            .store(matched, Ordering::Release);
-        if ref_ts.get() > 0 {
+        if let Some(st) = ob_stats {
+            self.set_openboards_stats(
+                st.matched_trips,
+                st.platform_swaps,
+                st.cancels,
+                st.poll_duration_ms,
+                st.last_success_ts,
+            );
+        } else {
             self.rt_sources
-                .openboards_last_success_ts
-                .store(ref_ts.get(), Ordering::Release);
+                .openboards_matched_trips
+                .store(matched, Ordering::Release);
+            if ref_ts.get() > 0 {
+                self.rt_sources
+                    .openboards_last_success_ts
+                    .store(ref_ts.get(), Ordering::Release);
+            }
+        }
+        if ref_ts.get() > 0 {
+            self.rt_changed_ts.fetch_max(ref_ts.get(), Ordering::AcqRel);
         }
         {
             let mut lanes = self
@@ -1870,53 +2279,73 @@ impl World {
             lanes.gated_seen_in_own_lane = true;
         }
         self.rebuild_served_overlay_locked(served_gen, None);
-        true
+        drop(guard);
+        self.notify_event();
+        Some(served_gen)
     }
 
     /// Clears the commercial-gated overlay and its dedicated retention history,
     /// cleanly falling back to the open base overlay.
     pub fn clear_gated_overlay(&self) {
-        let _guard = self
-            .swap_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.gated_overlay.store(None);
-        self.rt_history_gated
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.lane_health
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .gated = None;
-        self.rt_sources
-            .openboards_matched_trips
-            .store(0, Ordering::Release);
-        let next_gen = self.next_overlay_generation();
-        self.rebuild_served_overlay_locked(next_gen, None);
+        let changed = {
+            let _guard = self
+                .swap_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let had = self.gated_overlay.swap(None).is_some();
+            self.rt_history_gated
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            self.lane_health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .gated = None;
+            self.rt_sources
+                .openboards_matched_trips
+                .store(0, Ordering::Release);
+            if had {
+                let next_gen = self.next_overlay_generation();
+                self.rebuild_served_overlay_locked(next_gen, None);
+                self.health_rev.fetch_add(1, Ordering::AcqRel);
+            }
+            had
+        };
+        if changed {
+            self.notify_event();
+        }
     }
 
     /// Clears the SIRI-ET overlay and its dedicated retention history without
     /// touching the GTFS-RT base lane or the commercial-gated lane.
     pub fn clear_siri_overlay(&self) {
-        let _guard = self
-            .swap_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.rt_siri_overlay.store(None);
-        self.rt_history_siri
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.lane_health
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .siri = None;
-        self.rt_sources
-            .siri_matched_trips
-            .store(0, Ordering::Release);
-        let next_gen = self.next_overlay_generation();
-        self.rebuild_served_overlay_locked(next_gen, None);
+        let changed = {
+            let _guard = self
+                .swap_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let had = self.rt_siri_overlay.swap(None).is_some();
+            self.rt_history_siri
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            self.lane_health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .siri = None;
+            self.rt_sources
+                .siri_matched_trips
+                .store(0, Ordering::Release);
+            if had {
+                let next_gen = self.next_overlay_generation();
+                self.rebuild_served_overlay_locked(next_gen, None);
+                self.health_rev.fetch_add(1, Ordering::AcqRel);
+            }
+            had
+        };
+        if changed {
+            self.notify_event();
+        }
     }
 
     pub fn overlay_cancelled_trips(&self) -> u64 {

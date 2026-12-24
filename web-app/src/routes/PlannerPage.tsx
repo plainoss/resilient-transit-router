@@ -1,6 +1,6 @@
 import { Outlet, getRouteApi, useNavigate } from '@tanstack/react-router';
 import type React from 'react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   IconCheck,
   IconExpandLess,
@@ -10,51 +10,37 @@ import {
   IconSparkle,
   IconSwapVert,
 } from '../components/Icons';
-import { OverviewTimeline } from '../components/OverviewTimeline';
+import { ItineraryRow } from '../components/ItineraryRow';
 import { ResilienceChart } from '../components/ResilienceChart';
 import { SearchBar } from '../components/SearchBar';
+import { useLiveSync, useNowMs } from '../context/LiveSyncContext';
 import { useRouteData } from '../context/RouteDataContext';
 import { FORECAST_WARMING_BANNER, forecastLabel, horizonNoticeText } from '../forecast';
 import type { PlannerSearch, SortMode } from '../types';
 import {
   addDaysISO,
-  canceledReasonCopy,
-  canceledTimeFlags,
+  berlinCurrentMin,
   compareItinerariesByBest,
   compareItinerariesByTime,
   computeTimeRangeLabel,
   computeTimelineTicks,
   computeWindowRanking,
-  connectionOkColor,
-  currentLocalMin,
   deadlineBannerState,
   deduplicateItineraries,
-  delayTone,
   fastestFilterLabel,
   fmtDayLabel,
   fmtDur,
   fmtShortTime,
   fmtTime,
-  formatTrainLabel,
   isItineraryCanceled,
   isItineraryPast,
   itinEffArr,
   itinEffDep,
   itinEffDur,
-  itinPlanDur,
-  legDbArrDelay,
-  legDbDepDelay,
-  legEstArrDelay,
-  legEstDepDelay,
-  legTrackChanged,
   matchesStationFilter,
-  okToneClass,
   pct,
   pruneSlowerConnections,
-  shortHubName,
-  todayLocalISO,
   topFallbackOf,
-  transferRiskAssessment,
   truncationBannerText,
   useCompactView,
 } from '../utils';
@@ -67,6 +53,8 @@ export function PlannerPage() {
   const {
     routeData,
     loading,
+    hasDeferredLiveUpdate,
+    applyDeferredLiveUpdate,
     error,
     hubWalks,
     simOverrides,
@@ -78,9 +66,23 @@ export function PlannerPage() {
     laterExhausted,
     dataKey,
   } = useRouteData();
+  const { berlinDate, dayRolloverPending, dismissDayRollover } = useLiveSync();
+  const nowMs = useNowMs();
+  const [isScrolled, setIsScrolled] = useState(
+    () => typeof window !== 'undefined' && window.scrollY > 120
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onScroll = () => setIsScrolled(window.scrollY > 120);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
   const [pagerBusy, setPagerBusy] = useState<'earlier' | 'later' | null>(null);
   const [pagerError, setPagerError] = useState<{ dir: 'earlier' | 'later'; msg: string } | null>(null);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [, setSortTick] = useState(0);
+  const frozenOrderRef = useRef<{ key: string; ids: string[] }>({ key: '', ids: [] });
   const compact = useCompactView(720);
   const phoneCompact = useCompactView(480);
   /** Row whose on-screen offset is held constant while pages are merged in (scroll anchoring). */
@@ -99,7 +101,7 @@ export function PlannerPage() {
       search: (prev) => {
         const next: PlannerSearch = { ...prev, ...patch };
         if (next.time === '') delete next.time;
-        if (next.date === todayLocalISO()) delete next.date;
+        if (next.date === berlinDate) delete next.date;
         if (next.timeMode === 'dep') delete next.timeMode;
         if (next.mode === 'flex') delete next.mode;
         if (next.transfers == null) delete next.transfers;
@@ -117,14 +119,19 @@ export function PlannerPage() {
     });
   };
 
-  const openConnection = (depId: string) => {
-    navigate({
-      to: '/connection/$depId',
-      params: { depId },
-      search: () => search,
-      resetScroll: false,
-    });
-  };
+  const searchRef = useRef(search);
+  searchRef.current = search;
+  const openConnection = useCallback(
+    (depId: string) => {
+      navigate({
+        to: '/connection/$depId',
+        params: { depId },
+        search: () => searchRef.current,
+        resetScroll: false,
+      });
+    },
+    [navigate]
+  );
 
   const allItins = useMemo(
     () => deduplicateItineraries(routeData?.itineraries || []),
@@ -146,7 +153,7 @@ export function PlannerPage() {
   );
 
   // Compute departure horizon from fastestPool first so toggling Fastest ON/OFF reveals hidden trains in-place
-  const todayISO = todayLocalISO();
+  const todayISO = berlinDate;
   const isToday = !search.date || search.date === todayISO;
   const activeDataDate = routeData?.date || search.date || todayISO;
   const isDataToday = activeDataDate === todayISO;
@@ -162,7 +169,7 @@ export function PlannerPage() {
         (search.to && routeData.dest_name && !matchesStationFilter(routeData.dest_name, search.to)) ||
         (search.date && routeData.date && search.date !== routeData.date))
   );
-  const nowMin = currentLocalMin();
+  const nowMin = berlinCurrentMin(nowMs);
   const parsedTime = parseHHMMSafe(search.time);
   const defaultAnchor =
     search.timeMode === 'arr'
@@ -226,7 +233,7 @@ export function PlannerPage() {
   const isPastDeadline = (it: (typeof shown)[number]) =>
     dlCutoffMin != null && !isItineraryCanceled(it) && itinEffArr(it) > dlCutoffMin;
 
-  const ordered = [...shown].sort((a, b) => {
+  const freshOrdered = [...shown].sort((a, b) => {
     if (sortMode === 'time') {
       if (dlCutoffMin != null) {
         const aLate = isPastDeadline(a) ? 1 : 0;
@@ -244,6 +251,29 @@ export function PlannerPage() {
       winScore,
     });
   });
+
+  // Under Sort: Best with scrollY > 120, freeze row order so items don't jump under the reader.
+  const freezeKey = JSON.stringify([dataKey, sortMode, fastestOnly]);
+  const freshIds = freshOrdered.map((r) => r.id);
+  let ordered = freshOrdered;
+  let rankingsPendingResort = false;
+  if (sortMode === 'best' && isScrolled && frozenOrderRef.current.key === freezeKey && frozenOrderRef.current.ids.length > 0) {
+    const frozenIds = frozenOrderRef.current.ids;
+    const frozenSet = new Set(frozenIds);
+    const freshSet = new Set(freshIds);
+    // Ignore explicit pagination (newly appended/prepended IDs) or expired IDs; only flag real rank swaps.
+    const commonFresh = freshIds.filter((id) => frozenSet.has(id));
+    const commonFrozen = frozenIds.filter((id) => freshSet.has(id));
+    rankingsPendingResort =
+      commonFresh.length !== commonFrozen.length ||
+      commonFresh.some((id, i) => commonFrozen[i] !== id);
+    const rankMap = new Map(frozenIds.map((id, i) => [id, i]));
+    ordered = [...freshOrdered].sort(
+      (a, b) => (rankMap.get(a.id) ?? 99999) - (rankMap.get(b.id) ?? 99999)
+    );
+  } else {
+    frozenOrderRef.current = { key: freezeKey, ids: freshIds };
+  }
 
   const vbW = compact ? (phoneCompact ? 344 : 520) : 680;
   const plotW = compact ? (phoneCompact ? 336 : 512) : 510;
@@ -436,7 +466,7 @@ export function PlannerPage() {
     if (busy) return;
     setPagerError(null);
     updateSearch({
-      date: todayLocalISO(),
+      date: berlinDate,
       time: undefined,
       timeMode: 'dep',
       winStart: undefined,
@@ -575,10 +605,49 @@ export function PlannerPage() {
 
       <section className={`card unified-card ${loading ? 'is-loading' : ''} ${isStaleCorridor ? 'is-stale-corridor' : ''}`} aria-busy={loading}>
         {loading && <div className="loading-bar" aria-hidden="true" />}
+        {(dayRolloverPending || hasDeferredLiveUpdate || rankingsPendingResort) && (
+          <div className="live-update-pill-bar">
+            {dayRolloverPending && (
+              <button
+                type="button"
+                className="live-update-pill"
+                disabled={busy}
+                onClick={(e) => {
+                  if (busy) return;
+                  dismissDayRollover();
+                  handleJumpToNow(e);
+                }}
+              >
+                New day started · Jump to now
+              </button>
+            )}
+            {hasDeferredLiveUpdate && (
+              <button
+                type="button"
+                className="live-update-pill"
+                onClick={() => applyDeferredLiveUpdate()}
+              >
+                Live update available · Apply
+              </button>
+            )}
+            {rankingsPendingResort && (
+              <button
+                type="button"
+                className="live-update-pill"
+                onClick={() => {
+                  frozenOrderRef.current = { key: freezeKey, ids: freshIds };
+                  setSortTick((n) => n + 1);
+                }}
+              >
+                Rankings updated · Re-sort
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="list-toolbar">
           <div className="list-summary">
-            <span id="table-count" className="list-meta-line" role="status" aria-live="polite" aria-atomic="true">
+            <span id="table-count" className="list-meta-line">
               {loading && (!ordered.length || isStaleCorridor) ? (
                 'Searching…'
               ) : loading ? (
@@ -634,7 +703,7 @@ export function PlannerPage() {
         </div>
 
         {routeData?.forecast_warming && !loading && (
-          <div className="horizon-note" role="status" aria-live="polite" data-forecast-warming="true">
+          <div className="horizon-note" role="note" data-forecast-warming="true">
             <span>{FORECAST_WARMING_BANNER}</span>
           </div>
         )}
@@ -788,344 +857,39 @@ export function PlannerPage() {
               dlCutoffMin != null &&
               afterDeadline &&
               (rowIdx === 0 || !isPastDeadline(ordered[rowIdx - 1]));
-            const cancelFlags = canceledTimeFlags(r);
             const isGlobalBest = !isCanceled && !isPast && !afterDeadline && r.id === routeData?.best_tradeoff_id;
             const isWinBest = !isCanceled && !isPast && !afterDeadline && !isGlobalBest && wActive && r.id === bestInWinId;
             const prunedInfo = hiddenBy.get(r.id);
-            const dom = isCanceled || isPast || afterDeadline || (!isGlobalBest && r.metrics.is_fsd_dominated) || Boolean(prunedInfo);
-
-            const badge = isCanceled ? null : isPast ? (
-              <span className="badge badge-neutral">Already ran</span>
-            ) : afterDeadline && dlCutoffMin != null ? (
-              <span className="badge badge-mid">After {fmtTime(dlCutoffMin)} deadline</span>
-            ) : isGlobalBest ? (
-              <span className="badge badge-brand">
-                <IconSparkle size={12} />
-                <span>Best</span>
-              </span>
-            ) : isWinBest ? (
-              <span className="badge badge-brand">Window best</span>
-            ) : !fastestOnly && prunedInfo ? (
-              <span
-                className="badge badge-neutral"
-                title={`Hidden by default: ${fmtTime(prunedInfo.witness.dep_min)} → ${fmtTime(
+            const prunedWitnessLabel = prunedInfo
+              ? `Hidden by default: ${fmtTime(prunedInfo.witness.dep_min)} → ${fmtTime(
                   prunedInfo.witness.scheduled_arr_min
                 )} (${pct(
                   prunedInfo.witness.transfers === 0 ? 1 : prunedInfo.witness.metrics.prob_no_missed_transfer
-                )} on plan)`}
-              >
-                {prunedInfo.reason === 'overtaken' ? 'Overtaken' : 'Slower'}
-              </span>
-            ) : null;
-
-            const okClr = isCanceled
-              ? 'var(--bad)'
-              : isPast
-              ? 'var(--muted)'
-              : r.transfers === 0
-              ? 'var(--good)'
-              : connectionOkColor(r);
-            const okTone = okToneClass(okClr);
-
-            const firstLeg = (r.legs || [])[0];
-            const lastLeg = (r.legs || [])[(r.legs || []).length - 1];
-            const firstLegDbDepD = firstLeg && !firstLeg.live_canceled ? legDbDepDelay(firstLeg) : null;
-            const dbDepD = !isCanceled ? firstLegDbDepD : null;
-            const dbArrD = !isCanceled && lastLeg ? legDbArrDelay(lastLeg) : null;
-            const estDepD = !isCanceled && firstLeg ? legEstDepDelay(firstLeg) : 0;
-            const estArrD = !isCanceled && lastLeg ? legEstArrDelay(lastLeg) : 0;
-            const depHasDb = dbDepD != null;
-            const arrHasDb = dbArrD != null;
-            const upstreamLeg = !isCanceled
-              ? (r.legs || []).find((lg) => lg.live_upstream_delay_min != null && lg.live_dep_delay_min == null && lg.live_delay_min == null)
-              : undefined;
-            const hasLive = !isCanceled && (depHasDb || arrHasDb || Boolean(upstreamLeg));
-            const bothHaveDb = depHasDb && arrHasDb;
-            const depAgrees = depHasDb ? Math.abs(estDepD - dbDepD) < 2 : estDepD < 2;
-            const arrAgrees = arrHasDb ? Math.abs(estArrD - dbArrD) < 2 : estArrD < 2;
-            const needEstRow = !isCanceled && !(depAgrees && arrAgrees);
-
-            const effDep = itinEffDep(r);
-            const schedDepMin = Number.isFinite(r.dep_min) ? r.dep_min : (r.scheduled_dep_min ?? effDep);
-            const schedArrMin = r.scheduled_arr_min;
-            const planDur = Math.round(itinPlanDur(r));
-            const hasExpDur = r.metrics?.expected_duration_min != null && Number.isFinite(r.metrics.expected_duration_min);
-            const expDur = hasExpDur ? Math.round(r.metrics.expected_duration_min!) : planDur;
-            const durExcess = !isCanceled && hasExpDur ? expDur - planDur : 0;
-            const showDualDur = !isCanceled && hasExpDur && Math.abs(durExcess) >= 1;
-            const durTone = durExcess >= 30 ? 'is-bad' : durExcess >= 4 ? 'is-mid' : '';
-            const depTrack = !cancelFlags.strikeDep ? firstLeg?.dep_track : null;
-            const depTrackChanged = Boolean(depTrack && legTrackChanged(firstLeg).dep);
-            const ovX = (m: number) => relX(m - effDep);
-
-            const dbDepEl =
-              dbDepD != null ? (
-                <span className={`u4b-sub is-${delayTone(dbDepD)}`}>{fmtTime(schedDepMin + dbDepD)}</span>
-              ) : Number.isFinite(schedDepMin) ? (
-                <span className="u4b-sub is-muted" title="No live DB departure telemetry (showing scheduled)">
-                  {fmtTime(schedDepMin)}
-                  <span className="sr-only"> (scheduled)</span>
-                </span>
-              ) : (
-                <span className="u4b-sub is-muted" title="No live DB departure telemetry">
-                  —
-                </span>
-              );
-            const dbArrEl =
-              dbArrD != null ? (
-                <span className={`u4b-sub is-${delayTone(dbArrD)}`}>{fmtTime(schedArrMin + dbArrD)}</span>
-              ) : Number.isFinite(schedArrMin) ? (
-                <span className="u4b-sub is-muted" title="No live DB arrival telemetry (showing scheduled)">
-                  {fmtTime(schedArrMin)}
-                  <span className="sr-only"> (scheduled)</span>
-                </span>
-              ) : (
-                <span className="u4b-sub is-muted" title="No live DB arrival telemetry">
-                  —
-                </span>
-              );
-            const depDotLabel = depHasDb ? 'Our Est agrees with DB live' : 'Our Est matches schedule';
-            const arrDotLabel = arrHasDb ? 'Our Est agrees with DB live' : 'Our Est matches schedule';
-            const summaryDotLabel = bothHaveDb
-              ? 'Our Est agrees with DB live'
-              : hasLive
-              ? 'Our Est matches available live and planned schedule'
-              : 'Our Est matches schedule';
-
+                )} on plan)`
+              : null;
             return (
-              <div key={r.id} className="u-item">
-                {showDeadlineDivider && dlCutoffMin != null && (
-                  <div className="deadline-divider" role="separator">
-                    After {fmtTime(dlCutoffMin)} deadline
-                  </div>
-                )}
-                <button
-                  type="button"
-                  disabled={loading}
-                  aria-disabled={loading}
-                  className={`u-rowbtn ${dom ? 'row-dominated' : ''} ${isCanceled ? 'row-canceled' : ''} ${isGlobalBest || isWinBest ? 'u-row-best' : ''}`}
-                  data-dep-id={r.id}
-                  onClick={() => {
-                    if (!loading) openConnection(r.id);
-                  }}
-                >
-                  <div className="u4b-head">
-                    {isCanceled ? (
-                      cancelFlags.strikeDep ? (
-                        <span className="u4b-sched u-times-canceled">
-                          {fmtTime(schedDepMin)} – {fmtTime(schedArrMin)}
-                        </span>
-                      ) : (
-                        <span className="u4b-sched">
-                          {fmtTime(schedDepMin)}
-                          {firstLegDbDepD != null && firstLegDbDepD !== 0 && (
-                            <>
-                              {' '}
-                              <span className={`u4b-sub is-${delayTone(firstLegDbDepD)}`}>
-                                ({fmtTime(schedDepMin + firstLegDbDepD)})
-                              </span>
-                            </>
-                          )}
-                          {' – '}
-                          <span className="u-times-canceled">{fmtTime(schedArrMin)}</span>
-                        </span>
-                      )
-                    ) : needEstRow ? (
-                      <div className="u4b-time-grid with-prefix">
-                        <span className="u4b-prefix">
-                          <span className="sr-only">Plan</span>
-                        </span>
-                        <span className="u4b-sched">{fmtTime(schedDepMin)}</span>
-                        <span className="u4b-dash">–</span>
-                        <span className="u4b-sched">{fmtTime(schedArrMin)}</span>
-
-                        {hasLive && (
-                          <>
-                            <span className="u4b-prefix">DB</span>
-                            {dbDepEl}
-                            <span className="u4b-sub is-dash">–</span>
-                            {dbArrEl}
-                          </>
-                        )}
-
-                        <span className="u4b-prefix is-est">Est</span>
-                        {depAgrees ? (
-                          <span className="u4b-sub is-est is-muted" title={depDotLabel}>
-                            {fmtTime(schedDepMin + (dbDepD ?? 0))}
-                          </span>
-                        ) : (
-                          <span className={`u4b-sub is-est is-${delayTone(estDepD)}`}>
-                            ~{fmtTime(schedDepMin + estDepD)}
-                          </span>
-                        )}
-                        <span className="u4b-sub is-dash">–</span>
-                        {arrAgrees ? (
-                          <span className="u4b-sub is-est is-muted" title={arrDotLabel}>
-                            {fmtTime(schedArrMin + (dbArrD ?? 0))}
-                          </span>
-                        ) : (
-                          <span className={`u4b-sub is-est is-${delayTone(estArrD)}`}>
-                            ~{fmtTime(schedArrMin + estArrD)}
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <div className={`u4b-time-grid${hasLive && !bothHaveDb ? ' with-prefix' : ''}`}>
-                        {hasLive && !bothHaveDb && (
-                          <span className="u4b-prefix">
-                            <span className="sr-only">Plan</span>
-                          </span>
-                        )}
-                        <span className="u4b-sched">
-                          {fmtTime(schedDepMin)}
-                          <span className="sr-only"> {summaryDotLabel}</span>
-                        </span>
-                        <span className="u4b-dash">–</span>
-                        <span className="u4b-sched">{fmtTime(schedArrMin)}</span>
-
-                        {hasLive && (
-                          <>
-                            {!bothHaveDb ? (
-                              <>
-                                <span className="u4b-prefix">DB</span>
-                                {dbDepEl}
-                              </>
-                            ) : (
-                              <span style={{ display: 'inline' }}>
-                                <span className="sr-only">DB live </span>
-                                {dbDepEl}
-                              </span>
-                            )}
-                            <span className="u4b-sub is-dash">–</span>
-                            {dbArrEl}
-                          </>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="u4b-right-stack">
-                      <div className="u4b-right-top">
-                        {isCanceled ? (
-                          <>
-                            <strong className="u4b-dur-est is-muted">{fmtDur(planDur)}</strong>
-                            <span
-                              className="u-ok-pill tone-bad"
-                              title={canceledReasonCopy(r, simOverrides).title}
-                            >
-                              Canceled
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <strong className={`u4b-dur-est ${durTone}`}>
-                              {showDualDur ? `${fmtDur(expDur)} est` : fmtDur(planDur)}
-                            </strong>
-                            <span
-                              className={`u-ok-pill ${okTone}`}
-                              title={
-                                r.transfers === 0
-                                  ? 'Direct train'
-                                  : r.metrics?.prob_no_missed_transfer != null
-                                  ? `${pct(r.metrics.prob_no_missed_transfer)} on plan`
-                                  : forecastLabel(r).long
-                              }
-                            >
-                              {r.transfers === 0
-                                ? 'Direct'
-                                : r.metrics?.prob_no_missed_transfer != null
-                                ? pct(r.metrics.prob_no_missed_transfer)
-                                : `${r.transfers} chg`}
-                              <span className="sr-only">
-                                {r.transfers === 0
-                                  ? ' train'
-                                  : r.metrics?.prob_no_missed_transfer != null
-                                  ? ' on plan'
-                                  : ' transfers'}
-                              </span>
-                            </span>
-                          </>
-                        )}
-                      </div>
-                      {showDualDur && (
-                        <span className="u4b-dur-plan">
-                          {fmtDur(planDur)} {r.has_delayed_earlier_catch ? 'live plan' : 'plan'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <OverviewTimeline
-                    it={r}
-                    xFn={ovX}
-                    showDelayShadows={search.shadows ?? false}
-                    vbW={vbW}
-                    endCap={endCap}
-                    compact={compact}
-                  />
-
-                  <div className="u-trs">
-                    {isCanceled ? (
-                      <span className="u-cancel-reason">
-                        {canceledReasonCopy(r, simOverrides).label}
-                      </span>
-                    ) : (
-                      <>
-                        {badge}
-                        {r.has_delayed_earlier_catch && (
-                          <span
-                            className="badge badge-mid"
-                            title="Catches an earlier-scheduled train currently running late"
-                          >
-                            Late catch
-                          </span>
-                        )}
-                        {depTrack && (
-                          <span
-                            className={`u4b-track${depTrackChanged ? ' is-changed' : ''}`}
-                            title={depTrackChanged ? 'Platform changed' : undefined}
-                            aria-label={depTrackChanged ? `Platform changed to track ${depTrack}` : undefined}
-                          >
-                            Gl. {depTrack}
-                            {depTrackChanged && <span aria-hidden="true"> ⇄</span>}
-                          </span>
-                        )}
-                        {!depHasDb && !arrHasDb && upstreamLeg && upstreamLeg.live_upstream_delay_min != null && (
-                          <span
-                            className={`u4b-track is-${delayTone(Math.round(upstreamLeg.live_upstream_delay_min))}`}
-                            title={`Last live DB report at ${upstreamLeg.live_upstream_station || 'upstream stop'}`}
-                          >
-                            {formatTrainLabel(upstreamLeg.route_short, upstreamLeg.train_cat)}{' '}
-                            {Math.round(upstreamLeg.live_upstream_delay_min) === 0
-                              ? 'on time'
-                              : `${Math.round(upstreamLeg.live_upstream_delay_min) > 0 ? '+' : ''}${Math.round(upstreamLeg.live_upstream_delay_min)}m`}{' '}
-                            live
-                          </span>
-                        )}
-                        {r.transfers === 0 ? (
-                          <span>Direct · no changes</span>
-                        ) : (
-                          (r.transfer_nodes || []).map((tn, idx) => {
-                            const risk = transferRiskAssessment(r, tn, idx);
-                            const color =
-                              risk.level === 'bad' ? 'var(--bad)' : risk.level === 'mid' ? 'var(--mid)' : undefined;
-                            const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
-                            return (
-                              <span
-                                key={tn.station_id + idx}
-                                style={color ? { color, fontWeight: 600 } : undefined}
-                              >
-                                {shortHubName(tn.station_name)}{' '}
-                                {tn.is_delayed_earlier_catch ? `~${buf}m*` : `${buf}m`}
-                                {tn.catch_prob != null ? ` (${pct(tn.catch_prob)})` : ''}
-                              </span>
-                            );
-                          })
-                        )}
-                      </>
-                    )}
-                  </div>
-                </button>
-              </div>
+              <ItineraryRow
+                key={r.id}
+                r={r}
+                loading={loading}
+                isPast={isPast}
+                afterDeadline={afterDeadline}
+                showDeadlineDivider={showDeadlineDivider}
+                dlCutoffMin={dlCutoffMin}
+                isGlobalBest={isGlobalBest}
+                isWinBest={isWinBest}
+                prunedReason={prunedInfo ? prunedInfo.reason : null}
+                prunedWitnessLabel={prunedWitnessLabel}
+                fastestOnly={fastestOnly}
+                showDelayShadows={search.shadows ?? false}
+                vbW={vbW}
+                plotW={plotW}
+                endCap={endCap}
+                maxRelSpan={maxRelSpan}
+                compact={compact}
+                simOverrides={simOverrides}
+                onOpen={openConnection}
+              />
             );
           })}
         </div>

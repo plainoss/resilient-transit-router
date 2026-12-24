@@ -1,64 +1,125 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { IconClose, IconExpandMore, IconSearch } from '../components/Icons';
-import type { BottleneckRow } from '../types';
+import { useLiveSync } from '../context/LiveSyncContext';
+import type { BottleneckRow, BottlenecksResponse } from '../types';
 import { matchesStationFilter } from '../utils';
 
 type HotspotSortKey = 'avg_added_delay' | 'avg_delay' | 'p_gt15' | 'cancel_rate';
 
-const BOTTLENECK_THRESHOLDS = [2000, 200, 50, 10, 1] as const;
-
 export function HotspotsPage() {
+  const { subscribeWorld } = useLiveSync();
   const [rows, setRows] = useState<BottleneckRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [isRevalidating, setIsRevalidating] = useState(false);
+  const [hasDeferredUpdate, setHasDeferredUpdate] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<HotspotSortKey>('avg_added_delay');
   const [minEventsUsed, setMinEventsUsed] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const etagRef = useRef<string | null>(null);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const rowsLenRef = useRef(rows.length);
+  rowsLenRef.current = rows.length;
+  const dirtyWhileHiddenRef = useRef(false);
 
-  const fetchRows = () => {
+  const fetchRows = useCallback((silent = false) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    setLoading(true);
-    setErr(null);
-    setMinEventsUsed(null);
-    (async () => {
-      for (const minEvents of BOTTLENECK_THRESHOLDS) {
-        const r = await fetch(`/api/bottlenecks?limit=50&min_events=${minEvents}`, {
-          signal: controller.signal,
-        });
-        if (!r.ok) throw new Error('load_failed');
-        const d: BottleneckRow[] = await r.json();
-        if (Array.isArray(d) && d.length > 0) {
-          return { rows: d, minEvents };
+    if (!silent) {
+      setLoading(true);
+      setErr(null);
+    } else {
+      setIsRevalidating(true);
+    }
+    const headers: HeadersInit = {};
+    if (silent && etagRef.current) {
+      headers['If-None-Match'] = etagRef.current;
+    }
+    fetch('/api/bottlenecks?limit=50&auto_threshold=true', {
+      signal: controller.signal,
+      headers,
+    })
+      .then(async (r) => {
+        if (r.status === 304) {
+          setHasDeferredUpdate(false);
+          return null;
         }
-      }
-      return { rows: [] as BottleneckRow[], minEvents: null as number | null };
-    })()
-      .then(({ rows: nextRows, minEvents }) => {
-        if (controller.signal.aborted) return;
-        setRows(nextRows);
-        setMinEventsUsed(minEvents);
+        if (!r.ok) throw new Error('load_failed');
+        const nextEtag = r.headers.get('ETag');
+        if (nextEtag) etagRef.current = nextEtag;
+        return (await r.json()) as BottlenecksResponse | BottleneckRow[];
+      })
+      .then((payload) => {
+        if (controller.signal.aborted || payload == null) return;
+        if (Array.isArray(payload)) {
+          setRows(payload);
+          setMinEventsUsed(null);
+        } else {
+          setRows(Array.isArray(payload.rows) ? payload.rows : []);
+          setMinEventsUsed(payload.min_events_used ?? null);
+        }
+        setErr(null);
+        setHasDeferredUpdate(false);
       })
       .catch((e: unknown) => {
         if (controller.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return;
-        setErr("Couldn't load delay hotspots.");
+        if (!silent || rowsLenRef.current === 0) {
+          setErr("Couldn't load delay hotspots.");
+        }
       })
       .finally(() => {
         if (abortRef.current === controller) {
           setLoading(false);
+          setIsRevalidating(false);
         }
       });
-  };
+  }, []);
 
   useEffect(() => {
-    fetchRows();
+    fetchRows(false);
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
     };
-  }, []);
+  }, [fetchRows]);
+
+  useEffect(() => {
+    const handleUpdate = () => {
+      const isReadingOrFiltering =
+        queryRef.current.trim().length > 0 || (typeof window !== 'undefined' && window.scrollY > 120);
+      if (isReadingOrFiltering) {
+        setHasDeferredUpdate(true);
+        return;
+      }
+      fetchRows(true);
+    };
+    const unsub = subscribeWorld((meta) => {
+      if (meta.bootChanged) {
+        etagRef.current = null;
+      }
+      if (!meta.bootChanged && !meta.ttChanged && !meta.overlayChanged) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
+      dirtyWhileHiddenRef.current = false;
+      handleUpdate();
+    });
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && dirtyWhileHiddenRef.current) {
+        dirtyWhileHiddenRef.current = false;
+        handleUpdate();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      unsub();
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [subscribeWorld, fetchRows]);
 
   const filtered = useMemo(() => {
     const list = query.trim() ? rows.filter((r) => matchesStationFilter(r.name, query)) : rows;
@@ -68,14 +129,26 @@ export function HotspotsPage() {
   const maxAdded = Math.max(0.4, ...rows.map((r) => r.avg_added_delay));
 
   return (
-    <section className="card hotspots-card">
+    <section className="card hotspots-card" style={{ position: 'relative' }}>
+      {isRevalidating && <div className="revalidate-hairline" aria-hidden="true" />}
+      {hasDeferredUpdate && (
+        <div className="live-update-pill-bar">
+          <button
+            type="button"
+            className="live-update-pill"
+            onClick={() => fetchRows(true)}
+          >
+            Live rankings updated · Refresh
+          </button>
+        </div>
+      )}
       <div className="hotspots-head">
         <div>
           <h2>German rail delay hotspots</h2>
           <p className="muted">
-            {minEventsUsed != null && minEventsUsed < 2000
+            {minEventsUsed != null
               ? `Stations ranked by incremental delay added per train (n ≥ ${minEventsUsed.toLocaleString()} events, live rolling window).`
-              : 'Stations ranked by incremental delay added per train (n ≥ 2,000 events, DB IRIS archive).'}
+              : 'Stations ranked by incremental delay added per train (live rolling window).'}
           </p>
         </div>
 
@@ -119,15 +192,11 @@ export function HotspotsPage() {
         </div>
       </div>
 
-      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {!loading && !err ? `${filtered.length} ${filtered.length === 1 ? 'station' : 'stations'} shown.` : ''}
-      </div>
-
       <div className="live-region-alert" role="alert" aria-live="assertive">
         {!loading && err && (
           <div className="empty-state">
             <p className="muted">{err}</p>
-            <button type="button" className="btn btn-tonal btn-sm" onClick={fetchRows}>
+            <button type="button" className="btn btn-tonal btn-sm" onClick={() => fetchRows(false)}>
               Try again
             </button>
           </div>

@@ -4,18 +4,20 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{any, get, post};
+use axum::{Extension, Router};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::admin;
 use crate::api;
+use crate::events::{self, ShutdownSignal};
 use crate::state::AppState;
 
 /// Max accepted request body (`POST /api/route`).
@@ -42,6 +44,15 @@ async fn security_headers(req: Request, next: Next) -> Response {
 
 /// Public router: `/livez`, `/readyz`, `/api/*`, optional SPA. Never serves `/admin/*`.
 pub fn public_router(state: Arc<AppState>) -> Router {
+    public_router_with_shutdown(state, ShutdownSignal::never().rx)
+}
+
+/// Public router wired with a shutdown signal so open SSE streams (`GET /api/events`)
+/// terminate immediately on `SIGTERM` instead of hanging graceful shutdown.
+pub fn public_router_with_shutdown(
+    state: Arc<AppState>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Router {
     let spa_dir = state
         .config
         .web_dist
@@ -51,6 +62,7 @@ pub fn public_router(state: Arc<AppState>) -> Router {
         .route("/livez", get(api::livez))
         .route("/readyz", get(api::readyz))
         .route("/api/health", get(api::health))
+        .route("/api/events", get(events::events))
         .route("/api/stations", get(api::stations))
         .route("/api/route", get(api::route_get).post(api::route_post))
         .route("/api/rt/refresh", post(api::rt_refresh))
@@ -58,6 +70,7 @@ pub fn public_router(state: Arc<AppState>) -> Router {
         .route("/api/bottlenecks", get(api::bottlenecks))
         .route("/api", any(api::api_not_found))
         .route("/api/*rest", any(api::api_not_found))
+        .layer(Extension(ShutdownSignal::new(shutdown_rx)))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
     let router = match spa_dir {
@@ -165,9 +178,9 @@ pub async fn spawn_servers(
         .map(TcpListener::local_addr)
         .transpose()?;
 
-    let (tx, rx) = tokio::sync::watch::channel(false);
+    let (tx, rx) = watch::channel(false);
     let mut joins = Vec::new();
-    let public_app = public_router(Arc::clone(&state));
+    let public_app = public_router_with_shutdown(Arc::clone(&state), rx.clone());
     let rx_public = rx.clone();
     joins.push(tokio::spawn(async move {
         if let Err(err) = axum::serve(public_listener, public_app)

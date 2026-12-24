@@ -53,6 +53,52 @@ export interface PlannerSearch {
   sim?: string;
 }
 
+export interface Generations {
+  timetable: number;
+  overlay: number;
+  forecast: number;
+}
+
+export interface LiveSourceFreshness {
+  fresh: boolean;
+  ts: number;
+  matched_trips?: number;
+  degraded?: boolean;
+  circuit_open?: boolean;
+}
+
+export interface LiveSourcesMap {
+  gtfs_rt?: LiveSourceFreshness;
+  openboards?: LiveSourceFreshness;
+  siri?: LiveSourceFreshness;
+}
+
+export interface WorldEventSnapshot {
+  boot_id: string;
+  tt_gen: number;
+  overlay_gen: number;
+  forecast_gen: number;
+  calib_wal_offset: number;
+  health_rev: number;
+  server_ts: number;
+  berlin_date: string;
+  feed_ts: number;
+  rt_changed_ts: number;
+  matched_trips: number;
+  delayed_trips: number;
+  canceled_trips: number;
+  source: string;
+  ready: boolean;
+  degraded: boolean;
+  degraded_reason: string;
+  degraded_flags: string[];
+  forecast_warming: boolean;
+  sources: LiveSourcesMap;
+  refresh_in_flight: boolean;
+  last_refresh_seq: number;
+  last_refresh_outcome: string;
+}
+
 export interface LiveOverlay {
   date_str?: string;
   feed_timestamp: number;
@@ -62,18 +108,45 @@ export interface LiveOverlay {
   canceled_trips: number;
   last_refresh_source: string;
   simulated_trip_ids: string[];
-  openboards_overlay_ts?: number;
-  openboards_matched_stops?: number;
-  openboards_source?: string;
+}
+
+export interface RtRefreshResponse {
+  status: string;
+  triggered: boolean;
+  already_pending?: boolean;
+  refresh_seq?: number;
+  generations?: Generations;
+  feed_timestamp: number;
+  total_entities: number;
+  matched_trips: number;
+  delayed_trips: number;
+  canceled_trips: number;
+  last_refresh_source: string;
+  simulated_trip_ids: string[];
 }
 
 export interface HealthResponse {
   status: string;
+  boot_id?: string;
   default_date: string;
+  berlin_date?: string;
   stations: number;
   trips: number;
   connections: number;
   model_events: number;
+  ready?: boolean;
+  degraded?: boolean;
+  degraded_reason?: string;
+  degraded_flags?: string[];
+  forecast_warming?: boolean;
+  generations?: Generations;
+  calib_wal_offset?: number;
+  health_rev?: number;
+  rt_changed_ts?: number;
+  sources?: LiveSourcesMap;
+  refresh_in_flight?: boolean;
+  last_refresh_seq?: number;
+  last_refresh_outcome?: string;
   live: LiveOverlay;
 }
 
@@ -327,6 +400,7 @@ export interface RouteApiResponse {
   truncated?: boolean;
   total_candidates?: number;
   forecast_warming?: boolean;
+  generations?: Generations;
   live: LiveOverlay;
 }
 
@@ -352,13 +426,25 @@ export interface TripStopInfo {
 
 export interface TripTrajectoryResponse {
   trip_id: string;
+  journey_uid?: string | null;
+  service_date?: string;
   route_short: string;
   train_cat: string;
   origin_name: string;
   terminus_name: string;
   total_stops: number;
   live_canceled: boolean;
+  generations?: Generations;
+  trip_data_hash?: string;
+  live_updated_ts?: number;
   stops: TripStopInfo[];
+}
+
+export interface BottlenecksResponse {
+  generations?: Generations;
+  feed_ts?: number;
+  min_events_used?: number | null;
+  rows: BottleneckRow[];
 }
 
 export interface BottleneckRow {

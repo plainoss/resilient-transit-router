@@ -8,14 +8,14 @@ use rtr_core::{Clock, DegradedReason, EpochSec};
 use rtr_routing::{RoutingConfig, RoutingPool};
 use serde::Serialize;
 use std::path::PathBuf;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use crate::audit::{AuditBus, AuditEvent};
 use crate::config::ServeConfig;
 use crate::error::ServeError;
 use crate::refresh::RefreshTrigger;
 use crate::shadow::ShadowForecastSlots;
-use crate::world::World;
+use crate::world::{LiveSourceFreshness, LiveSourcesSnapshot, World, WorldEventSnapshot};
 
 /// Where `/admin/reload` re-reads the static GTFS pair from.
 #[derive(Debug, Clone)]
@@ -72,6 +72,7 @@ pub struct AppState {
     pub pool: Arc<RoutingPool>,
     pub routing_config: Arc<RoutingConfig>,
     pub route_gate: Arc<Semaphore>,
+    pub sse_gate: Arc<Semaphore>,
     pub audit: AuditBus,
     pub shadow: Arc<ShadowForecastSlots>,
     pub refresh: RefreshTrigger,
@@ -79,6 +80,7 @@ pub struct AppState {
     pub reload_source: Option<ReloadSource>,
     pub counters: RouteCounters,
     pub started_at: EpochSec,
+    world_events_tx: watch::Sender<WorldEventSnapshot>,
     model_reloader: RwLock<Option<Arc<dyn ModelReloader>>>,
     world_observer: RwLock<Option<Arc<dyn WorldUpdateObserver>>>,
     last_readiness: AtomicU8,
@@ -113,10 +115,40 @@ impl AppState {
         let shadow = Arc::new(ShadowForecastSlots::new(world.forecast_slot()));
         let routing_config = Arc::new(config.routing.clone());
         let gate = Semaphore::new(config.max_concurrent_routes.max(1));
-        Ok(Arc::new(Self {
+        let sse_gate = Semaphore::new(config.max_sse_clients.max(1));
+        let initial_event = WorldEventSnapshot {
+            boot_id: world.boot_id().to_string(),
+            tt_gen: world.current_tt_generation(),
+            overlay_gen: world.current_overlay_generation(),
+            forecast_gen: world.current_forecast_generation(),
+            calib_wal_offset: world.calib_wal_offset(),
+            health_rev: world.health_rev(),
+            server_ts: started_at.get(),
+            berlin_date: crate::reload::berlin_date(started_at)
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_default(),
+            feed_ts: 0,
+            rt_changed_ts: world.rt_changed_ts(),
+            matched_trips: 0,
+            delayed_trips: 0,
+            canceled_trips: 0,
+            source: "none".to_string(),
+            ready: false,
+            degraded: true,
+            degraded_reason: "missing_feed".to_string(),
+            degraded_flags: vec!["missing_feed".to_string()],
+            forecast_warming: !world.far_tier_ready(),
+            sources: LiveSourcesSnapshot::default(),
+            refresh_in_flight: false,
+            last_refresh_seq: 0,
+            last_refresh_outcome: "idle".to_string(),
+        };
+        let (world_events_tx, _) = watch::channel(initial_event);
+        let state = Arc::new(Self {
             world,
             routing_config,
             route_gate: Arc::new(gate),
+            sse_gate: Arc::new(sse_gate),
             pool: Arc::new(pool),
             audit,
             shadow,
@@ -125,12 +157,134 @@ impl AppState {
             reload_source,
             counters: RouteCounters::default(),
             started_at,
+            world_events_tx,
             model_reloader: RwLock::new(None),
             world_observer: RwLock::new(None),
             last_readiness: AtomicU8::new(u8::MAX),
             clock,
             config,
-        }))
+        });
+        let weak = Arc::downgrade(&state);
+        state.world.set_event_hook(Arc::new(move || {
+            if let Some(st) = weak.upgrade() {
+                st.emit_world_event();
+            }
+        }));
+        Ok(state)
+    }
+
+    /// Builds a license-clean aggregate snapshot of all RT lanes for SSE / `/api/health`.
+    pub fn build_sources_snapshot(&self, now: EpochSec) -> LiveSourcesSnapshot {
+        let rt_src = self.world.rt_sources_snapshot();
+        let threshold = self.config.rt_freeze_threshold_sec.max(1);
+        let health_snap = self.world.health().snapshot(now);
+        let gtfs_feed = health_snap
+            .feeds
+            .iter()
+            .find(|f| f.feed_id.as_str() == self.config.rt_feed_id);
+        let gtfs_rt = gtfs_feed.map(|f| {
+            let ts = f.last_entity_change_ts.get();
+            LiveSourceFreshness {
+                fresh: ts > 0 && now.get().saturating_sub(ts) <= threshold,
+                ts,
+                matched_trips: self
+                    .world
+                    .overlay()
+                    .feed_meta
+                    .iter()
+                    .filter(|m| m.feed_id.as_str() == self.config.rt_feed_id)
+                    .map(|m| m.matched_trips)
+                    .sum(),
+                degraded: false,
+                circuit_open: false,
+            }
+        });
+        let openboards =
+            if self.config.rt_openboards_enabled || rt_src.openboards_last_success_ts > 0 {
+                let ts = rt_src.openboards_last_success_ts;
+                Some(LiveSourceFreshness {
+                    fresh: !rt_src.openboards_circuit_open
+                        && ts > 0
+                        && now.get().saturating_sub(ts) <= threshold,
+                    ts,
+                    matched_trips: rt_src.openboards_matched_trips,
+                    degraded: rt_src.openboards_circuit_open,
+                    circuit_open: rt_src.openboards_circuit_open,
+                })
+            } else {
+                None
+            };
+        let siri = if self.config.rt_siri_url.is_some() || rt_src.siri_last_success_ts > 0 {
+            let ts = rt_src.siri_last_success_ts;
+            Some(LiveSourceFreshness {
+                fresh: !rt_src.siri_degraded && ts > 0 && now.get().saturating_sub(ts) <= threshold,
+                ts,
+                matched_trips: rt_src.siri_matched_trips,
+                degraded: rt_src.siri_degraded,
+                circuit_open: false,
+            })
+        } else {
+            None
+        };
+        LiveSourcesSnapshot {
+            gtfs_rt,
+            openboards,
+            siri,
+        }
+    }
+
+    pub fn build_world_event_snapshot(&self) -> WorldEventSnapshot {
+        let now = self.now();
+        let a = crate::readiness::assess(self, now);
+        let source =
+            crate::api::live_refresh_source_label(&a.rt.active_sources, a.rt.matched_trips)
+                .to_string();
+        let lifecycle = self.refresh.lifecycle();
+        let berlin_date = crate::reload::berlin_date(now)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        WorldEventSnapshot {
+            boot_id: self.world.boot_id().to_string(),
+            tt_gen: a.generations.timetable,
+            overlay_gen: a.generations.overlay,
+            forecast_gen: a.generations.forecast,
+            calib_wal_offset: self.world.calib_wal_offset(),
+            health_rev: self.world.health_rev(),
+            server_ts: now.get(),
+            berlin_date,
+            feed_ts: a.rt.snapshot_ts.map_or(0, EpochSec::get),
+            rt_changed_ts: self.world.rt_changed_ts(),
+            matched_trips: a.rt.matched_trips,
+            delayed_trips: a.health.active_delayed_trips,
+            canceled_trips: self.world.overlay_cancelled_trips(),
+            source,
+            ready: a.ready,
+            degraded: a.degraded,
+            degraded_reason: a.degraded_reason_str().to_string(),
+            degraded_flags: a.degraded_flags.into_iter().map(str::to_string).collect(),
+            forecast_warming: !self.world.far_tier_ready(),
+            sources: self.build_sources_snapshot(now),
+            refresh_in_flight: lifecycle.in_flight,
+            last_refresh_seq: lifecycle.last_refresh_seq,
+            last_refresh_outcome: lifecycle.last_refresh_outcome.to_string(),
+        }
+    }
+
+    /// Recomputes and broadcasts the latest `WorldEventSnapshot` if any semantic field changed.
+    pub fn emit_world_event(&self) {
+        let next = self.build_world_event_snapshot();
+        self.world_events_tx.send_if_modified(|cur| {
+            if cur.semantically_equal(&next) {
+                false
+            } else {
+                *cur = next;
+                true
+            }
+        });
+    }
+
+    pub fn subscribe_world_events(&self) -> watch::Receiver<WorldEventSnapshot> {
+        self.world_events_tx.subscribe()
     }
 
     pub fn now(&self) -> EpochSec {
@@ -179,7 +333,7 @@ impl AppState {
         }
     }
 
-    /// Emits a `ReadinessChanged` audit event when readiness flips.
+    /// Emits a `ReadinessChanged` audit event and SSE update when readiness flips.
     pub(crate) fn note_readiness(&self, ready: bool, reason: DegradedReason) {
         let code = (u8::from(ready) << 7) | (reason_code(reason) & 0x7f);
         let prev = self.last_readiness.swap(code, Ordering::Relaxed);
@@ -188,6 +342,7 @@ impl AppState {
                 ready,
                 degraded_reason: reason,
             });
+            self.world.bump_health_rev();
         }
     }
 }
