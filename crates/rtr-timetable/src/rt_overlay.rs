@@ -75,6 +75,36 @@ pub fn suppress_bogus_interior_dips(
     if n < 2 || sched_stops.len() < n {
         return 0;
     }
+    // Zero-allocation fast path: skip allocating snapshots/neighbor tables
+    // for on-time / small-delay trips with a clean terminus.
+    let last_needs = stop_events
+        .get(n - 1)
+        .zip(sched_stops.get(n - 1))
+        .is_some_and(|(ev, sc)| {
+            !ev.is_unavailable()
+                && ev.state != RealtimeState::NoData
+                && sc.dep.get() <= sc.arr.get()
+                && matches!(
+                    (ev.arr_delay_sec, ev.dep_delay_sec),
+                    (Some(a), Some(d))
+                        if (i64::from(d) - i64::from(a)).abs()
+                            >= i64::from(INTERIOR_DIP_HALF_MIN_DROP_SEC)
+                )
+        });
+    let interior_may_need = n >= 3
+        && stop_events.iter().any(|ev| {
+            !ev.is_unavailable()
+                && ev.state != RealtimeState::NoData
+                && (ev
+                    .arr_delay_sec
+                    .is_some_and(|d| d >= INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC)
+                    || ev
+                        .dep_delay_sec
+                        .is_some_and(|d| d >= INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC))
+        });
+    if !last_needs && !interior_may_need {
+        return 0;
+    }
     // Read neighbors from an immutable snapshot so repairing stop `i` cannot
     // cascade into stop `i + 1`.
     let snap = stop_events.to_vec();
@@ -1366,7 +1396,14 @@ pub fn merge_rt_overlays(
                 stop_provenance.insert(tidx, provs);
             }
         } else {
-            trips.insert(tidx, base_rt.clone());
+            let mut cloned = base_rt.clone();
+            if !cloned.stop_events.is_empty() && !cloned.state.is_unavailable() {
+                let sched_stops = tt.stop_times_of_trip(tidx);
+                if suppress_bogus_interior_dips(&mut cloned.stop_events, sched_stops) > 0 {
+                    cloned.state = derive_trip_state(&cloned.stop_events, &cloned.track_overrides);
+                }
+            }
+            trips.insert(tidx, cloned);
             if let Some(provs) = base.stop_provenance.get(&tidx) {
                 stop_provenance.insert(tidx, provs.clone());
             }
@@ -1375,7 +1412,14 @@ pub fn merge_rt_overlays(
 
     for (&tidx, primary_rt) in &primary.trips {
         if !base.trips.contains_key(&tidx) {
-            trips.insert(tidx, primary_rt.clone());
+            let mut cloned = primary_rt.clone();
+            if !cloned.stop_events.is_empty() && !cloned.state.is_unavailable() {
+                let sched_stops = tt.stop_times_of_trip(tidx);
+                if suppress_bogus_interior_dips(&mut cloned.stop_events, sched_stops) > 0 {
+                    cloned.state = derive_trip_state(&cloned.stop_events, &cloned.track_overrides);
+                }
+            }
+            trips.insert(tidx, cloned);
             if let Some(provs) = primary.stop_provenance.get(&tidx) {
                 stop_provenance.insert(tidx, provs.clone());
             }
@@ -2888,5 +2932,134 @@ mod tests {
         ];
         assert_eq!(suppress_bogus_interior_dips(&mut ev_skip, &sched(4, 0)), 0);
         assert_eq!(ev_skip[2].arr_delay_sec, Some(0));
+    }
+
+    #[test]
+    fn merge_rt_overlays_repairs_base_only_mex12_terminus_early_mismatch() {
+        use crate::builder::{RawLine, RawStop, RawTrip, TimetableBuilder};
+        use crate::model::{LocationKind, TransferPolicy};
+        use rtr_core::{ClusterEpoch, LevelTag, OpenLicense, RouteId, TzId};
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("gtfs_de").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "sha_mex".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mut stops = Vec::new();
+        for i in 0..4u32 {
+            stops.push(
+                b.add_stop(RawStop {
+                    feed,
+                    id: StopId::new(format!("MX{i}")).unwrap(),
+                    name: format!("Stop {i}"),
+                    lat: 49.0 + f64::from(i) * 0.05,
+                    lon: 9.2,
+                    kind: LocationKind::Platform,
+                    parent_id: None,
+                    tz: tz.clone(),
+                    level: LevelTag::Surface,
+                    platform_code: None,
+                    global_ref: None,
+                })
+                .unwrap(),
+            );
+        }
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("MEX12").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "MEX12".to_string(),
+                long_name: String::new(),
+                route_type: 109,
+                service_class: "MEX".to_string(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let base_ts = 1_798_082_520i64;
+        let stop_times = stops
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let t = base_ts + (i as i64) * 600;
+                let dwell = if i == 3 { 0 } else { 60 };
+                (
+                    s,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(t),
+                        dep: SchedEpoch::from_utc(t + dwell),
+                        seq: i as u32,
+                        pickup: i != 3,
+                        drop_off: i != 0,
+                    },
+                )
+            })
+            .collect();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("13lmk").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "MEX12".to_string(),
+            headsign: "Heilbronn Hbf".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times,
+        });
+        let tt = b.build().unwrap();
+        let tidx = TripIdx(0);
+
+        // Base-only trip (simulating world.rs retain_and_backfill_rt re-combining
+        // arr=0.0 and dep=-15.0 across polls) with empty primary overlay.
+        let mut base = RtOverlay::empty();
+        base.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Early(-900),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(0), Some(0)),
+                    StopEventRt::from_delays(Some(-780), Some(-720)),
+                    StopEventRt::from_delays(Some(-780), Some(-780)),
+                    StopEventRt::from_delays(Some(0), Some(-900)),
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let empty_primary = RtOverlay::empty();
+        let merged = merge_rt_overlays(&tt, &base, &empty_primary, 2);
+        assert_eq!(merged.arr_delay_sec(tidx, 3), Some(0));
+        assert_eq!(merged.dep_delay_sec(tidx, 3), None);
+        assert_eq!(merged.stop_event(tidx, 3).state, RealtimeState::Scheduled);
+        // Real early interior stops (-12m / -13m) preserved untouched.
+        assert_eq!(merged.arr_delay_sec(tidx, 2), Some(-780));
+
+        // Moderate terminus early difference (-10m vs 0m, < 15m) stays untouched.
+        let mut base_mod = RtOverlay::empty();
+        base_mod.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Early(-600),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(0), Some(0)),
+                    StopEventRt::from_delays(Some(-60), Some(-60)),
+                    StopEventRt::from_delays(Some(-120), Some(-120)),
+                    StopEventRt::from_delays(Some(0), Some(-600)),
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let merged_mod = merge_rt_overlays(&tt, &base_mod, &empty_primary, 3);
+        assert_eq!(merged_mod.dep_delay_sec(tidx, 3), Some(-600));
     }
 }
