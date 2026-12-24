@@ -396,6 +396,8 @@ export interface ResilientItinerary {
 }
 
 export interface RouteApiResponse {
+  origin?: string;
+  destination?: string;
   origin_name: string;
   dest_name: string;
   date: string;

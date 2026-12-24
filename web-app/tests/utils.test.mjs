@@ -17,7 +17,9 @@ import {
   customWalkInfeasibleSummary,
   deadlineBannerState,
   detailVerdict,
+  displayEndpointName,
   displayLegEstArrDelay,
+  isRawStationId,
   effectiveLegBoardingSuggestion,
   extractApiErrorMessage,
   fastestFilterLabel,
@@ -1482,4 +1484,22 @@ test('formatOverviewFallbackLabel uses scheduled fbLaterMin and labels diverging
     formatOverviewFallbackLabel(it, 876, 669, fbExact, 0.25, false),
     '25% → 4h 27m (15:36, ICE 42, +60m later)'
   );
+});
+
+test('isRawStationId and displayEndpointName resolve opaque cluster IDs safely', () => {
+  assert.equal(isRawStationId('e1:4030'), true);
+  assert.equal(isRawStationId('  e1:1zgn  '), true);
+  assert.equal(isRawStationId('E1:4030'), true);
+  assert.equal(isRawStationId('de:08111:6118:1:1'), false);
+  assert.equal(isRawStationId('8000105'), false);
+  assert.equal(isRawStationId('e1:'), false);
+  assert.equal(isRawStationId('S1: Berlin'), false);
+  assert.equal(isRawStationId('Berlin Hbf'), false);
+  assert.equal(isRawStationId(''), false);
+  assert.equal(isRawStationId(null), false);
+  assert.equal(isRawStationId(undefined), false);
+  assert.equal(displayEndpointName('e1:4030', '  Berlin Hbf  '), 'Berlin Hbf');
+  assert.equal(displayEndpointName('e1:4030', 'e1:4030'), 'e1:4030');
+  assert.equal(displayEndpointName('e1:4030', ''), 'e1:4030');
+  assert.equal(displayEndpointName('Berlin Hbf', 'Köln Hbf'), 'Berlin Hbf');
 });

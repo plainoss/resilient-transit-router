@@ -33,7 +33,9 @@ export {
   todayLocalISO,
 } from './utils/time.ts';
 export {
+  displayEndpointName,
   extractApiErrorMessage,
+  isRawStationId,
   matchesStationFilter,
   normalizeStationFold,
   normalizeStationPlain,

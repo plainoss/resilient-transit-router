@@ -37,6 +37,7 @@ import {
   itinEffArr,
   itinEffDep,
   itinEffDur,
+  isRawStationId,
   matchesStationFilter,
   pct,
   pruneSlowerConnections,
@@ -195,8 +196,18 @@ export function PlannerPage() {
   const isStaleCorridor = Boolean(
     loading &&
       routeData &&
-      ((search.from && routeData.origin_name && !matchesStationFilter(routeData.origin_name, search.from)) ||
-        (search.to && routeData.dest_name && !matchesStationFilter(routeData.dest_name, search.to)) ||
+      ((search.from &&
+        (isRawStationId(search.from)
+          ? Boolean(routeData.origin) &&
+            routeData.origin!.trim().toLowerCase() !== search.from.trim().toLowerCase()
+          : Boolean(routeData.origin_name) &&
+            !matchesStationFilter(routeData.origin_name, search.from))) ||
+        (search.to &&
+          (isRawStationId(search.to)
+            ? Boolean(routeData.destination) &&
+              routeData.destination!.trim().toLowerCase() !== search.to.trim().toLowerCase()
+            : Boolean(routeData.dest_name) &&
+              !matchesStationFilter(routeData.dest_name, search.to))) ||
         (search.date && routeData.date && search.date !== routeData.date))
   );
   const nowMin = berlinCurrentMin(nowMs);

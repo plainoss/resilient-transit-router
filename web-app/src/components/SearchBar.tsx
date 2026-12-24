@@ -6,8 +6,10 @@ import {
   DEFAULT_TO,
   POPULAR_ROUTES,
   STYLE_PARAMS,
+  displayEndpointName,
   effectiveStyleParams,
   fmtShortTime,
+  isRawStationId,
   parseHHMM,
   shortHubName,
   todayLocalISO,
@@ -115,6 +117,9 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
     onOptionsOpenChange?.(optionsOpen && !isMobileCollapsed);
   }, [optionsOpen, isMobileCollapsed, onOptionsOpenChange]);
 
+  const { routeData, loading, hubWalks, resetHubWalk, clearAllHubWalks, showBoardingTips, setShowBoardingTips } =
+    useRouteData();
+
   useEffect(() => {
     setFromVal(search.from || DEFAULT_FROM);
     setToVal(search.to || DEFAULT_TO);
@@ -123,8 +128,35 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
     setTimeMode(search.timeMode || 'dep');
   }, [search.from, search.to, search.date, search.time, search.timeMode]);
 
-  const { hubWalks, resetHubWalk, clearAllHubWalks, showBoardingTips, setShowBoardingTips } =
-    useRouteData();
+  // Also resolve raw IDs if the response matches the current search endpoint and
+  // the user is not actively editing/typing a different value.
+  useEffect(() => {
+    if (loading || !routeData) return;
+    const fromTrim = fromVal.trim().toLowerCase();
+    const sFromTrim = (search.from || '').trim().toLowerCase();
+    if (
+      !fromOpen &&
+      isRawStationId(fromVal) &&
+      fromTrim === sFromTrim &&
+      routeData.origin &&
+      routeData.origin.trim().toLowerCase() === fromTrim &&
+      routeData.origin_name
+    ) {
+      setFromVal(displayEndpointName(fromVal, routeData.origin_name));
+    }
+    const toTrim = toVal.trim().toLowerCase();
+    const sToTrim = (search.to || '').trim().toLowerCase();
+    if (
+      !toOpen &&
+      isRawStationId(toVal) &&
+      toTrim === sToTrim &&
+      routeData.destination &&
+      routeData.destination.trim().toLowerCase() === toTrim &&
+      routeData.dest_name
+    ) {
+      setToVal(displayEndpointName(toVal, routeData.dest_name));
+    }
+  }, [loading, routeData, fromOpen, toOpen, fromVal, toVal, search.from, search.to]);
   const { style, theta, miss } = effectiveStyleParams(search);
   const mode: TicketMode = search.mode || 'flex';
   const transfers = search.transfers ?? null;

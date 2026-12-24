@@ -65,6 +65,21 @@ export function extractApiErrorMessage(status: number, body: string): string {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
+export function isRawStationId(raw?: string | null): boolean {
+  return /^e\d+:\S+$/i.test((raw ?? '').trim());
+}
+
+/**
+ * Replaces an opaque internal station/cluster ID (e.g. `e1:4030`) with the
+ * server-resolved human name (`Berlin Hbf`) whenever available.
+ */
+export function displayEndpointName(raw: string, resolvedName?: string | null): string {
+  if (isRawStationId(raw) && resolvedName && resolvedName.trim() && !isRawStationId(resolvedName)) {
+    return resolvedName.trim();
+  }
+  return raw;
+}
+
 export function shortHubName(name: string): string {
   return String(name || '')
     .replace(/\s*\(Main\)\s*/g, ' ')
