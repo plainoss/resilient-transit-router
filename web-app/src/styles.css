@@ -3402,6 +3402,9 @@ td {
     font-size: 0.9375rem;
     gap: 8px;
     flex-shrink: 0;
+    min-width: 40px;
+    min-height: 40px;
+    justify-content: center;
   }
 
   .brand-mark {
@@ -3431,7 +3434,7 @@ td {
   }
 
   .nav-link {
-    min-height: 32px;
+    min-height: 40px;
     padding: 0 10px;
     font-size: 0.8125rem;
   }
@@ -3439,7 +3442,7 @@ td {
   .nav-link::after {
     content: "";
     position: absolute;
-    inset: -6px 0;
+    inset: -2px 0;
   }
 
   /* Prevent iOS Safari zoom & keep mobile tap targets >= 42-44px */
