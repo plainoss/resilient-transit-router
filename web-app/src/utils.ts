@@ -2134,3 +2134,46 @@ export function shouldShowGuidedCatchHint(
   if (tn.catch_prob == null || !Number.isFinite(tn.catch_prob)) return false;
   return tn.guided_catch_prob > tn.catch_prob + 0.01;
 }
+
+/**
+ * Returns the boarding-position suggestion to display on `legs[legIdx]`, suppressing it when
+ * tips are disabled, when this leg is canceled, or when the adjacent onward leg is canceled
+ * (live or via what-if simulation).
+ */
+export function effectiveLegBoardingSuggestion(
+  legs: ReadonlyArray<Pick<LegInfo, 'trip_id' | 'live_canceled' | 'boarding_suggestion'>>,
+  legIdx: number,
+  showBoardingTips: boolean,
+  simOverrides?: Readonly<Record<string, { canceled?: boolean }>>
+): BoardingPositionSuggestion | null {
+  if (!showBoardingTips) return null;
+  const lg = legs[legIdx];
+  if (!lg || !lg.boarding_suggestion) return null;
+  if (lg.live_canceled || simOverrides?.[lg.trip_id]?.canceled) return null;
+  const nextLg = legs[legIdx + 1];
+  if (nextLg && (nextLg.live_canceled || simOverrides?.[nextLg.trip_id]?.canceled)) return null;
+  return lg.boarding_suggestion;
+}
+
+/**
+ * Truthful cancellation copy for Planner cards: uses what-if simulation copy when the
+ * itinerary is canceled exclusively by active `simOverrides` rather than a live feed cancellation.
+ */
+export function canceledReasonCopy(
+  it: Pick<ResilientItinerary, 'canceled_reason' | 'legs'>,
+  simOverrides?: Readonly<Record<string, { canceled?: boolean }>>
+): { label: string; title: string } {
+  const legs = it.legs || [];
+  const anySimCanceled = Boolean(simOverrides && legs.some((lg) => simOverrides[lg.trip_id]?.canceled));
+  const anyLiveOnlyCanceled = legs.some((lg) => lg.live_canceled && !simOverrides?.[lg.trip_id]?.canceled);
+  if (anySimCanceled && !anyLiveOnlyCanceled) {
+    return {
+      label: 'Canceled in what-if simulation',
+      title: 'Canceled in what-if simulation',
+    };
+  }
+  return {
+    label: it.canceled_reason || 'Does not run as scheduled',
+    title: it.canceled_reason || 'Canceled in live feeds',
+  };
+}

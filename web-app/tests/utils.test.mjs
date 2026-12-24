@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import {
   boardingTierLabel,
   buildCascadeScenarios,
+  canceledReasonCopy,
   canceledTimeFlags,
   classifyTransitProduct,
   compareItinerariesByBest,
@@ -16,6 +17,7 @@ import {
   deadlineBannerState,
   detailVerdict,
   displayLegEstArrDelay,
+  effectiveLegBoardingSuggestion,
   extractApiErrorMessage,
   fastestFilterLabel,
   fmtTime,
@@ -1236,4 +1238,73 @@ test('shouldShowGuidedCatchHint enforces >1% gain, non-null suggestion, and is_u
     ),
     false
   );
+});
+
+test('effectiveLegBoardingSuggestion suppresses tip when leg or onward leg is canceled live or via what-if', () => {
+  const sug = {
+    bucket: 'middle',
+    sector_range: 'B–D',
+    coach_range: '3–5',
+    estimated_savings_m: 93,
+    estimated_savings_sec: 120,
+    tier: 'tier_c',
+    confidence: 0.6,
+    rationale: 'Transfer underpass',
+  };
+  const legs = [
+    makeLeg({ trip_id: 'ic56', boarding_suggestion: sug, live_canceled: false }),
+    makeLeg({ trip_id: 'jn4b', boarding_suggestion: null, live_canceled: false }),
+  ];
+
+  assert.deepEqual(effectiveLegBoardingSuggestion(legs, 0, true, {}), sug);
+  assert.equal(effectiveLegBoardingSuggestion(legs, 0, false, {}), null);
+  assert.equal(effectiveLegBoardingSuggestion(legs, 0, true, { jn4b: { canceled: true } }), null);
+  assert.equal(effectiveLegBoardingSuggestion(legs, 0, true, { ic56: { canceled: true } }), null);
+  // Delay-only what-if does not suppress the suggestion
+  assert.deepEqual(effectiveLegBoardingSuggestion(legs, 0, true, { jn4b: { canceled: false } }), sug);
+
+  const liveCanceledNext = [
+    makeLeg({ trip_id: 'ic56', boarding_suggestion: sug, live_canceled: false }),
+    makeLeg({ trip_id: 'jn4b', boarding_suggestion: null, live_canceled: true }),
+  ];
+  assert.equal(effectiveLegBoardingSuggestion(liveCanceledNext, 0, true, {}), null);
+});
+
+test('canceledReasonCopy uses what-if simulation copy only when cancellation comes solely from simOverrides', () => {
+  const simOnly = makeItinerary({
+    canceled_reason: 'Canceled or skipped in live feed',
+    legs: [
+      makeLeg({ trip_id: 'ic56', live_canceled: false }),
+      makeLeg({ trip_id: 'jn4b', live_canceled: true }),
+    ],
+  });
+  assert.deepEqual(canceledReasonCopy(simOnly, { jn4b: { canceled: true } }), {
+    label: 'Canceled in what-if simulation',
+    title: 'Canceled in what-if simulation',
+  });
+
+  // Live-only cancellation keeps backend copy
+  assert.deepEqual(canceledReasonCopy(simOnly, {}), {
+    label: 'Canceled or skipped in live feed',
+    title: 'Canceled or skipped in live feed',
+  });
+
+  // Mixed live + sim cancellation does not hide the real live cancellation
+  const mixed = makeItinerary({
+    canceled_reason: 'Canceled or skipped in live feed',
+    legs: [
+      makeLeg({ trip_id: 'ic56', live_canceled: true }),
+      makeLeg({ trip_id: 'jn4b', live_canceled: true }),
+    ],
+  });
+  assert.deepEqual(canceledReasonCopy(mixed, { jn4b: { canceled: true } }), {
+    label: 'Canceled or skipped in live feed',
+    title: 'Canceled or skipped in live feed',
+  });
+
+  // Default fallback when canceled_reason is absent
+  assert.deepEqual(canceledReasonCopy({ canceled_reason: undefined, legs: [] }, {}), {
+    label: 'Does not run as scheduled',
+    title: 'Canceled in live feeds',
+  });
 });

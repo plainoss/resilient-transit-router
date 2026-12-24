@@ -31,6 +31,7 @@ import {
   deadlineBannerState,
   detailVerdict,
   displayLegEstArrDelay,
+  effectiveLegBoardingSuggestion,
   fmtDelta,
   fmtDur,
   fmtFeedFreshness,
@@ -872,9 +873,15 @@ export function ConnectionDetailRoute() {
                       });
                       const trackChg = legTrackChanged(lg);
                       const schedDur = Math.max(1, lg.arr_min - lg.dep_min);
-                      const boardingSug =
-                        showBoardingTips && !lg.live_canceled ? lg.boarding_suggestion ?? null : null;
-                      const portionWarn = legPortionWarningText(lg, showBoardingTips);
+                      const boardingSug = effectiveLegBoardingSuggestion(
+                        it.legs,
+                        li,
+                        showBoardingTips,
+                        simOverrides
+                      );
+                      const portionWarn = simOverrides[lg.trip_id]?.canceled
+                        ? null
+                        : legPortionWarningText(lg, Boolean(boardingSug));
                       const interCount = lg.intermediate_stops_count;
                       const hasInlineStops = interCount == null || interCount > 0;
                       const isInlineOpen = Boolean(expandedInlineLegs[li]);
@@ -1301,7 +1308,12 @@ export function ConnectionDetailRoute() {
                             const modelPuf =
                               tn.credited_buffer_min != null ? tn.credited_buffer_min - tn.min_transfer_min : null;
                             const isWalkTooLong = isInfeasibleCustomWalk && isCustomWalk && activeWalkMin > effBuf;
-                            const hasCanceledLeg = Boolean(nextLg?.live_canceled || lg.live_canceled);
+                            const hasCanceledLeg = Boolean(
+                              nextLg?.live_canceled ||
+                                lg.live_canceled ||
+                                simOverrides[lg.trip_id]?.canceled ||
+                                (nextLg && simOverrides[nextLg.trip_id]?.canceled)
+                            );
                             const marginLabel = hasCanceledLeg
                               ? ''
                               : isWalkTooLong
