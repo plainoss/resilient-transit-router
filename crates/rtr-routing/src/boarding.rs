@@ -1811,9 +1811,9 @@ pub fn compute_leg_boarding_advice(
     next_leg: Option<&CandidateTransitLeg>,
     walk_pace: WalkPace,
 ) -> LegBoardingAdvice {
-    // 1. Immediate abstentions: canceled/skipped, stay-seated onward, or non-rail.
+    // 1. Immediate abstentions: canceled/skipped (this or next leg), stay-seated onward, or non-rail.
     if leg.rt_state.is_unavailable()
-        || next_leg.is_some_and(|n| n.is_stay_seated_from_prev)
+        || next_leg.is_some_and(|n| n.rt_state.is_unavailable() || n.is_stay_seated_from_prev)
         || is_non_rail_service_class(&leg.service_class)
     {
         return LegBoardingAdvice::default();
@@ -2243,7 +2243,20 @@ pub fn compute_leg_boarding_advice(
     let savings_m_f64 = (worst_d - best_d).max(0.0);
     let estimated_savings_m = savings_m_f64.round() as u32;
     let speed = walk_speed_mps_for_pace(walk_pace);
-    let estimated_savings_sec = (savings_m_f64 / speed).round() as u32;
+    let raw_savings_sec = (savings_m_f64 / speed).round() as u32;
+    let estimated_savings_sec = match next_leg {
+        Some(next) if next.base_transfer_walk_before_sec > 0 => {
+            let paced_walk_sec = crate::raptor::scale_intermediate_transfer_sec(
+                next.base_transfer_walk_before_sec,
+                walk_pace,
+                1.0,
+            );
+            raw_savings_sec
+                .min(next.base_transfer_walk_before_sec)
+                .min(paced_walk_sec)
+        }
+        _ => raw_savings_sec,
+    };
 
     if estimated_savings_m < 50 || estimated_savings_sec < 45 {
         return LegBoardingAdvice::default();
@@ -2431,10 +2444,17 @@ pub fn compute_leg_boarding_advice(
             )
         }
     } else if central_symmetric {
-        format!(
-            "{} transfer {portal_label} is centrally positioned along the platform",
-            station.name
-        )
+        if next_leg.is_some() {
+            format!(
+                "{} transfer {portal_label} is centrally positioned along the platform",
+                station.name
+            )
+        } else {
+            format!(
+                "{} {portal_label} is centrally positioned along the platform",
+                station.name
+            )
+        }
     } else {
         format!("Shortest walk to {} {portal_label}", station.name)
     };
@@ -2457,11 +2477,17 @@ pub fn compute_leg_boarding_advice(
 }
 
 /// Evaluates [`compute_leg_boarding_advice`] across all legs of an itinerary.
+///
+/// If any leg in the itinerary is canceled/skipped, suppresses advice across
+/// the entire itinerary so onward legs never receive stale boarding tips.
 pub fn compute_itinerary_boarding_advice(
     ctx: &BoardingScoringContext<'_>,
     legs: &[CandidateTransitLeg],
     walk_pace: WalkPace,
 ) -> Vec<LegBoardingAdvice> {
+    if legs.iter().any(|l| l.rt_state.is_unavailable()) {
+        return vec![LegBoardingAdvice::default(); legs.len()];
+    }
     legs.iter()
         .enumerate()
         .map(|(i, leg)| {
@@ -3804,5 +3830,242 @@ mod tests {
         assert_eq!(sug.bucket, BoardingBucket::Back);
         assert_eq!(sug.sector_range.as_deref(), Some("E"));
         assert_eq!(sug.coach_range.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn canceled_leg_suppresses_all_advice_direct_rationale_and_savings_sec_cap() {
+        let layouts = load_repo_layouts();
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                rtr_core::OpenLicense::CcBySa4,
+                None,
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop =
+            |b: &mut TimetableBuilder, id: &str, name: &str, lat: f64, lon: f64, plat: &str| {
+                b.add_stop(RawStop {
+                    feed,
+                    id: StopId::new(id).unwrap(),
+                    name: name.to_string(),
+                    lat,
+                    lon,
+                    kind: LocationKind::Platform,
+                    parent_id: None,
+                    tz: tz.clone(),
+                    level: LevelTag::Surface,
+                    platform_code: Some(plat.to_string()),
+                    global_ref: Some(id.to_string()),
+                })
+                .unwrap()
+            };
+        let s_str = mk_stop(
+            &mut b,
+            "de:08111:6115:0:15",
+            "Hauptbahnhof",
+            48.7834,
+            9.1802,
+            "15",
+        );
+        let s_man_4 = mk_stop(
+            &mut b,
+            "de:08222:2417:0:4",
+            "Mannheim Hbf",
+            49.4793,
+            8.4689,
+            "4",
+        );
+        let s_man_1 = mk_stop(
+            &mut b,
+            "de:08222:2417:0:1",
+            "Mannheim Hbf",
+            49.4793,
+            8.4689,
+            "1",
+        );
+        let s_sch = mk_stop(
+            &mut b,
+            "de:07338:3430:0:1",
+            "Schifferstadt",
+            49.386,
+            8.374,
+            "1",
+        );
+        let l_ice = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ICE").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "ICE 590".to_string(),
+                long_name: "ICE 590".to_string(),
+                route_type: 101,
+                service_class: "ICE".to_string(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let l_s = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("S3").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "S3".to_string(),
+                long_name: "S3".to_string(),
+                route_type: 109,
+                service_class: "S".to_string(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let st = |t: i64, seq: u32| StopTime {
+            arr: SchedEpoch::from_utc(1_766_390_400 + t),
+            dep: SchedEpoch::from_utc(1_766_390_400 + t),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_ice,
+            id: TripId::new("str_man").unwrap(),
+            service_date: date,
+            short_name: "590".to_string(),
+            headsign: "Frankfurt".to_string(),
+            direction_id: Some(1),
+            block_id: None,
+            stop_times: vec![(s_str, st(0, 1)), (s_man_4, st(2280, 2))],
+        });
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_s,
+            id: TripId::new("man_sch").unwrap(),
+            service_date: date,
+            short_name: "S3".to_string(),
+            headsign: "Schifferstadt".to_string(),
+            direction_id: Some(1),
+            block_id: None,
+            stop_times: vec![(s_man_1, st(2700, 1)), (s_sch, st(3600, 2))],
+        });
+        let tt = b.build().unwrap();
+        let rt = RtOverlay::empty();
+        let view = TimetableRtView::new(&tt, &rt);
+        let fp = NoopFormationProvider;
+        let ctx = BoardingScoringContext {
+            view: &view,
+            platform_layouts: &layouts,
+            formation_provider: &fp,
+            hub_transfers: None,
+        };
+
+        let leg0 = mk_leg_from_tt(&tt, "str_man", date, 0, 1, false);
+        let leg1 = mk_leg_from_tt(&tt, "man_sch", date, 0, 1, false);
+
+        // Bug 3B: canceled leg0 suppresses onward leg1 advice, and canceled leg1 suppresses leg0.
+        let mut leg0_canceled = leg0.clone();
+        leg0_canceled.rt_state = RealtimeState::Cancelled;
+        let advice_c0 =
+            compute_itinerary_boarding_advice(&ctx, &[leg0_canceled, leg1.clone()], WalkPace::Fast);
+        assert_eq!(advice_c0.len(), 2);
+        assert!(advice_c0[0].boarding_suggestion.is_none());
+        assert!(advice_c0[1].boarding_suggestion.is_none());
+
+        let mut leg1_canceled = leg1.clone();
+        leg1_canceled.rt_state = RealtimeState::Cancelled;
+        let advice_c1 = compute_itinerary_boarding_advice(
+            &ctx,
+            &[leg0.clone(), leg1_canceled],
+            WalkPace::Normal,
+        );
+        assert_eq!(advice_c1.len(), 2);
+        assert!(advice_c1[0].boarding_suggestion.is_none());
+        assert!(advice_c1[1].boarding_suggestion.is_none());
+        assert!(
+            compute_leg_boarding_advice(&view, &layouts, &fp, &leg0, Some(&leg1), WalkPace::Normal)
+                .boarding_suggestion
+                .is_some(),
+            "baseline viable STR->MAN transfer should produce a suggestion"
+        );
+        let mut leg1_skipped = leg1.clone();
+        leg1_skipped.rt_state = RealtimeState::Skipped;
+        assert!(
+            compute_leg_boarding_advice(
+                &view,
+                &layouts,
+                &fp,
+                &leg0,
+                Some(&leg1_skipped),
+                WalkPace::Normal,
+            )
+            .boarding_suggestion
+            .is_none(),
+            "skipped next leg should suppress transfer boarding suggestion"
+        );
+
+        // Bonus rationale: direct central-symmetric arrival omits "transfer"; transfer keeps it.
+        let direct_adv =
+            compute_leg_boarding_advice(&view, &layouts, &fp, &leg0, None, WalkPace::Normal);
+        let direct_sug = direct_adv.boarding_suggestion.unwrap();
+        assert!(
+            !direct_sug.rationale.contains("transfer"),
+            "direct rationale should omit 'transfer': {}",
+            direct_sug.rationale
+        );
+        assert!(
+            direct_sug
+                .rationale
+                .contains("is centrally positioned along the platform"),
+            "unexpected direct rationale: {}",
+            direct_sug.rationale
+        );
+        let tx_adv =
+            compute_leg_boarding_advice(&view, &layouts, &fp, &leg0, Some(&leg1), WalkPace::Normal);
+        let tx_sug = tx_adv.boarding_suggestion.unwrap();
+        assert!(
+            tx_sug.rationale.contains("transfer"),
+            "transfer rationale should include 'transfer': {}",
+            tx_sug.rationale
+        );
+
+        // Bug 3A guardrail: estimated_savings_sec is capped by base walk and paced walk.
+        let mut tight_next = leg1;
+        tight_next.base_transfer_walk_before_sec = 90;
+        let uncapped_relaxed =
+            compute_leg_boarding_advice(&view, &layouts, &fp, &leg0, None, WalkPace::Relaxed5)
+                .boarding_suggestion
+                .unwrap();
+        assert!(
+            uncapped_relaxed.estimated_savings_sec > 90,
+            "expected uncapped Relaxed5 savings > 90s for Mannheim ICE, got {}s",
+            uncapped_relaxed.estimated_savings_sec
+        );
+        let capped_relaxed = compute_leg_boarding_advice(
+            &view,
+            &layouts,
+            &fp,
+            &leg0,
+            Some(&tight_next),
+            WalkPace::Relaxed5,
+        )
+        .boarding_suggestion
+        .unwrap();
+        assert_eq!(capped_relaxed.estimated_savings_sec, 90);
+
+        let capped_fast = compute_leg_boarding_advice(
+            &view,
+            &layouts,
+            &fp,
+            &leg0,
+            Some(&tight_next),
+            WalkPace::Fast,
+        )
+        .boarding_suggestion
+        .unwrap();
+        assert_eq!(capped_fast.estimated_savings_sec, 63);
     }
 }
