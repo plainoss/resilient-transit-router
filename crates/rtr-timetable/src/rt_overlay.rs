@@ -408,6 +408,12 @@ pub struct TripRt {
     /// Whether live vehicle sequence / coach consist is available upstream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vehicle_sequence_available: Option<bool>,
+    /// Live long-distance numeric train number override (e.g. `"593"` from DB
+    /// OpenBoards `journeyNumber` so `gtfs.de` `fv_free` line labels like
+    /// `"ICE 11"` render as `"ICE 593"`). Never populated for regional lines
+    /// (`RE`/`RB`/`S`/`MEX`) and never exported into ML or open archives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_number_override: Option<String>,
 }
 
 impl Default for TripRt {
@@ -426,6 +432,7 @@ impl TripRt {
         platform_ifopt_overrides: Vec::new(),
         coupling_hints: Vec::new(),
         vehicle_sequence_available: None,
+        train_number_override: None,
     };
 
     /// Looks up the stop event at `pos`, synthesizing from trip-level state
@@ -1285,6 +1292,17 @@ fn merge_trip_rt(
             .vehicle_sequence_available
             .or(base_rt.vehicle_sequence_available)
     };
+    let train_number_override = if is_primary_stale(base_rt.update_ts, primary_rt.update_ts) {
+        base_rt
+            .train_number_override
+            .clone()
+            .or_else(|| primary_rt.train_number_override.clone())
+    } else {
+        primary_rt
+            .train_number_override
+            .clone()
+            .or_else(|| base_rt.train_number_override.clone())
+    };
     let update_ts = match (base_rt.update_ts, primary_rt.update_ts) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
@@ -1319,6 +1337,7 @@ fn merge_trip_rt(
                 platform_ifopt_overrides,
                 coupling_hints,
                 vehicle_sequence_available,
+                train_number_override,
             },
             None,
         );
@@ -1458,6 +1477,7 @@ fn merge_trip_rt(
         platform_ifopt_overrides,
         coupling_hints,
         vehicle_sequence_available,
+        train_number_override,
     };
     (trip, any_prov.then_some(merged_provs))
 }
@@ -3297,6 +3317,7 @@ mod tests {
                     matched_partner_trip: None,
                 }],
                 vehicle_sequence_available: Some(false),
+                train_number_override: None,
             },
         );
 
@@ -3348,6 +3369,7 @@ mod tests {
                     },
                 ],
                 vehicle_sequence_available: Some(true),
+                train_number_override: None,
             },
         );
         primary.set_stop_provenance(
@@ -3425,6 +3447,71 @@ mod tests {
         assert_eq!(
             open_merged.live_platform_ifopt_at(tidx, 0),
             Some("de:06412:10:15:4")
+        );
+    }
+
+    #[test]
+    fn merge_rt_overlays_preserves_train_number_override_when_secondary_is_none() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        let mut primary = RtOverlay::empty();
+        primary.snapshot_ts = Some(EpochSec::new(1000));
+        primary.feed_meta.push(make_feed_meta(
+            "openboards",
+            "sha_ob",
+            Some(COMMERCIAL_GATED_TAG),
+            1000,
+        ));
+        primary.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(60),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(60), Some(60)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                train_number_override: Some("593".to_string()),
+                ..TripRt::NO_DATA
+            },
+        );
+
+        // Newer base overlay (e.g. gtfs.de tick) lacks train_number_override.
+        let mut base = RtOverlay::empty();
+        base.snapshot_ts = Some(EpochSec::new(1030));
+        base.feed_meta.push(make_feed_meta(
+            "gtfs_rt",
+            "sha_gtfs",
+            Some("cc_by_sa_4"),
+            1030,
+        ));
+        base.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(120),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(120), Some(120)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1030)),
+                train_number_override: None,
+                ..TripRt::NO_DATA
+            },
+        );
+
+        let merged = merge_rt_overlays(&tt, &base, &primary, 1);
+        assert_eq!(
+            merged
+                .trip_rt(tidx)
+                .and_then(|t| t.train_number_override.as_deref()),
+            Some("593")
         );
     }
 }
