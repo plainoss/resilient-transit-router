@@ -22,6 +22,7 @@ import {
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
   isItineraryPast,
+  itinPlanDur,
   ledgerColumnLabels,
   legResidualOverrun,
   legTrackChanged,
@@ -31,6 +32,7 @@ import {
   simulatedLegDelayMin,
   topFallbackOf,
   transferRiskAssessment,
+  truncationBannerText,
 } from '../src/utils.ts';
 
 function makeLeg(overrides = {}) {
@@ -933,4 +935,51 @@ test('transferRiskAssessment uses sim tag instead of live for simulated incoming
   const liveRisk = transferRiskAssessment(it, tn0, 0, []);
   assert.equal(liveRisk.level, 'bad');
   assert.match(liveRisk.reason, /RE2 live \+15m breaks 17m gap/);
+});
+
+test('truncationBannerText reconciles displayed count vs loaded count', () => {
+  assert.equal(
+    truncationBannerText(30, 40, 75),
+    'Showing 30 connections (40 of 75 loaded) — narrow the time window or click '
+  );
+  assert.equal(
+    truncationBannerText(1, 40, 75),
+    'Showing 1 connection (40 of 75 loaded) — narrow the time window or click '
+  );
+  assert.equal(
+    truncationBannerText(40, 40, 75),
+    'Showing 40 of 75 connections — narrow the time window or click '
+  );
+});
+
+test('itinPlanDur preserves scheduled duration on live-delayed departure and uses live plan for delayed earlier catch', () => {
+  const liveDelayed = makeItinerary({
+    dep_min: 382,
+    scheduled_dep_min: 382,
+    scheduled_arr_min: 459,
+    scheduled_duration_min: 77,
+    effective_dep_min: 389,
+    effective_duration_min: 70,
+    has_delayed_earlier_catch: false,
+  });
+  assert.equal(itinPlanDur(liveDelayed), 77);
+
+  const delayedCatch = makeItinerary({
+    dep_min: 382,
+    scheduled_arr_min: 459,
+    scheduled_duration_min: 77,
+    effective_duration_min: 62,
+    has_delayed_earlier_catch: true,
+  });
+  assert.equal(itinPlanDur(delayedCatch), 62);
+
+  const missingSchedDur = makeItinerary({
+    dep_min: 382,
+    scheduled_dep_min: 382,
+    scheduled_arr_min: 459,
+    scheduled_duration_min: undefined,
+    effective_duration_min: 70,
+    has_delayed_earlier_catch: false,
+  });
+  assert.equal(itinPlanDur(missingSchedDur), 77);
 });
