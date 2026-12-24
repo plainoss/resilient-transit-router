@@ -20,7 +20,6 @@ import {
   effectiveStyleParams,
   extractApiErrorMessage,
   parseHHMM,
-  resetSearchToNow,
   shallowSearchEqual,
 } from '../utils';
 
@@ -375,7 +374,6 @@ interface RouteDataContextValue {
   resetHubWalk: (key: string) => void;
   clearAllHubWalks: () => void;
   syncSearchAndFetch: (search: PlannerSearch) => void;
-  jumpToNow: () => void;
   ensureEarlierDep: (targetMin: number) => Promise<void>;
   /** Fetch the next page of departures after everything already loaded (merged into the list). */
   loadLater: () => Promise<PagerResult>;
@@ -767,6 +765,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
 
   const syncSearchAndFetch = useCallback(
     (search: PlannerSearch) => {
+      const prevSearch = activeSearchRef.current;
       commitActiveSearch(search);
       const normSim = search.sim?.trim() || undefined;
       if (normSim !== lastSearchSimRef.current) {
@@ -776,7 +775,13 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         setSimOverrides(parsed);
       }
       const queryKey = buildQueryKey(search, hubWalksRef.current, simOverridesRef.current);
-      if (queryKey === lastFetchedKeyRef.current) {
+      const clearedToDefaultNow =
+        prevSearch.winStart != null &&
+        search.winStart == null &&
+        search.time == null &&
+        (!search.date || search.date === (berlinDateRef.current || berlinTodayISO())) &&
+        (search.timeMode || 'dep') === 'dep';
+      if (queryKey === lastFetchedKeyRef.current && !clearedToDefaultNow) {
         if (
           search.timeMode !== 'arr' &&
           search.winStart != null &&
@@ -795,14 +800,6 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     },
     [executeFetch, commitActiveSearch]
   );
-
-  const jumpToNow = useCallback(() => {
-    const nextSearch = resetSearchToNow(activeSearchRef.current);
-    commitActiveSearch(nextSearch);
-    minDepOverrideRef.current = null;
-    lastFetchedKeyRef.current = buildQueryKey(nextSearch, hubWalksRef.current, simOverridesRef.current);
-    void executeFetch(nextSearch, null, undefined, undefined, false, true);
-  }, [commitActiveSearch, executeFetch]);
 
   const applyHubWalksUpdate = useCallback(
     (next: HubWalkMap, immediate = false) => {
@@ -1176,7 +1173,6 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       resetHubWalk,
       clearAllHubWalks,
       syncSearchAndFetch,
-      jumpToNow,
       ensureEarlierDep,
       loadLater,
       loadEarlier,
@@ -1208,7 +1204,6 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       resetHubWalk,
       clearAllHubWalks,
       syncSearchAndFetch,
-      jumpToNow,
       ensureEarlierDep,
       loadLater,
       loadEarlier,

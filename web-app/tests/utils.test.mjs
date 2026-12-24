@@ -26,6 +26,7 @@ import {
   formatBoardingLabel,
   formatBoardingSavings,
   formatFallbackTitle,
+  formatOverviewFallbackLabel,
   formatTrainLabel,
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
@@ -1450,4 +1451,31 @@ test('formatFallbackTitle shows effective departure when delayed and shortHubNam
   assert.equal(shortHubName('Schifferstadt, Bahnhof'), 'Schifferstadt');
   assert.equal(shortHubName('Konstanz Bahnhof'), 'Konstanz');
   assert.equal(shortHubName('Frankfurt(Main)Hbf'), 'Frankfurt');
+});
+
+test('formatOverviewFallbackLabel uses scheduled fbLaterMin and labels diverging expected arrival', () => {
+  const it = { has_delayed_earlier_catch: false, scheduled_arr_min: 876 }; // 14:36
+  // Downstream miss tail pushes expected arrival to 18:40 while scheduled fallback is 16:36 (+120m)
+  const fbTail = {
+    next_route_short: 'RB58',
+    scheduled_final_arr_min: 996, // 16:36 (+120m vs 14:36)
+    expected_final_arr_min: 1120, // 18:40
+    later_than_plan_min: 120,
+  };
+  assert.equal(
+    formatOverviewFallbackLabel(it, 876, 669, fbTail, 0.79, true),
+    'Fallback: 79% → 5h 27m (16:36, RB58, +120m later) · exp. ~18:40'
+  );
+
+  // When expected matches scheduled, no redundant exp. note is appended
+  const fbExact = {
+    next_route_short: 'ICE 42',
+    scheduled_final_arr_min: 936, // 15:36 (+60m)
+    expected_final_arr_min: 936,
+    later_than_plan_min: 60,
+  };
+  assert.equal(
+    formatOverviewFallbackLabel(it, 876, 669, fbExact, 0.25, false),
+    '25% → 4h 27m (15:36, ICE 42, +60m later)'
+  );
 });

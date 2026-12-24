@@ -1,8 +1,7 @@
 import type { LegInfo, ResilientItinerary } from '../types';
 import {
   classifyTransitProduct,
-  fmtDur,
-  fmtTime,
+  formatOverviewFallbackLabel,
   formatTrainLabel,
   hasUnabsorbedChronicTrain,
   itinEffArr,
@@ -12,7 +11,6 @@ import {
   legEffDep,
   legEstArrDelay,
   legShadowOverrun,
-  pct,
   productColors,
   topFallbackOf,
   transferRiskAssessment,
@@ -174,7 +172,6 @@ export function OverviewTimeline({
   const effArr = itinEffArr(it);
   const fb = it.is_canceled ? null : topFallbackOf(it);
   const whEnd = fb ? Math.round(fb.expected_final_arr_min) : 0;
-  const whDur = fb ? Math.max(1, whEnd - effDep) : 0;
   const compactMapper = compact ? buildCompactTimeMapper(it, showDelayShadows, 2, endCap, whEnd) : null;
   const activeXFn = compactMapper ? compactMapper.xFn : xFn;
   const slip = fb ? whEnd - effArr : 0;
@@ -356,7 +353,7 @@ export function OverviewTimeline({
     ? whiskerY + (compact ? 6 : 10)
     : barY + barH + (compact ? (hasSecondOverrunLane ? 13.5 : hasAnyOverrun ? 9 : 4) : 8);
   const desktopLabel = !compact && fb
-    ? `${pct(jp)} → ${fmtDur(whDur)} (${fmtTime(whEnd)}, ${formatTrainLabel(fb.next_route_short)})`
+    ? formatOverviewFallbackLabel(it, effArr, effDep, fb, jp, false)
     : '';
   const desktopEstW = desktopLabel.length * 6.0;
   const fitsDesktopRight = Boolean(!compact && desktopLabel && ex + 6 + desktopEstW < vbW - 4);
@@ -621,7 +618,7 @@ export function OverviewTimeline({
 
       {fb && (compact || !fitsDesktopRight) && (
         <div className="overview-fb-note" style={{ color: whClr }}>
-          Fallback: {pct(jp)} → {fmtDur(whDur)} ({fmtTime(whEnd)}, {formatTrainLabel(fb.next_route_short)})
+          {formatOverviewFallbackLabel(it, effArr, effDep, fb, jp, true)}
         </div>
       )}
     </div>
