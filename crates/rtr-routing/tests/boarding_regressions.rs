@@ -778,6 +778,7 @@ fn next_leg_track_uses_boarding_position_not_origin_pos_zero() {
             coupling_hints: Vec::new(),
             vehicle_sequence_available: None,
             train_number_override: None,
+            ..TripRt::NO_DATA
         },
     );
     let view = TimetableRtView::new(&tt, &ov).with_platform_layouts(Some(&pl_idx));

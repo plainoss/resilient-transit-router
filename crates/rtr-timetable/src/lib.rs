@@ -33,8 +33,8 @@ pub use model::{
     LocationKind, Route, Stop, StopTime, TransferPolicy, Trip,
 };
 pub use rt_overlay::{
-    AddedTrip, AddedTripSignature, CancelStickiness, FeedRtMeta, PRIMARY_CANCEL_STICKY_SEC,
-    RtOverlay, StopEventRt, StopProvenance, StopWinner, TripRt, choose_stop_winner_with_policy,
-    merge_open_rt_overlays, merge_rt_overlays,
+    AddedTrip, AddedTripSignature, CancelStickiness, FeedRtMeta, OverrideProvenance,
+    PRIMARY_CANCEL_STICKY_SEC, RtOverlay, StopEventRt, StopProvenance, StopWinner, TripRt,
+    choose_stop_winner_with_policy, merge_open_rt_overlays, merge_rt_overlays,
 };
 pub use timetable::{BuildReport, RouteStop, Timetable};

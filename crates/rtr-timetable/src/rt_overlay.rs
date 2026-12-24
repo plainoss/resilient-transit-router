@@ -383,6 +383,18 @@ pub struct RtCouplingHint {
     pub matched_partner_trip: Option<TripIdx>,
 }
 
+/// Per-field source and license provenance for live overrides on [`TripRt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OverrideProvenance {
+    /// Source feed identifier (e.g. `"openboards"`, `"gtfs_rt"`, `"siri_et"`).
+    pub source_id: String,
+    /// License classification tag (e.g. `"commercial_gated"` or `"open"`).
+    pub license_tag: String,
+    /// Optional upstream event / fetch timestamp (UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<EpochSec>,
+}
+
 /// Realtime status for one trip in the timetable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TripRt {
@@ -414,6 +426,16 @@ pub struct TripRt {
     /// (`RE`/`RB`/`S`/`MEX`) and never exported into ML or open archives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub train_number_override: Option<String>,
+    /// Additional coupled/wing train numbers traveling together (e.g. `["ICE 1993"]`
+    /// from DB OpenBoards `travelsWith`). Never exported into ML or open archives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coupled_train_numbers: Vec<String>,
+    /// Per-field source/license provenance for `train_number_override`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_number_provenance: Option<OverrideProvenance>,
+    /// Per-stop source/license provenance for `track_overrides`, keyed by stop `pos`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_override_provenance: Vec<(u32, OverrideProvenance)>,
 }
 
 impl Default for TripRt {
@@ -433,7 +455,27 @@ impl TripRt {
         coupling_hints: Vec::new(),
         vehicle_sequence_available: None,
         train_number_override: None,
+        coupled_train_numbers: Vec::new(),
+        train_number_provenance: None,
+        track_override_provenance: Vec::new(),
     };
+
+    /// Returns the primary `train_number_override` (if any) followed by any
+    /// deduplicated coupled/wing train numbers (`travelsWith`).
+    pub fn effective_train_numbers(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(p) = self.train_number_override.as_deref()
+            && !p.is_empty()
+        {
+            out.push(p);
+        }
+        for c in &self.coupled_train_numbers {
+            if !c.is_empty() && !out.contains(&c.as_str()) {
+                out.push(c.as_str());
+            }
+        }
+        out
+    }
 
     /// Looks up the stop event at `pos`, synthesizing from trip-level state
     /// when per-stop events are absent.
@@ -1347,17 +1389,60 @@ fn merge_trip_rt(
             .vehicle_sequence_available
             .or(base_rt.vehicle_sequence_available)
     };
-    let train_number_override = if is_primary_stale(base_rt.update_ts, primary_rt.update_ts) {
-        base_rt
-            .train_number_override
-            .clone()
-            .or_else(|| primary_rt.train_number_override.clone())
+    let primary_stale = is_primary_stale(base_rt.update_ts, primary_rt.update_ts);
+    let (train_number_override, train_number_provenance) = if primary_stale {
+        if base_rt.train_number_override.is_some() {
+            (
+                base_rt.train_number_override.clone(),
+                base_rt.train_number_provenance.clone(),
+            )
+        } else {
+            (
+                primary_rt.train_number_override.clone(),
+                primary_rt.train_number_provenance.clone(),
+            )
+        }
+    } else if primary_rt.train_number_override.is_some() {
+        (
+            primary_rt.train_number_override.clone(),
+            primary_rt.train_number_provenance.clone(),
+        )
     } else {
-        primary_rt
-            .train_number_override
-            .clone()
-            .or_else(|| base_rt.train_number_override.clone())
+        (
+            base_rt.train_number_override.clone(),
+            base_rt.train_number_provenance.clone(),
+        )
     };
+    let mut coupled_train_numbers = if primary_stale {
+        base_rt.coupled_train_numbers.clone()
+    } else {
+        primary_rt.coupled_train_numbers.clone()
+    };
+    let other_coupled = if primary_stale {
+        &primary_rt.coupled_train_numbers
+    } else {
+        &base_rt.coupled_train_numbers
+    };
+    for c in other_coupled {
+        if !coupled_train_numbers.contains(c) {
+            coupled_train_numbers.push(c.clone());
+        }
+    }
+    let mut track_override_provenance = if primary_stale {
+        base_rt.track_override_provenance.clone()
+    } else {
+        primary_rt.track_override_provenance.clone()
+    };
+    let other_track_prov = if primary_stale {
+        &primary_rt.track_override_provenance
+    } else {
+        &base_rt.track_override_provenance
+    };
+    for (pos, prov) in other_track_prov {
+        if !track_override_provenance.iter().any(|(p, _)| p == pos) {
+            track_override_provenance.push((*pos, prov.clone()));
+        }
+    }
     let update_ts = match (base_rt.update_ts, primary_rt.update_ts) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
@@ -1393,6 +1478,9 @@ fn merge_trip_rt(
                 coupling_hints,
                 vehicle_sequence_available,
                 train_number_override,
+                coupled_train_numbers,
+                train_number_provenance,
+                track_override_provenance,
             },
             None,
         );
@@ -1533,6 +1621,9 @@ fn merge_trip_rt(
         coupling_hints,
         vehicle_sequence_available,
         train_number_override,
+        coupled_train_numbers,
+        train_number_provenance,
+        track_override_provenance,
     };
     (trip, any_prov.then_some(merged_provs))
 }
@@ -3373,6 +3464,7 @@ mod tests {
                 }],
                 vehicle_sequence_available: Some(false),
                 train_number_override: None,
+                ..TripRt::NO_DATA
             },
         );
 
@@ -3425,6 +3517,7 @@ mod tests {
                 ],
                 vehicle_sequence_available: Some(true),
                 train_number_override: None,
+                ..TripRt::NO_DATA
             },
         );
         primary.set_stop_provenance(
@@ -3643,5 +3736,63 @@ mod tests {
         let merged_reinstated = merge_rt_overlays(&tt, &base_much_newer, &primary, 2);
         assert!(!merged_reinstated.is_unavailable(tidx, 0));
         assert_eq!(merged_reinstated.dep_delay_sec(tidx, 0), Some(0));
+    }
+
+    #[test]
+    fn merge_rt_overlays_preserves_override_provenance_and_coupled_train_numbers() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+        let mut primary = RtOverlay::empty();
+        primary.snapshot_ts = Some(EpochSec::new(1000));
+        primary.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(120),
+                state: RealtimeState::Delayed(120),
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: vec![(0, "7".to_string())],
+                track_override_provenance: vec![(
+                    0,
+                    OverrideProvenance {
+                        source_id: "openboards".to_string(),
+                        license_tag: COMMERCIAL_GATED_TAG.to_string(),
+                        recorded_at: Some(EpochSec::new(1000)),
+                    },
+                )],
+                train_number_override: Some("593".to_string()),
+                train_number_provenance: Some(OverrideProvenance {
+                    source_id: "openboards".to_string(),
+                    license_tag: COMMERCIAL_GATED_TAG.to_string(),
+                    recorded_at: Some(EpochSec::new(1000)),
+                }),
+                coupled_train_numbers: vec!["1993".to_string()],
+                ..TripRt::NO_DATA
+            },
+        );
+        let mut base = RtOverlay::empty();
+        base.snapshot_ts = Some(EpochSec::new(1060));
+        base.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(180),
+                state: RealtimeState::Delayed(180),
+                update_ts: Some(EpochSec::new(1060)),
+                ..TripRt::NO_DATA
+            },
+        );
+        let merged = merge_rt_overlays(&tt, &base, &primary, 1);
+        let tr = merged.trip_rt(tidx).expect("merged trip");
+        assert_eq!(tr.effective_train_numbers(), vec!["593", "1993"]);
+        assert_eq!(
+            tr.train_number_provenance.as_ref().map(|p| p.source_id.as_str()),
+            Some("openboards")
+        );
+        assert_eq!(
+            tr.train_number_provenance.as_ref().map(|p| p.license_tag.as_str()),
+            Some(COMMERCIAL_GATED_TAG)
+        );
+        assert_eq!(tr.track_override_provenance.len(), 1);
+        assert_eq!(tr.track_override_provenance[0].0, 0);
+        assert_eq!(tr.track_override_provenance[0].1.source_id, "openboards");
     }
 }

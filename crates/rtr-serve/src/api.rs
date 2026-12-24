@@ -5000,10 +5000,11 @@ fn build_simulated_rt(
                 ),
                 None => (Vec::new(), Vec::new(), Vec::new(), None, None),
             };
+            let base_ov = existing.clone().unwrap_or(rtr_timetable::TripRt::NO_DATA);
             if adj.cancel {
                 overlay.set_trip(
                     tidx,
-                    TripRt {
+                    rtr_timetable::TripRt {
                         trip_delay_sec: None,
                         state: RealtimeState::Cancelled,
                         stop_events: Vec::new(),
@@ -5013,6 +5014,7 @@ fn build_simulated_rt(
                         coupling_hints,
                         vehicle_sequence_available,
                         train_number_override,
+                        ..base_ov
                     },
                 );
             } else {
@@ -5046,7 +5048,7 @@ fn build_simulated_rt(
                 };
                 overlay.set_trip(
                     tidx,
-                    TripRt {
+                    rtr_timetable::TripRt {
                         trip_delay_sec: Some(delay_sec),
                         state,
                         stop_events,
@@ -5056,6 +5058,7 @@ fn build_simulated_rt(
                         coupling_hints,
                         vehicle_sequence_available,
                         train_number_override,
+                        ..base_ov
                     },
                 );
             }

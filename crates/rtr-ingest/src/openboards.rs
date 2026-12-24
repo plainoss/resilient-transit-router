@@ -2331,6 +2331,20 @@ fn decode_openboards_inner(
                 && let Ok(pos_u32) = u32::try_from(pos)
             {
                 upsert_pos_override(&mut trip_rt.track_overrides, pos_u32, live);
+                let prov = rtr_timetable::OverrideProvenance {
+                    source_id: feed_id.to_string(),
+                    license_tag: rtr_core::COMMERCIAL_GATED_TAG.to_string(),
+                    recorded_at: Some(fetched_ts),
+                };
+                if let Some((_, existing_p)) = trip_rt
+                    .track_override_provenance
+                    .iter_mut()
+                    .find(|(p, _)| *p == pos_u32)
+                {
+                    *existing_p = prov;
+                } else {
+                    trip_rt.track_override_provenance.push((pos_u32, prov));
+                }
             }
 
             // Populate live quay IFOPT IDs strictly separate from `track_overrides`
@@ -2361,6 +2375,11 @@ fn decode_openboards_inner(
                     crate::crosswalk::format_fv_train_number_override(&ev.category, raw_num, tr_cls)
             {
                 trip_rt.train_number_override = Some(value);
+                trip_rt.train_number_provenance = Some(rtr_timetable::OverrideProvenance {
+                    source_id: feed_id.to_string(),
+                    license_tag: rtr_core::COMMERCIAL_GATED_TAG.to_string(),
+                    recorded_at: Some(fetched_ts),
+                });
             }
             if let Ok(pos_u32) = u32::try_from(pos) {
                 for nh in &ev.coupling_hints {
@@ -2385,6 +2404,26 @@ fn decode_openboards_inner(
                     } else {
                         None
                     };
+                    if nh.kind == RtCouplingKind::TravelsWith
+                        && let Some(pnum) = nh.partner_number.as_deref()
+                        && let Some(tr_cls) = tt
+                            .trip(tidx)
+                            .and_then(|tr| tt.line(tr.line))
+                            .filter(|l| l.is_long_distance)
+                            .map(|l| l.service_class.as_str())
+                    {
+                        let pcat = if nh.partner_category.is_empty() {
+                            tr_cls
+                        } else {
+                            nh.partner_category.as_str()
+                        };
+                        if let Some(coupled_num) =
+                            crate::crosswalk::format_fv_train_number_override(pcat, pnum, tr_cls)
+                            && !trip_rt.coupled_train_numbers.contains(&coupled_num)
+                        {
+                            trip_rt.coupled_train_numbers.push(coupled_num);
+                        }
+                    }
                     if let Some(existing) = trip_rt.coupling_hints.iter_mut().find(|h| {
                         h.kind == nh.kind
                             && h.at_pos == pos_u32

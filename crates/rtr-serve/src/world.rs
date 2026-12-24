@@ -204,6 +204,30 @@ fn merge_non_unavailable(
             merged_ifopts.push((*pos, ifopt.clone()));
         }
     }
+    let mut merged_track_prov = newer.track_override_provenance.clone();
+    for (pos, prov) in &older.track_override_provenance {
+        if !merged_track_prov.iter().any(|(np, _)| np == pos) {
+            merged_track_prov.push((*pos, prov.clone()));
+        }
+    }
+    let mut merged_coupled = newer.coupled_train_numbers.clone();
+    for num in &older.coupled_train_numbers {
+        if !merged_coupled.contains(num) {
+            merged_coupled.push(num.clone());
+        }
+    }
+    let (train_number_override, train_number_provenance) = if newer.train_number_override.is_some()
+    {
+        (
+            newer.train_number_override.clone(),
+            newer.train_number_provenance.clone(),
+        )
+    } else {
+        (
+            older.train_number_override.clone(),
+            older.train_number_provenance.clone(),
+        )
+    };
     let merged_hints = merge_coupling_hints(&newer.coupling_hints, &older.coupling_hints);
     TripRt {
         trip_delay_sec: newer.trip_delay_sec.or(older.trip_delay_sec),
@@ -220,10 +244,10 @@ fn merge_non_unavailable(
         vehicle_sequence_available: newer
             .vehicle_sequence_available
             .or(older.vehicle_sequence_available),
-        train_number_override: newer
-            .train_number_override
-            .clone()
-            .or_else(|| older.train_number_override.clone()),
+        train_number_override,
+        coupled_train_numbers: merged_coupled,
+        train_number_provenance,
+        track_override_provenance: merged_track_prov,
     }
 }
 
@@ -253,6 +277,7 @@ fn retain_and_backfill_rt(
             && fresh.coupling_hints.is_empty()
             && fresh.vehicle_sequence_available.is_none()
             && fresh.train_number_override.is_none()
+            && fresh.coupled_train_numbers.is_empty()
         {
             continue;
         }
