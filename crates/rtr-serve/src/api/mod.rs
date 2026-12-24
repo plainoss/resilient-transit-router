@@ -2475,6 +2475,7 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView + Sync, F: Fore
                     });
                 }
             }
+            existing_cands.retain(|c| !fallback_has_broken_live_transfer(c.alt, c.li));
             let deduped = dedup_fallback_cands(existing_cands);
             let keep_idxs = prune_fallback_cand_indices(&deduped);
             let pruned_deps: Vec<i64> = keep_idxs
@@ -2803,6 +2804,23 @@ fn fallback_max_internal_wait_sec(alt: &ResilientItinerary, li: usize) -> i64 {
     max_wait
 }
 
+/// Returns `true` when an onward fallback chain contains an internal transfer
+/// that is already infeasible under live RT times (e.g. a static-pass candidate
+/// like `ICE 691 (+61m) -> RE14b` with effective wait `-43m`).
+fn fallback_has_broken_live_transfer(alt: &ResilientItinerary, li: usize) -> bool {
+    let mut prev_eff_arr: Option<i64> = None;
+    for leg in alt.legs.iter().skip(li) {
+        if let Some(pa) = prev_eff_arr {
+            let next_eff_dep = leg.rt_dep.map_or(leg.sched_dep.get(), RtEpoch::get);
+            if next_eff_dep < pa {
+                return true;
+            }
+        }
+        prev_eff_arr = Some(leg.rt_arr.map_or(leg.sched_arr.get(), RtEpoch::get));
+    }
+    false
+}
+
 /// Returns `true` when an onward fallback chain starts on a *different* trip
 /// than `prev_trip_idx` and later transfers *back* onto `prev_trip_idx` (e.g.
 /// leaving `ICE 28` at Berlin Südkreuz for `ICE 12` to Erfurt only to re-board
@@ -3050,6 +3068,10 @@ fn build_transfer_fallbacks(
             viable: onward_catch_prob(alt, 0) >= 0.05,
         });
     }
+    // Unconditionally drop chains with a physically impossible negative live
+    // inter-leg transfer (e.g. static-pass `ICE 691 (+61m) -> RE14b` = `-43m`)
+    // *before* dedup so they never evict a viable sibling or receive probability mass.
+    raw_cands.retain(|c| !fallback_has_broken_live_transfer(c.alt, c.li));
     let mut deduped = dedup_fallback_cands(raw_cands);
     let origin_cluster = it
         .legs
@@ -3263,6 +3285,7 @@ fn build_origin_cancel_fallbacks(
             viable,
         });
     }
+    raw_cands.retain(|c| !fallback_has_broken_live_transfer(c.alt, c.li));
     let deduped = dedup_fallback_cands(raw_cands);
     let keep_idxs = prune_fallback_cand_indices(&deduped);
     let mut cands: Vec<&ResilientItinerary> = keep_idxs
@@ -11003,7 +11026,7 @@ mod tests {
             vec![
                 mk_leg(2, "S6", "S", "FSD", "LAN", 1, 2, 733, 747),
                 mk_leg(3, "RB68", "RB", "LAN", "FRA", 2, 0, 758, 767),
-                mk_leg(4, "ICE 27", "ICE", "FRA", "NUE", 0, 4, 739, 870),
+                mk_leg(4, "ICE 27", "ICE", "FRA", "NUE", 0, 4, 772, 870),
             ],
         );
         // Clean onward backup: FSD -> Hanau -> NUE (never revisits FRA).
@@ -12895,5 +12918,19 @@ mod tests {
         assert!(fallback_reboards_incoming_trip(&reboard, 0, t_re50));
         assert!(!fallback_reboards_incoming_trip(&reboard, 0, t_ice672));
         assert!(!fallback_reboards_incoming_trip(&normal, 0, t_re50));
+
+        // 5) Broken negative live inter-leg transfer (e.g. ICE 691 +61m -> RE14b = -43m)
+        //    is rejected while scheduled-valid and positive-live transfers remain allowed.
+        let mut broken_leg0 = mk_leg(t_ice672, fsd, kas, 0, 1);
+        broken_leg0.sched_arr = SchedEpoch::from_utc(anchor + 1800);
+        broken_leg0.rt_arr = Some(RtEpoch::from_utc(anchor + 1800 + 61 * 60));
+        let mut next_leg1 = mk_leg(t_norm1, kas, haj, 0, 1);
+        next_leg1.sched_dep = SchedEpoch::from_utc(anchor + 1800 + 18 * 60);
+        let broken_live = mk_it(vec![broken_leg0.clone(), next_leg1.clone()]);
+        assert!(fallback_has_broken_live_transfer(&broken_live, 0));
+        assert!(!fallback_has_broken_live_transfer(&broken_live, 1));
+        next_leg1.rt_dep = Some(RtEpoch::from_utc(anchor + 1800 + 65 * 60));
+        let feasible_live = mk_it(vec![broken_leg0, next_leg1]);
+        assert!(!fallback_has_broken_live_transfer(&feasible_live, 0));
     }
 }
