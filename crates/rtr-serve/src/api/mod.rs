@@ -3679,6 +3679,203 @@ fn reconcile_all_views_topologically(
     }
 }
 
+/// True for non-rail modes so parallel road/water services sharing a station
+/// cluster and rounded departure/arrival minute are never collapsed with rail.
+fn is_non_rail_service_class(sc: &str) -> bool {
+    matches!(
+        sc.trim().to_ascii_uppercase().as_str(),
+        "BUS" | "TRAM" | "STR" | "U" | "SUBWAY" | "METRO" | "FERRY" | "SHIP" | "TAXI" | "SEV"
+    )
+}
+
+/// Extracts the leading numeric/base platform identifier (e.g. `"6 A-C"` -> `"6"`,
+/// `"6b"` -> `"6"`, `"Bus"` -> `"BUS"`) so coupled wing halves or sector-annotated
+/// tracks match while distinct physical tracks (`"6"` vs `"7"`) do not collapse.
+fn normalize_track_base(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let digit_end = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_end > 0 {
+        return trimmed.get(..digit_end).unwrap_or(trimmed).to_string();
+    }
+    trimmed.to_uppercase()
+}
+
+fn legs_physically_conflict(a: &LegApiView, b: &LegApiView) -> bool {
+    if is_non_rail_service_class(&a.service_class) != is_non_rail_service_class(&b.service_class) {
+        return true;
+    }
+    if let (Some(ta), Some(tb)) = (a.dep_track.as_deref(), b.dep_track.as_deref()) {
+        let ba = normalize_track_base(ta);
+        let bb = normalize_track_base(tb);
+        if !ba.is_empty() && !bb.is_empty() && ba != bb {
+            return true;
+        }
+    }
+    if let (Some(ta), Some(tb)) = (a.arr_track.as_deref(), b.arr_track.as_deref()) {
+        let ba = normalize_track_base(ta);
+        let bb = normalize_track_base(tb);
+        if !ba.is_empty() && !bb.is_empty() && ba != bb {
+            return true;
+        }
+    }
+    false
+}
+
+fn itineraries_physically_conflict(a: &ItineraryApiView, b: &ItineraryApiView) -> bool {
+    a.legs.len() != b.legs.len()
+        || a.legs
+            .iter()
+            .zip(b.legs.iter())
+            .any(|(la, lb)| legs_physically_conflict(la, lb))
+}
+
+/// Collapses display-duplicate itineraries that share identical
+/// `(from_name, to_name, scheduled_dep_min, scheduled_arr_min)` across every
+/// leg and the same `is_canceled` flag — e.g. coupled wing halves
+/// (`ICE 856`/`ICE 846` `ICE 10` Braunschweig->Hannover), cross-border
+/// `S`/`IC` duplicates (`Schaffhausen->Zürich HB`), and `FV 90`/`RJX`
+/// (`Salzburg->Wien`). Whole-minute times tolerate cross-feed second rounding.
+/// Never collapses rail with non-rail or conflicting physical track bases, and
+/// never drops any `best_*` winner or `touches_sim` (`What-if`) itinerary.
+fn dedup_physical_schedule_aliases<W, S>(
+    views: &mut Vec<ItineraryApiView>,
+    is_winner: W,
+    touches_sim: S,
+) where
+    W: Fn(&str) -> bool,
+    S: Fn(&ItineraryApiView) -> bool,
+{
+    if views.len() <= 1 {
+        return;
+    }
+    type PhysLegKey = (String, String, i64, i64);
+    type PhysKey = (bool, Vec<PhysLegKey>);
+    fn rank_of(it: &ItineraryApiView) -> (bool, usize, std::cmp::Reverse<usize>, i64, &str) {
+        let opaque_fv_count = it
+            .legs
+            .iter()
+            .filter(|l| l.route_short.starts_with("FV "))
+            .count();
+        let richness = it
+            .legs
+            .iter()
+            .map(|l| {
+                usize::from(l.dep_track.is_some())
+                    + usize::from(l.arr_track.is_some())
+                    + usize::from(l.dep_delay_sec.is_some() || l.arr_delay_sec.is_some())
+            })
+            .sum::<usize>();
+        let exp_arr_key = it
+            .metrics
+            .expected_arr_min
+            .filter(|v| v.is_finite())
+            .map_or(i64::MAX, |v| (v * 100.0).round() as i64);
+        (
+            !it.metrics.has_forecast,
+            opaque_fv_count,
+            std::cmp::Reverse(richness),
+            exp_arr_key,
+            it.id.as_str(),
+        )
+    }
+    let is_protected = |it: &ItineraryApiView| is_winner(&it.id) || touches_sim(it);
+    let mut groups: HashMap<PhysKey, Vec<usize>> = HashMap::with_capacity(views.len());
+    let mut keep = vec![false; views.len()];
+    for (idx, it) in views.iter().enumerate() {
+        if it.legs.is_empty() {
+            if let Some(k) = keep.get_mut(idx) {
+                *k = true;
+            }
+            continue;
+        }
+        let key: PhysKey = (
+            it.is_canceled,
+            it.legs
+                .iter()
+                .map(|l| {
+                    (
+                        l.from_name.trim().to_lowercase(),
+                        l.to_name.trim().to_lowercase(),
+                        l.scheduled_dep_min,
+                        l.scheduled_arr_min,
+                    )
+                })
+                .collect(),
+        );
+        let bucket = groups.entry(key).or_default();
+        let it_prot = is_protected(it);
+        if it_prot {
+            // Drop any compatible non-protected alias already kept; keep all
+            // protected itineraries (both winners and What-if simulated trips).
+            bucket.retain(|&prev_idx| {
+                let Some(prev) = views.get(prev_idx) else {
+                    return false;
+                };
+                if !is_protected(prev) && !itineraries_physically_conflict(prev, it) {
+                    if let Some(pk) = keep.get_mut(prev_idx) {
+                        *pk = false;
+                    }
+                    return false;
+                }
+                true
+            });
+            bucket.push(idx);
+            if let Some(nk) = keep.get_mut(idx) {
+                *nk = true;
+            }
+            continue;
+        }
+        // Non-protected candidate: drop if a compatible protected entry exists;
+        // otherwise collapse against any compatible non-protected entry.
+        let mut suppressed_by_protected = false;
+        let mut matched_unprotected_slot: Option<usize> = None;
+        for (slot, &prev_idx) in bucket.iter().enumerate() {
+            let Some(prev) = views.get(prev_idx) else {
+                continue;
+            };
+            if itineraries_physically_conflict(prev, it) {
+                continue;
+            }
+            if is_protected(prev) {
+                suppressed_by_protected = true;
+                break;
+            }
+            matched_unprotected_slot.get_or_insert(slot);
+        }
+        if suppressed_by_protected {
+            continue;
+        }
+        if let Some(slot) = matched_unprotected_slot {
+            if let Some(prev_idx_ref) = bucket.get_mut(slot) {
+                let prev_idx = *prev_idx_ref;
+                let replace = views
+                    .get(prev_idx)
+                    .is_some_and(|prev| rank_of(it) < rank_of(prev));
+                if replace {
+                    if let Some(pk) = keep.get_mut(prev_idx) {
+                        *pk = false;
+                    }
+                    *prev_idx_ref = idx;
+                    if let Some(nk) = keep.get_mut(idx) {
+                        *nk = true;
+                    }
+                }
+            }
+        } else {
+            bucket.push(idx);
+            if let Some(nk) = keep.get_mut(idx) {
+                *nk = true;
+            }
+        }
+    }
+    let mut i = 0usize;
+    views.retain(|_| {
+        let k = keep.get(i).copied().unwrap_or(false);
+        i = i.saturating_add(1);
+        k
+    });
+}
+
 /// Drops earlier `origin_cancel_fallbacks` strictly dominated after topological
 /// reconciliation by a later-departing viable option with lower `expected_final_arr_min`
 /// (by `> 0.5m` to ignore Monte Carlo noise) and equal-or-better `catch_prob`.
@@ -5513,6 +5710,16 @@ async fn execute_route(
                     .is_some_and(|k| sim_set.contains(k.journey_uid().as_str()))
         })
     };
+    let is_winner = |id: &str| {
+        route.best_tradeoff_id.as_deref() == Some(id)
+            || route.best_reliable_id.as_deref() == Some(id)
+            || route.best_mean_id.as_deref() == Some(id)
+            || route.best_cvar90_id.as_deref() == Some(id)
+            || route.best_p90_id.as_deref() == Some(id)
+    };
+    if req.include_alternatives {
+        dedup_physical_schedule_aliases(&mut itineraries, is_winner, touches_sim);
+    }
     let mut detour_dropped = 0usize;
     let mut api_truncated = false;
     if req.include_alternatives && itineraries.len() > effective_limit {
@@ -5530,13 +5737,6 @@ async fn execute_route(
             })
             .unwrap_or(0.0);
         let max_detour = min_dur * 2.5 + 45.0;
-        let is_winner = |id: &str| {
-            route.best_tradeoff_id.as_deref() == Some(id)
-                || route.best_reliable_id.as_deref() == Some(id)
-                || route.best_mean_id.as_deref() == Some(id)
-                || route.best_cvar90_id.as_deref() == Some(id)
-                || route.best_p90_id.as_deref() == Some(id)
-        };
         let mut kept: Vec<ItineraryApiView> = itineraries
             .into_iter()
             .filter(|i| {
@@ -11240,6 +11440,212 @@ mod tests {
         assert_eq!(
             deduped_fc.first().map(|c| c.alt.id.as_str()),
             Some("it_066daf752ab5")
+        );
+    }
+
+    #[test]
+    fn dedup_physical_schedule_aliases_collapses_wing_and_fv_dups_keeping_winner() {
+        let mk_leg =
+            |from: &str, to: &str, dep: i64, arr: i64, rs: &str, trk: Option<&str>| LegApiView {
+                trip_idx: 0,
+                trip_id: "t".into(),
+                raw_trip_id: "t".into(),
+                line_name: rs.into(),
+                route_short: rs.into(),
+                train_cat: "ICE".into(),
+                service_class: "ICE".into(),
+                is_long_distance: true,
+                from_id: "a".into(),
+                to_id: "b".into(),
+                from_stop: "a".into(),
+                from_name: from.into(),
+                to_stop: "b".into(),
+                to_name: to.into(),
+                sched_dep: SchedEpoch::from_utc(dep * 60),
+                sched_arr: SchedEpoch::from_utc(arr * 60),
+                rt_dep: None,
+                rt_arr: None,
+                dep_delay_sec: None,
+                arr_delay_sec: None,
+                live_delay_min: None,
+                live_dep_delay_min: None,
+                live_arr_delay_min: None,
+                dep_min: dep,
+                arr_min: arr,
+                scheduled_dep_min: dep,
+                scheduled_arr_min: arr,
+                rt_state: RealtimeState::Scheduled,
+                live_canceled: false,
+                track_changed: false,
+                dep_track_changed: false,
+                arr_track_changed: false,
+                dep_track: trk.map(str::to_string),
+                arr_track: None,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                has_forecast: true,
+                is_ml_forecast: true,
+                is_telemetry_missing: false,
+                p_cancel: None,
+                p_delay_gt5: None,
+                p_delay_gt15: None,
+                expected_delay_min: None,
+                expected_dep_delay_min: None,
+                expected_arr_delay_min: None,
+                live_upstream_delay_min: None,
+                live_upstream_station: None,
+                to_station_rho: 0.0,
+                is_bottleneck_hub: false,
+                to_bottleneck_added_delay: 0.0,
+                arr_delay_pmf: Vec::new(),
+                terminus_name: Some(to.into()),
+                forecast_reason: None,
+                is_delayed_earlier_catch: false,
+                boarding_suggestion: None,
+                portion_warning: None,
+            };
+        let mk_view = |id: &str, leg: LegApiView, exp_arr: f64| ItineraryApiView {
+            id: id.into(),
+            dep_sched: leg.sched_dep,
+            arr_sched: leg.sched_arr,
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: leg.dep_min,
+            arr_min: leg.arr_min,
+            scheduled_dep_min: leg.scheduled_dep_min,
+            scheduled_arr_min: leg.scheduled_arr_min,
+            scheduled_duration_min: (leg.scheduled_arr_min - leg.scheduled_dep_min) as f64,
+            effective_dep_min: None,
+            effective_arr_min: None,
+            effective_duration_min: None,
+            has_delayed_earlier_catch: false,
+            scheduled_wait_min: 0.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            transit_keys: Vec::new(),
+            legs: vec![leg],
+            from_static_pass: false,
+            is_canceled: false,
+            canceled_reason: None,
+            canceled_source: None,
+            metrics: MetricsApiView {
+                has_forecast: true,
+                expected_arr_min: Some(exp_arr),
+                expected_duration_min: None,
+                p10_duration_min: None,
+                p50_duration_min: None,
+                p80_duration_min: None,
+                p90_duration_min: None,
+                p95_duration_min: None,
+                cvar90_duration_min: None,
+                entropic_score_min: None,
+                prob_no_missed_transfer: None,
+                prob_origin_cancel: None,
+                prob_on_time_10m: None,
+                prob_on_time_15m: None,
+                prob_zugbindung_lifted_20m: None,
+                prob_fahrgastrechte_60m: None,
+                p90_arr_min: None,
+                cvar90_arr_min: None,
+                delta_vs_fastest_min: None,
+                prob_within_fastest_20m: None,
+                prob_arrive_by_deadline: None,
+                is_pareto_optimal: false,
+                is_fsd_dominated: false,
+                fsd_dominated_by: None,
+                arrival_peaks: Vec::new(),
+            },
+            risk_upper_bound: 0,
+            score: None,
+            forecast_status: "full",
+            forecast_opens_in_min: None,
+            transfer_nodes: Vec::new(),
+            origin_cancel_fallbacks: Vec::new(),
+            cascade_scenarios: Vec::new(),
+            bottleneck_warnings: Vec::new(),
+        };
+        // Wing pair: ICE 856 (winner) vs ICE 846 (non-winner) vs simulated ICE 846.
+        // Distinct tracks and non-rail modes must not collapse.
+        let mut bus_leg = mk_leg("Salzburg Hbf", "Wien Hbf", 1147, 1292, "SEV 1", Some("2"));
+        bus_leg.service_class = "SEV".into();
+        let mut views = vec![
+            mk_view(
+                "it_wing_a",
+                mk_leg(
+                    "Braunschweig Hbf",
+                    "Hannover Hbf",
+                    1010,
+                    1048,
+                    "ICE 856",
+                    Some("6"),
+                ),
+                1050.0,
+            ),
+            mk_view(
+                "it_wing_b",
+                mk_leg(
+                    "Braunschweig Hbf",
+                    "Hannover Hbf",
+                    1010,
+                    1048,
+                    "ICE 846",
+                    Some("6 A-C"),
+                ),
+                1049.0,
+            ),
+            mk_view(
+                "it_wing_sim",
+                mk_leg(
+                    "Braunschweig Hbf",
+                    "Hannover Hbf",
+                    1010,
+                    1048,
+                    "ICE 846",
+                    Some("6"),
+                ),
+                1065.0,
+            ),
+            mk_view(
+                "it_diff_track",
+                mk_leg(
+                    "Braunschweig Hbf",
+                    "Hannover Hbf",
+                    1010,
+                    1048,
+                    "ICE 999",
+                    Some("7"),
+                ),
+                1050.0,
+            ),
+            // Opaque FV 90 vs RJX 69 (RJX preferred!), plus parallel SEV bus (kept!).
+            mk_view(
+                "it_fv90",
+                mk_leg("Salzburg Hbf", "Wien Hbf", 1147, 1292, "FV 90", None),
+                1295.0,
+            ),
+            mk_view(
+                "it_rjx",
+                mk_leg("Salzburg Hbf", "Wien Hbf", 1147, 1292, "RJX", Some("2")),
+                1295.0,
+            ),
+            mk_view("it_sev", bus_leg, 1300.0),
+        ];
+        dedup_physical_schedule_aliases(
+            &mut views,
+            |id| id == "it_wing_a",
+            |it| it.id == "it_wing_sim",
+        );
+        let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "it_wing_a",
+                "it_wing_sim",
+                "it_diff_track",
+                "it_rjx",
+                "it_sev"
+            ]
         );
     }
 }
