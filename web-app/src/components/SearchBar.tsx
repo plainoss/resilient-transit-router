@@ -568,7 +568,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
                   onClick={() => {
                     setTimeVal('');
                     setTimeMode('dep');
-                    onUpdateSearch({ time: undefined, timeMode: 'dep', winStart: undefined });
+                    onUpdateSearch({ time: undefined, timeMode: 'dep', winStart: undefined, winSpan: undefined });
                   }}
                 >
                   {isToday && timeMode === 'dep' ? 'Now' : 'Clear'}
@@ -584,7 +584,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
               aria-pressed={timeMode === 'dep'}
               onClick={() => {
                 setTimeMode('dep');
-                onUpdateSearch({ timeMode: 'dep', time: timeVal || undefined, winStart: undefined });
+                onUpdateSearch({ timeMode: 'dep', time: timeVal || undefined, winStart: undefined, winSpan: undefined });
               }}
             >
               {timeMode === 'dep' && <IconCheck size={16} />}
@@ -598,7 +598,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
                 const fallbackTime = timeVal || '18:00';
                 setTimeMode('arr');
                 setTimeVal(fallbackTime);
-                onUpdateSearch({ timeMode: 'arr', time: fallbackTime, winStart: undefined });
+                onUpdateSearch({ timeMode: 'arr', time: fallbackTime, winStart: undefined, winSpan: undefined });
               }}
             >
               {timeMode === 'arr' && <IconCheck size={16} />}
