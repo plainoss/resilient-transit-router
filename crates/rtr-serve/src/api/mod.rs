@@ -3465,8 +3465,10 @@ fn fallback_arr_dist_from_view(it: &ItineraryApiView, plan_sched_arr_min: f64) -
 /// Reconciles physical arrival/duration metrics with real capped fallback trains so
 /// expected arrival, quantiles, CVaR90, EU passenger-rights (>=60m), and deadline
 /// probabilities reflect actual fallback arrivals (including each fallback's full
-/// downstream distribution when present in `fb_dists`) rather than collapsing to
-/// `sched + miss_penalty` or a single point-mass arrival.
+/// downstream distribution when present in `fb_dists`, or conditioned suffix
+/// distribution in `cond_dists` when a transfer fallback joins `source_it_id`
+/// mid-journey at `start_leg > 0`) rather than collapsing to `sched + miss_penalty`
+/// or a single point-mass arrival.
 #[allow(clippy::too_many_arguments)]
 fn reconcile_metrics_with_fallbacks(
     metrics: &mut MetricsApiView,
@@ -3477,6 +3479,7 @@ fn reconcile_metrics_with_fallbacks(
     deadline_min: Option<f64>,
     theta: f64,
     fb_dists: &HashMap<String, FallbackArrDist>,
+    cond_dists: &HashMap<(usize, usize), FallbackArrDist>,
 ) {
     if !metrics.has_forecast {
         return;
@@ -3485,15 +3488,9 @@ fn reconcile_metrics_with_fallbacks(
     let mut fb_sum = 0.0f64;
     let mut fb_fgr60_mass = 0.0f64;
     let mut fb_miss_dl_mass = 0.0f64;
-    for fb in transfer_nodes
-        .iter_mut()
-        .flat_map(|tn| tn.fallbacks.iter_mut())
-        .chain(origin_cancel_fallbacks.iter_mut())
-    {
-        let dist_opt = fb
-            .source_it_id
-            .as_deref()
-            .and_then(|id| fb_dists.get(id))
+    let mut apply_fb = |fb: &mut FallbackOptionApiView, cond_opt: Option<&FallbackArrDist>| {
+        let dist_opt = cond_opt
+            .or_else(|| fb.source_it_id.as_deref().and_then(|id| fb_dists.get(id)))
             .or(fb.synth_dist.as_ref());
         if let Some(dist) = dist_opt
             && dist.expected_arr_min.is_finite()
@@ -3502,10 +3499,10 @@ fn reconcile_metrics_with_fallbacks(
             fb.expected_added_delay_min = dist.expected_arr_min - plan_sched_arr_min;
         }
         if fb.joint_prob <= 1e-9 || !fb.joint_prob.is_finite() {
-            continue;
+            return;
         }
         if !fb.expected_final_arr_min.is_finite() {
-            continue;
+            return;
         }
         let jp = fb.joint_prob.clamp(0.0, 1.0);
         fb_sum += jp;
@@ -3550,6 +3547,14 @@ fn reconcile_metrics_with_fallbacks(
                 fb_miss_dl_mass += jp;
             }
         }
+    };
+    for (ti, tn) in transfer_nodes.iter_mut().enumerate() {
+        for (fi, fb) in tn.fallbacks.iter_mut().enumerate() {
+            apply_fb(fb, cond_dists.get(&(ti, fi)));
+        }
+    }
+    for fb in origin_cancel_fallbacks.iter_mut() {
+        apply_fb(fb, None);
     }
     if fb_sum <= 1e-6 {
         return;
@@ -3648,6 +3653,166 @@ fn reconcile_metrics_with_fallbacks(
     );
 }
 
+/// Computes the arrival distribution of `src` conditioned on boarding leg
+/// `start_leg` (`start_leg > 0`), dropping all upstream transfer miss risk from
+/// legs `0..start_leg` while keeping onward transfer fallbacks (`>= start_leg`)
+/// and the final leg's delay PMF.
+fn conditioned_suffix_arr_dist(
+    src: &ItineraryApiView,
+    src_idx: usize,
+    start_leg: usize,
+    deadline_min: Option<f64>,
+    dist_map: &HashMap<String, FallbackArrDist>,
+    cond_cache: &HashMap<(usize, usize, usize), FallbackArrDist>,
+) -> Option<FallbackArrDist> {
+    if src.is_canceled || !src.metrics.has_forecast || start_leg == 0 || start_leg >= src.legs.len()
+    {
+        return None;
+    }
+    let last = src.legs.last()?;
+    if !last.has_forecast {
+        return None;
+    }
+    let mut arr_atoms: Vec<(f64, f64)> = Vec::new();
+    let mut reach = 1.0f64;
+    for (ti, tn) in src.transfer_nodes.iter().enumerate().skip(start_leg) {
+        let cp = tn.catch_prob.filter(|c| c.is_finite())?.clamp(0.0, 1.0);
+        let miss_mass = reach * (1.0 - cp);
+        if miss_mass > 1e-12 {
+            // Prefer `trigger_prob` (already conditional on reaching `tn`) so an
+            // upstream `catch_prob == 0.0` in `0..start_leg` — which zeroes out
+            // `joint_prob` — does not break suffix conditioning.
+            let mut pos_fbs: Vec<(usize, &FallbackOptionApiView, f64)> = tn
+                .fallbacks
+                .iter()
+                .enumerate()
+                .filter_map(|(fi, on_fb)| {
+                    (on_fb.trigger_prob.is_finite()
+                        && on_fb.trigger_prob > 1e-12
+                        && on_fb.expected_final_arr_min.is_finite())
+                    .then_some((fi, on_fb, on_fb.trigger_prob))
+                })
+                .collect();
+            if pos_fbs.is_empty() {
+                pos_fbs = tn
+                    .fallbacks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(fi, on_fb)| {
+                        (on_fb.joint_prob.is_finite()
+                            && on_fb.joint_prob > 1e-12
+                            && on_fb.expected_final_arr_min.is_finite())
+                        .then_some((fi, on_fb, on_fb.joint_prob))
+                    })
+                    .collect();
+            }
+            let sum_jp: f64 = pos_fbs.iter().map(|(_, _, p)| *p).sum();
+            if sum_jp <= 1e-12 {
+                return None;
+            }
+            for (fi, on_fb, p) in pos_fbs {
+                let w = miss_mass * (p / sum_jp);
+                let on_dist = cond_cache
+                    .get(&(src_idx, ti, fi))
+                    .or_else(|| {
+                        on_fb
+                            .source_it_id
+                            .as_deref()
+                            .and_then(|id| dist_map.get(id))
+                    })
+                    .or(on_fb.synth_dist.as_ref());
+                if let Some(d) = on_dist
+                    && !d.arr_atoms.is_empty()
+                {
+                    let d_sum: f64 = d.arr_atoms.iter().map(|(_, dw)| *dw).sum();
+                    if d_sum > 1e-12 {
+                        for &(am, dw) in &d.arr_atoms {
+                            arr_atoms.push((am, w * (dw / d_sum)));
+                        }
+                        continue;
+                    }
+                }
+                arr_atoms.push((on_fb.expected_final_arr_min, w));
+            }
+        }
+        reach *= cp;
+    }
+    let arr_sched_min = last.scheduled_arr_min as f64;
+    if reach > 1e-12 {
+        let pmf_sum: f64 = if last.arr_delay_pmf.len() >= rtr_routing::NUM_DELAY_BINS {
+            last.arr_delay_pmf
+                .iter()
+                .take(rtr_routing::NUM_DELAY_BINS)
+                .map(|&p| {
+                    if p.is_finite() {
+                        f64::from(p).max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .sum()
+        } else {
+            0.0
+        };
+        if pmf_sum > 1e-12 {
+            for (idx, (&p, &(lo, hi))) in last
+                .arr_delay_pmf
+                .iter()
+                .zip(rtr_routing::DELAY_BIN_BOUNDS_MIN.iter())
+                .enumerate()
+            {
+                let pf = if p.is_finite() {
+                    f64::from(p).max(0.0)
+                } else {
+                    0.0
+                };
+                if pf <= 0.0 {
+                    continue;
+                }
+                let mid = if idx == 0 { 0.0 } else { 0.5 * (lo + hi) };
+                arr_atoms.push((arr_sched_min + mid, reach * (pf / pmf_sum)));
+            }
+        } else {
+            let exp_d = finite_opt(last.expected_arr_delay_min)
+                .or_else(|| finite_opt(last.live_arr_delay_min))
+                .unwrap_or(0.0);
+            arr_atoms.push((arr_sched_min + exp_d, reach));
+        }
+    }
+    let total_w: f64 = arr_atoms.iter().map(|(_, w)| *w).sum();
+    if total_w <= 1e-12 {
+        return None;
+    }
+    for (_, w) in &mut arr_atoms {
+        *w /= total_w;
+    }
+    let expected_arr_min: f64 = arr_atoms.iter().map(|(a, w)| a * w).sum();
+    if !expected_arr_min.is_finite() {
+        return None;
+    }
+    let prob_fahrgastrechte_60m: f64 = arr_atoms
+        .iter()
+        .filter(|(a, _)| *a - arr_sched_min >= 60.0 - 1e-6)
+        .map(|(_, w)| *w)
+        .sum::<f64>()
+        .clamp(0.0, 1.0);
+    let prob_arrive_by_deadline = deadline_min.map(|dl| {
+        arr_atoms
+            .iter()
+            .filter(|(a, _)| *a <= dl + 1e-6)
+            .map(|(_, w)| *w)
+            .sum::<f64>()
+            .clamp(0.0, 1.0)
+    });
+    Some(FallbackArrDist {
+        arr_atoms,
+        expected_arr_min,
+        arr_sched_min,
+        prob_fahrgastrechte_60m,
+        prob_arrive_by_deadline,
+    })
+}
+
 /// Reconciles all itinerary views in dependency post-order over `source_it_id`
 /// fallback edges (breaking ties with later-departing/arriving alternatives first)
 /// so chained fallbacks (e.g. `IC 55 -> ICE 42 -> IC 87`, even at equal `(dep, arr)`)
@@ -3723,10 +3888,53 @@ fn reconcile_all_views_topologically(
             }
         }
     }
+    let mut cond_cache: HashMap<(usize, usize, usize), FallbackArrDist> = HashMap::new();
     for i in order {
         let Some(&plan_sched_arr_min) = plan_sched_arr_mins.get(i) else {
             continue;
         };
+        let mut cond_overrides: HashMap<(usize, usize), FallbackArrDist> = HashMap::new();
+        if let Some(v) = views.get(i) {
+            for (ti, tn) in v.transfer_nodes.iter().enumerate() {
+                for (fi, fb) in tn.fallbacks.iter().enumerate() {
+                    let Some(src_id) = fb.source_it_id.as_deref() else {
+                        continue;
+                    };
+                    let Some(&src_idx) = idx_by_id.get(src_id) else {
+                        continue;
+                    };
+                    let Some(src_v) = views.get(src_idx) else {
+                        continue;
+                    };
+                    let Some(start_leg) = src_v.legs.len().checked_sub(fb.fallback_legs.len())
+                    else {
+                        continue;
+                    };
+                    if start_leg == 0 || fb.fallback_legs.is_empty() {
+                        continue;
+                    }
+                    let matches_leg = src_v.legs.get(start_leg).is_some_and(|l| {
+                        fb.fallback_legs.first().is_some_and(|fl| {
+                            l.trip_id == fl.trip_id && l.scheduled_dep_min == fl.dep_min
+                        })
+                    });
+                    if !matches_leg {
+                        continue;
+                    }
+                    if let Some(cond_d) = conditioned_suffix_arr_dist(
+                        src_v,
+                        src_idx,
+                        start_leg,
+                        deadline_min,
+                        &dist_map,
+                        &cond_cache,
+                    ) {
+                        cond_cache.insert((i, ti, fi), cond_d.clone());
+                        cond_overrides.insert((ti, fi), cond_d);
+                    }
+                }
+            }
+        }
         let Some(v) = views.get_mut(i) else {
             continue;
         };
@@ -3740,6 +3948,7 @@ fn reconcile_all_views_topologically(
             deadline_min,
             theta,
             &dist_map,
+            &cond_overrides,
         );
         if !v.is_canceled {
             v.score = v.metrics.entropic_score_min;
@@ -7162,6 +7371,7 @@ mod tests {
             Some(380.0),
             0.025,
             &HashMap::new(),
+            &HashMap::new(),
         );
         assert!(m.expected_duration_min.unwrap() > 395.0);
         assert!(m.cvar90_duration_min.unwrap() >= m.p90_duration_min.unwrap());
@@ -7309,6 +7519,7 @@ mod tests {
             None,
             0.025,
             &HashMap::new(),
+            &HashMap::new(),
         );
         assert!(
             heavy.cvar90_duration_min.unwrap() >= 110.0,
@@ -7357,6 +7568,7 @@ mod tests {
             317.0,
             Some(380.0),
             0.025,
+            &HashMap::new(),
             &HashMap::new(),
         );
         let viable_alt = mk_view("viable_alt", 360.0, 370.0, 0.99);
@@ -9640,6 +9852,7 @@ mod tests {
             None,
             0.05,
             &fb_dists,
+            &HashMap::new(),
         );
         assert!((oc_zero.first().unwrap().expected_final_arr_min - 1126.51).abs() < 1e-6);
     }
@@ -11353,6 +11566,7 @@ mod tests {
             Some(150.0),
             0.05,
             &HashMap::new(),
+            &HashMap::new(),
         );
         assert!(
             m.cvar90_duration_min.unwrap() > 190.0,
@@ -12028,5 +12242,345 @@ mod tests {
         assert_eq!(dedup_exact_doubled_prefix("EC ECM"), "EC ECM");
         assert_eq!(dedup_doubled_prefix("EC ECM"), "ECM");
         assert_eq!(dedup_doubled_prefix("WS"), "WS");
+    }
+
+    #[test]
+    fn conditioned_suffix_arr_dist_drops_upstream_miss_mass() {
+        let mk_leg = |trip_id: &str, dep: i64, arr: i64| LegApiView {
+            trip_idx: 0,
+            trip_id: trip_id.into(),
+            raw_trip_id: trip_id.into(),
+            line_name: trip_id.into(),
+            route_short: trip_id.into(),
+            train_cat: "ICE".into(),
+            service_class: "ICE".into(),
+            is_long_distance: true,
+            from_id: "a".into(),
+            to_id: "b".into(),
+            from_stop: "a".into(),
+            from_name: "A".into(),
+            to_stop: "b".into(),
+            to_name: "B".into(),
+            sched_dep: SchedEpoch::from_utc(dep * 60),
+            sched_arr: SchedEpoch::from_utc(arr * 60),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            live_delay_min: None,
+            live_dep_delay_min: None,
+            live_arr_delay_min: None,
+            dep_min: dep,
+            arr_min: arr,
+            scheduled_dep_min: dep,
+            scheduled_arr_min: arr,
+            rt_state: RealtimeState::Scheduled,
+            live_canceled: false,
+            track_changed: false,
+            dep_track_changed: false,
+            arr_track_changed: false,
+            dep_track: None,
+            arr_track: None,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            has_forecast: true,
+            is_ml_forecast: true,
+            is_telemetry_missing: false,
+            p_cancel: Some(0.0),
+            p_delay_gt5: None,
+            p_delay_gt15: None,
+            expected_delay_min: Some(0.0),
+            expected_dep_delay_min: Some(0.0),
+            expected_arr_delay_min: Some(0.0),
+            live_upstream_delay_min: None,
+            live_upstream_station: None,
+            to_station_rho: 0.0,
+            is_bottleneck_hub: false,
+            to_bottleneck_added_delay: 0.0,
+            arr_delay_pmf: Vec::new(),
+            terminus_name: Some("B".into()),
+            forecast_reason: None,
+            is_delayed_earlier_catch: false,
+            boarding_suggestion: None,
+            portion_warning: None,
+        };
+        let mk_fb = |src_id: &str, exp_arr: f64, jp: f64, flegs: Vec<FallbackLegApiView>| {
+            FallbackOptionApiView {
+                trigger_label: "miss".into(),
+                next_trip_id: "fb".into(),
+                next_route_short: "ICE".into(),
+                next_dep_min: 693,
+                next_live_dep_delay_min: None,
+                next_eff_dep_min: 693.0,
+                wait_added_min: 0.0,
+                scheduled_final_arr_min: 790,
+                expected_final_arr_min: exp_arr,
+                expected_added_delay_min: 0.0,
+                later_than_plan_min: 0,
+                trigger_prob: jp,
+                joint_prob: jp,
+                min_trigger_delay_min: 1,
+                max_trigger_delay_min: 10,
+                catch_prob: 1.0,
+                expected_trigger_arr_min: 690.0,
+                missed_route_short: "ICE".into(),
+                missed_dep_min: 693,
+                walk_min: 5,
+                fallback_legs: flegs,
+                is_delayed_earlier_catch: false,
+                fallback_kind: "transfer",
+                is_synthesized: false,
+                source_it_id: Some(src_id.into()),
+                synth_dist: None,
+            }
+        };
+        let mk_tn = |cp: f64, fbs: Vec<FallbackOptionApiView>| TransferNodeApiView {
+            station_id: "s".into(),
+            station_name: "S".into(),
+            from_station_id: "s".into(),
+            from_station_name: "S".into(),
+            to_station_id: "s".into(),
+            to_station_name: "S".into(),
+            scheduled_buffer_min: 7,
+            effective_buffer_min: Some(7),
+            credited_buffer_min: None,
+            is_delayed_earlier_catch: false,
+            min_transfer_min: 5,
+            default_walk_min: 5,
+            floor_walk_min: Some(5),
+            max_catch_delay_min: 2,
+            catch_prob: Some(cp),
+            is_user_override: false,
+            override_key: Some("s->s".into()),
+            boarding_suggestion: None,
+            guided_catch_prob: None,
+            fallbacks: fbs,
+        };
+        let mk_metrics = |exp_arr: f64, ok_p: f64| MetricsApiView {
+            has_forecast: true,
+            expected_arr_min: Some(exp_arr),
+            expected_duration_min: Some(exp_arr - 671.0),
+            p10_duration_min: None,
+            p50_duration_min: None,
+            p80_duration_min: None,
+            p90_duration_min: None,
+            p95_duration_min: None,
+            cvar90_duration_min: None,
+            entropic_score_min: None,
+            prob_no_missed_transfer: Some(ok_p),
+            prob_origin_cancel: Some(0.0),
+            prob_on_time_10m: None,
+            prob_on_time_15m: None,
+            prob_zugbindung_lifted_20m: None,
+            prob_fahrgastrechte_60m: None,
+            p90_arr_min: None,
+            cvar90_arr_min: None,
+            delta_vs_fastest_min: None,
+            prob_within_fastest_20m: None,
+            prob_arrive_by_deadline: None,
+            is_pareto_optimal: false,
+            is_fsd_dominated: false,
+            fsd_dominated_by: None,
+            arrival_peaks: Vec::new(),
+        };
+        // it_tight: S3 (671->686) -> 7m risky transfer (cp=0.20, miss->900) -> ICE 1073 (693->790).
+        // Whole-itinerary expected arrival is ~878m, but conditioned on boarding ICE 1073
+        // (start_leg=1) expected arrival MUST be 790.0m.
+        let it_tight = ItineraryApiView {
+            id: "it_tight".into(),
+            dep_sched: SchedEpoch::from_utc(671 * 60),
+            arr_sched: SchedEpoch::from_utc(790 * 60),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: 671,
+            arr_min: 790,
+            scheduled_dep_min: 671,
+            scheduled_arr_min: 790,
+            scheduled_duration_min: 119.0,
+            effective_dep_min: None,
+            effective_arr_min: None,
+            effective_duration_min: None,
+            has_delayed_earlier_catch: false,
+            scheduled_wait_min: 0.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: Vec::new(),
+            legs: vec![mk_leg("s3", 671, 686), mk_leg("ice1073", 693, 790)],
+            from_static_pass: false,
+            is_canceled: false,
+            canceled_reason: None,
+            canceled_source: None,
+            metrics: mk_metrics(878.0, 0.20),
+            risk_upper_bound: 0,
+            score: None,
+            forecast_status: "full",
+            forecast_opens_in_min: None,
+            transfer_nodes: vec![mk_tn(0.20, vec![mk_fb("other", 900.0, 0.80, vec![])])],
+            origin_cancel_fallbacks: Vec::new(),
+            cascade_scenarios: Vec::new(),
+            bottleneck_warnings: Vec::new(),
+        };
+        let it_main = ItineraryApiView {
+            id: "it_main".into(),
+            dep_sched: SchedEpoch::from_utc(645 * 60),
+            arr_sched: SchedEpoch::from_utc(750 * 60),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: 645,
+            arr_min: 750,
+            scheduled_dep_min: 645,
+            scheduled_arr_min: 750,
+            scheduled_duration_min: 105.0,
+            effective_dep_min: None,
+            effective_arr_min: None,
+            effective_duration_min: None,
+            has_delayed_earlier_catch: false,
+            scheduled_wait_min: 0.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: Vec::new(),
+            legs: vec![mk_leg("s2", 645, 680), mk_leg("ice100", 687, 750)],
+            from_static_pass: false,
+            is_canceled: false,
+            canceled_reason: None,
+            canceled_source: None,
+            metrics: mk_metrics(750.0, 0.90),
+            risk_upper_bound: 0,
+            score: None,
+            forecast_status: "full",
+            forecast_opens_in_min: None,
+            transfer_nodes: vec![mk_tn(
+                0.90,
+                vec![mk_fb(
+                    "it_tight",
+                    790.0,
+                    0.10,
+                    vec![FallbackLegApiView {
+                        trip_id: "ice1073".into(),
+                        from_id: "a".into(),
+                        to_id: "b".into(),
+                        route_short: "ICE 1073".into(),
+                        from_name: "A".into(),
+                        to_name: "B".into(),
+                        dep_min: 693,
+                        arr_min: 790,
+                        live_dep_delay_min: None,
+                        live_arr_delay_min: None,
+                    }],
+                )],
+            )],
+            origin_cancel_fallbacks: Vec::new(),
+            cascade_scenarios: Vec::new(),
+            bottleneck_warnings: Vec::new(),
+        };
+        let mut views = vec![it_tight, it_main];
+        reconcile_all_views_topologically(&mut views, &[790.0, 750.0], None, 0.05);
+        let fb = views
+            .get(1)
+            .and_then(|v| v.transfer_nodes.first())
+            .and_then(|t| t.fallbacks.first())
+            .expect("main fallback present");
+        assert!(
+            (fb.expected_final_arr_min - 790.0).abs() < 1e-6,
+            "expected 790.0 without upstream S3 miss contamination, got {}",
+            fb.expected_final_arr_min
+        );
+
+        // 3-leg source where upstream transfer (k=0) has catch_prob=0.0 so onward
+        // transfer (k=1) has joint_prob=0.0 but trigger_prob=1.0; plus non-empty
+        // final-leg arr_delay_pmf (50% on-time bin 0, 50% first bin with lo >= 10).
+        let mut last_leg = mk_leg("re14a", 750, 790);
+        let mut pmf = vec![0.0f32; rtr_routing::NUM_DELAY_BINS];
+        if let Some(b0) = pmf.get_mut(0) {
+            *b0 = 0.5;
+        }
+        // Find the first bin with lo >= 10 (e.g. (10,15) -> mid=12.5).
+        let delay_bin = rtr_routing::DELAY_BIN_BOUNDS_MIN
+            .iter()
+            .position(|&(lo, _)| lo >= 10.0)
+            .unwrap_or(1);
+        let delay_mid = rtr_routing::DELAY_BIN_BOUNDS_MIN
+            .get(delay_bin)
+            .map_or(0.0, |&(lo, hi)| 0.5 * (lo + hi));
+        if let Some(bd) = pmf.get_mut(delay_bin) {
+            *bd = 0.5;
+        }
+        last_leg.arr_delay_pmf = pmf;
+        let mut onward_fb = mk_fb("late_alt", 860.0, 0.0, vec![]);
+        onward_fb.trigger_prob = 1.0;
+        let src_3leg = ItineraryApiView {
+            id: "it_3leg".into(),
+            dep_sched: SchedEpoch::from_utc(600 * 60),
+            arr_sched: SchedEpoch::from_utc(790 * 60),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: 600,
+            arr_min: 790,
+            scheduled_dep_min: 600,
+            scheduled_arr_min: 790,
+            scheduled_duration_min: 190.0,
+            effective_dep_min: None,
+            effective_arr_min: None,
+            effective_duration_min: None,
+            has_delayed_earlier_catch: false,
+            scheduled_wait_min: 0.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 2,
+            transit_keys: Vec::new(),
+            legs: vec![
+                mk_leg("s3", 600, 620),
+                mk_leg("ice1073", 693, 740),
+                last_leg,
+            ],
+            from_static_pass: false,
+            is_canceled: false,
+            canceled_reason: None,
+            canceled_source: None,
+            metrics: mk_metrics(920.0, 0.0),
+            risk_upper_bound: 0,
+            score: None,
+            forecast_status: "full",
+            forecast_opens_in_min: None,
+            transfer_nodes: vec![
+                mk_tn(0.0, vec![mk_fb("other", 920.0, 1.0, vec![])]),
+                mk_tn(0.80, vec![onward_fb]),
+            ],
+            origin_cancel_fallbacks: Vec::new(),
+            cascade_scenarios: Vec::new(),
+            bottleneck_warnings: Vec::new(),
+        };
+        // Expected suffix arr = 0.80 * (0.5*790 + 0.5*(790+delay_mid)) + 0.20 * 860
+        let want_exp = 0.80 * (790.0 + 0.5 * delay_mid) + 0.20 * 860.0;
+        let cond = conditioned_suffix_arr_dist(
+            &src_3leg,
+            0,
+            1,
+            Some(800.0),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("conditioned suffix dist");
+        assert!(
+            (cond.expected_arr_min - want_exp).abs() < 1e-6,
+            "want {want_exp}, got {}",
+            cond.expected_arr_min
+        );
+        // fgr60: only the 0.20 miss branch (860 - 790 = 70 >= 60).
+        assert!((cond.prob_fahrgastrechte_60m - 0.20).abs() < 1e-6);
+        // deadline 800: only the 0.80 * 0.5 = 0.40 on-time bin (assuming delay_mid > 10).
+        assert!((cond.prob_arrive_by_deadline.unwrap_or(-1.0) - 0.40).abs() < 1e-6);
+
+        // NaN catch_prob returns None instead of silently dropping remaining mass.
+        let mut nan_src = src_3leg;
+        if let Some(tn1) = nan_src.transfer_nodes.get_mut(1) {
+            tn1.catch_prob = Some(f64::NAN);
+        }
+        assert!(
+            conditioned_suffix_arr_dist(&nan_src, 0, 1, None, &HashMap::new(), &HashMap::new())
+                .is_none()
+        );
     }
 }
