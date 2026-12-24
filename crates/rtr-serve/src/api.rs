@@ -1304,6 +1304,8 @@ struct FallbackOptionApiView {
     missed_dep_min: i64,
     walk_min: i64,
     fallback_legs: Vec<FallbackLegApiView>,
+    #[serde(skip)]
+    source_it_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1909,6 +1911,7 @@ fn build_transfer_fallbacks(
             missed_dep_min: next_sched_dep_min,
             walk_min: min_transfer_min,
             fallback_legs: build_fallback_legs(tt, alt, *li, day_anchor),
+            source_it_id: Some(alt.id.clone()),
         });
         cursor_min = max_trigger_delay_min.saturating_add(1);
     }
@@ -2042,6 +2045,7 @@ fn build_origin_cancel_fallbacks(
             missed_dep_min: first_sched_dep_min,
             walk_min: 0,
             fallback_legs: build_fallback_legs(tt, alt, 0, day_anchor),
+            source_it_id: Some(alt.id.clone()),
         });
     }
     out
@@ -2091,50 +2095,170 @@ fn weighted_cvar(atoms: &[(f64, f64)], alpha: f64) -> f64 {
     }
 }
 
+/// Empirical arrival-minute distribution of a fallback itinerary, used so a
+/// parent itinerary that falls back to `alt` inherits `alt`'s full variance,
+/// downstream miss tail (`p90`/`p95`/`cvar90`), EU >=60m risk, and deadline miss
+/// probability instead of collapsing to a single point-mass arrival.
+#[derive(Clone)]
+struct FallbackArrDist {
+    arr_atoms: Vec<(f64, f64)>,
+    expected_arr_min: f64,
+    arr_sched_min: f64,
+    prob_fahrgastrechte_60m: f64,
+    prob_arrive_by_deadline: Option<f64>,
+}
+
+fn build_residual_duration_atoms(metrics: &MetricsApiView, fallback_dur: f64) -> Vec<(f64, f64)> {
+    if !metrics.has_forecast {
+        return vec![(fallback_dur.max(0.0), 1.0)];
+    }
+    let prev_p10 = metrics.p10_duration_min.unwrap_or(fallback_dur).max(0.0);
+    let prev_p50 = metrics.p50_duration_min.unwrap_or(prev_p10).max(prev_p10);
+    let prev_p80 = metrics.p80_duration_min.unwrap_or(prev_p50).max(prev_p50);
+    let prev_p90 = metrics.p90_duration_min.unwrap_or(prev_p80).max(prev_p80);
+    let prev_p95 = metrics.p95_duration_min.unwrap_or(prev_p90).max(prev_p90);
+    let prev_cvar90 = metrics
+        .cvar90_duration_min
+        .unwrap_or(prev_p95)
+        .max(prev_p90);
+    if prev_cvar90 >= prev_p95 {
+        // Represent the top 10% tail with (prev_p95 @ 0.05, 2*prev_cvar90 - prev_p95 @ 0.05)
+        // so both p95 and CVaR90 of the residual MC distribution are preserved exactly
+        // without crashing a real heavy delay tail on small/moderate fallbacks.
+        let tail_hi = (2.0 * prev_cvar90 - prev_p95).max(prev_cvar90);
+        vec![
+            (prev_p10, 0.20),
+            (prev_p50, 0.30),
+            (prev_p80, 0.30),
+            (prev_p90, 0.10),
+            (prev_p95, 0.05),
+            (tail_hi, 0.05),
+        ]
+    } else {
+        // Flat tail where `prev_p90 <= prev_cvar90 < prev_p95`: split the top 10%
+        // between `prev_p90` and `prev_p95` so CVaR90 matches exactly with zero overshoot.
+        let span = (prev_p95 - prev_p90).max(1e-9);
+        let w_hi = ((prev_cvar90 - prev_p90) / span).clamp(0.0, 1.0) * 0.10;
+        let w_p90 = 0.10 - w_hi;
+        vec![
+            (prev_p10, 0.20),
+            (prev_p50, 0.30),
+            (prev_p80, 0.30),
+            (prev_p90, 0.10 + w_p90),
+            (prev_p95, w_hi),
+        ]
+    }
+}
+
+fn fallback_arr_dist_from_view(it: &ItineraryApiView, plan_sched_arr_min: f64) -> FallbackArrDist {
+    let dep = it.scheduled_dep_min as f64;
+    let fallback_arr = it
+        .effective_arr_min
+        .or(it.metrics.expected_arr_min)
+        .unwrap_or(plan_sched_arr_min);
+    let fallback_dur = (fallback_arr - dep).max(0.0);
+    let dur_atoms = build_residual_duration_atoms(&it.metrics, fallback_dur);
+    let arr_atoms: Vec<(f64, f64)> = dur_atoms
+        .into_iter()
+        .filter(|(_, w)| *w > 1e-12)
+        .map(|(d, w)| (dep + d, w))
+        .collect();
+    let expected_arr_min = finite_opt(it.metrics.expected_arr_min).unwrap_or(fallback_arr);
+    FallbackArrDist {
+        arr_atoms,
+        expected_arr_min,
+        arr_sched_min: plan_sched_arr_min,
+        prob_fahrgastrechte_60m: finite_opt(it.metrics.prob_fahrgastrechte_60m)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0),
+        prob_arrive_by_deadline: finite_opt(it.metrics.prob_arrive_by_deadline)
+            .map(|p| p.clamp(0.0, 1.0)),
+    }
+}
+
 /// Reconciles physical arrival/duration metrics with real capped fallback trains so
 /// expected arrival, quantiles, CVaR90, EU passenger-rights (>=60m), and deadline
-/// probabilities reflect actual fallback arrivals rather than collapsing to `sched + miss_penalty`.
-/// Any residual uncovered mass (`1 - sum(fb.joint_prob)`) with no matched fallback retains
-/// the Monte Carlo quantiles from `rtr-routing::meat`, which intentionally include
-/// `miss_penalty_min` on missed/canceled trials.
+/// probabilities reflect actual fallback arrivals (including each fallback's full
+/// downstream distribution when present in `fb_dists`) rather than collapsing to
+/// `sched + miss_penalty` or a single point-mass arrival.
+#[allow(clippy::too_many_arguments)]
 fn reconcile_metrics_with_fallbacks(
     metrics: &mut MetricsApiView,
-    transfer_nodes: &[TransferNodeApiView],
-    origin_cancel_fallbacks: &[FallbackOptionApiView],
+    transfer_nodes: &mut [TransferNodeApiView],
+    origin_cancel_fallbacks: &mut [FallbackOptionApiView],
     dep_min_local_f64: f64,
     plan_sched_arr_min: f64,
     deadline_min: Option<f64>,
     theta: f64,
+    fb_dists: &HashMap<String, FallbackArrDist>,
 ) {
     if !metrics.has_forecast {
         return;
     }
-    let all_fbs = transfer_nodes
-        .iter()
-        .flat_map(|tn| tn.fallbacks.iter())
-        .chain(origin_cancel_fallbacks.iter());
     let mut fb_atoms: Vec<(f64, f64)> = Vec::new();
     let mut fb_sum = 0.0f64;
     let mut fb_fgr60_mass = 0.0f64;
     let mut fb_miss_dl_mass = 0.0f64;
-    for fb in all_fbs {
+    for fb in transfer_nodes
+        .iter_mut()
+        .flat_map(|tn| tn.fallbacks.iter_mut())
+        .chain(origin_cancel_fallbacks.iter_mut())
+    {
         if fb.joint_prob <= 1e-9 || !fb.joint_prob.is_finite() {
             continue;
+        }
+        let dist_opt = fb.source_it_id.as_deref().and_then(|id| fb_dists.get(id));
+        if let Some(dist) = dist_opt
+            && dist.expected_arr_min.is_finite()
+        {
+            fb.expected_final_arr_min = dist.expected_arr_min;
+            fb.expected_added_delay_min = dist.expected_arr_min - plan_sched_arr_min;
         }
         if !fb.expected_final_arr_min.is_finite() {
             continue;
         }
         let jp = fb.joint_prob.clamp(0.0, 1.0);
-        let dur = (fb.expected_final_arr_min - dep_min_local_f64).max(0.0);
-        fb_atoms.push((dur, jp));
         fb_sum += jp;
-        if fb.expected_final_arr_min - plan_sched_arr_min >= 60.0 - 1e-6 {
-            fb_fgr60_mass += jp;
-        }
-        if let Some(dl) = deadline_min
-            && fb.expected_final_arr_min > dl + 1e-6
+        if let Some(dist) = dist_opt
+            && !dist.arr_atoms.is_empty()
         {
-            fb_miss_dl_mass += jp;
+            let mut atom_fgr60 = 0.0f64;
+            let mut atom_miss_dl = 0.0f64;
+            for &(arr_min, w) in &dist.arr_atoms {
+                let dur = (arr_min - dep_min_local_f64).max(0.0);
+                fb_atoms.push((dur, jp * w));
+                if arr_min - plan_sched_arr_min >= 60.0 - 1e-6 {
+                    atom_fgr60 += w;
+                }
+                if let Some(dl) = deadline_min
+                    && arr_min > dl + 1e-6
+                {
+                    atom_miss_dl += w;
+                }
+            }
+            let alt_fgr60 = if dist.arr_sched_min >= plan_sched_arr_min - 1e-6 {
+                dist.prob_fahrgastrechte_60m
+            } else {
+                0.0
+            };
+            fb_fgr60_mass += jp * atom_fgr60.max(alt_fgr60).clamp(0.0, 1.0);
+            if deadline_min.is_some() {
+                let alt_miss_dl = dist
+                    .prob_arrive_by_deadline
+                    .map_or(0.0, |p| (1.0 - p).clamp(0.0, 1.0));
+                fb_miss_dl_mass += jp * atom_miss_dl.max(alt_miss_dl).clamp(0.0, 1.0);
+            }
+        } else {
+            let dur = (fb.expected_final_arr_min - dep_min_local_f64).max(0.0);
+            fb_atoms.push((dur, jp));
+            if fb.expected_final_arr_min - plan_sched_arr_min >= 60.0 - 1e-6 {
+                fb_fgr60_mass += jp;
+            }
+            if let Some(dl) = deadline_min
+                && fb.expected_final_arr_min > dl + 1e-6
+            {
+                fb_miss_dl_mass += jp;
+            }
         }
     }
     if fb_sum <= 1e-6 {
@@ -2160,26 +2284,30 @@ fn reconcile_metrics_with_fallbacks(
     };
     let on_plan_dur = (plan_sched_arr_min - dep_min_local_f64).max(0.0);
     let rem_mass = (1.0 - fb_sum).max(0.0);
+    let fb_mean = fb_atoms.iter().map(|(v, w)| v * w).sum::<f64>() / fb_sum.max(1e-12);
+    let floor_dur = if rem_mass > 1e-9
+        && finite_opt(metrics.prob_no_missed_transfer).is_some_and(|p| p <= 0.01)
+        && fb_sum >= 0.50
+    {
+        // When a plan is virtually guaranteed to miss (`on_plan <= 0.01`) and real
+        // fallbacks cover >= 50%, residual uncovered mass represents missed/canceled
+        // outcomes — floor it at the fallback's tail (`cvar90`) so raw `meat.rs`
+        // placeholder durations can never make the broken plan undercut its own fallback
+        // on either mean OR CVaR90.
+        let mut fb_sorted = fb_atoms.clone();
+        fb_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        weighted_cvar(&fb_sorted, 0.90).max(fb_mean)
+    } else {
+        0.0
+    };
     let mut atoms: Vec<(f64, f64)> = Vec::with_capacity(fb_atoms.len() + 6);
     atoms.extend(fb_atoms);
     if rem_mass > 1e-9 {
-        let prev_p10 = metrics.p10_duration_min.unwrap_or(on_plan_dur);
-        let prev_p50 = metrics.p50_duration_min.unwrap_or(on_plan_dur);
-        let prev_p80 = metrics.p80_duration_min.unwrap_or(on_plan_dur);
-        let prev_p90 = metrics.p90_duration_min.unwrap_or(on_plan_dur);
-        let prev_p95 = metrics.p95_duration_min.unwrap_or(mc_exp).max(prev_p90);
-        let prev_cvar90 = metrics
-            .cvar90_duration_min
-            .unwrap_or(prev_p95)
-            .max(prev_p95);
-        // Represent the top 10% tail with (prev_p95 @ 0.05, 2*prev_cvar90 - prev_p95 @ 0.05)
-        // so both p95 and CVaR90 of the residual MC distribution are preserved exactly
-        // without crashing a real heavy delay tail on small/moderate fallbacks.
-        let tail_hi = (2.0 * prev_cvar90 - prev_p95).max(prev_cvar90);
-        let on_plan_q = [prev_p10, prev_p50, prev_p80, prev_p90, prev_p95, tail_hi];
-        let weights = [0.20, 0.30, 0.30, 0.10, 0.05, 0.05];
-        for (q_dur, w) in on_plan_q.into_iter().zip(weights) {
-            atoms.push((q_dur.max(0.0), rem_mass * w));
+        let res_atoms = build_residual_duration_atoms(metrics, mc_exp.max(on_plan_dur));
+        for (q_dur, w) in res_atoms {
+            if w > 1e-12 {
+                atoms.push((q_dur.max(floor_dur).max(0.0), rem_mass * w));
+            }
         }
     }
     atoms.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2228,6 +2356,109 @@ fn reconcile_metrics_with_fallbacks(
             .entropic_score_min
             .map_or(mix_entropic, |prev| prev.max(mix_entropic).max(mix_mean)),
     );
+}
+
+/// Reconciles all itinerary views in dependency post-order over `source_it_id`
+/// fallback edges (breaking ties with later-departing/arriving alternatives first)
+/// so chained fallbacks (e.g. `IC 55 -> ICE 42 -> IC 87`, even at equal `(dep, arr)`)
+/// propagate full downstream delay distributions and miss tails upstream.
+fn reconcile_all_views_topologically(
+    views: &mut [ItineraryApiView],
+    plan_sched_arr_mins: &[f64],
+    deadline_min: Option<f64>,
+    theta: f64,
+) {
+    let n = views.len();
+    let mut dist_map: HashMap<String, FallbackArrDist> = HashMap::with_capacity(n);
+    let mut idx_by_id: HashMap<String, usize> = HashMap::with_capacity(n);
+    for (i, (v, &sched_arr)) in views.iter().zip(plan_sched_arr_mins.iter()).enumerate() {
+        idx_by_id.insert(v.id.clone(), i);
+        if !v.is_canceled {
+            dist_map.insert(v.id.clone(), fallback_arr_dist_from_view(v, sched_arr));
+        }
+    }
+    let deps: Vec<Vec<usize>> = views
+        .iter()
+        .map(|v| {
+            v.transfer_nodes
+                .iter()
+                .flat_map(|tn| tn.fallbacks.iter())
+                .chain(v.origin_cancel_fallbacks.iter())
+                .filter_map(|fb| fb.source_it_id.as_deref())
+                .filter_map(|id| idx_by_id.get(id).copied())
+                .collect()
+        })
+        .collect();
+    let mut seeds: Vec<usize> = (0..n).collect();
+    seeds.sort_by_key(|&i| {
+        views
+            .get(i)
+            .map_or((std::cmp::Reverse(0), std::cmp::Reverse(0)), |v| {
+                (
+                    std::cmp::Reverse(v.dep_sched.get()),
+                    std::cmp::Reverse(v.arr_sched.get()),
+                )
+            })
+    });
+    // Iterative cycle-safe post-order DFS: `0 = unvisited, 1 = expanded, 2 = done`.
+    let mut state = vec![0u8; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for seed in seeds {
+        if state.get(seed).copied().unwrap_or(2) != 0 {
+            continue;
+        }
+        stack.push((seed, false));
+        while let Some((node, ready)) = stack.pop() {
+            if ready {
+                if let Some(s) = state.get_mut(node) {
+                    *s = 2;
+                }
+                order.push(node);
+                continue;
+            }
+            if state.get(node).copied().unwrap_or(2) != 0 {
+                continue;
+            }
+            if let Some(s) = state.get_mut(node) {
+                *s = 1;
+            }
+            stack.push((node, true));
+            if let Some(children) = deps.get(node) {
+                for &child in children {
+                    if state.get(child).copied().unwrap_or(2) == 0 {
+                        stack.push((child, false));
+                    }
+                }
+            }
+        }
+    }
+    for i in order {
+        let Some(&plan_sched_arr_min) = plan_sched_arr_mins.get(i) else {
+            continue;
+        };
+        let Some(v) = views.get_mut(i) else {
+            continue;
+        };
+        let dep_min_local_f64 = v.scheduled_dep_min as f64;
+        reconcile_metrics_with_fallbacks(
+            &mut v.metrics,
+            &mut v.transfer_nodes,
+            &mut v.origin_cancel_fallbacks,
+            dep_min_local_f64,
+            plan_sched_arr_min,
+            deadline_min,
+            theta,
+            &dist_map,
+        );
+        if !v.is_canceled {
+            v.score = v.metrics.entropic_score_min;
+            dist_map.insert(
+                v.id.clone(),
+                fallback_arr_dist_from_view(v, plan_sched_arr_min),
+            );
+        }
+    }
 }
 
 /// Marks the non-dominated Pareto frontier across viable forecasted itineraries
@@ -2414,7 +2645,7 @@ fn build_itinerary_views(
         list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
     }
 
-    route
+    let mut pairs: Vec<(ItineraryApiView, f64)> = route
         .itineraries
         .iter()
         .filter(|it| keep_id.is_none_or(|k| it.id == k))
@@ -2820,7 +3051,7 @@ fn build_itinerary_views(
             let delta_vs_fastest_min = expected_duration_min
                 .zip(fastest_exp_dur)
                 .map(|(d, f)| (d - f).max(0.0));
-            let mut metrics = MetricsApiView {
+            let metrics = MetricsApiView {
                 has_forecast: has_fc,
                 expected_arr_min,
                 expected_duration_min,
@@ -2848,16 +3079,6 @@ fn build_itinerary_views(
                 arrival_peaks: Vec::new(),
             };
             let plan_sched_arr_min = plan_arrival_min(it, day_anchor);
-            reconcile_metrics_with_fallbacks(
-                &mut metrics,
-                &transfer_nodes,
-                &origin_cancel_fallbacks,
-                dep_min_local_f64,
-                plan_sched_arr_min,
-                deadline_min,
-                f64::from(route.theta.max(0.0)),
-            );
-
             let is_canceled = it.legs.iter().any(|l| l.rt_state.is_unavailable());
             let canceled_reason = is_canceled.then_some("Canceled or skipped in live feed");
             let (forecast_status, forecast_opens_in_min) = itinerary_forecast_status(it, fctx);
@@ -2866,41 +3087,53 @@ fn build_itinerary_views(
             } else {
                 metrics.entropic_score_min
             };
-            ItineraryApiView {
-                id: it.id.clone(),
-                dep_sched: it.dep_sched,
-                arr_sched: it.arr_sched,
-                dep_rt: it.dep_rt,
-                arr_rt: it.arr_rt,
-                dep_min: dep_min_local,
-                arr_min: arr_min_local,
-                scheduled_duration_min: it.scheduled_duration_min,
-                origin_access_sec: it.origin_access_sec,
-                dest_access_sec: it.dest_access_sec,
-                transfers: it.transfers,
-                from_static_pass: it.from_static_pass,
-                transit_keys: it.transit_keys.clone(),
-                legs,
-                metrics,
-                risk_upper_bound: it.risk_upper_bound,
-                scheduled_dep_min: dep_min_local,
-                scheduled_arr_min: arr_min_local,
-                scheduled_wait_min,
-                has_delayed_earlier_catch: it.has_delayed_earlier_catch(),
-                effective_dep_min,
-                effective_arr_min,
-                effective_duration_min,
-                transfer_nodes,
-                origin_cancel_fallbacks,
-                bottleneck_warnings: Vec::new(),
-                is_canceled,
-                canceled_reason,
-                score,
-                forecast_status,
-                forecast_opens_in_min,
-            }
+            (
+                ItineraryApiView {
+                    id: it.id.clone(),
+                    dep_sched: it.dep_sched,
+                    arr_sched: it.arr_sched,
+                    dep_rt: it.dep_rt,
+                    arr_rt: it.arr_rt,
+                    dep_min: dep_min_local,
+                    arr_min: arr_min_local,
+                    scheduled_duration_min: it.scheduled_duration_min,
+                    origin_access_sec: it.origin_access_sec,
+                    dest_access_sec: it.dest_access_sec,
+                    transfers: it.transfers,
+                    from_static_pass: it.from_static_pass,
+                    transit_keys: it.transit_keys.clone(),
+                    legs,
+                    metrics,
+                    risk_upper_bound: it.risk_upper_bound,
+                    scheduled_dep_min: dep_min_local,
+                    scheduled_arr_min: arr_min_local,
+                    scheduled_wait_min,
+                    has_delayed_earlier_catch: it.has_delayed_earlier_catch(),
+                    effective_dep_min,
+                    effective_arr_min,
+                    effective_duration_min,
+                    transfer_nodes,
+                    origin_cancel_fallbacks,
+                    bottleneck_warnings: Vec::new(),
+                    is_canceled,
+                    canceled_reason,
+                    score,
+                    forecast_status,
+                    forecast_opens_in_min,
+                },
+                plan_sched_arr_min,
+            )
         })
-        .collect()
+        .collect();
+    let (mut views, plan_sched_arr_mins): (Vec<ItineraryApiView>, Vec<f64>) =
+        pairs.drain(..).unzip();
+    reconcile_all_views_topologically(
+        &mut views,
+        &plan_sched_arr_mins,
+        deadline_min,
+        f64::from(route.theta.max(0.0)),
+    );
+    views
 }
 
 /// Returns `true` only when a leg carries a genuinely active live RT observation
@@ -4471,6 +4704,7 @@ mod tests {
             missed_dep_min: 10,
             walk_min: 5,
             fallback_legs: Vec::new(),
+            source_it_id: None,
         };
         let mk_node = |catch: f64, trig: f64, joint: f64| TransferNodeApiView {
             station_id: "s".to_string(),
@@ -5090,8 +5324,18 @@ mod tests {
             missed_dep_min: 119,
             walk_min: 12,
             fallback_legs: Vec::new(),
+            source_it_id: None,
         };
-        reconcile_metrics_with_fallbacks(&mut m, &[], &[fb], 0.0, 317.0, Some(380.0), 0.025);
+        reconcile_metrics_with_fallbacks(
+            &mut m,
+            &mut [],
+            &mut [fb],
+            0.0,
+            317.0,
+            Some(380.0),
+            0.025,
+            &HashMap::new(),
+        );
         assert!(m.expected_duration_min.unwrap() > 395.0);
         assert!(m.cvar90_duration_min.unwrap() >= m.p90_duration_min.unwrap());
         assert!(m.entropic_score_min.unwrap() >= m.expected_duration_min.unwrap());
@@ -5221,8 +5465,18 @@ mod tests {
             missed_dep_min: 0,
             walk_min: 0,
             fallback_legs: Vec::new(),
+            source_it_id: None,
         };
-        reconcile_metrics_with_fallbacks(&mut heavy, &[], &[tiny_fb], 0.0, 60.0, None, 0.025);
+        reconcile_metrics_with_fallbacks(
+            &mut heavy,
+            &mut [],
+            &mut [tiny_fb],
+            0.0,
+            60.0,
+            None,
+            0.025,
+            &HashMap::new(),
+        );
         assert!(
             heavy.cvar90_duration_min.unwrap() >= 110.0,
             "2% fallback crashed cvar90 to {:?}",
@@ -5256,15 +5510,17 @@ mod tests {
             missed_dep_min: 119,
             walk_min: 12,
             fallback_legs: Vec::new(),
+            source_it_id: None,
         };
         reconcile_metrics_with_fallbacks(
             &mut late_reconciled.metrics,
-            &[],
-            &[fb_late],
+            &mut [],
+            &mut [fb_late],
             0.0,
             317.0,
             Some(380.0),
             0.025,
+            &HashMap::new(),
         );
         let viable_alt = mk_view("viable_alt", 360.0, 370.0, 0.99);
         let mut viable_alt = viable_alt;
@@ -5276,6 +5532,226 @@ mod tests {
         assert_eq!(w.mean.as_deref(), Some("viable_alt"));
         assert_eq!(w.cvar90.as_deref(), Some("viable_alt"));
         assert_eq!(w.p90.as_deref(), Some("viable_alt"));
+    }
+
+    #[test]
+    fn fallback_tail_propagation_prevents_0pct_from_beating_93pct_alt() {
+        let mk_it = |id: &str,
+                     dep_min: i64,
+                     arr_min: i64,
+                     exp_arr: f64,
+                     p10: f64,
+                     p50: f64,
+                     p80: f64,
+                     p90: f64,
+                     p95: f64,
+                     cvar90: f64,
+                     on_plan: f64,
+                     fgr60: f64| ItineraryApiView {
+            id: id.to_string(),
+            dep_sched: SchedEpoch::from_utc(dep_min * 60),
+            arr_sched: SchedEpoch::from_utc(arr_min * 60),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min,
+            arr_min,
+            scheduled_duration_min: (arr_min - dep_min) as f64,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 3,
+            from_static_pass: false,
+            transit_keys: Vec::new(),
+            legs: Vec::new(),
+            metrics: MetricsApiView {
+                has_forecast: true,
+                expected_arr_min: Some(exp_arr),
+                expected_duration_min: Some(exp_arr - dep_min as f64),
+                p10_duration_min: Some(p10 - dep_min as f64),
+                p50_duration_min: Some(p50 - dep_min as f64),
+                p80_duration_min: Some(p80 - dep_min as f64),
+                p90_duration_min: Some(p90 - dep_min as f64),
+                p95_duration_min: Some(p95 - dep_min as f64),
+                cvar90_duration_min: Some(cvar90 - dep_min as f64),
+                entropic_score_min: Some(exp_arr - dep_min as f64 + 2.0),
+                prob_no_missed_transfer: Some(on_plan),
+                prob_origin_cancel: Some(0.0),
+                prob_on_time_10m: Some(on_plan),
+                prob_on_time_15m: Some(on_plan),
+                prob_zugbindung_lifted_20m: Some(fgr60),
+                prob_fahrgastrechte_60m: Some(fgr60),
+                p90_arr_min: Some(p90),
+                cvar90_arr_min: Some(cvar90),
+                delta_vs_fastest_min: None,
+                prob_within_fastest_20m: None,
+                prob_arrive_by_deadline: None,
+                is_pareto_optimal: false,
+                is_fsd_dominated: false,
+                fsd_dominated_by: None,
+                arrival_peaks: Vec::new(),
+            },
+            risk_upper_bound: 0,
+            scheduled_dep_min: dep_min,
+            scheduled_arr_min: arr_min,
+            scheduled_wait_min: 0.0,
+            has_delayed_earlier_catch: false,
+            effective_dep_min: Some(dep_min as f64),
+            effective_arr_min: Some(arr_min as f64),
+            effective_duration_min: Some((arr_min - dep_min) as f64),
+            transfer_nodes: Vec::new(),
+            origin_cancel_fallbacks: Vec::new(),
+            bottleneck_warnings: Vec::new(),
+            is_canceled: false,
+            canceled_reason: None,
+            score: Some(exp_arr - dep_min as f64 + 2.0),
+            forecast_status: "full",
+            forecast_opens_in_min: None,
+        };
+
+        // Repro #421:
+        // - it_ice42 (08:45 -> 11:10, 92.5% on plan) has a real 7.2% downstream IC 87 fallback
+        //   at Stuttgart arriving 771.1 (+101.1m), giving reconciled exp~679.7, p90~690.5, cvar90~739.8.
+        let mut it_ice42 = mk_it(
+            "it_ice42", 525, 670, 672.6, 670.0, 672.0, 675.0, 690.5, 700.0, 710.0, 0.925, 0.0,
+        );
+        it_ice42.transfer_nodes.push(TransferNodeApiView {
+            station_id: "str".to_string(),
+            station_name: "Stuttgart Hbf".to_string(),
+            from_station_id: "str".to_string(),
+            from_station_name: "Stuttgart Hbf".to_string(),
+            to_station_id: "str".to_string(),
+            to_station_name: "Stuttgart Hbf".to_string(),
+            scheduled_buffer_min: 18,
+            effective_buffer_min: Some(18),
+            credited_buffer_min: Some(18),
+            min_transfer_min: 5,
+            default_walk_min: 5,
+            floor_walk_min: None,
+            max_catch_delay_min: 13,
+            catch_prob: Some(0.927),
+            guided_catch_prob: None,
+            is_user_override: false,
+            override_key: Some("str".to_string()),
+            boarding_suggestion: None,
+            fallbacks: vec![FallbackOptionApiView {
+                trigger_label: "If >=+14m late".to_string(),
+                next_trip_id: "ic87".to_string(),
+                next_route_short: "IC 87".to_string(),
+                next_dep_min: 674,
+                next_live_dep_delay_min: None,
+                next_eff_dep_min: 674.0,
+                wait_added_min: 45.0,
+                scheduled_final_arr_min: 766,
+                expected_final_arr_min: 771.1,
+                expected_added_delay_min: 101.1,
+                later_than_plan_min: 96,
+                trigger_prob: 0.073,
+                joint_prob: 0.072,
+                min_trigger_delay_min: 14,
+                max_trigger_delay_min: 999,
+                catch_prob: 0.913,
+                expected_trigger_arr_min: 625.0,
+                missed_route_short: "MEX14".to_string(),
+                missed_dep_min: 629,
+                walk_min: 5,
+                fallback_legs: Vec::new(),
+                source_it_id: None,
+            }],
+        });
+
+        // - it_ic55 (08:45 -> 11:10, 0% on plan) misses IC 55 at Mannheim and falls back 97.9%
+        //   to it_ice42 (whose raw pre-reconciliation mean was only 672.6!).
+        let mut it_ic55 = mk_it(
+            "it_ic55", 525, 670, 674.0, 670.0, 672.0, 674.0, 678.0, 682.0, 685.7, 0.0, 0.021,
+        );
+        it_ic55.transfer_nodes.push(TransferNodeApiView {
+            station_id: "ma".to_string(),
+            station_name: "Mannheim Hbf".to_string(),
+            from_station_id: "ma".to_string(),
+            from_station_name: "Mannheim Hbf".to_string(),
+            to_station_id: "ma".to_string(),
+            to_station_name: "Mannheim Hbf".to_string(),
+            scheduled_buffer_min: 1,
+            effective_buffer_min: Some(5),
+            credited_buffer_min: Some(5),
+            min_transfer_min: 5,
+            default_walk_min: 5,
+            floor_walk_min: None,
+            max_catch_delay_min: 0,
+            catch_prob: Some(0.0),
+            guided_catch_prob: None,
+            is_user_override: false,
+            override_key: Some("ma".to_string()),
+            boarding_suggestion: None,
+            fallbacks: vec![FallbackOptionApiView {
+                trigger_label: "If >=+1m late".to_string(),
+                next_trip_id: "l3wb".to_string(),
+                next_route_short: "ICE 42".to_string(),
+                next_dep_min: 573,
+                next_live_dep_delay_min: None,
+                next_eff_dep_min: 573.0,
+                wait_added_min: 11.0,
+                scheduled_final_arr_min: 670,
+                expected_final_arr_min: 672.6, // stale pre-reconciliation raw mean
+                expected_added_delay_min: 2.6,
+                later_than_plan_min: 0,
+                trigger_prob: 0.979,
+                joint_prob: 0.979,
+                min_trigger_delay_min: 1,
+                max_trigger_delay_min: 999,
+                catch_prob: 0.925,
+                expected_trigger_arr_min: 562.0,
+                missed_route_short: "IC 55".to_string(),
+                missed_dep_min: 562,
+                walk_min: 5,
+                fallback_legs: Vec::new(),
+                source_it_id: Some("it_ice42".to_string()),
+            }],
+        });
+
+        let mut views = vec![it_ic55, it_ice42];
+        reconcile_all_views_topologically(&mut views, &[670.0, 670.0], None, 0.025);
+        mark_pareto_optimal(&mut views);
+
+        let ic55 = views.first().unwrap();
+        let ice42 = views.get(1).unwrap();
+        let fb_ice42_exp = ic55
+            .transfer_nodes
+            .first()
+            .unwrap()
+            .fallbacks
+            .first()
+            .unwrap()
+            .expected_final_arr_min;
+        assert!(
+            (fb_ice42_exp - ice42.metrics.expected_arr_min.unwrap()).abs() < 1e-6,
+            "fallback expected_final_arr_min ({fb_ice42_exp}) must reflect reconciled alt ({:?})",
+            ice42.metrics.expected_arr_min
+        );
+        assert!(
+            ic55.metrics.p90_duration_min.unwrap() > ic55.metrics.p10_duration_min.unwrap() + 5.0,
+            "0% fallback must not collapse p10..p90 into a point mass: p10={:?}, p90={:?}",
+            ic55.metrics.p10_duration_min,
+            ic55.metrics.p90_duration_min
+        );
+        assert!(
+            ic55.metrics.prob_fahrgastrechte_60m.unwrap() >= 0.065,
+            "0% fallback must inherit ICE 42's >=60m Stuttgart miss risk, got {:?}",
+            ic55.metrics.prob_fahrgastrechte_60m
+        );
+        assert!(
+            ic55.metrics.expected_arr_min.unwrap() >= ice42.metrics.expected_arr_min.unwrap() - 0.5,
+            "0% fallback exp_arr ({:?}) must not undercut its 97.9% ICE 42 target ({:?})",
+            ic55.metrics.expected_arr_min,
+            ice42.metrics.expected_arr_min
+        );
+        assert!(
+            ice42.metrics.is_pareto_optimal,
+            "real 92.5% ICE 42 must stay Pareto optimal"
+        );
+        assert!(
+            !ic55.metrics.is_pareto_optimal,
+            "broken 0% IC 55 falling back to ICE 42 must NOT be Pareto optimal"
+        );
     }
 
     #[test]
