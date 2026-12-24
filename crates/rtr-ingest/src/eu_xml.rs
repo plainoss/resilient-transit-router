@@ -448,6 +448,27 @@ pub fn decode_siri_et_into_overlay(
             trip_rt.stop_events.resize(n_stops, StopEventRt::NO_DATA);
         }
         trip_rt.update_ts = Some(trip_obs_ts);
+        // Propagate live numeric train number for long-distance SIRI-ET runs
+        // (e.g. `ICE 593` on opaque `gtfs.de` `fv_free.zip` feeds).
+        let siri_is_ld = matches!(
+            crate::crosswalk::train_category_family(&norm_cat),
+            "HS" | "IC"
+        );
+        let trip_is_ld = tt
+            .trip(tidx)
+            .and_then(|tr| tt.line(tr.line))
+            .is_some_and(|l| l.is_long_distance);
+        if siri_is_ld
+            && trip_is_ld
+            && let Some(raw_num) = train_num.as_deref()
+        {
+            let trimmed = raw_num.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                let norm = trimmed.trim_start_matches('0');
+                let clean_num = if norm.is_empty() { "0" } else { norm };
+                trip_rt.train_number_override = Some(clean_num.to_string());
+            }
+        }
 
         let mut prov_updates: Vec<(usize, StopProvenance)> =
             Vec::with_capacity(matched_calls.len());

@@ -478,6 +478,36 @@ fn resolve_route_short(
     format_train_label(raw, train_cat)
 }
 
+/// Shared train-label resolver used consistently across `/api/trip`, itinerary
+/// legs, transfer fallbacks, and origin-cancel backups.
+///
+/// Prefers the live numeric `train_number_override` from `overlay` on
+/// long-distance Fernverkehr trips (so `gtfs.de` `fv_free` `"ICE 11"` displays
+/// as `"ICE 593"`), while keeping regional lines (`RE`, `RB`, `S`, `MEX`) untouched.
+fn effective_train_label(
+    tt: &Timetable,
+    overlay: Option<&RtOverlay>,
+    trip_idx: TripIdx,
+    line_short: &str,
+    service_class: &str,
+    is_long_distance: bool,
+) -> String {
+    let static_trip_short = tt
+        .trip(trip_idx)
+        .map(|t| t.short_name.as_str())
+        .unwrap_or("");
+    let live_override = if is_long_distance {
+        overlay
+            .and_then(|ov| ov.trip_rt(trip_idx))
+            .and_then(|tr| tr.train_number_override.as_deref())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let eff_trip_short = live_override.unwrap_or(static_trip_short);
+    resolve_route_short(is_long_distance, line_short, eff_trip_short, service_class)
+}
+
 fn clean_platform_label(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -983,7 +1013,14 @@ pub async fn trip(
     let is_ld = line.is_some_and(|l| l.is_long_distance);
     let line_short = line.map(|l| l.short_name.as_str()).unwrap_or("");
     let train_cat = line.map(|l| l.service_class.clone()).unwrap_or_default();
-    let route_short = resolve_route_short(is_ld, line_short, &trip.short_name, &train_cat);
+    let route_short = effective_train_label(
+        tt,
+        Some(&snapshot.overlay),
+        trip_idx,
+        line_short,
+        &train_cat,
+        is_ld,
+    );
     let total_stops = stops_out.len();
     let body = TripTrajectoryResponse {
         trip_id: trip.id.to_string(),
@@ -1602,6 +1639,7 @@ fn trip_id_string(tt: &Timetable, it: &ResilientItinerary, li: usize, trip_idx: 
 
 fn build_fallback_legs(
     tt: &Timetable,
+    overlay: Option<&RtOverlay>,
     alt: &ResilientItinerary,
     start_leg_idx: usize,
     day_anchor: i64,
@@ -1621,11 +1659,19 @@ fn build_fallback_legs(
                 Some(rtr_timetable::StopIdx(lg.alight_stop_idx)),
                 &lg.to_name,
             );
+            let route_short = effective_train_label(
+                tt,
+                overlay,
+                TripIdx(lg.trip_idx),
+                &lg.line_name,
+                &lg.service_class,
+                lg.is_long_distance,
+            );
             FallbackLegApiView {
                 trip_id: trip_id_string(tt, alt, li, lg.trip_idx),
                 from_id: lg.from_stop.clone(),
                 to_id: lg.to_stop.clone(),
-                route_short: format_train_label(&lg.line_name, &lg.service_class),
+                route_short,
                 from_name,
                 to_name,
                 dep_min: (lg.sched_dep.get() - day_anchor).div_euclid(60),
@@ -2441,6 +2487,7 @@ fn prune_dominated_fallback_indices(items: &[(i64, i64, bool)]) -> Vec<usize> {
 #[allow(clippy::too_many_arguments)]
 fn build_transfer_fallbacks(
     tt: &Timetable,
+    overlay: Option<&RtOverlay>,
     route: &RouteResponse,
     cluster_index: &ClusterLegIndex,
     hub_fallbacks: Option<&HubFallbackMap>,
@@ -2475,7 +2522,14 @@ fn build_transfer_fallbacks(
         .arr_rt
         .map_or(it.arr_sched.get(), RtEpoch::get)
         .div_euclid(60);
-    let missed_route_short = format_train_label(&next.line_name, &next.service_class);
+    let missed_route_short = effective_train_label(
+        tt,
+        overlay,
+        TripIdx(next.trip_idx),
+        &next.line_name,
+        &next.service_class,
+        next.is_long_distance,
+    );
     let missed_route_key = canonical_route_short_key(&missed_route_short);
     let mut raw_cands: Vec<FallbackCand<'_>> = Vec::new();
     if let Some(legs) = sorted_legs {
@@ -2493,7 +2547,14 @@ fn build_transfer_fallbacks(
             let Some(al) = alt.legs.get(li) else {
                 continue;
             };
-            let al_label = format_train_label(&al.line_name, &al.service_class);
+            let al_label = effective_train_label(
+                tt,
+                overlay,
+                TripIdx(al.trip_idx),
+                &al.line_name,
+                &al.service_class,
+                al.is_long_distance,
+            );
             let al_key = canonical_route_short_key(&al_label);
             let al_dep_whole_min = al_eff_dep.div_euclid(60);
             let eff_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
@@ -2527,7 +2588,14 @@ fn build_transfer_fallbacks(
         if al_eff_dep <= next_eff_dep_sec {
             continue;
         }
-        let al_label = format_train_label(&al.line_name, &al.service_class);
+        let al_label = effective_train_label(
+            tt,
+            overlay,
+            TripIdx(al.trip_idx),
+            &al.line_name,
+            &al.service_class,
+            al.is_long_distance,
+        );
         let al_key = canonical_route_short_key(&al_label);
         let al_dep_whole_min = al_eff_dep.div_euclid(60);
         let eff_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
@@ -2602,7 +2670,14 @@ fn build_transfer_fallbacks(
         out.push(FallbackOptionApiView {
             trigger_label,
             next_trip_id: trip_id_string(tt, alt, *li, al.trip_idx),
-            next_route_short: format_train_label(&al.line_name, &al.service_class),
+            next_route_short: effective_train_label(
+                tt,
+                overlay,
+                TripIdx(al.trip_idx),
+                &al.line_name,
+                &al.service_class,
+                al.is_long_distance,
+            ),
             next_dep_min: al_dep_min,
             next_live_dep_delay_min: al.dep_delay_sec.map(|s| f64::from(s) / 60.0),
             next_eff_dep_min: al_eff_dep_min,
@@ -2620,7 +2695,7 @@ fn build_transfer_fallbacks(
             missed_route_short: missed_route_short.clone(),
             missed_dep_min: next_sched_dep_min,
             walk_min: min_transfer_min,
-            fallback_legs: build_fallback_legs(tt, alt, *li, day_anchor),
+            fallback_legs: build_fallback_legs(tt, overlay, alt, *li, day_anchor),
             is_delayed_earlier_catch: is_delayed_earlier_catch_pair(prev, al),
             source_it_id: (!is_synth).then(|| alt.id.clone()),
         });
@@ -2648,6 +2723,7 @@ fn build_transfer_fallbacks(
 
 fn build_origin_cancel_fallbacks(
     tt: &Timetable,
+    overlay: Option<&RtOverlay>,
     route: &RouteResponse,
     it: &ResilientItinerary,
     day_anchor: i64,
@@ -2661,7 +2737,14 @@ fn build_origin_cancel_fallbacks(
         .arr_rt
         .map_or(it.arr_sched.get(), RtEpoch::get)
         .div_euclid(60);
-    let missed_route_short = format_train_label(&first.line_name, &first.service_class);
+    let missed_route_short = effective_train_label(
+        tt,
+        overlay,
+        TripIdx(first.trip_idx),
+        &first.line_name,
+        &first.service_class,
+        first.is_long_distance,
+    );
     let missed_route_key = canonical_route_short_key(&missed_route_short);
     let mut raw_cands: Vec<FallbackCand<'_>> = Vec::new();
     for alt in &route.itineraries {
@@ -2675,7 +2758,14 @@ fn build_origin_cancel_fallbacks(
         if alt_first.trip_idx == first.trip_idx || alt_eff_dep_sec <= it_eff_dep_sec {
             continue;
         }
-        let af_label = format_train_label(&alt_first.line_name, &alt_first.service_class);
+        let af_label = effective_train_label(
+            tt,
+            overlay,
+            TripIdx(alt_first.trip_idx),
+            &alt_first.line_name,
+            &alt_first.service_class,
+            alt_first.is_long_distance,
+        );
         let af_key = canonical_route_short_key(&af_label);
         let af_dep_whole_min = alt_eff_dep_sec.div_euclid(60);
         let eff_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
@@ -2772,7 +2862,14 @@ fn build_origin_cancel_fallbacks(
         out.push(FallbackOptionApiView {
             trigger_label: format!("If {missed_route_short} canceled"),
             next_trip_id: trip_id_string(tt, alt, 0, af.trip_idx),
-            next_route_short: format_train_label(&af.line_name, &af.service_class),
+            next_route_short: effective_train_label(
+                tt,
+                overlay,
+                TripIdx(af.trip_idx),
+                &af.line_name,
+                &af.service_class,
+                af.is_long_distance,
+            ),
             next_dep_min: af_dep_min,
             next_live_dep_delay_min: af.dep_delay_sec.map(|s| f64::from(s) / 60.0),
             next_eff_dep_min: af_eff_dep_min,
@@ -2790,7 +2887,7 @@ fn build_origin_cancel_fallbacks(
             missed_route_short: missed_route_short.clone(),
             missed_dep_min: first_sched_dep_min,
             walk_min: 0,
-            fallback_legs: build_fallback_legs(tt, alt, 0, day_anchor),
+            fallback_legs: build_fallback_legs(tt, overlay, alt, 0, day_anchor),
             is_delayed_earlier_catch: false,
             source_it_id: Some(alt.id.clone()),
         });
@@ -3752,6 +3849,7 @@ fn build_itinerary_views_with_hub_fallbacks(
                 let prev_pmf = leg_pmfs.get(ti).map(Vec::as_slice).unwrap_or(&[]);
                 let fallbacks = build_transfer_fallbacks(
                     tt,
+                    Some(overlay),
                     route,
                     &cluster_index,
                     hub_fallbacks,
@@ -3921,7 +4019,14 @@ fn build_itinerary_views_with_hub_fallbacks(
                         },
                         trip_id,
                         raw_trip_id,
-                        route_short: format_train_label(&l.line_name, &l.service_class),
+                        route_short: effective_train_label(
+                            tt,
+                            Some(overlay),
+                            TripIdx(l.trip_idx),
+                            &l.line_name,
+                            &l.service_class,
+                            l.is_long_distance,
+                        ),
                         train_cat: l.service_class.clone(),
                         from_id: l.from_stop.clone(),
                         to_id: l.to_stop.clone(),
@@ -3960,7 +4065,8 @@ fn build_itinerary_views_with_hub_fallbacks(
                 })
                 .collect();
 
-            let origin_cancel_fallbacks = build_origin_cancel_fallbacks(tt, route, it, day_anchor);
+            let origin_cancel_fallbacks =
+                build_origin_cancel_fallbacks(tt, Some(overlay), route, it, day_anchor);
 
             let has_fc = it.metrics.has_forecast;
             let fc_opt = |v: Option<f64>| if has_fc { finite_opt(v) } else { None };
@@ -4310,14 +4416,16 @@ fn build_simulated_rt(
                 platform_ifopt_overrides,
                 coupling_hints,
                 vehicle_sequence_available,
+                train_number_override,
             ) = match existing.as_ref() {
                 Some(tr) => (
                     tr.track_overrides.clone(),
                     tr.platform_ifopt_overrides.clone(),
                     tr.coupling_hints.clone(),
                     tr.vehicle_sequence_available,
+                    tr.train_number_override.clone(),
                 ),
-                None => (Vec::new(), Vec::new(), Vec::new(), None),
+                None => (Vec::new(), Vec::new(), Vec::new(), None, None),
             };
             if adj.cancel {
                 overlay.set_trip(
@@ -4331,6 +4439,7 @@ fn build_simulated_rt(
                         platform_ifopt_overrides,
                         coupling_hints,
                         vehicle_sequence_available,
+                        train_number_override,
                     },
                 );
             } else {
@@ -4373,6 +4482,7 @@ fn build_simulated_rt(
                         platform_ifopt_overrides,
                         coupling_hints,
                         vehicle_sequence_available,
+                        train_number_override,
                     },
                 );
             }
@@ -6896,7 +7006,7 @@ mod tests {
             best_cvar90_id: None,
             best_p90_id: None,
         };
-        let ocf = build_origin_cancel_fallbacks(&tt, &route, &target, 0);
+        let ocf = build_origin_cancel_fallbacks(&tt, None, &route, &target, 0);
         assert_eq!(ocf.len(), 3);
         let sum_jp: f64 = ocf.iter().map(|f| f.joint_prob).sum();
         assert!(sum_jp <= 0.06 + 1e-9, "sum_jp={sum_jp} exceeded p_cancel");
@@ -8022,6 +8132,7 @@ mod tests {
         pmf[8] = 1.0; // [15, 20] -> misses IC55
         let tx_fbs = build_transfer_fallbacks(
             &tt,
+            None,
             &route,
             &cidx,
             None,
@@ -8051,6 +8162,7 @@ mod tests {
         ];
         let oc_fbs = build_origin_cancel_fallbacks(
             &tt,
+            None,
             &oc_route,
             oc_route.itineraries.first().unwrap(),
             anchor,
@@ -8069,6 +8181,7 @@ mod tests {
         ];
         let oc_fbs2 = build_origin_cancel_fallbacks(
             &tt,
+            None,
             &oc_route,
             oc_route.itineraries.first().unwrap(),
             anchor,
@@ -8351,6 +8464,7 @@ mod tests {
         ];
         let oc_fbs = build_origin_cancel_fallbacks(
             &tt,
+            None,
             &self_alias_route,
             self_alias_route.itineraries.first().unwrap(),
             anchor,
@@ -9020,8 +9134,13 @@ mod tests {
         assert_eq!(fbs_no_hub.first().unwrap().next_dep_min, 929);
 
         // Origin-cancel fallback dedup also collapses RE14a vs RE14b at (929, 989).
-        let oc_fbs =
-            build_origin_cancel_fallbacks(&tt, &route, route.itineraries.first().unwrap(), anchor);
+        let oc_fbs = build_origin_cancel_fallbacks(
+            &tt,
+            None,
+            &route,
+            route.itineraries.first().unwrap(),
+            anchor,
+        );
         let oc_re14: Vec<&str> = oc_fbs
             .iter()
             .filter(|f| f.next_dep_min == 929)
@@ -9206,5 +9325,234 @@ mod tests {
             candidate_to_fallback_itinerary(&delayed_cand, &OneFc(juid, fc), st_cl_idx, 0).unwrap();
         // last_sched_arr (869) + expected_delay_min (12.5) = 881.5!
         assert!((it_expected_final_arr_min(&synth_it, anchor) - 881.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_train_label_prefers_live_override_for_ld_and_keeps_regional_line() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "55".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let s0 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8000244").unwrap(),
+                name: "Mannheim Hbf".into(),
+                lat: 49.4793,
+                lon: 8.4689,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8000261").unwrap(),
+                name: "München Hbf".into(),
+                lat: 48.1402,
+                lon: 11.5583,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let l_ice = b
+            .add_line(rtr_timetable::RawLine {
+                feed,
+                id: rtr_core::RouteId::new("ice11").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "ICE 11".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let l_s3 = b
+            .add_line(rtr_timetable::RawLine {
+                feed,
+                id: rtr_core::RouteId::new("s3").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "S3".into(),
+                long_name: String::new(),
+                route_type: 109,
+                service_class: "S".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let base = 1_798_104_780_i64;
+        for (id, lk, off) in [("t_ice11", l_ice, 0), ("t_s3", l_s3, 600)] {
+            b.add_trip(rtr_timetable::RawTrip {
+                feed,
+                line_key: lk,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: String::new(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        s0,
+                        rtr_timetable::StopTime {
+                            arr: SchedEpoch::from_utc(base + off),
+                            dep: SchedEpoch::from_utc(base + off),
+                            seq: 0,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        s1,
+                        rtr_timetable::StopTime {
+                            arr: SchedEpoch::from_utc(base + off + 3600),
+                            dep: SchedEpoch::from_utc(base + off + 3600),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        let t_ice = tt.trip_idx(&TripId::new("t_ice11").unwrap(), d).unwrap();
+        let t_s3 = tt.trip_idx(&TripId::new("t_s3").unwrap(), d).unwrap();
+        let mut ov = RtOverlay::empty();
+        ov.set_trip(
+            t_ice,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                train_number_override: Some("593".into()),
+                ..TripRt::NO_DATA
+            },
+        );
+        ov.set_trip(
+            t_s3,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                train_number_override: Some("38331".into()),
+                ..TripRt::NO_DATA
+            },
+        );
+        assert_eq!(
+            effective_train_label(&tt, Some(&ov), t_ice, "ICE 11", "ICE", true),
+            "ICE 593"
+        );
+        assert_eq!(
+            effective_train_label(&tt, None, t_ice, "ICE 11", "ICE", true),
+            "ICE 11"
+        );
+        assert_eq!(
+            effective_train_label(&tt, Some(&ov), t_s3, "S3", "S", false),
+            "S3"
+        );
+
+        let anchor = base - 3600;
+        let mk_leg =
+            |tidx: TripIdx, line: &str, cls: &str, is_ld: bool, dep: i64| rtr_routing::LegSummary {
+                trip_idx: tidx.0,
+                line_name: line.into(),
+                service_class: cls.into(),
+                is_long_distance: is_ld,
+                from_stop: "8000244".into(),
+                from_name: "Mannheim Hbf".into(),
+                to_stop: "8000261".into(),
+                to_name: "München Hbf".into(),
+                board_stop_idx: s0,
+                alight_stop_idx: s1,
+                board_seq: 0,
+                alight_seq: 1,
+                sched_dep: SchedEpoch::from_utc(dep),
+                sched_arr: SchedEpoch::from_utc(dep + 3600),
+                rt_dep: None,
+                rt_arr: None,
+                dep_delay_sec: None,
+                arr_delay_sec: None,
+                rt_state: RealtimeState::Scheduled,
+                track_changed: false,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                is_user_override: false,
+                default_transfer_walk_before_sec: 0,
+                has_forecast: false,
+                p_cancel: None,
+                p_delay_gt5: None,
+                p_delay_gt15: None,
+                expected_delay_min: None,
+            };
+        let mk_it = |id: &str, leg: rtr_routing::LegSummary| {
+            let dep_sched = leg.sched_dep;
+            let arr_sched = leg.sched_arr;
+            ResilientItinerary {
+                id: id.into(),
+                dep_sched,
+                arr_sched,
+                dep_rt: None,
+                arr_rt: None,
+                dep_min: (dep_sched.get() - anchor) / 60,
+                arr_min: (arr_sched.get() - anchor) / 60,
+                scheduled_duration_min: 60.0,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: 0,
+                transit_keys: Vec::new(),
+                legs: vec![leg],
+                from_static_pass: false,
+                metrics: rtr_routing::ItineraryMetrics::default(),
+                risk_upper_bound: 0,
+            }
+        };
+        let it_s3 = mk_it("orig_s3", mk_leg(t_s3, "S3", "S", false, base - 600));
+        let it_ice = mk_it("alt_ice", mk_leg(t_ice, "ICE 11", "ICE", true, base));
+        let route = RouteResponse {
+            origin: "8000244".into(),
+            destination: "8000261".into(),
+            mode: TicketMode::Flex,
+            risk_profile: RiskProfile::Balanced,
+            walk_pace: WalkPace::Normal,
+            theta: 0.05,
+            forecast_availability: ForecastAvailability::Available,
+            rng_record: rtr_routing::RngSeedRecord::new(1, 1000),
+            itineraries: vec![it_s3.clone(), it_ice],
+            best_mean_id: None,
+            best_cvar90_id: None,
+            best_p90_id: None,
+            best_reliable_id: None,
+            best_tradeoff_id: None,
+        };
+        let oc_fbs = build_origin_cancel_fallbacks(&tt, Some(&ov), &route, &it_s3, anchor);
+        assert_eq!(oc_fbs.len(), 1);
+        assert_eq!(oc_fbs.first().unwrap().missed_route_short, "S3");
+        assert_eq!(oc_fbs.first().unwrap().next_route_short, "ICE 593");
+        assert_eq!(
+            oc_fbs
+                .first()
+                .unwrap()
+                .fallback_legs
+                .first()
+                .unwrap()
+                .route_short,
+            "ICE 593"
+        );
     }
 }

@@ -204,6 +204,10 @@ fn merge_non_unavailable(newer: &TripRt, older: &TripRt, merged_ts: EpochSec) ->
         vehicle_sequence_available: newer
             .vehicle_sequence_available
             .or(older.vehicle_sequence_available),
+        train_number_override: newer
+            .train_number_override
+            .clone()
+            .or_else(|| older.train_number_override.clone()),
     }
 }
 
@@ -232,6 +236,7 @@ fn retain_and_backfill_rt(
             && fresh.platform_ifopt_overrides.is_empty()
             && fresh.coupling_hints.is_empty()
             && fresh.vehicle_sequence_available.is_none()
+            && fresh.train_number_override.is_none()
         {
             continue;
         }
