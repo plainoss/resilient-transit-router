@@ -989,6 +989,13 @@ fn expand_trip_stops(tr: &TripRt, n_stops: usize) -> Vec<StopEventRt> {
     vec![fallback_ev; n_stops]
 }
 
+/// Hysteresis window (seconds) keeping an authoritative primary (`OpenBoards` /
+/// `SIRI-ET`) `Cancelled`/`Skipped` stop sticky when a higher-frequency `base`
+/// feed (`gtfs.de` polled every `30s`) reports `Scheduled`/`Delayed` in between
+/// primary poll cycles (`105s` Tier-1 / `240s` Tier-2). If `base` stays strictly
+/// newer past this window, `base` reinstates the stop.
+const PRIMARY_CANCEL_STICKY_SEC: i64 = 300;
+
 fn choose_stop_winner(
     base_state: RealtimeState,
     base_ts: Option<EpochSec>,
@@ -1013,6 +1020,22 @@ fn choose_stop_winner(
                     (Some(bt), Some(pt)) if pt > bt => StopWinner::Primary,
                     (None, Some(_)) => StopWinner::Primary,
                     _ => StopWinner::Base,
+                };
+            }
+
+            // Symmetric guard: do not let a slightly newer higher-frequency
+            // `base` poll (`gtfs.de` 30s) silently erase an authoritative
+            // primary `Cancelled`/`Skipped` (e.g. OpenBoards partial-origin
+            // cancel `RB16 54ox` polled every 105s). Once `base` is newer by
+            // more than `PRIMARY_CANCEL_STICKY_SEC`, let `base` reinstate it.
+            if primary_unavail && !base_unavail {
+                return match (base_ts, primary_ts) {
+                    (Some(bt), Some(pt))
+                        if bt.get() > pt.get().saturating_add(PRIMARY_CANCEL_STICKY_SEC) =>
+                    {
+                        StopWinner::Base
+                    }
+                    _ => StopWinner::Primary,
                 };
             }
 
@@ -3513,5 +3536,80 @@ mod tests {
                 .and_then(|t| t.train_number_override.as_deref()),
             Some("593")
         );
+    }
+
+    #[test]
+    fn merge_keeps_recent_primary_skip_over_newer_base_scheduled_and_expires_after_sticky_window() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+
+        // OpenBoards reports partial-origin stop cancellation (e.g. RB16 54ox at Nürnberg).
+        let mut primary = RtOverlay::empty();
+        primary.snapshot_ts = Some(EpochSec::new(1000));
+        primary.feed_meta.push(make_feed_meta(
+            "openboards",
+            "sha_ob",
+            Some(COMMERCIAL_GATED_TAG),
+            1000,
+        ));
+        primary.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::Skipped,
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: vec![(0, "13 D-F".to_string())],
+                ..TripRt::NO_DATA
+            },
+        );
+
+        // Higher-frequency gtfs.de tick 45s later reports Scheduled (0.0) without cancel flag.
+        let mut base_recent = RtOverlay::empty();
+        base_recent.snapshot_ts = Some(EpochSec::new(1045));
+        base_recent.feed_meta.push(make_feed_meta(
+            "gtfs_rt",
+            "sha_gtfs_1",
+            Some("cc_by_sa_4"),
+            1045,
+        ));
+        base_recent.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(0), Some(0)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1045)),
+                ..TripRt::NO_DATA
+            },
+        );
+
+        let merged_sticky = merge_rt_overlays(&tt, &base_recent, &primary, 1);
+        assert!(merged_sticky.is_unavailable(tidx, 0));
+        assert_eq!(merged_sticky.live_track_at(tidx, 0), Some("13 D-F"));
+
+        // After PRIMARY_CANCEL_STICKY_SEC (300s), a strictly fresher base reinstates it.
+        let mut base_much_newer = base_recent.clone();
+        base_much_newer.snapshot_ts = Some(EpochSec::new(1350));
+        if let Some(tr) = base_much_newer.trips.get_mut(&tidx) {
+            tr.update_ts = Some(EpochSec::new(1350));
+        }
+        let merged_reinstated = merge_rt_overlays(&tt, &base_much_newer, &primary, 2);
+        assert!(!merged_reinstated.is_unavailable(tidx, 0));
+        assert_eq!(merged_reinstated.dep_delay_sec(tidx, 0), Some(0));
     }
 }
