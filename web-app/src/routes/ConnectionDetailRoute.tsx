@@ -948,7 +948,10 @@ export function ConnectionDetailRoute() {
                         </strong>
                         <span className="hero-kpi-sub">
                           {it.metrics?.expected_arr_min != null
-                            ? `arr ~${fmtTime(it.metrics.expected_arr_min)}`
+                            ? !it.has_delayed_earlier_catch &&
+                              itinEstDepMin(it) !== it.dep_min
+                              ? `from ${fmtTime(it.dep_min)} · arr ~${fmtTime(it.metrics.expected_arr_min)}`
+                              : `arr ~${fmtTime(it.metrics.expected_arr_min)}`
                             : `sched ${fmtTime(it.scheduled_arr_min)}`}
                         </span>
                       </div>
@@ -1005,7 +1008,11 @@ export function ConnectionDetailRoute() {
                     <span className="muted itin-fresh-key">
                       {!it.is_canceled && it.transfers > 0
                         ? `If on plan: arr ${fmtTime(itinEstArrMin(it))} (${fmtDur(
-                            Math.max(1, itinEstArrMin(it) - itinEstDepMin(it))
+                            Math.max(
+                              1,
+                              itinEstArrMin(it) -
+                                (it.has_delayed_earlier_catch ? itinEstDepMin(it) : it.dep_min)
+                            )
                           )}) · `
                         : ''}
                       {freshnessLabel ? `${freshnessLabel} · ` : ''}

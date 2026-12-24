@@ -88,12 +88,30 @@ export function PlannerPage() {
   const scrollAnchorRef = useRef<{ depId: string; prevTop: number } | null>(null);
   /** Ids that have been visible for the current search; they stay visible (monotonic append). */
   const pinnedRef = useRef<{ key: string; ids: Set<string> }>({ key: '', ids: new Set() });
+  const navSeqRef = useRef(0);
 
   useEffect(() => {
     syncSearchAndFetch(search);
   }, [search, syncSearchAndFetch]);
 
   const updateSearch = (patch: Partial<PlannerSearch>) => {
+    if (
+      'from' in patch ||
+      'to' in patch ||
+      'date' in patch ||
+      'time' in patch ||
+      'timeMode' in patch ||
+      'mode' in patch ||
+      'transfers' in patch ||
+      'walk' in patch ||
+      'pace' in patch ||
+      'style' in patch ||
+      'theta' in patch ||
+      'miss' in patch ||
+      'sim' in patch
+    ) {
+      navSeqRef.current += 1;
+    }
     navigate({
       resetScroll: false,
       replace: true,
@@ -349,6 +367,7 @@ export function PlannerPage() {
     e.currentTarget.blur();
     if (busy) return;
     setPagerError(null);
+    const myNav = navSeqRef.current;
     let target = Math.max(0, baseStart - 120);
     captureScrollAnchor();
     setPagerBusy('earlier');
@@ -362,6 +381,10 @@ export function PlannerPage() {
           : itins
         ).filter((r) => r.dep_min >= target && r.dep_min < baseStart && !shownIdSet.has(r.id));
       let res = await loadEarlier(target);
+      if (navSeqRef.current !== myNav) {
+        scrollAnchorRef.current = null;
+        return;
+      }
       // Nothing (visible) departs in this slice: keep stepping back (at most 3 extra requests) until
       // something shows up or the service day starts.
       for (
@@ -371,6 +394,10 @@ export function PlannerPage() {
       ) {
         target = Math.max(0, target - 120);
         res = await loadEarlier(target);
+        if (navSeqRef.current !== myNav) {
+          scrollAnchorRef.current = null;
+          return;
+        }
       }
       if (res.stale) {
         scrollAnchorRef.current = null;
@@ -412,6 +439,7 @@ export function PlannerPage() {
       return;
     }
     setPagerBusy('later');
+    const myNav = navSeqRef.current;
     try {
       let revealTo: number | null = null;
       let loadedTo: number | null = null;
@@ -420,11 +448,17 @@ export function PlannerPage() {
       // actually visible (the "Fastest" filter may hide whole pages of slower alternatives).
       for (let page = 0; page < 4; page++) {
         const res = await loadLater();
+        if (navSeqRef.current !== myNav) {
+          scrollAnchorRef.current = null;
+          return;
+        }
         if (res.stale) {
+          scrollAnchorRef.current = null;
           setPagerError({ dir: 'later', msg: 'The connections were just refreshed. Tap again to load later ones.' });
           return;
         }
         if (res.error) {
+          scrollAnchorRef.current = null;
           setPagerError({ dir: 'later', msg: `Couldn't load later connections: ${res.error}` });
           return;
         }
@@ -462,6 +496,8 @@ export function PlannerPage() {
   };
 
   const goToDay = (iso: string, anchor?: { winStart: number; winSpan: number }) => {
+    navSeqRef.current += 1;
+    scrollAnchorRef.current = null;
     setPagerError(null);
     updateSearch({
       date: iso,
@@ -483,6 +519,8 @@ export function PlannerPage() {
   const handleJumpToNow = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur();
     if (busy || isDefaultNowView) return;
+    navSeqRef.current += 1;
+    scrollAnchorRef.current = null;
     setPagerError(null);
     updateSearch({
       date: undefined,
