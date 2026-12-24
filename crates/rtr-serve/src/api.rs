@@ -2484,6 +2484,37 @@ fn prune_dominated_fallback_indices(items: &[(i64, i64, bool)]) -> Vec<usize> {
         .collect()
 }
 
+/// Returns `true` when an onward fallback chain starting at `alt.legs[li]`
+/// loops back to the itinerary's `origin_cluster` (after transferring away from
+/// it) or returns to the transfer hub `t_cluster` itself — e.g.
+/// `Frankfurt Süd -> Langen(Hess) -> Frankfurt(Main)Hbf -> Nürnberg`.
+fn fallback_revisits_origin_or_transfer_cluster(
+    tt: &Timetable,
+    alt: &ResilientItinerary,
+    li: usize,
+    origin_cluster: Option<rtr_timetable::ClusterIdx>,
+    t_cluster: rtr_timetable::ClusterIdx,
+) -> bool {
+    let dest_cluster = alt
+        .legs
+        .last()
+        .and_then(|l| tt.cluster_of(rtr_timetable::StopIdx(l.alight_stop_idx)));
+    let check_origin = origin_cluster.filter(|&oc| oc != t_cluster && Some(oc) != dest_cluster);
+    for (offset, lg) in alt.legs.iter().skip(li).enumerate() {
+        let alight_cl = tt.cluster_of(rtr_timetable::StopIdx(lg.alight_stop_idx));
+        if alight_cl == Some(t_cluster) || (check_origin.is_some() && alight_cl == check_origin) {
+            return true;
+        }
+        if offset > 0 {
+            let board_cl = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx));
+            if board_cl == Some(t_cluster) || (check_origin.is_some() && board_cl == check_origin) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_transfer_fallbacks(
     tt: &Timetable,
@@ -2616,7 +2647,25 @@ fn build_transfer_fallbacks(
             viable: onward_catch_prob(alt, 0) >= 0.05,
         });
     }
-    let deduped = dedup_fallback_cands(raw_cands);
+    let mut deduped = dedup_fallback_cands(raw_cands);
+    let origin_cluster = it
+        .legs
+        .first()
+        .and_then(|f| tt.cluster_of(rtr_timetable::StopIdx(f.board_stop_idx)));
+    let has_non_loop = deduped.iter().any(|c| {
+        !fallback_revisits_origin_or_transfer_cluster(tt, c.alt, c.li, origin_cluster, t_cluster)
+    });
+    if has_non_loop {
+        deduped.retain(|c| {
+            !fallback_revisits_origin_or_transfer_cluster(
+                tt,
+                c.alt,
+                c.li,
+                origin_cluster,
+                t_cluster,
+            )
+        });
+    }
     let prune_keys: Vec<(i64, i64, bool)> = deduped
         .iter()
         .map(|c| (c.eff_dep.div_euclid(60), c.eff_arr.div_euclid(60), c.viable))
@@ -9761,5 +9810,291 @@ mod tests {
         truncate_keeping_primary_canceled(&mut tight, 5, |_| false, |_| false);
         assert_eq!(tight.len(), 5);
         assert!(tight.iter().all(|it| !it.is_canceled));
+    }
+
+    #[test]
+    fn transfer_fallbacks_drop_origin_backtrack_loops_when_direct_exists() {
+        use rtr_core::OpenLicense;
+        use rtr_routing::{ItineraryMetrics, RngSeedRecord};
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+        };
+
+        let anchor = 1_798_066_800i64;
+        let svc_date = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                rtr_core::FeedId::new("rv").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "34".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop = |id: &str, name: &str, lat: f64, lon: f64| RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.into(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        };
+        let fra_hbf = b
+            .add_stop(mk_stop("FRA", "Frankfurt(Main)Hbf", 50.107, 8.663))
+            .unwrap();
+        let fra_sued = b
+            .add_stop(mk_stop("FSD", "Frankfurt(Main)Süd", 50.099, 8.686))
+            .unwrap();
+        let langen = b
+            .add_stop(mk_stop("LAN", "Langen(Hess)", 49.993, 8.657))
+            .unwrap();
+        let hanau = b
+            .add_stop(mk_stop("HAN", "Hanau Hbf", 50.121, 8.929))
+            .unwrap();
+        let nue = b
+            .add_stop(mk_stop("NUE", "Nürnberg Hbf", 49.445, 11.082))
+            .unwrap();
+        let l_s6 = b
+            .add_line(RawLine {
+                feed,
+                id: rtr_core::RouteId::new("S6").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB".into()),
+                operator_uid: None,
+                short_name: "S6".into(),
+                long_name: "S6".into(),
+                route_type: 109,
+                service_class: "S".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        for (idx, (s0, s1, dep_m, arr_m)) in [
+            (fra_hbf, fra_sued, 617, 627),
+            (fra_sued, nue, 620, 806),
+            (fra_sued, langen, 733, 747),
+            (langen, fra_hbf, 758, 767),
+            (fra_hbf, nue, 739, 870),
+            (fra_sued, hanau, 738, 760),
+            (hanau, nue, 765, 870),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: l_s6,
+                id: TripId::new(format!("t{idx}")).unwrap(),
+                service_date: svc_date,
+                short_name: "S6".into(),
+                headsign: "Nürnberg".into(),
+                direction_id: Some(0),
+                block_id: None,
+                stop_times: vec![
+                    (
+                        s0,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(anchor + dep_m * 60),
+                            dep: SchedEpoch::from_utc(anchor + dep_m * 60),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        s1,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(anchor + arr_m * 60),
+                            dep: SchedEpoch::from_utc(anchor + arr_m * 60),
+                            seq: 2,
+                            pickup: false,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        let mk_leg = |trip_idx: u32,
+                      label: &str,
+                      cat: &str,
+                      from: &str,
+                      to: &str,
+                      b_idx: u32,
+                      a_idx: u32,
+                      dep_m: i64,
+                      arr_m: i64|
+         -> rtr_routing::LegSummary {
+            rtr_routing::LegSummary {
+                trip_idx,
+                line_name: label.into(),
+                service_class: cat.into(),
+                is_long_distance: cat == "ICE",
+                from_stop: from.into(),
+                to_stop: to.into(),
+                from_name: from.into(),
+                to_name: to.into(),
+                board_stop_idx: b_idx,
+                alight_stop_idx: a_idx,
+                board_seq: 1,
+                alight_seq: 2,
+                sched_dep: SchedEpoch::from_utc(anchor + dep_m * 60),
+                sched_arr: SchedEpoch::from_utc(anchor + arr_m * 60),
+                rt_dep: None,
+                rt_arr: None,
+                dep_delay_sec: None,
+                arr_delay_sec: None,
+                rt_state: RealtimeState::Scheduled,
+                track_changed: false,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                is_user_override: false,
+                default_transfer_walk_before_sec: 0,
+                has_forecast: true,
+                p_cancel: Some(0.01),
+                p_delay_gt5: Some(0.0),
+                p_delay_gt15: Some(0.0),
+                expected_delay_min: Some(0.0),
+            }
+        };
+        let mk_it = |id: &str, legs: Vec<rtr_routing::LegSummary>| -> ResilientItinerary {
+            let first = legs.first().unwrap();
+            let last = legs.last().unwrap();
+            let dep_sched = first.sched_dep;
+            let arr_sched = last.sched_arr;
+            ResilientItinerary {
+                id: id.into(),
+                dep_sched,
+                arr_sched,
+                dep_rt: None,
+                arr_rt: None,
+                dep_min: (dep_sched.get() - anchor) / 60,
+                arr_min: (arr_sched.get() - anchor) / 60,
+                scheduled_duration_min: ((arr_sched.get() - dep_sched.get()) / 60) as f64,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: legs.len().saturating_sub(1) as u8,
+                transit_keys: Vec::new(),
+                legs,
+                from_static_pass: false,
+                metrics: ItineraryMetrics {
+                    has_forecast: true,
+                    expected_duration_min: Some(((arr_sched.get() - dep_sched.get()) / 60) as f64),
+                    prob_no_missed_transfer: Some(0.9),
+                    prob_origin_cancel: Some(0.01),
+                    transfer_catch_probs: vec![0.9; 2],
+                    ..ItineraryMetrics::default()
+                },
+                risk_upper_bound: 0,
+            }
+        };
+
+        let plan = mk_it(
+            "plan",
+            vec![
+                mk_leg(0, "S6", "S", "FRA", "FSD", 0, 1, 617, 627),
+                mk_leg(1, "ICE 992", "ICE", "FSD", "NUE", 1, 4, 620, 806),
+            ],
+        );
+        // Backtracking loop: FSD -> Langen -> FRA (origin_cluster!) -> NUE.
+        let loop_fb = mk_it(
+            "loop_fb",
+            vec![
+                mk_leg(2, "S6", "S", "FSD", "LAN", 1, 2, 733, 747),
+                mk_leg(3, "RB68", "RB", "LAN", "FRA", 2, 0, 758, 767),
+                mk_leg(4, "ICE 27", "ICE", "FRA", "NUE", 0, 4, 739, 870),
+            ],
+        );
+        // Clean onward backup: FSD -> Hanau -> NUE (never revisits FRA).
+        let clean_fb = mk_it(
+            "clean_fb",
+            vec![
+                mk_leg(5, "S6", "S", "FSD", "HAN", 1, 3, 738, 760),
+                mk_leg(6, "ICE 27", "ICE", "HAN", "NUE", 3, 4, 765, 870),
+            ],
+        );
+        let route = RouteResponse {
+            origin: "Frankfurt(Main)Hbf".into(),
+            destination: "Nürnberg Hbf".into(),
+            mode: TicketMode::Flex,
+            risk_profile: RiskProfile::Balanced,
+            walk_pace: WalkPace::Normal,
+            theta: 0.05,
+            forecast_availability: ForecastAvailability::Available,
+            rng_record: RngSeedRecord::new(1, 1000),
+            itineraries: vec![plan.clone(), loop_fb.clone(), clean_fb],
+            best_mean_id: None,
+            best_cvar90_id: None,
+            best_p90_id: None,
+            best_reliable_id: None,
+            best_tradeoff_id: None,
+        };
+        let boarding_empty = HashMap::new();
+        let views = build_itinerary_views(
+            &tt,
+            &RtOverlay::empty(),
+            &rtr_routing::NoForecastSource,
+            None,
+            &route,
+            &boarding_empty,
+            None,
+            anchor,
+            None,
+            None,
+            ForecastCtx {
+                now_sec: anchor + 500 * 60,
+                horizon_sec: 3600,
+                model_available: true,
+                forecast_warming: false,
+            },
+        );
+        let pv = views.iter().find(|v| v.id == "plan").unwrap();
+        let fb_ids: Vec<&str> = pv
+            .transfer_nodes
+            .first()
+            .unwrap()
+            .fallbacks
+            .iter()
+            .filter_map(|f| f.source_it_id.as_deref())
+            .collect();
+        assert_eq!(fb_ids, vec!["clean_fb"]);
+
+        // Safety guard: when ONLY a looping fallback exists, keep it rather than returning empty.
+        let mut loop_only = route;
+        loop_only.itineraries = vec![plan, loop_fb];
+        let views_only = build_itinerary_views(
+            &tt,
+            &RtOverlay::empty(),
+            &rtr_routing::NoForecastSource,
+            None,
+            &loop_only,
+            &boarding_empty,
+            None,
+            anchor,
+            None,
+            None,
+            ForecastCtx {
+                now_sec: anchor + 500 * 60,
+                horizon_sec: 3600,
+                model_available: true,
+                forecast_warming: false,
+            },
+        );
+        let pv_only = views_only.iter().find(|v| v.id == "plan").unwrap();
+        let fb_only_ids: Vec<&str> = pv_only
+            .transfer_nodes
+            .first()
+            .unwrap()
+            .fallbacks
+            .iter()
+            .filter_map(|f| f.source_it_id.as_deref())
+            .collect();
+        assert_eq!(fb_only_ids, vec!["loop_fb"]);
     }
 }
