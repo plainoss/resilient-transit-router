@@ -3269,17 +3269,45 @@ pub fn deduplicate_candidates(candidates: Vec<CandidateItinerary>) -> Vec<Candid
     out
 }
 
-#[inline]
-fn format_display_route_label(raw_short: &str, train_cat: &str) -> String {
+const SPACED_FV_CATEGORIES: &[&str] = &["ICE", "IC", "EC", "ECE", "RJ", "RJX", "TGV", "NJ", "EN"];
+
+/// Formats a train/line short name with its service category using canonical DB spacing:
+/// - Pure digits + non-empty `cat` (`"000695"`, `"ICE"`) -> `"ICE 695"`.
+/// - Unspaced Fernverkehr `<CAT><digits>` (`"ICE1651"`, `"ICE"`, or `"IC0087"`, `"IC"`) ->
+///   `"ICE 1651"`, `"IC 87"`.
+/// - Preserves private/regional forms such as `"FLX30"`, `"RE1"`, `"RB16"`, `"S3"`.
+#[must_use]
+pub fn format_display_train_label(raw_short: &str, train_cat: &str) -> String {
     let raw = raw_short.trim();
     let cat = train_cat.trim();
     if !raw.is_empty() && !cat.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
         let trimmed = raw.trim_start_matches('0');
         let num = if trimmed.is_empty() { "0" } else { trimmed };
-        format!("{cat} {num}")
-    } else {
-        raw.to_string()
+        return format!("{cat} {num}");
     }
+    if !raw.is_empty() {
+        for &fv in SPACED_FV_CATEGORIES {
+            let matches_cat = cat.is_empty() || cat.eq_ignore_ascii_case(fv);
+            if matches_cat
+                && raw.len() > fv.len()
+                && raw
+                    .get(..fv.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(fv))
+                && let Some(rest) = raw.get(fv.len()..)
+                && rest.bytes().all(|b| b.is_ascii_digit())
+            {
+                let trimmed = rest.trim_start_matches('0');
+                let num = if trimmed.is_empty() { "0" } else { trimmed };
+                return format!("{fv} {num}");
+            }
+        }
+    }
+    raw.to_string()
+}
+
+#[inline]
+fn format_display_route_label(raw_short: &str, train_cat: &str) -> String {
+    format_display_train_label(raw_short, train_cat)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -3318,19 +3346,24 @@ fn display_signature<T: TimetableView>(
     let legs = cand
         .legs
         .iter()
-        .map(|l| DisplayLegKey {
-            route_label: canonical_display_route_key(&l.line_name, &l.service_class),
-            service_class: l.service_class.trim().to_ascii_uppercase(),
-            board_cluster: view
-                .cluster_of_stop(l.board_stop_idx)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| l.board_stop.to_string()),
-            alight_cluster: view
-                .cluster_of_stop(l.alight_stop_idx)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| l.alight_stop.to_string()),
-            sched_dep: l.sched_dep.get(),
-            sched_arr: l.sched_arr.get(),
+        .map(|l| {
+            let effective_label = view
+                .display_train_label(l.trip_idx)
+                .unwrap_or_else(|| format_display_route_label(&l.line_name, &l.service_class));
+            DisplayLegKey {
+                route_label: canonical_display_route_key(&effective_label, &l.service_class),
+                service_class: l.service_class.trim().to_ascii_uppercase(),
+                board_cluster: view
+                    .cluster_of_stop(l.board_stop_idx)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| l.board_stop.to_string()),
+                alight_cluster: view
+                    .cluster_of_stop(l.alight_stop_idx)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| l.alight_stop.to_string()),
+                sched_dep: l.sched_dep.get(),
+                sched_arr: l.sched_arr.get(),
+            }
         })
         .collect();
     Some(DisplaySignature {
@@ -3340,7 +3373,8 @@ fn display_signature<T: TimetableView>(
     })
 }
 
-fn display_candidate_rank<F: ForecastSource>(
+fn display_candidate_rank<T: TimetableView, F: ForecastSource>(
+    view: &T,
     cand: &CandidateItinerary,
     forecast: &F,
     fc_enabled: bool,
@@ -3357,10 +3391,11 @@ fn display_candidate_rank<F: ForecastSource>(
         .iter()
         .any(|l| l.rt_dep.is_some() || l.rt_arr.is_some() || l.rt_state != RealtimeState::NoData);
     let total_walk: u32 = cand.legs.iter().map(|l| l.transfer_walk_before_sec).sum();
-    let has_spaced_label = cand
-        .legs
-        .iter()
-        .any(|l| format_display_route_label(&l.line_name, &l.service_class).contains(' '));
+    let has_spaced_label = cand.legs.iter().any(|l| {
+        view.display_train_label(l.trip_idx)
+            .unwrap_or_else(|| format_display_route_label(&l.line_name, &l.service_class))
+            .contains(' ')
+    });
     (
         any_unavail,
         cand.from_static_pass,
@@ -3396,8 +3431,8 @@ fn deduplicate_display_candidates<T: TimetableView, F: ForecastSource>(
                 by_sig.insert(sig, cand);
             }
             Some(existing) => {
-                let r_new = display_candidate_rank(&cand, forecast, fc_enabled);
-                let r_old = display_candidate_rank(existing, forecast, fc_enabled);
+                let r_new = display_candidate_rank(view, &cand, forecast, fc_enabled);
+                let r_old = display_candidate_rank(view, existing, forecast, fc_enabled);
                 let replace = r_new < r_old
                     || (r_new == r_old
                         && cmp_transit_keys(&cand.transit_keys, &existing.transit_keys)
@@ -4667,6 +4702,167 @@ fn deduplicate_canceled_candidates<F: ForecastSource>(
     out
 }
 
+/// Extracts a conservative canonical major-city prefix for non-adjacent
+/// loopback detection (e.g. `"Frankfurt(Main)Hbf (tief)"` and
+/// `"Frankfurt(M) Flughafen Fernbf"` both map to `"frankfurt"`).
+/// Returns `None` for generic prefixes (`"Bad"`, `"Neu"`, `"Sankt"`, etc.) or
+/// tokens shorter than 4 characters so distinct towns never collide.
+fn canonical_major_city_key(raw: &str) -> Option<String> {
+    let mut s = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                s.push(' ');
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                s.push(' ');
+            }
+            '-' | '/' | ',' => {
+                if depth == 0 {
+                    s.push(' ');
+                }
+            }
+            _ => {
+                if depth == 0 {
+                    s.push(ch);
+                }
+            }
+        }
+    }
+    let lowered = s.to_lowercase();
+    let first = lowered.split_whitespace().next()?;
+    let trimmed = first.trim_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.chars().count() < 4 {
+        return None;
+    }
+    const GENERIC_PREFIXES: &[&str] = &[
+        "bad", "sankt", "st", "neu", "alt", "groß", "gross", "klein", "ober", "unter", "nieder",
+        "hohen", "kirch", "burg", "stein", "walde", "bahnhof", "hbf", "nord", "west", "ost",
+        "süd", "sued", "mitte", "dorf", "markt", "feld", "berg", "haus", "halle",
+    ];
+    if GENERIC_PREFIXES.contains(&trimmed) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn haversine_m_local(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6_371_000.0f64;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon / 2.0).sin().powi(2);
+    let c = 2.0 * a.sqrt().atan2((1.0 - a).max(0.0).sqrt());
+    r * c
+}
+
+/// Returns `true` when an itinerary leaves a city station `a`, transfers at an
+/// intermediate stop `mid` in a *different* city, and returns to another station
+/// `b` in the same major city as `a` (e.g.
+/// `Frankfurt Hbf (tief) -> Rüsselsheim -> Frankfurt(M) Flughafen -> München`),
+/// with a clear geometric U-turn when coordinates are available.
+fn candidate_has_non_adjacent_city_loopback<T: TimetableView>(
+    view: &T,
+    cand: &CandidateItinerary,
+) -> bool {
+    if cand.legs.len() < 2 {
+        return false;
+    }
+    // Build ordered sequence of visited stops at leg boundaries:
+    // `[leg0.board, leg0.alight, leg1.board, leg1.alight, ...]`, deduplicating consecutive equals.
+    let mut seq: Vec<u32> = Vec::with_capacity(cand.legs.len() * 2);
+    for l in &cand.legs {
+        if seq.last().copied() != Some(l.board_stop_idx) {
+            seq.push(l.board_stop_idx);
+        }
+        if seq.last().copied() != Some(l.alight_stop_idx) {
+            seq.push(l.alight_stop_idx);
+        }
+    }
+    if seq.len() < 3 {
+        return false;
+    }
+    let cities: Vec<Option<String>> = seq
+        .iter()
+        .map(|&s| canonical_major_city_key(view.stop_name(s)))
+        .collect();
+    for i in 0..seq.len() {
+        let Some(ref city_a) = cities[i] else {
+            continue;
+        };
+        let mut saw_other_city = false;
+        let mut mid_stop = seq[i];
+        for j in (i + 1)..seq.len() {
+            match cities[j].as_deref() {
+                Some(c) if c == city_a.as_str() => {
+                    if !saw_other_city {
+                        continue;
+                    }
+                    // Found non-adjacent same-city revisit `seq[i] -> mid_stop -> seq[j]`.
+                    let coords = (
+                        view.stop_coords(seq[i]),
+                        view.stop_coords(mid_stop),
+                        view.stop_coords(seq[j]),
+                    );
+                    if let (Some((alat, alon)), Some((mlat, mlon)), Some((blat, blon))) = coords {
+                        let d_am = haversine_m_local(alat, alon, mlat, mlon);
+                        let d_mb = haversine_m_local(mlat, mlon, blat, blon);
+                        let d_ab = haversine_m_local(alat, alon, blat, blon);
+                        if d_am < 3_000.0 || d_mb < 3_000.0 {
+                            continue;
+                        }
+                        let cos_lat = mlat.to_radians().cos();
+                        let ux = (mlon - alon) * cos_lat;
+                        let uy = mlat - alat;
+                        let vx = (blon - mlon) * cos_lat;
+                        let vy = blat - mlat;
+                        let denom = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
+                        let cos_turn = if denom > 1e-12 {
+                            (ux * vx + uy * vy) / denom
+                        } else {
+                            1.0
+                        };
+                        if d_ab < d_am * 0.85 || cos_turn < -0.25 {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+                _ => {
+                    if !saw_other_city {
+                        mid_stop = seq[j];
+                    }
+                    saw_other_city = true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Drops non-adjacent same-city loopback detours (e.g.
+/// `Frankfurt Hbf (tief) -> Rüsselsheim -> Frankfurt(M) Flughafen -> München`)
+/// whenever at least one non-loopback candidate exists.
+fn prune_city_loopback_detours<T: TimetableView>(
+    view: &T,
+    mut candidates: Vec<CandidateItinerary>,
+) -> Vec<CandidateItinerary> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let has_clean = candidates
+        .iter()
+        .any(|c| !candidate_has_non_adjacent_city_loopback(view, c));
+    if has_clean {
+        candidates.retain(|c| !candidate_has_non_adjacent_city_loopback(view, c));
+    }
+    candidates
+}
+
 fn is_temporally_valid_candidate(cand: &CandidateItinerary) -> bool {
     if cand.legs.is_empty() {
         return false;
@@ -5156,7 +5352,8 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
         req.walk_pace,
         no_backtrack_final,
     );
-    let temporally_valid: Vec<CandidateItinerary> = no_bypass
+    let no_city_loop = prune_city_loopback_detours(view, no_bypass);
+    let temporally_valid: Vec<CandidateItinerary> = no_city_loop
         .into_iter()
         .filter(is_temporally_valid_candidate)
         .collect();
@@ -10305,5 +10502,270 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].transfers, 0);
         assert_eq!(out[0].legs[0].line_name, "ICE 1079");
+    }
+
+    #[test]
+    fn format_display_train_label_spaces_unspaced_fv_and_preserves_flx_regional() {
+        assert_eq!(format_display_train_label("ICE1651", "ICE"), "ICE 1651");
+        assert_eq!(format_display_train_label("ICE1651", ""), "ICE 1651");
+        assert_eq!(format_display_train_label("IC0087", "IC"), "IC 87");
+        assert_eq!(format_display_train_label("EC8", "EC"), "EC 8");
+        assert_eq!(format_display_train_label("ECE151", "ECE"), "ECE 151");
+        assert_eq!(format_display_train_label("RJX63", "RJX"), "RJX 63");
+        assert_eq!(format_display_train_label("000695", "ICE"), "ICE 695");
+        assert_eq!(format_display_train_label("FLX30", "FLX"), "FLX30");
+        assert_eq!(format_display_train_label("RE1", "RE"), "RE1");
+        assert_eq!(format_display_train_label("RB16", "RB"), "RB16");
+        assert_eq!(format_display_train_label("S3", "S"), "S3");
+        assert_eq!(format_display_train_label("ICE 11", "ICE"), "ICE 11");
+    }
+
+    #[test]
+    fn prune_city_loopback_drops_frankfurt_ruesselsheim_flughafen_uturn() {
+        let mut tt = crate::SyntheticTimetable::new();
+        let c_fra_hbf = ClusterId::new(ClusterEpoch(1), StopId::new("fra_hbf").unwrap());
+        let c_russelsheim = ClusterId::new(ClusterEpoch(1), StopId::new("ruess").unwrap());
+        let c_fra_air = ClusterId::new(ClusterEpoch(1), StopId::new("fra_air").unwrap());
+        let c_muc = ClusterId::new(ClusterEpoch(1), StopId::new("muc").unwrap());
+        let s_hbf = tt.add_stop(
+            StopId::new("fra_hbf").unwrap(),
+            "Frankfurt Hbf (tief)",
+            c_fra_hbf.clone(),
+            rtr_core::LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_ruess = tt.add_stop(
+            StopId::new("ruess").unwrap(),
+            "Rüsselsheim",
+            c_russelsheim,
+            rtr_core::LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_air = tt.add_stop(
+            StopId::new("fra_air").unwrap(),
+            "Frankfurt(M) Flughafen Fernbf",
+            c_fra_air,
+            rtr_core::LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_muc = tt.add_stop(
+            StopId::new("muc").unwrap(),
+            "München Hbf",
+            c_muc.clone(),
+            rtr_core::LevelTag::Surface,
+            0,
+            true,
+        );
+        tt.set_stop_coords(s_hbf, 50.107, 8.663);
+        tt.set_stop_coords(s_ruess, 49.991, 8.414);
+        tt.set_stop_coords(s_air, 50.053, 8.571);
+        tt.set_stop_coords(s_muc, 48.140, 11.558);
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let mk_leg = |trip_idx: u32,
+                      line: &str,
+                      cls: &str,
+                      b_idx: u32,
+                      b_id: &str,
+                      b_name: &str,
+                      a_idx: u32,
+                      a_id: &str,
+                      a_name: &str,
+                      dep: i64,
+                      arr: i64| {
+            let uid = JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: cls.into(),
+                line_token: line.into(),
+                origin_cluster: c_fra_hbf.clone(),
+                dest_cluster: c_muc.clone(),
+                service_date: "2026-12-24".into(),
+                disambig: format!("t{trip_idx}"),
+            })
+            .unwrap();
+            let bs = StopId::new(b_id).unwrap();
+            let as_ = StopId::new(a_id).unwrap();
+            let rk = TransitRunKey::try_new(
+                LegKind::Transit,
+                op.clone(),
+                uid,
+                bs.clone(),
+                as_.clone(),
+                SchedEpoch::from_utc(dep),
+            )
+            .unwrap();
+            CandidateTransitLeg {
+                trip_idx,
+                line_name: line.into(),
+                service_class: cls.into(),
+                is_long_distance: cls == "ICE",
+                board_stop_idx: b_idx,
+                alight_stop_idx: a_idx,
+                board_stop: bs,
+                alight_stop: as_,
+                board_stop_name: b_name.into(),
+                alight_stop_name: a_name.into(),
+                board_seq: 1,
+                alight_seq: 2,
+                sched_dep: SchedEpoch::from_utc(dep),
+                sched_arr: SchedEpoch::from_utc(arr),
+                rt_dep: None,
+                rt_arr: None,
+                dep_delay_sec: None,
+                arr_delay_sec: None,
+                rt_state: RealtimeState::NoData,
+                track_changed: false,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                is_user_override: false,
+                default_transfer_walk_before_sec: 0,
+                transfer_is_same_platform: false,
+                transfer_is_same_island: false,
+                transfer_distance_m: None,
+                run_key: rk,
+            }
+        };
+
+        let loopback = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(1000),
+            arr_sched: SchedEpoch::from_utc(16000),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 2,
+            transit_keys: vec![],
+            legs: vec![
+                mk_leg(
+                    1,
+                    "S8",
+                    "S",
+                    s_hbf,
+                    "fra_hbf",
+                    "Frankfurt Hbf (tief)",
+                    s_ruess,
+                    "ruess",
+                    "Rüsselsheim",
+                    1000,
+                    2600,
+                ),
+                mk_leg(
+                    2,
+                    "S8",
+                    "S",
+                    s_ruess,
+                    "ruess",
+                    "Rüsselsheim",
+                    s_air,
+                    "fra_air",
+                    "Frankfurt(M) Flughafen Fernbf",
+                    3000,
+                    3800,
+                ),
+                mk_leg(
+                    3,
+                    "ICE 623",
+                    "ICE",
+                    s_air,
+                    "fra_air",
+                    "Frankfurt(M) Flughafen Fernbf",
+                    s_muc,
+                    "muc",
+                    "München Hbf",
+                    4500,
+                    16000,
+                ),
+            ],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let clean = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(1200),
+            arr_sched: SchedEpoch::from_utc(15000),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            transit_keys: vec![],
+            legs: vec![mk_leg(
+                4,
+                "ICE 621",
+                "ICE",
+                s_hbf,
+                "fra_hbf",
+                "Frankfurt Hbf (tief)",
+                s_muc,
+                "muc",
+                "München Hbf",
+                1200,
+                15000,
+            )],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let out = prune_city_loopback_detours(&tt, vec![loopback.clone(), clean]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].legs[0].line_name, "ICE 621");
+
+        // Adjacent same-city transfer (Frankfurt Hbf -> Frankfurt Flughafen -> München) stays allowed.
+        assert!(!candidate_has_non_adjacent_city_loopback(
+            &tt,
+            &CandidateItinerary {
+                dep_sched: SchedEpoch::from_utc(1000),
+                arr_sched: SchedEpoch::from_utc(15000),
+                dep_rt: None,
+                arr_rt: None,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: 1,
+                transit_keys: vec![],
+                legs: vec![
+                    mk_leg(
+                        5,
+                        "S3",
+                        "S",
+                        s_hbf,
+                        "fra_hbf",
+                        "Frankfurt Hbf (tief)",
+                        s_air,
+                        "fra_air",
+                        "Frankfurt(M) Flughafen Fernbf",
+                        1000,
+                        1800,
+                    ),
+                    mk_leg(
+                        6,
+                        "ICE 623",
+                        "ICE",
+                        s_air,
+                        "fra_air",
+                        "Frankfurt(M) Flughafen Fernbf",
+                        s_muc,
+                        "muc",
+                        "München Hbf",
+                        2400,
+                        15000,
+                    ),
+                ],
+                from_static_pass: false,
+                risk_upper_bound: 0,
+                k_sweep_scale_bps: 10_000,
+            }
+        ));
+
+        // If ONLY loopback exists, preserve it rather than returning empty.
+        let only_loop = prune_city_loopback_detours(&tt, vec![loopback]);
+        assert_eq!(only_loop.len(), 1);
     }
 }

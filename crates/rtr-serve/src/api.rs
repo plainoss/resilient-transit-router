@@ -573,15 +573,7 @@ fn is_delayed_earlier_catch_pair(
 }
 
 fn format_train_label(raw_short: &str, train_cat: &str) -> String {
-    let raw = raw_short.trim();
-    let cat = train_cat.trim();
-    if !raw.is_empty() && !cat.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-        let trimmed = raw.trim_start_matches('0');
-        let num = if trimmed.is_empty() { "0" } else { trimmed };
-        format!("{cat} {num}")
-    } else {
-        raw.to_string()
-    }
+    rtr_routing::format_display_train_label(raw_short, train_cat)
 }
 
 fn resolve_route_short(
@@ -2920,6 +2912,23 @@ fn prune_dominated_fallback_indices(items: &[(i64, i64, bool)]) -> Vec<usize> {
         .collect()
 }
 
+/// Maximum internal layover (seconds) allowed inside an onward fallback chain
+/// before it is considered an absurd overnight detour when normal backups exist.
+const MAX_FALLBACK_INTERNAL_WAIT_SEC: i64 = 180 * 60;
+
+fn fallback_max_internal_wait_sec(alt: &ResilientItinerary, li: usize) -> i64 {
+    let mut max_wait = 0i64;
+    let mut prev_arr: Option<i64> = None;
+    for leg in alt.legs.iter().skip(li) {
+        if let Some(pa) = prev_arr {
+            let next_dep = leg.rt_dep.map_or(leg.sched_dep.get(), RtEpoch::get);
+            max_wait = max_wait.max(next_dep.saturating_sub(pa));
+        }
+        prev_arr = Some(leg.rt_arr.map_or(leg.sched_arr.get(), RtEpoch::get));
+    }
+    max_wait
+}
+
 /// Returns `true` when an onward fallback chain starting at `alt.legs[li]`
 /// loops back to the itinerary's `origin_cluster` (after transferring away from
 /// it) or returns to the transfer hub `t_cluster` itself — e.g.
@@ -3101,6 +3110,15 @@ fn build_transfer_fallbacks(
                 t_cluster,
             )
         });
+    }
+    // Never pick an absurd overnight layover (e.g. 560m Basel layover via Halle(Saale))
+    // as a fallback when reasonable onward connections exist.
+    let has_reasonable_wait = deduped
+        .iter()
+        .any(|c| fallback_max_internal_wait_sec(c.alt, c.li) <= MAX_FALLBACK_INTERNAL_WAIT_SEC);
+    if has_reasonable_wait {
+        deduped
+            .retain(|c| fallback_max_internal_wait_sec(c.alt, c.li) <= MAX_FALLBACK_INTERNAL_WAIT_SEC);
     }
     let prune_keys: Vec<(i64, i64, bool)> = deduped
         .iter()
@@ -4081,96 +4099,6 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct AliasLegKey {
-    route_key: String,
-    service_class: String,
-    from_stop: String,
-    to_stop: String,
-    sched_dep: i64,
-    sched_arr: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct AliasItineraryKey {
-    dep_sched: i64,
-    arr_sched: i64,
-    legs: Vec<AliasLegKey>,
-}
-
-/// Deduplicates display-identical cross-feed alias itineraries whose labels differ
-/// only by whitespace/casing (e.g. `"IC 87"` from `fv_free` vs `"IC87"` from `rv_free`).
-/// Upstream `raptor.rs::display_signature` hashes un-normalized `route_label`.
-fn deduplicate_alias_itinerary_views(views: Vec<ItineraryApiView>) -> Vec<ItineraryApiView> {
-    if views.len() <= 1 {
-        return views;
-    }
-    fn rank(v: &ItineraryApiView) -> (bool, bool, bool, bool, i64, u32, u8, i64, bool, &str) {
-        let has_active_rt = v.legs.iter().any(leg_has_active_live_rt);
-        let eff_arr_sec = v.arr_rt.map_or(v.arr_sched.get(), RtEpoch::get);
-        let total_walk: u32 = v.legs.iter().map(|l| l.transfer_walk_before_sec).sum();
-        let has_spaced_label = v.legs.iter().any(|l| l.route_short.contains(' '));
-        (
-            v.is_canceled,
-            v.from_static_pass,
-            !v.metrics.has_forecast,
-            !has_active_rt,
-            eff_arr_sec,
-            total_walk,
-            v.transfers,
-            v.risk_upper_bound,
-            !has_spaced_label,
-            v.id.as_str(),
-        )
-    }
-    let mut best_by_key: HashMap<AliasItineraryKey, usize> = HashMap::with_capacity(views.len());
-    let mut keep = vec![true; views.len()];
-    for (i, v) in views.iter().enumerate() {
-        if v.legs.is_empty() {
-            continue;
-        }
-        let key = AliasItineraryKey {
-            dep_sched: v.dep_sched.get(),
-            arr_sched: v.arr_sched.get(),
-            legs: v
-                .legs
-                .iter()
-                .map(|l| AliasLegKey {
-                    route_key: canonical_route_short_key(&l.route_short),
-                    service_class: l.service_class.trim().to_ascii_uppercase(),
-                    from_stop: l.from_stop.clone(),
-                    to_stop: l.to_stop.clone(),
-                    sched_dep: l.sched_dep.get(),
-                    sched_arr: l.sched_arr.get(),
-                })
-                .collect(),
-        };
-        match best_by_key.get_mut(&key) {
-            None => {
-                best_by_key.insert(key, i);
-            }
-            Some(best_idx) => {
-                let replace = views
-                    .get(*best_idx)
-                    .is_some_and(|existing| rank(v) < rank(existing));
-                if replace {
-                    if let Some(k) = keep.get_mut(*best_idx) {
-                        *k = false;
-                    }
-                    *best_idx = i;
-                } else if let Some(k) = keep.get_mut(i) {
-                    *k = false;
-                }
-            }
-        }
-    }
-    views
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, v)| keep.get(i).copied().unwrap_or(false).then_some(v))
-        .collect()
-}
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_itinerary_views(
@@ -4725,7 +4653,7 @@ fn build_itinerary_views_with_hub_fallbacks(
         deadline_min,
         f64::from(route.theta.max(0.0)),
     );
-    deduplicate_alias_itinerary_views(views)
+    views
 }
 
 /// Returns `true` only when a leg carries a genuinely active live RT observation
@@ -5875,6 +5803,7 @@ mod tests {
     #[test]
     fn format_train_label_handles_delfi_digits_and_named_routes() {
         assert_eq!(format_train_label("000695", "ICE"), "ICE 695");
+        assert_eq!(format_train_label("ICE1651", "ICE"), "ICE 1651");
         assert_eq!(format_train_label("038377", "S"), "S 38377");
         assert_eq!(format_train_label("001080", "IC"), "IC 1080");
         assert_eq!(format_train_label("0000", "RE"), "RE 0");
@@ -11178,5 +11107,62 @@ mod tests {
             "deadline prob must be capped by synth tail exceeding 150m (p90/p95/tail_hi = 0.20), got {:?}",
             m.prob_arrive_by_deadline
         );
+    }
+
+    #[test]
+    fn fallback_max_internal_wait_detects_overnight_layover_without_alloc() {
+        let mk = |dep: i64, arr: i64| rtr_routing::LegSummary {
+            trip_idx: 1,
+            line_name: "ICE 100".into(),
+            service_class: "ICE".into(),
+            is_long_distance: true,
+            from_stop: "a".into(),
+            from_name: "A".into(),
+            to_stop: "b".into(),
+            to_name: "B".into(),
+            sched_dep: SchedEpoch::from_utc(dep),
+            sched_arr: SchedEpoch::from_utc(arr),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: rtr_core::RealtimeState::Scheduled,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            board_seq: 1,
+            alight_seq: 2,
+            board_stop_idx: 0,
+            alight_stop_idx: 1,
+            has_forecast: false,
+            p_cancel: None,
+            p_delay_gt5: None,
+            p_delay_gt15: None,
+            expected_delay_min: None,
+        };
+        let overnight = ResilientItinerary {
+            id: "it_209155a6c5f4".into(),
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(50_000),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min: 0,
+            arr_min: 833,
+            scheduled_duration_min: 833.0,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![],
+            legs: vec![mk(0, 10_000), mk(10_000 + 560 * 60, 50_000)],
+            from_static_pass: false,
+            metrics: rtr_routing::ItineraryMetrics::default(),
+            risk_upper_bound: 0,
+        };
+        assert_eq!(fallback_max_internal_wait_sec(&overnight, 0), 560 * 60);
+        assert!(fallback_max_internal_wait_sec(&overnight, 0) > MAX_FALLBACK_INTERNAL_WAIT_SEC);
+        assert_eq!(fallback_max_internal_wait_sec(&overnight, 1), 0);
     }
 }

@@ -67,7 +67,8 @@ pub use pool::RoutingPool;
 pub use raptor::{
     CandidateItinerary, CandidateTransitLeg, DEFAULT_K_SWEEP_SCALES, DEFAULT_MAX_TRANSFER_WAIT_SEC,
     DEFAULT_RISK_SLACK_SEC, DEFAULT_STATIC_K_SWEEP_SCALES, RaptorConfig, deduplicate_candidates,
-    discover_candidates, discover_candidates_with_corridor, scale_intermediate_transfer_sec,
+    discover_candidates, discover_candidates_with_corridor, format_display_train_label,
+    scale_intermediate_transfer_sec,
 };
 pub use rng::{
     AntitheticTrialRng, DEFAULT_MC_TRIALS, DEFAULT_RNG_ALGO, DeterministicRng, RngSeedRecord,

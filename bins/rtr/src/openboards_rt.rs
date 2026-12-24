@@ -1250,4 +1250,162 @@ mod tests {
         );
         assert_eq!(b_105.effective_tier2_poll, Duration::from_secs(105));
     }
+
+    #[tokio::test]
+    async fn immediate_circuit_open_preserves_tier2_cursor_and_poll_timestamp() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_count = Arc::clone(&requests_seen);
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                req_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let fv = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed: fv,
+                id: StopId::new("S1").unwrap(),
+                name: "Frankfurt(Main)Hbf".into(),
+                lat: 50.107,
+                lon: 8.663,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("6".into()),
+                global_ref: None,
+            })
+            .unwrap();
+        let _ = s1;
+        let ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 23)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let tt = Arc::new(b.build().unwrap());
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock(AtomicI64::new(ts)));
+        let (audit, audit_task) = AuditBus::spawn(16, Arc::clone(&clock), None);
+        let serve_cfg = ServeConfig {
+            rt_openboards_enabled: true,
+            allow_no_forecast: true,
+            ..ServeConfig::default()
+        };
+        let state = AppState::new(serve_cfg, clock, audit, None).unwrap();
+        state.world.set_rt_openboards_enabled(true);
+        state.world.install_timetable(tt);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rtr_ob_circuit_cursor_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp,
+            r#"{"hubs":[
+              {"eva":"8010159","name":"Halle","lat":51.477,"lon":11.987,"tier":2,"hub_key":"halle"},
+              {"eva":"8010101","name":"Erfurt","lat":50.972,"lon":11.038,"tier":2,"hub_key":"erfurt"},
+              {"eva":"8003200","name":"Kassel","lat":51.312,"lon":9.446,"tier":2,"hub_key":"kassel"},
+              {"eva":"8000115","name":"Fulda","lat":50.554,"lon":9.683,"tier":2,"hub_key":"fulda"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let creds = OpenBoardsCredentials::from_lookup(|name| match name {
+            ENV_API_KEY => Some("k".into()),
+            ENV_CLIENT_ID => Some("c".into()),
+            _ => None,
+        })
+        .unwrap();
+        let src = Arc::new(
+            OpenBoardsRtSource::new(
+                OpenBoardsRtConfig {
+                    base_url: format!("http://{addr}/open-boards/v1"),
+                    stations_file: tmp.clone(),
+                    stations_csv_file: None,
+                    feed_id: "openboards".into(),
+                    max_rpm: 40,
+                    burst: 5,
+                    lookahead_min: 180,
+                    tier1_poll: Duration::from_secs(90),
+                    tier2_poll: Duration::from_secs(240),
+                    tier2_batch_size: 2,
+                    allow_http_loopback: true,
+                },
+                creds,
+            )
+            .unwrap(),
+        );
+        // Seed a non-zero cursor to verify preservation rather than resetting to 0.
+        {
+            let mut g = src.inner.lock().unwrap();
+            g.tier2_cursor = 2;
+        }
+
+        // First call hits HTTP 401 -> trips circuit breaker without completing a sweep.
+        let st1 = Arc::clone(&state);
+        let src1 = Arc::clone(&src);
+        let err1 = tokio::task::spawn_blocking(move || src1.poll_once_blocking(&st1))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err1.contains("401"), "unexpected first error: {err1}");
+        {
+            let g = src.inner.lock().unwrap();
+            assert_eq!(g.tier2_cursor, 2, "401 before network completion must preserve cursor");
+            assert!(g.last_tier2_poll.is_none());
+        }
+
+        // Second call hits immediate CircuitOpen before any request hits the network.
+        let st2 = Arc::clone(&state);
+        let src2 = Arc::clone(&src);
+        let err2 = tokio::task::spawn_blocking(move || src2.poll_once_blocking(&st2))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err2.contains("circuit breaker open"),
+            "unexpected second error: {err2}"
+        );
+        {
+            let g = src.inner.lock().unwrap();
+            assert_eq!(
+                g.tier2_cursor, 2,
+                "immediate CircuitOpen must preserve tier2_cursor"
+            );
+            assert!(
+                g.last_tier2_poll.is_none(),
+                "immediate CircuitOpen must preserve last_tier2_poll"
+            );
+        }
+        assert_eq!(
+            requests_seen.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second poll must short-circuit without network IO"
+        );
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        drop(src);
+        drop(state);
+        audit_task.abort();
+        let _ = audit_task.await;
+    }
 }

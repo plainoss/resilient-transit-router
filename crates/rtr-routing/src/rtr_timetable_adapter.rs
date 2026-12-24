@@ -1041,6 +1041,37 @@ impl<'a> TimetableView for TimetableRtView<'a> {
             .map(|cl| cl.name.as_str())
     }
 
+    fn display_train_label(&self, trip: u32) -> Option<String> {
+        let base_t = self.timetable.trips().len() as u32;
+        if trip >= base_t {
+            return None;
+        }
+        let tidx = TripIdx(trip);
+        let t = self.timetable.trip(tidx)?;
+        let line = self.timetable.line(t.line)?;
+        let live_override = if line.is_long_distance {
+            self.rt
+                .trip_rt(tidx)
+                .and_then(|tr| tr.train_number_override.as_deref())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let raw = if let Some(ov) = live_override {
+            ov
+        } else if !line.is_long_distance && !line.short_name.is_empty() {
+            line.short_name.as_str()
+        } else if !t.short_name.is_empty() {
+            t.short_name.as_str()
+        } else {
+            line.short_name.as_str()
+        };
+        Some(crate::raptor::format_display_train_label(
+            raw,
+            &line.service_class,
+        ))
+    }
+
     fn same_island_for_tracks(
         &self,
         stop_a: u32,

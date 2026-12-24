@@ -349,6 +349,14 @@ pub trait TimetableView: Sync {
         None
     }
 
+    /// Canonical display train label for `trip` (incorporating live
+    /// `train_number_override` on long-distance Fernverkehr trips when available).
+    /// Returns `None` when the adapter has no override beyond `trip_meta().line_name`.
+    #[inline]
+    fn display_train_label(&self, _trip: u32) -> Option<String> {
+        None
+    }
+
     /// Best-available physical transfer distance (metres) between `from_stop` and `to_stop`
     /// (`pathway_length_m` first, then `haversine_m` between stop coordinates).
     #[inline]
@@ -605,6 +613,7 @@ pub struct SyntheticTimetable {
     same_stop_sec: u32,
     same_cluster_sec: u32,
     cluster_overrides: HashMap<ClusterId, u32>,
+    stop_coords: HashMap<u32, (f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -650,7 +659,12 @@ impl SyntheticTimetable {
             same_stop_sec: 120,
             same_cluster_sec: 300,
             cluster_overrides: HashMap::new(),
+            stop_coords: HashMap::new(),
         }
+    }
+
+    pub fn set_stop_coords(&mut self, stop: u32, lat: f64, lon: f64) {
+        self.stop_coords.insert(stop, (lat, lon));
     }
 
     pub fn with_policy(mut self, same_stop_sec: u32, same_cluster_sec: u32) -> Self {
@@ -864,6 +878,10 @@ impl TimetableView for SyntheticTimetable {
             .get(stop as usize)
             .map(|s| s.name.as_str())
             .unwrap_or("")
+    }
+
+    fn stop_coords(&self, stop: u32) -> Option<(f64, f64)> {
+        self.stop_coords.get(&stop).copied()
     }
 
     fn stop_level(&self, stop: u32) -> LevelTag {
