@@ -2180,13 +2180,11 @@ type ClusterLegIndex = HashMap<rtr_timetable::ClusterIdx, Vec<(i64, u32, usize, 
 /// discovered outside the 40-capped origin `route.itineraries` slice.
 type HubFallbackMap = HashMap<rtr_timetable::ClusterIdx, Vec<ResilientItinerary>>;
 
-const MAX_HUB_FALLBACK_QUERIES: usize = 12;
 const HUB_FALLBACK_WINDOW_SEC: i64 = 180 * 60;
 const HUB_FALLBACK_MAX_SPAN_SEC: i64 = 240 * 60;
 const HUB_FALLBACK_LOOKBACK_SEC: i64 = 15 * 60;
 const HUB_FALLBACK_MAX_CANDS_PER_HUB: usize = 16;
 const HUB_FALLBACK_MAX_LABELS_PER_BAG: usize = 16;
-const HUB_FALLBACK_RISK_SLACK_SEC: i64 = 1800;
 const HUB_FALLBACK_MAX_TRANSFER_WAIT_SEC: i64 = 3600;
 const HUB_FALLBACK_FIRST_GAP_SEC: i64 = 45 * 60;
 const HUB_FALLBACK_STEP_GAP_SEC: i64 = 65 * 60;
@@ -2603,7 +2601,7 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView + Sync, F: Fore
     corridor: Option<&rtr_routing::BackwardCorridorBound>,
     route: &RouteResponse,
     keep_id: Option<&str>,
-    pool: Option<&rtr_routing::RoutingPool>,
+    _pool: Option<&rtr_routing::RoutingPool>,
 ) -> HubFallbackMap {
     let cluster_index = build_cluster_index(tt, route);
     // Track `(cluster_id, Vec<(dep_sec, gap_score)>)` per needing hub.
@@ -2745,57 +2743,43 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView + Sync, F: Fore
             idx.0,
         )
     });
-    ranked.truncate(MAX_HUB_FALLBACK_QUERIES);
+    // Single reverse suffix recourse sweep covers all needing hub windows without
+    // the old 12-query truncation cliff or nested rayon forward RAPTOR contention.
+    const MAX_SUFFIX_RECOURSE_WINDOWS: usize = 64;
+    ranked.truncate(MAX_SUFFIX_RECOURSE_WINDOWS);
 
-    let mut sub_cfg = raptor_cfg.clone();
-    sub_cfg.k_sweep_scales = vec![1.0];
-    sub_cfg.static_k_sweep_scales = vec![];
-    sub_cfg.max_labels_per_bag = sub_cfg
-        .max_labels_per_bag
-        .min(HUB_FALLBACK_MAX_LABELS_PER_BAG);
-    sub_cfg.risk_slack_sec = sub_cfg.risk_slack_sec.min(HUB_FALLBACK_RISK_SLACK_SEC);
-    sub_cfg.max_transfer_wait_sec = Some(
-        sub_cfg
+    let suffix_cfg = rtr_routing::SuffixRecourseConfig {
+        max_transfers: req.max_transfers.min(2),
+        max_transfer_wait_sec: raptor_cfg
             .max_transfer_wait_sec
             .map_or(HUB_FALLBACK_MAX_TRANSFER_WAIT_SEC, |w| {
                 w.min(HUB_FALLBACK_MAX_TRANSFER_WAIT_SEC)
             }),
-    );
-    sub_cfg.adaptive_extra_rounds = Some(1);
-
-    let jobs: Vec<(usize, rtr_timetable::ClusterIdx, ClusterId, i64, i64)> = ranked
-        .into_iter()
-        .enumerate()
-        .map(|(win_idx, (hub_idx, hub_id, win_min, win_max, _, _))| {
-            (win_idx, hub_idx, hub_id, win_min, win_max)
+        max_frontier_per_stop: HUB_FALLBACK_MAX_LABELS_PER_BAG,
+        max_cands_per_hub: HUB_FALLBACK_MAX_CANDS_PER_HUB,
+        mode: req.mode,
+        walk_pace: req.walk_pace,
+    };
+    let windows: Vec<rtr_routing::HubRecourseWindow> = ranked
+        .iter()
+        .map(|(_, hub_id, win_min, win_max, _, _)| rtr_routing::HubRecourseWindow {
+            hub_cluster: hub_id.clone(),
+            win_min_sec: *win_min,
+            win_max_sec: (*win_max).max(*win_min),
         })
         .collect();
-    let run_one = |(win_idx, hub_idx, hub_id, win_min, win_max): (
-        usize,
-        rtr_timetable::ClusterIdx,
-        ClusterId,
-        i64,
-        i64,
-    )|
-     -> Option<(rtr_timetable::ClusterIdx, Vec<ResilientItinerary>)> {
-        let sub_req = QueryRequest {
-            origin: hub_id,
-            destination: req.destination.clone(),
-            min_dep: SchedEpoch::from_utc(win_min),
-            max_dep: SchedEpoch::from_utc(win_max.max(win_min)),
-            mode: req.mode,
-            walk_pace: req.walk_pace,
-            max_transfers: req.max_transfers.min(2),
-            risk: req.risk,
-            theta: req.theta,
-            include_alternatives: true,
-            miss_penalty_min: req.miss_penalty_min,
-            deadline_min: None,
-            limit: None,
-            sim: Vec::new(),
-        };
-        let cands =
-            discover_candidates_with_corridor(view, forecast, &sub_req, &sub_cfg, corridor).ok()?;
+    let batch_cands = rtr_routing::compute_hub_suffix_recourse(
+        view,
+        &req.destination,
+        &windows,
+        &suffix_cfg,
+        corridor,
+    );
+
+    let mut out = HubFallbackMap::new();
+    for (win_idx, ((hub_idx, _, _, _, _, _), cands)) in
+        ranked.into_iter().zip(batch_cands).enumerate()
+    {
         let mut synth: Vec<ResilientItinerary> = Vec::with_capacity(cands.len());
         let mut seen_dep_arr: HashMap<(i64, i64), usize> = HashMap::new();
         for (seq, cand) in cands.iter().enumerate() {
@@ -2830,21 +2814,15 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView + Sync, F: Fore
                 }
             }
         }
+        if synth.is_empty() {
+            continue;
+        }
         synth.sort_by_key(|it| {
             let d = it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get);
             let a = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
             (d, a)
         });
         synth.truncate(HUB_FALLBACK_MAX_CANDS_PER_HUB);
-        (!synth.is_empty()).then_some((hub_idx, synth))
-    };
-    let batch_results: Vec<Option<(rtr_timetable::ClusterIdx, Vec<ResilientItinerary>)>> =
-        match pool {
-            Some(p) if jobs.len() > 1 => p.map_parallel(jobs, run_one),
-            _ => jobs.into_iter().map(run_one).collect(),
-        };
-    let mut out = HubFallbackMap::with_capacity(batch_results.len());
-    for (hub_idx, synth) in batch_results.into_iter().flatten() {
         let merged = out.entry(hub_idx).or_default();
         let mut merged_seen: HashSet<(i64, i64)> = merged
             .iter()

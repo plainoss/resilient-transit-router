@@ -16,6 +16,7 @@ pub mod pool;
 pub mod raptor;
 pub mod rng;
 pub mod rtr_timetable_adapter;
+pub mod suffix_recourse;
 pub mod timetable_view;
 
 pub use boarding::{
@@ -72,6 +73,9 @@ pub use raptor::{
 };
 pub use rng::{
     AntitheticTrialRng, DEFAULT_MC_TRIALS, DEFAULT_RNG_ALGO, DeterministicRng, RngSeedRecord,
+};
+pub use suffix_recourse::{
+    HubRecourseWindow, SuffixRecourseConfig, compute_hub_suffix_recourse,
 };
 pub use rtr_core;
 pub use rtr_timetable;
