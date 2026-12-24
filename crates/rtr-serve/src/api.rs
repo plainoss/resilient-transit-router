@@ -36,6 +36,9 @@ use serde_json::json;
 
 use crate::audit::AuditEvent;
 use crate::error::ApiError;
+use crate::forecast::{
+    AnchoredForecastSource, anchor_forecast_to_live_delay, build_anchored_forecast,
+};
 use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request, parse_hub_walks};
 use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess, assess_for_snapshot};
@@ -841,6 +844,8 @@ pub async fn trip(
     };
 
     let mut stops_out = Vec::with_capacity(stop_idxs.len());
+    let mut last_live_delay: Option<f64> = None;
+    let mut last_live_pos: Option<usize> = None;
     for (pos, (&stop_idx, st)) in stop_idxs.iter().zip(stop_times.iter()).enumerate() {
         let Some(stop) = tt.stop(stop_idx) else {
             continue;
@@ -866,12 +871,39 @@ pub async fn trip(
         let live_dep_delay_min = dep_delay_sec.map(|s| f64::from(s) / 60.0);
         let live_delay_min = live_arr_delay_min.or(live_dep_delay_min);
         let stop_canceled = snapshot.overlay.is_unavailable(trip_idx, pos);
+        if stop_canceled {
+            last_live_delay = None;
+            last_live_pos = None;
+        }
+        let anchor_d = if stop_canceled {
+            None
+        } else {
+            live_delay_min.or(last_live_delay)
+        };
+        let anchor_run_min = if stop_canceled {
+            0.0
+        } else {
+            match last_live_pos.and_then(|p| stop_times.get(p)) {
+                Some(p_st) => ((arr_sched - p_st.dep.get()).max(0) as f64) / 60.0,
+                None => stop_times
+                    .first()
+                    .map_or(0.0, |f| ((arr_sched - f.dep.get()).max(0) as f64) / 60.0),
+            }
+        };
+        if !stop_canceled && let Some(dm) = live_delay_min {
+            last_live_delay = Some(dm);
+            last_live_pos = Some(pos);
+        }
 
         let fc = juid
             .as_ref()
             .and_then(|uid| snapshot.forecast.event_forecast(uid, st.seq));
-        let has_forecast = fc.is_some();
-        let fc_exp = fc.map(|f| f.expected_delay_min);
+        let anchored_fc = fc.and_then(|f| {
+            anchor_forecast_to_live_delay(f, anchor_d, anchor_run_min, stop_canceled)
+        });
+        let eff_fc = anchored_fc.as_ref().or(fc);
+        let has_forecast = eff_fc.is_some();
+        let fc_exp = eff_fc.map(|f| f.expected_delay_min);
         let expected_arr_delay_min = fc_exp.or(live_arr_delay_min);
         let expected_dep_delay_min = fc_exp.or(live_dep_delay_min);
         let expected_delay_min = fc_exp.or(live_delay_min);
@@ -3322,7 +3354,7 @@ async fn execute_route(
     let job_state = Arc::clone(state);
     let job_snapshot = snapshot.clone();
     let job_req = req.clone();
-    let (route, phase_timings) = tokio::task::spawn_blocking(move || {
+    let (route, phase_timings, anchored_overrides) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let t_corr = Instant::now();
         let view = TimetableRtView::new_cached(
@@ -3389,49 +3421,53 @@ async fn execute_route(
             routing_cfg.day_anchor = Some(EpochSec::new(day_anchor));
         }
         let forecast = Arc::clone(&job_snapshot.forecast);
-        job_state
-            .pool
-            .install(|| -> Result<(RouteResponse, PhaseTimings), ApiError> {
-                let t_disc = Instant::now();
-                let mut cands = discover_candidates_with_corridor(
-                    &view,
-                    &*forecast,
-                    &job_req,
-                    &routing_cfg.raptor,
-                    corridor.as_deref(),
-                )?;
-                let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
-                let n_raw = cands.len();
-                let t_prune = Instant::now();
-                let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
-                let has_resolved_sim = !job_sim_trip_idxs.is_empty() || !job_sim_juids.is_empty();
-                if pre_mc_cap <= MAX_PRE_MC_CANDIDATES && !has_resolved_sim {
-                    prune_candidates_pre_mc(&mut cands);
-                } else {
-                    prune_candidates_pre_mc_to_cap(
-                        &mut cands,
-                        pre_mc_cap,
-                        &job_sim_trip_idxs,
-                        &job_sim_juids,
-                    );
-                }
-                let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
-                let n_pruned = cands.len();
-                let t_mc = Instant::now();
-                let resp = score_candidates(cands, &*forecast, &job_req, now, &routing_cfg);
-                let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
-                Ok((
-                    resp,
-                    PhaseTimings {
-                        corridor_ms,
-                        discover_ms,
-                        prune_ms,
-                        mc_ms,
-                        n_raw,
-                        n_pruned,
-                    },
-                ))
-            })
+        job_state.pool.install(|| {
+            let t_disc = Instant::now();
+            let mut cands = discover_candidates_with_corridor(
+                &view,
+                &*forecast,
+                &job_req,
+                &routing_cfg.raptor,
+                corridor.as_deref(),
+            )?;
+            let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
+            let n_raw = cands.len();
+            let t_prune = Instant::now();
+            let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
+            let has_resolved_sim = !job_sim_trip_idxs.is_empty() || !job_sim_juids.is_empty();
+            if pre_mc_cap <= MAX_PRE_MC_CANDIDATES && !has_resolved_sim {
+                prune_candidates_pre_mc(&mut cands);
+            } else {
+                prune_candidates_pre_mc_to_cap(
+                    &mut cands,
+                    pre_mc_cap,
+                    &job_sim_trip_idxs,
+                    &job_sim_juids,
+                );
+            }
+            let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
+            let n_pruned = cands.len();
+            let t_mc = Instant::now();
+            let anchored =
+                build_anchored_forecast(&job_snapshot.timetable, &job_overlay, &cands, &*forecast);
+            let resp = match anchored {
+                Some(ref a) => score_candidates(cands, a, &job_req, now, &routing_cfg),
+                None => score_candidates(cands, &*forecast, &job_req, now, &routing_cfg),
+            };
+            let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
+            Ok::<_, ApiError>((
+                resp,
+                PhaseTimings {
+                    corridor_ms,
+                    discover_ms,
+                    prune_ms,
+                    mc_ms,
+                    n_raw,
+                    n_pruned,
+                },
+                anchored.map(AnchoredForecastSource::into_overrides),
+            ))
+        })
     })
     .await
     .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
@@ -3516,10 +3552,16 @@ async fn execute_route(
                 .min_by(f64::total_cmp)
         });
     let forecast_warming = !state.world.far_tier_ready();
+    let view_anchored = anchored_overrides
+        .map(|ov| AnchoredForecastSource::from_overrides(&*snapshot.forecast, ov));
+    let view_forecast: &dyn ForecastSource = match &view_anchored {
+        Some(a) => a,
+        None => &*snapshot.forecast,
+    };
     let mut itineraries = build_itinerary_views(
         &snapshot.timetable,
         &effective_overlay,
-        &*snapshot.forecast,
+        view_forecast,
         snapshot.hub_transfers.as_deref(),
         &route,
         keep_id.as_deref(),
@@ -5850,5 +5892,286 @@ mod tests {
             today_live.last_refresh_source,
             "live:openboards+siri+gtfs-rt"
         );
+    }
+
+    #[test]
+    fn stale_ml_live_jump_guard_anchors_13lmk_and_preserves_mild_recovery() {
+        use rtr_core::{FactorVec, JourneyUidV2, LegKind, OpenLicense};
+        use rtr_routing::{
+            CandidateTransitLeg, ForecastSnapshotMeta, InMemoryForecastSource, NUM_DELAY_BINS,
+            StopEventForecast,
+        };
+        use rtr_timetable::{LocationKind, RawLine, RawTrip, TimetableBuilder, TransferPolicy};
+
+        // 1. Reproduce MEX12 13lmk Heilbronn Hbf: live_dep=38m, live_arr=30m, 10m from Lauffen,
+        //    stale RV forecast exp=1.43m, pmf=[0, 0.689, 0.182, 0.074, ...].
+        let mut stale_pmf = [0.0f32; NUM_DELAY_BINS];
+        stale_pmf[1] = 0.689;
+        stale_pmf[2] = 0.182;
+        stale_pmf[3] = 0.074;
+        stale_pmf[4] = 0.028;
+        stale_pmf[5] = 0.015;
+        stale_pmf[6] = 0.0077;
+        stale_pmf[8] = 0.0043;
+        let stale_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.01,
+            0.027,
+            0.0043,
+            1.432,
+            1.2,
+            1.9,
+            2.6,
+            3.9,
+            5.2,
+            stale_pmf,
+            None,
+            FactorVec([0.0; FactorVec::DIM]),
+        );
+
+        let anchored = anchor_forecast_to_live_delay(&stale_fc, Some(30.0), 10.0, false)
+            .expect("stale 1.43m forecast must anchor against +30m live delay on 10m run");
+        // floor = 30.0 - 0.20 * 10.0 = 28.0m (bin 9: [20, 30])
+        assert_eq!(anchored.pmf15[0], 0.0);
+        for &p in anchored.pmf15.iter().take(9) {
+            assert_eq!(p, 0.0);
+        }
+        let sum: f64 = anchored.pmf15.iter().map(|&v| f64::from(v)).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
+        assert!(
+            anchored.expected_delay_min >= 28.0 && anchored.expected_delay_min <= 30.0,
+            "expected={}",
+            anchored.expected_delay_min
+        );
+        assert!((anchored.p_gt5 - 1.0).abs() < 1e-5);
+        assert!((anchored.p_gt15 - 1.0).abs() < 1e-5);
+        assert!(anchored.p50_delay_min <= anchored.p80_delay_min);
+        assert!(anchored.p80_delay_min <= anchored.p90_delay_min);
+        assert!(anchored.p90_delay_min <= anchored.p95_delay_min);
+        assert!(anchored.p95_delay_min <= anchored.cvar90_delay_min);
+        assert_eq!(anchored.p_cancel, stale_fc.p_cancel);
+
+        // 2. Overshoot prevention: live_arr=31m on 5m run (floor=30m, bin 10 [30,45] mid=37.5m).
+        let no_over = anchor_forecast_to_live_delay(&stale_fc, Some(31.0), 5.0, false)
+            .expect("stale 1.43m must anchor against +31m");
+        assert!(
+            no_over.expected_delay_min >= 30.0 && no_over.expected_delay_min <= 31.0,
+            "expected overshoot: {}",
+            no_over.expected_delay_min
+        );
+
+        // 3. Negative guards: legitimate mild recovery (live=15m, run=60m, fc=10m -> floor=3m),
+        //    canceled stop, live < 10m, and None.
+        let mut mild_pmf = [0.0f32; NUM_DELAY_BINS];
+        mild_pmf[6] = 0.6;
+        mild_pmf[7] = 0.4;
+        let mild_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.01,
+            1.0,
+            0.0,
+            10.0,
+            9.5,
+            11.0,
+            12.0,
+            13.5,
+            14.2,
+            mild_pmf,
+            None,
+            FactorVec([0.0; FactorVec::DIM]),
+        );
+        assert!(anchor_forecast_to_live_delay(&mild_fc, Some(15.0), 60.0, false).is_none());
+        assert!(anchor_forecast_to_live_delay(&stale_fc, Some(30.0), 10.0, true).is_none());
+        assert!(anchor_forecast_to_live_delay(&stale_fc, Some(9.9), 10.0, false).is_none());
+        assert!(anchor_forecast_to_live_delay(&stale_fc, None, 10.0, false).is_none());
+
+        // 4. End-to-end AnchoredForecastSource + compute_live_anchor_run_min consistency.
+        let now = 1_798_082_506i64;
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                rtr_core::FeedId::new("rv").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "ab".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop = |id: &str, name: &str, lat: f64, lon: f64| rtr_timetable::RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.into(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        };
+        let s0 = b
+            .add_stop(mk_stop("S0", "Stuttgart Hbf", 48.784, 9.182))
+            .unwrap();
+        let s1 = b
+            .add_stop(mk_stop("S1", "Lauffen(Neckar)", 49.077, 9.153))
+            .unwrap();
+        let s2 = b
+            .add_stop(mk_stop("S2", "Heilbronn Hbf", 49.142, 9.208))
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: rtr_core::RouteId::new("MEX12").unwrap(),
+                agency: Some(AgencyId::new("SWEG").unwrap()),
+                agency_name: Some("SWEG".into()),
+                operator_uid: None,
+                short_name: "MEX12".into(),
+                long_name: "MEX12".into(),
+                route_type: 109,
+                service_class: "MEX".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("13lmk").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "MEX12".into(),
+            headsign: "Heilbronn Hbf".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s0,
+                    rtr_timetable::StopTime {
+                        arr: SchedEpoch::from_utc(now - 600),
+                        dep: SchedEpoch::from_utc(now - 300),
+                        seq: 10,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s1,
+                    rtr_timetable::StopTime {
+                        arr: SchedEpoch::from_utc(now + 1200),
+                        dep: SchedEpoch::from_utc(now + 1260),
+                        seq: 16,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s2,
+                    rtr_timetable::StopTime {
+                        arr: SchedEpoch::from_utc(now + 1860), // 10m after Lauffen dep
+                        dep: SchedEpoch::from_utc(now + 1860),
+                        seq: 18,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let tidx = TripIdx(0);
+        let mut ov = RtOverlay::empty();
+        ov.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Delayed(30 * 60),
+                stop_events: vec![
+                    StopEventRt {
+                        arr_delay_sec: Some(37 * 60),
+                        dep_delay_sec: Some(33 * 60),
+                        state: RealtimeState::Delayed(37 * 60),
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: Some(30 * 60),
+                        dep_delay_sec: Some(30 * 60),
+                        state: RealtimeState::Delayed(30 * 60),
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                    StopEventRt {
+                        arr_delay_sec: Some(30 * 60),
+                        dep_delay_sec: None,
+                        state: RealtimeState::Delayed(30 * 60),
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    },
+                ],
+                update_ts: Some(EpochSec::new(now)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let juid = JourneyUidV2::parse("jv2_bebf610852e8b32d").unwrap();
+        let op = OperatorUid::parse("rv:SWEG").unwrap();
+        let run_key = TransitRunKey::try_new(
+            LegKind::Transit,
+            op,
+            juid.clone(),
+            StopId::new("S0").unwrap(),
+            StopId::new("S2").unwrap(),
+            SchedEpoch::from_utc(now - 300),
+        )
+        .unwrap();
+        let mut base = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(now - 60)),
+            bundle_sha256: None,
+            copula_nu: rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+        });
+        base.insert(juid.clone(), 18, stale_fc.clone());
+        let cand = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(now - 300),
+            arr_sched: SchedEpoch::from_utc(now + 1860),
+            dep_rt: Some(RtEpoch::from_utc(now - 300 + 33 * 60)),
+            arr_rt: Some(RtEpoch::from_utc(now + 1860 + 30 * 60)),
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            transit_keys: vec![run_key.clone()],
+            legs: vec![CandidateTransitLeg {
+                trip_idx: 0,
+                line_name: "MEX12".into(),
+                service_class: "MEX".into(),
+                is_long_distance: false,
+                board_stop_idx: 0,
+                alight_stop_idx: 2,
+                board_stop: StopId::new("S0").unwrap(),
+                alight_stop: StopId::new("S2").unwrap(),
+                board_stop_name: "Stuttgart Hbf".into(),
+                alight_stop_name: "Heilbronn Hbf".into(),
+                board_seq: 10,
+                alight_seq: 18,
+                sched_dep: SchedEpoch::from_utc(now - 300),
+                sched_arr: SchedEpoch::from_utc(now + 1860),
+                rt_dep: Some(RtEpoch::from_utc(now - 300 + 33 * 60)),
+                rt_arr: Some(RtEpoch::from_utc(now + 1860 + 30 * 60)),
+                dep_delay_sec: Some(33 * 60),
+                arr_delay_sec: Some(30 * 60),
+                rt_state: RealtimeState::Delayed(30 * 60),
+                track_changed: false,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                is_user_override: false,
+                default_transfer_walk_before_sec: 0,
+                run_key,
+            }],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let wrapped = build_anchored_forecast(&tt, &ov, &[cand], &base)
+            .expect("must produce AnchoredForecastSource for stale 13lmk");
+        let served = wrapped.event_forecast(&juid, 18).unwrap();
+        assert!(served.expected_delay_min >= 28.0 && served.expected_delay_min <= 30.0);
+        // Base ForecastSource remains 100% unmodified.
+        assert!((base.event_forecast(&juid, 18).unwrap().expected_delay_min - 1.432).abs() < 1e-6);
     }
 }
