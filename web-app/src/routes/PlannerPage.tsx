@@ -39,6 +39,7 @@ import {
   itinEffArr,
   itinEffDep,
   itinEffDur,
+  itinPlanDur,
   legDbArrDelay,
   legDbDepDelay,
   legEstArrDelay,
@@ -52,6 +53,7 @@ import {
   todayLocalISO,
   topFallbackOf,
   transferRiskAssessment,
+  truncationBannerText,
   useCompactView,
 } from '../utils';
 
@@ -621,7 +623,12 @@ export function PlannerPage() {
         {isTruncated && !loading && (
           <div className="horizon-note" role="note">
             <span>
-              Showing {allItins.length} of {routeData?.total_candidates ?? allItins.length} connections — narrow the time window or click <strong>Later</strong>.
+              {truncationBannerText(
+                ordered.length,
+                allItins.length,
+                routeData?.total_candidates ?? allItins.length
+              )}
+              <strong>Later</strong>.
             </span>
           </div>
         )}
@@ -799,10 +806,10 @@ export function PlannerPage() {
             const effDep = itinEffDep(r);
             const schedDepMin = Number.isFinite(r.dep_min) ? r.dep_min : (r.scheduled_dep_min ?? effDep);
             const schedArrMin = r.scheduled_arr_min;
-            const effDur = Math.round(itinEffDur(r));
+            const planDur = Math.round(itinPlanDur(r));
             const hasExpDur = r.metrics?.expected_duration_min != null && Number.isFinite(r.metrics.expected_duration_min);
-            const expDur = hasExpDur ? Math.round(r.metrics.expected_duration_min!) : effDur;
-            const durExcess = !isCanceled && hasExpDur ? expDur - effDur : 0;
+            const expDur = hasExpDur ? Math.round(r.metrics.expected_duration_min!) : planDur;
+            const durExcess = !isCanceled && hasExpDur ? expDur - planDur : 0;
             const showDualDur = !isCanceled && hasExpDur && Math.abs(durExcess) >= 1;
             const durTone = durExcess >= 30 ? 'is-bad' : durExcess >= 4 ? 'is-mid' : '';
             const depTrack = !cancelFlags.strikeDep ? firstLeg?.dep_track : null;
@@ -958,7 +965,7 @@ export function PlannerPage() {
                       <div className="u4b-right-top">
                         {isCanceled ? (
                           <>
-                            <strong className="u4b-dur-est is-muted">{fmtDur(effDur)}</strong>
+                            <strong className="u4b-dur-est is-muted">{fmtDur(planDur)}</strong>
                             <span
                               className="u-ok-pill tone-bad"
                               title={r.canceled_reason || 'Canceled in live feeds'}
@@ -969,7 +976,7 @@ export function PlannerPage() {
                         ) : (
                           <>
                             <strong className={`u4b-dur-est ${durTone}`}>
-                              {showDualDur ? `${fmtDur(expDur)} est` : fmtDur(effDur)}
+                              {showDualDur ? `${fmtDur(expDur)} est` : fmtDur(planDur)}
                             </strong>
                             <span
                               className={`u-ok-pill ${okTone}`}
@@ -999,7 +1006,7 @@ export function PlannerPage() {
                       </div>
                       {showDualDur && (
                         <span className="u4b-dur-plan">
-                          {fmtDur(effDur)} {r.has_delayed_earlier_catch ? 'live plan' : 'plan'}
+                          {fmtDur(planDur)} {r.has_delayed_earlier_catch ? 'live plan' : 'plan'}
                         </span>
                       )}
                     </div>

@@ -401,6 +401,42 @@ export function itinEffDur(it: ResilientItinerary): number {
   return it.effective_duration_min ?? it.scheduled_duration_min;
 }
 
+export function itinPlanDur(
+  it: Pick<
+    ResilientItinerary,
+    | 'has_delayed_earlier_catch'
+    | 'scheduled_duration_min'
+    | 'effective_duration_min'
+    | 'scheduled_arr_min'
+    | 'scheduled_dep_min'
+    | 'dep_min'
+  >
+): number {
+  if (it.has_delayed_earlier_catch) {
+    return it.effective_duration_min ?? it.scheduled_duration_min;
+  }
+  if (it.scheduled_duration_min != null && Number.isFinite(it.scheduled_duration_min)) {
+    return it.scheduled_duration_min;
+  }
+  const schedDep = it.scheduled_dep_min ?? it.dep_min;
+  if (Number.isFinite(it.scheduled_arr_min) && Number.isFinite(schedDep) && it.scheduled_arr_min > schedDep) {
+    return it.scheduled_arr_min - schedDep;
+  }
+  return it.effective_duration_min ?? it.scheduled_duration_min;
+}
+
+export function truncationBannerText(
+  displayed: number,
+  loaded: number,
+  totalCandidates: number
+): string {
+  if (displayed < loaded) {
+    const noun = displayed === 1 ? 'connection' : 'connections';
+    return `Showing ${displayed} ${noun} (${loaded} of ${totalCandidates} loaded) — narrow the time window or click `;
+  }
+  return `Showing ${loaded} of ${totalCandidates} connections — narrow the time window or click `;
+}
+
 export function formatTrainLabel(routeShort?: string | null, trainCat?: string | null): string {
   const raw = String(routeShort || '').trim().replace(/\s+/g, ' ');
   const cat = String(trainCat || '').trim();
