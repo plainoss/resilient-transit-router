@@ -22,6 +22,7 @@ import { useRouteData } from '../context/RouteDataContext';
 import { forecastLabel, legNoLiveText } from '../forecast';
 import type { LegInfo, ResilientItinerary, TripTrajectoryResponse } from '../types';
 import {
+  applyOptimisticSimCancel,
   boardingTierLabel,
   buildCascadeScenarios,
   canceledTimeFlags,
@@ -102,8 +103,12 @@ export function ConnectionDetailRoute() {
   const isInfeasibleCustomWalk = Boolean(
     !foundIt && !loading && hasCustomWalks && lastItinRef.current?.key === itinKey
   );
-  const it =
+  const rawIt =
     foundIt || (hasCustomWalks && lastItinRef.current?.key === itinKey ? lastItinRef.current.it : null);
+  const it = useMemo(
+    () => (rawIt ? applyOptimisticSimCancel(rawIt, simOverrides) : null),
+    [rawIt, simOverrides]
+  );
   const infeasibleWalkDetail =
     it && isInfeasibleCustomWalk ? customWalkInfeasibleSummary(it, hubWalks) : '';
   const isFutureDate = tripDate > todayLocalISO();

@@ -360,6 +360,7 @@ export function shortHubName(name: string): string {
     .replace(/\s*\(Breisgau\)\s*/g, '')
     .replace(/,?\s+Hbf$/i, '')
     .replace(/,?\s+Hauptbahnhof$/i, '')
+    .replace(/,?\s+Bahnhof$/i, '')
     .replace(/,\s*$/, '')
     .trim();
 }
@@ -1442,9 +1443,7 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
       const expNote = Math.abs(expArrM - schedArrM) >= 2 ? `, ~${fmtTime(expArrM)} exp.` : '';
       scens.push({
         id: `T${ti}F${origFi}`,
-        title: fb.is_delayed_earlier_catch
-          ? `${formatTrainLabel(fb.next_route_short)} ~${fmtTime(fbEffDep)}`
-          : `${formatTrainLabel(fb.next_route_short)} ${fmtTime(fb.next_dep_min)}`,
+        title: formatFallbackTitle(fb, false),
         sub: subTxt,
         probVal: jp,
         prob: fmtScenarioProb(jp, hasItinForecast && (tn.catch_prob != null || jp > 0)),
@@ -2157,9 +2156,72 @@ export function shouldShowGuidedCatchHint(
 }
 
 /**
+ * Formats a fallback train label with its effective departure time whenever live delay
+ * shifts it away from schedule (keeping trigger-ordered rows monotonic).
+ */
+export function formatFallbackTitle(
+  fb: Pick<FallbackOption, 'next_route_short' | 'next_dep_min' | 'next_eff_dep_min' | 'is_delayed_earlier_catch'>,
+  includeSched = false
+): string {
+  const train = formatTrainLabel(fb.next_route_short);
+  const fbEffDep = fb.next_eff_dep_min ?? fb.next_dep_min;
+  const shifted = Boolean(fb.is_delayed_earlier_catch) || Math.round(fbEffDep) !== Math.round(fb.next_dep_min);
+  if (!shifted) return `${train} ${fmtTime(fb.next_dep_min)}`;
+  return includeSched
+    ? `${train} ~${fmtTime(fbEffDep)} (sched. ${fmtTime(fb.next_dep_min)})`
+    : `${train} ~${fmtTime(fbEffDep)}`;
+}
+
+/**
+ * Optimistically overlays active what-if leg cancellations onto an itinerary while the
+ * server refetch is still in flight (or if a stale response lags), keeping headline, leg
+ * state, transfer risk, and boarding tips mutually consistent from the first frame.
+ */
+export function applyOptimisticSimCancel(
+  it: ResilientItinerary,
+  simOverrides?: Readonly<Record<string, { canceled?: boolean }>>
+): ResilientItinerary {
+  if (!simOverrides) return it;
+  const legs = it.legs || [];
+  const hasUncanceledSimLeg = legs.some(
+    (lg) => Boolean(simOverrides[lg.trip_id]?.canceled) && !lg.live_canceled
+  );
+  if (!hasUncanceledSimLeg && !(it.is_canceled && legs.some((lg) => lg.boarding_suggestion != null))) {
+    return it;
+  }
+  const anyLegCanceled = legs.some(
+    (lg) => lg.live_canceled || Boolean(simOverrides[lg.trip_id]?.canceled)
+  );
+  if (!anyLegCanceled) return it;
+  return {
+    ...it,
+    is_canceled: true,
+    canceled_reason: it.is_canceled
+      ? it.canceled_reason
+      : 'Canceled in your what-if simulation.',
+    legs: legs.map((lg) => {
+      const simCancel = Boolean(simOverrides[lg.trip_id]?.canceled);
+      if (simCancel && !lg.live_canceled) {
+        return {
+          ...lg,
+          live_canceled: true,
+          live_delay_min: null,
+          live_dep_delay_min: null,
+          live_arr_delay_min: null,
+          boarding_suggestion: null,
+        };
+      }
+      if (lg.boarding_suggestion != null) {
+        return { ...lg, boarding_suggestion: null };
+      }
+      return lg;
+    }),
+  };
+}
+
+/**
  * Returns the boarding-position suggestion to display on `legs[legIdx]`, suppressing it when
- * tips are disabled, when this leg is canceled, or when the adjacent onward leg is canceled
- * (live or via what-if simulation).
+ * tips are disabled or when any leg in the itinerary is canceled (live or via what-if simulation).
  */
 export function effectiveLegBoardingSuggestion(
   legs: ReadonlyArray<Pick<LegInfo, 'trip_id' | 'live_canceled' | 'boarding_suggestion'>>,
@@ -2170,9 +2232,7 @@ export function effectiveLegBoardingSuggestion(
   if (!showBoardingTips) return null;
   const lg = legs[legIdx];
   if (!lg || !lg.boarding_suggestion) return null;
-  if (lg.live_canceled || simOverrides?.[lg.trip_id]?.canceled) return null;
-  const nextLg = legs[legIdx + 1];
-  if (nextLg && (nextLg.live_canceled || simOverrides?.[nextLg.trip_id]?.canceled)) return null;
+  if (legs.some((l) => l.live_canceled || simOverrides?.[l.trip_id]?.canceled)) return null;
   return lg.boarding_suggestion;
 }
 
