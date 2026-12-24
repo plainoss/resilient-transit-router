@@ -48,7 +48,7 @@ pub struct RaptorConfig {
     /// (NEVER to origin/destination `access_sec`).
     pub k_sweep_scales: Vec<f64>,
     /// K-sweep scaling factors for the static fallback pass (defaults to
-    /// `[1.0, 0.70]`). Falls back to `k_sweep_scales` (or `[1.0]`) if empty.
+    /// `[1.0, 0.70]`). An empty slice skips the static fallback pass entirely.
     pub static_k_sweep_scales: Vec<f64>,
     /// Maximum Pareto labels kept per `(stop, round)` bag to bound work.
     pub max_labels_per_bag: usize,
@@ -4665,11 +4665,8 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     } else {
         &config.k_sweep_scales
     };
-    let static_scales: &[f64] = if config.static_k_sweep_scales.is_empty() {
-        rt_scales
-    } else {
-        &config.static_k_sweep_scales
-    };
+    let static_scales: &[f64] = &config.static_k_sweep_scales;
+    let run_static = !static_scales.is_empty();
 
     let mut dest_route_max_pos = vec![u32::MAX; view.n_routes()];
     for da in &dest_access {
@@ -4692,48 +4689,84 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     // sorts deterministically, guaranteeing bit-for-bit identical results regardless
     // of thread scheduling.
     let mut r1_rt_scratch = acquire_scratch(view.n_stops(), req.max_transfers);
-    let mut r1_st_scratch = acquire_scratch(view.n_stops(), req.max_transfers);
+    let mut r1_st_scratch = run_static.then(|| acquire_scratch(view.n_stops(), req.max_transfers));
     use rayon::prelude::*;
     let n_trips = view.n_trips();
-    let (mut r1_rt, mut r1_st) = if req.max_transfers > 0 {
-        rayon::join(
-            || {
-                let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
-                run_round_1(
-                    view,
-                    &mut fc_cache,
-                    &mut r1_rt_scratch,
-                    &origin_access,
-                    &is_dest_stop,
-                    &stop_clusters,
-                    origin_cluster,
-                    req.min_dep,
-                    req.max_dep,
-                    req.mode,
-                    true,
-                    config,
-                    corridor,
-                )
-            },
-            || {
-                let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
-                run_round_1(
-                    view,
-                    &mut fc_cache,
-                    &mut r1_st_scratch,
-                    &origin_access,
-                    &is_dest_stop,
-                    &stop_clusters,
-                    origin_cluster,
-                    req.min_dep,
-                    req.max_dep,
-                    req.mode,
-                    false,
-                    config,
-                    corridor,
-                )
-            },
-        )
+    let (mut r1_rt, mut r1_st) = if let Some(ref mut st_scratch) = r1_st_scratch {
+        if req.max_transfers > 0 {
+            let (rt, st) = rayon::join(
+                || {
+                    let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
+                    run_round_1(
+                        view,
+                        &mut fc_cache,
+                        &mut r1_rt_scratch,
+                        &origin_access,
+                        &is_dest_stop,
+                        &stop_clusters,
+                        origin_cluster,
+                        req.min_dep,
+                        req.max_dep,
+                        req.mode,
+                        true,
+                        config,
+                        corridor,
+                    )
+                },
+                || {
+                    let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
+                    run_round_1(
+                        view,
+                        &mut fc_cache,
+                        st_scratch,
+                        &origin_access,
+                        &is_dest_stop,
+                        &stop_clusters,
+                        origin_cluster,
+                        req.min_dep,
+                        req.max_dep,
+                        req.mode,
+                        false,
+                        config,
+                        corridor,
+                    )
+                },
+            );
+            (rt, Some(st))
+        } else {
+            let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
+            let rt = run_round_1(
+                view,
+                &mut fc_cache,
+                &mut r1_rt_scratch,
+                &origin_access,
+                &is_dest_stop,
+                &stop_clusters,
+                origin_cluster,
+                req.min_dep,
+                req.max_dep,
+                req.mode,
+                true,
+                config,
+                corridor,
+            );
+            let st = run_round_1(
+                view,
+                &mut fc_cache,
+                st_scratch,
+                &origin_access,
+                &is_dest_stop,
+                &stop_clusters,
+                origin_cluster,
+                req.min_dep,
+                req.max_dep,
+                req.mode,
+                false,
+                config,
+                corridor,
+            );
+            (rt, Some(st))
+        }
     } else {
         let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);
         let rt = run_round_1(
@@ -4751,22 +4784,7 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
             config,
             corridor,
         );
-        let st = run_round_1(
-            view,
-            &mut fc_cache,
-            &mut r1_st_scratch,
-            &origin_access,
-            &is_dest_stop,
-            &stop_clusters,
-            origin_cluster,
-            req.min_dep,
-            req.max_dep,
-            req.mode,
-            false,
-            config,
-            corridor,
-        );
-        (rt, st)
+        (rt, None)
     };
     // Fast scalar earliest-arrival seed when Round 1 found no direct arrivals.
     // Runs strictly per `use_rt` view at `max(scales)` so every pushed bound is
@@ -4775,10 +4793,14 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
         && let Some(corr) = corridor
     {
         let need_rt = r1_rt.dest_labels.is_empty();
-        let need_st = r1_st.dest_labels.is_empty();
+        let need_st = r1_st.as_ref().is_some_and(|st| st.dest_labels.is_empty());
         let rt_seed_scale = rt_scales.iter().copied().fold(0.5_f64, f64::max);
         let st_seed_scale = static_scales.iter().copied().fold(0.5_f64, f64::max);
-        let (rt_seeds, st_seeds) = if need_rt && need_st {
+        let (rt_seeds, st_seeds) = if need_rt
+            && need_st
+            && let Some(st_snap) = r1_st.as_ref()
+            && let Some(st_scratch) = r1_st_scratch.as_ref()
+        {
             rayon::join(
                 || {
                     seed_dest_frontier(
@@ -4800,8 +4822,8 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                 || {
                     seed_dest_frontier(
                         view,
-                        &r1_st,
-                        &r1_st_scratch.nodes,
+                        st_snap,
+                        &st_scratch.nodes,
                         &is_dest_stop,
                         &stop_clusters,
                         origin_cluster,
@@ -4835,11 +4857,14 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
             } else {
                 Vec::new()
             };
-            let st_s = if need_st {
+            let st_s = if need_st
+                && let Some(st_snap) = r1_st.as_ref()
+                && let Some(st_scratch) = r1_st_scratch.as_ref()
+            {
                 seed_dest_frontier(
                     view,
-                    &r1_st,
-                    &r1_st_scratch.nodes,
+                    st_snap,
+                    &st_scratch.nodes,
                     &is_dest_stop,
                     &stop_clusters,
                     origin_cluster,
@@ -4859,8 +4884,10 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
         for (dep, arr, transfers) in rt_seeds {
             r1_rt.dest_frontier.push(dep, arr, transfers);
         }
-        for (dep, arr, transfers) in st_seeds {
-            r1_st.dest_frontier.push(dep, arr, transfers);
+        if let Some(ref mut st_snap) = r1_st {
+            for (dep, arr, transfers) in st_seeds {
+                st_snap.dest_frontier.push(dep, arr, transfers);
+            }
         }
     }
 
@@ -4877,7 +4904,10 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                 let (r1, sc) = if use_rt {
                     (&r1_rt, &mut r1_rt_scratch)
                 } else {
-                    (&r1_st, &mut r1_st_scratch)
+                    match (r1_st.as_ref(), r1_st_scratch.as_mut()) {
+                        (Some(st_snap), Some(st_sc)) => (st_snap, st_sc),
+                        _ => return Vec::new(),
+                    }
                 };
                 run_rounds_from_r1(
                     view,
@@ -4902,7 +4932,10 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
         // Move Round-1 node slices out and return both scratch guards to the warm
         // pool BEFORE `jobs.par_iter()` so all rayon workers hit warm scratch buffers.
         let r1_rt_nodes = std::mem::take(&mut r1_rt_scratch.nodes);
-        let r1_st_nodes = std::mem::take(&mut r1_st_scratch.nodes);
+        let r1_st_nodes = r1_st_scratch
+            .as_mut()
+            .map(|sc| std::mem::take(&mut sc.nodes))
+            .unwrap_or_default();
         drop(r1_rt_scratch);
         drop(r1_st_scratch);
         jobs.par_iter()
@@ -4911,7 +4944,10 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
                 let (r1, r1_nodes) = if use_rt {
                     (&r1_rt, r1_rt_nodes.as_slice())
                 } else {
-                    (&r1_st, r1_st_nodes.as_slice())
+                    match r1_st.as_ref() {
+                        Some(st_snap) => (st_snap, r1_st_nodes.as_slice()),
+                        None => return Vec::new(),
+                    }
                 };
                 sc.nodes.extend_from_slice(r1_nodes);
                 let mut fc_cache = ForecastRiskCache::new(forecast, n_trips);

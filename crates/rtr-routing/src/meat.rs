@@ -12,7 +12,7 @@ use rtr_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::boarding::{BoardingScoringContext, compute_leg_boarding_advice};
+use crate::boarding::{BoardingScoringContext, LegBoardingAdvice, compute_leg_boarding_advice};
 use crate::copula::{
     Chi2Params, StudentTCdfParams, credited_live_dep_delay_min, entropic_combine_two,
     entropic_combine_uniform, factor_copula_u_fast, precompute_pmf15_cdf, sample_delay_from_cdf15,
@@ -155,8 +155,11 @@ pub struct ResilientItinerary {
     pub risk_upper_bound: i64,
 }
 
+/// Returns `true` when transferring `prev -> next` is only feasible because `next`
+/// runs late (`next.sched_dep < prev.sched_arr` with `next` available and departing
+/// later than scheduled).
 #[inline]
-fn is_delayed_earlier_catch_pair(
+pub fn is_delayed_earlier_catch_pair(
     prev_sched_arr: SchedEpoch,
     next_sched_dep: SchedEpoch,
     next_rt_dep: Option<RtEpoch>,
@@ -324,6 +327,7 @@ fn rescore_candidate(
     trials: usize,
     wall_clock_now: i64,
     ctx: Option<&BoardingScoringContext<'_>>,
+    cand_advices: Option<&[LegBoardingAdvice]>,
 ) -> ItineraryMetrics {
     let any_forecast = leg_forecasts.iter().any(Option::is_some);
     if !any_forecast {
@@ -411,15 +415,23 @@ fn rescore_candidate(
                 && let Some(bctx) = ctx
                 && let Some(prev_leg) = cand.legs.get(i - 1)
             {
-                let advice = compute_leg_boarding_advice(
-                    bctx.view,
-                    bctx.platform_layouts,
-                    bctx.formation_provider,
-                    prev_leg,
-                    Some(leg),
-                    req.walk_pace,
-                );
-                advice.boarding_suggestion.map(|sugg| {
+                let computed_advice;
+                let sugg_opt = match cand_advices.and_then(|advs| advs.get(i - 1)) {
+                    Some(a) => a.boarding_suggestion.as_ref(),
+                    None if cand_advices.is_none() => {
+                        computed_advice = compute_leg_boarding_advice(
+                            bctx.view,
+                            bctx.platform_layouts,
+                            bctx.formation_provider,
+                            prev_leg,
+                            Some(leg),
+                            req.walk_pace,
+                        );
+                        computed_advice.boarding_suggestion.as_ref()
+                    }
+                    None => None,
+                };
+                sugg_opt.map(|sugg| {
                     let paced_walk_min = if leg.base_transfer_walk_before_sec == 0 {
                         0.0
                     } else {
@@ -503,12 +515,16 @@ fn rescore_candidate(
     let cand_arr_min = cand.arr_sched.get() as f64 / 60.0;
     let has_delayed_catch = cand.arr_sched.get() < cand.dep_sched.get()
         || candidate_legs_have_delayed_earlier_catch(&cand.legs);
-    let (plan_arr_min, sched_dur_min) = if has_delayed_catch {
+    let (plan_dep_min, plan_arr_min, sched_dur_min) = if has_delayed_catch {
         let dep_eff_min = cand.dep_rt.map_or(cand.dep_sched.get(), RtEpoch::get) as f64 / 60.0;
         let arr_eff_min = cand.arr_rt.map_or(cand.arr_sched.get(), RtEpoch::get) as f64 / 60.0;
-        (arr_eff_min, (arr_eff_min - dep_eff_min).max(0.0))
+        (
+            dep_eff_min,
+            arr_eff_min,
+            (arr_eff_min - dep_eff_min).max(0.0),
+        )
     } else {
-        (cand_arr_min, (cand_arr_min - dep0_min).max(0.0))
+        (dep0_min, cand_arr_min, (cand_arr_min - dep0_min).max(0.0))
     };
     let miss_pen_tr = miss_penalty_min.max(0.0);
     let miss_pen_cancel = miss_penalty_min.max(0.0);
@@ -550,7 +566,7 @@ fn rescore_candidate(
                 _ => 1.0,
             };
 
-            let mut cur_arr_min = dep0_min;
+            let mut cur_arr_min = plan_dep_min;
             let mut trial_canceled = false;
             let mut trial_missed = false;
             let mut miss_extra_penalty = 0.0f64;
@@ -631,8 +647,8 @@ fn rescore_candidate(
                 cur_arr_min = (leg.sched_arr_min + delay_min).max(leg.min_arr_floor);
             }
 
-            let total_dur = (cur_arr_min - dep0_min + miss_extra_penalty).max(0.0);
-            let trial_arr_min = dep0_min + total_dur;
+            let total_dur = (cur_arr_min - plan_dep_min + miss_extra_penalty).max(0.0);
+            let trial_arr_min = plan_dep_min + total_dur;
             let sched_delay = total_dur - sched_dur_min;
 
             if trial_canceled {
@@ -690,7 +706,7 @@ fn rescore_candidate(
 
     ItineraryMetrics {
         has_forecast: true,
-        expected_arr_min: Some(dep0_min + mean_dur),
+        expected_arr_min: Some(plan_dep_min + mean_dur),
         expected_duration_min: Some(mean_dur),
         p10_duration_min: Some(p10),
         p50_duration_min: Some(p50),
@@ -764,6 +780,22 @@ pub fn score_candidates_with_context<F: ForecastSource>(
     config: &RoutingConfig,
     ctx: Option<&BoardingScoringContext<'_>>,
 ) -> RouteResponse {
+    score_candidates_with_advices(candidates, forecast, req, wall_clock_now, config, ctx, None)
+}
+
+/// Scores already-discovered [`CandidateItinerary`] values with optional
+/// [`BoardingScoringContext`] and optional precomputed per-candidate
+/// [`LegBoardingAdvice`] slices (index-aligned with `candidates`) to avoid
+/// recomputing boarding advice during Monte Carlo scoring.
+pub fn score_candidates_with_advices<F: ForecastSource>(
+    candidates: Vec<CandidateItinerary>,
+    forecast: &F,
+    req: &QueryRequest,
+    wall_clock_now: EpochSec,
+    config: &RoutingConfig,
+    ctx: Option<&BoardingScoringContext<'_>>,
+    precomputed_advices: Option<&[Vec<LegBoardingAdvice>]>,
+) -> RouteResponse {
     let meta = forecast.meta();
     let availability = meta.effective_availability(wall_clock_now);
     let miss_pen = req
@@ -782,7 +814,7 @@ pub fn score_candidates_with_context<F: ForecastSource>(
     let t_params = StudentTCdfParams::new(meta.copula_nu);
     let chi2_params = Chi2Params::new(meta.copula_nu);
     let avail = availability.is_available();
-    let score_one = |cand: CandidateItinerary| -> ResilientItinerary {
+    let score_one = |cand_idx: usize, cand: CandidateItinerary| -> ResilientItinerary {
         let id = deterministic_itinerary_id(&cand.transit_keys);
         let leg_forecasts: Vec<Option<&StopEventForecast>> = if avail {
             cand.legs
@@ -795,6 +827,9 @@ pub fn score_candidates_with_context<F: ForecastSource>(
 
         let metrics = if avail {
             let itin_seed = derive_itinerary_seed(config.rng_seed, &id);
+            let cand_advices = precomputed_advices
+                .and_then(|all| all.get(cand_idx))
+                .map(Vec::as_slice);
             rescore_candidate(
                 &cand,
                 &leg_forecasts,
@@ -807,6 +842,7 @@ pub fn score_candidates_with_context<F: ForecastSource>(
                 config.mc_trials,
                 wall_clock_now.get(),
                 ctx,
+                cand_advices,
             )
         } else {
             ItineraryMetrics::default()
@@ -885,9 +921,17 @@ pub fn score_candidates_with_context<F: ForecastSource>(
         }
     };
     let itineraries: Vec<ResilientItinerary> = if !avail || candidates.len() <= 8 {
-        candidates.into_iter().map(score_one).collect()
+        candidates
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| score_one(i, c))
+            .collect()
     } else {
-        candidates.into_par_iter().map(score_one).collect()
+        candidates
+            .into_par_iter()
+            .enumerate()
+            .map(|(i, c)| score_one(i, c))
+            .collect()
     };
 
     let best_tradeoff_id = if req.deadline_min.is_some() {
@@ -2667,5 +2711,128 @@ mod tests {
             ov_resp.itineraries[0].metrics.guided_transfer_catch_probs,
             vec![None]
         );
+    }
+
+    #[test]
+    fn rescore_candidate_delayed_catch_has_zero_phantom_delay() {
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let u1 = make_uid(&op, "RE 1");
+        let u2 = make_uid(&op, "ICE 42");
+        // Leg 0 departs 10m late (sched 00:00 -> rt 00:10, arr sched 00:30 -> rt 00:40).
+        let mut leg1 = test_leg(&op, &u1, "a", "b", 0, 1800, Some(2400), 0, 0);
+        leg1.rt_dep = Some(RtEpoch::from_utc(600));
+        leg1.dep_delay_sec = Some(600);
+        leg1.arr_delay_sec = Some(600);
+        // Leg 1 is an earlier scheduled train running +45m late (sched 00:15..00:55 -> rt 01:00..01:40).
+        // Credited dep delay = (45 - 1) * 0.85 = 37.4m -> eff_dep = 52.4m vs leg0 arr 40m + 5m walk.
+        let mut leg2 = test_leg(&op, &u2, "b", "c", 900, 3300, Some(6000), 120, 120);
+        leg2.rt_dep = Some(RtEpoch::from_utc(3600));
+        leg2.dep_delay_sec = Some(2700);
+        leg2.arr_delay_sec = Some(2700);
+        assert!(is_delayed_earlier_catch_pair(
+            leg1.sched_arr,
+            leg2.sched_dep,
+            leg2.rt_dep,
+            leg2.rt_state,
+        ));
+        let cand = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(3300),
+            dep_rt: Some(RtEpoch::from_utc(600)),
+            arr_rt: Some(RtEpoch::from_utc(6000)),
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![leg1.run_key.clone(), leg2.run_key.clone()],
+            legs: vec![leg1, leg2],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(0)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        // Point-mass forecasts matching each leg's live arrival exactly (10m and 45m).
+        let mut pmf_dummy = [0.0f32; crate::forecast::NUM_DELAY_BINS];
+        pmf_dummy[5] = 1.0;
+        let fc_leg1 = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+            10.0,
+            10.0,
+            10.0,
+            10.0,
+            pmf_dummy,
+            Some(MolnParams {
+                p_zero: 0.0,
+                mu: (10.0_f64).ln(),
+                sigma: 1e-4,
+                shift_min: 0.0,
+            }),
+            FactorVec::zero(),
+        );
+        let fc_leg2 = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            45.0,
+            45.0,
+            45.0,
+            45.0,
+            45.0,
+            45.0,
+            pmf_dummy,
+            Some(MolnParams {
+                p_zero: 0.0,
+                mu: (45.0_f64).ln(),
+                sigma: 1e-4,
+                shift_min: 0.0,
+            }),
+            FactorVec::zero(),
+        );
+        fc_src.insert(u1, 2, fc_leg1);
+        fc_src.insert(u2, 2, fc_leg2);
+
+        let cfg = RoutingConfig {
+            mc_trials: 16,
+            ..RoutingConfig::default()
+        };
+        let resp = score_candidates_with_advices(
+            vec![cand],
+            &fc_src,
+            &make_req(),
+            EpochSec::new(0),
+            &cfg,
+            None,
+            None,
+        );
+        let it = &resp.itineraries[0];
+        let m = &it.metrics;
+        // Live-anchored duration: 01:40 (100m) - 00:10 (10m) = 90m, arriving at 100m.
+        assert!((it.scheduled_duration_min - 90.0).abs() < 1e-6);
+        assert!(
+            (m.expected_duration_min.unwrap() - 90.0).abs() < 1e-2,
+            "expected 90.0m, got {:?}",
+            m.expected_duration_min
+        );
+        assert!(
+            (m.expected_arr_min.unwrap() - 100.0).abs() < 1e-2,
+            "expected 100.0m, got {:?}",
+            m.expected_arr_min
+        );
+        // Zero phantom delay relative to the live-anchored delayed-catch schedule.
+        assert_eq!(m.prob_no_missed_transfer, Some(1.0));
+        assert_eq!(m.prob_on_time_10m, Some(1.0));
+        assert_eq!(m.prob_fahrgastrechte_60m, Some(0.0));
     }
 }

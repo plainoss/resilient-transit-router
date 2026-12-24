@@ -54,8 +54,9 @@ pub use hub_transfers::{
 };
 pub use meat::{
     ItineraryMetrics, LegSummary, ResilientItinerary, RouteResponse, RoutingConfig,
-    evaluate_joint_meat_dp, route_query, route_query_in_pool, route_query_in_pool_with_corridor,
-    score_candidates, score_candidates_with_context,
+    evaluate_joint_meat_dp, is_delayed_earlier_catch_pair, route_query, route_query_in_pool,
+    route_query_in_pool_with_corridor, score_candidates, score_candidates_with_advices,
+    score_candidates_with_context,
 };
 pub use oracle::{
     NigiriOracleFixture, NigiriRecordedItinerary, NigiriRecordedLeg, NormalizedTransitLeg,
