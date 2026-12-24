@@ -60,7 +60,6 @@ export function PlannerPage() {
     simOverrides,
     clearAllHubWalks,
     syncSearchAndFetch,
-    jumpToNow,
     loadLater,
     loadEarlier,
     laterExhausted,
@@ -100,9 +99,11 @@ export function PlannerPage() {
       replace: true,
       search: (prev) => {
         const next: PlannerSearch = { ...prev, ...patch };
-        if (next.time === '') delete next.time;
-        if (next.date === berlinDate) delete next.date;
-        if (next.timeMode === 'dep') delete next.timeMode;
+        if (!next.time) delete next.time;
+        if (!next.date || next.date === berlinDate) delete next.date;
+        if (!next.timeMode || next.timeMode === 'dep') delete next.timeMode;
+        if (next.winStart == null) delete next.winStart;
+        if (next.winSpan == null) delete next.winSpan;
         if (next.mode === 'flex') delete next.mode;
         if (next.transfers == null) delete next.transfers;
         delete (next as Record<string, unknown>).max_transfers;
@@ -461,18 +462,24 @@ export function PlannerPage() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const isDefaultNowView =
+    isToday &&
+    !search.time &&
+    (search.timeMode || 'dep') === 'dep' &&
+    search.winStart == null &&
+    search.winSpan == null;
+
   const handleJumpToNow = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur();
-    if (busy) return;
+    if (busy || isDefaultNowView) return;
     setPagerError(null);
     updateSearch({
-      date: berlinDate,
+      date: undefined,
       time: undefined,
-      timeMode: 'dep',
+      timeMode: undefined,
       winStart: undefined,
       winSpan: undefined,
     });
-    jumpToNow();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -766,10 +773,18 @@ export function PlannerPage() {
               type="button"
               id="now-btn"
               className="pager-btn pager-btn-now"
-              aria-label="Jump to departures leaving now"
-              title="Jump to departures leaving now"
+              aria-label={
+                isDefaultNowView
+                  ? 'Already showing departures leaving now'
+                  : 'Jump to departures leaving now'
+              }
+              title={
+                isDefaultNowView
+                  ? 'Already showing departures leaving now'
+                  : 'Jump to departures leaving now'
+              }
               onClick={handleJumpToNow}
-              disabled={busy}
+              disabled={busy || isDefaultNowView}
             >
               <IconSchedule size={16} />
               <span>Now</span>

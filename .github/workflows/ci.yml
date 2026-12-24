@@ -50,11 +50,12 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: web-app/package-lock.json
-      - name: Install & build
+      - name: Install, build & test
         working-directory: web-app
         run: |
           npm ci
           npm run build
+          npm test
 
   python:
     name: Python Pipeline

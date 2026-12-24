@@ -2208,6 +2208,31 @@ export function formatFallbackTitle(
 }
 
 /**
+ * Formats the OverviewTimeline fallback label using the same scheduled `fbLaterMin` delta as
+ * transfer cards, appending `· exp. ~HH:MM` when the expected arrival diverges from schedule.
+ */
+export function formatOverviewFallbackLabel(
+  it: Pick<ResilientItinerary, 'has_delayed_earlier_catch' | 'scheduled_arr_min'>,
+  effArr: number,
+  effDep: number,
+  fb: Pick<FallbackOption, 'scheduled_final_arr_min' | 'expected_final_arr_min' | 'later_than_plan_min' | 'next_route_short'>,
+  jp: number,
+  prefixFallback = false
+): string {
+  const planSchedArr = it.has_delayed_earlier_catch ? effArr : it.scheduled_arr_min;
+  const fbSchedArr = fb.scheduled_final_arr_min ?? Math.round(fb.expected_final_arr_min);
+  const fbExpArr = Math.round(fb.expected_final_arr_min);
+  const fbDur = Math.max(1, fbSchedArr - effDep);
+  const slip = fbLaterMin(fb, planSchedArr);
+  const slipNote = slip != null && slip !== 0 ? `, ${fmtLater(slip)}` : '';
+  const hasExpDiff =
+    fb.scheduled_final_arr_min != null && Math.abs(fbExpArr - fbSchedArr) >= 2;
+  const expNote = hasExpDiff ? ` · exp. ~${fmtTime(fbExpArr)}` : '';
+  const lead = prefixFallback ? 'Fallback: ' : '';
+  return `${lead}${pct(jp)} → ${fmtDur(fbDur)} (${fmtTime(fbSchedArr)}, ${formatTrainLabel(fb.next_route_short)}${slipNote})${expNote}`;
+}
+
+/**
  * Optimistically overlays active what-if leg cancellations onto an itinerary while the
  * server refetch is still in flight (or if a stale response lags), keeping headline, leg
  * state, transfer risk, and boarding tips mutually consistent from the first frame.

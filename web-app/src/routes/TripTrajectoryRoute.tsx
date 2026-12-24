@@ -224,7 +224,7 @@ export function TripTrajectoryRoute() {
 
     const events: StopEvent[] = isTerminus
       ? [arrEv]
-      : isOrigin || isBoard
+      : isOrigin || (isBoard && !showUpstream)
       ? [depEv]
       : [arrEv, depEv];
 
@@ -235,13 +235,14 @@ export function TripTrajectoryRoute() {
       : 'var(--md-sys-color-primary)';
 
     const renderEventLine = (ev: StopEvent, showStationLine: boolean, isFirstLine: boolean) => {
-      const dbRaw = ev.liveDelay != null ? Math.max(0, Math.round(ev.liveDelay)) : null;
-      const effArr = arrEv.liveDelay != null ? arrEv.schedMin + Math.round(arrEv.liveDelay) : arrEv.schedMin;
-      const effDep = depEv.liveDelay != null ? depEv.schedMin + Math.round(depEv.liveDelay) : depEv.schedMin;
-      const dwell =
-        arrEv.liveDelay != null || depEv.liveDelay != null
-          ? Math.max(0, effDep - effArr)
-          : Math.max(0, st.dep_min - st.arr_min);
+      const dbRaw = ev.liveDelay != null ? Math.round(ev.liveDelay) : null;
+      const bothLive = arrEv.liveDelay != null && depEv.liveDelay != null;
+      const dwell = bothLive
+        ? Math.max(
+            0,
+            depEv.schedMin + Math.round(depEv.liveDelay!) - (arrEv.schedMin + Math.round(arrEv.liveDelay!))
+          )
+        : Math.max(0, st.dep_min - st.arr_min);
       return (
         <div key={ev.kind} className="trip-ev-grid">
           <LedgerTimeCells

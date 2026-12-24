@@ -4638,3 +4638,8 @@ td {
   cursor: progress;
   opacity: 0.7;
 }
+
+.pager-btn-now:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
