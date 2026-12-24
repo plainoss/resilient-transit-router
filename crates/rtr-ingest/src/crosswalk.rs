@@ -1329,7 +1329,9 @@ impl TripMatcher {
             }
         }
 
-        let mut best_count: usize = 0;
+        // Rank: (chain_len DESC, exact_cat_mismatch ASC, total_diff_sec ASC).
+        // Exact ties across all three still drop to `None` (never guesses).
+        let mut best_rank: Option<(usize, bool, std::cmp::Reverse<i64>)> = None;
         let mut best_trip: Option<TripIdx> = None;
         let mut tied = false;
 
@@ -1342,12 +1344,38 @@ impl TripMatcher {
             if chain_len < 2 {
                 continue;
             }
-            if chain_len > best_count {
-                best_count = chain_len;
-                best_trip = Some(tidx);
-                tied = false;
-            } else if chain_len == best_count {
-                tied = true;
+            let exact_cat_mismatch =
+                tt.trip(tidx)
+                    .and_then(|tr| tt.line(tr.line))
+                    .is_none_or(|line| {
+                        let tr_cat = normalize_train_category(&line.service_class);
+                        norm_cat.is_empty() || norm_cat != tr_cat
+                    });
+            let total_diff_sec: i64 = hits
+                .iter()
+                .fold(0i64, |acc, &(_, _, d)| acc.saturating_add(d));
+            let rank = (
+                chain_len,
+                !exact_cat_mismatch,
+                std::cmp::Reverse(total_diff_sec),
+            );
+            match best_rank {
+                None => {
+                    best_rank = Some(rank);
+                    best_trip = Some(tidx);
+                    tied = false;
+                }
+                Some(cur) => match rank.cmp(&cur) {
+                    std::cmp::Ordering::Greater => {
+                        best_rank = Some(rank);
+                        best_trip = Some(tidx);
+                        tied = false;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        tied = true;
+                    }
+                    std::cmp::Ordering::Less => {}
+                },
             }
         }
 
@@ -3140,6 +3168,19 @@ mod tests {
                 "ICE",
                 Some(c_muc),
                 Some(c_dest),
+                120,
+            ),
+            tt.trip_idx(&TripId::new("exact").unwrap(), d)
+        );
+        // Stop-sequence fingerprint matcher also breaks equal-chain ties by exact category + diff_i64.
+        assert_eq!(
+            matcher.match_by_stops(
+                &tt,
+                &[
+                    (c_muc, TripEventKind::Departure, EpochSec::new(base)),
+                    (c_dest, TripEventKind::Arrival, EpochSec::new(base + 3600)),
+                ],
+                "ICE",
                 120,
             ),
             tt.trip_idx(&TripId::new("exact").unwrap(), d)

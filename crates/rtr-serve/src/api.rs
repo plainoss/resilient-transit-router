@@ -1679,6 +1679,11 @@ struct FallbackOptionApiView {
     is_synthesized: bool,
     #[serde(skip)]
     source_it_id: Option<String>,
+    /// Precomputed arrival distribution for synthesized hub fallbacks outside
+    /// the top-N primary itinerary list (keeps `source_it_id: None` to avoid
+    /// ID collisions while reconciling CVaR90/tail risk identically).
+    #[serde(skip)]
+    synth_dist: Option<FallbackArrDist>,
 }
 
 #[derive(Serialize)]
@@ -3075,6 +3080,11 @@ fn build_transfer_fallbacks(
             fallback_kind: "transfer",
             is_synthesized: *is_synth,
             source_it_id: (!is_synth).then(|| alt.id.clone()),
+            synth_dist: is_synth
+                .then(|| {
+                    fallback_arr_dist_from_itinerary(alt, day_anchor, sched_final_arr_min as f64)
+                })
+                .flatten(),
         });
         cursor_min = max_trigger_delay_min.saturating_add(1);
     }
@@ -3269,6 +3279,7 @@ fn build_origin_cancel_fallbacks(
             fallback_kind: "origin_cancel",
             is_synthesized: false,
             source_it_id: Some(alt.id.clone()),
+            synth_dist: None,
         });
     }
     out
@@ -3331,23 +3342,27 @@ struct FallbackArrDist {
     prob_arrive_by_deadline: Option<f64>,
 }
 
-fn build_residual_duration_atoms(metrics: &MetricsApiView, fallback_dur: f64) -> Vec<(f64, f64)> {
-    if !metrics.has_forecast {
+#[allow(clippy::too_many_arguments)]
+fn residual_duration_atoms_from_quantiles(
+    has_forecast: bool,
+    p10: Option<f64>,
+    p50: Option<f64>,
+    p80: Option<f64>,
+    p90: Option<f64>,
+    p95: Option<f64>,
+    cvar90: Option<f64>,
+    fallback_dur: f64,
+) -> Vec<(f64, f64)> {
+    if !has_forecast {
         return vec![(fallback_dur.max(0.0), 1.0)];
     }
-    let prev_p10 = metrics.p10_duration_min.unwrap_or(fallback_dur).max(0.0);
-    let prev_p50 = metrics.p50_duration_min.unwrap_or(prev_p10).max(prev_p10);
-    let prev_p80 = metrics.p80_duration_min.unwrap_or(prev_p50).max(prev_p50);
-    let prev_p90 = metrics.p90_duration_min.unwrap_or(prev_p80).max(prev_p80);
-    let prev_p95 = metrics.p95_duration_min.unwrap_or(prev_p90).max(prev_p90);
-    let prev_cvar90 = metrics
-        .cvar90_duration_min
-        .unwrap_or(prev_p95)
-        .max(prev_p90);
+    let prev_p10 = p10.unwrap_or(fallback_dur).max(0.0);
+    let prev_p50 = p50.unwrap_or(prev_p10).max(prev_p10);
+    let prev_p80 = p80.unwrap_or(prev_p50).max(prev_p50);
+    let prev_p90 = p90.unwrap_or(prev_p80).max(prev_p80);
+    let prev_p95 = p95.unwrap_or(prev_p90).max(prev_p90);
+    let prev_cvar90 = cvar90.unwrap_or(prev_p95).max(prev_p90);
     if prev_cvar90 >= prev_p95 {
-        // Represent the top 10% tail with (prev_p95 @ 0.05, 2*prev_cvar90 - prev_p95 @ 0.05)
-        // so both p95 and CVaR90 of the residual MC distribution are preserved exactly
-        // without crashing a real heavy delay tail on small/moderate fallbacks.
         let tail_hi = (2.0 * prev_cvar90 - prev_p95).max(prev_cvar90);
         vec![
             (prev_p10, 0.20),
@@ -3358,8 +3373,6 @@ fn build_residual_duration_atoms(metrics: &MetricsApiView, fallback_dur: f64) ->
             (tail_hi, 0.05),
         ]
     } else {
-        // Flat tail where `prev_p90 <= prev_cvar90 < prev_p95`: split the top 10%
-        // between `prev_p90` and `prev_p95` so CVaR90 matches exactly with zero overshoot.
         let span = (prev_p95 - prev_p90).max(1e-9);
         let w_hi = ((prev_cvar90 - prev_p90) / span).clamp(0.0, 1.0) * 0.10;
         let w_p90 = 0.10 - w_hi;
@@ -3371,6 +3384,57 @@ fn build_residual_duration_atoms(metrics: &MetricsApiView, fallback_dur: f64) ->
             (prev_p95, w_hi),
         ]
     }
+}
+
+fn build_residual_duration_atoms(metrics: &MetricsApiView, fallback_dur: f64) -> Vec<(f64, f64)> {
+    residual_duration_atoms_from_quantiles(
+        metrics.has_forecast,
+        metrics.p10_duration_min,
+        metrics.p50_duration_min,
+        metrics.p80_duration_min,
+        metrics.p90_duration_min,
+        metrics.p95_duration_min,
+        metrics.cvar90_duration_min,
+        fallback_dur,
+    )
+}
+
+fn fallback_arr_dist_from_itinerary(
+    alt: &ResilientItinerary,
+    day_anchor: i64,
+    sched_final_arr_min: f64,
+) -> Option<FallbackArrDist> {
+    let exp_arr = it_expected_final_arr_min(alt, day_anchor);
+    if !exp_arr.is_finite() {
+        return None;
+    }
+    let last_arr_delay_min = (exp_arr - sched_final_arr_min).max(0.0);
+    let dep = (alt.dep_sched.get() - day_anchor).div_euclid(60) as f64;
+    let fallback_dur = (exp_arr - dep).max(0.0);
+    let arr_atoms: Vec<(f64, f64)> = residual_duration_atoms_from_quantiles(
+        alt.metrics.has_forecast,
+        finite_opt(alt.metrics.p10_duration_min),
+        finite_opt(alt.metrics.p50_duration_min),
+        finite_opt(alt.metrics.p80_duration_min),
+        finite_opt(alt.metrics.p90_duration_min),
+        finite_opt(alt.metrics.p95_duration_min),
+        finite_opt(alt.metrics.cvar90_duration_min),
+        fallback_dur,
+    )
+    .into_iter()
+    .filter(|(_, w)| *w > 1e-12)
+    .map(|(d, w)| (dep + d, w))
+    .collect();
+    let prob_fahrgastrechte_60m = finite_opt(alt.metrics.prob_fahrgastrechte_60m)
+        .unwrap_or(if last_arr_delay_min >= 60.0 { 1.0 } else { 0.0 })
+        .clamp(0.0, 1.0);
+    Some(FallbackArrDist {
+        arr_atoms,
+        expected_arr_min: exp_arr,
+        arr_sched_min: sched_final_arr_min,
+        prob_fahrgastrechte_60m,
+        prob_arrive_by_deadline: finite_opt(alt.metrics.prob_arrive_by_deadline),
+    })
 }
 
 fn fallback_arr_dist_from_view(it: &ItineraryApiView, plan_sched_arr_min: f64) -> FallbackArrDist {
@@ -3427,7 +3491,11 @@ fn reconcile_metrics_with_fallbacks(
         .flat_map(|tn| tn.fallbacks.iter_mut())
         .chain(origin_cancel_fallbacks.iter_mut())
     {
-        let dist_opt = fb.source_it_id.as_deref().and_then(|id| fb_dists.get(id));
+        let dist_opt = fb
+            .source_it_id
+            .as_deref()
+            .and_then(|id| fb_dists.get(id))
+            .or(fb.synth_dist.as_ref());
         if let Some(dist) = dist_opt
             && dist.expected_arr_min.is_finite()
         {
@@ -6286,6 +6354,7 @@ mod tests {
             fallback_kind: "transfer",
             is_synthesized: false,
             source_it_id: None,
+            synth_dist: None,
         };
         let mk_node = |catch: f64, trig: f64, joint: f64| TransferNodeApiView {
             station_id: "s".to_string(),
@@ -6910,6 +6979,7 @@ mod tests {
             fallback_kind: "transfer",
             is_synthesized: false,
             source_it_id: None,
+            synth_dist: None,
         };
         reconcile_metrics_with_fallbacks(
             &mut m,
@@ -7055,6 +7125,7 @@ mod tests {
             fallback_kind: "transfer",
             is_synthesized: false,
             source_it_id: None,
+            synth_dist: None,
         };
         reconcile_metrics_with_fallbacks(
             &mut heavy,
@@ -7103,6 +7174,7 @@ mod tests {
             fallback_kind: "transfer",
             is_synthesized: false,
             source_it_id: None,
+            synth_dist: None,
         };
         reconcile_metrics_with_fallbacks(
             &mut late_reconciled.metrics,
@@ -7252,6 +7324,7 @@ mod tests {
                 fallback_kind: "transfer",
                 is_synthesized: false,
                 source_it_id: None,
+                synth_dist: None,
             }],
         });
 
@@ -7306,6 +7379,7 @@ mod tests {
                 fallback_kind: "transfer",
                 is_synthesized: false,
                 source_it_id: Some("it_ice42".to_string()),
+                synth_dist: None,
             }],
         });
 
@@ -9285,6 +9359,7 @@ mod tests {
                 fallback_kind: "transfer",
                 is_synthesized: false,
                 source_it_id: Some(id.into()),
+                synth_dist: None,
             }
         };
 
