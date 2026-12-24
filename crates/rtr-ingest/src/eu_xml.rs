@@ -449,25 +449,17 @@ pub fn decode_siri_et_into_overlay(
         }
         trip_rt.update_ts = Some(trip_obs_ts);
         // Propagate live numeric train number for long-distance SIRI-ET runs
-        // (e.g. `ICE 593` on opaque `gtfs.de` `fv_free.zip` feeds).
-        let siri_is_ld = matches!(
-            crate::crosswalk::train_category_family(&norm_cat),
-            "HS" | "IC"
-        );
-        let trip_is_ld = tt
-            .trip(tidx)
-            .and_then(|tr| tt.line(tr.line))
-            .is_some_and(|l| l.is_long_distance);
-        if siri_is_ld
-            && trip_is_ld
-            && let Some(raw_num) = train_num.as_deref()
+        // (e.g. `ICE 593` or opaque `"FV"` -> `"WB 965"` on `gtfs.de` `fv_free.zip`).
+        if let Some(raw_num) = train_num.as_deref()
+            && let Some(tr_cls) = tt
+                .trip(tidx)
+                .and_then(|tr| tt.line(tr.line))
+                .filter(|l| l.is_long_distance)
+                .map(|l| l.service_class.as_str())
+            && let Some(value) =
+                crate::crosswalk::format_fv_train_number_override(&norm_cat, raw_num, tr_cls)
         {
-            let trimmed = raw_num.trim();
-            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                let norm = trimmed.trim_start_matches('0');
-                let clean_num = if norm.is_empty() { "0" } else { norm };
-                trip_rt.train_number_override = Some(clean_num.to_string());
-            }
+            trip_rt.train_number_override = Some(value);
         }
 
         let mut prov_updates: Vec<(usize, StopProvenance)> =
@@ -2739,6 +2731,21 @@ mod tests {
         assert_eq!(
             res.overlay.trips.get(&t_wb).unwrap().stop_events[1].arr_delay_sec,
             Some(300)
+        );
+        // Opaque "FV" routes format live overrides as "<CAT> <NUM>" (not bare digits).
+        assert_eq!(
+            res.overlay
+                .trips
+                .get(&t_tgv)
+                .and_then(|t| t.train_number_override.as_deref()),
+            Some("TGV 9578")
+        );
+        assert_eq!(
+            res.overlay
+                .trips
+                .get(&t_wb)
+                .and_then(|t| t.train_number_override.as_deref()),
+            Some("WB 963")
         );
     }
 

@@ -2313,31 +2313,17 @@ fn decode_openboards_inner(
             // Propagate live numeric train number strictly for long-distance
             // Fernverkehr runs (never regional `RE`/`RB`/`S`/`MEX`, and never
             // from dual-branded `category="RE"` entries such as `RE IC87 50185`).
-            let ev_is_ld = matches!(train_category_family(&ev.category), "HS" | "IC");
-            let trip_service_class = tt
-                .trip(tidx)
-                .and_then(|tr| tt.line(tr.line))
-                .filter(|l| l.is_long_distance)
-                .map(|l| l.service_class.as_str());
-            if ev_is_ld
-                && let Some(tr_cls) = trip_service_class
-                && wins_rank
+            if wins_rank
                 && let Some(raw_num) = ev.train_number.as_deref()
+                && let Some(tr_cls) = tt
+                    .trip(tidx)
+                    .and_then(|tr| tt.line(tr.line))
+                    .filter(|l| l.is_long_distance)
+                    .map(|l| l.service_class.as_str())
+                && let Some(value) =
+                    crate::crosswalk::format_fv_train_number_override(&ev.category, raw_num, tr_cls)
             {
-                let trimmed = raw_num.trim();
-                if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                    let norm = trimmed.trim_start_matches('0');
-                    let clean_num = if norm.is_empty() { "0" } else { norm };
-                    // When static `service_class` is opaque `"FV"` (e.g. `WS` for
-                    // WESTbahn or numeric TGV routes), store `"<CAT> <NUM>"` so
-                    // `api.rs` displays `"WB 965"` instead of `"FV 965"`.
-                    let value = if tr_cls.eq_ignore_ascii_case("FV") {
-                        format!("{} {clean_num}", normalize_train_category(&ev.category))
-                    } else {
-                        clean_num.to_string()
-                    };
-                    trip_rt.train_number_override = Some(value);
-                }
+                trip_rt.train_number_override = Some(value);
             }
             if let Ok(pos_u32) = u32::try_from(pos) {
                 for nh in &ev.coupling_hints {

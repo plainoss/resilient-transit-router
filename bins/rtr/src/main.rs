@@ -326,7 +326,7 @@ struct Args {
 
     /// DB OpenBoards Tier-1 hub poll interval in seconds (`DIRECT`, 1 EVA/POST).
     #[cfg(feature = "control")]
-    #[arg(long, env = "RTR_OPENBOARDS_TIER1_POLL_SECS", default_value_t = 75)]
+    #[arg(long, env = "RTR_OPENBOARDS_TIER1_POLL_SECS", default_value_t = 105)]
     openboards_tier1_poll_secs: u64,
 
     /// DB OpenBoards Tier-2 round-robin poll interval in seconds (`NONE` batch).

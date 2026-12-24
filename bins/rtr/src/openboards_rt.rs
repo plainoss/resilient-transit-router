@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 
 use rtr_core::{FeedId, GatedPayload};
 use rtr_ingest::{
-    BoardDirection, HARD_CAP_BURST, HARD_CAP_REQ_PER_MIN, HealthCounters, OpenBoardsApiKey,
-    OpenBoardsClient, OpenBoardsClientId, OpenBoardsConfig, OpenBoardsError, OpenBoardsFetchResult,
-    OpenBoardsMetricsSnapshot, StationCrosswalk, TieredStopResolver, TripMatcher,
-    decode_openboards_into_overlay,
+    BoardDirection, HARD_CAP_BURST, HARD_CAP_REQ_PER_MIN, HealthCounters, MAX_LOOKAHEAD_MIN,
+    OpenBoardsApiKey, OpenBoardsClient, OpenBoardsClientId, OpenBoardsConfig, OpenBoardsError,
+    OpenBoardsFetchResult, OpenBoardsMetricsSnapshot, StationCrosswalk, TieredStopResolver,
+    TripMatcher, decode_openboards_into_overlay,
 };
 use rtr_serve::{AppState, AuditEvent, RefreshOutcome};
 use rtr_timetable::Timetable;
@@ -192,7 +192,7 @@ impl OpenBoardsRtConfig {
     }
 
     pub fn clamped_lookahead_min(&self) -> u32 {
-        self.lookahead_min.clamp(1, 240)
+        self.lookahead_min.clamp(1, MAX_LOOKAHEAD_MIN)
     }
 }
 
