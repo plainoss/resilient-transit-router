@@ -2581,7 +2581,10 @@ fn build_itinerary_views(
                 } else {
                     None
                 };
-                let tn_boarding_suggestion = if next.is_stay_seated_from_prev {
+                let tn_boarding_suggestion = if next.is_stay_seated_from_prev
+                    || prev.rt_state.is_unavailable()
+                    || next.rt_state.is_unavailable()
+                {
                     None
                 } else {
                     advices.get(ti).and_then(|a| a.boarding_suggestion.clone())
@@ -3438,170 +3441,178 @@ async fn execute_route(
     let job_req = req.clone();
     let (route, boarding_by_itin, phase_timings, anchored_overrides) =
         tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let t_corr = Instant::now();
-        let view = TimetableRtView::new_cached(
-            &job_snapshot.timetable,
-            &job_overlay,
-            &job_snapshot.coupling_index,
-            &job_extra,
-            &job_pos,
-            &job_neg,
-        )
-        .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
-        .with_user_hub_walks(has_user_walks.then_some(&*job_user_walks))
-        .with_platform_layouts(job_snapshot.platform_layouts.as_deref())
-        .with_trip_juids(Some(&job_snapshot.trip_juids));
-        let dest_key = job_req.destination.canonical_key();
-        let bypass_corridor_cache = has_user_walks || has_sim;
-        let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
-            // Requests WITH user walk overrides or stateless `sim` bypass `CorridorCache`
-            // entirely (neither read nor written): the cache key is `(destination, mode)`.
-            let cached = if bypass_corridor_cache {
-                None
-            } else {
-                job_snapshot.corridor_cache.get(&dest_key, job_req.mode)
-            };
-            if let Some(cached) = cached {
-                Some(cached)
-            } else {
-                let built = match job_snapshot.static_corridors.for_mode(job_req.mode) {
-                    Some(static_g) if !has_sim => {
-                        Arc::new(compute_backward_corridor_bound_with_static(
-                            &view,
-                            &static_g,
-                            &job_req.destination,
-                            job_state.routing_config.raptor.corridor_config,
-                        ))
-                    }
-                    _ => Arc::new(compute_backward_corridor_bound(
-                        &view,
-                        &job_req.destination,
-                        job_req.mode,
-                        job_state.routing_config.raptor.corridor_config,
-                    )),
-                };
-                if !bypass_corridor_cache {
-                    job_snapshot
-                        .corridor_cache
-                        .insert(dest_key, job_req.mode, Arc::clone(&built));
-                }
-                Some(built)
-            }
-        } else {
-            None
-        };
-        struct PhaseTimings {
-            corridor_ms: f64,
-            discover_ms: f64,
-            prune_ms: f64,
-            mc_ms: f64,
-            n_raw: usize,
-            n_pruned: usize,
-        }
-        let corridor_ms = t_corr.elapsed().as_secs_f64() * 1e3;
-        let mut routing_cfg = (*job_state.routing_config).clone();
-        if job_req.deadline_min.is_some() {
-            routing_cfg.day_anchor = Some(EpochSec::new(day_anchor));
-        }
-        let forecast = Arc::clone(&job_snapshot.forecast);
-        let noop_formation = NoopFormationProvider;
-        let boarding_ctx = job_snapshot.platform_layouts.as_deref().map(|pl| {
-            BoardingScoringContext::new(&view, pl, &noop_formation)
-                .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
-        });
-        type RoutePoolOutcome = (
-            RouteResponse,
-            HashMap<String, Vec<LegBoardingAdvice>>,
-            PhaseTimings,
-            Option<rtr_serve::forecast::AnchoredOverrides>,
-        );
-        job_state
-            .pool
-            .install(|| -> Result<RoutePoolOutcome, ApiError> {
-                let t_disc = Instant::now();
-                let mut cands = discover_candidates_with_corridor(
-                    &view,
-                    &*forecast,
-                    &job_req,
-                    &routing_cfg.raptor,
-                    corridor.as_deref(),
-                )?;
-                let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
-                let n_raw = cands.len();
-                let t_prune = Instant::now();
-                let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
-                let has_resolved_sim = !job_sim_trip_idxs.is_empty() || !job_sim_juids.is_empty();
-                if pre_mc_cap <= MAX_PRE_MC_CANDIDATES && !has_resolved_sim {
-                    prune_candidates_pre_mc(&mut cands);
+            let _permit = permit;
+            let t_corr = Instant::now();
+            let view = TimetableRtView::new_cached(
+                &job_snapshot.timetable,
+                &job_overlay,
+                &job_snapshot.coupling_index,
+                &job_extra,
+                &job_pos,
+                &job_neg,
+            )
+            .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
+            .with_user_hub_walks(has_user_walks.then_some(&*job_user_walks))
+            .with_platform_layouts(job_snapshot.platform_layouts.as_deref())
+            .with_trip_juids(Some(&job_snapshot.trip_juids));
+            let dest_key = job_req.destination.canonical_key();
+            let bypass_corridor_cache = has_user_walks || has_sim;
+            let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
+                // Requests WITH user walk overrides or stateless `sim` bypass `CorridorCache`
+                // entirely (neither read nor written): the cache key is `(destination, mode)`.
+                let cached = if bypass_corridor_cache {
+                    None
                 } else {
-                    prune_candidates_pre_mc_to_cap(
-                        &mut cands,
-                        pre_mc_cap,
-                        &job_sim_trip_idxs,
-                        &job_sim_juids,
-                    );
-                }
-                let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
-                let n_pruned = cands.len();
-                let t_mc = Instant::now();
-                let advices_per_cand: Vec<Vec<LegBoardingAdvice>> = match boarding_ctx.as_ref() {
-                    Some(bctx) => cands
-                        .iter()
-                        .map(|cand| {
-                            compute_itinerary_boarding_advice(bctx, &cand.legs, job_req.walk_pace)
-                        })
-                        .collect(),
-                    None => Vec::new(),
+                    job_snapshot.corridor_cache.get(&dest_key, job_req.mode)
                 };
-                let anchored = build_anchored_forecast(
-                    &job_snapshot.timetable,
-                    &job_overlay,
-                    &cands,
-                    &*forecast,
-                );
-                let resp = match anchored {
-                    Some(ref a) => score_candidates_with_context(
-                        cands,
-                        a,
-                        &job_req,
-                        now,
-                        &routing_cfg,
-                        boarding_ctx.as_ref(),
-                    ),
-                    None => score_candidates_with_context(
-                        cands,
+                if let Some(cached) = cached {
+                    Some(cached)
+                } else {
+                    let built = match job_snapshot.static_corridors.for_mode(job_req.mode) {
+                        Some(static_g) if !has_sim => {
+                            Arc::new(compute_backward_corridor_bound_with_static(
+                                &view,
+                                &static_g,
+                                &job_req.destination,
+                                job_state.routing_config.raptor.corridor_config,
+                            ))
+                        }
+                        _ => Arc::new(compute_backward_corridor_bound(
+                            &view,
+                            &job_req.destination,
+                            job_req.mode,
+                            job_state.routing_config.raptor.corridor_config,
+                        )),
+                    };
+                    if !bypass_corridor_cache {
+                        job_snapshot.corridor_cache.insert(
+                            dest_key,
+                            job_req.mode,
+                            Arc::clone(&built),
+                        );
+                    }
+                    Some(built)
+                }
+            } else {
+                None
+            };
+            struct PhaseTimings {
+                corridor_ms: f64,
+                discover_ms: f64,
+                prune_ms: f64,
+                mc_ms: f64,
+                n_raw: usize,
+                n_pruned: usize,
+            }
+            let corridor_ms = t_corr.elapsed().as_secs_f64() * 1e3;
+            let mut routing_cfg = (*job_state.routing_config).clone();
+            if job_req.deadline_min.is_some() {
+                routing_cfg.day_anchor = Some(EpochSec::new(day_anchor));
+            }
+            let forecast = Arc::clone(&job_snapshot.forecast);
+            let noop_formation = NoopFormationProvider;
+            let boarding_ctx = job_snapshot.platform_layouts.as_deref().map(|pl| {
+                BoardingScoringContext::new(&view, pl, &noop_formation)
+                    .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
+            });
+            type RoutePoolOutcome = (
+                RouteResponse,
+                HashMap<String, Vec<LegBoardingAdvice>>,
+                PhaseTimings,
+                Option<HashMap<(JourneyUidV2, u32), rtr_routing::StopEventForecast>>,
+            );
+            job_state
+                .pool
+                .install(|| -> Result<RoutePoolOutcome, ApiError> {
+                    let t_disc = Instant::now();
+                    let mut cands = discover_candidates_with_corridor(
+                        &view,
                         &*forecast,
                         &job_req,
-                        now,
-                        &routing_cfg,
-                        boarding_ctx.as_ref(),
-                    ),
-                };
-                let boarding_by_itin: HashMap<String, Vec<LegBoardingAdvice>> = resp
-                    .itineraries
-                    .iter()
-                    .zip(advices_per_cand)
-                    .map(|(it, adv)| (it.id.clone(), adv))
-                    .collect();
-                let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
-                Ok((
-                    resp,
-                    boarding_by_itin,
-                    PhaseTimings {
-                        corridor_ms,
-                        discover_ms,
-                        prune_ms,
-                        mc_ms,
-                        n_raw,
-                        n_pruned,
-                    },
-                    anchored.map(AnchoredForecastSource::into_overrides),
-                ))
-            })
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
+                        &routing_cfg.raptor,
+                        corridor.as_deref(),
+                    )?;
+                    let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
+                    let n_raw = cands.len();
+                    let t_prune = Instant::now();
+                    let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
+                    let has_resolved_sim =
+                        !job_sim_trip_idxs.is_empty() || !job_sim_juids.is_empty();
+                    if pre_mc_cap <= MAX_PRE_MC_CANDIDATES && !has_resolved_sim {
+                        prune_candidates_pre_mc(&mut cands);
+                    } else {
+                        prune_candidates_pre_mc_to_cap(
+                            &mut cands,
+                            pre_mc_cap,
+                            &job_sim_trip_idxs,
+                            &job_sim_juids,
+                        );
+                    }
+                    let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
+                    let n_pruned = cands.len();
+                    let t_mc = Instant::now();
+                    let advices_per_cand: Vec<Vec<LegBoardingAdvice>> = match boarding_ctx.as_ref()
+                    {
+                        Some(bctx) => cands
+                            .iter()
+                            .map(|cand| {
+                                compute_itinerary_boarding_advice(
+                                    bctx,
+                                    &cand.legs,
+                                    job_req.walk_pace,
+                                )
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    let anchored = build_anchored_forecast(
+                        &job_snapshot.timetable,
+                        &job_overlay,
+                        &cands,
+                        &*forecast,
+                    );
+                    let resp = match anchored {
+                        Some(ref a) => score_candidates_with_context(
+                            cands,
+                            a,
+                            &job_req,
+                            now,
+                            &routing_cfg,
+                            boarding_ctx.as_ref(),
+                        ),
+                        None => score_candidates_with_context(
+                            cands,
+                            &*forecast,
+                            &job_req,
+                            now,
+                            &routing_cfg,
+                            boarding_ctx.as_ref(),
+                        ),
+                    };
+                    let boarding_by_itin: HashMap<String, Vec<LegBoardingAdvice>> = resp
+                        .itineraries
+                        .iter()
+                        .zip(advices_per_cand)
+                        .map(|(it, adv)| (it.id.clone(), adv))
+                        .collect();
+                    let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
+                    Ok((
+                        resp,
+                        boarding_by_itin,
+                        PhaseTimings {
+                            corridor_ms,
+                            discover_ms,
+                            prune_ms,
+                            mc_ms,
+                            n_raw,
+                            n_pruned,
+                        },
+                        anchored.map(AnchoredForecastSource::into_overrides),
+                    ))
+                })
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
 
     // Shadow challenger sees the same pre-MC pruned candidate cap and snapshot,
     // and is skipped when the route gate is saturated so it never contends with
@@ -6248,6 +6259,7 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(now)),
                 track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
             },
         );
         let juid = JourneyUidV2::parse("jv2_bebf610852e8b32d").unwrap();
@@ -6303,6 +6315,9 @@ mod tests {
                 base_transfer_walk_before_sec: 0,
                 is_user_override: false,
                 default_transfer_walk_before_sec: 0,
+                transfer_is_same_platform: false,
+                transfer_is_same_island: false,
+                transfer_distance_m: None,
                 run_key,
             }],
             from_static_pass: false,
