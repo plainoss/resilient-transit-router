@@ -192,7 +192,7 @@ impl OpenBoardsRtConfig {
     }
 
     pub fn clamped_lookahead_min(&self) -> u32 {
-        self.lookahead_min.clamp(1, 60)
+        self.lookahead_min.clamp(1, 240)
     }
 }
 
