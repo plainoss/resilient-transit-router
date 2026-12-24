@@ -31,7 +31,8 @@ use rtr_routing::{
 use rtr_timetable::rt_overlay::{RtCouplingHint, RtCouplingKind, sanitize_overlay};
 use rtr_timetable::station_search::StationSearchIndex;
 use rtr_timetable::{
-    FeedRtMeta, RtOverlay, Timetable, TripIdx, TripRt, merge_open_rt_overlays, merge_rt_overlays,
+    CancelStickiness, FeedRtMeta, RtOverlay, StopWinner, Timetable, TripIdx, TripRt,
+    choose_stop_winner_with_policy, merge_open_rt_overlays, merge_rt_overlays,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -151,7 +152,13 @@ fn merge_coupling_hints(newer: &[RtCouplingHint], older: &[RtCouplingHint]) -> V
     out
 }
 
-fn merge_non_unavailable(newer: &TripRt, older: &TripRt, merged_ts: EpochSec) -> TripRt {
+fn merge_non_unavailable(
+    newer: &TripRt,
+    older: &TripRt,
+    newer_ts: EpochSec,
+    older_ts: EpochSec,
+    merged_ts: EpochSec,
+) -> TripRt {
     let mut merged_events = newer.stop_events.clone();
     if merged_events.is_empty() {
         // Only copy older stop_events when newer carries no trip-level delay;
@@ -162,7 +169,14 @@ fn merge_non_unavailable(newer: &TripRt, older: &TripRt, merged_ts: EpochSec) ->
         }
     } else if !older.stop_events.is_empty() {
         for (ne, oe) in merged_events.iter_mut().zip(older.stop_events.iter()) {
-            if ne.state == RealtimeState::NoData && oe.state != RealtimeState::NoData {
+            let winner = choose_stop_winner_with_policy(
+                oe.state,
+                Some(older_ts),
+                ne.state,
+                Some(newer_ts),
+                CancelStickiness::SameSource,
+            );
+            if winner == StopWinner::Base {
                 *ne = *oe;
             } else if !ne.is_unavailable()
                 && !oe.is_unavailable()
@@ -262,10 +276,11 @@ fn retain_and_backfill_rt(
                         *prev = reinstated;
                     }
                 } else if fresh_ts >= *prev_ts {
+                    let prev_ts_val = *prev_ts;
                     *prev_ts = fresh_ts;
-                    *prev = merge_non_unavailable(fresh, prev, fresh_ts);
+                    *prev = merge_non_unavailable(fresh, prev, fresh_ts, prev_ts_val, fresh_ts);
                 } else {
-                    *prev = merge_non_unavailable(prev, fresh, *prev_ts);
+                    *prev = merge_non_unavailable(prev, fresh, *prev_ts, fresh_ts, *prev_ts);
                 }
             }
             None => {
@@ -296,7 +311,10 @@ fn retain_and_backfill_rt(
             Some(fresh) => {
                 let fresh_ts = fresh.update_ts.unwrap_or(now_ts);
                 if fresh.state.is_unavailable() {
-                    if !saved.state.is_unavailable() && *saved_ts > fresh_ts {
+                    if !saved.state.is_unavailable()
+                        && *saved_ts > fresh_ts
+                        && is_reinstatement(saved)
+                    {
                         *fresh = saved.clone();
                     }
                     continue;
@@ -305,9 +323,9 @@ fn retain_and_backfill_rt(
                     continue;
                 }
                 if fresh_ts >= *saved_ts {
-                    *fresh = merge_non_unavailable(fresh, saved, fresh_ts);
+                    *fresh = merge_non_unavailable(fresh, saved, fresh_ts, *saved_ts, fresh_ts);
                 } else {
-                    *fresh = merge_non_unavailable(saved, fresh, *saved_ts);
+                    *fresh = merge_non_unavailable(saved, fresh, *saved_ts, fresh_ts, *saved_ts);
                 }
             }
         }
@@ -3107,7 +3125,13 @@ mod tests {
             track_overrides: Vec::new(),
             ..TripRt::NO_DATA
         };
-        let merged1 = merge_non_unavailable(&newer_trip_delay, &older, EpochSec::new(1060));
+        let merged1 = merge_non_unavailable(
+            &newer_trip_delay,
+            &older,
+            EpochSec::new(1060),
+            EpochSec::new(1000),
+            EpochSec::new(1060),
+        );
         assert!(merged1.stop_events.is_empty());
         assert_eq!(merged1.trip_delay_sec, Some(300));
 
@@ -3143,7 +3167,13 @@ mod tests {
             track_overrides: Vec::new(),
             ..TripRt::NO_DATA
         };
-        let merged2 = merge_non_unavailable(&newer_half, &older_full, EpochSec::new(1060));
+        let merged2 = merge_non_unavailable(
+            &newer_half,
+            &older_full,
+            EpochSec::new(1060),
+            EpochSec::new(1000),
+            EpochSec::new(1060),
+        );
         assert_eq!(merged2.stop_events.len(), 2);
         let ev0 = merged2.stop_events.first().unwrap();
         assert_eq!(ev0.dep_delay_sec, Some(180));
@@ -3152,6 +3182,44 @@ mod tests {
         assert!(ev0.track_changed);
         let ev1 = merged2.stop_events.get(1).unwrap();
         assert_eq!(ev1.arr_delay_sec, Some(150));
+
+        // Equal-timestamp partial Skipped stop must NOT be overwritten by Scheduled,
+        // while a strictly newer same-lane observation reinstates it.
+        let older_skipped = TripRt {
+            trip_delay_sec: None,
+            state: RealtimeState::Scheduled,
+            stop_events: vec![StopEventRt {
+                state: RealtimeState::Skipped,
+                ..StopEventRt::NO_DATA
+            }],
+            update_ts: Some(EpochSec::new(1060)),
+            track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
+        };
+        let same_ts_sched = TripRt {
+            trip_delay_sec: None,
+            state: RealtimeState::Scheduled,
+            stop_events: vec![StopEventRt::from_delays(Some(0), Some(0))],
+            update_ts: Some(EpochSec::new(1060)),
+            track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
+        };
+        let kept_skip = merge_non_unavailable(
+            &same_ts_sched,
+            &older_skipped,
+            EpochSec::new(1060),
+            EpochSec::new(1060),
+            EpochSec::new(1060),
+        );
+        assert_eq!(kept_skip.stop_events[0].state, RealtimeState::Skipped);
+        let reinstated = merge_non_unavailable(
+            &same_ts_sched,
+            &older_skipped,
+            EpochSec::new(1061),
+            EpochSec::new(1060),
+            EpochSec::new(1061),
+        );
+        assert_eq!(reinstated.stop_events[0].state, RealtimeState::Scheduled);
     }
 
     #[test]

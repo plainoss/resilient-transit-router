@@ -155,6 +155,24 @@ pub struct ResilientItinerary {
     pub risk_upper_bound: i64,
 }
 
+/// Minimum triangular-walk floor (minutes) relative to the *paced* walk so a
+/// `Fast` walk (0.7× base) still retains mass below the displayed walk.
+#[inline]
+fn paced_walk_floor_min(paced_walk_min: f64) -> f64 {
+    (paced_walk_min * 0.7).max(1.5)
+}
+
+/// Effective guided-boarding walk floor combining hub physical floor with the
+/// paced baseline floor (capped at baseline so `Fast` pace never pushes the
+/// guided distribution above baseline).
+#[inline]
+fn effective_guided_floor_min(hub_floor_sec: u32, paced_walk_min: f64, same_platform: bool) -> f64 {
+    let base_floor_min = paced_walk_floor_min(paced_walk_min);
+    let hub_floor_min =
+        (f64::from(hub_floor_sec) / 60.0).max(if same_platform { 1.5 } else { 2.0 });
+    hub_floor_min.min(base_floor_min)
+}
+
 /// Returns `true` when transferring `prev -> next` is only feasible because `next`
 /// runs late (`next.sched_dep < prev.sched_arr` with `next` available and departing
 /// later than scheduled).
@@ -371,7 +389,7 @@ fn rescore_candidate(
                     )) / 60.0;
                     walk_triangular_params_with_platform(
                         eff_walk_min,
-                        (eff_walk_min * 0.7).max(1.5),
+                        paced_walk_floor_min(eff_walk_min),
                         true,
                         req.walk_pace,
                         leg.transfer_is_same_platform,
@@ -398,7 +416,7 @@ fn rescore_candidate(
                         // Floor relative to the *paced* walk (as for user overrides): with the
                         // unscaled base a Fast walk (0.7x base) would sit exactly on its floor
                         // and the distribution would have no mass below the displayed walk.
-                        (paced_walk_min * 0.7).max(1.5),
+                        paced_walk_floor_min(paced_walk_min),
                         false,
                         req.walk_pace,
                         leg.transfer_is_same_platform,
@@ -446,17 +464,11 @@ fn rescore_candidate(
                         leg.board_stop_idx,
                         leg.base_transfer_walk_before_sec,
                     );
-                    let base_floor_min = (paced_walk_min * 0.7).max(1.5);
-                    let hub_floor_min =
-                        (f64::from(floor_sec) / 60.0).max(if leg.transfer_is_same_platform {
-                            1.5
-                        } else {
-                            2.0
-                        });
-                    // Cap the hub floor at baseline's floor so Fast pace never pushes
-                    // the guided distribution above baseline, and preserve `req.walk_pace`
-                    // so Relaxed3/Relaxed5 keep their wider right-skewed walk tail.
-                    let eff_floor_min = hub_floor_min.min(base_floor_min);
+                    let eff_floor_min = effective_guided_floor_min(
+                        floor_sec,
+                        paced_walk_min,
+                        leg.transfer_is_same_platform,
+                    );
                     let guided_walk_min = (paced_walk_min.max(1.0)
                         - f64::from(sugg.estimated_savings_sec) / 60.0)
                         .max(eff_floor_min)

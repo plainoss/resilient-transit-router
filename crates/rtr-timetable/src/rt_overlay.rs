@@ -914,9 +914,20 @@ impl RtOverlay {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StopWinner {
+pub enum StopWinner {
     Base,
     Primary,
+}
+
+/// Controls how long a `Cancelled`/`Skipped` observation stays sticky against
+/// a newer non-unavailable (`Scheduled`/`Delayed`) observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelStickiness {
+    /// Same-lane history merge: any strictly newer (`>`) observation reinstates.
+    SameSource,
+    /// Cross-feed overlay merge: primary cancellations stay sticky for `sec`
+    /// seconds against higher-frequency base feeds (`gtfs.de`).
+    CrossSourceSticky(i64),
 }
 
 fn default_feed_provenance(ov: &RtOverlay) -> Option<(Option<FeedId>, Option<String>)> {
@@ -994,13 +1005,17 @@ fn expand_trip_stops(tr: &TripRt, n_stops: usize) -> Vec<StopEventRt> {
 /// feed (`gtfs.de` polled every `30s`) reports `Scheduled`/`Delayed` in between
 /// primary poll cycles (`105s` Tier-1 / `240s` Tier-2). If `base` stays strictly
 /// newer past this window, `base` reinstates the stop.
-const PRIMARY_CANCEL_STICKY_SEC: i64 = 300;
+/// `base` poll (`gtfs.de` 30s) from erasing an authoritative primary cancel.
+pub const PRIMARY_CANCEL_STICKY_SEC: i64 = 300;
 
-fn choose_stop_winner(
+/// Single source of truth for per-stop RT winner selection shared by
+/// cross-feed [`merge_rt_overlays`] and per-lane history retention.
+pub fn choose_stop_winner_with_policy(
     base_state: RealtimeState,
     base_ts: Option<EpochSec>,
     primary_state: RealtimeState,
     primary_ts: Option<EpochSec>,
+    stickiness: CancelStickiness,
 ) -> StopWinner {
     let base_has = base_state != RealtimeState::NoData;
     let primary_has = primary_state != RealtimeState::NoData;
@@ -1027,12 +1042,14 @@ fn choose_stop_winner(
             // `base` poll (`gtfs.de` 30s) silently erase an authoritative
             // primary `Cancelled`/`Skipped` (e.g. OpenBoards partial-origin
             // cancel `RB16 54ox` polled every 105s). Once `base` is newer by
-            // more than `PRIMARY_CANCEL_STICKY_SEC`, let `base` reinstate it.
+            // more than `sticky_sec`, let `base` reinstate it.
             if primary_unavail && !base_unavail {
+                let sticky_sec = match stickiness {
+                    CancelStickiness::SameSource => 0,
+                    CancelStickiness::CrossSourceSticky(s) => s.max(0),
+                };
                 return match (base_ts, primary_ts) {
-                    (Some(bt), Some(pt))
-                        if bt.get() > pt.get().saturating_add(PRIMARY_CANCEL_STICKY_SEC) =>
-                    {
+                    (Some(bt), Some(pt)) if bt.get() > pt.get().saturating_add(sticky_sec) => {
                         StopWinner::Base
                     }
                     _ => StopWinner::Primary,
@@ -1060,6 +1077,21 @@ fn choose_stop_winner(
             }
         }
     }
+}
+
+fn choose_stop_winner(
+    base_state: RealtimeState,
+    base_ts: Option<EpochSec>,
+    primary_state: RealtimeState,
+    primary_ts: Option<EpochSec>,
+) -> StopWinner {
+    choose_stop_winner_with_policy(
+        base_state,
+        base_ts,
+        primary_state,
+        primary_ts,
+        CancelStickiness::CrossSourceSticky(PRIMARY_CANCEL_STICKY_SEC),
+    )
 }
 
 fn derive_trip_state(
