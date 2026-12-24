@@ -271,11 +271,28 @@ pub fn train_category_family(raw: &str) -> &'static str {
     match cat.as_str() {
         "ICE" | "ECE" | "TGV" | "EST" | "ES" | "RJ" | "RJX" => "HS",
         "IC" | "EC" | "EN" | "NJ" | "FLX" | "THA" | "WB" => "IC",
-        "RE" | "RB" | "IRE" | "REX" | "MEX" | "RRX" | "VIA" | "HLB" | "ERX" | "ME" | "MRB"
-        | "ALX" | "BRB" | "NEB" | "ODE" | "SWE" | "BOB" | "WFB" | "NWB" | "ENB" => "REG",
+        "RE" | "RB" | "REG" | "IRE" | "REX" | "MEX" | "RRX" | "VIA" | "HLB" | "ERX" | "ERB"
+        | "ME" | "MRB" | "ALX" | "BRB" | "NEB" | "ODE" | "ODEG" | "SWE" | "BOB" | "WFB" | "NWB"
+        | "ENB" | "NX" | "NXR" | "TR" | "TRI" | "AG" | "VBG" | "CAN" | "GAB" => "REG",
         "S" => "S",
         _ => "OTHER",
     }
+}
+
+/// Infers a known normalized train category from a line label prefix
+/// (e.g. `"RE 1 (RRX)"` -> `Some("RE")`, `"RB48"` -> `Some("RB")`,
+/// `"MEX 14"` -> `Some("MEX")`, `"123"` -> `None`).
+pub fn infer_category_from_line_name(raw_line: &str) -> Option<String> {
+    let alpha: String = raw_line
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if alpha.is_empty() {
+        return None;
+    }
+    let cat = normalize_train_category(&alpha);
+    (train_category_family(&cat) != "OTHER").then_some(cat)
 }
 
 /// Extracts the normalized numeric train number (stripping leading zeros).
@@ -312,13 +329,30 @@ pub fn normalize_train_number(raw: &str) -> Option<String> {
     }
 }
 
-/// Normalizes a line token by stripping spaces/punctuation and uppercasing
+/// Normalizes a line token by stripping parenthetical brand suffixes (e.g.
+/// `"RE 1 (RRX)"` -> `"RE1"`), spaces/punctuation, and uppercasing
 /// (e.g. `"RE 55"` -> `"RE55"`, `"ice 12"` -> `"ICE12"`).
 pub fn normalize_line_name(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
+    let mut out = String::with_capacity(raw.len());
+    let mut paren_depth = 0u32;
+    for c in raw.chars() {
+        match c {
+            '(' => paren_depth = paren_depth.saturating_add(1),
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            _ if paren_depth == 0 && c.is_ascii_alphanumeric() => {
+                out.push(c.to_ascii_uppercase());
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        raw.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect()
+    } else {
+        out
+    }
 }
 
 /// Entry from `data/openboards_hubs.json` (joined strictly on `stations.csv:db_id`).
@@ -975,6 +1009,12 @@ impl TripMatcher {
             .line_name
             .map(normalize_line_name)
             .filter(|s| !s.is_empty());
+        // Companion key when OpenBoards splits category and numeric line
+        // (e.g. category="RE", line_name="7" -> "RE7", or "14a" -> "RE14A").
+        let norm_cat_line = norm_line.as_deref().and_then(|nl| {
+            (!norm_cat.is_empty() && nl.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                .then(|| format!("{norm_cat}{nl}"))
+        });
 
         let map = match key.event_kind {
             TripEventKind::Departure => &self.by_cluster_dep_min,
@@ -1021,7 +1061,10 @@ impl TripMatcher {
                 let fam_match = norm_fam != "OTHER" && norm_fam == tr_fam;
                 let line_match = norm_line
                     .as_deref()
-                    .is_some_and(|nl| nl == tr_line || nl == tr_short);
+                    .is_some_and(|nl| nl == tr_line || nl == tr_short)
+                    || norm_cat_line
+                        .as_deref()
+                        .is_some_and(|cl| cl == tr_line || cl == tr_short);
                 let date_match = key.service_date.is_none_or(|d| tr.service_date == d);
 
                 let tier = if num_match && exact_cat && date_match {
@@ -1769,5 +1812,232 @@ mod tests {
             cw.load_stations_csv_db_id(Path::new("data/raw/mobilithek/foo.parquet"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn non_db_regional_operator_codes_and_parenthetical_lines_match_safely() {
+        use rtr_core::{ClusterEpoch, LevelTag, OpenLicense, RouteId, TzId};
+        use rtr_timetable::{RawLine, RawStop, RawTrip, StopTime, TimetableBuilder};
+
+        let mut b =
+            TimetableBuilder::new(ClusterEpoch(1), rtr_timetable::TransferPolicy::default());
+        let rv = b
+            .add_feed(
+                FeedId::new("rv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "sha_rv".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let k_hbf = b
+            .add_stop(RawStop {
+                feed: rv,
+                id: StopId::new("K_HBF").unwrap(),
+                name: "Köln Hbf".into(),
+                lat: 50.943029,
+                lon: 6.958729,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let k_deutz = b
+            .add_stop(RawStop {
+                feed: rv,
+                id: StopId::new("K_DZ").unwrap(),
+                name: "Köln Messe/Deutz".into(),
+                lat: 50.9408,
+                lon: 6.9746,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let base = 1_798_102_000i64;
+        let add_trip = |b: &mut TimetableBuilder, id: &str, cls: &str, ln: &str, offset: i64| {
+            let l = b
+                .add_line(RawLine {
+                    feed: rv,
+                    id: RouteId::new(format!("L_{id}")).unwrap(),
+                    agency: None,
+                    operator_uid: None,
+                    agency_name: None,
+                    short_name: ln.into(),
+                    long_name: String::new(),
+                    route_type: 109,
+                    service_class: cls.into(),
+                    is_long_distance: false,
+                })
+                .unwrap();
+            b.add_trip(RawTrip {
+                feed: rv,
+                line_key: l,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: id.into(),
+                headsign: "Dest".into(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        k_hbf,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(base + offset),
+                            dep: SchedEpoch::from_utc(base + offset),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: false,
+                        },
+                    ),
+                    (
+                        k_deutz,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(base + offset + 240),
+                            dep: SchedEpoch::from_utc(base + offset + 240),
+                            seq: 2,
+                            pickup: false,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            })
+        };
+        add_trip(&mut b, "3xd6", "RE", "RE1", 0);
+        add_trip(&mut b, "g9x0", "RE", "RE7", 600);
+        add_trip(&mut b, "p7yl", "RB", "RB26", 1200);
+        add_trip(&mut b, "mx14", "MEX", "MEX14", 1800);
+        add_trip(&mut b, "r14a", "RE", "RE14a", 2400);
+        add_trip(&mut b, "fylh", "RE", "RE5", 3000);
+        let tt = b.build().unwrap();
+        let t_re1 = tt.trip_idx(&TripId::new("3xd6").unwrap(), d).unwrap();
+        let t_re7 = tt.trip_idx(&TripId::new("g9x0").unwrap(), d).unwrap();
+        let t_rb26 = tt.trip_idx(&TripId::new("p7yl").unwrap(), d).unwrap();
+        let t_mex14 = tt.trip_idx(&TripId::new("mx14").unwrap(), d).unwrap();
+        let t_re14a = tt.trip_idx(&TripId::new("r14a").unwrap(), d).unwrap();
+        let cluster = tt.cluster_of(rtr_timetable::StopIdx(k_hbf)).unwrap();
+        let matcher = TripMatcher::build(&tt);
+
+        assert_eq!(normalize_line_name("RE 1 (RRX)"), "RE1");
+        assert_eq!(
+            infer_category_from_line_name("RE 1 (RRX)"),
+            Some("RE".to_string())
+        );
+        assert_eq!(infer_category_from_line_name("123"), None);
+        assert_eq!(train_category_family("NX"), "REG");
+        assert_eq!(train_category_family("TR"), "REG");
+        assert_eq!(train_category_family("TRI"), "REG");
+        assert_eq!(train_category_family("REG"), "REG");
+
+        // 1. NX "RE 1 (RRX)" matches rv_free "RE1" (different train number).
+        let m1 = matcher
+            .match_trip(
+                &tt,
+                &TripMatchKey {
+                    service_date: Some(d),
+                    category: "NX",
+                    train_number: Some("99999"),
+                    line_name: Some("RE 1 (RRX)"),
+                    cluster,
+                    sched_epoch_sec: base,
+                    event_kind: TripEventKind::Departure,
+                    tolerance_sec: 120,
+                },
+            )
+            .unwrap();
+        assert_eq!(m1.trip_idx, t_re1);
+
+        // 2. category="RE" + bare numeric line_name="7" matches "RE7".
+        let m7 = matcher
+            .match_trip(
+                &tt,
+                &TripMatchKey {
+                    service_date: Some(d),
+                    category: "RE",
+                    train_number: Some("88888"),
+                    line_name: Some("7"),
+                    cluster,
+                    sched_epoch_sec: base + 600,
+                    event_kind: TripEventKind::Departure,
+                    tolerance_sec: 120,
+                },
+            )
+            .unwrap();
+        assert_eq!(m7.trip_idx, t_re7);
+
+        // 3. TR "RB26" matches rv_free "RB26".
+        let m26 = matcher
+            .match_trip(
+                &tt,
+                &TripMatchKey {
+                    service_date: Some(d),
+                    category: "TR",
+                    train_number: None,
+                    line_name: Some("RB26"),
+                    cluster,
+                    sched_epoch_sec: base + 1200,
+                    event_kind: TripEventKind::Departure,
+                    tolerance_sec: 120,
+                },
+            )
+            .unwrap();
+        assert_eq!(m26.trip_idx, t_rb26);
+
+        // 4. MEX14 and RE14a at Stuttgart.
+        let m_mex14 = matcher
+            .match_trip(
+                &tt,
+                &TripMatchKey {
+                    service_date: Some(d),
+                    category: "MEX",
+                    train_number: None,
+                    line_name: Some("14"),
+                    cluster,
+                    sched_epoch_sec: base + 1800,
+                    event_kind: TripEventKind::Departure,
+                    tolerance_sec: 120,
+                },
+            )
+            .unwrap();
+        assert_eq!(m_mex14.trip_idx, t_mex14);
+        let m_re14a = matcher
+            .match_trip(
+                &tt,
+                &TripMatchKey {
+                    service_date: Some(d),
+                    category: "RE",
+                    train_number: None,
+                    line_name: Some("RE 14a (SWEG)"),
+                    cluster,
+                    sched_epoch_sec: base + 2400,
+                    event_kind: TripEventKind::Departure,
+                    tolerance_sec: 120,
+                },
+            )
+            .unwrap();
+        assert_eq!(m_re14a.trip_idx, t_re14a);
+
+        // 5. Negative guard: "RE1" must NOT match "RE5".
+        let no_match = matcher.match_trip(
+            &tt,
+            &TripMatchKey {
+                service_date: Some(d),
+                category: "NX",
+                train_number: None,
+                line_name: Some("RE1"),
+                cluster,
+                sched_epoch_sec: base + 3000,
+                event_kind: TripEventKind::Departure,
+                tolerance_sec: 120,
+            },
+        );
+        assert!(no_match.is_none());
     }
 }
