@@ -620,6 +620,28 @@ impl StationCrosswalk {
             .get(&norm)
             .map(|s| (s.lat, s.lon, s.name.as_str()))
     }
+
+    /// Iterates every known station `(eva, lat, lon, name, ifopt_prefix)` across
+    /// both curated hub entries and `stations.csv` (`db_id`) rows in deterministic order.
+    pub fn iter_all_stations(&self) -> Vec<(&str, f64, f64, &str, Option<&str>)> {
+        let mut by_eva: BTreeMap<&str, (f64, f64, &str, Option<&str>)> = BTreeMap::new();
+        for (eva, s) in &self.extra_by_eva {
+            by_eva.insert(
+                eva.as_str(),
+                (s.lat, s.lon, s.name.as_str(), s.ifopt_prefix.as_deref()),
+            );
+        }
+        for (eva, h) in &self.hubs_by_eva {
+            by_eva.insert(
+                eva.as_str(),
+                (h.lat, h.lon, h.name.as_str(), h.ifopt_prefix.as_deref()),
+            );
+        }
+        by_eva
+            .into_iter()
+            .map(|(eva, (lat, lon, name, ifopt))| (eva, lat, lon, name, ifopt))
+            .collect()
+    }
 }
 
 /// Minimal RFC-4180 single-line CSV splitter (supports double-quoted fields and
@@ -1382,6 +1404,133 @@ impl TripMatcher {
         if tied { None } else { best_trip }
     }
 
+    /// Category-agnostic stop-sequence fingerprint matcher.
+    ///
+    /// Matches RT journeys primarily by ordered monotonic
+    /// `(cluster_idx, event_kind, sched_time)` calls within `±tolerance_sec`,
+    /// demoting service category / operator codes to tie-breakers (eliminating
+    /// hardcoded `"FV"` retries and operator allowlists).
+    ///
+    /// Requires `>= 3` monotonic matched calls when category does not match the
+    /// trip's family (or `>= 2` when category/family matches). Drops exact ties
+    /// on `(chain_len, cat_tier, total_diff_sec)` to `None` (never guesses).
+    pub fn match_by_stop_fingerprint(
+        &self,
+        tt: &Timetable,
+        calls: &[(ClusterIdx, TripEventKind, EpochSec)],
+        preferred_category: &str,
+        tolerance_sec: i64,
+    ) -> Option<TripIdx> {
+        if calls.len() < 2 || tolerance_sec < 0 {
+            return None;
+        }
+        let norm_cat = normalize_train_category(preferred_category);
+        let norm_fam = train_category_family(&norm_cat);
+        let min_span = (tolerance_sec.saturating_add(59) / 60).saturating_add(1);
+
+        let mut by_trip: HashMap<TripIdx, Vec<(usize, u32, i64)>> = HashMap::new();
+        for (call_idx, &(cluster, kind, aimed_ts)) in calls.iter().enumerate() {
+            let center_min = aimed_ts.get().div_euclid(60);
+            let map = match kind {
+                TripEventKind::Departure => &self.by_cluster_dep_min,
+                TripEventKind::Arrival => &self.by_cluster_arr_min,
+            };
+            for dm in -min_span..=min_span {
+                let Some(bucket) = map.get(&(cluster, center_min + dm)) else {
+                    continue;
+                };
+                for &(tidx, pos_u32) in bucket {
+                    let Some(st) = tt.stop_time(tidx, pos_u32 as usize) else {
+                        continue;
+                    };
+                    let sched_sec = match kind {
+                        TripEventKind::Departure => st.dep.get(),
+                        TripEventKind::Arrival => st.arr.get(),
+                    };
+                    let Ok(diff_i64) = i64::try_from(sched_sec.abs_diff(aimed_ts.get())) else {
+                        continue;
+                    };
+                    if diff_i64 > tolerance_sec {
+                        continue;
+                    }
+                    let entries = by_trip.entry(tidx).or_default();
+                    if let Some(existing) = entries.iter_mut().find(|(ci, _, _)| *ci == call_idx) {
+                        if diff_i64 < existing.2 {
+                            existing.1 = pos_u32;
+                            existing.2 = diff_i64;
+                        }
+                    } else {
+                        entries.push((call_idx, pos_u32, diff_i64));
+                    }
+                }
+            }
+        }
+
+        // Rank: (chain_len DESC, cat_tier ASC [0=exact, 1=family, 2=other], total_diff_sec ASC).
+        let mut best_rank: Option<(usize, std::cmp::Reverse<u8>, std::cmp::Reverse<i64>)> = None;
+        let mut best_trip: Option<TripIdx> = None;
+        let mut tied = false;
+
+        for (tidx, hits) in by_trip {
+            if hits.len() < 2 {
+                continue;
+            }
+            let chain_len = longest_nondecreasing_pos_chain(&hits);
+            if chain_len < 2 {
+                continue;
+            }
+            let tr_cls = tt
+                .trip(tidx)
+                .and_then(|tr| tt.line(tr.line))
+                .map(|l| l.service_class.as_str())
+                .unwrap_or("");
+            let tr_cat = normalize_train_category(tr_cls);
+            let cat_tier: u8 = if !norm_cat.is_empty() && norm_cat == tr_cat {
+                0
+            } else if !norm_cat.is_empty()
+                && categories_compatible(&norm_cat, norm_fam, tr_cls)
+            {
+                1
+            } else {
+                2
+            };
+            // Cross-category fallback requires >= 3 monotonic calls unless the
+            // timetable uses the generic opaque `"FV"` LD bucket for a HS/IC query.
+            let is_opaque_fv_ld = tr_cat == "FV" && matches!(norm_fam, "HS" | "IC");
+            if cat_tier == 2 && !is_opaque_fv_ld && chain_len < 3 {
+                continue;
+            }
+            let total_diff_sec: i64 = hits
+                .iter()
+                .fold(0i64, |acc, &(_, _, d)| acc.saturating_add(d));
+            let rank = (
+                chain_len,
+                std::cmp::Reverse(cat_tier),
+                std::cmp::Reverse(total_diff_sec),
+            );
+            match best_rank {
+                None => {
+                    best_rank = Some(rank);
+                    best_trip = Some(tidx);
+                    tied = false;
+                }
+                Some(cur) => match rank.cmp(&cur) {
+                    std::cmp::Ordering::Greater => {
+                        best_rank = Some(rank);
+                        best_trip = Some(tidx);
+                        tied = false;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        tied = true;
+                    }
+                    std::cmp::Ordering::Less => {}
+                },
+            }
+        }
+
+        if tied { None } else { best_trip }
+    }
+
     /// Fallback single-stop matcher for board APIs (such as DB OpenBoards on
     /// opaque `gtfs.de` `fv_free.zip`) when `match_trip` misses because the
     /// timetable lacks `trip_short_name`.
@@ -1618,6 +1767,79 @@ fn longest_nondecreasing_pos_chain(hits: &[(usize, u32, i64)]) -> usize {
         best = best.max(cur);
     }
     best
+}
+
+/// One deterministic row in the offline `eva <-> ifopt <-> gtfs_parent`
+/// canonical station crosswalk table.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CanonicalStationRow {
+    pub eva: Option<String>,
+    pub ifopt: Option<String>,
+    pub gtfs_parent: String,
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub method: String,
+}
+
+/// Offline deterministic builder producing canonical `eva <-> ifopt <-> gtfs_parent`
+/// rows for every cluster in `tt`, joining strictly by IFOPT, EVA, or tight
+/// `(lat, lon) + normalized name` (never `uic`).
+pub fn build_canonical_station_crosswalk(
+    tt: &Timetable,
+    cw: &StationCrosswalk,
+    max_geo_match_m: f64,
+) -> Vec<CanonicalStationRow> {
+    let resolver = TieredStopResolver::build_with_radius(tt, max_geo_match_m);
+    let mut best_by_cluster: BTreeMap<ClusterIdx, (u8, f64, String, String)> = BTreeMap::new();
+
+    for (eva, lat, lon, name, ifopt_opt) in cw.iter_all_stations() {
+        let outcome = resolver.resolve(Some(eva), ifopt_opt, Some(name), Some((lat, lon)), cw);
+        let StopResolveOutcome::Resolved { cluster, tier, .. } = outcome else {
+            continue;
+        };
+        let (tier_rank, method) = match tier {
+            StopResolveTier::ExactIfopt => (0u8, "ifopt_exact"),
+            StopResolveTier::ExactEva => (1u8, "eva_exact"),
+            StopResolveTier::PrefixIfopt => (2u8, "ifopt_prefix"),
+            StopResolveTier::GeoName => (3u8, "geo_name"),
+        };
+        let dist = tt
+            .cluster(cluster)
+            .map_or(f64::MAX, |c| haversine_m(c.lat, c.lon, lat, lon));
+        let replace = match best_by_cluster.get(&cluster) {
+            None => true,
+            Some(&(prev_rank, prev_d, _, _)) => (tier_rank, dist) < (prev_rank, prev_d),
+        };
+        if replace {
+            best_by_cluster.insert(cluster, (tier_rank, dist, eva.to_string(), method.to_string()));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(tt.clusters().len());
+    for (ci, cl) in tt.clusters().iter().enumerate() {
+        let cidx = ClusterIdx(ci as u32);
+        let ifopt = cl.members.iter().find_map(|&sidx| {
+            tt.stop(sidx)
+                .and_then(|s| s.global_ref.as_deref())
+                .and_then(ifopt_station_prefix)
+        });
+        let (eva, method) = match best_by_cluster.get(&cidx) {
+            Some((_, _, e, m)) => (Some(e.clone()), m.clone()),
+            None => (None, "unmatched".to_string()),
+        };
+        rows.push(CanonicalStationRow {
+            eva,
+            ifopt,
+            gtfs_parent: cl.id.to_string(),
+            name: cl.name.clone(),
+            lat: cl.lat,
+            lon: cl.lon,
+            method,
+        });
+    }
+    rows.sort_by(|a, b| a.gtfs_parent.cmp(&b.gtfs_parent));
+    rows
 }
 
 #[cfg(test)]
@@ -3195,5 +3417,153 @@ mod tests {
             Some("WB 965".to_string())
         );
         assert_eq!(format_fv_train_number_override("RE", "17631", "RE"), None);
+    }
+
+    #[test]
+    fn stop_sequence_fingerprint_matches_opaque_fv_without_hardcoded_retry() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S1").unwrap(),
+                name: "München Hbf".into(),
+                lat: 48.1402,
+                lon: 11.5583,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("11".into()),
+                global_ref: Some("de:09162:100".into()),
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S2").unwrap(),
+                name: "Augsburg Hbf".into(),
+                lat: 48.3654,
+                lon: 10.8856,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("4".into()),
+                global_ref: Some("de:09761:100".into()),
+            })
+            .unwrap();
+        let s3 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S3").unwrap(),
+                name: "Stuttgart Hbf".into(),
+                lat: 48.7840,
+                lon: 9.1816,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("8".into()),
+                global_ref: Some("de:08111:6115".into()),
+            })
+            .unwrap();
+        // Opaque "FV" line (otherwise rejected by `categories_compatible` for "WB").
+        let agency = rtr_core::AgencyId::new("WB").unwrap();
+        let line_fv = b
+            .add_line(RawLine {
+                feed,
+                id: rtr_core::RouteId::new("fv_90").unwrap(),
+                agency: Some(agency.clone()),
+                agency_name: Some("Westbahn".into()),
+                operator_uid: Some(
+                    rtr_core::OperatorUid::from_parts(&FeedId::new("fv_free").unwrap(), &agency)
+                        .unwrap(),
+                ),
+                short_name: "90".into(),
+                long_name: "Westbahn".into(),
+                route_type: 101,
+                service_class: "FV".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let base = d.and_hms_opt(10, 0, 0).unwrap().and_utc().timestamp();
+        let mk_st = |arr: i64, dep: i64, seq: u32| rtr_timetable::StopTime {
+            arr: rtr_core::SchedEpoch::from_utc(arr),
+            dep: rtr_core::SchedEpoch::from_utc(dep),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        b.add_trip(RawTrip {
+            feed,
+            id: TripId::new("wb_opaque").unwrap(),
+            line_key: line_fv,
+            service_date: d,
+            short_name: String::new(),
+            headsign: "Stuttgart".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (s1, mk_st(base, base, 1)),
+                (s2, mk_st(base + 1800, base + 1920, 2)),
+                (s3, mk_st(base + 7200, base + 7200, 3)),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let matcher = TripMatcher::build(&tt);
+        let c1 = tt.cluster_of(rtr_timetable::StopIdx(s1)).unwrap();
+        let c2 = tt.cluster_of(rtr_timetable::StopIdx(s2)).unwrap();
+        let c3 = tt.cluster_of(rtr_timetable::StopIdx(s3)).unwrap();
+        let expected = tt.trip_idx(&TripId::new("wb_opaque").unwrap(), d);
+        // 3-stop fingerprint matches opaque "FV" even when preferred category is "ICE" or "WB".
+        assert_eq!(
+            matcher.match_by_stop_fingerprint(
+                &tt,
+                &[
+                    (c1, TripEventKind::Departure, EpochSec::new(base + 15)),
+                    (c2, TripEventKind::Departure, EpochSec::new(base + 1910)),
+                    (c3, TripEventKind::Arrival, EpochSec::new(base + 7210)),
+                ],
+                "WB",
+                60,
+            ),
+            expected
+        );
+        // 2-stop cross-category urban-vs-FV call stays strictly rejected to prevent false positives.
+        assert_eq!(
+            matcher.match_by_stop_fingerprint(
+                &tt,
+                &[
+                    (c1, TripEventKind::Departure, EpochSec::new(base)),
+                    (c2, TripEventKind::Arrival, EpochSec::new(base + 1800)),
+                ],
+                "S",
+                60,
+            ),
+            None
+        );
+
+        // Offline canonical station crosswalk builder emits deterministic sorted entries.
+        let mut cw = StationCrosswalk::empty();
+        cw.parse_stations_csv_db_id(
+            "id;name;db_id;latitude;longitude\n1;München Hbf;8000261;48.1402;11.5583\n",
+        )
+        .unwrap();
+        let rows = build_canonical_station_crosswalk(&tt, &cw, 500.0);
+        assert_eq!(rows.len(), 3);
+        let muc = rows.iter().find(|r| r.name == "München Hbf").unwrap();
+        assert_eq!(muc.eva.as_deref(), Some("8000261"));
+        assert_eq!(muc.ifopt.as_deref(), Some("de:09162:100"));
+        assert!(muc.gtfs_parent.contains("S1"));
     }
 }

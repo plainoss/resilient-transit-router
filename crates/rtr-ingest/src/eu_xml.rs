@@ -48,7 +48,6 @@ use crate::crosswalk::{
     DEFAULT_TRIP_MATCH_TOLERANCE_SEC, StationCrosswalk, StopResolveOutcome, TieredStopResolver,
     TripEventKind, TripMatchKey, TripMatcher, clean_platform_label, normalize_ifopt_ref,
     normalize_platform_base, normalize_train_category, normalize_train_number,
-    train_category_family,
 };
 use crate::error::IngestError;
 use crate::health::HealthCounters;
@@ -390,16 +389,10 @@ pub fn decode_siri_et_into_overlay(
                     })
                     .collect();
             if sig_calls.len() >= 2 {
-                matched_trip = matcher.match_by_stops(tt, &sig_calls, &norm_cat, 60);
-                if matched_trip.is_none() && matches!(train_category_family(&norm_cat), "HS" | "IC")
-                {
-                    // `gtfs.de` `fv_free.zip` classifies generic-named LD routes
-                    // (`82`, `83`, `84`, `90`, `WS`, `LEO`, `TGD`, `BTE`) as `"FV"`,
-                    // which sits in family `"OTHER"` and is otherwise rejected by
-                    // `categories_compatible`. Retry strictly against `"FV"` with
-                    // the same >=2-stop ±60s tie-rejecting matcher.
-                    matched_trip = matcher.match_by_stops(tt, &sig_calls, "FV", 60);
-                }
+                // Stop-sequence fingerprint primary matcher: prefers exact/family category
+                // as a tie-breaker and matches opaque `"FV"` routes with >= 3 monotonic calls
+                // without a hardcoded `"FV"` retry.
+                matched_trip = matcher.match_by_stop_fingerprint(tt, &sig_calls, &norm_cat, 60);
             }
         }
 
