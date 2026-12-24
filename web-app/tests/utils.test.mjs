@@ -702,6 +702,26 @@ test('liveBadgeState shows Scheduled / Forecast only on future dates instead of 
   });
   assert.equal(liveOk.kind, 'live');
   assert.equal(liveOk.fullLabel, '34 delayed');
+
+  // Stale today live overlay must never masquerade as live delays on a future-date view.
+  const crossDayStale = liveBadgeState({
+    live: {
+      ...futureNone,
+      date_str: '2026-12-23',
+      matched_trips: 11800,
+      delayed_trips: 1671,
+      feed_timestamp: Math.floor(nowMs / 1000) - 10,
+      last_refresh_source: 'live:openboards+siri+gtfs-rt',
+    },
+    routeDate: '2026-12-25',
+    searchDate: '2026-12-25',
+    hasForecast: false,
+    sims: 0,
+    nowMs,
+    todayISO: '2026-12-23',
+  });
+  assert.equal(crossDayStale.kind, 'scheduled');
+  assert.equal(crossDayStale.fullLabel, 'Scheduled');
 });
 
 test('transferRiskAssessment labels canceled onward train cleanly instead of likely miss', () => {

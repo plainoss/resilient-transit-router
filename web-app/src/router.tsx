@@ -69,11 +69,14 @@ function RootLayout() {
 
   const sims = Math.max(live?.simulated_trip_ids?.length || 0, Object.keys(simOverrides).length);
   const ageTxt = formatFeedAge(live?.feed_timestamp, nowMs);
-  const hasForecast = Boolean(
-    routeData?.itineraries?.some(
-      (it) => it.metrics?.has_forecast === true || it.forecast_status === 'full'
-    )
-  );
+  const routeMatchesView = !activeSearch?.date || !routeData?.date || routeData.date === activeSearch.date;
+  const hasForecast =
+    routeMatchesView &&
+    Boolean(
+      routeData?.itineraries?.some(
+        (it) => it.metrics?.has_forecast === true || it.forecast_status === 'full'
+      )
+    );
   const sourceLabel =
     live?.last_refresh_source && live.last_refresh_source !== 'none'
       ? formatFeedSource(live.last_refresh_source)
@@ -112,7 +115,11 @@ function RootLayout() {
       pillClass = 'live-reconnecting';
       pillFullLabel = 'Reconnecting…';
       pillShortLabel = 'Retry…';
-    } else if (isRevalidating || refreshFeedback.kind === 'checking') {
+    } else if (
+      (isRevalidating || refreshFeedback.kind === 'checking') &&
+      liveBadge.kind !== 'scheduled' &&
+      liveBadge.kind !== 'forecast_only'
+    ) {
       pillClass = 'live-updating';
       pillFullLabel = 'Updating…';
       pillShortLabel = 'Sync…';

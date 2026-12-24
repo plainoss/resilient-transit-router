@@ -550,7 +550,10 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         if (h) {
           setHealth(h);
           if (!routeDataRef.current) {
-            setLive(h.live ?? null);
+            const viewDate = activeSearchRef.current?.date;
+            if (!viewDate || !h.live?.date_str || viewDate === h.live.date_str) {
+              setLive(h.live ?? null);
+            }
           }
         }
       })
@@ -1083,9 +1086,14 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     }
   }, [executeFetch]);
 
-  // Keep `live` aggregate badge synced with SSE worldMeta updates cleanly without churning routeData.
+  // Keep `live` aggregate badge synced with SSE worldMeta updates cleanly without churning routeData,
+  // but never overwrite a non-today (scheduled/future/past) view with today's live feed counts.
   useEffect(() => {
     if (!worldMeta) return;
+    const viewDate = activeSearchRef.current?.date || routeDataRef.current?.date;
+    if (viewDate && worldMeta.berlin_date && viewDate !== worldMeta.berlin_date) {
+      return;
+    }
     setLive((prev) => {
       const nextMatched = worldMeta.matched_trips;
       const nextDelayed = worldMeta.delayed_trips;

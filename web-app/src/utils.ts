@@ -494,20 +494,24 @@ export function liveBadgeState(input: {
   sourceLabel?: string;
 }): LiveBadgeState {
   const { live, routeDate, searchDate, hasForecast, sims, nowMs, todayISO, ageTxt = '', sourceLabel = '' } = input;
-  const matched = live?.matched_trips || 0;
-  const delayed = live?.delayed_trips || 0;
+  const viewDate = searchDate || routeDate;
+  const targetDate = viewDate || live?.date_str || todayISO;
+  const liveMatchesView = !viewDate || !live?.date_str || live.date_str === viewDate;
+  const matched = liveMatchesView ? live?.matched_trips || 0 : 0;
+  const delayed = liveMatchesView ? live?.delayed_trips || 0 : 0;
+  const effAgeTxt = liveMatchesView ? ageTxt : '';
+  const effSourceLabel = liveMatchesView ? sourceLabel : '';
   const stale = matched > 0 && sims === 0 && isFeedStale(live?.feed_timestamp, nowMs, 120);
-  const targetDate = live?.date_str || routeDate || searchDate || todayISO;
   const isNonTodayDate = Boolean(targetDate && targetDate !== todayISO);
   const isPastDate = Boolean(targetDate && targetDate < todayISO);
-  const isNoneSource = !live?.last_refresh_source || live.last_refresh_source === 'none';
+  const isNoneSource = !liveMatchesView || !live?.last_refresh_source || live.last_refresh_source === 'none';
 
   if (sims > 0) {
     return {
       kind: 'sim',
       fullLabel: `Sim (${sims})`,
       shortLabel: `Sim ${sims}`,
-      popoverSummary: `${matched.toLocaleString()} trips · ${delayed.toLocaleString()} delayed${ageTxt ? ` · ${ageTxt}` : ''}${sourceLabel ? ` · ${sourceLabel}` : ''}`,
+      popoverSummary: `${matched.toLocaleString()} trips · ${delayed.toLocaleString()} delayed${effAgeTxt ? ` · ${effAgeTxt}` : ''}${effSourceLabel ? ` · ${effSourceLabel}` : ''}`,
       isStale: false,
     };
   }
