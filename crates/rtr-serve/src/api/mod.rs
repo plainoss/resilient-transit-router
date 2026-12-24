@@ -3603,6 +3603,7 @@ fn reconcile_metrics_with_fallbacks(
     }
     let mut fb_atoms: Vec<(f64, f64)> = Vec::new();
     let mut fb_sum = 0.0f64;
+    let mut fb_zugb20_mass = 0.0f64;
     let mut fb_fgr60_mass = 0.0f64;
     let mut fb_miss_dl_mass = 0.0f64;
     let mut apply_fb = |fb: &mut FallbackOptionApiView, cond_opt: Option<&FallbackArrDist>| {
@@ -3626,11 +3627,15 @@ fn reconcile_metrics_with_fallbacks(
         if let Some(dist) = dist_opt
             && !dist.arr_atoms.is_empty()
         {
+            let mut atom_zugb20 = 0.0f64;
             let mut atom_fgr60 = 0.0f64;
             let mut atom_miss_dl = 0.0f64;
             for &(arr_min, w) in &dist.arr_atoms {
                 let dur = (arr_min - dep_min_local_f64).max(0.0);
                 fb_atoms.push((dur, jp * w));
+                if arr_min - plan_sched_arr_min >= 20.0 - 1e-6 {
+                    atom_zugb20 += w;
+                }
                 if arr_min - plan_sched_arr_min >= 60.0 - 1e-6 {
                     atom_fgr60 += w;
                 }
@@ -3645,6 +3650,7 @@ fn reconcile_metrics_with_fallbacks(
             } else {
                 0.0
             };
+            fb_zugb20_mass += jp * atom_zugb20.max(alt_fgr60).clamp(0.0, 1.0);
             fb_fgr60_mass += jp * atom_fgr60.max(alt_fgr60).clamp(0.0, 1.0);
             if deadline_min.is_some() {
                 let alt_miss_dl = dist
@@ -3655,6 +3661,9 @@ fn reconcile_metrics_with_fallbacks(
         } else {
             let dur = (fb.expected_final_arr_min - dep_min_local_f64).max(0.0);
             fb_atoms.push((dur, jp));
+            if fb.expected_final_arr_min - plan_sched_arr_min >= 20.0 - 1e-6 {
+                fb_zugb20_mass += jp;
+            }
             if fb.expected_final_arr_min - plan_sched_arr_min >= 60.0 - 1e-6 {
                 fb_fgr60_mass += jp;
             }
@@ -3676,9 +3685,14 @@ fn reconcile_metrics_with_fallbacks(
     if fb_sum <= 1e-6 {
         return;
     }
-    // Always enforce EU >=60m lower bound and deadline upper bound when real fallbacks exist.
+    // Always enforce EU >=60m and Zugbindung >=20m lower bounds (with >=20m >= >=60m)
+    // and deadline upper bound when real fallbacks exist.
     if let Some(fgr) = metrics.prob_fahrgastrechte_60m.as_mut() {
         *fgr = (*fgr).max(fb_fgr60_mass).clamp(0.0, 1.0);
+    }
+    if let Some(zugb) = metrics.prob_zugbindung_lifted_20m.as_mut() {
+        let fgr_lb = metrics.prob_fahrgastrechte_60m.unwrap_or(0.0);
+        *zugb = (*zugb).max(fb_zugb20_mass).max(fgr_lb).clamp(0.0, 1.0);
     }
     if deadline_min.is_some()
         && let Some(p_dl) = metrics.prob_arrive_by_deadline.as_mut()
@@ -11704,6 +11718,12 @@ mod tests {
         assert!(
             m.prob_fahrgastrechte_60m.unwrap() >= 0.20,
             "EU >=60m floor must reflect synth fallback mass, got {:?}",
+            m.prob_fahrgastrechte_60m
+        );
+        assert!(
+            m.prob_zugbindung_lifted_20m.unwrap() >= m.prob_fahrgastrechte_60m.unwrap(),
+            "Zugbindung >=20m must stay >= EU >=60m after fallback blending, got {:?} vs {:?}",
+            m.prob_zugbindung_lifted_20m,
             m.prob_fahrgastrechte_60m
         );
         assert!(
