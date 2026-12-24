@@ -552,11 +552,13 @@ mod display_names;
 mod truncation;
 
 use display_names::{
-    canonical_route_short_key, clean_platform_label, effective_train_label,
-    resolve_display_stop_name,
+    canonical_route_short_key, clean_platform_label, dedup_exact_doubled_prefix,
+    effective_train_label, resolve_display_stop_name,
 };
 #[cfg(test)]
-use display_names::{format_train_label, resolve_route_short, strip_baked_track_suffix};
+use display_names::{
+    dedup_doubled_prefix, format_train_label, resolve_route_short, strip_baked_track_suffix,
+};
 use truncation::truncate_keeping_primary_canceled;
 
 /// Returns `true` when transferring `prev -> next` is only feasible because `next`
@@ -2152,7 +2154,7 @@ fn candidate_to_fallback_itinerary<F: ForecastSource>(
         }
         legs.push(rtr_routing::LegSummary {
             trip_idx: l.trip_idx,
-            line_name: l.line_name.clone(),
+            line_name: dedup_exact_doubled_prefix(&l.line_name),
             service_class: l.service_class.clone(),
             is_long_distance: l.is_long_distance,
             from_stop: l.board_stop.to_string(),
@@ -2474,11 +2476,7 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView + Sync, F: Fore
                 }
             }
             let deduped = dedup_fallback_cands(existing_cands);
-            let prune_keys: Vec<(i64, i64, bool)> = deduped
-                .iter()
-                .map(|c| (c.eff_dep.div_euclid(60), c.eff_arr.div_euclid(60), c.viable))
-                .collect();
-            let keep_idxs = prune_dominated_fallback_indices(&prune_keys);
+            let keep_idxs = prune_fallback_cand_indices(&deduped);
             let pruned_deps: Vec<i64> = keep_idxs
                 .into_iter()
                 .filter_map(|i| deduped.get(i).map(|c| c.eff_dep))
@@ -2703,6 +2701,91 @@ fn prune_dominated_fallback_indices(items: &[(i64, i64, bool)]) -> Vec<usize> {
         .collect()
 }
 
+fn has_onward_transfer_forecast(alt: &ResilientItinerary, li: usize) -> bool {
+    let n = alt.legs.len();
+    if n.saturating_sub(li) <= 1 {
+        return true;
+    }
+    alt.metrics.has_forecast
+        && alt.metrics.transfer_catch_probs.len() >= n.saturating_sub(1)
+        && alt
+            .legs
+            .iter()
+            .skip(li)
+            .take(n.saturating_sub(li + 1))
+            .all(|l| l.has_forecast)
+}
+
+fn first_leg_cancel_prob(alt: &ResilientItinerary, li: usize) -> f64 {
+    alt.legs
+        .get(li)
+        .filter(|l| l.has_forecast)
+        .and_then(|l| finite_opt(l.p_cancel))
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0)
+}
+
+/// Runs strict arrival dominance via [`prune_dominated_fallback_indices`] and
+/// additionally drops any earlier-departing fallback that boards the exact same
+/// final physical trip (`last().trip_idx`) as a viable later-departing option
+/// arriving no later with either fewer legs (e.g. direct `ECE 88` at Buchloe
+/// beating `RE72 -> Memmingen -> ECE 88`) or equal legs, forecast-backed onward
+/// transfers (never letting an unforecasted default `1.0` drop a forecasted
+/// option), non-worse feeder cancel probability, and `>=` onward catch
+/// probability (e.g. `RB74 -> Buchloe -> ECE 88` beating
+/// `RE70 -> München Hbf -> ECE 88`).
+fn prune_fallback_cand_indices(deduped: &[FallbackCand<'_>]) -> Vec<usize> {
+    let prune_keys: Vec<(i64, i64, bool)> = deduped
+        .iter()
+        .map(|c| (c.eff_dep.div_euclid(60), c.eff_arr.div_euclid(60), c.viable))
+        .collect();
+    let keep = prune_dominated_fallback_indices(&prune_keys);
+    let metas: Vec<(Option<u32>, usize, f64, bool, f64)> = keep
+        .iter()
+        .map(|&i| match deduped.get(i) {
+            Some(c) => (
+                c.alt.legs.last().map(|l| l.trip_idx),
+                c.alt.legs.len().saturating_sub(c.li),
+                onward_catch_prob(c.alt, c.li),
+                has_onward_transfer_forecast(c.alt, c.li),
+                first_leg_cancel_prob(c.alt, c.li),
+            ),
+            None => (None, usize::MAX, 0.0, false, 1.0),
+        })
+        .collect();
+    keep.iter()
+        .enumerate()
+        .filter_map(|(pos, &idx)| {
+            let (Some(a), Some(&(Some(a_final), a_legs, a_cp, _a_fc, a_canc))) =
+                (deduped.get(idx), metas.get(pos))
+            else {
+                return Some(idx);
+            };
+            let a_arr_m = a.eff_arr.div_euclid(60);
+            let dominated_same_trip = keep.iter().enumerate().any(|(bpos, &bidx)| {
+                if bpos == pos {
+                    return false;
+                }
+                let (Some(b), Some(&(Some(b_final), b_legs, b_cp, b_fc, b_canc))) =
+                    (deduped.get(bidx), metas.get(bpos))
+                else {
+                    return false;
+                };
+                b.viable
+                    && b_final == a_final
+                    && b.eff_dep > a.eff_dep
+                    && b.eff_arr.div_euclid(60) <= a_arr_m
+                    && (b_legs < a_legs
+                        || (b_legs == a_legs
+                            && b_fc
+                            && b_canc <= a_canc + 0.05
+                            && b_cp + 1e-6 >= a_cp))
+            });
+            (!dominated_same_trip).then_some(idx)
+        })
+        .collect()
+}
+
 /// Maximum internal layover (seconds) allowed inside an onward fallback chain
 /// before it is considered an absurd overnight detour when normal backups exist.
 const MAX_FALLBACK_INTERNAL_WAIT_SEC: i64 = 180 * 60;
@@ -2912,11 +2995,7 @@ fn build_transfer_fallbacks(
             fallback_max_internal_wait_sec(c.alt, c.li) <= MAX_FALLBACK_INTERNAL_WAIT_SEC
         });
     }
-    let prune_keys: Vec<(i64, i64, bool)> = deduped
-        .iter()
-        .map(|c| (c.eff_dep.div_euclid(60), c.eff_arr.div_euclid(60), c.viable))
-        .collect();
-    let keep_idxs = prune_dominated_fallback_indices(&prune_keys);
+    let keep_idxs = prune_fallback_cand_indices(&deduped);
     let mut cands: Vec<(usize, &ResilientItinerary, bool)> = keep_idxs
         .into_iter()
         .filter_map(|i| deduped.get(i).map(|c| (c.li, c.alt, c.is_synth)))
@@ -3095,11 +3174,7 @@ fn build_origin_cancel_fallbacks(
         });
     }
     let deduped = dedup_fallback_cands(raw_cands);
-    let prune_keys: Vec<(i64, i64, bool)> = deduped
-        .iter()
-        .map(|c| (c.eff_dep.div_euclid(60), c.eff_arr.div_euclid(60), c.viable))
-        .collect();
-    let keep_idxs = prune_dominated_fallback_indices(&prune_keys);
+    let keep_idxs = prune_fallback_cand_indices(&deduped);
     let mut cands: Vec<&ResilientItinerary> = keep_idxs
         .into_iter()
         .filter_map(|i| deduped.get(i).map(|c| c.alt))
@@ -4573,7 +4648,7 @@ fn build_itinerary_views_with_hub_fallbacks(
                     };
                     LegApiView {
                         trip_idx: l.trip_idx,
-                        line_name: l.line_name.clone(),
+                        line_name: dedup_exact_doubled_prefix(&l.line_name),
                         service_class: l.service_class.clone(),
                         is_long_distance: l.is_long_distance,
                         from_stop: l.from_stop.clone(),
@@ -11647,5 +11722,311 @@ mod tests {
                 "it_sev"
             ]
         );
+    }
+
+    #[test]
+    fn prune_fallback_cand_indices_drops_worse_same_final_trip_earlier_option() {
+        let mk_leg = |trip_idx: u32, rs: &str, dep: i64, arr: i64| rtr_routing::LegSummary {
+            trip_idx,
+            line_name: rs.into(),
+            service_class: "RE".into(),
+            is_long_distance: false,
+            from_stop: "a".into(),
+            to_stop: "b".into(),
+            from_name: "A".into(),
+            to_name: "B".into(),
+            board_stop_idx: 0,
+            alight_stop_idx: 1,
+            board_seq: 0,
+            alight_seq: 1,
+            sched_dep: SchedEpoch::from_utc(dep * 60),
+            sched_arr: SchedEpoch::from_utc(arr * 60),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::Scheduled,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            has_forecast: true,
+            p_cancel: Some(0.0),
+            p_delay_gt5: None,
+            p_delay_gt15: None,
+            expected_delay_min: None,
+        };
+        let mk_it = |id: &str, legs: Vec<rtr_routing::LegSummary>, probs: Vec<f64>| {
+            let dep = legs.first().map_or(0, |l| l.sched_dep.get());
+            let arr = legs.last().map_or(0, |l| l.sched_arr.get());
+            let transfers = legs.len().saturating_sub(1) as u8;
+            ResilientItinerary {
+                id: id.into(),
+                dep_sched: SchedEpoch::from_utc(dep),
+                arr_sched: SchedEpoch::from_utc(arr),
+                dep_rt: None,
+                arr_rt: None,
+                dep_min: dep.div_euclid(60),
+                arr_min: arr.div_euclid(60),
+                scheduled_duration_min: (arr - dep) as f64 / 60.0,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers,
+                transit_keys: Vec::new(),
+                legs,
+                from_static_pass: false,
+                metrics: rtr_routing::ItineraryMetrics {
+                    has_forecast: true,
+                    transfer_catch_probs: probs,
+                    ..rtr_routing::ItineraryMetrics::default()
+                },
+                risk_upper_bound: 0,
+            }
+        };
+        let it_re70 = mk_it(
+            "it_re70",
+            vec![
+                mk_leg(70, "RE70", 973, 1002),
+                mk_leg(88, "ECE 88", 1012, 1130),
+            ],
+            vec![0.80],
+        );
+        let it_rb74 = mk_it(
+            "it_rb74",
+            vec![
+                mk_leg(74, "RB74", 1028, 1044),
+                mk_leg(88, "ECE 88", 1056, 1130),
+            ],
+            vec![0.94],
+        );
+        let it_ece88 = mk_it("it_ece88", vec![mk_leg(88, "ECE 88", 1056, 1130)], vec![]);
+        let it_distinct = mk_it("it_ice42", vec![mk_leg(42, "ICE 42", 1060, 1130)], vec![]);
+        let cands = vec![
+            FallbackCand {
+                eff_dep: 973 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_re70,
+                is_synth: false,
+                route_key: "RE70".into(),
+                route_label: "RE70".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 1028 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_rb74,
+                is_synth: true,
+                route_key: "RB74".into(),
+                route_label: "RB74".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 1056 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_ece88,
+                is_synth: false,
+                route_key: "ECE88".into(),
+                route_label: "ECE 88".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 1060 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_distinct,
+                is_synth: false,
+                route_key: "ICE42".into(),
+                route_label: "ICE 42".into(),
+                viable: true,
+            },
+        ];
+        assert_eq!(prune_fallback_cand_indices(&cands), vec![2, 3]);
+        let cands_no_direct = vec![
+            FallbackCand {
+                eff_dep: 973 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_re70,
+                is_synth: false,
+                route_key: "RE70".into(),
+                route_label: "RE70".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 1028 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_rb74,
+                is_synth: true,
+                route_key: "RB74".into(),
+                route_label: "RB74".into(),
+                viable: true,
+            },
+        ];
+        assert_eq!(prune_fallback_cand_indices(&cands_no_direct), vec![1]);
+        // Unforecasted equal-leg later option (onward_catch_prob == 1.0 default) must NOT drop forecasted earlier option.
+        let mut it_rb74_nofc = mk_it(
+            "it_rb74_nofc",
+            vec![
+                mk_leg(74, "RB74", 1028, 1044),
+                mk_leg(88, "ECE 88", 1056, 1130),
+            ],
+            vec![],
+        );
+        it_rb74_nofc.metrics.has_forecast = false;
+        let cands_nofc = vec![
+            FallbackCand {
+                eff_dep: 973 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_re70,
+                is_synth: false,
+                route_key: "RE70".into(),
+                route_label: "RE70".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 1028 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_rb74_nofc,
+                is_synth: true,
+                route_key: "RB74".into(),
+                route_label: "RB74".into(),
+                viable: true,
+            },
+        ];
+        assert_eq!(prune_fallback_cand_indices(&cands_nofc), vec![0, 1]);
+        // Non-viable later direct option must NOT drop viable earlier option.
+        let cands_doomed_direct = vec![
+            FallbackCand {
+                eff_dep: 973 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_re70,
+                is_synth: false,
+                route_key: "RE70".into(),
+                route_label: "RE70".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 1056 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_ece88,
+                is_synth: false,
+                route_key: "ECE88".into(),
+                route_label: "ECE 88".into(),
+                viable: false,
+            },
+        ];
+        assert_eq!(
+            prune_fallback_cand_indices(&cands_doomed_direct),
+            vec![0, 1]
+        );
+        // Equal-leg lower catch probability later option must NOT drop safer earlier option.
+        let it_rb74_risky = mk_it(
+            "it_rb74_risky",
+            vec![
+                mk_leg(74, "RB74", 1028, 1044),
+                mk_leg(88, "ECE 88", 1056, 1130),
+            ],
+            vec![0.50],
+        );
+        let cands_risky = vec![
+            FallbackCand {
+                eff_dep: 973 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_re70,
+                is_synth: false,
+                route_key: "RE70".into(),
+                route_label: "RE70".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 1028 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_rb74_risky,
+                is_synth: true,
+                route_key: "RB74".into(),
+                route_label: "RB74".into(),
+                viable: true,
+            },
+        ];
+        assert_eq!(prune_fallback_cand_indices(&cands_risky), vec![0, 1]);
+        // Higher feeder cancel risk later option must NOT drop clean earlier option.
+        let mut risky_leg = mk_leg(74, "RB74", 1028, 1044);
+        risky_leg.p_cancel = Some(0.30);
+        let it_rb74_canc = mk_it(
+            "it_rb74_canc",
+            vec![risky_leg, mk_leg(88, "ECE 88", 1056, 1130)],
+            vec![0.95],
+        );
+        let cands_canc = vec![
+            FallbackCand {
+                eff_dep: 973 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_re70,
+                is_synth: false,
+                route_key: "RE70".into(),
+                route_label: "RE70".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 1028 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_rb74_canc,
+                is_synth: true,
+                route_key: "RB74".into(),
+                route_label: "RB74".into(),
+                viable: true,
+            },
+        ];
+        assert_eq!(prune_fallback_cand_indices(&cands_canc), vec![0, 1]);
+        // Later arrival minute on same trip must NOT drop earlier option.
+        let cands_later_arr = vec![
+            FallbackCand {
+                eff_dep: 973 * 60,
+                eff_arr: 1130 * 60,
+                li: 0,
+                alt: &it_re70,
+                is_synth: false,
+                route_key: "RE70".into(),
+                route_label: "RE70".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 1028 * 60,
+                eff_arr: 1132 * 60,
+                li: 0,
+                alt: &it_rb74,
+                is_synth: true,
+                route_key: "RB74".into(),
+                route_label: "RB74".into(),
+                viable: true,
+            },
+        ];
+        assert_eq!(prune_fallback_cand_indices(&cands_later_arr), vec![0, 1]);
+    }
+
+    #[test]
+    fn dedup_prefix_helpers_preserve_distinct_names() {
+        assert_eq!(dedup_exact_doubled_prefix("IC IC"), "IC");
+        assert_eq!(dedup_exact_doubled_prefix("EC EC"), "EC");
+        assert_eq!(dedup_exact_doubled_prefix("ICE ICE 11"), "ICE 11");
+        assert_eq!(dedup_exact_doubled_prefix("S Shuttle"), "S Shuttle");
+        assert_eq!(dedup_exact_doubled_prefix("RE Regio"), "RE Regio");
+        assert_eq!(dedup_exact_doubled_prefix("EC ECM"), "EC ECM");
+        assert_eq!(dedup_doubled_prefix("EC ECM"), "ECM");
+        assert_eq!(dedup_doubled_prefix("WS"), "WS");
     }
 }

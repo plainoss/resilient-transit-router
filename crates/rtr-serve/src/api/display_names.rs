@@ -12,11 +12,29 @@ pub(super) fn canonical_route_short_key(label: &str) -> String {
         .collect()
 }
 
-pub(super) fn format_train_label(raw_short: &str, train_cat: &str) -> String {
-    let formatted = rtr_routing::format_display_train_label(raw_short, train_cat);
-    // Deduplicate doubled leading category tokens emitted by cross-border GTFS
-    // feeds (e.g. "IC IC" -> "IC", "EC ECM" -> "ECM", "ICE ICE 11" -> "ICE 11").
-    if let Some((first, rest)) = formatted.split_once(' ') {
+/// Collapses exact repeated leading category tokens (e.g. `"IC IC"` -> `"IC"`,
+/// `"EC EC"` -> `"EC"`, `"ICE ICE 11"` -> `"ICE 11"`) without stripping
+/// legitimate multi-word names like `"S Shuttle"` or `"RE Regio"`.
+pub(super) fn dedup_exact_doubled_prefix(label: &str) -> String {
+    if let Some((first, rest)) = label.split_once(' ') {
+        let rest_t = rest.trim_start();
+        let first_up = first.to_ascii_uppercase();
+        let second = rest_t
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if !first_up.is_empty() && second == first_up {
+            return rest_t.to_string();
+        }
+    }
+    label.to_string()
+}
+
+/// Deduplicates doubled leading category tokens emitted by cross-border GTFS
+/// feeds (e.g. `"IC IC"` -> `"IC"`, `"EC ECM"` -> `"ECM"`, `"ICE ICE 11"` -> `"ICE 11"`).
+pub(super) fn dedup_doubled_prefix(label: &str) -> String {
+    if let Some((first, rest)) = label.split_once(' ') {
         let rest_t = rest.trim_start();
         let first_up = first.to_ascii_uppercase();
         let second = rest_t
@@ -35,7 +53,12 @@ pub(super) fn format_train_label(raw_short: &str, train_cat: &str) -> String {
             return rest_t.to_string();
         }
     }
-    formatted
+    label.to_string()
+}
+
+pub(super) fn format_train_label(raw_short: &str, train_cat: &str) -> String {
+    let formatted = rtr_routing::format_display_train_label(raw_short, train_cat);
+    dedup_doubled_prefix(&formatted)
 }
 
 pub(super) fn resolve_route_short(
