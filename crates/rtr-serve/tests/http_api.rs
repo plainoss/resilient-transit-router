@@ -248,10 +248,24 @@ async fn stations_search_returns_hub_suggestions() {
     assert_eq!(arr[0]["anchor_stop_id"], "2or8");
     let none = h.get("/api/stations?q=zzzzzz").await.json();
     assert!(none.as_array().unwrap().is_empty());
-    // limit=0 clamps to 1; empty q lists top hubs.
+    // limit=0 clamps to 1; limit=99999 clamps to 50; empty q lists top hubs.
     let top = h.get("/api/stations?limit=0").await.json();
     assert_eq!(top.as_array().unwrap().len(), 1);
-    assert_eq!(h.get("/api/stations?limit=abc").await.status, 400);
+    let capped = h.get("/api/stations?limit=99999").await;
+    assert_eq!(capped.status, 200);
+    assert!(capped.json().as_array().unwrap().len() <= 50);
+    for bad in ["/api/stations?limit=abc", "/api/stations?limit=-5"] {
+        let err = h.get(bad).await;
+        assert_eq!(err.status, 400, "{bad}: {}", err.body);
+        let ct = err.headers.get("content-type").cloned().unwrap_or_default();
+        assert!(
+            ct.contains("application/json"),
+            "{bad}: expected JSON content-type, got {ct:?}"
+        );
+        let ej = err.json();
+        assert!(ej["error"].is_string(), "{bad}: missing error in {ej}");
+        assert!(ej["message"].is_string(), "{bad}: missing message in {ej}");
+    }
     h.stop().await;
 }
 

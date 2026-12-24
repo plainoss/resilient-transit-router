@@ -258,13 +258,6 @@ pub async fn health(State(state): Shared) -> Response {
         .into_response()
 }
 
-#[derive(Debug, Deserialize)]
-pub struct StationParams {
-    #[serde(default)]
-    q: String,
-    limit: Option<usize>,
-}
-
 #[derive(Serialize)]
 struct StationResponseItem {
     #[serde(flatten)]
@@ -283,17 +276,34 @@ struct StationResponseItem {
 /// including legacy SPA aliases alongside canonical `StationSuggestion` fields.
 pub async fn stations(
     State(state): Shared,
-    Query(params): Query<StationParams>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Response, ApiError> {
-    let limit = params.limit.unwrap_or(12).clamp(1, 50);
+    let mut q = String::new();
+    let mut limit_raw: Option<String> = None;
+    for (k, v) in pairs {
+        match k.as_str() {
+            "q" => q = v,
+            "limit" => limit_raw = Some(v),
+            _ => {}
+        }
+    }
+    let limit = match limit_raw.as_deref().map(str::trim) {
+        None | Some("") => 12,
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            ApiError::BadRequest(format!(
+                "invalid limit {raw:?}: expected a non-negative integer"
+            ))
+        })?,
+    }
+    .clamp(1, 50);
     let suggestions = match state.world.station_index() {
-        Some(idx) => idx.search(&params.q, limit),
+        Some(idx) => idx.search(&q, limit),
         None => {
             let tt = state
                 .world
                 .timetable()
                 .ok_or_else(|| ApiError::Unavailable("timetable not loaded".to_string()))?;
-            search_hubs(&tt, &params.q, limit)
+            search_hubs(&tt, &q, limit)
         }
     };
     let hits: Vec<StationResponseItem> = suggestions
