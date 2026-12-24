@@ -209,15 +209,16 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
             return;
         }
         for &(wi, wmin, wmax) in wlist {
-            if state.eff_dep >= wmin && state.eff_dep <= wmax {
-                if let Some(bucket) = out_raw.get_mut(wi) {
-                    insert_frontier(
-                        bucket,
-                        state.clone(),
-                        cfg.max_transfer_wait_sec,
-                        cfg.max_cands_per_hub.saturating_mul(2).max(16),
-                    );
-                }
+            if state.eff_dep >= wmin
+                && state.eff_dep <= wmax
+                && let Some(bucket) = out_raw.get_mut(wi)
+            {
+                insert_frontier(
+                    bucket,
+                    state.clone(),
+                    cfg.max_transfer_wait_sec,
+                    cfg.max_cands_per_hub.saturating_mul(2).max(16),
+                );
             }
         }
     };
@@ -336,7 +337,7 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
         // Build arrival targets `v -> Vec<(walk_base, min_tx_scaled, &SuffixState)>`
         // including same-stop transfers (`v == u`) and footpath-connected stops.
         let mut target_stops: HashSet<u32> = HashSet::new();
-        let mut unique_marked: Vec<u32> = marked_stops.drain(..).collect();
+        let mut unique_marked: Vec<u32> = std::mem::take(&mut marked_stops);
         unique_marked.sort_unstable();
         unique_marked.dedup();
 

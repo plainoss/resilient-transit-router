@@ -176,7 +176,7 @@ pub fn prune_slower_connections(
                 continue;
             }
 
-            let max_backup_lead = (0.25 * exp_dur_of(b)).max(30.0).min(45.0);
+            let max_backup_lead = (0.25 * exp_dur_of(b)).clamp(30.0, 45.0);
             let is_direct_advantage = a.transfers == 0 && b.transfers >= 1 && dep_diff <= 20.0;
             let is_resilient_backup = dep_diff <= max_backup_lead
                 && (ok_gain >= 0.15
@@ -198,7 +198,7 @@ pub fn prune_slower_connections(
             }
 
             // Check 3: Excessively slow non-overtaken detour
-            let min_slow_extra = (0.2 * b.eff_dur_min).min(45.0).max(25.0);
+            let min_slow_extra = (0.2 * b.eff_dur_min).clamp(25.0, 45.0);
             let max_small_arr_gain = (0.35 * dep_diff).min(30.0);
             if dep_diff > 0.0
                 && arr_sched_diff > near_arr_tol
@@ -384,8 +384,10 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
     };
     let is_single_direct_no_db = it.transfers == 0
         && it.legs.len() == 1
-        && !it.legs[0].live_canceled
-        && !it.legs[0].has_db_arr_delay;
+        && it
+            .legs
+            .first()
+            .is_some_and(|l| !l.live_canceled && !l.has_db_arr_delay);
     let plan_exp_arr = if is_single_direct_no_db && let Some(ea) = it.expected_arr_min {
         ea.round() as i64
     } else {
@@ -476,21 +478,29 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
             .collect();
         let sched_arr_m = ocf.scheduled_final_arr_min;
         let exp_arr_m = ocf.expected_final_arr_min.round() as i64;
+        let Some(first_seg) = f_segs.first() else {
+            return scens;
+        };
         let mut f_waits = vec![CascadeWaitView {
             a: it.eff_dep_min,
-            b: f_segs[0].a,
-            txt: format!("{}m wait", (f_segs[0].a - it.eff_dep_min).round().max(0.0) as i64),
+            b: first_seg.a,
+            txt: format!(
+                "{}m wait",
+                (first_seg.a - it.eff_dep_min).round().max(0.0) as i64
+            ),
             err: true,
             dim: false,
         }];
         for w in f_segs.windows(2) {
-            f_waits.push(CascadeWaitView {
-                a: w[0].b,
-                b: w[1].a,
-                txt: format!("{}m", (w[1].a - w[0].b).round().max(0.0) as i64),
-                err: false,
-                dim: false,
-            });
+            if let (Some(w0), Some(w1)) = (w.first(), w.get(1)) {
+                f_waits.push(CascadeWaitView {
+                    a: w0.b,
+                    b: w1.a,
+                    txt: format!("{}m", (w1.a - w0.b).round().max(0.0) as i64),
+                    err: false,
+                    dim: false,
+                });
+            }
         }
         scens.push(CascadeScenarioView {
             id: "C0".to_string(),
@@ -586,12 +596,19 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
 
             let mut waits = Vec::new();
             for k in 0..ti {
-                let buf_k = it.transfer_nodes[k]
+                let (Some(tn_k), Some(prev_k), Some(next_k)) = (
+                    it.transfer_nodes.get(k),
+                    it.legs.get(k),
+                    it.legs.get(k + 1),
+                ) else {
+                    continue;
+                };
+                let buf_k = tn_k
                     .effective_buffer_min
-                    .unwrap_or(it.transfer_nodes[k].scheduled_buffer_min);
+                    .unwrap_or(tn_k.scheduled_buffer_min);
                 waits.push(CascadeWaitView {
-                    a: it.legs[k].eff_arr_min,
-                    b: it.legs[k + 1].eff_dep_min,
+                    a: prev_k.eff_arr_min,
+                    b: next_k.eff_dep_min,
                     txt: format!("{buf_k}m"),
                     err: false,
                     dim: true,
@@ -607,10 +624,13 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
             } else {
                 6.0
             };
-            let wait_from_trig = (tail_segs[0].a - trig_arr).round().max(0.0) as i64;
+            let Some(first_tail) = tail_segs.first() else {
+                continue;
+            };
+            let wait_from_trig = (first_tail.a - trig_arr).round().max(0.0) as i64;
             waits.push(CascadeWaitView {
                 a: trig_arr,
-                b: tail_segs[0].a,
+                b: first_tail.a,
                 txt: if wait_from_trig >= 8 {
                     format!("{wait_from_trig}m wait")
                 } else {
@@ -624,18 +644,20 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
                 missed_cuts.push(prev_arr.max(pk.next_eff_dep_min - min_tr + 1.0));
             }
             for w in tail_segs.windows(2) {
-                let wm = (w[1].a - w[0].b).round().max(0.0) as i64;
-                waits.push(CascadeWaitView {
-                    a: w[0].b,
-                    b: w[1].a,
-                    txt: if wm >= 25 {
-                        format!("{wm}m wait")
-                    } else {
-                        format!("{wm}m")
-                    },
-                    err: false,
-                    dim: false,
-                });
+                if let (Some(w0), Some(w1)) = (w.first(), w.get(1)) {
+                    let wm = (w1.a - w0.b).round().max(0.0) as i64;
+                    waits.push(CascadeWaitView {
+                        a: w0.b,
+                        b: w1.a,
+                        txt: if wm >= 25 {
+                            format!("{wm}m wait")
+                        } else {
+                            format!("{wm}m")
+                        },
+                        err: false,
+                        dim: false,
+                    });
+                }
             }
             let sched_arr_m = fb.scheduled_final_arr_min;
             let exp_arr_m = fb.expected_final_arr_min.round() as i64;
@@ -685,7 +707,7 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
