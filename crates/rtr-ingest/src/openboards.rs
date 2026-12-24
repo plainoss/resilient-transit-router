@@ -53,8 +53,9 @@ use url::{Host, Url};
 
 use crate::crosswalk::{
     DEFAULT_TRIP_MATCH_TOLERANCE_SEC, StationCrosswalk, StopResolveOutcome, TieredStopResolver,
-    TripEventKind, TripMatchKey, TripMatcher, clean_platform_label, normalize_eva_ref,
-    normalize_ifopt_ref, normalize_platform_base, normalize_train_category, normalize_train_number,
+    TripEventKind, TripMatchKey, TripMatcher, clean_platform_label, infer_category_from_line_name,
+    normalize_eva_ref, normalize_ifopt_ref, normalize_platform_base, normalize_train_category,
+    normalize_train_number, train_category_family,
 };
 use crate::error::IngestError;
 use crate::health::HealthCounters;
@@ -1880,7 +1881,19 @@ fn decode_openboards_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let category = normalize_train_category(raw_cat);
+            let mut category = normalize_train_category(raw_cat);
+            if category.is_empty() || train_category_family(&category) == "OTHER" {
+                if let Some(inferred) = line_name.as_deref().and_then(infer_category_from_line_name)
+                {
+                    category = inferred;
+                } else if let Some(ttype) = tr.and_then(|t| t.transport_type.as_deref()) {
+                    match ttype.trim().to_ascii_uppercase().as_str() {
+                        "REGIONAL_TRAIN" => category = "REG".to_string(),
+                        "CITY_TRAIN" => category = "S".to_string(),
+                        _ => {}
+                    }
+                }
+            }
             let train_number = tr
                 .and_then(|t| {
                     t.journey_number
