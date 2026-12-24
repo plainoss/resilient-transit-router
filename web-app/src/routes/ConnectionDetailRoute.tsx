@@ -835,6 +835,9 @@ export function ConnectionDetailRoute() {
                       const dbDepD = legDbDepDelay(lg);
                       const dbArrD = legDbArrDelay(lg);
                       const simDelayMin = simulatedLegDelayMin(lg, simOverrides, live?.simulated_trip_ids);
+                      const isLegSimulated = Boolean(
+                        simOverrides[lg.trip_id] || live?.simulated_trip_ids?.includes(lg.trip_id)
+                      );
                       const depEstD =
                         simDelayMin != null && simDelayMin > 0
                           ? Math.max(legEstDepDelay(lg), Math.round(simDelayMin))
@@ -896,6 +899,7 @@ export function ConnectionDetailRoute() {
                                 estDelayRaw={depEstD}
                                 dbDelayRaw={dbDepD}
                                 canceled={lg.live_canceled}
+                                isSimulated={isLegSimulated}
                               />
                               <div className="itin-spine-col" aria-hidden="true">
                                 <span className="itin-dot" style={{ borderColor: prod.stroke }} />
@@ -1054,6 +1058,7 @@ export function ConnectionDetailRoute() {
                                                   estDelayRaw={st.expected_arr_delay_min ?? st.expected_delay_min ?? 0}
                                                   dbDelayRaw={arrDb}
                                                   canceled={st.live_canceled}
+                                                  isSimulated={isLegSimulated}
                                                 />
                                                 <div className="itin-spine-col" aria-hidden="true">
                                                   <span
@@ -1091,6 +1096,7 @@ export function ConnectionDetailRoute() {
                                                   estDelayRaw={st.expected_dep_delay_min ?? st.expected_delay_min ?? 0}
                                                   dbDelayRaw={depDb}
                                                   canceled={st.live_canceled}
+                                                  isSimulated={isLegSimulated}
                                                 />
                                                 <div className="itin-spine-col" aria-hidden="true">
                                                   <span className="itin-track is-thin" style={{ background: prod.stroke }} />
@@ -1147,6 +1153,7 @@ export function ConnectionDetailRoute() {
                                 estDelayRaw={arrEstD}
                                 dbDelayRaw={dbArrD}
                                 canceled={lg.live_canceled}
+                                isSimulated={isLegSimulated}
                               />
                               <div className="itin-spine-col" aria-hidden="true">
                                 <span
