@@ -856,8 +856,6 @@ export function PlannerPage() {
             const durTone = durExcess >= 30 ? 'is-bad' : durExcess >= 4 ? 'is-mid' : '';
             const depTrack = !cancelFlags.strikeDep ? firstLeg?.dep_track : null;
             const depTrackChanged = Boolean(depTrack && legTrackChanged(firstLeg).dep);
-            const arrTrack = !isCanceled && !lastLeg?.live_canceled ? lastLeg?.arr_track : null;
-            const arrTrackChanged = Boolean(arrTrack && legTrackChanged(lastLeg).arr);
             const ovX = (m: number) => relX(m - effDep);
 
             const dbDepEl =
@@ -1081,41 +1079,14 @@ export function PlannerPage() {
                             Late catch
                           </span>
                         )}
-                        {(depTrack || arrTrack) && (
-                          <span className="u4b-track-pair">
-                            {depTrack && (
-                              <span
-                                className={`u4b-track${depTrackChanged ? ' is-changed' : ''}`}
-                                title={depTrackChanged ? 'Platform changed' : 'Departure platform'}
-                                aria-label={
-                                  depTrackChanged
-                                    ? `Platform changed to track ${depTrack}`
-                                    : `Departure track ${depTrack}`
-                                }
-                              >
-                                Gl. {depTrack}
-                                {depTrackChanged && <span aria-hidden="true"> ⇄</span>}
-                              </span>
-                            )}
-                            {depTrack && arrTrack && (
-                              <span className="u4b-track-sep" aria-hidden="true">
-                                →
-                              </span>
-                            )}
-                            {arrTrack && (
-                              <span
-                                className={`u4b-track${arrTrackChanged ? ' is-changed' : ''}`}
-                                title={arrTrackChanged ? 'Platform changed' : 'Arrival platform'}
-                                aria-label={
-                                  arrTrackChanged
-                                    ? `Platform changed to track ${arrTrack}`
-                                    : `Arrival track ${arrTrack}`
-                                }
-                              >
-                                {depTrack ? `Gl. ${arrTrack}` : `arr. Gl. ${arrTrack}`}
-                                {arrTrackChanged && <span aria-hidden="true"> ⇄</span>}
-                              </span>
-                            )}
+                        {depTrack && (
+                          <span
+                            className={`u4b-track${depTrackChanged ? ' is-changed' : ''}`}
+                            title={depTrackChanged ? 'Platform changed' : undefined}
+                            aria-label={depTrackChanged ? `Platform changed to track ${depTrack}` : undefined}
+                          >
+                            Gl. {depTrack}
+                            {depTrackChanged && <span aria-hidden="true"> ⇄</span>}
                           </span>
                         )}
                         {!depHasDb && !arrHasDb && upstreamLeg && upstreamLeg.live_upstream_delay_min != null && (
