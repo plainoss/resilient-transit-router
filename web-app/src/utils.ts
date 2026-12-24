@@ -2068,6 +2068,20 @@ export function shallowSearchEqual(a: PlannerSearch, b: PlannerSearch): boolean 
   return true;
 }
 
+/**
+ * Reset date/time/window fields to live departures right now while preserving corridor,
+ * ticket/walk/style preferences, chart/sort toggles, and active simulation overrides.
+ */
+export function resetSearchToNow(prev: PlannerSearch): PlannerSearch {
+  const next: PlannerSearch = { ...prev };
+  delete next.date;
+  delete next.time;
+  delete next.timeMode;
+  delete next.winStart;
+  delete next.winSpan;
+  return next;
+}
+
 export function formatBoardingBucket(bucket: BoardingBucket): string {
   switch (bucket) {
     case 'front':

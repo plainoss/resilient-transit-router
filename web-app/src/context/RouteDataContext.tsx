@@ -18,6 +18,7 @@ import {
   extractApiErrorMessage,
   fmtShortTime,
   parseHHMM,
+  resetSearchToNow,
   shallowSearchEqual,
   todayLocalISO,
 } from '../utils';
@@ -319,6 +320,7 @@ interface RouteDataContextValue {
   resetHubWalk: (key: string) => void;
   clearAllHubWalks: () => void;
   syncSearchAndFetch: (search: PlannerSearch) => void;
+  jumpToNow: () => void;
   ensureEarlierDep: (targetMin: number) => Promise<void>;
   /** Fetch the next page of departures after everything already loaded (merged into the list). */
   loadLater: () => Promise<PagerResult>;
@@ -621,6 +623,14 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     },
     [executeFetch, commitActiveSearch]
   );
+
+  const jumpToNow = useCallback(() => {
+    const nextSearch = resetSearchToNow(activeSearchRef.current);
+    commitActiveSearch(nextSearch);
+    minDepOverrideRef.current = null;
+    lastFetchedKeyRef.current = buildQueryKey(nextSearch, hubWalksRef.current, simOverridesRef.current);
+    void executeFetch(nextSearch, null, undefined, undefined, false, true);
+  }, [commitActiveSearch, executeFetch]);
 
   const applyHubWalksUpdate = useCallback(
     (next: HubWalkMap, immediate = false) => {
@@ -928,6 +938,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         resetHubWalk,
         clearAllHubWalks,
         syncSearchAndFetch,
+        jumpToNow,
         ensureEarlierDep,
         loadLater,
         loadEarlier,

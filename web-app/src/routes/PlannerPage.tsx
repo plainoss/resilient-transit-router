@@ -5,6 +5,7 @@ import {
   IconCheck,
   IconExpandLess,
   IconExpandMore,
+  IconSchedule,
   IconShowChart,
   IconSparkle,
   IconSwapVert,
@@ -71,6 +72,7 @@ export function PlannerPage() {
     simOverrides,
     clearAllHubWalks,
     syncSearchAndFetch,
+    jumpToNow,
     loadLater,
     loadEarlier,
     laterExhausted,
@@ -429,6 +431,21 @@ export function PlannerPage() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const handleJumpToNow = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.currentTarget.blur();
+    if (busy) return;
+    setPagerError(null);
+    updateSearch({
+      date: todayLocalISO(),
+      time: undefined,
+      timeMode: 'dep',
+      winStart: undefined,
+      winSpan: undefined,
+    });
+    jumpToNow();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   // Remember what is on screen so it can never be dropped later (see pinnedRef above).
   useLayoutEffect(() => {
     for (const r of ordered) pinnedRef.current.ids.add(r.id);
@@ -661,11 +678,34 @@ export function PlannerPage() {
           </div>
         )}
 
-        {canEarlier && (
-          <button type="button" id="earlier-btn" className="pager-btn" onClick={handleEarlier} disabled={busy} aria-busy={pagerBusy === 'earlier'}>
-            <IconExpandLess size={18} />
-            <span>{pagerBusy === 'earlier' ? 'Loading earlier connections…' : 'Earlier connections'}</span>
-          </button>
+        {(canEarlier || ordered.length > 0) && (
+          <div className="pager-top-row">
+            {canEarlier && (
+              <button
+                type="button"
+                id="earlier-btn"
+                className="pager-btn pager-btn-earlier"
+                onClick={handleEarlier}
+                disabled={busy}
+                aria-busy={pagerBusy === 'earlier'}
+              >
+                <IconExpandLess size={18} />
+                <span>{pagerBusy === 'earlier' ? 'Loading earlier connections…' : 'Earlier connections'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              id="now-btn"
+              className="pager-btn pager-btn-now"
+              aria-label="Jump to departures leaving now"
+              title="Jump to departures leaving now"
+              onClick={handleJumpToNow}
+              disabled={busy}
+            >
+              <IconSchedule size={16} />
+              <span>Now</span>
+            </button>
+          </div>
         )}
         {showEarlierEnd && (
           <div id="earlier-end" className="pager-note">

@@ -1425,6 +1425,34 @@ a {
   border-top: 1px solid var(--md-sys-color-outline-variant);
 }
 
+.pager-top-row {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.pager-top-row .pager-btn {
+  border-top: 0;
+  border-bottom: 0;
+}
+
+.pager-btn-earlier {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pager-btn-now {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 84px;
+  padding: 0 16px;
+  margin-left: auto;
+  border-left: 1px solid var(--md-sys-color-outline-variant);
+  white-space: nowrap;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .pager-btn:hover {
     background: color-mix(in srgb, var(--md-sys-color-primary) var(--md-sys-state-hover), var(--md-sys-color-surface-container-low));
