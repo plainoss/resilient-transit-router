@@ -909,3 +909,28 @@ test('formatTrainLabel deduplicates doubled cross-border category prefixes', () 
   assert.equal(formatTrainLabel('RE 1', 'RE'), 'RE 1');
   assert.equal(formatTrainLabel('IC 87', 'IC'), 'IC 87');
 });
+
+test('transferRiskAssessment uses sim tag instead of live for simulated incoming leg delays', () => {
+  const leg0 = makeLeg({
+    trip_id: 'fdss',
+    route_short: 'RE2',
+    train_cat: 'RE',
+    live_delay_min: 15,
+    expected_arr_delay_min: 15,
+  });
+  const tn0 = makeTransfer({
+    scheduled_buffer_min: 17,
+    effective_buffer_min: 2,
+    min_transfer_min: 5,
+    catch_prob: 0,
+  });
+  const it = makeItinerary({ legs: [leg0, makeLeg({ trip_id: 't2', route_short: 'RB77' })], transfer_nodes: [tn0] });
+
+  const simRisk = transferRiskAssessment(it, tn0, 0, ['fdss']);
+  assert.equal(simRisk.level, 'bad');
+  assert.match(simRisk.reason, /RE2 sim \+15m breaks 17m gap/);
+
+  const liveRisk = transferRiskAssessment(it, tn0, 0, []);
+  assert.equal(liveRisk.level, 'bad');
+  assert.match(liveRisk.reason, /RE2 live \+15m breaks 17m gap/);
+});

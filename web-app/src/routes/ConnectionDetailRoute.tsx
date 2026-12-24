@@ -72,6 +72,7 @@ export function ConnectionDetailRoute() {
     return () => window.clearInterval(id);
   }, []);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const modalBodyRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(
     typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
   );
@@ -464,7 +465,13 @@ export function ConnectionDetailRoute() {
                   className={`md-assist-chip sim-toggle-btn ${hasSim ? 'is-sim-active' : ''}`}
                   aria-expanded={simOpen}
                   aria-controls="sim-drawer"
-                  onClick={() => setSimOpen((v) => !v)}
+                  onClick={() =>
+                    setSimOpen((v) => {
+                      const next = !v;
+                      if (next) modalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                      return next;
+                    })
+                  }
                 >
                   <IconBolt size={15} />
                   <span>What-if</span>
@@ -482,94 +489,100 @@ export function ConnectionDetailRoute() {
             </div>
           </header>
 
-          {/* Collapsible Inline What-If Simulator Drawer */}
-          {(hasSim || (it && simOpen)) && (
-            <div id="sim-drawer" className={`sim-drawer ${it && simOpen ? 'is-open' : 'is-banner'}`}>
-              {!it || !simOpen ? (
-                <div className="sim-banner-row">
-                  <span className="sim-banner-lbl">
-                    What-if simulation active ({simCount} {simCount === 1 ? 'train' : 'trains'})
-                  </span>
-                  <div className="sim-banner-btns">
-                    {it && (
-                      <button type="button" className="btn btn-tonal btn-sm" onClick={() => setSimOpen(true)}>
-                        Edit
-                      </button>
-                    )}
-                    {it && (
-                      <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => clearSim()}>
-                        Reset
-                      </button>
-                    )}
+          <div ref={modalBodyRef} id="detail-modal-body" className="detail-modal-body">
+            {/* Collapsible Inline What-If Simulator Drawer (scrolls with body so it never clips hero on 390px) */}
+            {(hasSim || (it && simOpen)) && (
+              <div id="sim-drawer" className={`sim-drawer ${it && simOpen ? 'is-open' : 'is-banner'}`}>
+                {!it || !simOpen ? (
+                  <div className="sim-banner-row">
+                    <span className="sim-banner-lbl">
+                      What-if simulation active ({simCount} {simCount === 1 ? 'train' : 'trains'})
+                    </span>
+                    <div className="sim-banner-btns">
+                      {it && (
+                        <button
+                          type="button"
+                          className="btn btn-tonal btn-sm"
+                          onClick={() => {
+                            setSimOpen(true);
+                            modalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}
+                        >
+                          Edit
+                        </button>
+                      )}
+                      {it && (
+                        <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => clearSim()}>
+                          Reset
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ) : (
-                <>
-                  <div className="sim-drawer-top">
-                    <span className="muted">Simulate live delay or cancellation on leg:</span>
-                    {it.legs.length > 1 && (
-                      <div className="sim-leg-pills">
-                        {it.legs.map((lg, li) => (
-                          <button
-                            key={lg.trip_id + li}
-                            type="button"
-                            className="win-btn md-filter-chip"
-                            aria-pressed={li === simLegIdx}
-                            onClick={() => setSimLegIdx(li)}
-                          >
-                            {li === simLegIdx && <IconCheck size={14} />}
-                            <span>{formatTrainLabel(lg.route_short, lg.train_cat)}</span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  {simLeg && (() => {
-                    const activeLegSim = simOverrides[simLeg.trip_id];
-                    return (
-                      <div className="sim-action-row">
-                        <button
-                          type="button"
-                          className="btn btn-tonal sim-action-btn"
-                          aria-pressed={Boolean(activeLegSim && !activeLegSim.canceled && activeLegSim.delayMin === 15)}
-                          onClick={() => injectDisruption(simLeg.trip_id, 15, false)}
-                        >
-                          +15m on {formatTrainLabel(simLeg.route_short, simLeg.train_cat)}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-tonal sim-action-btn"
-                          aria-pressed={Boolean(activeLegSim && !activeLegSim.canceled && activeLegSim.delayMin === 30)}
-                          onClick={() => injectDisruption(simLeg.trip_id, 30, false)}
-                        >
-                          +30m
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-danger-outline sim-action-btn"
-                          aria-pressed={Boolean(activeLegSim?.canceled)}
-                          onClick={() => injectDisruption(simLeg.trip_id, 0, true)}
-                        >
-                          Cancel leg
-                        </button>
-                        {hasSim && (
+                ) : (
+                  <>
+                    <div className="sim-drawer-top">
+                      <span className="muted">Simulate live delay or cancellation on leg:</span>
+                      {it.legs.length > 1 && (
+                        <div className="sim-leg-pills">
+                          {it.legs.map((lg, li) => (
+                            <button
+                              key={lg.trip_id + li}
+                              type="button"
+                              className="win-btn md-filter-chip"
+                              aria-pressed={li === simLegIdx}
+                              onClick={() => setSimLegIdx(li)}
+                            >
+                              {li === simLegIdx && <IconCheck size={14} />}
+                              <span>{formatTrainLabel(lg.route_short, lg.train_cat)}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    {simLeg && (() => {
+                      const activeLegSim = simOverrides[simLeg.trip_id];
+                      return (
+                        <div className="sim-action-row">
                           <button
                             type="button"
-                            className="btn btn-outlined sim-action-btn"
-                            onClick={() => clearSim()}
+                            className="btn btn-tonal sim-action-btn"
+                            aria-pressed={Boolean(activeLegSim && !activeLegSim.canceled && activeLegSim.delayMin === 15)}
+                            onClick={() => injectDisruption(simLeg.trip_id, 15, false)}
                           >
-                            Reset
+                            +15m on {formatTrainLabel(simLeg.route_short, simLeg.train_cat)}
                           </button>
-                        )}
-                      </div>
-                    );
-                  })()}
-                </>
-              )}
-            </div>
-          )}
-
-          <div id="detail-modal-body" className="detail-modal-body">
+                          <button
+                            type="button"
+                            className="btn btn-tonal sim-action-btn"
+                            aria-pressed={Boolean(activeLegSim && !activeLegSim.canceled && activeLegSim.delayMin === 30)}
+                            onClick={() => injectDisruption(simLeg.trip_id, 30, false)}
+                          >
+                            +30m
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger-outline sim-action-btn"
+                            aria-pressed={Boolean(activeLegSim?.canceled)}
+                            onClick={() => injectDisruption(simLeg.trip_id, 0, true)}
+                          >
+                            Cancel leg
+                          </button>
+                          {hasSim && (
+                            <button
+                              type="button"
+                              className="btn btn-outlined sim-action-btn"
+                              onClick={() => clearSim()}
+                            >
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </>
+                )}
+              </div>
+            )}
             {!it || !routeData ? (
               <div className="empty-state">
                 <p className="muted">
@@ -855,7 +868,10 @@ export function ConnectionDetailRoute() {
                       const hasInlineStops = interCount == null || interCount > 0;
                       const isInlineOpen = Boolean(expandedInlineLegs[li]);
                       const inlineEntry = legStopsCache[legCacheKey(lg)];
-                      const risk = tn ? transferRiskAssessment(it, tn, li) : null;
+                      const activeSimTripIds = Array.from(
+                        new Set([...Object.keys(simOverrides), ...(live?.simulated_trip_ids || [])])
+                      );
+                      const risk = tn ? transferRiskAssessment(it, tn, li, activeSimTripIds) : null;
                       const effBuf = tn ? tn.effective_buffer_min ?? tn.scheduled_buffer_min : 0;
                       const puf = tn ? effBuf - tn.min_transfer_min : 0;
                       const trClr =
