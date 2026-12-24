@@ -85,6 +85,21 @@ pub const DEFAULT_LOOKAHEAD_MIN: u32 = 45;
 /// Hard cap on `timeWindow.timeEnd` lookahead after `now` (minutes).
 /// Live-probed DB OpenBoards v1 accepts 3–4h windows in a single POST.
 pub const MAX_LOOKAHEAD_MIN: u32 = 240;
+/// Per-transport-type effective lookahead (minutes) used when splitting a
+/// saturated OpenBoards board response. Long-distance trains keep the full
+/// configured window (e.g. `180m`), while high-frequency regional/urban rail
+/// focuses splits on the near-term actionable window instead of wasting split
+/// budget on far-future S-Bahn departures.
+pub fn adaptive_split_lookahead_min(transport_type: &str, configured_lookahead_min: u32) -> u32 {
+    let clamped = configured_lookahead_min.clamp(1, MAX_LOOKAHEAD_MIN);
+    match transport_type {
+        "HIGH_SPEED_TRAIN" | "INTERCITY_TRAIN" => clamped,
+        "REGIONAL_TRAIN" => clamped.min(60),
+        "CITY_TRAIN" | "SUBURBAN_TRAIN" | "METRO" | "TRAM" | "BUS" => clamped.min(45),
+        _ => clamped,
+    }
+}
+
 /// Default maximum recursive time-window split depth for saturated transport types
 /// (`depth 1` -> ~25m halves, `depth 2` -> ~12–13m quarters).
 pub const DEFAULT_MAX_SPLIT_DEPTH: u8 = 2;
@@ -1219,17 +1234,25 @@ impl OpenBoardsClient {
             if saturated_types.is_empty() || max_depth == 0 || max_splits == 0 {
                 continue;
             }
-            let mid_sec = start_sec + (end_sec.saturating_sub(start_sec) / 2);
-            if mid_sec.saturating_sub(start_sec) < MIN_SPLIT_WINDOW_SEC
-                || end_sec.saturating_sub(mid_sec) < MIN_SPLIT_WINDOW_SEC
-            {
-                continue;
-            }
 
             let mut queue: VecDeque<(u8, i64, i64, String)> = VecDeque::new();
             for ttype in saturated_types {
+                let type_lookahead = adaptive_split_lookahead_min(&ttype, self.cfg.lookahead_min);
+                let type_end_sec = now
+                    .get()
+                    .saturating_add(i64::from(type_lookahead) * 60)
+                    .min(end_sec);
+                let mid_sec = start_sec + (type_end_sec.saturating_sub(start_sec) / 2);
+                if mid_sec.saturating_sub(start_sec) < MIN_SPLIT_WINDOW_SEC
+                    || type_end_sec.saturating_sub(mid_sec) < MIN_SPLIT_WINDOW_SEC
+                {
+                    continue;
+                }
                 queue.push_back((1, start_sec, mid_sec, ttype.clone()));
-                queue.push_back((1, mid_sec, end_sec, ttype));
+                queue.push_back((1, mid_sec, type_end_sec, ttype));
+            }
+            if queue.is_empty() {
+                continue;
             }
 
             let mut splits_used = 0u32;
@@ -4720,6 +4743,21 @@ mod tests {
             ov.trip_rt(t_wb)
                 .and_then(|t| t.train_number_override.as_deref()),
             Some("WB 965")
+        );
+    }
+
+    #[test]
+    fn adaptive_split_lookahead_focuses_urban_and_preserves_long_distance() {
+        assert_eq!(adaptive_split_lookahead_min("HIGH_SPEED_TRAIN", 180), 180);
+        assert_eq!(adaptive_split_lookahead_min("INTERCITY_TRAIN", 180), 180);
+        assert_eq!(adaptive_split_lookahead_min("REGIONAL_TRAIN", 180), 60);
+        assert_eq!(adaptive_split_lookahead_min("CITY_TRAIN", 180), 45);
+        assert_eq!(adaptive_split_lookahead_min("SUBURBAN_TRAIN", 180), 45);
+        // Never exceeds configured smaller window or MAX_LOOKAHEAD_MIN.
+        assert_eq!(adaptive_split_lookahead_min("REGIONAL_TRAIN", 30), 30);
+        assert_eq!(
+            adaptive_split_lookahead_min("HIGH_SPEED_TRAIN", 999),
+            MAX_LOOKAHEAD_MIN
         );
     }
 }

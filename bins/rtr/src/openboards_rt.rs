@@ -397,17 +397,79 @@ impl OpenBoardsRtSource {
 
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let inner = &mut *guard;
-        let runtime = inner
-            .rt
-            .as_ref()
-            .ok_or_else(|| "OpenBoards RT runtime already shut down".to_string())?;
+        if inner.rt.is_none() {
+            return Err("OpenBoards RT runtime already shut down".to_string());
+        }
 
         let mut batches: Vec<GatedPayload<OpenBoardsFetchResult>> = Vec::new();
         let mut last_err: Option<String> = None;
         let mut circuit_tripped = false;
 
+        let maybe_poll_tier2 = |inner: &mut OpenBoardsRtInner,
+                                batches: &mut Vec<GatedPayload<OpenBoardsFetchResult>>,
+                                last_err: &mut Option<String>,
+                                circuit_tripped: &mut bool| {
+            let tier2_due = !*circuit_tripped
+                && !inner.tier2_evas.is_empty()
+                && inner
+                    .last_tier2_poll
+                    .is_none_or(|prev| prev.elapsed() >= self.tier2_poll);
+            if !tier2_due {
+                return;
+            }
+            let Some(runtime) = inner.rt.as_ref() else {
+                return;
+            };
+            let batch_evas = next_round_robin_batch(
+                &inner.tier2_evas,
+                &mut inner.tier2_cursor,
+                self.tier2_batch_size,
+            );
+            let eva_refs: Vec<&str> = batch_evas.iter().map(String::as_str).collect();
+            inner.last_tier2_poll = Some(Instant::now());
+            for dir in [BoardDirection::Departure, BoardDirection::Arrival] {
+                match runtime.block_on(inner.client.fetch_tier2_batch_none(dir, &eva_refs, now)) {
+                    Ok(res) => batches.push(res),
+                    Err(OpenBoardsError::CircuitOpen { retry_after }) => {
+                        *circuit_tripped = true;
+                        *last_err = Some(format!(
+                            "OpenBoards circuit breaker open (retry after {}s)",
+                            retry_after.as_secs()
+                        ));
+                        break;
+                    }
+                    Err(OpenBoardsError::Unauthorized { status }) => {
+                        *circuit_tripped = true;
+                        *last_err = Some(format!("OpenBoards auth rejected (HTTP {status})"));
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            feed_id = %self.feed_id,
+                            direction = ?dir,
+                            error = %err,
+                            "OpenBoards Tier-2 batch poll failed"
+                        );
+                        if last_err.is_none() {
+                            *last_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+        };
+
         // Tier 1: strictly 1 EVA per POST with `boardConfigurations: ["DIRECT"]`.
-        for eva in &inner.tier1_evas {
+        // Interleave due Tier-2 round-robin batches between Tier-1 hubs so Tier-2
+        // freshness is decoupled from the full Tier-1 sweep duration.
+        let tier1_evas = inner.tier1_evas.clone();
+        for eva in &tier1_evas {
+            maybe_poll_tier2(inner, &mut batches, &mut last_err, &mut circuit_tripped);
+            if circuit_tripped {
+                break;
+            }
+            let Some(runtime) = inner.rt.as_ref() else {
+                break;
+            };
             match runtime.block_on(inner.client.fetch_hub_direct_pair(eva, now)) {
                 Ok(mut pair) => batches.append(&mut pair),
                 Err(OpenBoardsError::CircuitOpen { retry_after }) => {
@@ -434,49 +496,8 @@ impl OpenBoardsRtSource {
                 }
             }
         }
-
-        // Tier 2: slower round-robin `NONE` batch (single-level hubs only).
-        let tier2_due = !circuit_tripped
-            && !inner.tier2_evas.is_empty()
-            && inner
-                .last_tier2_poll
-                .is_none_or(|prev| prev.elapsed() >= self.tier2_poll);
-        if tier2_due {
-            let batch_evas = next_round_robin_batch(
-                &inner.tier2_evas,
-                &mut inner.tier2_cursor,
-                self.tier2_batch_size,
-            );
-            let eva_refs: Vec<&str> = batch_evas.iter().map(String::as_str).collect();
-            inner.last_tier2_poll = Some(Instant::now());
-            for dir in [BoardDirection::Departure, BoardDirection::Arrival] {
-                match runtime.block_on(inner.client.fetch_tier2_batch_none(dir, &eva_refs, now)) {
-                    Ok(res) => batches.push(res),
-                    Err(OpenBoardsError::CircuitOpen { retry_after }) => {
-                        last_err = Some(format!(
-                            "OpenBoards circuit breaker open (retry after {}s)",
-                            retry_after.as_secs()
-                        ));
-                        break;
-                    }
-                    Err(OpenBoardsError::Unauthorized { status }) => {
-                        last_err = Some(format!("OpenBoards auth rejected (HTTP {status})"));
-                        break;
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            feed_id = %self.feed_id,
-                            direction = ?dir,
-                            error = %err,
-                            "OpenBoards Tier-2 batch poll failed"
-                        );
-                        if last_err.is_none() {
-                            last_err = Some(err.to_string());
-                        }
-                    }
-                }
-            }
-        }
+        // Ensure Tier 2 still polls when Tier 1 is empty or came due on the final hub.
+        maybe_poll_tier2(inner, &mut batches, &mut last_err, &mut circuit_tripped);
 
         // Sync client-side telemetry deltas into World observability counters.
         let next_metrics = inner.client.metrics_snapshot();
