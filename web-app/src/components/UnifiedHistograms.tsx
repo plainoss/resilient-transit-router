@@ -891,7 +891,7 @@ export function UnifiedHistograms({
                     ? `If ${fmtTime(fb.missed_dep_min)} recovers or ≥+${maxCatch + 1}m`
                     : `If ${fmtTime(fb.missed_dep_min)} recovers`
                   : isCancelFb
-                  ? `If ${fb.missed_route_short || 'plan'} canceled`
+                  ? `If ${formatTrainLabel(fb.missed_route_short) || 'plan'} canceled`
                   : fb.max_trigger_delay_min != null && fb.max_trigger_delay_min < 200 && fi < tn.fallbacks.length - 1
                   ? `+${fb.min_trigger_delay_min}..${fb.max_trigger_delay_min}m`
                   : `≥+${fb.min_trigger_delay_min}m`;
@@ -908,8 +908,8 @@ export function UnifiedHistograms({
                     <div className="outcome-left">
                       <strong>
                         {fb.is_delayed_earlier_catch
-                          ? `${fb.next_route_short} ~${fmtTime(fbEffDep)} (sched. ${fmtTime(fb.next_dep_min)})`
-                          : `${fb.next_route_short} ${fmtTime(fb.next_dep_min)}`}
+                          ? `${formatTrainLabel(fb.next_route_short)} ~${fmtTime(fbEffDep)} (sched. ${fmtTime(fb.next_dep_min)})`
+                          : `${formatTrainLabel(fb.next_route_short)} ${fmtTime(fb.next_dep_min)}`}
                       </strong>
                       <span className="muted">
                         {rngTxt}

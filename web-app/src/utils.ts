@@ -802,7 +802,7 @@ export function itinTopDbDivergence(
     const gap = Math.abs(estArrD - dbArrD);
     if (gap < 2) continue;
     if (!best || gap > best.gap || (gap === best.gap && estArrD > best.estArrD)) {
-      best = { route: lg.route_short, dbArrD, estArrD, gap };
+      best = { route: formatTrainLabel(lg.route_short, lg.train_cat), dbArrD, estArrD, gap };
     }
   }
   return best ? { route: best.route, dbArrD: best.dbArrD, estArrD: best.estArrD } : null;
@@ -930,7 +930,7 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
     if (recMiss >= 0.15) {
       return {
         level: cp != null && cp < 0.7 ? ('bad' as const) : ('mid' as const),
-        reason: `${pct(recMiss)} miss risk if ${nextLeg?.route_short || 'train'} recovers early`,
+        reason: `${pct(recMiss)} miss risk if ${formatTrainLabel(nextLeg?.route_short, nextLeg?.train_cat) || 'train'} recovers early`,
       };
     }
     if (cp != null && cp < 0.35) {
@@ -944,7 +944,7 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
     }
     return {
       level: 'good' as const,
-      reason: `catches delayed ${nextLeg?.route_short || 'train'}`,
+      reason: `catches delayed ${formatTrainLabel(nextLeg?.route_short, nextLeg?.train_cat) || 'train'}`,
     };
   }
   const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
@@ -973,13 +973,13 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
   if (allowHeuristicBad && liveArrDelay > 0 && netLiveOverrun > schedPuf) {
     return {
       level: 'bad' as const,
-      reason: `Likely miss · ${leg?.route_short || 'train'} live +${liveArrDelay}m breaks ${schedBuf}m gap`,
+      reason: `Likely miss · ${formatTrainLabel(leg?.route_short, leg?.train_cat) || 'train'} live +${liveArrDelay}m breaks ${schedBuf}m gap`,
     };
   }
   if (allowHeuristicBad && expDelay >= 12 && expDelay > puf - 1) {
     return {
       level: 'bad' as const,
-      reason: `${leg?.route_short || 'train'} ${delayTag} +${expDelay}m breaks ${buf}m gap`,
+      reason: `${formatTrainLabel(leg?.route_short, leg?.train_cat) || 'train'} ${delayTag} +${expDelay}m breaks ${buf}m gap`,
     };
   }
   if (cp == null) {
@@ -1013,7 +1013,7 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
   if (expDelay >= 12 && expDelay <= puf) {
     return {
       level: 'good' as const,
-      reason: `${buf}m gap absorbs ${leg?.route_short || 'train'} ${telemMissing ? 'hist. avg' : isLiveDriven ? 'live' : hasTelemetry ? 'est.' : 'avg'} +${expDelay}m`,
+      reason: `${buf}m gap absorbs ${formatTrainLabel(leg?.route_short, leg?.train_cat) || 'train'} ${telemMissing ? 'hist. avg' : isLiveDriven ? 'live' : hasTelemetry ? 'est.' : 'avg'} +${expDelay}m`,
     };
   }
   return { level: 'good' as const, reason: '' };
@@ -1250,8 +1250,8 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
     const fSegs: CascadeSeg[] = (ocf.fallback_legs || []).map((fl, k) => ({
       a: fl.dep_min,
       b: fl.arr_min,
+      t: formatTrainLabel(fl.route_short),
       l: Math.min(3, k),
-      t: fl.route_short,
     }));
     if (fSegs.length) {
       const schedArrM =
@@ -1266,7 +1266,7 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
       }
       scens.push({
         id: 'C0',
-        title: `${ocf.next_route_short} ${fmtTime(ocf.next_dep_min)}`,
+        title: `${formatTrainLabel(ocf.next_route_short)} ${fmtTime(ocf.next_dep_min)}`,
         sub: 'If cancelled',
         probVal: jp,
         prob: fmtScenarioProb(jp, hasCancelForecast && (ocf.joint_prob != null || ocf.trigger_prob != null)),
@@ -1330,7 +1330,7 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
           a: segA,
           b: segB,
           l: Math.min(3, ti + 1 + k),
-          t: fl.route_short,
+          t: formatTrainLabel(fl.route_short),
         };
       });
 
@@ -1374,14 +1374,14 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         ? 'If plan canceled'
         : minD >= 10
         ? `If ≥+${minD}m late`
-        : `departs ${headway}m after ${fb.missed_route_short || 'the missed train'}`;
+        : `departs ${headway}m after ${formatTrainLabel(fb.missed_route_short) || 'the missed train'}`;
       const subTxt = fb.is_crowded_fallback ? `${baseSub} · Crowded fallback risk` : baseSub;
       const expNote = Math.abs(expArrM - schedArrM) >= 2 ? `, ~${fmtTime(expArrM)} exp.` : '';
       scens.push({
         id: `T${ti}F${origFi}`,
         title: fb.is_delayed_earlier_catch
-          ? `${fb.next_route_short} ~${fmtTime(fbEffDep)}`
-          : `${fb.next_route_short} ${fmtTime(fb.next_dep_min)}`,
+          ? `${formatTrainLabel(fb.next_route_short)} ~${fmtTime(fbEffDep)}`
+          : `${formatTrainLabel(fb.next_route_short)} ${fmtTime(fb.next_dep_min)}`,
         sub: subTxt,
         probVal: jp,
         prob: fmtScenarioProb(jp, hasItinForecast && (tn.catch_prob != null || jp > 0)),
@@ -1398,10 +1398,10 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
             : 'If missed (forecast unavailable): '
         }${
           fb.is_recovery_fallback
-            ? `if ${fb.missed_route_short || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)} recovers`
+            ? `if ${formatTrainLabel(fb.missed_route_short) || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)} recovers`
             : isCancelFb
-            ? `if ${fb.missed_route_short || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)} canceled`
-            : `miss ${fb.missed_route_short || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)}`
+            ? `if ${formatTrainLabel(fb.missed_route_short) || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)} canceled`
+            : `miss ${formatTrainLabel(fb.missed_route_short) || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)}`
         } at ${shortHubName(tn.station_name)} → ${tailSegs.map((s) => `${s.t} ${fmtTime(s.a)}`).join(' → ')} (${fmtTime(schedArrM)}${expNote})`,
         segs: [...prefixSegs, ...tailSegs],
         waits,

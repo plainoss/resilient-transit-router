@@ -356,7 +356,7 @@ export function OverviewTimeline({
     ? whiskerY + (compact ? 6 : 10)
     : barY + barH + (compact ? (hasSecondOverrunLane ? 13.5 : hasAnyOverrun ? 9 : 4) : 8);
   const desktopLabel = !compact && fb
-    ? `${pct(jp)} → ${fmtDur(whDur)} (${fmtTime(whEnd)}, ${fb.next_route_short})`
+    ? `${pct(jp)} → ${fmtDur(whDur)} (${fmtTime(whEnd)}, ${formatTrainLabel(fb.next_route_short)})`
     : '';
   const desktopEstW = desktopLabel.length * 6.0;
   const fitsDesktopRight = Boolean(!compact && desktopLabel && ex + 6 + desktopEstW < vbW - 4);
@@ -621,7 +621,7 @@ export function OverviewTimeline({
 
       {fb && (compact || !fitsDesktopRight) && (
         <div className="overview-fb-note" style={{ color: whClr }}>
-          Fallback: {pct(jp)} → {fmtDur(whDur)} ({fmtTime(whEnd)}, {fb.next_route_short})
+          Fallback: {pct(jp)} → {fmtDur(whDur)} ({fmtTime(whEnd)}, {formatTrainLabel(fb.next_route_short)})
         </div>
       )}
     </div>
