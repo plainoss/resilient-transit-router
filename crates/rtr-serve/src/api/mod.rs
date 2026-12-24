@@ -2530,7 +2530,7 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView + Sync, F: Fore
     ranked.truncate(MAX_SUFFIX_RECOURSE_WINDOWS);
 
     let suffix_cfg = rtr_routing::SuffixRecourseConfig {
-        max_transfers: req.max_transfers.min(2),
+        max_transfers: req.max_transfers.min(1),
         max_transfer_wait_sec: raptor_cfg
             .max_transfer_wait_sec
             .map_or(HUB_FALLBACK_MAX_TRANSFER_WAIT_SEC, |w| {
@@ -2551,13 +2551,43 @@ fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView + Sync, F: Fore
             },
         )
         .collect();
-    let batch_cands = rtr_routing::compute_hub_suffix_recourse(
+    let mut batch_cands = rtr_routing::compute_hub_suffix_recourse(
         view,
         &req.destination,
         &windows,
         &suffix_cfg,
         corridor,
     );
+    // Escalate to 2-transfer suffix recourse only for hub windows that had no
+    // direct or 1-transfer backup, avoiding Germany-wide Round-2 fan-out on
+    // busy hubs like Frankfurt/Mannheim/Berlin/Hamburg.
+    if req.max_transfers >= 2 {
+        let missing_indices: Vec<usize> = batch_cands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.is_empty().then_some(i))
+            .collect();
+        if !missing_indices.is_empty() {
+            let retry_windows: Vec<rtr_routing::HubRecourseWindow> = missing_indices
+                .iter()
+                .filter_map(|&i| windows.get(i).cloned())
+                .collect();
+            let mut retry_cfg = suffix_cfg;
+            retry_cfg.max_transfers = 2;
+            let retry_cands = rtr_routing::compute_hub_suffix_recourse(
+                view,
+                &req.destination,
+                &retry_windows,
+                &retry_cfg,
+                corridor,
+            );
+            for (orig_i, cands) in missing_indices.into_iter().zip(retry_cands) {
+                if let Some(slot) = batch_cands.get_mut(orig_i) {
+                    *slot = cands;
+                }
+            }
+        }
+    }
 
     let mut out = HubFallbackMap::new();
     for (win_idx, ((hub_idx, _, _, _, _, _), cands)) in

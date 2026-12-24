@@ -243,21 +243,14 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
     let mut seen_routes: HashSet<u32> = HashSet::new();
     let mut trip_allowed_cache: HashMap<u32, bool> = HashMap::new();
 
-    let is_trip_allowed = |trip: u32,
-                           cache: &mut HashMap<u32, bool>,
-                           meta_cache: &mut HashMap<u32, ViewTripMeta>|
-     -> bool {
+    let is_trip_allowed = |trip: u32, cache: &mut HashMap<u32, bool>| -> bool {
         if let Some(&ok) = cache.get(&trip) {
             return ok;
         }
         let ok = if view.trip_state(trip).is_unavailable() {
             false
-        } else if let Some(meta) = meta_cache.get(&trip).cloned().or_else(|| {
-            let m = view.trip_meta(trip)?;
-            meta_cache.insert(trip, m.clone());
-            Some(m)
-        }) {
-            mode_allows_service(cfg.mode, meta.is_long_distance)
+        } else if let Some(is_ld) = view.trip_is_long_distance(trip) {
+            mode_allows_service(cfg.mode, is_ld)
         } else {
             false
         };
@@ -273,7 +266,7 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                 continue;
             }
             for trip in view.route_trips(route_idx) {
-                if !is_trip_allowed(trip, &mut trip_allowed_cache, &mut meta_cache) {
+                if !is_trip_allowed(trip, &mut trip_allowed_cache) {
                     continue;
                 }
                 let trip_has_rt = view.has_trip_rt(trip);
@@ -421,7 +414,7 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
 
         for route_idx in route_list {
             for trip in view.route_trips(route_idx) {
-                if !is_trip_allowed(trip, &mut trip_allowed_cache, &mut meta_cache) {
+                if !is_trip_allowed(trip, &mut trip_allowed_cache) {
                     continue;
                 }
                 let trip_has_rt = view.has_trip_rt(trip);
