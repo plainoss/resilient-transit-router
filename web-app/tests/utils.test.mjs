@@ -29,6 +29,7 @@ import {
   liveBadgeState,
   matchesStationFilter,
   okToneClass,
+  shallowSearchEqual,
   simulatedLegDelayMin,
   topFallbackOf,
   transferRiskAssessment,
@@ -982,4 +983,22 @@ test('itinPlanDur preserves scheduled duration on live-delayed departure and use
     has_delayed_earlier_catch: false,
   });
   assert.equal(itinPlanDur(missingSchedDur), 77);
+});
+
+test('shallowSearchEqual detects Earlier winStart/winSpan updates and ignores omitted undefined keys', () => {
+  const before = { from: 'Lübeck Hbf', to: 'Konstanz Bahnhof', time: '07:45', winStart: 465, winSpan: 564 };
+  const afterEarlier = { from: 'Lübeck Hbf', to: 'Konstanz Bahnhof', time: '07:45', winStart: 345, winSpan: 684 };
+  assert.equal(shallowSearchEqual(before, afterEarlier), false);
+
+  const sameDifferentOrder = { winSpan: 684, time: '07:45', to: 'Konstanz Bahnhof', from: 'Lübeck Hbf', winStart: 345 };
+  assert.equal(shallowSearchEqual(afterEarlier, sameDifferentOrder), true);
+
+  assert.equal(
+    shallowSearchEqual({ from: 'A', to: 'B', winStart: undefined }, { from: 'A', to: 'B' }),
+    true
+  );
+  assert.equal(
+    shallowSearchEqual({ from: 'A', to: 'B', winStart: 0 }, { from: 'A', to: 'B', winStart: undefined }),
+    false
+  );
 });

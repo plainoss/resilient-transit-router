@@ -18,6 +18,7 @@ import {
   extractApiErrorMessage,
   fmtShortTime,
   parseHHMM,
+  shallowSearchEqual,
   todayLocalISO,
 } from '../utils';
 
@@ -336,10 +337,19 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     )
   );
 
+  const [activeSearch, setActiveSearch] = useState<PlannerSearch>({
+    from: DEFAULT_FROM,
+    to: DEFAULT_TO,
+  });
   const reqSeqRef = useRef(0);
   const activeFetchAbortRef = useRef<AbortController | null>(null);
   const hubWalkDebounceRef = useRef<number | null>(null);
-  const activeSearchRef = useRef<PlannerSearch>({ from: DEFAULT_FROM, to: DEFAULT_TO });
+  const activeSearchRef = useRef<PlannerSearch>(activeSearch);
+
+  const commitActiveSearch = useCallback((next: PlannerSearch) => {
+    activeSearchRef.current = next;
+    setActiveSearch((prev) => (shallowSearchEqual(prev, next) ? prev : next));
+  }, []);
   const minDepOverrideRef = useRef<number | null>(null);
   const loadedMinDepMinRef = useRef<number | null>(null);
   const routeDataRef = useRef<RouteApiResponse | null>(null);
@@ -555,7 +565,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
 
   const syncSearchAndFetch = useCallback(
     (search: PlannerSearch) => {
-      activeSearchRef.current = search;
+      commitActiveSearch(search);
       const normSim = search.sim?.trim() || undefined;
       if (normSim !== lastSearchSimRef.current) {
         lastSearchSimRef.current = normSim;
@@ -581,7 +591,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       minDepOverrideRef.current = null;
       executeFetch(search, null, undefined, undefined, false, true);
     },
-    [executeFetch]
+    [executeFetch, commitActiveSearch]
   );
 
   const applyHubWalksUpdate = useCallback(
@@ -820,7 +830,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     (simStr: string) => {
       const nextSim = simStr || undefined;
       lastSearchSimRef.current = nextSim;
-      activeSearchRef.current = { ...activeSearchRef.current, sim: nextSim };
+      commitActiveSearch({ ...activeSearchRef.current, sim: nextSim });
       if (!nextSim || !router.state.location.pathname.startsWith('/hotspots')) {
         void router.navigate({
           to: '.',
@@ -838,7 +848,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         } as never);
       }
     },
-    [router]
+    [router, commitActiveSearch]
   );
 
   const injectDisruption = useCallback(
@@ -880,7 +890,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         loading,
         error,
         loadedMinDepMin,
-        activeSearch: activeSearchRef.current,
+        activeSearch,
         hubWalks,
         simOverrides,
         simParam,

@@ -2045,3 +2045,15 @@ export function buildDelayPdfCurve(
 
   return { maxX, points, zones, ticks, tailProb };
 }
+
+/** Shallow equality for PlannerSearch objects (treating omitted keys and `undefined` as equal). */
+export function shallowSearchEqual(a: PlannerSearch, b: PlannerSearch): boolean {
+  if (a === b) return true;
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const keys = new Set([...Object.keys(aRec), ...Object.keys(bRec)]);
+  for (const k of keys) {
+    if (aRec[k] !== bRec[k]) return false;
+  }
+  return true;
+}
