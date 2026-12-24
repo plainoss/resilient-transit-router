@@ -925,6 +925,10 @@ test('formatTrainLabel deduplicates doubled cross-border category prefixes', () 
   assert.equal(formatTrainLabel('EC EC8', 'EC'), 'EC8');
   assert.equal(formatTrainLabel('RE 1', 'RE'), 'RE 1');
   assert.equal(formatTrainLabel('IC 87', 'IC'), 'IC 87');
+  assert.equal(formatTrainLabel('TGV 9552', 'FV'), 'TGV 9552');
+  assert.equal(formatTrainLabel('RS4', 'REG'), 'RS4');
+  assert.equal(formatTrainLabel('WB 962', 'FV'), 'WB 962');
+  assert.equal(formatTrainLabel('RE1', 'REG'), 'RE1');
 });
 
 test('transferRiskAssessment uses sim tag instead of live for simulated incoming leg delays', () => {

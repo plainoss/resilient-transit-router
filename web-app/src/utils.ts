@@ -288,6 +288,9 @@ export function truncationBannerText(
   return `Showing ${loaded} of ${totalCandidates} connections — narrow the time window or click `;
 }
 
+const KNOWN_BRAND_PREFIX_RE = /^(ICE|IC|EC|ECE|TGV|THA|RJX|RJ|NJ|EN|WB|FLX|EST|MEX|IRE|RE|RB|RS|TER|SN|IR|CNL|S|D)(\s|\d|$)/i;
+const GENERIC_CAT_TOKENS = new Set(['FV', 'REG', 'NV', 'SPNV', 'LR', 'RAIL', 'TRAIN']);
+
 export function formatTrainLabel(routeShort?: string | null, trainCat?: string | null): string {
   const raw = String(routeShort || '').trim().replace(/\s+/g, ' ');
   const cat = String(trainCat || '').trim();
@@ -306,6 +309,11 @@ export function formatTrainLabel(routeShort?: string | null, trainCat?: string |
   const rawUp = raw.toUpperCase();
   const catUp = cat.toUpperCase();
   if (rawUp === catUp || rawUp.startsWith(`${catUp} `) || rawUp.startsWith(catUp)) {
+    return raw;
+  }
+  // Never prepend generic umbrella categories (e.g. "FV TGV 9552", "REG RS4")
+  // or prepend another category when `raw` already carries a rail brand prefix.
+  if (GENERIC_CAT_TOKENS.has(catUp) || KNOWN_BRAND_PREFIX_RE.test(raw)) {
     return raw;
   }
   return `${cat} ${raw}`;

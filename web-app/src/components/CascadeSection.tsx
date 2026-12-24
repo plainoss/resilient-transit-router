@@ -199,7 +199,9 @@ export const CascadeSection = memo(function CascadeSection({
           <button type="button" className="link-toggle-btn cascade-rare-btn" onClick={onToggleRare}>
             {showRare || rareSelected
               ? `Hide ${rareScens.length} rare`
-              : `+${rareScens.length} rare (${rareSum > 0 && rareSum < 0.005 ? '<1%' : pct(rareSum)})`}
+              : rareSum === 0
+                ? `+${rareScens.length} rare`
+                : `+${rareScens.length} rare (${rareSum < 0.005 ? '<1%' : pct(rareSum)})`}
           </button>
         )}
       </div>

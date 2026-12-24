@@ -702,13 +702,14 @@ impl<'a> TimetableView for TimetableRtView<'a> {
                     (!prev.is_unavailable() && prev.state != RealtimeState::NoData)
                         .then_some(prev.dep_delay_sec.or(prev.arr_delay_sec))
                         .flatten()
-                });
+                })
+                // Never propagate an upstream early arrival (< 0) forward as a
+                // departure/arrival delay — German passenger trains wait for Planabfahrt.
+                .map(|d| d.max(0));
             if let Some(d) = upstream_d {
                 if state == RealtimeState::NoData {
                     state = if d > 0 {
                         RealtimeState::Delayed(d)
-                    } else if d < 0 {
-                        RealtimeState::Early(d)
                     } else {
                         RealtimeState::Scheduled
                     };

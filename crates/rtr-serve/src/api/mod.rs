@@ -4322,6 +4322,28 @@ fn build_itinerary_views_with_hub_fallbacks(
                     } else {
                         advice.and_then(|a| a.portion_warning.clone())
                     };
+                    let leg_rt_state = if l.rt_state.is_unavailable()
+                        || matches!(
+                            l.rt_state,
+                            RealtimeState::Added
+                                | RealtimeState::Duplicated
+                                | RealtimeState::TrackChanged
+                        ) {
+                        l.rt_state
+                    } else {
+                        match (l.dep_delay_sec, l.arr_delay_sec) {
+                            (Some(d), Some(a)) if d > 0 || a > 0 => {
+                                RealtimeState::Delayed(d.max(a))
+                            }
+                            (Some(d), None) if d > 0 => RealtimeState::Delayed(d),
+                            (None, Some(a)) if a > 0 => RealtimeState::Delayed(a),
+                            (Some(d), Some(a)) if d < 0 || a < 0 => RealtimeState::Early(d.min(a)),
+                            (Some(d), None) if d < 0 => RealtimeState::Early(d),
+                            (None, Some(a)) if a < 0 => RealtimeState::Early(a),
+                            (Some(_), _) | (_, Some(_)) => RealtimeState::Scheduled,
+                            (None, None) => l.rt_state,
+                        }
+                    };
                     LegApiView {
                         trip_idx: l.trip_idx,
                         line_name: l.line_name.clone(),
@@ -4337,7 +4359,7 @@ fn build_itinerary_views_with_hub_fallbacks(
                         rt_arr: l.rt_arr,
                         dep_delay_sec: l.dep_delay_sec,
                         arr_delay_sec: l.arr_delay_sec,
-                        rt_state: l.rt_state,
+                        rt_state: leg_rt_state,
                         track_changed: l.track_changed,
                         is_stay_seated_from_prev: l.is_stay_seated_from_prev,
                         transfer_walk_before_sec: l.transfer_walk_before_sec,

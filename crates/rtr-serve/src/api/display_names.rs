@@ -13,7 +13,29 @@ pub(super) fn canonical_route_short_key(label: &str) -> String {
 }
 
 pub(super) fn format_train_label(raw_short: &str, train_cat: &str) -> String {
-    rtr_routing::format_display_train_label(raw_short, train_cat)
+    let formatted = rtr_routing::format_display_train_label(raw_short, train_cat);
+    // Deduplicate doubled leading category tokens emitted by cross-border GTFS
+    // feeds (e.g. "IC IC" -> "IC", "EC ECM" -> "ECM", "ICE ICE 11" -> "ICE 11").
+    if let Some((first, rest)) = formatted.split_once(' ') {
+        let rest_t = rest.trim_start();
+        let first_up = first.to_ascii_uppercase();
+        let second = rest_t
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if !first_up.is_empty()
+            && (second == first_up
+                || (second.starts_with(&first_up)
+                    && second
+                        .as_bytes()
+                        .get(first_up.len())
+                        .is_some_and(u8::is_ascii_alphanumeric)))
+        {
+            return rest_t.to_string();
+        }
+    }
+    formatted
 }
 
 pub(super) fn resolve_route_short(

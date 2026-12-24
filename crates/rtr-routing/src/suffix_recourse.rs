@@ -200,7 +200,7 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
         return vec![Vec::new(); windows.len()];
     }
     // Bound latest arrival we consider so overnight dead-end trains are skipped immediately.
-    let max_suffix_span_sec: i64 = 12 * 3600;
+    let max_suffix_span_sec: i64 = 8 * 3600;
     let global_max_arr = global_max_dep.saturating_add(max_suffix_span_sec);
 
     // Helper: record a candidate suffix at any stop whose cluster matches a requested window.
@@ -279,6 +279,14 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                 let trip_has_rt = view.has_trip_rt(trip);
                 let mut best_alight: Option<(usize, u32, i64)> = None;
                 view.with_trip_stop_times(trip, |sts| {
+                    if !trip_has_rt
+                        && !sts.is_empty()
+                        && let (Some(first), Some(last)) = (sts.get(0), sts.get(sts.len() - 1))
+                        && (last.sched_arr.get() < global_min_dep
+                            || first.sched_dep.get() > global_max_arr)
+                    {
+                        return;
+                    }
                     for pos in (0..sts.len()).rev() {
                         let Some(st) = sts.get(pos) else {
                             continue;
@@ -350,18 +358,21 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
         if marked_stops.is_empty() {
             break;
         }
-        // Build arrival targets `v -> Vec<(walk_base, min_tx_scaled, &SuffixState)>`
-        // including same-stop transfers (`v == u`) and footpath-connected stops.
+        // Build arrival target references `v -> Vec<(walk_base, min_tx_scaled, from_u, suffix_idx)>`
+        // without cloning `SuffixState`s across every footpath neighbor.
         let mut target_stops: HashSet<u32> = HashSet::new();
         let mut unique_marked: Vec<u32> = std::mem::take(&mut marked_stops);
         unique_marked.sort_unstable();
         unique_marked.dedup();
 
-        let mut arrival_targets: HashMap<u32, Vec<(u32, i64, SuffixState)>> = HashMap::new();
+        let mut arrival_targets: HashMap<u32, Vec<(u32, i64, u32, usize)>> = HashMap::new();
         for u in unique_marked {
             let Some(suffixes) = cur_frontier.get(&u) else {
                 continue;
             };
+            if suffixes.is_empty() {
+                continue;
+            }
             // Same-stop transfer target.
             let same_base = view.base_transfer_sec(u, u);
             let same_scaled = i64::from(scale_intermediate_transfer_sec(
@@ -370,8 +381,8 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                 1.0,
             ));
             let same_entry = arrival_targets.entry(u).or_default();
-            for s in suffixes {
-                same_entry.push((same_base, same_scaled, s.clone()));
+            for s_idx in 0..suffixes.len() {
+                same_entry.push((same_base, same_scaled, u, s_idx));
             }
             target_stops.insert(u);
             // Footpath-connected transfer targets (assuming footpaths are symmetric;
@@ -381,12 +392,17 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                 if v == u || is_dest_stop.get(v as usize).copied().unwrap_or(false) {
                     continue;
                 }
+                if let Some(corr) = corridor
+                    && !corr.is_stop_reachable(v)
+                {
+                    continue;
+                }
                 let base_w = view.base_transfer_sec(v, u);
                 let scaled_w =
                     i64::from(scale_intermediate_transfer_sec(base_w, cfg.walk_pace, 1.0));
                 let entry = arrival_targets.entry(v).or_default();
-                for s in suffixes {
-                    entry.push((base_w, scaled_w, s.clone()));
+                for s_idx in 0..suffixes.len() {
+                    entry.push((base_w, scaled_w, u, s_idx));
                 }
                 target_stops.insert(v);
             }
@@ -413,8 +429,16 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                 // continuation that later revisits a boarding hub cluster cannot shadow
                 // a slightly slower clean continuation discovered earlier on the trip.
                 const MAX_CONT_PER_TRIP: usize = 8;
-                let mut conts: Vec<(usize, u32, i64, u32, SuffixState)> = Vec::new();
+                let mut conts: Vec<(usize, u32, i64, u32, &SuffixState)> = Vec::new();
                 view.with_trip_stop_times(trip, |sts| {
+                    if !trip_has_rt
+                        && !sts.is_empty()
+                        && let (Some(first), Some(last)) = (sts.get(0), sts.get(sts.len() - 1))
+                        && (last.sched_arr.get() < global_min_dep
+                            || first.sched_dep.get() > global_max_arr)
+                    {
+                        return;
+                    }
                     for pos in (0..sts.len()).rev() {
                         let Some(st) = sts.get(pos) else {
                             continue;
@@ -440,7 +464,12 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                             && let Some(cands) = arrival_targets.get(&st.stop)
                         {
                             let al_cl = view.cluster_of_stop(st.stop);
-                            for (base_w, scaled_w, onward) in cands {
+                            for (base_w, scaled_w, from_u, s_idx) in cands {
+                                let Some(onward) =
+                                    cur_frontier.get(from_u).and_then(|v| v.get(*s_idx))
+                                else {
+                                    continue;
+                                };
                                 let wait = onward.eff_dep.saturating_sub(eff_arr);
                                 if wait < *scaled_w
                                     || wait > scaled_w.saturating_add(cfg.max_transfer_wait_sec)
@@ -459,16 +488,12 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                                 {
                                     continue;
                                 }
-                                let onward_clusters: Vec<Option<&ClusterId>> = onward
-                                    .legs
-                                    .iter()
-                                    .flat_map(|l| {
-                                        [
-                                            view.cluster_of_stop(l.board_stop),
-                                            view.cluster_of_stop(l.alight_stop),
-                                        ]
+                                let onward_touches = |cl_opt: Option<&ClusterId>| {
+                                    onward.legs.iter().any(|ol| {
+                                        view.cluster_of_stop(ol.board_stop) == cl_opt
+                                            || view.cluster_of_stop(ol.alight_stop) == cl_opt
                                     })
-                                    .collect();
+                                };
                                 let dominated_by_existing =
                                     conts.iter().any(|(_, _, _, _, cur)| {
                                         if (cur.eff_arr, cur.legs.len())
@@ -480,14 +505,14 @@ pub fn compute_hub_suffix_recourse<T: TimetableView>(
                                         // is already touched by `onward` (so `cur` never fails a loop
                                         // check that `onward` would pass).
                                         cur.legs.iter().all(|l| {
-                                            onward_clusters
-                                                .contains(&view.cluster_of_stop(l.board_stop))
-                                                && onward_clusters
-                                                    .contains(&view.cluster_of_stop(l.alight_stop))
+                                            onward_touches(view.cluster_of_stop(l.board_stop))
+                                                && onward_touches(
+                                                    view.cluster_of_stop(l.alight_stop),
+                                                )
                                         })
                                     });
                                 if !dominated_by_existing {
-                                    conts.push((pos, st.stop, eff_arr, *base_w, onward.clone()));
+                                    conts.push((pos, st.stop, eff_arr, *base_w, onward));
                                     conts.sort_unstable_by_key(|(_, _, _, _, c)| {
                                         (c.eff_arr, c.legs.len())
                                     });
@@ -650,7 +675,7 @@ fn materialize_suffix<T: TimetableView>(
                 if d > 0 {
                     RealtimeState::Delayed(d)
                 } else if d < 0 {
-                    RealtimeState::Early(d.abs())
+                    RealtimeState::Early(d)
                 } else {
                     RealtimeState::Scheduled
                 }
