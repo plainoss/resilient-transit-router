@@ -1636,6 +1636,13 @@ impl TripMatcher {
 
                 let tr_cat = normalize_train_category(&line.service_class);
                 let exact_cat_mismatch = norm_cat.is_empty() || norm_cat != tr_cat;
+                // When only one endpoint is provided, disallow family-only
+                // cross-brand matches (e.g. `RJX` hijacking `ICE` at the same
+                // departure minute). Opaque `"FV"` retries have `norm_cat == "FV"`
+                // so `exact_cat_mismatch` is already `false`.
+                if (origin_cluster.is_none() || dest_cluster.is_none()) && exact_cat_mismatch {
+                    continue;
+                }
                 let rank = (tier, exact_cat_mismatch, diff_i64);
                 match best_rank {
                     None => {
@@ -3614,6 +3621,131 @@ mod tests {
         assert_eq!(
             rows2.first().unwrap().ifopt.as_deref(),
             Some("de:09162:100")
+        );
+    }
+
+    #[test]
+    fn single_stop_missing_endpoint_rejects_cross_brand_hs_hijack() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "00".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let muc = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("MUC").unwrap(),
+                name: "München Hbf".into(),
+                lat: 48.1402,
+                lon: 11.5583,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let ham = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("HAM").unwrap(),
+                name: "Hamburg-Altona".into(),
+                lat: 53.552,
+                lon: 9.935,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let l_ice = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ICE42").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "ICE 42".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let dep_ts = 1_798_115_280i64; // 13:28 CET
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_ice,
+            id: TripId::new("tcce").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: String::new(),
+            headsign: "Hamburg-Altona".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    muc,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(dep_ts),
+                        dep: SchedEpoch::from_utc(dep_ts),
+                        seq: 0,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    ham,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(dep_ts + 20_000),
+                        dep: SchedEpoch::from_utc(dep_ts + 20_000),
+                        seq: 1,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let matcher = TripMatcher::build(&tt);
+        let muc_cl = tt.cluster_of(StopIdx(muc)).unwrap();
+        let ham_cl = tt.cluster_of(StopIdx(ham)).unwrap();
+
+        // RJX 67 with unresolved foreign destination (None) must NOT hijack ICE 1072.
+        assert_eq!(
+            matcher.match_by_single_stop_and_endpoints(
+                &tt,
+                muc_cl,
+                TripEventKind::Departure,
+                EpochSec::new(dep_ts),
+                "RJX",
+                Some(muc_cl),
+                None,
+                180,
+            ),
+            None
+        );
+        // Exact ICE brand still matches cleanly when both endpoints resolve.
+        assert!(
+            matcher
+                .match_by_single_stop_and_endpoints(
+                    &tt,
+                    muc_cl,
+                    TripEventKind::Departure,
+                    EpochSec::new(dep_ts),
+                    "ICE",
+                    Some(muc_cl),
+                    Some(ham_cl),
+                    180,
+                )
+                .is_some()
         );
     }
 }
