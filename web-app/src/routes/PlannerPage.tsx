@@ -17,6 +17,7 @@ import { FORECAST_WARMING_BANNER, forecastLabel, horizonNoticeText } from '../fo
 import type { PlannerSearch, SortMode } from '../types';
 import {
   addDaysISO,
+  canceledReasonCopy,
   canceledTimeFlags,
   compareItinerariesByBest,
   compareItinerariesByTime,
@@ -67,6 +68,7 @@ export function PlannerPage() {
     loading,
     error,
     hubWalks,
+    simOverrides,
     clearAllHubWalks,
     syncSearchAndFetch,
     loadLater,
@@ -968,7 +970,7 @@ export function PlannerPage() {
                             <strong className="u4b-dur-est is-muted">{fmtDur(planDur)}</strong>
                             <span
                               className="u-ok-pill tone-bad"
-                              title={r.canceled_reason || 'Canceled in live feeds'}
+                              title={canceledReasonCopy(r, simOverrides).title}
                             >
                               Canceled
                             </span>
@@ -1024,7 +1026,7 @@ export function PlannerPage() {
                   <div className="u-trs">
                     {isCanceled ? (
                       <span className="u-cancel-reason">
-                        {r.canceled_reason || 'Does not run as scheduled'}
+                        {canceledReasonCopy(r, simOverrides).label}
                       </span>
                     ) : (
                       <>
