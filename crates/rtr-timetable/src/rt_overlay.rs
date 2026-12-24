@@ -56,12 +56,14 @@ pub const INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC: i32 = 480;
 /// untouched. At the final terminus stop (`n - 1`) with `sched_dep <= sched_arr`
 /// (no onward departure), clears a bogus `dep_delay_sec` that diverges from
 /// `arr_delay_sec` by `>= 15 min` (e.g. return-trip delay leaking onto Basel SBB).
-/// Full-stop interior dips require both immediate neighbors active and scheduled
-/// dwell `<= 5 min`. Single-half arrival dips compare against the nearest prior
-/// observed delay (scanning across `NoData` stops, stopping immediately at any
-/// `Skipped`/`Cancelled` stop so partial-cancellation restart stops are
-/// preserved); single-half departure dips symmetrically use the nearest next
-/// observed delay. On longer dwells (`> 5 min`), single-half dips trigger only
+/// Full-stop interior dips use the nearest prior/next observed delays (scanning
+/// across `NoData` stops, stopping immediately at any `Skipped`/`Cancelled` stop
+/// so partial-cancellation restart stops are preserved) on scheduled dwell
+/// `<= 5 min`, catching both near-zero dips (`<= 5 min`) and sharp single-stop
+/// downward spikes where every present delay half drops by `>= 15 min` below
+/// both neighbors (e.g. S-Bahn 20 min headway bleed `+35m -> +15/+14m -> +34m`).
+/// Single-half arrival/departure dips use the same `nearest_prev`/`nearest_next`
+/// references. On longer dwells (`> 5 min`), single-half dips trigger only
 /// when the intra-stop gap greatly exceeds `dwell_sec` (arrival dip:
 /// `dep - arr >= dwell_sec + 15 min`; departure dip: `arr - dep > dwell_sec`,
 /// i.e. impossible `rt_dep < rt_arr`).
@@ -107,12 +109,7 @@ pub fn suppress_bogus_interior_dips(
     let mut suppressed = 0u64;
 
     for pos in 1..(n - 1) {
-        let (Some(&prev), Some(&curr), Some(&next), Some(sched)) = (
-            snap.get(pos - 1),
-            snap.get(pos),
-            snap.get(pos + 1),
-            sched_stops.get(pos),
-        ) else {
+        let (Some(&curr), Some(sched)) = (snap.get(pos), sched_stops.get(pos)) else {
             continue;
         };
         if curr.is_unavailable() || curr.state == RealtimeState::NoData {
@@ -120,14 +117,6 @@ pub fn suppress_bogus_interior_dips(
         }
         let dwell_sec = sched.dep.get().saturating_sub(sched.arr.get()).max(0);
         let is_short_dwell = dwell_sec <= INTERIOR_DIP_MAX_SCHED_DWELL_SEC;
-        let prev_active = !prev.is_unavailable() && prev.state != RealtimeState::NoData;
-        let next_active = !next.is_unavailable() && next.state != RealtimeState::NoData;
-        let prev_d = prev_active
-            .then(|| prev.dep_delay_sec.or(prev.arr_delay_sec))
-            .flatten();
-        let next_d = next_active
-            .then(|| next.arr_delay_sec.or(next.dep_delay_sec))
-            .flatten();
         let prev_obs_d = nearest_prev.get(pos).copied().flatten();
         let next_obs_d = nearest_next.get(pos).copied().flatten();
 
@@ -135,8 +124,9 @@ pub fn suppress_bogus_interior_dips(
             continue;
         };
 
-        // Case A: full-stop near-zero dip between two strongly delayed neighbors
-        // (e.g. +44m -> 0/0m -> +44m, +50m -> 0/+1m -> +49m) at short dwells.
+        // Case A: full-stop near-zero dip or sharp single-stop downward spike
+        // (e.g. +44m -> 0/0m -> +44m, S11 +20m -> None -> 0/+1m -> +19m, or
+        // S1 +36m -> +16/+15m -> +35m headway bleed) at short dwells.
         let curr_rep = curr.dep_delay_sec.or(curr.arr_delay_sec);
         let all_curr_low = curr_rep.is_some()
             && curr
@@ -146,20 +136,29 @@ pub fn suppress_bogus_interior_dips(
                 .dep_delay_sec
                 .is_none_or(|d| d <= INTERIOR_DIP_MAX_CURR_DELAY_SEC);
         if is_short_dwell
-            && all_curr_low
-            && let (Some(pd), Some(nd)) = (prev_d, next_d)
+            && curr_rep.is_some()
+            && let (Some(pd), Some(nd)) = (prev_obs_d, next_obs_d)
             && pd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
             && nd >= INTERIOR_DIP_MIN_NEIGHBOR_DELAY_SEC
         {
-            let interp = ((i64::from(pd) + i64::from(nd)) / 2) as i32;
-            let arr_d = curr.arr_delay_sec.map(|_| interp);
-            let dep_d = curr.dep_delay_sec.map(|_| interp);
-            let mut repaired = StopEventRt::from_delays(arr_d, dep_d);
-            repaired.track_changed = curr.track_changed;
-            repaired.uncertainty_sec = None;
-            *slot = repaired;
-            suppressed = suppressed.saturating_add(1);
-            continue;
+            let all_curr_sharp_drop = curr.arr_delay_sec.is_none_or(|d| {
+                pd.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                    && nd.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+            }) && curr.dep_delay_sec.is_none_or(|d| {
+                pd.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+                    && nd.saturating_sub(d) >= INTERIOR_DIP_HALF_MIN_DROP_SEC
+            });
+            if all_curr_low || all_curr_sharp_drop {
+                let interp = ((i64::from(pd) + i64::from(nd)) / 2) as i32;
+                let arr_d = curr.arr_delay_sec.map(|_| interp);
+                let dep_d = curr.dep_delay_sec.map(|_| interp);
+                let mut repaired = StopEventRt::from_delays(arr_d, dep_d);
+                repaired.track_changed = curr.track_changed;
+                repaired.uncertainty_sec = None;
+                *slot = repaired;
+                suppressed = suppressed.saturating_add(1);
+                continue;
+            }
         }
 
         // Case B: single-half bogus dip where either arrival or departure drops
@@ -2824,5 +2823,70 @@ mod tests {
         ];
         assert_eq!(suppress_bogus_interior_dips(&mut ev_long, &sched(600)), 0);
         assert_eq!(ev_long[1].dep_delay_sec, Some(0));
+    }
+
+    #[test]
+    fn repairs_sbahn_headway_dip_spikes_and_preserves_gradual_recovery() {
+        let sched = |n: usize, dwell: i64| -> Vec<StopTime> {
+            (0..n)
+                .map(|i| {
+                    let arr = 1_766_398_800 + (i as i64) * 180;
+                    StopTime {
+                        arr: SchedEpoch::from_utc(arr),
+                        dep: SchedEpoch::from_utc(arr + dwell),
+                        seq: i as u32,
+                        pickup: true,
+                        drop_off: true,
+                    }
+                })
+                .collect()
+        };
+
+        // 1. S11 (9c7i) Köln Hbf +20m -> Hansaring None -> Köln-Nippes 0/+1m -> +19/+20m.
+        let mut ev_s11 = vec![
+            StopEventRt::from_delays(None, Some(1200)),
+            StopEventRt::NO_DATA,
+            StopEventRt::from_delays(Some(0), Some(60)),
+            StopEventRt::from_delays(Some(1140), Some(1200)),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_s11, &sched(4, 0)), 1);
+        assert_eq!(ev_s11[2].arr_delay_sec, Some(1170));
+        assert_eq!(ev_s11[2].dep_delay_sec, Some(1170));
+
+        // 2. S1 (ua9j) +36m -> Dortmund-Kley +16/+15m -> +35m (20m headway spike > 5m floor).
+        let mut ev_s1 = vec![
+            StopEventRt::from_delays(Some(2160), Some(2160)),
+            StopEventRt::from_delays(Some(960), Some(900)),
+            StopEventRt::from_delays(Some(2100), Some(2100)),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_s1, &sched(3, 0)), 1);
+        assert_eq!(ev_s1[1].arr_delay_sec, Some(2130));
+        assert_eq!(ev_s1[1].dep_delay_sec, Some(2130));
+
+        // 3. Negative guard: legitimate gradual recovery (+35m -> +25m -> +15m) untouched.
+        let mut ev_rec = vec![
+            StopEventRt::from_delays(Some(2100), Some(2100)),
+            StopEventRt::from_delays(Some(1500), Some(1500)),
+            StopEventRt::from_delays(Some(900), Some(900)),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_rec, &sched(3, 0)), 0);
+        assert_eq!(ev_rec[1].arr_delay_sec, Some(1500));
+        assert_eq!(ev_rec[1].dep_delay_sec, Some(1500));
+
+        // 4. Negative guard: Skipped boundary resets nearest_prev (S11 0/+1m after Skipped untouched).
+        let mut ev_skip = vec![
+            StopEventRt::from_delays(None, Some(1200)),
+            StopEventRt {
+                arr_delay_sec: None,
+                dep_delay_sec: None,
+                state: RealtimeState::Skipped,
+                track_changed: false,
+                uncertainty_sec: None,
+            },
+            StopEventRt::from_delays(Some(0), Some(60)),
+            StopEventRt::from_delays(Some(1140), Some(1200)),
+        ];
+        assert_eq!(suppress_bogus_interior_dips(&mut ev_skip, &sched(4, 0)), 0);
+        assert_eq!(ev_skip[2].arr_delay_sec, Some(0));
     }
 }
