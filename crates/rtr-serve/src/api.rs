@@ -4624,6 +4624,101 @@ fn prune_candidates_pre_mc_to_cap(
     });
 }
 
+/// Truncates `kept` to `effective_limit` while allowing up to `effective_limit / 4`
+/// (gated to `effective_limit >= 10` so tight caps like `limit=5` never drop
+/// viable options) earliest primary live-canceled representatives — the single
+/// best per `(scheduled_dep_min, scheduled_arr_min)` slot (fewest transfers,
+/// shortest scheduled duration, then `id`) — to compete normally on arrival
+/// time. Duplicate canceled permutations and canceled rows beyond the cap stay
+/// deprioritized behind viable itineraries so storms cannot flood the cap.
+fn truncate_keeping_primary_canceled(
+    kept: &mut Vec<ItineraryApiView>,
+    effective_limit: usize,
+    is_winner: impl Fn(&str) -> bool,
+    touches_sim: impl Fn(&ItineraryApiView) -> bool,
+) {
+    let max_primary_canceled = if effective_limit >= 10 {
+        effective_limit / 4
+    } else {
+        0
+    };
+    let mut primary_canceled_indices: HashSet<usize> = HashSet::new();
+    if max_primary_canceled > 0 {
+        let mut best_canceled_by_slot: HashMap<(i64, i64), usize> = HashMap::new();
+        for (idx, it) in kept.iter().enumerate() {
+            if !it.is_canceled {
+                continue;
+            }
+            let key = (it.scheduled_dep_min, it.scheduled_arr_min);
+            best_canceled_by_slot
+                .entry(key)
+                .and_modify(|best_idx| {
+                    let Some(cur) = kept.get(*best_idx) else {
+                        *best_idx = idx;
+                        return;
+                    };
+                    let ord = it
+                        .transfers
+                        .cmp(&cur.transfers)
+                        .then_with(|| {
+                            it.scheduled_duration_min
+                                .total_cmp(&cur.scheduled_duration_min)
+                        })
+                        .then_with(|| it.id.cmp(&cur.id));
+                    if ord.is_lt() {
+                        *best_idx = idx;
+                    }
+                })
+                .or_insert(idx);
+        }
+        let mut primaries: Vec<usize> = best_canceled_by_slot.into_values().collect();
+        primaries.sort_by(|&ia, &ib| {
+            let (Some(a), Some(b)) = (kept.get(ia), kept.get(ib)) else {
+                return ia.cmp(&ib);
+            };
+            a.scheduled_arr_min
+                .cmp(&b.scheduled_arr_min)
+                .then_with(|| a.transfers.cmp(&b.transfers))
+                .then_with(|| {
+                    a.scheduled_duration_min
+                        .total_cmp(&b.scheduled_duration_min)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        primaries.truncate(max_primary_canceled);
+        primary_canceled_indices.extend(primaries);
+    }
+    let mut tagged: Vec<(bool, ItineraryApiView)> = kept
+        .drain(..)
+        .enumerate()
+        .map(|(idx, it)| {
+            let is_dup_canceled = it.is_canceled && !primary_canceled_indices.contains(&idx);
+            (is_dup_canceled, it)
+        })
+        .collect();
+    tagged.sort_by(|(a_dup, a), (b_dup, b)| {
+        let a_sim = touches_sim(a);
+        let b_sim = touches_sim(b);
+        let a_deprio = *a_dup && !a_sim;
+        let b_deprio = *b_dup && !b_sim;
+        let aw = is_winner(&a.id);
+        let bw = is_winner(&b.id);
+        a_deprio
+            .cmp(&b_deprio)
+            .then_with(|| b_sim.cmp(&a_sim))
+            .then_with(|| bw.cmp(&aw))
+            .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
+            .then_with(|| a.transfers.cmp(&b.transfers))
+            .then_with(|| {
+                a.scheduled_duration_min
+                    .total_cmp(&b.scheduled_duration_min)
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    tagged.truncate(effective_limit);
+    kept.extend(tagged.into_iter().map(|(_, it)| it));
+}
+
 async fn execute_route(
     state: &Arc<AppState>,
     snapshot: WorldSnapshot,
@@ -5069,26 +5164,7 @@ async fn execute_route(
         detour_dropped = before_detour.saturating_sub(kept.len());
         if kept.len() > effective_limit {
             api_truncated = true;
-            kept.sort_by(|a, b| {
-                let a_sim = touches_sim(a);
-                let b_sim = touches_sim(b);
-                let a_deprio = a.is_canceled && !a_sim;
-                let b_deprio = b.is_canceled && !b_sim;
-                let aw = is_winner(&a.id);
-                let bw = is_winner(&b.id);
-                a_deprio
-                    .cmp(&b_deprio)
-                    .then_with(|| b_sim.cmp(&a_sim))
-                    .then_with(|| bw.cmp(&aw))
-                    .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
-                    .then_with(|| a.transfers.cmp(&b.transfers))
-                    .then_with(|| {
-                        a.scheduled_duration_min
-                            .total_cmp(&b.scheduled_duration_min)
-                    })
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            kept.truncate(effective_limit);
+            truncate_keeping_primary_canceled(&mut kept, effective_limit, is_winner, touches_sim);
         }
         itineraries = kept;
     }
@@ -9554,5 +9630,136 @@ mod tests {
                 .route_short,
             "ICE 593"
         );
+    }
+
+    #[test]
+    fn truncate_keeps_primary_fastest_canceled_and_deprioritizes_duplicates() {
+        let mk_view = |id: &str,
+                       dep_min: i64,
+                       arr_min: i64,
+                       transfers: u8,
+                       dur_min: f64,
+                       is_canceled: bool| ItineraryApiView {
+            id: id.to_string(),
+            dep_sched: SchedEpoch::from_utc(dep_min * 60),
+            arr_sched: SchedEpoch::from_utc(arr_min * 60),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min,
+            arr_min,
+            scheduled_duration_min: dur_min,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers,
+            from_static_pass: false,
+            transit_keys: Vec::new(),
+            legs: Vec::new(),
+            metrics: MetricsApiView {
+                has_forecast: false,
+                expected_arr_min: None,
+                expected_duration_min: None,
+                p10_duration_min: None,
+                p50_duration_min: None,
+                p80_duration_min: None,
+                p90_duration_min: None,
+                p95_duration_min: None,
+                cvar90_duration_min: None,
+                entropic_score_min: None,
+                prob_no_missed_transfer: None,
+                prob_origin_cancel: None,
+                prob_on_time_10m: None,
+                prob_on_time_15m: None,
+                prob_zugbindung_lifted_20m: None,
+                prob_fahrgastrechte_60m: None,
+                p90_arr_min: None,
+                cvar90_arr_min: None,
+                delta_vs_fastest_min: None,
+                prob_within_fastest_20m: None,
+                prob_arrive_by_deadline: None,
+                is_pareto_optimal: false,
+                is_fsd_dominated: false,
+                fsd_dominated_by: None,
+                arrival_peaks: Vec::new(),
+            },
+            risk_upper_bound: 0,
+            scheduled_dep_min: dep_min,
+            scheduled_arr_min: arr_min,
+            scheduled_wait_min: 0.0,
+            has_delayed_earlier_catch: false,
+            effective_dep_min: None,
+            effective_arr_min: None,
+            effective_duration_min: None,
+            transfer_nodes: Vec::new(),
+            origin_cancel_fallbacks: Vec::new(),
+            bottleneck_warnings: Vec::new(),
+            is_canceled,
+            canceled_reason: is_canceled.then_some("cancelled"),
+            score: None,
+            forecast_status: "not_covered",
+            forecast_opens_in_min: None,
+        };
+
+        // 41 viable itineraries arriving later than the canceled 10:11 -> 12:22 connection.
+        let mut kept: Vec<ItineraryApiView> = (0..41)
+            .map(|i| {
+                mk_view(
+                    &format!("viable_{i:02}"),
+                    620 + i,
+                    750 + i,
+                    2,
+                    130.0 + i as f64,
+                    false,
+                )
+            })
+            .collect();
+        // Primary fastest canceled (10:11 -> 12:22, 2 transfers) + 2 duplicate canceled variants.
+        kept.push(mk_view("canc_dup_3tx", 611, 742, 3, 131.0, true));
+        kept.push(mk_view("canc_primary", 611, 742, 2, 131.0, true));
+        kept.push(mk_view("canc_z_dup_tie", 611, 742, 2, 131.0, true));
+
+        truncate_keeping_primary_canceled(&mut kept, 40, |_| false, |_| false);
+
+        assert_eq!(kept.len(), 40);
+        let canceled_ids: Vec<&str> = kept
+            .iter()
+            .filter(|it| it.is_canceled)
+            .map(|it| it.id.as_str())
+            .collect();
+        assert_eq!(
+            canceled_ids,
+            vec!["canc_primary"],
+            "expected exactly the single best canceled 10:11->12:22 representative inside limit=40"
+        );
+        assert!(kept.iter().any(|it| it.id == "viable_00"));
+        assert!(!kept.iter().any(|it| it.id == "viable_40"));
+
+        // Storm cap: with 12 distinct early canceled slots at limit=40, keep at most 40 / 4 = 10.
+        let mut storm: Vec<ItineraryApiView> = (0..41)
+            .map(|i| mk_view(&format!("viable_{i:02}"), 700 + i, 830 + i, 2, 130.0, false))
+            .collect();
+        for c in 0..12 {
+            storm.push(mk_view(
+                &format!("canc_{c:02}"),
+                600 + c,
+                720 + c,
+                2,
+                120.0,
+                true,
+            ));
+        }
+        truncate_keeping_primary_canceled(&mut storm, 40, |_| false, |_| false);
+        assert_eq!(storm.len(), 40);
+        assert_eq!(storm.iter().filter(|it| it.is_canceled).count(), 10);
+        assert!(storm.iter().any(|it| it.id == "canc_00"));
+        assert!(!storm.iter().any(|it| it.id == "canc_10"));
+
+        // Tight cap (limit=5): canceled rows must not displace viable options.
+        let mut tight: Vec<ItineraryApiView> = (0..5)
+            .map(|i| mk_view(&format!("ok_{i}"), 620 + i, 740 + i, 1, 120.0, false))
+            .collect();
+        tight.push(mk_view("canc_fast", 600, 700, 1, 100.0, true));
+        truncate_keeping_primary_canceled(&mut tight, 5, |_| false, |_| false);
+        assert_eq!(tight.len(), 5);
+        assert!(tight.iter().all(|it| !it.is_canceled));
     }
 }
