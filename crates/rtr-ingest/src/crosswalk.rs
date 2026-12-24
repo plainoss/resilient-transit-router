@@ -946,6 +946,8 @@ pub struct TripMatch {
     pub stop_pos: usize,
 }
 
+type BestMatchSet = ((u8, i64), Vec<(TripMatch, i64)>);
+
 /// Compact `(ClusterIdx, epoch_min)` index over a [`Timetable`] for fast UTC
 /// trip matching across overnight journeys, `RE`/`RB` cross-matches, and LD
 /// brand aliases.
@@ -1003,6 +1005,140 @@ impl TripMatcher {
         let tol = key.tolerance_sec.max(0);
         let center_min = key.sched_epoch_sec.div_euclid(60);
         let min_span = (tol.saturating_add(59) / 60).saturating_add(1);
+        let (_, best_matches) = self.collect_best_matches(tt, key, tol, center_min, min_span)?;
+        if best_matches.len() == 1 {
+            best_matches.into_iter().next().map(|(m, _)| m)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves tied [`match_trip`](Self::match_trip) candidates caused by
+    /// duplicate feeds or codeshare agencies representing the same physical
+    /// departure (e.g. `fv_free` `IC 87` vs `rv_free` codeshare `IC87`, or
+    /// `ODEG HAFAS` vs `Ostdeutsche Eisenbahn GmbH` `RE1`).
+    ///
+    /// Called only when `match_trip` returns `None`:
+    /// 1. Filters tied best-rank matches by `origin_cluster` (in `stops[..=pos]`)
+    ///    and `dest_cluster` (in `stops[pos..]`) when known. If a single
+    ///    candidate survives, returns it.
+    /// 2. Otherwise returns all surviving tied candidates **only** when every
+    ///    survivor matches on an explicit line or train number (`tier <= 5`),
+    ///    shares the exact same scheduled epoch (`sched_sec`), has distinct
+    ///    `(line.feed, line.agency)`, and either passes at least one known
+    ///    direction endpoint (requiring adjacent stop equality when the
+    ///    downstream/upstream endpoint is missing) or shares the adjacent stop
+    ///    cluster in travel direction.
+    pub fn match_trip_duplicates(
+        &self,
+        tt: &Timetable,
+        key: &TripMatchKey<'_>,
+        origin_cluster: Option<ClusterIdx>,
+        dest_cluster: Option<ClusterIdx>,
+    ) -> Vec<TripMatch> {
+        let tol = key.tolerance_sec.max(0);
+        let center_min = key.sched_epoch_sec.div_euclid(60);
+        let min_span = (tol.saturating_add(59) / 60).saturating_add(1);
+        let Some(((tier, _diff), raw_matches)) =
+            self.collect_best_matches(tt, key, tol, center_min, min_span)
+        else {
+            return Vec::new();
+        };
+        if raw_matches.len() <= 1 {
+            return raw_matches.into_iter().map(|(m, _)| m).collect();
+        }
+
+        // Filter tied candidates that contradict a known origin or destination.
+        let survivors: Vec<(TripMatch, i64)> = raw_matches
+            .into_iter()
+            .filter(|&(m, _)| {
+                let stops = tt.stops_of_trip(m.trip_idx);
+                if stops.is_empty() || m.stop_pos >= stops.len() {
+                    return false;
+                }
+                let ok_origin = origin_cluster.is_none_or(|o| {
+                    stops
+                        .get(..=m.stop_pos)
+                        .is_some_and(|sl| sl.iter().any(|&s| tt.cluster_of(s) == Some(o)))
+                });
+                let ok_dest = dest_cluster.is_none_or(|d| {
+                    stops
+                        .get(m.stop_pos..)
+                        .is_some_and(|sl| sl.iter().any(|&s| tt.cluster_of(s) == Some(d)))
+                });
+                ok_origin && ok_dest
+            })
+            .collect();
+
+        if survivors.len() == 1 {
+            return survivors.into_iter().map(|(m, _)| m).collect();
+        }
+        if survivors.is_empty() || tier > 5 {
+            return Vec::new();
+        }
+
+        // Fan out only to true cross-feed/cross-agency duplicates at the exact
+        // same scheduled timestamp and traveling in the same direction.
+        let Some(&(_, first_sched)) = survivors.first() else {
+            return Vec::new();
+        };
+        let mut seen_sources: Vec<(rtr_timetable::FeedIdx, Option<&str>)> =
+            Vec::with_capacity(survivors.len());
+        let need_adjacent_check = match key.event_kind {
+            TripEventKind::Departure => dest_cluster.is_none(),
+            TripEventKind::Arrival => origin_cluster.is_none(),
+        };
+        let mut common_adj: Option<Option<ClusterIdx>> = None;
+
+        for &(m, sched_sec) in &survivors {
+            if sched_sec != first_sched {
+                return Vec::new();
+            }
+            let Some(tr) = tt.trip(m.trip_idx) else {
+                return Vec::new();
+            };
+            let Some(line) = tt.line(tr.line) else {
+                return Vec::new();
+            };
+            let src = (line.feed, line.agency.as_ref().map(|a| a.as_str()));
+            if seen_sources.contains(&src) {
+                return Vec::new();
+            }
+            seen_sources.push(src);
+
+            if need_adjacent_check {
+                let stops = tt.stops_of_trip(m.trip_idx);
+                let adj_stop = match key.event_kind {
+                    TripEventKind::Departure => stops.get(m.stop_pos.saturating_add(1)),
+                    TripEventKind::Arrival => {
+                        m.stop_pos.checked_sub(1).and_then(|idx| stops.get(idx))
+                    }
+                };
+                let adj_cluster = adj_stop.and_then(|&s| tt.cluster_of(s));
+                match common_adj {
+                    None => {
+                        if adj_cluster.is_none() {
+                            return Vec::new();
+                        }
+                        common_adj = Some(adj_cluster);
+                    }
+                    Some(prev) if prev != adj_cluster => return Vec::new(),
+                    Some(_) => {}
+                }
+            }
+        }
+
+        survivors.into_iter().map(|(m, _)| m).collect()
+    }
+
+    fn collect_best_matches(
+        &self,
+        tt: &Timetable,
+        key: &TripMatchKey<'_>,
+        tol: i64,
+        center_min: i64,
+        min_span: i64,
+    ) -> Option<BestMatchSet> {
         let norm_cat = normalize_train_category(key.category);
         let norm_fam = train_category_family(&norm_cat);
         let norm_num = key.train_number.and_then(normalize_train_number);
@@ -1031,8 +1167,7 @@ impl TripMatcher {
 
         // Rank tuple: (tier, time_diff_sec). Lower is better.
         let mut best_rank: Option<(u8, i64)> = None;
-        let mut best_match: Option<TripMatch> = None;
-        let mut ambiguous = false;
+        let mut best_matches: Vec<(TripMatch, i64)> = Vec::new();
 
         for dm in -min_span..=min_span {
             let Some(bucket) = map.get(&(key.cluster, center_min + dm)) else {
@@ -1094,32 +1229,25 @@ impl TripMatcher {
                     continue;
                 };
 
+                let cand = TripMatch {
+                    trip_idx: tidx,
+                    stop_pos: pos,
+                };
                 let rank = (tier, diff_i64);
                 match best_rank {
                     None => {
                         best_rank = Some(rank);
-                        best_match = Some(TripMatch {
-                            trip_idx: tidx,
-                            stop_pos: pos,
-                        });
-                        ambiguous = false;
+                        best_matches.clear();
+                        best_matches.push((cand, sched_sec));
                     }
                     Some(cur) if rank < cur => {
                         best_rank = Some(rank);
-                        best_match = Some(TripMatch {
-                            trip_idx: tidx,
-                            stop_pos: pos,
-                        });
-                        ambiguous = false;
+                        best_matches.clear();
+                        best_matches.push((cand, sched_sec));
                     }
                     Some(cur) if rank == cur => {
-                        if best_match
-                            != Some(TripMatch {
-                                trip_idx: tidx,
-                                stop_pos: pos,
-                            })
-                        {
-                            ambiguous = true;
+                        if !best_matches.iter().any(|&(m, _)| m == cand) {
+                            best_matches.push((cand, sched_sec));
                         }
                     }
                     Some(_) => {}
@@ -1127,7 +1255,7 @@ impl TripMatcher {
             }
         }
 
-        if ambiguous { None } else { best_match }
+        best_rank.map(|r| (r, best_matches))
     }
 
     /// Fallback multi-stop matcher for opaque GTFS feeds (such as `gtfs.de`
@@ -2486,6 +2614,290 @@ mod tests {
                     },
                 )
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn match_trip_duplicates_resolves_cross_feed_codeshare_and_dual_agency_ties() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed_fv = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "11".repeat(32),
+            )
+            .unwrap();
+        let feed_rv = b
+            .add_feed(
+                FeedId::new("rv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "22".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let base = 1_798_103_760_i64; // 2026-12-24T10:16:00+01:00
+
+        let mut add_s = |id: &str, name: &str, lat: f64, lon: f64| -> u32 {
+            b.add_stop(RawStop {
+                feed: feed_rv,
+                id: StopId::new(id).unwrap(),
+                name: name.into(),
+                lat,
+                lon,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap()
+        };
+        let stuttgart = add_s("8000096", "Stuttgart Hbf", 48.7840, 9.1816);
+        let boeblingen = add_s("8001055", "Böblingen", 48.6873, 9.0040);
+        let singen = add_s("8000073", "Singen(Hohentwiel)", 47.7590, 8.8410);
+        let schaffhausen = add_s("8503424", "Schaffhausen", 47.6980, 8.6330);
+
+        let berlin = add_s("8011160", "Berlin Hbf", 52.5255, 13.3695);
+        let friedrich = add_s("8011306", "Berlin Friedrichstraße", 52.5202, 13.3869);
+        let zoo = add_s("8010406", "Berlin Zoologischer Garten", 52.5070, 13.3324);
+        let frankfurt_o = add_s("8010113", "Frankfurt (Oder)", 52.3365, 14.5466);
+        let magdeburg = add_s("8010224", "Magdeburg Hbf", 52.1304, 11.6270);
+
+        let mut add_l = |feed: rtr_timetable::FeedIdx,
+                         id: &str,
+                         agency: &str,
+                         short: &str,
+                         cls: &str,
+                         ld: bool| {
+            b.add_line(RawLine {
+                feed,
+                id: RouteId::new(id).unwrap(),
+                agency: Some(rtr_core::AgencyId::new(agency).unwrap()),
+                agency_name: None,
+                operator_uid: None,
+                short_name: short.into(),
+                long_name: String::new(),
+                route_type: 2,
+                service_class: cls.into(),
+                is_long_distance: ld,
+            })
+            .unwrap()
+        };
+        let l_ic87_fv = add_l(feed_fv, "3e", "5", "IC 87", "IC", true);
+        let l_ic87_rv = add_l(feed_rv, "4h", "5", "IC87", "IC", true);
+        let l_re1_odeg = add_l(feed_rv, "lt", "o", "RE1", "RE", false);
+        let l_re1_oe = add_l(feed_rv, "p8", "3b", "RE1", "RE", false);
+        let l_re8_odeg = add_l(feed_rv, "r8o", "o", "RE8", "RE", false);
+        let l_re8_oe = add_l(feed_rv, "r8p", "3b", "RE8", "RE", false);
+        let l_re2_dup = add_l(feed_rv, "gj", "v", "RE2", "RE", false);
+
+        let mk_st = |t: i64, seq: u32| StopTime {
+            arr: SchedEpoch::from_utc(t),
+            dep: SchedEpoch::from_utc(t),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+
+        // 1. Stuttgart IC 87: fv_free (to Schaffhausen) + rv_free codeshare (to Singen).
+        b.add_trip(RawTrip {
+            feed: feed_fv,
+            line_key: l_ic87_fv,
+            id: TripId::new("163hf").unwrap(),
+            service_date: d,
+            short_name: String::new(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (stuttgart, mk_st(base, 0)),
+                (boeblingen, mk_st(base + 1320, 1)),
+                (singen, mk_st(base + 7740, 2)),
+                (schaffhausen, mk_st(base + 8940, 3)),
+            ],
+        });
+        b.add_trip(RawTrip {
+            feed: feed_rv,
+            line_key: l_ic87_rv,
+            id: TripId::new("lwgn").unwrap(),
+            service_date: d,
+            short_name: String::new(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (stuttgart, mk_st(base, 0)),
+                (boeblingen, mk_st(base + 1320, 1)),
+                (singen, mk_st(base + 7740, 2)),
+            ],
+        });
+
+        // 2. Berlin RE1: ODEG HAFAS + Ostdeutsche Eisenbahn GmbH at same exact second.
+        for (id, line) in [("2cwd", l_re1_odeg), ("mw6r", l_re1_oe)] {
+            b.add_trip(RawTrip {
+                feed: feed_rv,
+                line_key: line,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: String::new(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (magdeburg, mk_st(base - 6420, 0)),
+                    (berlin, mk_st(base, 1)),
+                    (friedrich, mk_st(base + 300, 2)),
+                    (frankfurt_o, mk_st(base + 3960, 3)),
+                ],
+            });
+        }
+
+        // 3. Negative guard A: opposite-direction distinct-agency RE8 at same second.
+        b.add_trip(RawTrip {
+            feed: feed_rv,
+            line_key: l_re8_odeg,
+            id: TripId::new("re8_east").unwrap(),
+            service_date: d,
+            short_name: String::new(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (zoo, mk_st(base - 300, 0)),
+                (berlin, mk_st(base, 1)),
+                (friedrich, mk_st(base + 300, 2)),
+                (frankfurt_o, mk_st(base + 3600, 3)),
+            ],
+        });
+        b.add_trip(RawTrip {
+            feed: feed_rv,
+            line_key: l_re8_oe,
+            id: TripId::new("re8_west").unwrap(),
+            service_date: d,
+            short_name: String::new(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (frankfurt_o, mk_st(base - 3600, 0)),
+                (friedrich, mk_st(base - 300, 1)),
+                (berlin, mk_st(base, 2)),
+                (zoo, mk_st(base + 300, 3)),
+            ],
+        });
+
+        // 4. Negative guard B: same-(feed, agency) exact duplicate RE2 must stay rejected.
+        for id in ["re2_dup1", "re2_dup2"] {
+            b.add_trip(RawTrip {
+                feed: feed_rv,
+                line_key: l_re2_dup,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: String::new(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![(berlin, mk_st(base, 0)), (friedrich, mk_st(base + 300, 1))],
+            });
+        }
+
+        let tt = b.build().unwrap();
+        let matcher = TripMatcher::build(&tt);
+        let c_stu = tt.cluster_of(rtr_timetable::StopIdx(stuttgart)).unwrap();
+        let c_sin = tt.cluster_of(rtr_timetable::StopIdx(singen)).unwrap();
+        let c_bln = tt.cluster_of(rtr_timetable::StopIdx(berlin)).unwrap();
+        let c_mag = tt.cluster_of(rtr_timetable::StopIdx(magdeburg)).unwrap();
+        let c_ffo = tt.cluster_of(rtr_timetable::StopIdx(frankfurt_o)).unwrap();
+
+        // IC 87: match_trip rejects tie, match_trip_duplicates returns both fv_free and rv_free.
+        let ic87_key = TripMatchKey {
+            service_date: Some(d),
+            category: "RE",
+            train_number: Some("50185"),
+            line_name: Some("IC87"),
+            cluster: c_stu,
+            sched_epoch_sec: base,
+            event_kind: TripEventKind::Departure,
+            tolerance_sec: 120,
+        };
+        assert!(matcher.match_trip(&tt, &ic87_key).is_none());
+        let ic87_dups = matcher.match_trip_duplicates(&tt, &ic87_key, Some(c_stu), Some(c_sin));
+        let mut ic87_ids: Vec<&str> = ic87_dups
+            .iter()
+            .map(|m| tt.trip(m.trip_idx).unwrap().id.as_str())
+            .collect();
+        ic87_ids.sort_unstable();
+        assert_eq!(ic87_ids, vec!["163hf", "lwgn"]);
+
+        // Also works when dest_cluster is None because next stop (Böblingen) matches!
+        let ic87_no_dest = matcher.match_trip_duplicates(&tt, &ic87_key, Some(c_stu), None);
+        assert_eq!(ic87_no_dest.len(), 2);
+
+        // Berlin RE1: both ODEG and Ostdeutsche Eisenbahn returned.
+        let re1_key = TripMatchKey {
+            service_date: Some(d),
+            category: "OE",
+            train_number: Some("73721"),
+            line_name: Some("RE1"),
+            cluster: c_bln,
+            sched_epoch_sec: base,
+            event_kind: TripEventKind::Departure,
+            tolerance_sec: 120,
+        };
+        assert!(matcher.match_trip(&tt, &re1_key).is_none());
+        let re1_dups = matcher.match_trip_duplicates(&tt, &re1_key, Some(c_mag), Some(c_ffo));
+        let mut re1_ids: Vec<&str> = re1_dups
+            .iter()
+            .map(|m| tt.trip(m.trip_idx).unwrap().id.as_str())
+            .collect();
+        re1_ids.sort_unstable();
+        assert_eq!(re1_ids, vec!["2cwd", "mw6r"]);
+
+        // Opposite-direction RE8: missing endpoints rejected; known dest returns unique winner.
+        let re8_key = TripMatchKey {
+            service_date: Some(d),
+            category: "OE",
+            train_number: Some("99999"),
+            line_name: Some("RE8"),
+            cluster: c_bln,
+            sched_epoch_sec: base,
+            event_kind: TripEventKind::Departure,
+            tolerance_sec: 120,
+        };
+        assert!(
+            matcher
+                .match_trip_duplicates(&tt, &re8_key, None, None)
+                .is_empty()
+        );
+        let re8_east = matcher.match_trip_duplicates(&tt, &re8_key, None, Some(c_ffo));
+        assert_eq!(re8_east.len(), 1);
+        assert_eq!(
+            tt.trip(re8_east.first().unwrap().trip_idx)
+                .unwrap()
+                .id
+                .as_str(),
+            "re8_east"
+        );
+
+        // Same-(feed, agency) duplicate RE2 stays rejected.
+        let re2_key = TripMatchKey {
+            service_date: Some(d),
+            category: "RE",
+            train_number: Some("18515"),
+            line_name: Some("RE2"),
+            cluster: c_bln,
+            sched_epoch_sec: base,
+            event_kind: TripEventKind::Departure,
+            tolerance_sec: 120,
+        };
+        assert!(
+            matcher
+                .match_trip_duplicates(&tt, &re2_key, Some(c_bln), None)
+                .is_empty()
         );
     }
 }

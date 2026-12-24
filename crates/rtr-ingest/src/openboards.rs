@@ -2088,24 +2088,24 @@ fn decode_openboards_inner(
             BoardDirection::Departure => TripEventKind::Departure,
             BoardDirection::Arrival => TripEventKind::Arrival,
         };
-        let matched = matcher
-            .match_trip(
-                tt,
-                &TripMatchKey {
-                    service_date: ev.service_date,
-                    category: &ev.category,
-                    train_number: ev.train_number.as_deref(),
-                    line_name: ev.line_name.as_deref(),
-                    cluster,
-                    sched_epoch_sec: ev.time_schedule_epoch,
-                    event_kind,
-                    tolerance_sec: DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
-                },
-            )
-            .or_else(|| {
-                // Fallback for opaque GTFS feeds lacking `trip_short_name`
-                // (e.g. `gtfs.de` `fv_free.zip` where routes store line numbers
-                // like `ICE 11` rather than train numbers like `ICE 929`).
+        let match_key = TripMatchKey {
+            service_date: ev.service_date,
+            category: &ev.category,
+            train_number: ev.train_number.as_deref(),
+            line_name: ev.line_name.as_deref(),
+            cluster,
+            sched_epoch_sec: ev.time_schedule_epoch,
+            event_kind,
+            tolerance_sec: DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
+        };
+        let matched: Vec<crate::crosswalk::TripMatch> =
+            if let Some(m) = matcher.match_trip(tt, &match_key) {
+                vec![m]
+            } else {
+                // Fallback for tied cross-feed/cross-agency duplicates (e.g.
+                // `fv_free` `IC 87` vs `rv_free` codeshare `IC87`, or `ODEG` vs
+                // `Ostdeutsche Eisenbahn` `RE1`) and opaque GTFS feeds lacking
+                // `trip_short_name`.
                 let origin_cluster = ev.origin_eva.as_deref().and_then(|e| {
                     match resolver.resolve(Some(e), None, None, None, crosswalk) {
                         StopResolveOutcome::Resolved { cluster, .. } => Some(cluster),
@@ -2118,32 +2118,42 @@ fn decode_openboards_inner(
                         _ => None,
                     }
                 });
-                let aimed_ts = EpochSec::new(ev.time_schedule_epoch);
-                let tidx = matcher.match_by_single_stop_and_endpoints(
-                    tt,
-                    cluster,
-                    event_kind,
-                    aimed_ts,
-                    &ev.category,
-                    origin_cluster,
-                    dest_cluster,
-                    DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
-                )?;
-                let stop_pos = matcher.find_stop_pos_near(
-                    tt,
-                    tidx,
-                    cluster,
-                    event_kind,
-                    aimed_ts,
-                    DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
-                )?;
-                Some(crate::crosswalk::TripMatch {
-                    trip_idx: tidx,
-                    stop_pos,
-                })
-            });
+                let dup_matches =
+                    matcher.match_trip_duplicates(tt, &match_key, origin_cluster, dest_cluster);
+                if !dup_matches.is_empty() {
+                    dup_matches
+                } else {
+                    let aimed_ts = EpochSec::new(ev.time_schedule_epoch);
+                    matcher
+                        .match_by_single_stop_and_endpoints(
+                            tt,
+                            cluster,
+                            event_kind,
+                            aimed_ts,
+                            &ev.category,
+                            origin_cluster,
+                            dest_cluster,
+                            DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
+                        )
+                        .and_then(|tidx| {
+                            let stop_pos = matcher.find_stop_pos_near(
+                                tt,
+                                tidx,
+                                cluster,
+                                event_kind,
+                                aimed_ts,
+                                DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
+                            )?;
+                            Some(vec![crate::crosswalk::TripMatch {
+                                trip_idx: tidx,
+                                stop_pos,
+                            }])
+                        })
+                        .unwrap_or_default()
+                }
+            };
 
-        let Some(m) = matched else {
+        if matched.is_empty() {
             if ev.is_extra {
                 record_extra_trip(
                     &mut overlay,
@@ -2157,197 +2167,202 @@ fn decode_openboards_inner(
                 stats.unmatched_entries = stats.unmatched_entries.saturating_add(1);
             }
             continue;
-        };
-
-        let tidx = m.trip_idx;
-        let pos = m.stop_pos;
-        let ev_rank = ev.time_type.rank();
-        let n_stops = tt.stop_times_of_trip(tidx).len();
-        let static_platform = tt
-            .stops_of_trip(tidx)
-            .get(pos)
-            .and_then(|&s| tt.stop(s))
-            .and_then(|s| clean_platform_label(s.platform_code.as_deref()));
-        // Prefer OpenBoards' own per-journey `platformSchedule.name` over
-        // static `stop.platform_code` (which is always `None` on `gtfs.de` and
-        // may differ from a specific train run's planned track on DELFI).
-        let sched_platform = ev
-            .platform_schedule_name
-            .as_deref()
-            .or(static_platform.as_deref());
-        let live_platform = ev.platform_name.as_deref();
-        let track_changed = match (sched_platform, live_platform) {
-            (Some(s), Some(l)) => normalize_platform_base(s) != normalize_platform_base(l),
-            _ => false,
-        };
-        if track_changed {
-            stats.platform_swaps = stats.platform_swaps.saturating_add(1);
         }
 
-        let trip_rt = overlay.trips.entry(tidx).or_insert_with(|| TripRt {
-            trip_delay_sec: None,
-            state: RealtimeState::NoData,
-            stop_events: vec![StopEventRt::NO_DATA; n_stops],
-            update_ts: Some(fetched_ts),
-            track_overrides: Vec::new(),
-            ..TripRt::NO_DATA
-        });
-        if trip_rt.stop_events.len() < n_stops {
-            trip_rt.stop_events.resize(n_stops, StopEventRt::NO_DATA);
-        }
-        trip_rt.update_ts = Some(fetched_ts);
-
-        let rank_key = (tidx, pos, ev.direction);
-        let prev_rank = best_event_rank.get(&rank_key).copied();
-        let wins_rank = prev_rank.is_none_or(|pr| ev_rank >= pr);
-        let supersedes_cancel = !ev.journey_cancelled
-            && !ev.stop_cancelled
-            && delay_sec.is_some()
-            && matches!(cancel_rank.get(&tidx).copied(), Some(cr) if ev.time_type == TimeType::Real && ev_rank > cr);
-
-        if ev.journey_cancelled {
-            let cur_cr = cancel_rank.get(&tidx).copied().unwrap_or(0);
-            if trip_rt.state != RealtimeState::Cancelled {
-                stats.trip_cancels = stats.trip_cancels.saturating_add(1);
+        for m in matched {
+            let tidx = m.trip_idx;
+            let pos = m.stop_pos;
+            let ev_rank = ev.time_type.rank();
+            let n_stops = tt.stop_times_of_trip(tidx).len();
+            let static_platform = tt
+                .stops_of_trip(tidx)
+                .get(pos)
+                .and_then(|&s| tt.stop(s))
+                .and_then(|s| clean_platform_label(s.platform_code.as_deref()));
+            // Prefer OpenBoards' own per-journey `platformSchedule.name` over
+            // static `stop.platform_code` (which is always `None` on `gtfs.de` and
+            // may differ from a specific train run's planned track on DELFI).
+            let sched_platform = ev
+                .platform_schedule_name
+                .as_deref()
+                .or(static_platform.as_deref());
+            let live_platform = ev.platform_name.as_deref();
+            let track_changed = match (sched_platform, live_platform) {
+                (Some(s), Some(l)) => normalize_platform_base(s) != normalize_platform_base(l),
+                _ => false,
+            };
+            if track_changed {
+                stats.platform_swaps = stats.platform_swaps.saturating_add(1);
             }
-            trip_rt.state = RealtimeState::Cancelled;
-            trip_rt.trip_delay_sec = None;
-            cancel_rank.insert(tidx, cur_cr.max(ev_rank));
-        } else if ev.stop_cancelled {
-            if wins_rank && let Some(slot) = trip_rt.stop_events.get_mut(pos) {
-                if slot.state != RealtimeState::Skipped {
-                    stats.stop_skips = stats.stop_skips.saturating_add(1);
-                }
-                *slot = StopEventRt {
-                    arr_delay_sec: None,
-                    dep_delay_sec: None,
-                    state: RealtimeState::Skipped,
-                    track_changed: false,
-                    uncertainty_sec: None,
-                };
-                best_event_rank.insert(rank_key, ev_rank);
+
+            let trip_rt = overlay.trips.entry(tidx).or_insert_with(|| TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::NoData,
+                stop_events: vec![StopEventRt::NO_DATA; n_stops],
+                update_ts: Some(fetched_ts),
+                track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
+            });
+            if trip_rt.stop_events.len() < n_stops {
+                trip_rt.stop_events.resize(n_stops, StopEventRt::NO_DATA);
             }
-        } else if wins_rank && let Some(slot) = trip_rt.stop_events.get_mut(pos) {
-            // Keep a stop-level Skipped sticky unless strictly higher-rank REAL supersedes it.
-            let prev_is_skipped = slot.state == RealtimeState::Skipped;
-            let may_override_skip = !prev_is_skipped
-                || (ev.time_type == TimeType::Real && prev_rank.is_some_and(|pr| ev_rank > pr));
-            if may_override_skip {
-                let (arr_d, dep_d) = match ev.direction {
-                    BoardDirection::Departure => {
-                        (slot.arr_delay_sec, delay_sec.or(slot.dep_delay_sec))
-                    }
-                    BoardDirection::Arrival => {
-                        (delay_sec.or(slot.arr_delay_sec), slot.dep_delay_sec)
-                    }
-                };
-                let mut next_ev = StopEventRt::from_delays(arr_d, dep_d);
-                next_ev.track_changed = slot.track_changed || track_changed;
-                if next_ev.track_changed && next_ev.state == RealtimeState::NoData {
-                    next_ev.state = RealtimeState::TrackChanged;
+            trip_rt.update_ts = Some(fetched_ts);
+
+            let rank_key = (tidx, pos, ev.direction);
+            let prev_rank = best_event_rank.get(&rank_key).copied();
+            let wins_rank = prev_rank.is_none_or(|pr| ev_rank >= pr);
+            let supersedes_cancel = !ev.journey_cancelled
+                && !ev.stop_cancelled
+                && delay_sec.is_some()
+                && matches!(cancel_rank.get(&tidx).copied(), Some(cr) if ev.time_type == TimeType::Real && ev_rank > cr);
+
+            if ev.journey_cancelled {
+                let cur_cr = cancel_rank.get(&tidx).copied().unwrap_or(0);
+                if trip_rt.state != RealtimeState::Cancelled {
+                    stats.trip_cancels = stats.trip_cancels.saturating_add(1);
                 }
-                *slot = next_ev;
-                if delay_sec.is_some() || track_changed {
+                trip_rt.state = RealtimeState::Cancelled;
+                trip_rt.trip_delay_sec = None;
+                cancel_rank.insert(tidx, cur_cr.max(ev_rank));
+            } else if ev.stop_cancelled {
+                if wins_rank && let Some(slot) = trip_rt.stop_events.get_mut(pos) {
+                    if slot.state != RealtimeState::Skipped {
+                        stats.stop_skips = stats.stop_skips.saturating_add(1);
+                    }
+                    *slot = StopEventRt {
+                        arr_delay_sec: None,
+                        dep_delay_sec: None,
+                        state: RealtimeState::Skipped,
+                        track_changed: false,
+                        uncertainty_sec: None,
+                    };
                     best_event_rank.insert(rank_key, ev_rank);
                 }
-            }
-        }
-
-        // Populate track_overrides for display whenever live platform is known
-        // and either swapped or static platform_code is missing (#10 finding #5).
-        if let Some(live) = live_platform
-            && (track_changed || static_platform.is_none())
-            && wins_rank
-            && let Ok(pos_u32) = u32::try_from(pos)
-        {
-            upsert_pos_override(&mut trip_rt.track_overrides, pos_u32, live);
-        }
-
-        // Populate live quay IFOPT IDs strictly separate from `track_overrides`
-        // so UI `Gl.` labels never leak raw IFOPTs.
-        if let Some(ref ifopt) = ev.platform_ifopt
-            && wins_rank
-            && let Ok(pos_u32) = u32::try_from(pos)
-        {
-            upsert_pos_override(&mut trip_rt.platform_ifopt_overrides, pos_u32, ifopt);
-        }
-
-        // Propagate vehicleSequenceAvailable and coupling/replacement hints.
-        trip_rt.vehicle_sequence_available = Some(
-            trip_rt.vehicle_sequence_available.unwrap_or(false) || ev.vehicle_sequence_available,
-        );
-        if let Ok(pos_u32) = u32::try_from(pos) {
-            for nh in &ev.coupling_hints {
-                let matched_partner_trip = if nh.kind == RtCouplingKind::TravelsWith
-                    && (!nh.partner_category.is_empty() || nh.partner_line.is_some())
-                {
-                    matcher
-                        .match_trip(
-                            tt,
-                            &TripMatchKey {
-                                service_date: ev.service_date,
-                                category: &nh.partner_category,
-                                train_number: nh.partner_number.as_deref(),
-                                line_name: nh.partner_line.as_deref(),
-                                cluster,
-                                sched_epoch_sec: ev.time_schedule_epoch,
-                                event_kind,
-                                tolerance_sec: DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
-                            },
-                        )
-                        .map(|pm| pm.trip_idx)
-                } else {
-                    None
-                };
-                if let Some(existing) = trip_rt.coupling_hints.iter_mut().find(|h| {
-                    h.kind == nh.kind
-                        && h.at_pos == pos_u32
-                        && h.partner_category == nh.partner_category
-                        && h.partner_number == nh.partner_number
-                        && h.partner_line == nh.partner_line
-                }) {
-                    if existing.partner_dest_eva.is_none() {
-                        existing.partner_dest_eva = nh.partner_dest_eva.clone();
+            } else if wins_rank && let Some(slot) = trip_rt.stop_events.get_mut(pos) {
+                // Keep a stop-level Skipped sticky unless strictly higher-rank REAL supersedes it.
+                let prev_is_skipped = slot.state == RealtimeState::Skipped;
+                let may_override_skip = !prev_is_skipped
+                    || (ev.time_type == TimeType::Real && prev_rank.is_some_and(|pr| ev_rank > pr));
+                if may_override_skip {
+                    let (arr_d, dep_d) = match ev.direction {
+                        BoardDirection::Departure => {
+                            (slot.arr_delay_sec, delay_sec.or(slot.dep_delay_sec))
+                        }
+                        BoardDirection::Arrival => {
+                            (delay_sec.or(slot.arr_delay_sec), slot.dep_delay_sec)
+                        }
+                    };
+                    let mut next_ev = StopEventRt::from_delays(arr_d, dep_d);
+                    next_ev.track_changed = slot.track_changed || track_changed;
+                    if next_ev.track_changed && next_ev.state == RealtimeState::NoData {
+                        next_ev.state = RealtimeState::TrackChanged;
                     }
-                    if existing.separation_eva.is_none() {
-                        existing.separation_eva = nh.separation_eva.clone();
+                    *slot = next_ev;
+                    if delay_sec.is_some() || track_changed {
+                        best_event_rank.insert(rank_key, ev_rank);
                     }
-                    if existing.matched_partner_trip.is_none() {
-                        existing.matched_partner_trip = matched_partner_trip;
-                    }
-                } else {
-                    trip_rt.coupling_hints.push(RtCouplingHint {
-                        kind: nh.kind,
-                        at_pos: pos_u32,
-                        partner_category: nh.partner_category.clone(),
-                        partner_number: nh.partner_number.clone(),
-                        partner_line: nh.partner_line.clone(),
-                        partner_dest_eva: nh.partner_dest_eva.clone(),
-                        separation_eva: nh.separation_eva.clone(),
-                        matched_partner_trip,
-                    });
                 }
             }
-        }
 
-        // Keep journey_cancelled sticky within the sweep unless strictly higher-rank
-        // REAL telemetry supersedes a lower-rank (SCHEDULE/PREVIEW) cancel.
-        if supersedes_cancel {
-            cancel_rank.remove(&tidx);
-            trip_rt.state = recompute_trip_state(&trip_rt.stop_events, &trip_rt.track_overrides);
-        } else if !ev.journey_cancelled && trip_rt.state != RealtimeState::Cancelled {
-            trip_rt.state = recompute_trip_state(&trip_rt.stop_events, &trip_rt.track_overrides);
-        }
+            // Populate track_overrides for display whenever live platform is known
+            // and either swapped or static platform_code is missing (#10 finding #5).
+            if let Some(live) = live_platform
+                && (track_changed || static_platform.is_none())
+                && wins_rank
+                && let Ok(pos_u32) = u32::try_from(pos)
+            {
+                upsert_pos_override(&mut trip_rt.track_overrides, pos_u32, live);
+            }
 
-        overlay.set_stop_provenance(
-            tidx,
-            pos,
-            StopProvenance {
-                obs_ts: Some(fetched_ts),
-                source_id: Some(feed_id.clone()),
-                license_tag: Some(COMMERCIAL_GATED_TAG.to_string()),
-            },
-        );
+            // Populate live quay IFOPT IDs strictly separate from `track_overrides`
+            // so UI `Gl.` labels never leak raw IFOPTs.
+            if let Some(ref ifopt) = ev.platform_ifopt
+                && wins_rank
+                && let Ok(pos_u32) = u32::try_from(pos)
+            {
+                upsert_pos_override(&mut trip_rt.platform_ifopt_overrides, pos_u32, ifopt);
+            }
+
+            // Propagate vehicleSequenceAvailable and coupling/replacement hints.
+            trip_rt.vehicle_sequence_available = Some(
+                trip_rt.vehicle_sequence_available.unwrap_or(false)
+                    || ev.vehicle_sequence_available,
+            );
+            if let Ok(pos_u32) = u32::try_from(pos) {
+                for nh in &ev.coupling_hints {
+                    let matched_partner_trip = if nh.kind == RtCouplingKind::TravelsWith
+                        && (!nh.partner_category.is_empty() || nh.partner_line.is_some())
+                    {
+                        matcher
+                            .match_trip(
+                                tt,
+                                &TripMatchKey {
+                                    service_date: ev.service_date,
+                                    category: &nh.partner_category,
+                                    train_number: nh.partner_number.as_deref(),
+                                    line_name: nh.partner_line.as_deref(),
+                                    cluster,
+                                    sched_epoch_sec: ev.time_schedule_epoch,
+                                    event_kind,
+                                    tolerance_sec: DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
+                                },
+                            )
+                            .map(|pm| pm.trip_idx)
+                    } else {
+                        None
+                    };
+                    if let Some(existing) = trip_rt.coupling_hints.iter_mut().find(|h| {
+                        h.kind == nh.kind
+                            && h.at_pos == pos_u32
+                            && h.partner_category == nh.partner_category
+                            && h.partner_number == nh.partner_number
+                            && h.partner_line == nh.partner_line
+                    }) {
+                        if existing.partner_dest_eva.is_none() {
+                            existing.partner_dest_eva = nh.partner_dest_eva.clone();
+                        }
+                        if existing.separation_eva.is_none() {
+                            existing.separation_eva = nh.separation_eva.clone();
+                        }
+                        if existing.matched_partner_trip.is_none() {
+                            existing.matched_partner_trip = matched_partner_trip;
+                        }
+                    } else {
+                        trip_rt.coupling_hints.push(RtCouplingHint {
+                            kind: nh.kind,
+                            at_pos: pos_u32,
+                            partner_category: nh.partner_category.clone(),
+                            partner_number: nh.partner_number.clone(),
+                            partner_line: nh.partner_line.clone(),
+                            partner_dest_eva: nh.partner_dest_eva.clone(),
+                            separation_eva: nh.separation_eva.clone(),
+                            matched_partner_trip,
+                        });
+                    }
+                }
+            }
+
+            // Keep journey_cancelled sticky within the sweep unless strictly higher-rank
+            // REAL telemetry supersedes a lower-rank (SCHEDULE/PREVIEW) cancel.
+            if supersedes_cancel {
+                cancel_rank.remove(&tidx);
+                trip_rt.state =
+                    recompute_trip_state(&trip_rt.stop_events, &trip_rt.track_overrides);
+            } else if !ev.journey_cancelled && trip_rt.state != RealtimeState::Cancelled {
+                trip_rt.state =
+                    recompute_trip_state(&trip_rt.stop_events, &trip_rt.track_overrides);
+            }
+
+            overlay.set_stop_provenance(
+                tidx,
+                pos,
+                StopProvenance {
+                    obs_ts: Some(fetched_ts),
+                    source_id: Some(feed_id.clone()),
+                    license_tag: Some(COMMERCIAL_GATED_TAG.to_string()),
+                },
+            );
+        }
     }
 
     // Count unique matched trips (not raw event count).
@@ -4086,5 +4101,175 @@ mod tests {
         // Additional=true unmatched train recorded as added trip.
         assert_eq!(licensed2.overlay().added_trips.len(), 1);
         let _ = t_re14;
+    }
+
+    #[test]
+    fn decode_openboards_fans_out_platform_to_cross_agency_re1_duplicates() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("rv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "33".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let t_dep = 1_798_103_760_i64; // 2026-12-24T10:16:00+01:00
+
+        let mut add_s = |id: &str, name: &str, lat: f64, lon: f64| -> u32 {
+            b.add_stop(RawStop {
+                feed,
+                id: StopId::new(id).unwrap(),
+                name: name.into(),
+                lat,
+                lon,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap()
+        };
+        let s_brb = add_s("8010060", "Brandenburg Hbf", 52.4005, 12.5658);
+        let s_bln = add_s("8011160", "Berlin Hbf", 52.5255, 13.3695);
+        let s_ffo = add_s("8010113", "Frankfurt (Oder)", 52.3365, 14.5466);
+
+        let l_odeg = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("lt").unwrap(),
+                agency: Some(rtr_core::AgencyId::new("o").unwrap()),
+                agency_name: Some("ODEG HAFAS".into()),
+                operator_uid: None,
+                short_name: "RE1".into(),
+                long_name: String::new(),
+                route_type: 2,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let l_oe = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("p8").unwrap(),
+                agency: Some(rtr_core::AgencyId::new("3b").unwrap()),
+                agency_name: Some("Ostdeutsche Eisenbahn GmbH".into()),
+                operator_uid: None,
+                short_name: "RE1".into(),
+                long_name: String::new(),
+                route_type: 2,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let mk_st = |t: i64, seq: u32| StopTime {
+            arr: SchedEpoch::from_utc(t),
+            dep: SchedEpoch::from_utc(t),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        for (tid, lk) in [("h46", l_odeg), ("187f6", l_oe)] {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: lk,
+                id: TripId::new(tid).unwrap(),
+                service_date: d,
+                short_name: String::new(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (s_brb, mk_st(t_dep - 3180, 0)),
+                    (s_bln, mk_st(t_dep, 1)),
+                    (s_ffo, mk_st(t_dep + 4500, 2)),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        let mut cw = StationCrosswalk::load_hubs_json_file(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json"),
+        )
+        .unwrap();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut health = HealthCounters::with_defaults();
+        let resp = BoardResponse {
+            departures: vec![BoardEntry {
+                eva_number: Some("8011160".into()),
+                journey_id: Some("20261224-re1-h46".into()),
+                time_schedule: Some("2026-12-24T10:16:00+01:00".into()),
+                time: Some("2026-12-24T10:18:00+01:00".into()),
+                time_type: Some("PREVIEW".into()),
+                platform: Some(PlatformField::Object {
+                    name: Some("12".into()),
+                    ifopt: Some("de:11000:900003201:1:51".into()),
+                }),
+                platform_schedule: Some(PlatformField::Object {
+                    name: Some("12".into()),
+                    ifopt: Some("de:11000:900003201:1:51".into()),
+                }),
+                journey_info: Some(JourneyInfo {
+                    origin: Some(StopPlaceRef {
+                        eva_number: Some("8010060".into()),
+                        ..Default::default()
+                    }),
+                    destination: Some(StopPlaceRef {
+                        eva_number: Some("8010113".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                transport: Some(TransportInfo {
+                    category: Some("OE".into()),
+                    category_internal: Some("DRE".into()),
+                    journey_number: Some(73763),
+                    line: Some(LineInfo {
+                        name: Some("RE1".into()),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let batches = vec![GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
+            direction: BoardDirection::Departure,
+            requested_evas: vec!["8011160".into()],
+            board_config: BoardConfiguration::Direct,
+            response: resp,
+            raw_sha256: "bb".repeat(32),
+            truncated_types: vec![],
+            elapsed: Duration::from_millis(1),
+        })];
+        let out = decode_openboards_into_overlay(
+            &batches,
+            FeedId::new("openboards").unwrap(),
+            EpochSec::new(t_dep),
+            &tt,
+            &mut cw,
+            &resolver,
+            &matcher,
+            &mut health,
+            1,
+        );
+        let res = out.inner();
+        assert_eq!(res.stats.matched_trips, 2);
+        assert_eq!(res.stats.unmatched_entries, 0);
+        for tid in ["h46", "187f6"] {
+            let tidx = tt.trip_idx(&TripId::new(tid).unwrap(), d).unwrap();
+            assert_eq!(res.overlay.live_track_at(tidx, 1), Some("12"));
+            assert_eq!(
+                res.overlay
+                    .trip_rt(tidx)
+                    .and_then(|t| t.stop_events.get(1))
+                    .and_then(|e| e.dep_delay_sec),
+                Some(120)
+            );
+        }
     }
 }
