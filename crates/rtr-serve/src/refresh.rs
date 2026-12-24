@@ -12,7 +12,8 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use rtr_core::{EpochSec, FeedId};
@@ -118,14 +119,42 @@ impl RtFrameSource for FileRtSource {
     }
 }
 
-/// Coalescing refresh doorbell + counters.
-#[derive(Debug, Default)]
+/// Coalescing refresh doorbell + counters + lifecycle state.
+#[derive(Debug)]
 pub struct RefreshTrigger {
     notify: Notify,
-    triggers: AtomicU64,
     trigger_runs: AtomicU64,
     runs: AtomicU64,
     failures: AtomicU64,
+    in_flight: AtomicBool,
+    pending_seq: AtomicU64,
+    active_run_seq: AtomicU64,
+    last_completed_seq: AtomicU64,
+    last_outcome: RwLock<&'static str>,
+}
+
+impl Default for RefreshTrigger {
+    fn default() -> Self {
+        Self {
+            notify: Notify::new(),
+            trigger_runs: AtomicU64::new(0),
+            runs: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            in_flight: AtomicBool::new(false),
+            pending_seq: AtomicU64::new(0),
+            active_run_seq: AtomicU64::new(0),
+            last_completed_seq: AtomicU64::new(0),
+            last_outcome: RwLock::new("idle"),
+        }
+    }
+}
+
+/// Snapshot of refresh lifecycle state for SSE and `/api/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefreshLifecycle {
+    pub in_flight: bool,
+    pub last_refresh_seq: u64,
+    pub last_refresh_outcome: &'static str,
 }
 
 /// Serializable counters (`/admin/status`).
@@ -141,13 +170,60 @@ pub struct RefreshStats {
 impl RefreshTrigger {
     /// Requests a refresh; never blocks and never queues more than one.
     pub fn trigger(&self) {
-        self.triggers.fetch_add(1, Ordering::Relaxed);
+        let _ = self.trigger_with_seq();
+    }
+
+    /// Requests a refresh and returns `(refresh_seq, already_pending)`.
+    pub fn trigger_with_seq(&self) -> (u64, bool) {
+        let prev_pending = self.pending_seq.fetch_add(1, Ordering::SeqCst);
+        let seq = prev_pending + 1;
+        let already_pending = self.in_flight.load(Ordering::SeqCst)
+            || prev_pending > self.last_completed_seq.load(Ordering::Acquire);
         self.notify.notify_one();
+        (seq, already_pending)
     }
 
     pub async fn notified(&self) {
         self.notify.notified().await;
         self.trigger_runs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks the start of a refresh execution.
+    pub fn begin_run(&self) -> u64 {
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        self.in_flight.store(true, Ordering::SeqCst);
+        let run_seq = self.pending_seq.load(Ordering::SeqCst);
+        self.active_run_seq.store(run_seq, Ordering::Release);
+        run_seq
+    }
+
+    /// Marks the end of a refresh execution with `"updated"`, `"no_change"`, or `"failed"`.
+    pub fn finish_run(&self, outcome: &'static str) {
+        let run_seq = self
+            .active_run_seq
+            .load(Ordering::Acquire)
+            .max(self.last_completed_seq.load(Ordering::Acquire));
+        *self
+            .last_outcome
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = outcome;
+        self.last_completed_seq
+            .fetch_max(run_seq, Ordering::Release);
+        self.in_flight.store(false, Ordering::Release);
+    }
+
+    pub fn lifecycle(&self) -> RefreshLifecycle {
+        let in_flight = self.in_flight.load(Ordering::Acquire);
+        let last_refresh_seq = self.last_completed_seq.load(Ordering::Acquire);
+        let last_refresh_outcome = *self
+            .last_outcome
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        RefreshLifecycle {
+            in_flight,
+            last_refresh_seq,
+            last_refresh_outcome,
+        }
     }
 
     /// Records that a refresh attempt started (for external refresh loops such
@@ -163,7 +239,7 @@ impl RefreshTrigger {
     }
 
     pub fn stats(&self) -> RefreshStats {
-        let triggers = self.triggers.load(Ordering::Relaxed);
+        let triggers = self.pending_seq.load(Ordering::Relaxed);
         RefreshStats {
             triggers,
             coalesced: triggers.saturating_sub(self.trigger_runs.load(Ordering::Relaxed)),
@@ -203,10 +279,16 @@ fn refresh_blocking(
     let prev_hash = health
         .feed_state(&feed_id)
         .map(|s| s.last_payload_sha256.clone());
-    let generation = state.world.next_overlay_generation();
-    let overlay =
-        decode_gtfs_rt_into_overlay(&bytes, feed_id.clone(), now, &tt, &mut health, generation)
-            .map_err(|e| e.to_string())?;
+    let tentative_gen = state.world.current_overlay_generation().saturating_add(1);
+    let overlay = decode_gtfs_rt_into_overlay(
+        &bytes,
+        feed_id.clone(),
+        now,
+        &tt,
+        &mut health,
+        tentative_gen,
+    )
+    .map_err(|e| e.to_string())?;
     if let Some(today) = crate::reload::berlin_date(now) {
         health.reset_daily_counters_if_new_day(&today.format("%Y-%m-%d").to_string());
     }
@@ -219,15 +301,20 @@ fn refresh_blocking(
     let changed = prev_hash.as_deref() != new_hash;
     let entity_count: u64 = overlay.feed_meta.iter().map(|m| m.entity_count).sum();
     let matched_trips: u64 = overlay.feed_meta.iter().map(|m| m.matched_trips).sum();
-    if !state.world.publish_overlay(epoch, overlay, health) {
-        return Err("discarded: timetable reloaded during decode".to_string());
-    }
     let unmatched_ratio = if entity_count > 0 {
         Some(entity_count.saturating_sub(matched_trips) as f64 / entity_count as f64)
     } else {
         None
     };
-    state.world.set_rt_unmatched_ratio(unmatched_ratio);
+    let Some(generation) = state.world.publish_overlay_with_meta(
+        epoch,
+        overlay,
+        health,
+        changed,
+        Some(unmatched_ratio),
+    ) else {
+        return Err("discarded: timetable reloaded during decode".to_string());
+    };
     if changed {
         if let Some(obs) = observer {
             obs.on_frame_changed(&state.config.rt_feed_id, &bytes, now);
@@ -257,7 +344,8 @@ pub async fn refresh_once_with_observer(
     source: &Arc<dyn RtFrameSource>,
     observer: Option<&Arc<dyn RtFrameObserver>>,
 ) -> Result<RefreshOutcome, String> {
-    state.refresh.runs.fetch_add(1, Ordering::Relaxed);
+    state.refresh.begin_run();
+    state.emit_world_event();
     let st = Arc::clone(state);
     let src = Arc::clone(source);
     let obs = observer.cloned();
@@ -267,6 +355,9 @@ pub async fn refresh_once_with_observer(
         .and_then(|r| r);
     match &result {
         Ok(o) => {
+            state
+                .refresh
+                .finish_run(if o.changed { "updated" } else { "no_change" });
             state.audit.emit(AuditEvent::RefreshApplied {
                 changed: o.changed,
                 entity_count: o.entity_count,
@@ -276,11 +367,13 @@ pub async fn refresh_once_with_observer(
         }
         Err(reason) => {
             state.refresh.failures.fetch_add(1, Ordering::Relaxed);
+            state.refresh.finish_run("failed");
             state.audit.emit(AuditEvent::RefreshFailed {
                 reason: reason.clone(),
             });
         }
     }
+    state.emit_world_event();
     result
 }
 
@@ -311,5 +404,74 @@ pub async fn run_refresh_loop_with_observer(
         if let Err(reason) = refresh_once_with_observer(&state, &source, observer.as_ref()).await {
             tracing::warn!(%reason, "RT refresh failed");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigger_during_in_flight_run_does_not_advance_completed_seq() {
+        let rt = RefreshTrigger::default();
+
+        // First trigger registers seq=1 and is not already pending.
+        let (seq1, pending1) = rt.trigger_with_seq();
+        assert_eq!(seq1, 1);
+        assert!(!pending1);
+
+        // Second trigger while seq=1 is queued reports already_pending=true.
+        let (seq2, pending2) = rt.trigger_with_seq();
+        assert_eq!(seq2, 2);
+        assert!(pending2);
+
+        // Start a run capturing seq=2 as its target.
+        let run_seq = rt.begin_run();
+        assert_eq!(run_seq, 2);
+        assert!(rt.lifecycle().in_flight);
+
+        // Trigger arrives mid-flight -> seq=3, already_pending=true.
+        let (seq3, pending3) = rt.trigger_with_seq();
+        assert_eq!(seq3, 3);
+        assert!(pending3);
+
+        // Completing the in-flight run must only advance last_completed_seq to run_seq (2), NOT 3!
+        rt.finish_run("updated");
+        let lc1 = rt.lifecycle();
+        assert!(!lc1.in_flight);
+        assert_eq!(lc1.last_refresh_seq, 2);
+        assert_eq!(lc1.last_refresh_outcome, "updated");
+
+        // Follow-up run picks up seq=3 and completes it.
+        let run_seq2 = rt.begin_run();
+        assert_eq!(run_seq2, 3);
+        rt.finish_run("no_change");
+        let lc2 = rt.lifecycle();
+        assert!(!lc2.in_flight);
+        assert_eq!(lc2.last_refresh_seq, 3);
+        assert_eq!(lc2.last_refresh_outcome, "no_change");
+
+        // After everything settled, a fresh trigger reports already_pending=false.
+        let (seq4, pending4) = rt.trigger_with_seq();
+        assert_eq!(seq4, 4);
+        assert!(!pending4);
+    }
+
+    #[test]
+    fn concurrent_triggers_issue_unique_seqs_and_single_leader() {
+        let rt = std::sync::Arc::new(RefreshTrigger::default());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let r = std::sync::Arc::clone(&rt);
+                std::thread::spawn(move || r.trigger_with_seq())
+            })
+            .collect();
+        let results: Vec<(u64, bool)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let mut seqs: Vec<u64> = results.iter().map(|(s, _)| *s).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let non_pending = results.iter().filter(|(_, p)| !*p).count();
+        assert_eq!(non_pending, 1, "results={results:?}");
     }
 }

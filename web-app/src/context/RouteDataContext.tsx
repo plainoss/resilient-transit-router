@@ -1,6 +1,8 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from '@tanstack/react-router';
+import { useLiveSync } from './LiveSyncContext';
 import type {
+  Generations,
   HealthResponse,
   HubWalkMap,
   LiveOverlay,
@@ -12,15 +14,14 @@ import type {
 import {
   DEFAULT_FROM,
   DEFAULT_TO,
-  currentLocalMin,
+  berlinCurrentMin,
+  berlinTodayISO,
   deduplicateItineraries,
   effectiveStyleParams,
   extractApiErrorMessage,
-  fmtShortTime,
   parseHHMM,
   resetSearchToNow,
   shallowSearchEqual,
-  todayLocalISO,
 } from '../utils';
 
 const HUB_WALKS_STORAGE_KEY = 'resilient_rail_hub_walks_v1';
@@ -266,26 +267,76 @@ function buildRouteParams({ search, date, minDepMin, maxDepMin, walks, sims }: R
 
 interface RoutePageResult {
   data?: RouteApiResponse;
+  etag?: string | null;
+  notModified?: boolean;
   rawCount: number;
   error?: string;
   aborted?: boolean;
 }
 
-async function requestRoutePage(params: URLSearchParams, signal?: AbortSignal): Promise<RoutePageResult> {
+async function requestRoutePage(
+  params: URLSearchParams,
+  signal?: AbortSignal,
+  ifNoneMatch?: string | null
+): Promise<RoutePageResult> {
   try {
-    const res = await fetch(`/api/route?${params.toString()}`, { cache: 'no-store', signal });
+    const headers: HeadersInit = {};
+    if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
+    const res = await fetch(`/api/route?${params.toString()}`, { signal, headers });
+    if (res.status === 304) {
+      return {
+        notModified: true,
+        etag: res.headers.get('ETag') || ifNoneMatch || null,
+        rawCount: 0,
+      };
+    }
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
       return { rawCount: 0, error: friendlyHttpError(res.status, txt) };
     }
     const data: RouteApiResponse = await res.json();
-    return { data, rawCount: data.itineraries?.length ?? 0 };
+    return {
+      data,
+      etag: res.headers.get('ETag'),
+      rawCount: data.itineraries?.length ?? 0,
+    };
   } catch (e: unknown) {
     if (signal?.aborted || (e instanceof Error && e.name === 'AbortError')) {
       return { rawCount: 0, aborted: true };
     }
     return { rawCount: 0, error: "Couldn't reach the routing service. Check your connection and try again." };
   }
+}
+
+/** Structural sharing by itinerary id so React.memo skips unchanged rows on live updates. */
+function shareUnchangedItineraries(
+  prev: ResilientItinerary[] | undefined,
+  next: ResilientItinerary[]
+): ResilientItinerary[] {
+  if (!prev || prev.length === 0) return next;
+  const prevById = new Map<string, ResilientItinerary>();
+  const prevJson = new Map<string, string>();
+  for (const item of prev) prevById.set(item.id, item);
+  let allSame = prev.length === next.length;
+  const out = next.map((item, idx) => {
+    const old = prevById.get(item.id);
+    if (!old) {
+      allSame = false;
+      return item;
+    }
+    let oldStr = prevJson.get(item.id);
+    if (oldStr === undefined) {
+      oldStr = JSON.stringify(old);
+      prevJson.set(item.id, oldStr);
+    }
+    if (oldStr === JSON.stringify(item)) {
+      if (prev[idx]?.id !== item.id) allSame = false;
+      return old;
+    }
+    allSame = false;
+    return item;
+  });
+  return allSame ? prev : out;
 }
 
 export interface PagerResult {
@@ -308,6 +359,10 @@ interface RouteDataContextValue {
   live: LiveOverlay | null;
   routeData: RouteApiResponse | null;
   loading: boolean;
+  isRevalidating: boolean;
+  hasDeferredLiveUpdate: boolean;
+  applyDeferredLiveUpdate: () => void;
+  setDeferLiveUpdates: (reason: string, defer: boolean) => void;
   error: string | null;
   loadedMinDepMin: number | null;
   activeSearch: PlannerSearch;
@@ -344,15 +399,32 @@ const RouteDataContext = createContext<RouteDataContextValue | null>(null);
 
 export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
+  const { worldMeta, berlinDate, subscribeWorld, requestManualRefresh } = useLiveSync();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [live, setLive] = useState<LiveOverlay | null>(null);
   const [routeData, setRouteData] = useState<RouteApiResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [isRevalidating, setIsRevalidating] = useState(false);
+  const [hasDeferredLiveUpdate, setHasDeferredLiveUpdate] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadedMinDepMin, setLoadedMinDepMin] = useState<number | null>(null);
   const [laterExhausted, setLaterExhausted] = useState(false);
   const [loadedDataKey, setDataKey] = useState<string | null>(null);
   const [rtRefreshSeq, setRtRefreshSeq] = useState(0);
+  const deferReasonsRef = useRef<Set<string>>(new Set());
+  const dirtyWhileHiddenRef = useRef(false);
+  const lastRouteEtagRef = useRef<{ queryKey: string; etag: string } | null>(null);
+  const lastCommittedGenRef = useRef<{
+    bootId: string;
+    tt: number;
+    ov: number;
+    fc: number;
+    wal: number;
+  } | null>(null);
+  const berlinDateRef = useRef<string>(berlinDate);
+  berlinDateRef.current = berlinDate;
+  const worldMetaRef = useRef(worldMeta);
+  worldMetaRef.current = worldMeta;
   const [hubWalks, setHubWalksState] = useState<HubWalkMap>(() => loadStoredHubWalks());
   const [showBoardingTips, setShowBoardingTipsState] = useState<boolean>(() =>
     loadStoredBoardingTips()
@@ -391,6 +463,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   const dataSearchKeyRef = useRef<string | null>(null);
   /** Request id of the newest non-silent fetch that is still pending. */
   const loudPendingRef = useRef<number | null>(null);
+  const silentPendingCountRef = useRef(0);
   const lastFetchedKeyRef = useRef<string>('');
   const hubWalksRef = useRef<HubWalkMap>(hubWalks);
   const simOverridesRef = useRef<SimMap>(simOverrides);
@@ -442,8 +515,9 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       if (!silent) activeFetchAbortRef.current = controller;
       const fromName = (search.from || DEFAULT_FROM).trim();
       const toName = (search.to || DEFAULT_TO).trim();
-      const date = search.date || todayLocalISO();
-      const isToday = date === todayLocalISO();
+      const todayISO = berlinDateRef.current || berlinTodayISO();
+      const date = search.date || todayISO;
+      const isToday = date === todayISO;
       const timeMode = search.timeMode || 'dep';
       const parsedTime = parseHHMM(search.time);
       const activeWalks = customWalksOverride ?? hubWalksRef.current;
@@ -478,7 +552,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       } else if (search.winStart != null) {
         minDepMin = Math.max(0, search.winStart);
       } else if (isToday) {
-        minDepMin = Math.min(23 * 60, currentLocalMin());
+        minDepMin = Math.min(23 * 60, berlinCurrentMin());
       } else {
         minDepMin = 300;
       }
@@ -500,7 +574,9 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
           : refreshCoverTarget ?? urlCoverTarget;
 
       const prevLoadedMinDep = loadedMinDepMinRef.current;
-      loadedMinDepMinRef.current = minDepMin;
+      if (!silent) {
+        loadedMinDepMinRef.current = minDepMin;
+      }
 
       const firstEndMin = Math.min(SERVICE_DAY_END_MIN, Math.max(FIRST_PAGE_END_MIN, minDepMin + 90));
       const pageParams = (fromMin: number, toMin: number) =>
@@ -513,13 +589,38 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
           sims: activeSims,
         });
 
+      const reqWorldSnap = worldMetaRef.current;
+      const isSinglePage = coverTarget == null || coverTarget <= firstEndMin;
+      const canUseEtag =
+        silent &&
+        Object.keys(activeSims).length === 0 &&
+        isSinglePage &&
+        lastRouteEtagRef.current?.queryKey === `${dataKey}|${minDepMin}|${firstEndMin}|${serializeHubWalksParam(activeWalks)}`;
+      const ifNoneMatch = canUseEtag ? lastRouteEtagRef.current!.etag : null;
+
       if (!silent) {
         setLoading(true);
         setError(null);
+      } else {
+        silentPendingCountRef.current += 1;
+        setIsRevalidating(true);
       }
       try {
-        const first = await requestRoutePage(pageParams(minDepMin, firstEndMin), controller.signal);
+        const first = await requestRoutePage(
+          pageParams(minDepMin, firstEndMin),
+          controller.signal,
+          ifNoneMatch
+        );
         if (first.aborted || reqId !== reqSeqRef.current) return;
+        if (first.notModified) {
+          if (first.etag) {
+            lastRouteEtagRef.current = {
+              queryKey: `${dataKey}|${minDepMin}|${firstEndMin}|${serializeHubWalksParam(activeWalks)}`,
+              etag: first.etag,
+            };
+          }
+          return;
+        }
         if (first.error || !first.data) {
           if (silent) return;
           loadedMinDepMinRef.current = prevLoadedMinDep;
@@ -535,10 +636,29 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
           setError(first.error ?? "Couldn't load connections. Try again in a moment.");
           return;
         }
+        // Guard against out-of-order responses using server generations + boot_id.
+        const respGen: Generations | undefined = first.data.generations;
+        const prevCommit = lastCommittedGenRef.current;
+        if (
+          silent &&
+          respGen &&
+          prevCommit &&
+          reqWorldSnap &&
+          prevCommit.bootId === reqWorldSnap.boot_id &&
+          (respGen.timetable < prevCommit.tt ||
+            (respGen.timetable === prevCommit.tt && respGen.overlay < prevCommit.ov) ||
+            (respGen.timetable === prevCommit.tt &&
+              respGen.overlay === prevCommit.ov &&
+              respGen.forecast < prevCommit.fc))
+        ) {
+          return;
+        }
         let itineraries = deduplicateItineraries(first.data.itineraries || []);
         let through = pageCoveredThrough(first.data, first.rawCount, firstEndMin, minDepMin);
+        let didPaginate = false;
         if (coverTarget != null) {
           for (let page = 0; page < MAX_COVERAGE_PAGES && through < coverTarget && through < SERVICE_DAY_END_MIN; page++) {
+            didPaginate = true;
             const more = await requestRoutePage(pageParams(through, SERVICE_DAY_END_MIN), controller.signal);
             if (more.aborted || reqId !== reqSeqRef.current) return;
             if (!more.data || more.data.date !== first.data.date) break;
@@ -551,11 +671,56 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
           // response no longer lists (e.g. cut by the 40-row cap or re-ranked) until they have
           // departed more than 30 min ago.
           const stale = routeDataRef.current.itineraries.filter(
-            (it) => !(isToday && it.dep_min < currentLocalMin() - 30)
+            (it) => !(isToday && it.dep_min < berlinCurrentMin() - 30)
           );
           itineraries = mergeItineraries(itineraries, stale).list;
         }
-        const dedupedData: RouteApiResponse = { ...first.data, itineraries };
+        const prevRouteData = routeDataRef.current;
+        const prevItins = prevRouteData?.itineraries;
+        const sharedItins =
+          !fresh && dataSearchKeyRef.current === dataKey && prevRouteData
+            ? shareUnchangedItineraries(prevItins, itineraries)
+            : itineraries;
+        const dedupedData: RouteApiResponse = { ...first.data, itineraries: sharedItins };
+        if (first.etag && Object.keys(activeSims).length === 0 && isSinglePage && !didPaginate) {
+          lastRouteEtagRef.current = {
+            queryKey: `${dataKey}|${minDepMin}|${firstEndMin}|${serializeHubWalksParam(activeWalks)}`,
+            etag: first.etag,
+          };
+        } else {
+          lastRouteEtagRef.current = null;
+        }
+        if (respGen && reqWorldSnap) {
+          lastCommittedGenRef.current = {
+            bootId: reqWorldSnap.boot_id,
+            tt: respGen.timetable,
+            ov: respGen.overlay,
+            fc: respGen.forecast,
+            wal: reqWorldSnap.calib_wal_offset,
+          };
+        }
+        const prevLive = prevRouteData?.live;
+        const itinsChanged = prevItins !== sharedItins;
+        const liveChanged =
+          prevLive?.feed_timestamp !== dedupedData.live?.feed_timestamp ||
+          prevLive?.delayed_trips !== dedupedData.live?.delayed_trips ||
+          prevLive?.canceled_trips !== dedupedData.live?.canceled_trips ||
+          prevLive?.matched_trips !== dedupedData.live?.matched_trips ||
+          prevLive?.last_refresh_source !== dedupedData.live?.last_refresh_source;
+        const winnersChanged =
+          prevRouteData?.best_tradeoff_id !== dedupedData.best_tradeoff_id ||
+          prevRouteData?.best_reliable_id !== dedupedData.best_reliable_id ||
+          prevRouteData?.best_mean_id !== dedupedData.best_mean_id ||
+          prevRouteData?.best_cvar90_id !== dedupedData.best_cvar90_id ||
+          prevRouteData?.best_p90_id !== dedupedData.best_p90_id;
+        const metaChanged =
+          prevRouteData?.forecast_warming !== dedupedData.forecast_warming ||
+          prevRouteData?.truncated !== dedupedData.truncated ||
+          prevRouteData?.total_candidates !== dedupedData.total_candidates;
+        const anyRouteChange = itinsChanged || liveChanged || winnersChanged || metaChanged;
+        if (silent && dataSearchKeyRef.current === dataKey && prevRouteData && !anyRouteChange) {
+          return;
+        }
         routeDataRef.current = dedupedData;
         dataSearchRef.current = search;
         dataDateRef.current = date;
@@ -567,9 +732,16 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         setLive(dedupedData.live ?? null);
         loadedMinDepMinRef.current = minDepMin;
         setLoadedMinDepMin(minDepMin);
+        if (silent && anyRouteChange) {
+          setRtRefreshSeq((n) => n + 1);
+        }
       } finally {
         if (loudPendingRef.current === reqId) loudPendingRef.current = null;
         if (!silent && reqId === reqSeqRef.current) setLoading(false);
+        if (silent) {
+          silentPendingCountRef.current = Math.max(0, silentPendingCountRef.current - 1);
+          if (silentPendingCountRef.current === 0) setIsRevalidating(false);
+        }
       }
     },
     []
@@ -580,7 +752,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     return JSON.stringify([
       search.from || DEFAULT_FROM,
       search.to || DEFAULT_TO,
-      search.date || todayLocalISO(),
+      search.date || berlinDateRef.current || berlinTodayISO(),
       search.time || 'now',
       search.timeMode || 'dep',
       search.mode || 'flex',
@@ -818,50 +990,113 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshRt = useCallback(async () => {
-    const res = await fetch('/api/rt/refresh', { method: 'POST', cache: 'no-store' });
-    if (res.ok) {
-      const ov: LiveOverlay = await res.json();
-      setLive({ ...ov, simulated_trip_ids: Object.keys(simOverridesRef.current) });
-      setRtRefreshSeq((n) => n + 1);
-      await executeFetch(activeSearchRef.current, minDepOverrideRef.current, undefined, undefined, false, false, true);
+    await requestManualRefresh();
+  }, [requestManualRefresh]);
+
+  const setDeferLiveUpdates = useCallback((reason: string, defer: boolean) => {
+    if (defer) {
+      deferReasonsRef.current.add(reason);
+    } else {
+      deferReasonsRef.current.delete(reason);
+    }
+  }, []);
+
+  const applyDeferredLiveUpdate = useCallback(() => {
+    dirtyWhileHiddenRef.current = false;
+    setHasDeferredLiveUpdate(false);
+    if (lastFetchedKeyRef.current) {
+      void executeFetch(activeSearchRef.current, minDepOverrideRef.current, undefined, undefined, true, false, true);
     }
   }, [executeFetch]);
 
-  // Auto-poll live feed every 35s while viewing today's schedule in a visible tab,
-  // and refetch immediately on visibilitychange when returning to the tab.
+  // Keep `live` aggregate badge synced with SSE worldMeta updates cleanly without churning routeData.
   useEffect(() => {
-    const pollIfDue = () => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      const curSearch = activeSearchRef.current;
-      const isToday = (curSearch.date || todayLocalISO()) === todayLocalISO();
-      if (!isToday) return;
-      if (lastFetchedKeyRef.current) {
-        void executeFetch(curSearch, minDepOverrideRef.current, undefined, undefined, true, false, true).then(
-          () => setRtRefreshSeq((n) => n + 1)
-        );
-      } else {
-        fetch('/api/health', { cache: 'no-store' })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((h: HealthResponse | null) => {
-            if (h) {
-              setHealth(h);
-              setLive(h.live);
-            }
-          })
-          .catch(() => {});
+    if (!worldMeta) return;
+    setLive((prev) => {
+      const nextMatched = worldMeta.matched_trips;
+      const nextDelayed = worldMeta.delayed_trips;
+      const nextCanceled = worldMeta.canceled_trips;
+      const nextTs = worldMeta.feed_ts;
+      const nextSource = worldMeta.source;
+      const nextDate = worldMeta.berlin_date;
+      if (
+        prev &&
+        prev.matched_trips === nextMatched &&
+        prev.delayed_trips === nextDelayed &&
+        prev.canceled_trips === nextCanceled &&
+        prev.feed_timestamp === nextTs &&
+        prev.last_refresh_source === nextSource &&
+        prev.date_str === nextDate
+      ) {
+        return prev;
       }
-    };
-    const id = window.setInterval(pollIfDue, 35_000);
+      return {
+        date_str: nextDate,
+        feed_timestamp: nextTs,
+        total_entities: prev?.total_entities ?? nextMatched,
+        matched_trips: nextMatched,
+        delayed_trips: nextDelayed,
+        canceled_trips: nextCanceled,
+        last_refresh_source: nextSource,
+        simulated_trip_ids: Object.keys(simOverridesRef.current),
+      };
+    });
+  }, [worldMeta]);
+
+  // Subscribe to SSE world invalidations (replaces unconditional 35s polling).
+  useEffect(() => {
+    return subscribeWorld((meta) => {
+      if (meta.bootChanged) {
+        lastRouteEtagRef.current = null;
+        lastCommittedGenRef.current = null;
+      }
+      const curSearch = activeSearchRef.current;
+      const activeDate = curSearch.date || berlinDateRef.current || berlinTodayISO();
+      const isFutureDate = activeDate > (meta.snap.berlin_date || berlinTodayISO());
+      const warmingChanged =
+        routeDataRef.current != null &&
+        Boolean(routeDataRef.current.forecast_warming) !== meta.snap.forecast_warming;
+      const needsRouteRefetch =
+        meta.bootChanged ||
+        meta.ttChanged ||
+        meta.forecastChanged ||
+        meta.calibChanged ||
+        warmingChanged ||
+        (meta.overlayChanged && !isFutureDate);
+      if (!needsRouteRefetch || !lastFetchedKeyRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
+      if (deferReasonsRef.current.size > 0 && !meta.bootChanged) {
+        setHasDeferredLiveUpdate(true);
+        return;
+      }
+      dirtyWhileHiddenRef.current = false;
+      setHasDeferredLiveUpdate(false);
+      void executeFetch(curSearch, minDepOverrideRef.current, undefined, undefined, true, false, true);
+    });
+  }, [subscribeWorld, executeFetch]);
+
+  // Catch up cleanly when returning to a previously hidden tab.
+  useEffect(() => {
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        pollIfDue();
+      if (document.visibilityState === 'visible' && lastFetchedKeyRef.current) {
+        const curSearch = activeSearchRef.current;
+        const today = berlinDateRef.current || berlinTodayISO();
+        const activeDate = curSearch.date || today;
+        const needsCatchup = activeDate <= today || dirtyWhileHiddenRef.current;
+        if (!needsCatchup) return;
+        if (deferReasonsRef.current.size > 0) {
+          setHasDeferredLiveUpdate(true);
+          return;
+        }
+        dirtyWhileHiddenRef.current = false;
+        void executeFetch(curSearch, minDepOverrideRef.current, undefined, undefined, true, false, true);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      window.clearInterval(id);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [executeFetch]);
 
   const syncSimToUrl = useCallback(
@@ -917,39 +1152,77 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     await executeFetch(activeSearchRef.current, minDepOverrideRef.current, undefined, next);
   }, [executeFetch, syncSimToUrl]);
 
-  const simParam = serializeSimParam(simOverrides);
+  const simParam = useMemo(() => serializeSimParam(simOverrides), [simOverrides]);
+
+  const value = useMemo<RouteDataContextValue>(
+    () => ({
+      health,
+      live,
+      routeData,
+      loading,
+      isRevalidating,
+      hasDeferredLiveUpdate,
+      applyDeferredLiveUpdate,
+      setDeferLiveUpdates,
+      error,
+      loadedMinDepMin,
+      activeSearch,
+      hubWalks,
+      showBoardingTips,
+      setShowBoardingTips,
+      simOverrides,
+      simParam,
+      setHubWalk,
+      resetHubWalk,
+      clearAllHubWalks,
+      syncSearchAndFetch,
+      jumpToNow,
+      ensureEarlierDep,
+      loadLater,
+      loadEarlier,
+      laterExhausted,
+      dataKey: loadedDataKey,
+      refreshRt,
+      rtRefreshSeq,
+      injectDisruption,
+      clearSim,
+    }),
+    [
+      health,
+      live,
+      routeData,
+      loading,
+      isRevalidating,
+      hasDeferredLiveUpdate,
+      applyDeferredLiveUpdate,
+      setDeferLiveUpdates,
+      error,
+      loadedMinDepMin,
+      activeSearch,
+      hubWalks,
+      showBoardingTips,
+      setShowBoardingTips,
+      simOverrides,
+      simParam,
+      setHubWalk,
+      resetHubWalk,
+      clearAllHubWalks,
+      syncSearchAndFetch,
+      jumpToNow,
+      ensureEarlierDep,
+      loadLater,
+      loadEarlier,
+      laterExhausted,
+      loadedDataKey,
+      refreshRt,
+      rtRefreshSeq,
+      injectDisruption,
+      clearSim,
+    ]
+  );
 
   return (
-    <RouteDataContext.Provider
-      value={{
-        health,
-        live,
-        routeData,
-        loading,
-        error,
-        loadedMinDepMin,
-        activeSearch,
-        hubWalks,
-        showBoardingTips,
-        setShowBoardingTips,
-        simOverrides,
-        simParam,
-        setHubWalk,
-        resetHubWalk,
-        clearAllHubWalks,
-        syncSearchAndFetch,
-        jumpToNow,
-        ensureEarlierDep,
-        loadLater,
-        loadEarlier,
-        laterExhausted,
-        dataKey: loadedDataKey,
-        refreshRt,
-        rtRefreshSeq,
-        injectDisruption,
-        clearSim,
-      }}
-    >
+    <RouteDataContext.Provider value={value}>
       {children}
     </RouteDataContext.Provider>
   );

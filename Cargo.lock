@@ -2212,6 +2212,7 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "futures-core",
  "hex",
  "prost",
  "rtr-core",

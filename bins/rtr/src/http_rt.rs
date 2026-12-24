@@ -238,14 +238,14 @@ fn apply_http_frame_blocking(
     let prev_hash = health
         .feed_state(&feed_id)
         .map(|s| s.last_payload_sha256.clone());
-    let generation = state.world.next_overlay_generation();
+    let tentative_gen = state.world.current_overlay_generation().saturating_add(1);
     let overlay = decode_gtfs_rt_into_overlay_with_license(
         &frame.bytes,
         feed_id,
         fetched_ts,
         tt,
         &mut health,
-        generation,
+        tentative_gen,
         OpenLicense::CcBySa4,
     )
     .map_err(|e| e.to_string())?;
@@ -256,15 +256,20 @@ fn apply_http_frame_blocking(
     let changed = prev_hash.as_deref() != Some(frame.sha256_hex.as_str());
     let entity_count: u64 = overlay.feed_meta.iter().map(|m| m.entity_count).sum();
     let matched_trips: u64 = overlay.feed_meta.iter().map(|m| m.matched_trips).sum();
-    if !state.world.publish_overlay(epoch, overlay, health) {
-        return Err("discarded: timetable reloaded during decode".to_string());
-    }
     let unmatched_ratio = if entity_count > 0 {
         Some(entity_count.saturating_sub(matched_trips) as f64 / entity_count as f64)
     } else {
         None
     };
-    state.world.set_rt_unmatched_ratio(unmatched_ratio);
+    let Some(generation) = state.world.publish_overlay_with_meta(
+        epoch,
+        overlay,
+        health,
+        changed,
+        Some(unmatched_ratio),
+    ) else {
+        return Err("discarded: timetable reloaded during decode".to_string());
+    };
     if changed {
         if let Some(obs) = observer {
             obs.on_open_frame(
@@ -311,7 +316,8 @@ pub async fn refresh_http_once(
     source: &Arc<HttpRtSource>,
     observer: Option<&Arc<dyn OpenFrameSink>>,
 ) -> Result<Option<RefreshOutcome>, String> {
-    state.refresh.record_run();
+    state.refresh.begin_run();
+    state.emit_world_event();
     let st = Arc::clone(state);
     let src = Arc::clone(source);
     let obs = observer.cloned();
@@ -322,6 +328,9 @@ pub async fn refresh_http_once(
             .and_then(|r| r);
     match &result {
         Ok(Some(o)) => {
+            state
+                .refresh
+                .finish_run(if o.changed { "updated" } else { "no_change" });
             state.audit.emit(AuditEvent::RefreshApplied {
                 changed: o.changed,
                 entity_count: o.entity_count,
@@ -329,14 +338,18 @@ pub async fn refresh_http_once(
                 overlay_generation: o.overlay_generation,
             });
         }
-        Ok(None) => {}
+        Ok(None) => {
+            state.refresh.finish_run("no_change");
+        }
         Err(reason) => {
             state.refresh.record_failure();
+            state.refresh.finish_run("failed");
             state.audit.emit(AuditEvent::RefreshFailed {
                 reason: reason.clone(),
             });
         }
     }
+    state.emit_world_event();
     result
 }
 
@@ -761,10 +774,14 @@ mod tests {
         );
 
         // Step 1: 200 OK
+        let (seq1, _) = state.refresh.trigger_with_seq();
         let out1 = refresh_http_once(&state, &source, Some(&obs_dyn))
             .await
             .unwrap()
             .expect("200 should yield outcome");
+        assert_eq!(state.refresh.lifecycle().last_refresh_seq, seq1);
+        assert_eq!(state.refresh.lifecycle().last_refresh_outcome, "updated");
+        assert!(!state.refresh.lifecycle().in_flight);
         assert!(out1.changed);
         assert_eq!(out1.entity_count, 1);
         assert_eq!(out1.matched_trips, 1);
@@ -786,10 +803,14 @@ mod tests {
 
         // Step 2: 304 Not Modified keeps overlay Arc & last_entity_change_ts untouched
         clock.set(1_797_930_160);
+        let (seq2, _) = state.refresh.trigger_with_seq();
         let out2 = refresh_http_once(&state, &source, Some(&obs_dyn))
             .await
             .unwrap();
         assert!(out2.is_none());
+        assert_eq!(state.refresh.lifecycle().last_refresh_seq, seq2);
+        assert_eq!(state.refresh.lifecycle().last_refresh_outcome, "no_change");
+        assert!(!state.refresh.lifecycle().in_flight);
         let ov2 = state.world.overlay();
         assert!(Arc::ptr_eq(&ov1, &ov2));
         assert_eq!(ov2.generation, ov1.generation);
@@ -815,10 +836,14 @@ mod tests {
         assert_eq!(state.refresh.stats().failures, 0);
 
         // Step 5 -> 6: exhausted 500 increments failures and leaves overlay intact
+        let (seq4, _) = state.refresh.trigger_with_seq();
         let err = refresh_http_once(&state, &source, Some(&obs_dyn))
             .await
             .unwrap_err();
         assert!(err.contains("500"), "got: {err}");
+        assert_eq!(state.refresh.lifecycle().last_refresh_seq, seq4);
+        assert_eq!(state.refresh.lifecycle().last_refresh_outcome, "failed");
+        assert!(!state.refresh.lifecycle().in_flight);
         assert!(Arc::ptr_eq(&ov3, &state.world.overlay()));
         assert_eq!(state.refresh.stats().runs, 4);
         assert_eq!(state.refresh.stats().failures, 1);

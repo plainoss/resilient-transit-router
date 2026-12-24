@@ -249,7 +249,7 @@ impl SiriRtSource {
         if let Some(today) = rtr_serve::berlin_date(frame.fetched_ts) {
             health.reset_daily_counters_if_new_day(&today.format("%Y-%m-%d").to_string());
         }
-        let generation = state.world.next_overlay_generation();
+        let tentative_gen = state.world.current_overlay_generation().saturating_add(1);
 
         let decoded = decode_siri_et_into_overlay(
             &frame.bytes,
@@ -260,7 +260,7 @@ impl SiriRtSource {
             resolver,
             matcher,
             health,
-            generation,
+            tentative_gen,
         )
         .map_err(|e| e.to_string())?
         .into_inner();
@@ -285,16 +285,16 @@ impl SiriRtSource {
             "decoded SIRI-ET XML frame"
         );
 
-        if !state.world.publish_siri_overlay(
+        let Some(generation) = state.world.publish_siri_overlay_with_meta(
             epoch,
             OpenPayload::new(OpenLicense::CcBy4, decoded.overlay),
             health_snapshot,
-        ) {
+            changed,
+            Some(matched_trips),
+            Some(frame.fetched_ts.get()),
+        ) else {
             return Err("discarded: timetable reloaded during SIRI decode".to_string());
-        }
-        state
-            .world
-            .set_siri_stats(matched_trips, frame.fetched_ts.get());
+        };
 
         if changed {
             if let Some(obs) = observer {

@@ -8,13 +8,14 @@ import {
 } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { RouteDataProvider, useRouteData } from './context/RouteDataContext';
+import { LiveSyncProvider, useLiveSync, useNowMs } from './context/LiveSyncContext';
 import { IconBolt } from './components/Icons';
 import { ConnectionDetailRoute } from './routes/ConnectionDetailRoute';
 import { HotspotsPage } from './routes/HotspotsPage';
 import { PlannerPage } from './routes/PlannerPage';
 import { TripTrajectoryRoute } from './routes/TripTrajectoryRoute';
 import type { PlannerSearch, SortMode, StylePreset, TicketMode, TimeMode, WalkPace } from './types';
-import { DEFAULT_FROM, DEFAULT_TO, liveBadgeState, todayLocalISO, useCompactView } from './utils';
+import { DEFAULT_FROM, DEFAULT_TO, liveBadgeState, useCompactView } from './utils';
 
 function formatFeedAge(feedTs?: number, nowMs: number = Date.now()): string {
   if (!feedTs) return '';
@@ -40,10 +41,19 @@ function formatFeedSource(src?: string): string {
 }
 
 function RootLayout() {
-  const { live, routeData, refreshRt, clearSim, simOverrides, activeSearch } = useRouteData();
+  const { live, routeData, isRevalidating, refreshRt, clearSim, simOverrides, activeSearch } = useRouteData();
+  const {
+    connectionState,
+    streamMode,
+    worldMeta,
+    berlinDate,
+    refreshFeedback,
+    overlayPulseSeq,
+  } = useLiveSync();
+  const nowMs = useNowMs();
   const [rtOpen, setRtOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [pulsing, setPulsing] = useState(false);
   const liveWrapRef = useRef<HTMLDivElement>(null);
   const compact = useCompactView(720);
   const matchRoute = useMatchRoute();
@@ -51,9 +61,11 @@ function RootLayout() {
   const savedPlannerSearch = isHotspots ? activeSearch : undefined;
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
-    return () => window.clearInterval(id);
-  }, []);
+    if (overlayPulseSeq === 0) return;
+    setPulsing(true);
+    const id = window.setTimeout(() => setPulsing(false), 1150);
+    return () => window.clearTimeout(id);
+  }, [overlayPulseSeq]);
 
   const sims = Math.max(live?.simulated_trip_ids?.length || 0, Object.keys(simOverrides).length);
   const ageTxt = formatFeedAge(live?.feed_timestamp, nowMs);
@@ -73,11 +85,12 @@ function RootLayout() {
     hasForecast,
     sims,
     nowMs,
-    todayISO: todayLocalISO(),
+    todayISO: berlinDate,
     ageTxt,
     sourceLabel,
   });
-  const livePillClass =
+
+  let pillClass =
     liveBadge.kind === 'sim'
       ? 'live-sim'
       : liveBadge.kind === 'stale'
@@ -87,6 +100,76 @@ function RootLayout() {
       : liveBadge.kind === 'scheduled' || liveBadge.kind === 'forecast_only'
       ? 'live-scheduled'
       : '';
+  let pillFullLabel = liveBadge.fullLabel;
+  let pillShortLabel = liveBadge.shortLabel;
+
+  if (sims === 0) {
+    if (connectionState === 'offline') {
+      pillClass = 'live-offline';
+      pillFullLabel = 'Offline · saved';
+      pillShortLabel = 'Offline';
+    } else if (connectionState === 'reconnecting') {
+      pillClass = 'live-reconnecting';
+      pillFullLabel = 'Reconnecting…';
+      pillShortLabel = 'Retry…';
+    } else if (isRevalidating || refreshFeedback.kind === 'checking') {
+      pillClass = 'live-updating';
+      pillFullLabel = 'Updating…';
+      pillShortLabel = 'Sync…';
+    } else if (worldMeta?.degraded && liveBadge.kind === 'live') {
+      pillClass = 'live-degraded';
+      pillFullLabel = `Degraded · ${liveBadge.fullLabel}`;
+      pillShortLabel = 'Degraded';
+    }
+  }
+  if (pulsing && pillClass === 'live-ok') {
+    pillClass += ' live-pulse';
+  }
+
+  const streamLabel =
+    connectionState === 'offline'
+      ? 'Offline (cached)'
+      : streamMode === 'sse'
+      ? connectionState === 'live'
+        ? 'SSE live stream'
+        : 'SSE reconnecting'
+      : streamMode === 'poll'
+      ? 'Polling fallback'
+      : 'Connecting…';
+
+  const sourceRows: Array<{ label: string; fresh: boolean; ts: number; extra?: string }> = [];
+  if (worldMeta?.sources?.gtfs_rt) {
+    sourceRows.push({
+      label: 'GTFS-RT',
+      fresh: worldMeta.sources.gtfs_rt.fresh,
+      ts: worldMeta.sources.gtfs_rt.ts,
+      extra: worldMeta.sources.gtfs_rt.matched_trips != null ? `${worldMeta.sources.gtfs_rt.matched_trips} trips` : undefined,
+    });
+  }
+  if (worldMeta?.sources?.openboards) {
+    sourceRows.push({
+      label: 'OpenBoards',
+      fresh: worldMeta.sources.openboards.fresh,
+      ts: worldMeta.sources.openboards.ts,
+      extra: worldMeta.sources.openboards.circuit_open
+        ? 'circuit open'
+        : worldMeta.sources.openboards.matched_trips != null
+        ? `${worldMeta.sources.openboards.matched_trips} trips`
+        : undefined,
+    });
+  }
+  if (worldMeta?.sources?.siri) {
+    sourceRows.push({
+      label: 'SIRI-ET',
+      fresh: worldMeta.sources.siri.fresh,
+      ts: worldMeta.sources.siri.ts,
+      extra: worldMeta.sources.siri.degraded
+        ? 'degraded'
+        : worldMeta.sources.siri.matched_trips != null
+        ? `${worldMeta.sources.siri.matched_trips} trips`
+        : undefined,
+    });
+  }
 
   useEffect(() => {
     if (!rtOpen) return;
@@ -145,13 +228,13 @@ function RootLayout() {
             <button
               type="button"
               id="live-badge"
-              className={`live-pill md-assist-chip ${livePillClass}`}
+              className={`live-pill md-assist-chip ${pillClass}`}
               aria-expanded={rtOpen}
               onClick={() => setRtOpen((v) => !v)}
             >
               <span className="live-dot" aria-hidden="true" />
               <span className={compact ? 'live-label-short' : 'live-label-full'}>
-                {compact ? liveBadge.shortLabel : liveBadge.fullLabel}
+                {compact ? pillShortLabel : pillFullLabel}
               </span>
             </button>
 
@@ -160,12 +243,37 @@ function RootLayout() {
                 <div className={liveBadge.isStale ? 'live-stale-note' : 'muted'}>
                   {liveBadge.popoverSummary}
                 </div>
+                {sourceRows.length > 0 && (
+                  <div className="live-popover-sources">
+                    {sourceRows.map((sr) => (
+                      <div key={sr.label} className="live-source-row">
+                        <span>
+                          <span className={`live-source-dot ${sr.fresh ? 'is-fresh' : 'is-stale'}`} aria-hidden="true" />
+                          {sr.label}
+                        </span>
+                        <span className="muted">
+                          {sr.ts > 0 ? formatFeedAge(sr.ts, nowMs) : '—'}
+                          {sr.extra ? ` · ${sr.extra}` : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="live-popover-meta">
+                  {streamLabel}
+                  {worldMeta?.berlin_date ? ` · Berlin ${worldMeta.berlin_date}` : ''}
+                </div>
+                {refreshFeedback.kind !== 'idle' && refreshFeedback.message && (
+                  <div className={`live-refresh-feedback${refreshFeedback.kind === 'failed' ? ' is-warn' : ''}`}>
+                    {refreshFeedback.message}
+                  </div>
+                )}
                 <div className="live-popover-actions">
                   <button
                     type="button"
                     id="refresh-rt-btn"
                     className="btn btn-tonal btn-sm"
-                    disabled={refreshing}
+                    disabled={refreshing || refreshFeedback.kind === 'checking'}
                     onClick={async () => {
                       setRefreshing(true);
                       try {
@@ -175,7 +283,7 @@ function RootLayout() {
                       }
                     }}
                   >
-                    {refreshing ? 'Refreshing…' : 'Refresh feed'}
+                    {refreshing || refreshFeedback.kind === 'checking' ? 'Checking…' : 'Refresh feed'}
                   </button>
                   {sims > 0 && (
                     <button
@@ -203,9 +311,11 @@ function RootLayout() {
 
 const rootRoute = createRootRoute({
   component: () => (
-    <RouteDataProvider>
-      <RootLayout />
-    </RouteDataProvider>
+    <LiveSyncProvider>
+      <RouteDataProvider>
+        <RootLayout />
+      </RouteDataProvider>
+    </LiveSyncProvider>
   ),
 });
 

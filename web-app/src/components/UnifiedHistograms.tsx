@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { memo, useId } from 'react';
 import type { ResilientItinerary, RouteApiResponse } from '../types';
 import {
   buildArrivalDensityCurve,
@@ -51,7 +51,7 @@ function buildAreaPath(
   return `${line} L ${lastX} ${baseY.toFixed(1)} L ${firstX} ${baseY.toFixed(1)} Z`;
 }
 
-export function UnifiedHistograms({
+export const UnifiedHistograms = memo(function UnifiedHistograms({
   it,
   data,
   transferIdx,
@@ -935,4 +935,4 @@ export function UnifiedHistograms({
       </div>
     </section>
   );
-}
+});

@@ -18,9 +18,13 @@ import {
 } from '../components/Icons';
 import { LedgerTimeCells } from '../components/LedgerStopCells';
 import { UnifiedHistograms } from '../components/UnifiedHistograms';
+import { useLiveSync, useNowMs } from '../context/LiveSyncContext';
 import { useRouteData } from '../context/RouteDataContext';
 import { forecastLabel, legNoLiveText } from '../forecast';
-import type { LegInfo, ResilientItinerary, TripTrajectoryResponse } from '../types';
+import { rtFlashClass, useLiveFlashMap } from '../rtFlash';
+import { sharedTripCache, type TripCacheEntry } from '../tripCache';
+import { sliceTripStopsBySegment, tripCacheKey } from '../tripStops';
+import type { LegInfo, ResilientItinerary } from '../types';
 import {
   applyOptimisticSimCancel,
   boardingTierLabel,
@@ -73,14 +77,27 @@ export function ConnectionDetailRoute() {
   const navigate = useNavigate();
   const matchRoute = useMatchRoute();
   const isTripView = Boolean(matchRoute({ to: '/connection/$depId/trip/$tripId', fuzzy: true }));
-  const { routeData, loading, live, simParam, rtRefreshSeq, hubWalks, showBoardingTips, simOverrides, injectDisruption, clearSim, setHubWalk, resetHubWalk, clearAllHubWalks } = useRouteData();
+  const {
+    routeData,
+    loading,
+    isRevalidating,
+    hasDeferredLiveUpdate,
+    applyDeferredLiveUpdate,
+    setDeferLiveUpdates,
+    live,
+    hubWalks,
+    showBoardingTips,
+    simOverrides,
+    injectDisruption,
+    clearSim,
+    setHubWalk,
+    resetHubWalk,
+    clearAllHubWalks,
+  } = useRouteData();
+  const { worldMeta, berlinDate, announce, subscribeWorld } = useLiveSync();
+  const nowMs = useNowMs();
   const compact = useCompactView(720);
-  const tripDate = search.date || todayLocalISO();
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
-    return () => window.clearInterval(id);
-  }, []);
+  const tripDate = search.date || berlinDate;
   const dialogRef = useRef<HTMLDialogElement>(null);
   const modalBodyRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(
@@ -103,15 +120,18 @@ export function ConnectionDetailRoute() {
   const isInfeasibleCustomWalk = Boolean(
     !foundIt && !loading && hasCustomWalks && lastItinRef.current?.key === itinKey
   );
+  const isDepartedFromLive = Boolean(
+    !foundIt && !loading && !hasCustomWalks && lastItinRef.current?.key === itinKey
+  );
   const rawIt =
-    foundIt || (hasCustomWalks && lastItinRef.current?.key === itinKey ? lastItinRef.current.it : null);
+    foundIt || (lastItinRef.current?.key === itinKey ? lastItinRef.current.it : null);
   const it = useMemo(
     () => (rawIt ? applyOptimisticSimCancel(rawIt, simOverrides) : null),
     [rawIt, simOverrides]
   );
   const infeasibleWalkDetail =
     it && isInfeasibleCustomWalk ? customWalkInfeasibleSummary(it, hubWalks) : '';
-  const isFutureDate = tripDate > todayLocalISO();
+  const isFutureDate = tripDate > berlinDate;
   const { hasRealLiveLeg, hasSimulatedLeg } = useMemo(() => {
     const legs = it?.legs || [];
     const simIds = live?.simulated_trip_ids || [];
@@ -145,71 +165,66 @@ export function ConnectionDetailRoute() {
   const [histTab, setHistTab] = useState<'arrival' | 'transfer'>('arrival');
   const [editingWalkIdx, setEditingWalkIdx] = useState<number | null>(null);
   const [expandedInlineLegs, setExpandedInlineLegs] = useState<Record<number, boolean>>({});
-  const [legStopsCache, setLegStopsCache] = useState<
-    Record<string, { loading: boolean; error: string | null; data: TripTrajectoryResponse | null }>
-  >({});
-  const inlineAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const [tripCacheTick, setTripCacheTick] = useState(0);
 
-  const legCacheKey = useCallback(
-    (lg: LegInfo) =>
-      `${lg.trip_id}|${lg.from_id}|${lg.to_id}|${tripDate}|${simParam || ''}|${live?.feed_timestamp || 0}|${live?.openboards_overlay_ts || 0}|${rtRefreshSeq}`,
-    [tripDate, simParam, live?.feed_timestamp, live?.openboards_overlay_ts, rtRefreshSeq]
-  );
+  // Defer background live updates while the user is actively editing What-if or walk times.
+  useEffect(() => {
+    setDeferLiveUpdates('detail-edit', simOpen || editingWalkIdx != null);
+    return () => setDeferLiveUpdates('detail-edit', false);
+  }, [simOpen, editingWalkIdx, setDeferLiveUpdates]);
+
+  // Announce critical live changes in the open detail view (new cancel or platform swap).
+  const prevCriticalRef = useRef<{ key: string; canceled: boolean; tracks: string } | null>(null);
+  useEffect(() => {
+    if (!it) return;
+    const key = `${it.id}|${tripDate}`;
+    const tracks = it.legs
+      .map((lg) => `${lg.dep_track || ''}:${lg.dep_track_changed ? 1 : 0}/${lg.arr_track || ''}:${lg.arr_track_changed ? 1 : 0}`)
+      .join('|');
+    const canceled = Boolean(it.is_canceled || it.legs.some((l) => l.live_canceled));
+    const prev = prevCriticalRef.current;
+    if (prev && prev.key === key) {
+      if (!prev.canceled && canceled) {
+        announce('Update: a train in this connection was canceled.');
+      } else if (prev.tracks !== tracks) {
+        const swapped = it.legs.some((l) => l.dep_track_changed || l.arr_track_changed);
+        if (swapped) announce('Update: platform changed on this connection.');
+      }
+    }
+    prevCriticalRef.current = { key, canceled, tracks };
+  }, [it, tripDate, announce]);
+
+  // Subscribe to sharedTripCache entries only for currently expanded inline legs.
+  const renderedInlineEntriesRef = useRef<Map<string, TripCacheEntry | undefined>>(new Map());
+  useEffect(() => {
+    if (!it) return;
+    const unsubs: Array<() => void> = [];
+    let missedUpdate = false;
+    it.legs.forEach((lg, li) => {
+      if (!expandedInlineLegs[li]) return;
+      const key = tripCacheKey(lg.trip_id, tripDate);
+      unsubs.push(sharedTripCache.subscribe(key, () => setTripCacheTick((n) => n + 1)));
+      if (sharedTripCache.get(lg.trip_id, tripDate) !== renderedInlineEntriesRef.current.get(key)) {
+        missedUpdate = true;
+      }
+    });
+    if (missedUpdate) setTripCacheTick((n) => n + 1);
+    return () => {
+      for (const u of unsubs) u();
+    };
+  }, [it, expandedInlineLegs, tripDate]);
 
   const fetchInlineStops = useCallback(
-    (lg: LegInfo) => {
-      const key = legCacheKey(lg);
-      inlineAbortRef.current.get(key)?.abort();
-      const ac = new AbortController();
-      inlineAbortRef.current.set(key, ac);
-
-      setLegStopsCache((prev) => ({
-        ...prev,
-        [key]: { loading: true, error: null, data: prev[key]?.data ?? null },
-      }));
-
-      const qs = new URLSearchParams({ trip_id: lg.trip_id, date: tripDate });
-      if (lg.from_id) qs.set('from_id', lg.from_id);
-      if (lg.to_id) qs.set('to_id', lg.to_id);
-      if (simParam) qs.set('sim', simParam);
-
-      fetch(`/api/trip?${qs.toString()}`, { signal: ac.signal, cache: 'no-store' })
-        .then(async (res) => {
-          if (!res.ok) throw new Error('load_failed');
-          return (await res.json()) as TripTrajectoryResponse;
-        })
-        .then((data) => {
-          if (ac.signal.aborted) return;
-          if (inlineAbortRef.current.get(key) === ac) {
-            inlineAbortRef.current.delete(key);
-          }
-          setLegStopsCache((prev) => ({
-            ...prev,
-            [key]: { loading: false, error: null, data },
-          }));
-        })
-        .catch(() => {
-          if (ac.signal.aborted) {
-            if (inlineAbortRef.current.get(key) === ac) {
-              inlineAbortRef.current.delete(key);
-              setLegStopsCache((prev) => {
-                const cur = prev[key];
-                if (!cur?.loading) return prev;
-                return { ...prev, [key]: { ...cur, loading: false } };
-              });
-            }
-            return;
-          }
-          if (inlineAbortRef.current.get(key) === ac) {
-            inlineAbortRef.current.delete(key);
-          }
-          setLegStopsCache((prev) => ({
-            ...prev,
-            [key]: { loading: false, error: "Couldn't load intermediate stops.", data: null },
-          }));
-        });
+    (lg: LegInfo, force = false) => {
+      const curOv = isFutureDate ? null : (worldMeta?.overlay_gen ?? null);
+      void sharedTripCache.fetchTrip(lg.trip_id, tripDate, force, curOv);
     },
-    [legCacheKey, tripDate, simParam]
+    [tripDate, isFutureDate, worldMeta?.overlay_gen]
+  );
+
+  const getInlineEntry = useCallback(
+    (lg: LegInfo): TripCacheEntry | undefined => sharedTripCache.get(lg.trip_id, tripDate),
+    [tripDate]
   );
 
   const toggleInlineStops = useCallback(
@@ -217,35 +232,78 @@ export function ConnectionDetailRoute() {
       const nextOpen = !expandedInlineLegs[li];
       setExpandedInlineLegs((prev) => ({ ...prev, [li]: !prev[li] }));
       if (nextOpen) {
-        const entry = legStopsCache[legCacheKey(lg)];
-        if (!entry || (!entry.loading && !entry.data)) {
-          fetchInlineStops(lg);
+        const entry = sharedTripCache.get(lg.trip_id, tripDate);
+        const curOv = !isFutureDate ? (worldMeta?.overlay_gen ?? null) : null;
+        const isStaleOverlay =
+          entry?.data &&
+          !entry.isRevalidating &&
+          curOv != null &&
+          Math.max(entry.checkedOverlayGen ?? -1, entry.data.generations?.overlay ?? -1) < curOv;
+        if (!entry || (!entry.isRevalidating && !entry.data && !entry.error) || isStaleOverlay) {
+          void sharedTripCache.fetchTrip(lg.trip_id, tripDate, false, curOv);
         }
       }
     },
-    [expandedInlineLegs, legStopsCache, legCacheKey, fetchInlineStops]
+    [expandedInlineLegs, tripDate, isFutureDate, worldMeta?.overlay_gen]
   );
 
+  // Revalidate open inline stops when SSE reports relevant semantic changes or tab becomes visible.
+  const dirtyWhileHiddenRef = useRef(false);
   useEffect(() => {
-    return () => {
-      inlineAbortRef.current.forEach((ac) => ac.abort());
-      inlineAbortRef.current.clear();
+    const revalidateOpen = (overlayGen?: number | null) => {
+      if (!it) return;
+      const keys: string[] = [];
+      it.legs.forEach((lg, li) => {
+        if (expandedInlineLegs[li]) keys.push(tripCacheKey(lg.trip_id, tripDate));
+      });
+      if (keys.length > 0) sharedTripCache.revalidateKeys(keys, overlayGen);
     };
-  }, []);
-
-  // Refresh open inline stops if live feed updates in the background
-  useEffect(() => {
-    if (!it) return;
-    it.legs.forEach((lg, li) => {
-      if (!expandedInlineLegs[li]) return;
-      const entry = legStopsCache[legCacheKey(lg)];
-      if (!entry || (!entry.loading && !entry.data)) {
-        fetchInlineStops(lg);
+    const unsub = subscribeWorld((meta) => {
+      if (!it) return;
+      const needsRefetch =
+        meta.bootChanged ||
+        meta.ttChanged ||
+        meta.forecastChanged ||
+        (meta.overlayChanged && !isFutureDate);
+      if (!needsRefetch) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        dirtyWhileHiddenRef.current = true;
+        return;
       }
+      dirtyWhileHiddenRef.current = false;
+      revalidateOpen(isFutureDate ? null : meta.snap.overlay_gen);
     });
-  }, [live?.feed_timestamp, live?.openboards_overlay_ts, rtRefreshSeq, it, expandedInlineLegs, legStopsCache, legCacheKey, fetchInlineStops]);
+    const onVis = () => {
+      if (document.visibilityState !== 'visible' || !it) return;
+      const curOv = isFutureDate ? null : (worldMeta?.overlay_gen ?? null);
+      if (dirtyWhileHiddenRef.current) {
+        dirtyWhileHiddenRef.current = false;
+        revalidateOpen(curOv);
+        return;
+      }
+      if (curOv == null) return;
+      const staleKeys: string[] = [];
+      it.legs.forEach((lg, li) => {
+        if (!expandedInlineLegs[li]) return;
+        const entry = sharedTripCache.get(lg.trip_id, tripDate);
+        const seenOv = entry
+          ? Math.max(entry.checkedOverlayGen ?? -1, entry.data?.generations?.overlay ?? -1)
+          : -1;
+        if (!entry || (!entry.isRevalidating && seenOv < curOv)) {
+          staleKeys.push(tripCacheKey(lg.trip_id, tripDate));
+        }
+      });
+      if (staleKeys.length > 0) sharedTripCache.revalidateKeys(staleKeys, curOv);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      unsub();
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [subscribeWorld, it, expandedInlineLegs, tripDate, isFutureDate, worldMeta?.overlay_gen]);
 
-  // Reset selections and pick riskiest transfer whenever depId changes
+  // Reset selections and pick riskiest transfer ONLY when depId or tripDate changes.
+  const transferInitForRef = useRef<string>('');
   useEffect(() => {
     setSelectedCaseId('A');
     setSelectedHistOutcome(0);
@@ -254,25 +312,14 @@ export function ConnectionDetailRoute() {
     setHistTab('arrival');
     setEditingWalkIdx(null);
     setExpandedInlineLegs({});
-    inlineAbortRef.current.forEach((ac) => ac.abort());
-    inlineAbortRef.current.clear();
-    setLegStopsCache((prev) => {
-      let changed = false;
-      const next: typeof prev = {};
-      for (const [k, v] of Object.entries(prev)) {
-        if (v.loading) {
-          changed = true;
-          next[k] = { ...v, loading: false };
-        } else {
-          next[k] = v;
-        }
-      }
-      return changed ? next : prev;
-    });
-    if (!it?.transfer_nodes?.length) {
-      setSelectedTransferIdx(0);
-      return;
-    }
+    transferInitForRef.current = '';
+    setSelectedTransferIdx(0);
+  }, [depId, tripDate]);
+
+  useEffect(() => {
+    const initKey = `${depId}|${tripDate}`;
+    if (!it?.transfer_nodes?.length || transferInitForRef.current === initKey) return;
+    transferInitForRef.current = initKey;
     let worstIdx = 0;
     let worstProb = 2;
     it.transfer_nodes.forEach((tn, idx) => {
@@ -282,7 +329,7 @@ export function ConnectionDetailRoute() {
       }
     });
     setSelectedTransferIdx(worstIdx);
-  }, [depId, it?.id, tripDate, simParam]);
+  }, [depId, tripDate, it]);
 
   const handleClose = useCallback(() => {
     if (canGoBack) {
@@ -421,6 +468,71 @@ export function ConnectionDetailRoute() {
   const verdict = isInfeasibleCustomWalk ? null : detailVerdict(it, routeData, dlImpossible, dlStr);
   const ledgerLabels = ledgerColumnLabels(hasRealLiveLeg, hasSimulatedLeg);
 
+  const detailSimKey = useMemo(() => {
+    const entries = Object.entries(simOverrides).sort(([a], [b]) => a.localeCompare(b));
+    return entries.map(([id, ov]) => `${id}:${ov.canceled ? 'X' : ov.delayMin}`).join(',');
+  }, [simOverrides]);
+
+  const detailFlashValues = useMemo(() => {
+    void tripCacheTick;
+    const map: Record<string, string> = {};
+    if (!it) return map;
+    map['hero:canceled'] = it.is_canceled ? '1' : '0';
+    map['hero:ok'] = it.is_canceled
+      ? 'X'
+      : isInfeasibleCustomWalk
+      ? 'INF'
+      : it.transfers === 0
+      ? 'DIR'
+      : it.metrics?.prob_no_missed_transfer != null
+      ? pct(it.metrics.prob_no_missed_transfer)
+      : fcLabel.short;
+    it.legs.forEach((lg, li) => {
+      const dbDepD = legDbDepDelay(lg);
+      const dbArrD = legDbArrDelay(lg);
+      const simDelayMin = simulatedLegDelayMin(lg, simOverrides, live?.simulated_trip_ids);
+      const depEstD =
+        simDelayMin != null && simDelayMin > 0
+          ? Math.max(legEstDepDelay(lg), Math.round(simDelayMin))
+          : legEstDepDelay(lg);
+      const arrEstD = displayLegEstArrDelay(lg, {
+        simDelayMin,
+        isSingleDirectNoDb:
+          it.transfers === 0 && it.legs.length === 1 && !lg.live_canceled && dbArrD == null,
+        heroExpectedArrMin: it.metrics?.expected_arr_min,
+      });
+      const trackChg = legTrackChanged(lg);
+      map[`ep:${li}:canceled`] = lg.live_canceled ? '1' : '0';
+      map[`ep:${li}:dep:db`] = `${lg.live_canceled ? 'X' : ''}|${dbDepD == null ? '' : Math.round(dbDepD)}`;
+      map[`ep:${li}:dep:est`] = `${lg.live_canceled ? 'X' : ''}|${Math.round(depEstD)}`;
+      map[`ep:${li}:dep:track`] = `${lg.dep_track || ''}|${trackChg.dep ? 1 : 0}`;
+      map[`ep:${li}:arr:db`] = `${lg.live_canceled ? 'X' : ''}|${dbArrD == null ? '' : Math.round(dbArrD)}`;
+      map[`ep:${li}:arr:est`] = `${lg.live_canceled ? 'X' : ''}|${Math.round(arrEstD)}`;
+      map[`ep:${li}:arr:track`] = `${lg.arr_track || ''}|${trackChg.arr ? 1 : 0}`;
+      if (expandedInlineLegs[li]) {
+        const inlineEntry = sharedTripCache.get(lg.trip_id, tripDate);
+        if (inlineEntry?.data) {
+          const seg = sliceTripStopsBySegment(inlineEntry.data.stops || [], lg.from_id, lg.to_id);
+          for (const st of seg.mid) {
+            const arrDb = st.live_arr_delay_min !== undefined ? st.live_arr_delay_min : st.live_delay_min;
+            const depDb = st.live_dep_delay_min !== undefined ? st.live_dep_delay_min : st.live_delay_min;
+            const arrEst = st.expected_arr_delay_min ?? st.expected_delay_min ?? 0;
+            const depEst = st.expected_dep_delay_min ?? st.expected_delay_min ?? 0;
+            map[`stop:${lg.trip_id}:${st.seq}:arr:db`] = `${st.live_canceled ? 'X' : ''}|${arrDb == null ? '' : Math.round(arrDb)}`;
+            map[`stop:${lg.trip_id}:${st.seq}:arr:est`] = `${st.live_canceled ? 'X' : ''}|${Math.round(arrEst)}`;
+            map[`stop:${lg.trip_id}:${st.seq}:dep:db`] = `${st.live_canceled ? 'X' : ''}|${depDb == null ? '' : Math.round(depDb)}`;
+            map[`stop:${lg.trip_id}:${st.seq}:dep:est`] = `${st.live_canceled ? 'X' : ''}|${Math.round(depEst)}`;
+            map[`stop:${lg.trip_id}:${st.seq}:track`] = `${st.track || ''}|${st.track_changed ? 1 : 0}`;
+            map[`stop:${lg.trip_id}:${st.seq}:skipped`] = st.live_canceled ? '1' : '0';
+          }
+        }
+      }
+    });
+    return map;
+  }, [it, isInfeasibleCustomWalk, fcLabel.short, simOverrides, live?.simulated_trip_ids, expandedInlineLegs, tripDate, tripCacheTick]);
+
+  const detailFlashMap = useLiveFlashMap(`${depId}|${tripDate}|${detailSimKey}`, detailFlashValues);
+
   return (
     <dialog
       ref={dialogRef}
@@ -454,6 +566,7 @@ export function ConnectionDetailRoute() {
         ) : (
           <>
           <header className="detail-modal-head">
+            {isRevalidating && <div className="revalidate-hairline" aria-hidden="true" />}
             <button
               id="detail-modal-back"
               type="button"
@@ -658,10 +771,26 @@ export function ConnectionDetailRoute() {
                       </button>
                     </div>
                   )}
+                  {isDepartedFromLive && (
+                    <div className="status-banner" style={{ marginBottom: '0.5rem' }}>
+                      <IconWarning size={16} />
+                      <span>
+                        <strong>No longer in live schedule</strong> · Showing last loaded details.
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-tonal btn-sm"
+                        style={{ marginLeft: 'auto', flexShrink: 0 }}
+                        onClick={handleViewAlternatives}
+                      >
+                        View alternatives
+                      </button>
+                    </div>
+                  )}
                   {it.is_canceled && !isInfeasibleCustomWalk && (() => {
                     const isSimCanceled = it.legs.some((lg) => simOverrides[lg.trip_id]?.canceled);
                     return (
-                      <div className="status-banner status-banner-bad" style={{ marginBottom: '0.5rem' }}>
+                      <div className={`status-banner status-banner-bad${rtFlashClass(detailFlashMap['hero:canceled'])}`} style={{ marginBottom: '0.5rem' }}>
                         <IconWarning size={16} />
                         <span>
                           <strong>Canceled</strong> ·{' '}
@@ -699,7 +828,7 @@ export function ConnectionDetailRoute() {
                           Late catch
                         </span>
                       )}
-                      <span id="detail-modal-ok" className={`hero-ok-pill ${okTone}`}>
+                      <span id="detail-modal-ok" className={`hero-ok-pill ${okTone}${rtFlashClass(detailFlashMap['hero:ok'])}`}>
                         {it.is_canceled
                           ? 'Canceled'
                           : it.transfers === 0
@@ -750,7 +879,7 @@ export function ConnectionDetailRoute() {
                         )}
                         <span
                           id="detail-modal-ok"
-                          className={`hero-ok-pill ${isInfeasibleCustomWalk ? 'tone-bad' : okTone}`}
+                          className={`hero-ok-pill ${isInfeasibleCustomWalk ? 'tone-bad' : okTone}${rtFlashClass(detailFlashMap['hero:ok'])}`}
                         >
                           {isInfeasibleCustomWalk
                             ? 'Infeasible with custom walk'
@@ -892,7 +1021,10 @@ export function ConnectionDetailRoute() {
                       const interCount = lg.intermediate_stops_count;
                       const hasInlineStops = interCount == null || interCount > 0;
                       const isInlineOpen = Boolean(expandedInlineLegs[li]);
-                      const inlineEntry = legStopsCache[legCacheKey(lg)];
+                      const inlineEntry = getInlineEntry(lg);
+                      if (isInlineOpen) {
+                        renderedInlineEntriesRef.current.set(tripCacheKey(lg.trip_id, tripDate), inlineEntry);
+                      }
                       const activeSimTripIds = Array.from(
                         new Set([...Object.keys(simOverrides), ...(live?.simulated_trip_ids || [])])
                       );
@@ -916,16 +1048,14 @@ export function ConnectionDetailRoute() {
                           ? 'tone-neutral'
                           : 'tone-good';
 
-                      const riddenStops = inlineEntry?.data
-                        ? (inlineEntry.data.stops || []).filter((s) => s.segment === 'ridden')
-                        : [];
-                      const midStops = riddenStops.length > 2 ? riddenStops.slice(1, -1) : [];
-                      const upstreamCount = inlineEntry?.data
-                        ? (inlineEntry.data.stops || []).filter((s) => s.segment === 'upstream').length
-                        : 0;
-                      const onwardCount = inlineEntry?.data
-                        ? (inlineEntry.data.stops || []).filter((s) => s.segment === 'onward').length
-                        : 0;
+                      const seg = sliceTripStopsBySegment(
+                        inlineEntry?.data?.stops || [],
+                        lg.from_id,
+                        lg.to_id
+                      );
+                      const midStops = seg.mid;
+                      const upstreamCount = seg.upstream.length;
+                      const onwardCount = seg.onward.length;
 
                       return (
                         <div key={lg.trip_id + li} className="itin-block">
@@ -941,6 +1071,8 @@ export function ConnectionDetailRoute() {
                                 dbDelayRaw={dbDepD}
                                 canceled={lg.live_canceled}
                                 isSimulated={isLegSimulated}
+                                flashDb={detailFlashMap[`ep:${li}:dep:db`]}
+                                flashEst={detailFlashMap[`ep:${li}:dep:est`]}
                               />
                               <div className="itin-spine-col" aria-hidden="true">
                                 <span className="itin-dot" style={{ borderColor: prod.stroke }} />
@@ -950,7 +1082,7 @@ export function ConnectionDetailRoute() {
                                   <span className="itin-ep-name">{shortHubName(lg.from_name)}</span>
                                   {lg.dep_track && (
                                     <span
-                                      className={`gl-pill${trackChg.dep ? ' is-changed' : ''}`}
+                                      className={`gl-pill${trackChg.dep ? ' is-changed' : ''}${rtFlashClass(detailFlashMap[`ep:${li}:dep:track`])}`}
                                       title={trackChg.dep ? 'Platform changed' : undefined}
                                       aria-label={
                                         trackChg.dep ? `Platform changed to track ${lg.dep_track}` : undefined
@@ -1039,7 +1171,7 @@ export function ConnectionDetailRoute() {
                                     </span>
                                   )}
                                   {lg.live_canceled ? (
-                                    <span className="badge badge-bad">Canceled</span>
+                                    <span className={`badge badge-bad${rtFlashClass(detailFlashMap[`ep:${li}:canceled`])}`}>Canceled</span>
                                   ) : lg.is_telemetry_missing ? (
                                     <span className="muted itin-avg-hint">
                                       {legNoLiveText(lg, arrEstD)}
@@ -1108,24 +1240,46 @@ export function ConnectionDetailRoute() {
                             {/* Inline Expanded Intermediate Stops (SEPARATE arr & dep rows) */}
                             {isInlineOpen && (
                               <div className="itin-inline-stops">
-                                {inlineEntry?.loading && (
-                                  <div className="itin-inline-status muted">
-                                    Loading intermediate stops…
+                                {inlineEntry?.isRevalidating && !inlineEntry?.data && (
+                                  <div aria-busy="true">
+                                    <span className="sr-only">Loading intermediate stops…</span>
+                                    <div className="itin-inline-hdr" aria-hidden="true">
+                                      <span className="ledger-col-hdr">DB</span>
+                                      <span className="ledger-col-hdr">Est</span>
+                                      <span aria-hidden="true" />
+                                      <span>Intermediate (arr / dep)</span>
+                                    </div>
+                                    {Array.from({ length: Math.min(4, Math.max(1, interCount ?? 2)) }).map((_, si) => (
+                                      <div key={si} className="itin-inline-skel-block" aria-hidden="true">
+                                        <div className="itin-inline-skel-row">
+                                          <span className="skeleton-line skeleton-time" />
+                                          <span className="skeleton-line skeleton-est" />
+                                          <span className="itin-spine-col" />
+                                          <span className="skeleton-line skeleton-station" />
+                                        </div>
+                                        <div className="itin-inline-skel-row">
+                                          <span className="skeleton-line skeleton-time" />
+                                          <span className="skeleton-line skeleton-est" />
+                                          <span className="itin-spine-col" />
+                                          <span className="skeleton-line skeleton-sub" />
+                                        </div>
+                                      </div>
+                                    ))}
                                   </div>
                                 )}
-                                {inlineEntry?.error && (
+                                {!inlineEntry?.data && inlineEntry?.error && (
                                   <div className="itin-inline-status">
                                     <span className="muted">{inlineEntry.error}</span>
                                     <button
                                       type="button"
                                       className="itin-link-btn"
-                                      onClick={() => fetchInlineStops(lg)}
+                                      onClick={() => fetchInlineStops(lg, true)}
                                     >
                                       Retry
                                     </button>
                                   </div>
                                 )}
-                                {!inlineEntry?.loading && !inlineEntry?.error && inlineEntry?.data && (
+                                {inlineEntry?.data && (
                                   <>
                                     {midStops.length > 0 ? (
                                       <>
@@ -1155,6 +1309,8 @@ export function ConnectionDetailRoute() {
                                                   dbDelayRaw={arrDb}
                                                   canceled={st.live_canceled}
                                                   isSimulated={isLegSimulated}
+                                                  flashDb={detailFlashMap[`stop:${lg.trip_id}:${st.seq}:arr:db`]}
+                                                  flashEst={detailFlashMap[`stop:${lg.trip_id}:${st.seq}:arr:est`]}
                                                 />
                                                 <div className="itin-spine-col" aria-hidden="true">
                                                   <span
@@ -1168,7 +1324,7 @@ export function ConnectionDetailRoute() {
                                                   </span>
                                                   {st.track && (
                                                     <span
-                                                      className={`gl-pill${st.track_changed ? ' is-changed' : ''}`}
+                                                      className={`gl-pill${st.track_changed ? ' is-changed' : ''}${rtFlashClass(detailFlashMap[`stop:${lg.trip_id}:${st.seq}:track`])}`}
                                                       title={st.track_changed ? 'Platform changed' : undefined}
                                                       aria-label={
                                                         st.track_changed
@@ -1181,7 +1337,7 @@ export function ConnectionDetailRoute() {
                                                     </span>
                                                   )}
                                                   {st.live_canceled && (
-                                                    <span className="badge badge-bad">Skipped</span>
+                                                    <span className={`badge badge-bad${rtFlashClass(detailFlashMap[`stop:${lg.trip_id}:${st.seq}:skipped`])}`}>Skipped</span>
                                                   )}
                                                 </div>
                                               </div>
@@ -1193,6 +1349,8 @@ export function ConnectionDetailRoute() {
                                                   dbDelayRaw={depDb}
                                                   canceled={st.live_canceled}
                                                   isSimulated={isLegSimulated}
+                                                  flashDb={detailFlashMap[`stop:${lg.trip_id}:${st.seq}:dep:db`]}
+                                                  flashEst={detailFlashMap[`stop:${lg.trip_id}:${st.seq}:dep:est`]}
                                                 />
                                                 <div className="itin-spine-col" aria-hidden="true">
                                                   <span className="itin-track is-thin" style={{ background: prod.stroke }} />
@@ -1237,6 +1395,18 @@ export function ConnectionDetailRoute() {
                                       </span>
                                       <IconChevronRight size={15} />
                                     </Link>
+                                    {inlineEntry.error && (
+                                      <div className="itin-inline-error-footer">
+                                        <span className="muted">Couldn&apos;t refresh stops</span>
+                                        <button
+                                          type="button"
+                                          className="itin-link-btn"
+                                          onClick={() => fetchInlineStops(lg, true)}
+                                        >
+                                          Retry
+                                        </button>
+                                      </div>
+                                    )}
                                   </>
                                 )}
                               </div>
@@ -1250,6 +1420,8 @@ export function ConnectionDetailRoute() {
                                 dbDelayRaw={dbArrD}
                                 canceled={lg.live_canceled}
                                 isSimulated={isLegSimulated}
+                                flashDb={detailFlashMap[`ep:${li}:arr:db`]}
+                                flashEst={detailFlashMap[`ep:${li}:arr:est`]}
                               />
                               <div className="itin-spine-col" aria-hidden="true">
                                 <span
@@ -1262,7 +1434,7 @@ export function ConnectionDetailRoute() {
                                   <span className="itin-ep-name">{shortHubName(lg.to_name)}</span>
                                   {lg.arr_track && (
                                     <span
-                                      className={`gl-pill${trackChg.arr ? ' is-changed' : ''}`}
+                                      className={`gl-pill${trackChg.arr ? ' is-changed' : ''}${rtFlashClass(detailFlashMap[`ep:${li}:arr:track`])}`}
                                       title={trackChg.arr ? 'Platform changed' : undefined}
                                       aria-label={
                                         trackChg.arr ? `Platform changed to track ${lg.arr_track}` : undefined
@@ -1594,6 +1766,17 @@ export function ConnectionDetailRoute() {
               </div>
             )}
           </div>
+          {hasDeferredLiveUpdate && (
+            <div className="live-update-pill-bar is-modal">
+              <button
+                type="button"
+                className="live-update-pill"
+                onClick={() => applyDeferredLiveUpdate()}
+              >
+                Live update available · Apply
+              </button>
+            </div>
+          )}
           </>
         )}
       </div>

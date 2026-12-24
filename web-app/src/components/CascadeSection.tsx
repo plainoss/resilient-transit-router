@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { ResilientItinerary } from '../types';
 import {
   classifyTransitProduct,
@@ -104,7 +104,7 @@ interface DrawSeg extends CascadeSeg {
   sw: number;
 }
 
-export function CascadeSection({
+export const CascadeSection = memo(function CascadeSection({
   it,
   scenarios,
   selectedCaseId,
@@ -469,4 +469,4 @@ export function CascadeSection({
       <div className="cascade-impact-note muted">{activeSc.impact}</div>
     </section>
   );
-}
+});

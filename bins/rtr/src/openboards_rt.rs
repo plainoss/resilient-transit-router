@@ -510,7 +510,7 @@ impl OpenBoardsRtSource {
         if let Some(today) = rtr_serve::berlin_date(now) {
             health.reset_daily_counters_if_new_day(&today.format("%Y-%m-%d").to_string());
         }
-        let generation = state.world.next_overlay_generation();
+        let tentative_gen = state.world.current_overlay_generation().saturating_add(1);
 
         let gated_decoded = decode_openboards_into_overlay(
             &batches,
@@ -521,7 +521,7 @@ impl OpenBoardsRtSource {
             resolver,
             matcher,
             health,
-            generation,
+            tentative_gen,
         );
         let health_snapshot = health.clone();
         // Drop borrow on guard fields before locking/releasing.
@@ -536,19 +536,22 @@ impl OpenBoardsRtSource {
         let gated_overlay =
             GatedPayload::new_commercial_gated(gated_decoded.inner().overlay.clone());
 
-        if !state
-            .world
-            .publish_gated_overlay(epoch, gated_overlay, health_snapshot)
-        {
-            return Err("discarded: timetable reloaded during OpenBoards decode".to_string());
-        }
-        state.world.set_openboards_stats(
+        let ob_stats = rtr_serve::OpenBoardsPublishStats {
             matched_trips,
-            stats.platform_swaps,
+            platform_swaps: stats.platform_swaps,
             cancels,
             poll_duration_ms,
-            now.get(),
-        );
+            last_success_ts: now.get(),
+        };
+        let Some(generation) = state.world.publish_gated_overlay_with_stats(
+            epoch,
+            gated_overlay,
+            health_snapshot,
+            changed,
+            Some(ob_stats),
+        ) else {
+            return Err("discarded: timetable reloaded during OpenBoards decode".to_string());
+        };
         if changed {
             state.notify_world_updated();
         }
