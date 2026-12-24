@@ -36,6 +36,7 @@ import {
   liveBadgeState,
   matchesStationFilter,
   okToneClass,
+  pruneSlowerConnections,
   shallowSearchEqual,
   shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
@@ -1307,4 +1308,55 @@ test('canceledReasonCopy uses what-if simulation copy only when cancellation com
     label: 'Does not run as scheduled',
     title: 'Canceled in live feeds',
   });
+});
+
+test('pruneSlowerConnections keeps normal train when same-minute sibling is a delayed earlier catch', () => {
+  const normal = makeItinerary({
+    id: 'it_normal',
+    dep_min: 500,
+    scheduled_arr_min: 580,
+    scheduled_duration_min: 80,
+    effective_arr_min: 580,
+    effective_duration_min: 80,
+    has_delayed_earlier_catch: false,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 580,
+      expected_duration_min: 80,
+      cvar90_arr_min: 590,
+      cvar90_duration_min: 90,
+      prob_no_missed_transfer: 0.9,
+    },
+  });
+  const lateCatch = makeItinerary({
+    id: 'it_late_catch',
+    dep_min: 500,
+    scheduled_arr_min: 580,
+    scheduled_duration_min: 80,
+    effective_arr_min: 580,
+    effective_duration_min: 80,
+    has_delayed_earlier_catch: true,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 580,
+      expected_duration_min: 80,
+      cvar90_arr_min: 590,
+      cvar90_duration_min: 90,
+      prob_no_missed_transfer: 0.85,
+    },
+  });
+
+  const res = pruneSlowerConnections([normal, lateCatch]);
+  assert.deepEqual(
+    res.kept.map((it) => it.id).sort(),
+    ['it_late_catch', 'it_normal']
+  );
+
+  // Control: when both are normal same-minute duplicates, one is still pruned
+  const normalDup = { ...lateCatch, id: 'it_normal_dup', has_delayed_earlier_catch: false };
+  const control = pruneSlowerConnections([normal, normalDup]);
+  assert.equal(control.kept.length, 1);
+  assert.equal(control.hiddenBy.size, 1);
 });

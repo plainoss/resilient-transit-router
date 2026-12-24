@@ -40,9 +40,9 @@ import {
   formatBoardingLabel,
   formatBoardingSavings,
   formatTrainLabel,
-  itinEffDur,
   itinEstArrMin,
   itinEstDepMin,
+  itinPlanDur,
   ledgerColumnLabels,
   legDbArrDelay,
   legDbDepDelay,
@@ -731,9 +731,11 @@ export function ConnectionDetailRoute() {
                           (it.metrics?.expected_arr_min != null &&
                             Math.round(it.metrics.expected_arr_min) !== it.scheduled_arr_min))
                           ? `sched ${fmtTime(it.dep_min)}–${fmtTime(it.scheduled_arr_min)} · ${fmtDur(
-                              it.scheduled_duration_min ?? itinEffDur(it)
-                            )} plan`
-                          : `${fmtDur(it.scheduled_duration_min ?? itinEffDur(it))} plan`}
+                              itinPlanDur(it)
+                            )} ${it.has_delayed_earlier_catch ? 'live plan' : 'plan'}`
+                          : `${fmtDur(itinPlanDur(it))} ${
+                              it.has_delayed_earlier_catch ? 'live plan' : 'plan'
+                            }`}
                       </div>
                     </div>
                     {!verdict && !it.is_canceled && (
@@ -773,7 +775,7 @@ export function ConnectionDetailRoute() {
                         <strong className="hero-kpi-val">
                           {it.metrics?.expected_duration_min != null
                             ? fmtDur(it.metrics.expected_duration_min)
-                            : fmtDur(it.scheduled_duration_min ?? itinEffDur(it))}
+                            : fmtDur(itinPlanDur(it))}
                         </strong>
                         <span className="hero-kpi-sub">
                           {it.metrics?.expected_arr_min != null

@@ -1582,11 +1582,18 @@ export function pruneSlowerConnections(
       }
 
       // Check 1: Strict / Stochastic overtake (no backup exemption)
+      const bIsLateCatchOverNormal = Boolean(
+        b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch
+      );
       const sameMinDup =
-        depDiff === 0 && arrSchedDiff <= 2 && arrExpDiff <= 2 && arrCvarDiff <= 5 && okGain < 0.1;
+        depDiff === 0 &&
+        !bIsLateCatchOverNormal &&
+        arrSchedDiff <= 2 &&
+        arrExpDiff <= 2 &&
+        arrCvarDiff <= 5 &&
+        okGain < 0.1;
       const blockStochOvertake =
-        (arrSchedDiff >= 15 && aCatchable) ||
-        (b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch);
+        (arrSchedDiff >= 15 && aCatchable) || bIsLateCatchOverNormal;
       const stochOvertake =
         !blockStochOvertake &&
         depDiff > 0 &&
@@ -1609,7 +1616,7 @@ export function pruneSlowerConnections(
           arrCvarDiff >= 15 ||
           arrExpDiff >= 10 ||
           isDirectAdvantage ||
-          (b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch) ||
+          bIsLateCatchOverNormal ||
           (okGain >= 0.05 && arrExpDiff >= 3) ||
           (b.has_delayed_earlier_catch && (okGain >= 0.05 || arrExpDiff >= 5)));
 
