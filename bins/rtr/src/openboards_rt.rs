@@ -29,8 +29,91 @@ use crate::http_rt::redact_url_for_log;
 
 const ENV_API_KEY: &str = "DB_OPENBOARDS_API_KEY";
 const ENV_CLIENT_ID: &str = "DB_OPENBOARDS_CLIENT_ID";
+/// Live-probed safe `boardConfigurations: ["NONE"]` batch size: `3` returned
+/// `REGIONAL_TRAIN=32` (0 truncations), whereas `6` saturated `REGIONAL_TRAIN=50`
+/// and `10` saturated both `HIGH_SPEED_TRAIN=50` and `REGIONAL_TRAIN=50`.
 pub const DEFAULT_TIER2_BATCH_SIZE: usize = 3;
+/// Headroom reserved above base Tier-1 + Tier-2 polling for adaptive `CITY_TRAIN`
+/// splits at dense hubs (e.g. Berlin Ostbahnhof, München Hbf).
+const ADAPTIVE_SPLIT_RESERVE_RPM: f64 = 4.0;
 const DEFAULT_LOOKBACK_MIN: u32 = 5;
+
+/// Deterministic request-rate budget estimate for an [`OpenBoardsRtSource`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpenBoardsRpmBudget {
+    pub tier1_base_rpm: f64,
+    pub configured_tier2_rpm: f64,
+    pub effective_tier2_rpm: f64,
+    pub headroom_rpm: f64,
+    pub effective_tier2_poll: Duration,
+    pub tier2_batches: usize,
+    pub tier2_full_cycle_secs: u64,
+    pub near_saturation: bool,
+}
+
+/// Estimates OpenBoards RPM usage and chooses the fastest safe Tier-2 poll
+/// interval (`>= tier1_poll`, `<= tier2_poll`) that fits inside `max_rpm`
+/// after reserving [`ADAPTIVE_SPLIT_RESERVE_RPM`] for adaptive `CITY_TRAIN` splits.
+pub fn estimate_rpm_budget(
+    tier1_count: usize,
+    tier2_count: usize,
+    tier1_poll: Duration,
+    tier2_poll: Duration,
+    tier2_batch_size: usize,
+    max_rpm: u32,
+) -> OpenBoardsRpmBudget {
+    let t1_poll = tier1_poll.max(Duration::from_secs(1));
+    let t2_poll = tier2_poll.max(Duration::from_secs(1));
+    let batch = tier2_batch_size.max(1);
+    let max_f = f64::from(max_rpm.max(1));
+
+    // Each hub/batch polls both departures and arrivals (2 POSTs).
+    let tier1_base_rpm = (tier1_count as f64) * 2.0 * 60.0 / t1_poll.as_secs_f64();
+    let configured_tier2_rpm = if tier2_count == 0 {
+        0.0
+    } else {
+        2.0 * 60.0 / t2_poll.as_secs_f64()
+    };
+
+    let avail_for_tier2 = (max_f - tier1_base_rpm - ADAPTIVE_SPLIT_RESERVE_RPM).max(0.0);
+    let effective_tier2_poll = if tier2_count == 0 || t2_poll <= t1_poll {
+        t2_poll
+    } else {
+        // Accelerate Tier-2 strictly when RPM headroom covers it without eating
+        // into the adaptive split reserve.
+        let min_safe_secs = if avail_for_tier2 > 0.0 {
+            (2.0 * 60.0 / avail_for_tier2).ceil()
+        } else {
+            t2_poll.as_secs_f64()
+        };
+        let target_secs = min_safe_secs
+            .max(t1_poll.as_secs_f64())
+            .min(t2_poll.as_secs_f64());
+        Duration::from_secs_f64(target_secs)
+    };
+
+    let effective_tier2_rpm = if tier2_count == 0 {
+        0.0
+    } else {
+        2.0 * 60.0 / effective_tier2_poll.as_secs_f64()
+    };
+    let headroom_rpm = max_f - (tier1_base_rpm + effective_tier2_rpm);
+    let tier2_batches = tier2_count.div_ceil(batch);
+    let tier2_full_cycle_secs =
+        (tier2_batches as u64).saturating_mul(effective_tier2_poll.as_secs());
+    let near_saturation = (tier1_base_rpm + effective_tier2_rpm) > max_f * 0.85;
+
+    OpenBoardsRpmBudget {
+        tier1_base_rpm,
+        configured_tier2_rpm,
+        effective_tier2_rpm,
+        headroom_rpm,
+        effective_tier2_poll,
+        tier2_batches,
+        tier2_full_cycle_secs,
+        near_saturation,
+    }
+}
 
 /// Secret-redacting DB OpenBoards credentials loaded strictly from env vars.
 #[derive(Clone)]
@@ -208,6 +291,7 @@ impl OpenBoardsRtSource {
         ob_cfg.lookahead_min = cfg.clamped_lookahead_min();
         ob_cfg.allow_http_loopback = cfg.allow_http_loopback;
 
+        let max_rpm = ob_cfg.max_req_per_min;
         let client = OpenBoardsClient::new(ob_cfg).map_err(|e| e.to_string())?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -215,12 +299,53 @@ impl OpenBoardsRtSource {
             .build()
             .map_err(|e| format!("failed to build OpenBoards RT runtime: {e}"))?;
 
+        let tier1_poll = cfg.tier1_poll.max(Duration::from_secs(1));
+        let configured_tier2_poll = cfg.tier2_poll.max(Duration::from_secs(1));
+        let tier2_batch_size = cfg.tier2_batch_size.max(1);
+        let budget = estimate_rpm_budget(
+            tier1_evas.len(),
+            tier2_evas.len(),
+            tier1_poll,
+            configured_tier2_poll,
+            tier2_batch_size,
+            max_rpm,
+        );
+        if budget.near_saturation {
+            tracing::warn!(
+                feed_id = %cfg.feed_id,
+                tier1_hubs = tier1_evas.len(),
+                tier2_hubs = tier2_evas.len(),
+                max_rpm,
+                tier1_base_rpm = format_args!("{:.1}", budget.tier1_base_rpm),
+                tier2_rpm = format_args!("{:.1}", budget.effective_tier2_rpm),
+                headroom_rpm = format_args!("{:.1}", budget.headroom_rpm),
+                tier1_poll_secs = tier1_poll.as_secs(),
+                tier2_poll_secs = budget.effective_tier2_poll.as_secs(),
+                tier2_full_cycle_min = format_args!("{:.1}", budget.tier2_full_cycle_secs as f64 / 60.0),
+                "OpenBoards RPM budget near saturation; Tier-2 hubs rotate slowly unless tier1_poll or max_rpm is raised"
+            );
+        } else {
+            tracing::info!(
+                feed_id = %cfg.feed_id,
+                tier1_hubs = tier1_evas.len(),
+                tier2_hubs = tier2_evas.len(),
+                max_rpm,
+                tier1_base_rpm = format_args!("{:.1}", budget.tier1_base_rpm),
+                tier2_rpm = format_args!("{:.1}", budget.effective_tier2_rpm),
+                headroom_rpm = format_args!("{:.1}", budget.headroom_rpm),
+                tier1_poll_secs = tier1_poll.as_secs(),
+                tier2_poll_secs = budget.effective_tier2_poll.as_secs(),
+                tier2_full_cycle_min = format_args!("{:.1}", budget.tier2_full_cycle_secs as f64 / 60.0),
+                "OpenBoards RPM budget configured"
+            );
+        }
+
         Ok(Self {
             feed_id: cfg.feed_id,
             redacted_base_url,
-            tier1_poll: cfg.tier1_poll.max(Duration::from_secs(1)),
-            tier2_poll: cfg.tier2_poll.max(Duration::from_secs(1)),
-            tier2_batch_size: cfg.tier2_batch_size.max(1),
+            tier1_poll,
+            tier2_poll: budget.effective_tier2_poll,
+            tier2_batch_size,
             inner: Mutex::new(OpenBoardsRtInner {
                 client,
                 rt: Some(rt),
@@ -1030,5 +1155,63 @@ mod tests {
         drop(state);
         audit_task.abort();
         let _ = audit_task.await;
+    }
+
+    #[test]
+    fn rpm_budget_accelerates_tier2_only_when_headroom_permits() {
+        // Default hubs (25 Tier-1, 38 Tier-2, 90s/240s, max_rpm=40):
+        // tier1 uses 33.3 rpm, leaving 2.7 rpm above the 4.0 rpm split reserve,
+        // so Tier-2 accelerates safely to 90s (1.33 rpm) -> 19.5 min full cycle.
+        let b_default = estimate_rpm_budget(
+            25,
+            38,
+            Duration::from_secs(90),
+            Duration::from_secs(240),
+            3,
+            40,
+        );
+        assert!((b_default.tier1_base_rpm - (50.0 * 60.0 / 90.0)).abs() < 0.01);
+        assert_eq!(b_default.effective_tier2_poll, Duration::from_secs(90));
+        assert_eq!(b_default.tier2_batches, 13);
+        assert_eq!(b_default.tier2_full_cycle_secs, 13 * 90);
+        assert!(b_default.headroom_rpm > 5.0);
+
+        // Local hubs (27 Tier-1, 38 Tier-2, 90s/240s, max_rpm=40):
+        // tier1 consumes 36.0 rpm (0.0 rpm left after 4.0 rpm split reserve),
+        // so Tier-2 stays strictly at 240s (0.5 rpm) and warns near saturation.
+        let b_sat = estimate_rpm_budget(
+            27,
+            38,
+            Duration::from_secs(90),
+            Duration::from_secs(240),
+            3,
+            40,
+        );
+        assert!((b_sat.tier1_base_rpm - 36.0).abs() < 0.01);
+        assert_eq!(b_sat.effective_tier2_poll, Duration::from_secs(240));
+        assert_eq!(b_sat.tier2_full_cycle_secs, 13 * 240);
+        assert!(b_sat.near_saturation);
+
+        // Raising max_rpm to 45 or tier1_poll to 105s gives headroom and clears warning (at 45 rpm).
+        let b_45 = estimate_rpm_budget(
+            27,
+            38,
+            Duration::from_secs(90),
+            Duration::from_secs(240),
+            3,
+            45,
+        );
+        assert_eq!(b_45.effective_tier2_poll, Duration::from_secs(90));
+        assert!(!b_45.near_saturation);
+
+        let b_105 = estimate_rpm_budget(
+            27,
+            38,
+            Duration::from_secs(105),
+            Duration::from_secs(240),
+            3,
+            40,
+        );
+        assert_eq!(b_105.effective_tier2_poll, Duration::from_secs(105));
     }
 }
