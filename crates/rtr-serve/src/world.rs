@@ -320,6 +320,9 @@ fn retain_and_backfill_rt(
                     continue;
                 }
                 if saved.state.is_unavailable() {
+                    if !(fresh_ts > *saved_ts && is_reinstatement(fresh)) {
+                        *fresh = saved.clone();
+                    }
                     continue;
                 }
                 if fresh_ts >= *saved_ts {
@@ -2577,6 +2580,26 @@ mod tests {
             RealtimeState::Cancelled
         );
 
+        // t=1000 equal-ts or t=1030 non-reinstatement stub: history AND overlay stay Cancelled.
+        let mut ov_stub = RtOverlay::empty();
+        ov_stub.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::NoData,
+                stop_events: Vec::new(),
+                update_ts: Some(EpochSec::new(1030)),
+                track_overrides: vec![(0, "7".into())],
+                ..TripRt::NO_DATA
+            },
+        );
+        retain_and_backfill_rt(&mut hist, &mut ov_stub, EpochSec::new(1030));
+        assert_eq!(hist.get(&tidx).unwrap().1.state, RealtimeState::Cancelled);
+        assert_eq!(
+            ov_stub.trips.get(&tidx).unwrap().state,
+            RealtimeState::Cancelled
+        );
+
         // t=1060: fresher explicit reinstatement overwrites history and overlay
         let mut ov2 = RtOverlay::empty();
         ov2.set_trip(
@@ -3211,7 +3234,10 @@ mod tests {
             EpochSec::new(1060),
             EpochSec::new(1060),
         );
-        assert_eq!(kept_skip.stop_events[0].state, RealtimeState::Skipped);
+        assert_eq!(
+            kept_skip.stop_events.first().unwrap().state,
+            RealtimeState::Skipped
+        );
         let reinstated = merge_non_unavailable(
             &same_ts_sched,
             &older_skipped,
@@ -3219,7 +3245,10 @@ mod tests {
             EpochSec::new(1060),
             EpochSec::new(1061),
         );
-        assert_eq!(reinstated.stop_events[0].state, RealtimeState::Scheduled);
+        assert_eq!(
+            reinstated.stop_events.first().unwrap().state,
+            RealtimeState::Scheduled
+        );
     }
 
     #[test]

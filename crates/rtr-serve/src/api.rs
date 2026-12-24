@@ -24,9 +24,9 @@ use rtr_core::{
 };
 use rtr_ingest::{parse_tz, service_day_anchor_utc};
 use rtr_routing::{
-    BoardingPositionSuggestion, BoardingScoringContext, CandidateItinerary, CompiledHubTransfers,
-    ForecastAvailability, ForecastSource, LegBoardingAdvice, NoopFormationProvider,
-    OverlayExtraRoutes, ResilientItinerary, RouteResponse, TimetableRtView, UserHubWalks,
+    BoardingPositionSuggestion, BoardingScoringContext, CompiledHubTransfers, ForecastAvailability,
+    ForecastSource, LegBoardingAdvice, NoopFormationProvider, OverlayExtraRoutes,
+    ResilientItinerary, RouteResponse, TimetableRtView, UserHubWalks,
     compute_backward_corridor_bound, compute_backward_corridor_bound_with_static,
     compute_itinerary_boarding_advice, compute_route_delay_bounds,
     discover_candidates_with_corridor, score_candidates_with_advices,
@@ -47,7 +47,9 @@ use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request, parse_hub_walks};
 use crate::readiness::{Assessment, ForecastStatus, RtStatus, assess, assess_for_snapshot};
 use crate::reload::berlin_date;
-use crate::shadow::{MAX_PRE_MC_CANDIDATES, ShadowJob, prune_candidates_pre_mc};
+use crate::shadow::{
+    MAX_PRE_MC_CANDIDATES, ShadowJob, prune_candidates_pre_mc, prune_candidates_pre_mc_to_cap,
+};
 use crate::state::AppState;
 use crate::world::{Generations, SnapshotError, WorldSnapshot};
 
@@ -2168,7 +2170,12 @@ fn it_expected_final_arr_min(it: &ResilientItinerary, day_anchor: i64) -> f64 {
     if it.metrics.has_forecast
         && let Some(dur) = finite_opt(it.metrics.expected_duration_min)
     {
-        return (it.dep_sched.get() - day_anchor) as f64 / 60.0 + dur;
+        let base_dep = if it.has_delayed_earlier_catch() {
+            it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get)
+        } else {
+            it.dep_sched.get()
+        };
+        return (base_dep - day_anchor) as f64 / 60.0 + dur;
     }
     let arr_eff = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
     (arr_eff - day_anchor) as f64 / 60.0
@@ -2406,15 +2413,106 @@ fn candidate_to_fallback_itinerary<F: ForecastSource>(
         });
         prev_leg_info = Some((l, pmf, has_fc));
     }
+    let has_delayed_catch = cand.arr_sched.get() < cand.dep_sched.get()
+        || cand.legs.windows(2).any(|w| match (w.first(), w.get(1)) {
+            (Some(prev), Some(next)) => rtr_routing::is_delayed_earlier_catch_pair(
+                prev.sched_arr,
+                next.sched_dep,
+                next.rt_dep,
+                next.rt_state,
+            ),
+            _ => false,
+        });
+    let base_dep_sec = if has_delayed_catch {
+        cand.dep_rt.map_or(cand.dep_sched.get(), RtEpoch::get)
+    } else {
+        cand.dep_sched.get()
+    };
     let last_eff_arr = cand.arr_rt.map_or(cand.arr_sched.get(), RtEpoch::get);
     let last_fc = forecast.event_forecast(last.run_key.journey_uid(), last.alight_seq);
-    let exp_arr_sec = match last_fc.and_then(|f| finite_opt(Some(f.expected_delay_min))) {
-        Some(exp_delay_min) => (last.sched_arr.get() as f64 + exp_delay_min.max(0.0) * 60.0)
-            .max(last_eff_arr as f64 - 60.0),
-        None => last_eff_arr as f64,
+    let live_delay_floor_min = ((last_eff_arr - last.sched_arr.get()) as f64 / 60.0 - 1.0).max(0.0);
+    let base_sched_dur_min = ((last.sched_arr.get() - base_dep_sec) as f64 / 60.0).max(0.0);
+    let (
+        exp_arr_sec,
+        p10_duration_min,
+        p50_duration_min,
+        p80_duration_min,
+        p90_duration_min,
+        p95_duration_min,
+        cvar90_duration_min,
+        prob_fahrgastrechte_60m,
+    ) = match last_fc {
+        Some(f) => {
+            let exp_d = finite_opt(Some(f.expected_delay_min)).unwrap_or(0.0);
+            let exp_arr = (last.sched_arr.get() as f64 + exp_d.max(0.0) * 60.0)
+                .max(last_eff_arr as f64 - 60.0);
+            let pmf_p10 = {
+                let total: f64 = f.pmf15.iter().map(|&p| f64::from(p).max(0.0)).sum();
+                if total > 1e-9 {
+                    let target = 0.10 * total;
+                    let mut acc = 0.0;
+                    let mut found = None;
+                    for (&p, &(lo, hi)) in
+                        f.pmf15.iter().zip(rtr_routing::DELAY_BIN_BOUNDS_MIN.iter())
+                    {
+                        let w = f64::from(p).max(0.0);
+                        if acc + w >= target && w > 1e-12 {
+                            let frac = ((target - acc) / w).clamp(0.0, 1.0);
+                            found = Some(lo + frac * (hi - lo));
+                            break;
+                        }
+                        acc += w;
+                    }
+                    found.unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+            };
+            let q_floor = live_delay_floor_min;
+            let p10_d = pmf_p10.max(q_floor);
+            let p50_d = finite_opt(Some(f.p50_delay_min))
+                .unwrap_or(exp_d)
+                .max(p10_d);
+            let p80_d = finite_opt(Some(f.p80_delay_min))
+                .unwrap_or(p50_d)
+                .max(p50_d);
+            let p90_d = finite_opt(Some(f.p90_delay_min))
+                .unwrap_or(p80_d)
+                .max(p80_d);
+            let p95_d = finite_opt(Some(f.p95_delay_min))
+                .unwrap_or(p90_d)
+                .max(p90_d);
+            let cvar90_d = finite_opt(Some(f.cvar90_delay_min))
+                .unwrap_or(p95_d)
+                .max(p90_d);
+            let fgr60 = if q_floor >= 60.0 {
+                1.0
+            } else {
+                pmf_prob_in_range(&f.pmf15, 60, i64::MAX).clamp(0.0, 1.0)
+            };
+            (
+                exp_arr,
+                Some((base_sched_dur_min + p10_d).max(0.0)),
+                Some((base_sched_dur_min + p50_d).max(0.0)),
+                Some((base_sched_dur_min + p80_d).max(0.0)),
+                Some((base_sched_dur_min + p90_d).max(0.0)),
+                Some((base_sched_dur_min + p95_d).max(0.0)),
+                Some((base_sched_dur_min + cvar90_d).max(0.0)),
+                Some(fgr60),
+            )
+        }
+        None => (
+            last_eff_arr as f64,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
     };
-    // `it_expected_final_arr_min` adds `expected_duration_min` to `dep_sched`.
-    let expected_duration_min = ((exp_arr_sec - cand.dep_sched.get() as f64) / 60.0).max(0.0);
+    let expected_duration_min = ((exp_arr_sec - base_dep_sec as f64) / 60.0).max(0.0);
     let catch_prod = transfer_catch_probs
         .iter()
         .fold(1.0f64, |acc, &p| acc * p.clamp(0.0, 1.0));
@@ -2438,6 +2536,13 @@ fn candidate_to_fallback_itinerary<F: ForecastSource>(
         metrics: rtr_routing::ItineraryMetrics {
             has_forecast: any_fc,
             expected_duration_min: Some(expected_duration_min),
+            p10_duration_min,
+            p50_duration_min,
+            p80_duration_min,
+            p90_duration_min,
+            p95_duration_min,
+            cvar90_duration_min,
+            prob_fahrgastrechte_60m,
             prob_no_missed_transfer: Some(prob_on_plan),
             prob_origin_cancel: first
                 .run_key
@@ -3409,7 +3514,12 @@ fn fallback_arr_dist_from_itinerary(
         return None;
     }
     let last_arr_delay_min = (exp_arr - sched_final_arr_min).max(0.0);
-    let dep = (alt.dep_sched.get() - day_anchor).div_euclid(60) as f64;
+    let base_dep_sec = if alt.has_delayed_earlier_catch() {
+        alt.dep_rt.map_or(alt.dep_sched.get(), RtEpoch::get)
+    } else {
+        alt.dep_sched.get()
+    };
+    let dep = (base_dep_sec - day_anchor) as f64 / 60.0;
     let fallback_dur = (exp_arr - dep).max(0.0);
     let arr_atoms: Vec<(f64, f64)> = residual_duration_atoms_from_quantiles(
         alt.metrics.has_forecast,
@@ -3425,9 +3535,13 @@ fn fallback_arr_dist_from_itinerary(
     .filter(|(_, w)| *w > 1e-12)
     .map(|(d, w)| (dep + d, w))
     .collect();
-    let prob_fahrgastrechte_60m = finite_opt(alt.metrics.prob_fahrgastrechte_60m)
-        .unwrap_or(if last_arr_delay_min >= 60.0 { 1.0 } else { 0.0 })
-        .clamp(0.0, 1.0);
+    let prob_fahrgastrechte_60m = if alt.metrics.has_forecast {
+        finite_opt(alt.metrics.prob_fahrgastrechte_60m)
+    } else {
+        None
+    }
+    .unwrap_or(if last_arr_delay_min >= 60.0 { 1.0 } else { 0.0 })
+    .clamp(0.0, 1.0);
     Some(FallbackArrDist {
         arr_atoms,
         expected_arr_min: exp_arr,
@@ -4976,113 +5090,6 @@ fn build_simulated_rt(
     }
 }
 
-fn prune_candidates_pre_mc_to_cap(
-    cands: &mut Vec<CandidateItinerary>,
-    cap: usize,
-    sim_trip_idxs: &HashSet<u32>,
-    sim_juids: &HashSet<String>,
-) {
-    if cands.len() <= cap {
-        return;
-    }
-    let eff_dep = |c: &CandidateItinerary| {
-        if c.from_static_pass {
-            c.dep_sched.get()
-        } else {
-            c.dep_rt.map_or(c.dep_sched.get(), RtEpoch::get)
-        }
-    };
-    let eff_arr = |c: &CandidateItinerary| c.eff_arr_sec();
-    let eff_dur_min = |c: &CandidateItinerary| ((eff_arr(c) - eff_dep(c)) as f64 / 60.0).max(0.0);
-    let is_unavail = |c: &CandidateItinerary| c.legs.iter().any(|l| l.rt_state.is_unavailable());
-    let touches_sim = |c: &CandidateItinerary| {
-        if sim_trip_idxs.is_empty() && sim_juids.is_empty() {
-            return false;
-        }
-        c.legs.iter().any(|l| {
-            sim_trip_idxs.contains(&l.trip_idx)
-                || sim_juids.contains(l.run_key.journey_uid().as_str())
-        })
-    };
-
-    let min_dur = cands
-        .iter()
-        .filter(|c| !is_unavail(c))
-        .map(eff_dur_min)
-        .min_by(f64::total_cmp)
-        .or_else(|| cands.iter().map(eff_dur_min).min_by(f64::total_cmp));
-    if let Some(min_dur) = min_dur {
-        let max_detour = min_dur * 2.5 + 45.0;
-        if cands
-            .iter()
-            .any(|c| touches_sim(c) || eff_dur_min(c) <= max_detour)
-        {
-            cands.retain(|c| touches_sim(c) || eff_dur_min(c) <= max_detour);
-        }
-    }
-    if cands.len() <= cap {
-        return;
-    }
-
-    cands.sort_by_key(|c| {
-        let sim = touches_sim(c);
-        let unavail_deprio = is_unavail(c) && !sim;
-        let arr = eff_arr(c);
-        let dep = eff_dep(c);
-        let dur = (arr - dep).max(0);
-        (unavail_deprio, !sim, arr, c.transfers, dur, dep)
-    });
-
-    let min_transfers = cands
-        .iter()
-        .filter(|c| !is_unavail(c))
-        .map(|c| c.transfers)
-        .min();
-
-    let reserve = cap.min(16);
-    let mut selected = vec![false; cands.len()];
-    let mut picked = 0usize;
-    for (i, c) in cands.iter().enumerate() {
-        if picked >= cap {
-            break;
-        }
-        if touches_sim(c) {
-            if let Some(slot) = selected.get_mut(i) {
-                *slot = true;
-            }
-            picked += 1;
-        }
-    }
-    if let Some(mt) = min_transfers {
-        for (i, c) in cands.iter().enumerate() {
-            if picked >= reserve {
-                break;
-            }
-            if !selected.get(i).copied().unwrap_or(false) && !is_unavail(c) && c.transfers <= mt {
-                if let Some(slot) = selected.get_mut(i) {
-                    *slot = true;
-                }
-                picked += 1;
-            }
-        }
-    }
-    for sel in &mut selected {
-        if picked >= cap {
-            break;
-        }
-        if !*sel {
-            *sel = true;
-            picked += 1;
-        }
-    }
-    let mut idx = 0usize;
-    cands.retain(|_| {
-        let keep = selected.get(idx).copied().unwrap_or(false);
-        idx += 1;
-        keep
-    });
-}
-
 /// Truncates `kept` to `effective_limit` while allowing up to `effective_limit / 4`
 /// (gated to `effective_limit >= 10` so tight caps like `limit=5` never drop
 /// viable options) earliest primary live-canceled representatives — the single
@@ -5862,6 +5869,7 @@ pub async fn no_spa() -> Response {
 mod tests {
     use super::*;
     use rtr_core::{FeedId, LevelTag, OpenLicense, TzId};
+    use rtr_routing::CandidateItinerary;
     use rtr_timetable::{LocationKind, RawStop, TimetableBuilder, TransferPolicy};
 
     #[test]
@@ -10951,5 +10959,224 @@ mod tests {
             .map(|f| f.next_route_short.as_str())
             .collect();
         assert_eq!(fb_labels, vec!["ICE 693", "ICE 793"]);
+    }
+
+    #[test]
+    fn synthesized_fallback_propagates_tail_quantiles_and_fgr60_floor() {
+        use rtr_routing::rtr_core::LegKind;
+        use rtr_routing::{
+            CandidateTransitLeg, ForecastAvailability, ForecastSnapshotMeta,
+            InMemoryForecastSource, NUM_DELAY_BINS, StopEventForecast,
+        };
+        let base = 1_798_000_000i64;
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let juid = JourneyUidV2::compute(&JourneyUidKey {
+            operator_uid: op.clone(),
+            service_class: "ICE".into(),
+            line_token: "ICE 77".into(),
+            origin_cluster: ClusterId::new(ClusterEpoch(1), StopId::new("hub").unwrap()),
+            dest_cluster: ClusterId::new(ClusterEpoch(1), StopId::new("dst").unwrap()),
+            service_date: "2026-12-24".into(),
+            disambig: "fb77".into(),
+        })
+        .unwrap();
+        let rk = TransitRunKey::try_new(
+            LegKind::Transit,
+            op,
+            juid.clone(),
+            StopId::new("hub").unwrap(),
+            StopId::new("dst").unwrap(),
+            SchedEpoch::from_utc(base + 60 * 60),
+        )
+        .unwrap();
+        let leg = CandidateTransitLeg {
+            trip_idx: 7,
+            line_name: "ICE 77".into(),
+            service_class: "ICE".into(),
+            is_long_distance: true,
+            board_stop: StopId::new("hub").unwrap(),
+            alight_stop: StopId::new("dst").unwrap(),
+            board_stop_name: "Hub".into(),
+            alight_stop_name: "Dst".into(),
+            board_stop_idx: 0,
+            alight_stop_idx: 1,
+            board_seq: 1,
+            alight_seq: 2,
+            sched_dep: SchedEpoch::from_utc(base + 60 * 60),
+            sched_arr: SchedEpoch::from_utc(base + 120 * 60),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::NoData,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            transfer_is_same_platform: false,
+            transfer_is_same_island: false,
+            transfer_distance_m: None,
+            run_key: rk.clone(),
+        };
+        let cand = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(base + 60 * 60),
+            arr_sched: SchedEpoch::from_utc(base + 120 * 60),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            transit_keys: vec![rk],
+            legs: vec![leg],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let mut pmf = [0.0f32; NUM_DELAY_BINS];
+        pmf[0] = 0.70;
+        pmf[11] = 0.10; // 45-60m
+        pmf[12] = 0.20; // 60-90m
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(base)),
+            bundle_sha256: None,
+            copula_nu: rtr_routing::rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+        });
+        fc_src.insert(
+            juid,
+            2,
+            StopEventForecast::from_factor_vec_with_stats(
+                0.0,
+                0.30,
+                0.30,
+                18.0,
+                2.0,
+                30.0,
+                65.0,
+                80.0,
+                95.0,
+                pmf,
+                None,
+                rtr_routing::rtr_core::FactorVec::zero(),
+            ),
+        );
+        let synth =
+            candidate_to_fallback_itinerary(&cand, &fc_src, rtr_timetable::ClusterIdx(0), 0)
+                .expect("synthesized fallback");
+        // Quantiles must be populated from the real forecast, not left None.
+        assert_eq!(synth.metrics.p95_duration_min, Some(140.0));
+        assert_eq!(synth.metrics.cvar90_duration_min, Some(155.0));
+        let dist = fallback_arr_dist_from_itinerary(&synth, base, 120.0).expect("synth_dist");
+        assert!(dist.arr_atoms.len() >= 5, "must keep real tail atoms");
+        assert!(dist.prob_fahrgastrechte_60m >= 0.19);
+        // Reconciling a doomed parent plan against this synthesized fallback must lift
+        // CVaR90 well above the fallback mean and enforce the EU >=60m lower bound.
+        let mut m = MetricsApiView {
+            has_forecast: true,
+            expected_arr_min: Some(130.0),
+            expected_duration_min: Some(130.0),
+            p10_duration_min: Some(130.0),
+            p50_duration_min: Some(130.0),
+            p80_duration_min: Some(130.0),
+            p90_duration_min: Some(130.0),
+            p95_duration_min: Some(130.0),
+            cvar90_duration_min: Some(130.0),
+            entropic_score_min: Some(130.0),
+            prob_no_missed_transfer: Some(0.0),
+            prob_origin_cancel: Some(0.0),
+            prob_on_time_10m: Some(0.0),
+            prob_on_time_15m: Some(0.0),
+            prob_zugbindung_lifted_20m: Some(0.0),
+            prob_fahrgastrechte_60m: Some(0.0),
+            p90_arr_min: Some(130.0),
+            cvar90_arr_min: Some(130.0),
+            delta_vs_fastest_min: None,
+            prob_within_fastest_20m: None,
+            prob_arrive_by_deadline: Some(0.90),
+            is_pareto_optimal: false,
+            is_fsd_dominated: false,
+            fsd_dominated_by: None,
+            arrival_peaks: Vec::new(),
+        };
+        let mut nodes = vec![TransferNodeApiView {
+            station_id: "hub".into(),
+            station_name: "Hub".into(),
+            from_station_id: "hub".into(),
+            from_station_name: "Hub".into(),
+            to_station_id: "hub".into(),
+            to_station_name: "Hub".into(),
+            scheduled_buffer_min: 5,
+            effective_buffer_min: Some(0),
+            credited_buffer_min: None,
+            min_transfer_min: 5,
+            default_walk_min: 5,
+            floor_walk_min: None,
+            max_catch_delay_min: 0,
+            catch_prob: Some(0.0),
+            is_user_override: false,
+            override_key: None,
+            boarding_suggestion: None,
+            guided_catch_prob: None,
+            is_delayed_earlier_catch: false,
+            fallbacks: vec![FallbackOptionApiView {
+                trigger_label: "If >=0m late".into(),
+                next_trip_id: "fb77".into(),
+                next_route_short: "ICE 77".into(),
+                next_dep_min: 60,
+                next_live_dep_delay_min: None,
+                next_eff_dep_min: 60.0,
+                wait_added_min: 30.0,
+                scheduled_final_arr_min: 120,
+                expected_final_arr_min: 138.0,
+                expected_added_delay_min: 38.0,
+                later_than_plan_min: 20,
+                trigger_prob: 1.0,
+                joint_prob: 1.0,
+                min_trigger_delay_min: 0,
+                max_trigger_delay_min: 999,
+                catch_prob: 1.0,
+                expected_trigger_arr_min: 30.0,
+                missed_route_short: "ICE 11".into(),
+                missed_dep_min: 35,
+                walk_min: 5,
+                fallback_legs: Vec::new(),
+                is_delayed_earlier_catch: false,
+                fallback_kind: "transfer",
+                is_synthesized: true,
+                source_it_id: None,
+                synth_dist: Some(dist),
+            }],
+        }];
+        reconcile_metrics_with_fallbacks(
+            &mut m,
+            &mut nodes,
+            &mut [],
+            0.0,
+            100.0,
+            Some(150.0),
+            0.05,
+            &HashMap::new(),
+        );
+        assert!(
+            m.cvar90_duration_min.unwrap() > 190.0,
+            "CVaR90 must inherit synth fallback tail (>190m), got {:?}",
+            m.cvar90_duration_min
+        );
+        assert!(
+            m.prob_fahrgastrechte_60m.unwrap() >= 0.20,
+            "EU >=60m floor must reflect synth fallback mass, got {:?}",
+            m.prob_fahrgastrechte_60m
+        );
+        assert!(
+            m.prob_arrive_by_deadline.unwrap() <= 0.80 + 1e-6,
+            "deadline prob must be capped by synth tail exceeding 150m (p90/p95/tail_hi = 0.20), got {:?}",
+            m.prob_arrive_by_deadline
+        );
     }
 }

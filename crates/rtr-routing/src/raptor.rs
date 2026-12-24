@@ -3714,6 +3714,95 @@ fn prune_same_train_bypass<T: TimetableView>(
             if has_bypass {
                 return false;
             }
+            // Symmetric backward bypass: drop feeder `l_i` (e.g. `S3 Hamburg Hbf -> Harburg`)
+            // when `l_next` (e.g. `ICE 1079 Harburg -> Stuttgart`) already picked up at `l_i`'s
+            // boarding cluster at or after `l_i`'s departure without worsening the transfer buffer.
+            if !l_next.rt_state.is_unavailable() && !view.trip_state(l_next.trip_idx).is_unavailable()
+            {
+                let l_prev = i.checked_sub(1).and_then(|pi| cand.legs.get(pi));
+                if l_prev.is_none_or(|_| !l_i.is_stay_seated_from_prev) {
+                    let board_target_cluster = view.cluster_of_stop(l_i.board_stop_idx);
+                    let next_has_rt = view.has_trip_rt(l_next.trip_idx);
+                    let buf_orig = l_prev.map_or(0, |lp| leg_transfer_buf_sec(lp, l_i, walk_pace));
+                    let i_eff_dep = l_i.eff_dep_sec();
+                    let i_sched_dep = l_i.sched_dep.get();
+                    let mut has_back_bypass = false;
+                    view.with_trip_stop_times(l_next.trip_idx, |sts| {
+                        for pos in 0..sts.len() {
+                            let Some(st) = sts.get(pos) else {
+                                continue;
+                            };
+                            if st.stop == l_next.board_stop_idx
+                                && st.seq == l_next.board_seq
+                                && st.sched_dep == l_next.sched_dep
+                            {
+                                break;
+                            }
+                            if !st.pickup {
+                                continue;
+                            }
+                            let st_cluster = view.cluster_of_stop(st.stop);
+                            let matches_board = st.stop == l_i.board_stop_idx
+                                || matches!(
+                                    (st_cluster, board_target_cluster),
+                                    (Some(a), Some(b)) if a == b
+                                );
+                            if !matches_board {
+                                continue;
+                            }
+                            let stop_rt = if next_has_rt {
+                                view.trip_stop_rt(l_next.trip_idx, pos)
+                            } else {
+                                crate::timetable_view::ViewStopRt::NO_DATA
+                            };
+                            if next_has_rt && stop_rt.is_unavailable() {
+                                continue;
+                            }
+                            let st_eff_dep = if next_has_rt && !stop_rt.is_unavailable() {
+                                stop_rt
+                                    .rt_dep(st.sched_dep)
+                                    .map_or(st.sched_dep.get(), RtEpoch::get)
+                            } else {
+                                st.sched_dep.get()
+                            };
+                            if st_eff_dep < i_eff_dep {
+                                continue;
+                            }
+                            if cand.from_static_pass && st.sched_dep.get() < i_sched_dep {
+                                continue;
+                            }
+                            if let Some(lp) = l_prev {
+                                let min_tx = scale_intermediate_transfer_sec(
+                                    view.base_transfer_sec(lp.alight_stop_idx, st.stop),
+                                    walk_pace,
+                                    1.0,
+                                );
+                                let buf_direct = st_eff_dep
+                                    .saturating_sub(lp.eff_arr_sec())
+                                    .saturating_sub(i64::from(min_tx));
+                                if buf_direct < 0 || buf_direct < buf_orig {
+                                    continue;
+                                }
+                                if cand.from_static_pass {
+                                    let sched_buf_direct = st
+                                        .sched_dep
+                                        .get()
+                                        .saturating_sub(lp.sched_arr.get())
+                                        .saturating_sub(i64::from(min_tx));
+                                    if sched_buf_direct < 0 {
+                                        continue;
+                                    }
+                                }
+                            }
+                            has_back_bypass = true;
+                            break;
+                        }
+                    });
+                    if has_back_bypass {
+                        return false;
+                    }
+                }
+            }
         }
         true
     });
@@ -9986,5 +10075,235 @@ mod tests {
             deduplicate_display_candidates(&tt, &NoForecastSource, vec![c_unspaced, c_spaced]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].legs[0].line_name, "IC 87");
+    }
+
+    #[test]
+    fn prune_same_train_bypass_drops_feeder_when_next_leg_picks_up_at_board_cluster() {
+        use crate::timetable_view::SyntheticTimetable;
+        use rtr_core::LevelTag;
+
+        let mut tt = SyntheticTimetable::new();
+        let c_hh = ClusterId::new(ClusterEpoch(1), StopId::new("hh").unwrap());
+        let c_harburg = ClusterId::new(ClusterEpoch(1), StopId::new("har").unwrap());
+        let c_stgt = ClusterId::new(ClusterEpoch(1), StopId::new("stgt").unwrap());
+        let s_hh = tt.add_stop(
+            StopId::new("hh").unwrap(),
+            "Hamburg Hbf",
+            c_hh.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_har = tt.add_stop(
+            StopId::new("har").unwrap(),
+            "Harburg",
+            c_harburg.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let s_stgt = tt.add_stop(
+            StopId::new("stgt").unwrap(),
+            "Stuttgart",
+            c_stgt.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let mut mk_trip = |id: &str, line: &str, stops: Vec<(u32, u32, i64, i64)>| {
+            let uid = JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: line.into(),
+                line_token: line.into(),
+                origin_cluster: c_hh.clone(),
+                dest_cluster: c_stgt.clone(),
+                service_date: "2026-12-24".into(),
+                disambig: id.into(),
+            })
+            .unwrap();
+            let vstops = stops
+                .into_iter()
+                .map(|(stop, seq, arr, dep)| ViewStopTime {
+                    stop,
+                    seq,
+                    sched_arr: SchedEpoch::from_utc(arr),
+                    sched_dep: SchedEpoch::from_utc(dep),
+                    pickup: true,
+                    drop_off: true,
+                })
+                .collect();
+            let (_, tidx) = tt.add_route_with_trip(
+                ViewTripMeta {
+                    trip_idx: 0,
+                    line_name: line.into(),
+                    service_class: line.into(),
+                    is_long_distance: line.starts_with("ICE"),
+                    operator_uid: op.clone(),
+                    journey_uid: uid.clone(),
+                    is_added_or_duplicated: false,
+                    stay_seated_next: None,
+                    block_id: None,
+                    coupling_peers: Vec::new(),
+                },
+                vstops,
+                Vec::new(),
+                RealtimeState::NoData,
+            );
+            (tidx, uid)
+        };
+        let (t_s3, u_s3) = mk_trip(
+            "s3",
+            "S3",
+            vec![(s_hh, 0, 1000, 1000), (s_har, 1, 1600, 1600)],
+        );
+        let (t_ice, u_ice) = mk_trip(
+            "ice1079",
+            "ICE 1079",
+            vec![
+                (s_hh, 0, 1200, 1200),
+                (s_har, 1, 1900, 1900),
+                (s_stgt, 2, 18000, 18000),
+            ],
+        );
+        let leg_s3 = CandidateTransitLeg {
+            trip_idx: t_s3,
+            line_name: "S3".into(),
+            service_class: "S".into(),
+            is_long_distance: false,
+            board_stop: StopId::new("hh").unwrap(),
+            alight_stop: StopId::new("har").unwrap(),
+            board_stop_name: "Hamburg Hbf".into(),
+            alight_stop_name: "Harburg".into(),
+            board_stop_idx: s_hh,
+            alight_stop_idx: s_har,
+            board_seq: 0,
+            alight_seq: 1,
+            sched_dep: SchedEpoch::from_utc(1000),
+            sched_arr: SchedEpoch::from_utc(1600),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::NoData,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            transfer_is_same_platform: false,
+            transfer_is_same_island: false,
+            transfer_distance_m: None,
+            run_key: TransitRunKey::try_new(
+                LegKind::Transit,
+                op.clone(),
+                u_s3,
+                StopId::new("hh").unwrap(),
+                StopId::new("har").unwrap(),
+                SchedEpoch::from_utc(1000),
+            )
+            .unwrap(),
+        };
+        let leg_ice_from_har = CandidateTransitLeg {
+            trip_idx: t_ice,
+            line_name: "ICE 1079".into(),
+            service_class: "ICE".into(),
+            is_long_distance: true,
+            board_stop: StopId::new("har").unwrap(),
+            alight_stop: StopId::new("stgt").unwrap(),
+            board_stop_name: "Harburg".into(),
+            alight_stop_name: "Stuttgart".into(),
+            board_stop_idx: s_har,
+            alight_stop_idx: s_stgt,
+            board_seq: 1,
+            alight_seq: 2,
+            sched_dep: SchedEpoch::from_utc(1900),
+            sched_arr: SchedEpoch::from_utc(18000),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::NoData,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 180,
+            base_transfer_walk_before_sec: 180,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 180,
+            transfer_is_same_platform: false,
+            transfer_is_same_island: false,
+            transfer_distance_m: None,
+            run_key: TransitRunKey::try_new(
+                LegKind::Transit,
+                op.clone(),
+                u_ice.clone(),
+                StopId::new("har").unwrap(),
+                StopId::new("stgt").unwrap(),
+                SchedEpoch::from_utc(1900),
+            )
+            .unwrap(),
+        };
+        let mut leg_ice_direct = leg_ice_from_har.clone();
+        leg_ice_direct.board_stop = StopId::new("hh").unwrap();
+        leg_ice_direct.board_stop_name = "Hamburg Hbf".into();
+        leg_ice_direct.board_stop_idx = s_hh;
+        leg_ice_direct.board_seq = 0;
+        leg_ice_direct.sched_dep = SchedEpoch::from_utc(1200);
+        leg_ice_direct.transfer_walk_before_sec = 0;
+        leg_ice_direct.base_transfer_walk_before_sec = 0;
+        leg_ice_direct.run_key = TransitRunKey::try_new(
+            LegKind::Transit,
+            op,
+            u_ice,
+            StopId::new("hh").unwrap(),
+            StopId::new("stgt").unwrap(),
+            SchedEpoch::from_utc(1200),
+        )
+        .unwrap();
+
+        let feeder_bypass = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(1000),
+            arr_sched: SchedEpoch::from_utc(18000),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![leg_s3.run_key.clone(), leg_ice_from_har.run_key.clone()],
+            legs: vec![leg_s3, leg_ice_from_har],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let direct = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(1200),
+            arr_sched: SchedEpoch::from_utc(18000),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            transit_keys: vec![leg_ice_direct.run_key.clone()],
+            legs: vec![leg_ice_direct],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let is_dest = vec![false, false, true];
+        let out = prune_same_train_bypass(
+            &tt,
+            &is_dest,
+            &c_stgt,
+            WalkPace::Normal,
+            vec![feeder_bypass, direct],
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].transfers, 0);
+        assert_eq!(out[0].legs[0].line_name, "ICE 1079");
     }
 }

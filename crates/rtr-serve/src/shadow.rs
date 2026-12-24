@@ -10,6 +10,7 @@
 //!
 //! `previous` pins the `N-1` champion so a bad promotion can be rolled back.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -113,11 +114,19 @@ const MIN_TRANSFER_RESERVE: usize = 16;
 /// Guarantees:
 /// - Never drops all candidates (falls back to all candidates when every leg is unavailable).
 /// - Uses effective RT arrival/duration rather than stale scheduled times.
-/// - Always ranks non-unavailable candidates ahead of cancelled/skipped ones.
+/// - Always preserves `sim`-touched candidates first.
+/// - Reserves up to `cap / 4` (when `cap >= 10`) earliest primary canceled
+///   representatives — the single best per `(eff_dep_min, eff_arr_min)` slot —
+///   so canceled-trip recall survives `pre_mc_cap` even on busy corridors.
 /// - Preserves up to `MIN_TRANSFER_RESERVE` lowest-transfer non-unavailable candidates
 ///   so slower-but-safer direct trains within the detour bound reach MC scoring.
-pub(crate) fn prune_candidates_pre_mc(cands: &mut Vec<CandidateItinerary>) {
-    if cands.len() <= MAX_PRE_MC_CANDIDATES {
+pub(crate) fn prune_candidates_pre_mc_to_cap(
+    cands: &mut Vec<CandidateItinerary>,
+    cap: usize,
+    sim_trip_idxs: &HashSet<u32>,
+    sim_juids: &HashSet<String>,
+) {
+    if cands.len() <= cap {
         return;
     }
     let eff_dep = |c: &CandidateItinerary| {
@@ -130,6 +139,15 @@ pub(crate) fn prune_candidates_pre_mc(cands: &mut Vec<CandidateItinerary>) {
     let eff_arr = |c: &CandidateItinerary| c.eff_arr_sec();
     let eff_dur_min = |c: &CandidateItinerary| ((eff_arr(c) - eff_dep(c)) as f64 / 60.0).max(0.0);
     let is_unavail = |c: &CandidateItinerary| c.legs.iter().any(|l| l.rt_state.is_unavailable());
+    let touches_sim = |c: &CandidateItinerary| {
+        if sim_trip_idxs.is_empty() && sim_juids.is_empty() {
+            return false;
+        }
+        c.legs.iter().any(|l| {
+            sim_trip_idxs.contains(&l.trip_idx)
+                || sim_juids.contains(l.run_key.journey_uid().as_str())
+        })
+    };
 
     let min_dur = cands
         .iter()
@@ -139,22 +157,49 @@ pub(crate) fn prune_candidates_pre_mc(cands: &mut Vec<CandidateItinerary>) {
         .or_else(|| cands.iter().map(eff_dur_min).min_by(f64::total_cmp));
     if let Some(min_dur) = min_dur {
         let max_detour = min_dur * 2.5 + 45.0;
-        let kept_any = cands.iter().any(|c| eff_dur_min(c) <= max_detour);
-        if kept_any {
-            cands.retain(|c| eff_dur_min(c) <= max_detour);
+        if cands
+            .iter()
+            .any(|c| touches_sim(c) || eff_dur_min(c) <= max_detour)
+        {
+            cands.retain(|c| touches_sim(c) || eff_dur_min(c) <= max_detour);
         }
     }
-    if cands.len() <= MAX_PRE_MC_CANDIDATES {
+    if cands.len() <= cap {
         return;
     }
 
+    // Identify primary canceled representatives (one best per `(dep_min, arr_min)` slot)
+    // before sorting so busy corridors with > cap viable options never hide live cancels.
+    let max_primary_canceled = if cap >= 10 { cap / 4 } else { 0 };
+    let mut primary_canceled: HashSet<usize> = HashSet::new();
     cands.sort_by_key(|c| {
+        let sim = touches_sim(c);
         let unavail = is_unavail(c);
         let arr = eff_arr(c);
         let dep = eff_dep(c);
         let dur = (arr - dep).max(0);
-        (unavail, arr, c.transfers, dur, dep)
+        (!sim, unavail, arr, c.transfers, dur, dep)
     });
+    if max_primary_canceled > 0 {
+        let mut best_by_slot: HashMap<(i64, i64), usize> = HashMap::new();
+        for (i, c) in cands.iter().enumerate() {
+            if !is_unavail(c) || touches_sim(c) {
+                continue;
+            }
+            let key = (eff_dep(c).div_euclid(60), eff_arr(c).div_euclid(60));
+            best_by_slot.entry(key).or_insert(i);
+        }
+        let mut slots: Vec<usize> = best_by_slot.into_values().collect();
+        slots.sort_by_key(|&i| {
+            cands.get(i).map_or((i64::MAX, u8::MAX, i64::MAX), |c| {
+                let arr = eff_arr(c);
+                let dur = (arr - eff_dep(c)).max(0);
+                (arr, c.transfers, dur)
+            })
+        });
+        slots.truncate(max_primary_canceled);
+        primary_canceled.extend(slots);
+    }
 
     let min_transfers = cands
         .iter()
@@ -162,14 +207,26 @@ pub(crate) fn prune_candidates_pre_mc(cands: &mut Vec<CandidateItinerary>) {
         .map(|c| c.transfers)
         .min();
 
+    let reserve = cap.min(MIN_TRANSFER_RESERVE);
     let mut selected = vec![false; cands.len()];
     let mut picked = 0usize;
+    for (i, c) in cands.iter().enumerate() {
+        if picked >= cap {
+            break;
+        }
+        if touches_sim(c) {
+            if let Some(slot) = selected.get_mut(i) {
+                *slot = true;
+            }
+            picked += 1;
+        }
+    }
     if let Some(mt) = min_transfers {
         for (i, c) in cands.iter().enumerate() {
-            if picked >= MIN_TRANSFER_RESERVE {
+            if picked >= reserve {
                 break;
             }
-            if !is_unavail(c) && c.transfers <= mt {
+            if !selected.get(i).copied().unwrap_or(false) && !is_unavail(c) && c.transfers <= mt {
                 if let Some(slot) = selected.get_mut(i) {
                     *slot = true;
                 }
@@ -177,8 +234,23 @@ pub(crate) fn prune_candidates_pre_mc(cands: &mut Vec<CandidateItinerary>) {
             }
         }
     }
+    // Keep earliest primary canceled representatives within the cap (competing on arr
+    // time inside `truncate_keeping_primary_canceled` after MC scoring).
+    let mut ordered_primary: Vec<usize> = primary_canceled.into_iter().collect();
+    ordered_primary.sort_unstable();
+    for i in ordered_primary {
+        if picked >= cap {
+            break;
+        }
+        if !selected.get(i).copied().unwrap_or(false) {
+            if let Some(slot) = selected.get_mut(i) {
+                *slot = true;
+            }
+            picked += 1;
+        }
+    }
     for sel in &mut selected {
-        if picked >= MAX_PRE_MC_CANDIDATES {
+        if picked >= cap {
             break;
         }
         if !*sel {
@@ -193,6 +265,12 @@ pub(crate) fn prune_candidates_pre_mc(cands: &mut Vec<CandidateItinerary>) {
         idx += 1;
         keep
     });
+}
+
+pub(crate) fn prune_candidates_pre_mc(cands: &mut Vec<CandidateItinerary>) {
+    let empty_u32 = HashSet::new();
+    let empty_str = HashSet::new();
+    prune_candidates_pre_mc_to_cap(cands, MAX_PRE_MC_CANDIDATES, &empty_u32, &empty_str);
 }
 
 /// Everything the detached shadow task needs (all owned / `Arc`).
@@ -553,13 +631,21 @@ mod tests {
             0,
             RealtimeState::Scheduled,
         )?);
-        // Early-sched but cancelled train.
+        // Early-sched primary cancelled train (must survive pre-MC cap) + duplicate at same slot (demoted).
         cands.push(make_cand(
             901,
             1_000,
             1_000 + 55 * 60,
             None,
             1,
+            RealtimeState::Cancelled,
+        )?);
+        cands.push(make_cand(
+            903,
+            1_000,
+            1_000 + 55 * 60,
+            None,
+            2,
             RealtimeState::Cancelled,
         )?);
         // Early-sched (+55m) but heavily delayed (+100m real arrival).
@@ -581,7 +667,14 @@ mod tests {
             ids.contains(&900),
             "slower direct train must survive pre-MC cap"
         );
-        assert!(!ids.contains(&901), "cancelled train must be demoted");
+        assert!(
+            ids.contains(&901),
+            "primary early cancelled train must survive pre-MC cap"
+        );
+        assert!(
+            !ids.contains(&903),
+            "duplicate cancelled variant in same slot must be demoted"
+        );
         assert!(
             !ids.contains(&902),
             "heavily RT-delayed train must be demoted"

@@ -100,6 +100,19 @@ pub fn adaptive_split_lookahead_min(transport_type: &str, configured_lookahead_m
     }
 }
 
+/// Split priority rank: lower values receive split budget first so urban rail
+/// never starves long-distance trains when `max_splits` is tight.
+fn split_priority(transport_type: &str) -> u8 {
+    match transport_type {
+        "HIGH_SPEED_TRAIN" => 0,
+        "INTERCITY_TRAIN" => 1,
+        "REGIONAL_TRAIN" => 2,
+        "CITY_TRAIN" | "SUBURBAN_TRAIN" => 3,
+        "METRO" | "TRAM" | "BUS" => 4,
+        _ => 5,
+    }
+}
+
 /// Default maximum recursive time-window split depth for saturated transport types
 /// (`depth 1` -> ~25m halves, `depth 2` -> ~12–13m quarters).
 pub const DEFAULT_MAX_SPLIT_DEPTH: u8 = 2;
@@ -1222,13 +1235,14 @@ impl OpenBoardsClient {
                     None,
                 )
                 .await?;
-            let saturated_types: Vec<String> = res
+            let mut saturated_types: Vec<String> = res
                 .inner()
                 .truncated_types
                 .iter()
                 .filter(|t| t.as_str() != "UNKNOWN")
                 .cloned()
                 .collect();
+            saturated_types.sort_by_key(|t| (split_priority(t), t.clone()));
             out.push(res);
 
             if saturated_types.is_empty() || max_depth == 0 || max_splits == 0 {
@@ -4758,6 +4772,25 @@ mod tests {
         assert_eq!(
             adaptive_split_lookahead_min("HIGH_SPEED_TRAIN", 999),
             MAX_LOOKAHEAD_MIN
+        );
+        // Long-distance types take split priority over regional/urban rail.
+        let mut order = vec![
+            "BUS",
+            "CITY_TRAIN",
+            "REGIONAL_TRAIN",
+            "INTERCITY_TRAIN",
+            "HIGH_SPEED_TRAIN",
+        ];
+        order.sort_by_key(|t| split_priority(t));
+        assert_eq!(
+            order,
+            vec![
+                "HIGH_SPEED_TRAIN",
+                "INTERCITY_TRAIN",
+                "REGIONAL_TRAIN",
+                "CITY_TRAIN",
+                "BUS"
+            ]
         );
     }
 }

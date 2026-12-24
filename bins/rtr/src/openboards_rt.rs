@@ -420,16 +420,20 @@ impl OpenBoardsRtSource {
             let Some(runtime) = inner.rt.as_ref() else {
                 return;
             };
+            let prev_cursor = inner.tier2_cursor;
             let batch_evas = next_round_robin_batch(
                 &inner.tier2_evas,
                 &mut inner.tier2_cursor,
                 self.tier2_batch_size,
             );
             let eva_refs: Vec<&str> = batch_evas.iter().map(String::as_str).collect();
-            inner.last_tier2_poll = Some(Instant::now());
+            let mut made_attempt = false;
             for dir in [BoardDirection::Departure, BoardDirection::Arrival] {
                 match runtime.block_on(inner.client.fetch_tier2_batch_none(dir, &eva_refs, now)) {
-                    Ok(res) => batches.push(res),
+                    Ok(res) => {
+                        made_attempt = true;
+                        batches.push(res);
+                    }
                     Err(OpenBoardsError::CircuitOpen { retry_after }) => {
                         *circuit_tripped = true;
                         *last_err = Some(format!(
@@ -444,6 +448,7 @@ impl OpenBoardsRtSource {
                         break;
                     }
                     Err(err) => {
+                        made_attempt = true;
                         tracing::warn!(
                             feed_id = %self.feed_id,
                             direction = ?dir,
@@ -455,6 +460,13 @@ impl OpenBoardsRtSource {
                         }
                     }
                 }
+            }
+            if made_attempt {
+                inner.last_tier2_poll = Some(Instant::now());
+            } else {
+                // Immediate CircuitOpen/Unauthorized before any request hit the network:
+                // keep the cursor and poll timestamp so this batch retries once recovered.
+                inner.tier2_cursor = prev_cursor;
             }
         };
 

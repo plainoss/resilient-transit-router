@@ -218,7 +218,7 @@ pub(crate) fn anchor_forecast_to_live_delay(
 /// upstream observation. A direct observation always yields `run_min = 0.0` so
 /// live delays measured right at the stop never decay downward.
 #[inline]
-pub(crate) fn resolve_live_anchor_step(
+pub fn resolve_live_anchor_step(
     stop_times: &[StopTime],
     target_arr_sec: i64,
     direct_d: Option<f64>,

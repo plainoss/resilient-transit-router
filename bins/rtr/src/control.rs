@@ -2656,9 +2656,9 @@ fn collect_retained_live_anchors(
             continue;
         }
         let stop_times = tt.stop_times_of_trip(tidx);
-        let Some(first_dep_sec) = stop_times.first().map(|s| s.dep.get()) else {
+        if stop_times.is_empty() {
             continue;
-        };
+        }
         let Some(juid) = compute_trip_juid(tt, tidx) else {
             continue;
         };
@@ -2666,22 +2666,24 @@ fn collect_retained_live_anchors(
         let mut last_ris_pos: Option<usize> = None;
         for (pos, st) in stop_times.iter().enumerate() {
             if overlay.stop_event(tidx, pos).is_unavailable() {
+                last_ris_delay = None;
+                last_ris_pos = None;
                 continue;
             }
             let direct_d = overlay
                 .arr_delay_sec(tidx, pos)
                 .or_else(|| overlay.dep_delay_sec(tidx, pos))
                 .map(|d| f64::from(d) / 60.0);
-            let d_obs = direct_d.or(last_ris_delay);
-            if let Some(d) = d_obs
-                && d >= LIVE_ANCHOR_MIN_DELAY_MIN
+            if let Some((d, run_min)) = rtr_serve::resolve_live_anchor_step(
+                stop_times,
+                st.arr.get(),
+                direct_d,
+                last_ris_delay,
+                last_ris_pos,
+            ) && d >= LIVE_ANCHOR_MIN_DELAY_MIN
             {
                 let key = (juid.clone(), st.seq);
                 if retained.contains_key(&key) && !fresh_keys.contains(&key) {
-                    let run_min = match last_ris_pos.and_then(|p| stop_times.get(p)) {
-                        Some(p_st) => ((st.arr.get() - p_st.dep.get()).max(0) as f64) / 60.0,
-                        None => ((st.arr.get() - first_dep_sec).max(0) as f64) / 60.0,
-                    };
                     out.insert(key, (d, run_min));
                 }
             }
@@ -5266,8 +5268,11 @@ fn materialize_batch(
                         .map(|d| f64::from(d) / 60.0);
                     has_delay_obs_node = direct_d.is_some();
                     live_delay_min = direct_d;
-                    anchor_run_min =
-                        first_dep_sec.map_or(0.0, |fd| ((st.arr.get() - fd).max(0) as f64) / 60.0);
+                    anchor_run_min = if direct_d.is_some() {
+                        0.0
+                    } else {
+                        first_dep_sec.map_or(0.0, |fd| ((st.arr.get() - fd).max(0) as f64) / 60.0)
+                    };
                 }
             }
             owner_total_count = owner_total_count.saturating_add(1);
@@ -9969,12 +9974,17 @@ mod tests {
         // Duisburg (seq 2, 0m) untouched at FV prior 6.98m.
         assert!((by_seq[&2].expected_delay_min - unanchored_fc.expected_delay_min).abs() < 1e-6);
         assert_eq!(by_seq[&2].pmf15[0], 0.45);
-        // Münster (seq 6, +23m after 49m run -> floor = 23 - 9.8 = 13.2m) anchored cleanly!
+        // Münster (seq 6, direct +23m live reading) anchors with run_min=0.0 -> floor = 23.0m
+        // so a direct observation never decays downward to 13.2m.
         let m_fc = &by_seq[&6];
         assert_eq!(m_fc.pmf15[0], 0.0);
         let sum: f64 = m_fc.pmf15.iter().map(|&v| f64::from(v)).sum();
         assert!((sum - 1.0).abs() < 1e-5);
-        assert!(m_fc.expected_delay_min >= 13.2);
+        assert!(
+            m_fc.expected_delay_min >= 23.0 - 1e-6,
+            "direct +23m observation must not decay below 23.0m, got {}",
+            m_fc.expected_delay_min
+        );
         assert!(m_fc.p50_delay_min <= m_fc.p80_delay_min);
         assert!(m_fc.p80_delay_min <= m_fc.p90_delay_min);
         assert!(m_fc.p90_delay_min <= m_fc.p95_delay_min);

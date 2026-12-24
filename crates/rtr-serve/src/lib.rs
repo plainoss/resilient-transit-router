@@ -51,7 +51,7 @@ pub use config::{
     resolve_transfer_times_path,
 };
 pub use error::{ApiError, ServeError};
-pub use forecast::ForecastSnapshot;
+pub use forecast::{ForecastSnapshot, resolve_live_anchor_step};
 pub use manifest::{REPLAY_MANIFEST_HEADER, StampedManifest};
 pub use readiness::{Assessment, assess, assess_for_snapshot};
 pub use refresh::{
