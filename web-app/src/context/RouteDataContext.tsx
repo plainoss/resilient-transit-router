@@ -1,4 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { INITIAL_ROUTE_DATA_STATE, routeDataReducer } from './routeDataReducer';
 import { useRouter } from '@tanstack/react-router';
 import { useLiveSync } from './LiveSyncContext';
 import type {
@@ -423,15 +424,50 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
   const { worldMeta, berlinDate, subscribeWorld, requestManualRefresh } = useLiveSync();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [live, setLive] = useState<LiveOverlay | null>(null);
-  const [routeData, setRouteData] = useState<RouteApiResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [isRevalidating, setIsRevalidating] = useState(false);
-  const [hasDeferredLiveUpdate, setHasDeferredLiveUpdate] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [loadedMinDepMin, setLoadedMinDepMin] = useState<number | null>(null);
-  const [laterExhausted, setLaterExhausted] = useState(false);
-  const [loadedDataKey, setDataKey] = useState<string | null>(null);
-  const [rtRefreshSeq, setRtRefreshSeq] = useState(0);
+  const [dataState, dispatchData] = useReducer(routeDataReducer, INITIAL_ROUTE_DATA_STATE);
+  const {
+    routeData,
+    loading,
+    isRevalidating,
+    hasDeferredLiveUpdate,
+    error,
+    loadedMinDepMin,
+    laterExhausted,
+    loadedDataKey,
+    rtRefreshSeq,
+  } = dataState;
+  const setRouteData = useCallback(
+    (value: RouteApiResponse | null | ((prev: RouteApiResponse | null) => RouteApiResponse | null)) => {
+      dispatchData({ type: 'set_route_data', value });
+    },
+    []
+  );
+  const setLoading = useCallback((value: boolean) => dispatchData({ type: 'set_loading', value }), []);
+  const setIsRevalidating = useCallback(
+    (value: boolean) => dispatchData({ type: 'set_revalidating', value }),
+    []
+  );
+  const setHasDeferredLiveUpdate = useCallback(
+    (value: boolean) => dispatchData({ type: 'set_deferred_live_update', value }),
+    []
+  );
+  const setError = useCallback((value: string | null) => dispatchData({ type: 'set_error', value }), []);
+  const setLoadedMinDepMin = useCallback(
+    (value: number | null) => dispatchData({ type: 'set_loaded_min_dep', value }),
+    []
+  );
+  const setLaterExhausted = useCallback(
+    (value: boolean) => dispatchData({ type: 'set_later_exhausted', value }),
+    []
+  );
+  const setDataKey = useCallback(
+    (value: string | null) => dispatchData({ type: 'set_data_key', value }),
+    []
+  );
+  const setRtRefreshSeq = useCallback(
+    (_updater: number | ((prev: number) => number)) => dispatchData({ type: 'bump_rt_refresh_seq' }),
+    []
+  );
   const deferReasonsRef = useRef<Set<string>>(new Set());
   const dirtyWhileHiddenRef = useRef(false);
   const lastRouteEtagRef = useRef<{ queryKey: string; etag: string } | null>(null);
