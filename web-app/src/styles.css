@@ -2177,6 +2177,29 @@ dialog.detail-dialog::backdrop {
   min-width: 0;
 }
 
+.itin-ledger-sub {
+  display: grid;
+  grid-template-columns: 84px 76px 12px minmax(0, 1fr);
+  gap: 0 8px;
+  align-items: stretch;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.itin-ledger-sub .itin-track {
+  margin-bottom: -3px;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.itin-sub-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  padding: 2px 0 4px;
+}
+
 .itin-ep-body {
   display: flex;
   flex-direction: column;
@@ -2201,7 +2224,7 @@ dialog.detail-dialog::backdrop {
 }
 
 .itin-boarding-strip {
-  margin-top: 4px;
+  margin-top: 0;
   padding: 6px 8px;
   border-radius: var(--md-sys-shape-corner-small);
   background: var(--md-sys-color-surface-container-low);
@@ -2209,6 +2232,7 @@ dialog.detail-dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  width: 100%;
   min-width: 0;
   max-width: 100%;
 }
@@ -2291,7 +2315,7 @@ dialog.detail-dialog::backdrop {
 }
 
 .itin-portion-warning {
-  margin-top: 4px;
+  margin-top: 0;
   display: inline-flex;
   align-items: flex-start;
   gap: 5px;
@@ -4287,6 +4311,20 @@ td {
   .itin-istop-row {
     grid-template-columns: 78px 70px 10px minmax(0, 1fr);
     gap: 0 6px;
+  }
+
+  .itin-ledger-sub {
+    display: block;
+    margin: 4px 0 2px;
+  }
+
+  .itin-ledger-sub .itin-spine-col,
+  .itin-ledger-sub .ledger-span2-muted {
+    display: none;
+  }
+
+  .itin-sub-body {
+    padding: 0;
   }
 
   .ledger-time-db,

@@ -947,52 +947,63 @@ export function ConnectionDetailRoute() {
                                     </span>
                                   )}
                                 </div>
-                                {boardingSug ? (() => {
-                                  const sector = boardingSug.sector_range?.trim();
-                                  const coach = boardingSug.coach_range?.trim();
-                                  const portionNote = boardingSug.portion_note?.trim();
-                                  const savingsTxt = formatBoardingSavings(boardingSug);
-                                  return (
-                                    <div
-                                      className="itin-boarding-strip"
-                                      role="note"
-                                      data-testid="boarding-suggestion"
-                                      data-boarding-tier={boardingSug.tier}
-                                      title={boardingSug.rationale || undefined}
-                                      aria-label={`${formatBoardingLabel(boardingSug)}, ${savingsTxt}`}
-                                    >
-                                      <div className="itin-boarding-main">
-                                        <span className="itin-boarding-primary">
-                                          <IconBoarding size={13} />
-                                          <span>{formatBoardingBucket(boardingSug.bucket)}</span>
-                                        </span>
-                                        {sector && (
-                                          <span className="itin-boarding-detail">Sectors {sector}</span>
-                                        )}
-                                        {coach && (
-                                          <span className="itin-boarding-detail">Coaches {coach}</span>
-                                        )}
-                                        <span className="itin-boarding-savings">{savingsTxt}</span>
-                                        <span className={`itin-boarding-tier is-${boardingSug.tier}`}>
-                                          {boardingTierLabel(boardingSug.tier)}
-                                        </span>
-                                        {portionNote && (
-                                          <span className="itin-boarding-portion">{portionNote}</span>
-                                        )}
-                                      </div>
-                                      {boardingSug.rationale && (
-                                        <div className="itin-boarding-rationale">{boardingSug.rationale}</div>
-                                      )}
-                                    </div>
-                                  );
-                                })() : portionWarn ? (
-                                  <div className="itin-portion-warning" data-testid="portion-warning" role="note">
-                                    <IconWarning size={13} />
-                                    <span>{portionWarn}</span>
-                                  </div>
-                                ) : null}
                               </div>
                             </div>
+
+                            {(boardingSug || portionWarn) && (
+                              <div className="itin-ledger-sub">
+                                <div className="ledger-span2-muted" aria-hidden="true" />
+                                <div className="itin-spine-col" aria-hidden="true">
+                                  <span className="itin-track" style={{ background: prod.stroke }} />
+                                </div>
+                                <div className="itin-sub-body">
+                                  {boardingSug ? (() => {
+                                    const sector = boardingSug.sector_range?.trim();
+                                    const coach = boardingSug.coach_range?.trim();
+                                    const portionNote = boardingSug.portion_note?.trim();
+                                    const savingsTxt = formatBoardingSavings(boardingSug);
+                                    return (
+                                      <div
+                                        className="itin-boarding-strip"
+                                        role="note"
+                                        data-testid="boarding-suggestion"
+                                        data-boarding-tier={boardingSug.tier}
+                                        title={boardingSug.rationale || undefined}
+                                        aria-label={`${formatBoardingLabel(boardingSug)}, ${savingsTxt}`}
+                                      >
+                                        <div className="itin-boarding-main">
+                                          <span className="itin-boarding-primary">
+                                            <IconBoarding size={13} />
+                                            <span>{formatBoardingBucket(boardingSug.bucket)}</span>
+                                          </span>
+                                          {sector && (
+                                            <span className="itin-boarding-detail">Sectors {sector}</span>
+                                          )}
+                                          {coach && (
+                                            <span className="itin-boarding-detail">Coaches {coach}</span>
+                                          )}
+                                          <span className="itin-boarding-savings">{savingsTxt}</span>
+                                          <span className={`itin-boarding-tier is-${boardingSug.tier}`}>
+                                            {boardingTierLabel(boardingSug.tier)}
+                                          </span>
+                                          {portionNote && (
+                                            <span className="itin-boarding-portion">{portionNote}</span>
+                                          )}
+                                        </div>
+                                        {boardingSug.rationale && (
+                                          <div className="itin-boarding-rationale">{boardingSug.rationale}</div>
+                                        )}
+                                      </div>
+                                    );
+                                  })() : portionWarn ? (
+                                    <div className="itin-portion-warning" data-testid="portion-warning" role="note">
+                                      <IconWarning size={13} />
+                                      <span>{portionWarn}</span>
+                                    </div>
+                                  ) : null}
+                                </div>
+                              </div>
+                            )}
 
                             {/* Middle train + action row */}
                             <div className="itin-ledger-mid">
