@@ -6,6 +6,7 @@ interface LedgerTimeCellsProps {
   estDelayRaw: number;
   dbDelayRaw: number | null;
   canceled?: boolean;
+  isSimulated?: boolean;
 }
 
 /** Shared DB (Sched + DB live) and Est columns for Panel 2 ledger rows. */
@@ -15,6 +16,7 @@ export function LedgerTimeCells({
   estDelayRaw,
   dbDelayRaw,
   canceled = false,
+  isSimulated = false,
 }: LedgerTimeCellsProps) {
   if (canceled) {
     return (
@@ -52,7 +54,9 @@ export function LedgerTimeCells({
       </div>
       <div className="ledger-est-cell">
         {agrees ? (
-          <span className="sr-only">Our Est agrees with DB live</span>
+          <span className="sr-only">
+            {isSimulated ? 'Our Est agrees with simulated delay' : 'Our Est agrees with DB live'}
+          </span>
         ) : dbD == null && estD === 0 ? (
           <span className="ledger-time-nodata" aria-label="Matches schedule">—</span>
         ) : (
