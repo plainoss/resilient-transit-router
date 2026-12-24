@@ -373,6 +373,11 @@ def main() -> int:
     parser.add_argument("--fetch-timeout", type=float, default=120.0, help="HTTP download timeout in seconds")
     parser.add_argument("--force", action="store_true", help="Ignore cached ETag / Last-Modified headers")
     parser.add_argument("--dry-run", action="store_true", help="Validate downloaded zips without swapping or reloading")
+    parser.add_argument(
+        "--archive-r2",
+        action="store_true",
+        help="Archive dated static snapshots to R2 (also enabled by RTR_STATIC_ARCHIVE_R2=true)",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -553,6 +558,31 @@ def main() -> int:
             log.info("[reloaded] %s HTTP %s: %s", args.reload_url, status, body)
 
         _save_meta(meta_path, meta)
+        archive_r2 = args.archive_r2 or os.environ.get("RTR_STATIC_ARCHIVE_R2", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if archive_r2 and not args.dry_run:
+            sys.path.insert(0, str(REPO_ROOT / "scripts"))
+            try:
+                from sync_bronze_r2 import _load_dotenv_if_present, sync_static_dir_to_r2
+
+                _load_dotenv_if_present(REPO_ROOT / ".env")
+            except Exception as exc:
+                log.warning("[static-r2] failed to load sync_bronze_r2 helper: %s", exc)
+                sync_static_dir_to_r2 = None
+            r2_remote = os.environ.get("RTR_R2_REMOTE", "").strip()
+            r2_bucket = (os.environ.get("RTR_R2_BUCKET") or os.environ.get("R2_BUCKET") or "").strip()
+            if sync_static_dir_to_r2 is not None and r2_remote and r2_bucket:
+                try:
+                    archived = sync_static_dir_to_r2(raw_dir, remote=r2_remote, bucket=r2_bucket)
+                    log.info("[static-r2] archived snapshots: %s", json.dumps(archived))
+                except Exception as exc:
+                    # Never roll back a healthy GTFS swap on a transient R2 error.
+                    log.warning("[static-r2] archive upload failed (non-fatal): %s", exc)
+            elif sync_static_dir_to_r2 is not None:
+                log.info("[static-r2] RTR_R2_REMOTE or RTR_R2_BUCKET unset; skipping static archive")
         _emit_summary(reloaded=reloaded, reload_reason=reload_reason)
         return 0
     except Exception as exc:

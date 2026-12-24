@@ -28,7 +28,7 @@ use rtr_ingest::{HealthCounters, StationCrosswalk, TieredStopResolver, TripMatch
 use rtr_serve::{AppState, AuditEvent, RefreshOutcome};
 use rtr_timetable::Timetable;
 
-use crate::control::OpenFrameSink;
+use crate::control::{OpenFrameMeta, OpenFrameSink};
 use crate::http_rt::redact_url_for_log;
 
 pub const DEFAULT_SIRI_FEED_ID: &str = "siri_hasaname";
@@ -71,6 +71,8 @@ impl SiriRtConfig {
 pub struct SiriRtFrame {
     pub bytes: Vec<u8>,
     pub fetched_ts: EpochSec,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
 }
 
 struct SiriRtInner {
@@ -214,8 +216,17 @@ impl SiriRtSource {
                 Ok(None)
             }
             HttpFetchOutcome::Body {
-                bytes, fetched_ts, ..
-            } => Ok(Some(SiriRtFrame { bytes, fetched_ts })),
+                bytes,
+                fetched_ts,
+                etag,
+                last_modified,
+                ..
+            } => Ok(Some(SiriRtFrame {
+                bytes,
+                fetched_ts,
+                etag,
+                last_modified,
+            })),
         }
     }
 
@@ -285,6 +296,12 @@ impl SiriRtSource {
             "decoded SIRI-ET XML frame"
         );
 
+        let header_ts_sec = decoded
+            .overlay
+            .feed_meta
+            .first()
+            .and_then(|m| m.feed_timestamp)
+            .map(EpochSec::get);
         let Some(generation) = state.world.publish_siri_overlay_with_meta(
             epoch,
             OpenPayload::new(OpenLicense::CcBy4, decoded.overlay),
@@ -298,12 +315,17 @@ impl SiriRtSource {
 
         if changed {
             if let Some(obs) = observer {
-                obs.on_open_frame(
+                obs.on_open_frame_with_meta(
                     &self.feed_id,
                     OpenLicense::CcBy4,
                     "xml",
                     &frame.bytes,
                     frame.fetched_ts,
+                    OpenFrameMeta {
+                        etag: frame.etag.clone(),
+                        last_modified: frame.last_modified.clone(),
+                        header_ts_sec,
+                    },
                 );
             }
             state.notify_world_updated();

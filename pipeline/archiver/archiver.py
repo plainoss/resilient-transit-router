@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -335,8 +336,10 @@ class BronzeWriter:
 
     def _validate_ext(self, fmt: str) -> str:
         ext = fmt.strip().lower().lstrip(".")
-        if ext not in {"pb", "json"}:
-            raise ValueError(f"Unsupported Bronze format {fmt!r}; only 'pb' and 'json' are allowed (no .rtrp.zlib)")
+        if ext not in {"pb", "xml", "json"}:
+            raise ValueError(
+                f"Unsupported Bronze format {fmt!r}; only 'pb', 'xml', and 'json' are allowed (no .rtrp.zlib)"
+            )
         return ext
 
     def write_frame(
@@ -348,6 +351,7 @@ class BronzeWriter:
         captured_ts: int,
         force_full: bool = False,
         source_key: str | None = None,
+        feed_id: str | None = None,
     ) -> BronzeWriteResult:
         """Compress and write a single Bronze frame with sha256 deduplication."""
         tag = validate_license_tag(license_tag)
@@ -355,7 +359,8 @@ class BronzeWriter:
             raise ValueError(f"Refusing to archive forbidden artifact type: {source_key}")
         ext = self._validate_ext(fmt)
         digest = sha256_hex(payload)
-        seen = self._seen_sha.setdefault(tag, set())
+        seen_key = f"{tag}/{feed_id}" if feed_id else tag
+        seen = self._seen_sha.setdefault(seen_key, set())
         cadence = _select_cadence(captured_ts, force_full=force_full)
 
         if digest in seen:
@@ -371,9 +376,14 @@ class BronzeWriter:
             )
 
         dt_str, hr_str = _utc_dt_hr(captured_ts)
+        base = Path("bronze") / license_prefix(tag)
+        if feed_id:
+            clean_feed = str(feed_id).strip()
+            if not clean_feed or "/" in clean_feed or "\\" in clean_feed or ".." in clean_feed:
+                raise ValueError(f"Invalid Bronze feed_id {feed_id!r}")
+            base = base / f"feed={clean_feed}"
         rel = (
-            Path("bronze")
-            / license_prefix(tag)
+            base
             / f"dt={dt_str}"
             / f"hr={hr_str}"
             / f"{cadence}_{int(captured_ts)}_{digest[:12]}.{ext}.zst"
@@ -536,10 +546,12 @@ class SilverDeltaEncoder:
     zstd_level: int = DEFAULT_SILVER_ZSTD_LEVEL
     dry_run: bool = False
     state_ttl_sec: int = 6 * 3600
-    _prior_state: dict[tuple[str, str, str, int, str], tuple[int | None, int | None, bool, str]] = field(
+    persist_state: bool = False
+    max_persisted_keys: int = 250_000
+    _prior_state: dict[tuple[str, str, str, int, str, str], tuple[int | None, int | None, bool, str]] = field(
         default_factory=dict
     )
-    _state_last_seen_ts: dict[tuple[str, str, str, int, str], int] = field(default_factory=dict)
+    _state_last_seen_ts: dict[tuple[str, str, str, int, str, str], int] = field(default_factory=dict)
     _buffers: dict[tuple[str, str, str], list[dict[str, Any]]] = field(default_factory=dict)
     _written_files: dict[tuple[str, str, str], list[Path]] = field(default_factory=dict)
     total_seen_rows: int = 0
@@ -548,6 +560,66 @@ class SilverDeltaEncoder:
     def __post_init__(self) -> None:
         self.root_dir = Path(self.root_dir)
         self.zstd_level = validate_zstd_level(self.zstd_level)
+        if self.persist_state:
+            self._load_prior_state()
+
+    @property
+    def _prior_state_path(self) -> Path:
+        return self.root_dir / ".silver_prior_state.json"
+
+    def _load_prior_state(self) -> None:
+        if not self._prior_state_path.exists():
+            return
+        try:
+            doc = json.loads(self._prior_state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logging.getLogger(__name__).warning(
+                "ignoring unreadable Silver prior state %s: %s",
+                self._prior_state_path,
+                exc,
+            )
+            return
+        entries = doc.get("entries", [])
+        if not isinstance(entries, list):
+            return
+        for item in entries:
+            if not isinstance(item, list) or len(item) != 11:
+                continue
+            tag, j_uid, sc_id, stop_seq, event_kind, src_id, pred, act, no_data, split_role, seen_ts = item
+            key = (str(tag), str(j_uid), str(sc_id), int(stop_seq), str(event_kind), str(src_id))
+            self._prior_state[key] = (
+                None if pred is None else int(pred),
+                None if act is None else int(act),
+                bool(no_data),
+                str(split_role),
+            )
+            self._state_last_seen_ts[key] = int(seen_ts)
+
+    def save_prior_state(self) -> None:
+        if not self.persist_state or self.dry_run:
+            return
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        # Keep the newest keys bounded by max_persisted_keys.
+        ordered = sorted(
+            self._state_last_seen_ts.items(),
+            key=lambda kv: kv[1],
+            reverse=True,
+        )
+        if self.max_persisted_keys > 0:
+            ordered = ordered[: self.max_persisted_keys]
+        entries: list[list[Any]] = []
+        for key, seen_ts in ordered:
+            val = self._prior_state.get(key)
+            if val is None:
+                continue
+            tag, j_uid, sc_id, stop_seq, event_kind, src_id = key
+            pred, act, no_data, split_role = val
+            entries.append(
+                [tag, j_uid, sc_id, stop_seq, event_kind, src_id, pred, act, no_data, split_role, seen_ts]
+            )
+        tmp = self._prior_state_path.with_name(f"{self._prior_state_path.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps({"version": 1, "entries": entries}), encoding="utf-8")
+        tmp.replace(self._prior_state_path)
 
     def _evict_expired_state(self, now_ts_sec: int) -> None:
         if self.state_ttl_sec <= 0:
@@ -585,7 +657,9 @@ class SilverDeltaEncoder:
                 split_role_val = split_role_val.value
             split_role = str(split_role_val)
 
-            state_key = (tag, j_uid, sc_id, stop_seq, event_kind)
+            source_id_raw = row.get("source_id")
+            source_id = None if source_id_raw is None else (str(source_id_raw).strip() or None)
+            state_key = (tag, j_uid, sc_id, stop_seq, event_kind, source_id or "")
             state_val = (pred_sec, actual_sec, is_no_data, split_role)
             self._state_last_seen_ts[state_key] = int(bucket_ts_sec)
             if self._prior_state.get(state_key) == state_val:
@@ -610,6 +684,7 @@ class SilverDeltaEncoder:
                 "source_frame_ts_ms": int(row["source_frame_ts_ms"]),
                 "stop_sequence": stop_seq,
                 "event_kind": event_kind,
+                "source_id": source_id,
             }
             self._buffers.setdefault((tag, dt_str, hr_str), []).append(norm)
             emitted += 1
@@ -664,6 +739,12 @@ class SilverDeltaEncoder:
                 # Cap strictly at 2 files/hr by compacting into part-001.
                 target = part_dir / f"rt_deltas_part-{MAX_PARQUET_FILES_PER_HOUR - 1:03d}.parquet"
                 prev_table = pq.read_table(target)
+                if "source_id" not in prev_table.column_names and prev_table.column_names == SILVER_SCHEMA.names[:-1]:
+                    prev_table = prev_table.append_column(
+                        "source_id", pa.nulls(prev_table.num_rows, type=pa.string())
+                    )
+                if prev_table.schema != SILVER_SCHEMA:
+                    prev_table = prev_table.select(SILVER_SCHEMA.names).cast(SILVER_SCHEMA)
                 merged = pa.concat_tables([prev_table, new_table])
                 tmp = target.with_suffix(".parquet.tmp")
                 pq.write_table(
@@ -675,6 +756,8 @@ class SilverDeltaEncoder:
                 )
                 tmp.replace(target)
                 written.append(target)
+        if self.persist_state:
+            self.save_prior_state()
         return written
 
     def max_files_per_hour(self) -> int:
@@ -704,6 +787,8 @@ def build_rclone_upload_cmd(local_dir: Path, cfg: ArchiverConfig) -> list[str]:
             "*.tmp",
             "--exclude",
             ".archiver_state.json*",
+            "--exclude",
+            ".silver_prior_state.json*",
         ]
     )
     return cmd
@@ -731,7 +816,7 @@ def run_shadow_once(
 
     writer = bronze or BronzeWriter(cfg.out_dir, zstd_level=cfg.zstd_level, dry_run=cfg.dry_run)
     encoder = silver or SilverDeltaEncoder(
-        cfg.out_dir, zstd_level=cfg.silver_zstd_level, dry_run=cfg.dry_run
+        cfg.out_dir, zstd_level=cfg.silver_zstd_level, dry_run=cfg.dry_run, persist_state=True
     )
     ts = int(ts_sec if ts_sec is not None else time.time())
     errors: list[str] = []
@@ -877,7 +962,7 @@ def run_shadow_loop(
     """Continuously run Bronze + Silver delta shadow ticks (plus optional OpenBoards hook)."""
     bronze = BronzeWriter(cfg.out_dir, zstd_level=cfg.zstd_level, dry_run=cfg.dry_run)
     silver = SilverDeltaEncoder(
-        cfg.out_dir, zstd_level=cfg.silver_zstd_level, dry_run=cfg.dry_run
+        cfg.out_dir, zstd_level=cfg.silver_zstd_level, dry_run=cfg.dry_run, persist_state=True
     )
     results: list[dict[str, Any]] = []
     iters = 0

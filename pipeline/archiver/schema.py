@@ -27,7 +27,7 @@ EARTH_R_M = 6_371_000.0
 DEFAULT_CLUSTER_RADIUS_M = 150.0
 DEFAULT_TIME_TOL_SEC = 120
 
-OPEN_LICENSE_TAGS: frozenset[str] = frozenset({"cc_by_sa_4", "cc_by_4", "odbl_1"})
+OPEN_LICENSE_TAGS: frozenset[str] = frozenset({"cc0", "cc_by_sa_4", "cc_by_4", "odbl_1"})
 COMMERCIAL_GATED_TAG = "commercial_gated"
 LICENSE_TAGS: frozenset[str] = OPEN_LICENSE_TAGS | {COMMERCIAL_GATED_TAG}
 
@@ -116,6 +116,7 @@ class ClusterResult:
 
 
 # Strict PyArrow schema for Silver hourly delta-encoded `rt_deltas` Parquet (zstd-3).
+# 18 columns matching Rust `rtr-archive::SilverRecord` (17 canonical + nullable `source_id`).
 SILVER_SCHEMA: pa.Schema = pa.schema(
     [
         pa.field("pred_sec", pa.int32(), nullable=True),
@@ -135,6 +136,7 @@ SILVER_SCHEMA: pa.Schema = pa.schema(
         pa.field("source_frame_ts_ms", pa.int64(), nullable=False),
         pa.field("stop_sequence", pa.int32(), nullable=False),
         pa.field("event_kind", pa.string(), nullable=False),
+        pa.field("source_id", pa.string(), nullable=True),
     ]
 )
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Hourly Bronze/Silver GTFS-RT archive sync to R2 (rtr v2)
+Description=Direct Bronze archive sync from bins/rtr to R2 (Option A)
 After=network-online.target rtr-engine.service
 Wants=network-online.target
 
@@ -11,7 +11,8 @@ WorkingDirectory=/opt/resilient-transit-router
 EnvironmentFile=-/opt/resilient-transit-router/.env
 # Exits 0 cleanly when R2 bucket/remote credentials are not configured so systemd
 # does not enter a failed state on standalone hosts without object-storage sync.
-ExecStart=/usr/bin/env sh -c 'bucket="${RTR_R2_BUCKET:-${R2_BUCKET:-}}"; remote="${RTR_R2_REMOTE:-}"; if [ -z "$bucket" ] || [ -z "$remote" ]; then echo "[rtr-archive-sync] RTR_R2_BUCKET/R2_BUCKET or RTR_R2_REMOTE not set; skipping upload."; exit 0; fi; out_dir="${RTR_ARCHIVER_OUT_DIR:-/opt/resilient-transit-router/data/archive_staging}"; exec /usr/bin/python3 -m pipeline.archiver.archiver --shadow-once --upload-r2 --out-dir "$out_dir"'
+# Set RCLONE_CONFIG in .env outside $HOME (required with ProtectHome=true).
+ExecStart=/usr/bin/env sh -c 'archive_dir="${RTR_ARCHIVE_DIR:-/opt/resilient-transit-router/data/archive}"; exec /usr/bin/python3 scripts/sync_bronze_r2.py --archive-dir "$archive_dir" --once --skip-if-unconfigured'
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

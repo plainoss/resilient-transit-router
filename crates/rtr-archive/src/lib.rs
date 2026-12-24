@@ -574,6 +574,35 @@ impl ArchiveCodec for ParquetCodec {
     }
 }
 
+/// Metadata sidecar persisted alongside each Bronze frame written via
+/// [`ArchiveWriter::write_bronze_open_with_meta`] / [`ArchiveWriter::write_bronze_gated_with_meta`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BronzeFrameMeta {
+    pub feed_id: String,
+    pub license_tag: String,
+    pub fmt: String,
+    pub cadence: String,
+    pub captured_ts_sec: i64,
+    pub sha256: String,
+    pub raw_bytes: usize,
+    pub compressed_bytes: usize,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub header_ts_sec: Option<i64>,
+}
+
+/// Request metadata for writing a feed-partitioned Bronze frame + `.meta.json` sidecar.
+#[derive(Debug, Clone, Copy)]
+pub struct BronzeFrameRequest<'a> {
+    pub feed_id: &'a str,
+    pub fmt: &'a str,
+    pub cadence: &'a str,
+    pub captured_ts_sec: i64,
+    pub etag: Option<&'a str>,
+    pub last_modified: Option<&'a str>,
+    pub header_ts_sec: Option<i64>,
+}
+
 /// Result metadata returned by Bronze or Silver archive writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteResult {
@@ -630,6 +659,97 @@ impl<C: ArchiveCodec> ArchiveWriter<C> {
         self.write_bronze_inner(payload.inner(), payload.license_tag(), fmt, captured_ts_sec)
     }
 
+    /// Writes an open-licensed raw Bronze frame (`zstd`) plus `.meta.json` sidecar under
+    /// `bronze/license=<tag>/feed=<feed_id>/dt=YYYY-MM-DD/hr=HH/<cadence>_<ts>_<sha12>.<fmt>.zst`.
+    pub fn write_bronze_open_with_meta(
+        &self,
+        payload: &OpenPayload<&[u8]>,
+        req: &BronzeFrameRequest<'_>,
+    ) -> Result<WriteResult> {
+        self.write_bronze_with_meta_inner(payload.inner(), payload.license().as_tag(), req)
+    }
+
+    /// Writes a commercial-gated raw Bronze frame (`zstd`) plus `.meta.json` sidecar under
+    /// `bronze/license=commercial_gated/feed=<feed_id>/dt=YYYY-MM-DD/hr=HH/<cadence>_<ts>_<sha12>.<fmt>.zst`.
+    #[allow(dead_code)]
+    pub fn write_bronze_gated_with_meta(
+        &self,
+        payload: &GatedPayload<&[u8]>,
+        req: &BronzeFrameRequest<'_>,
+    ) -> Result<WriteResult> {
+        self.write_bronze_with_meta_inner(payload.inner(), payload.license_tag(), req)
+    }
+
+    fn write_bronze_with_meta_inner(
+        &self,
+        raw: &[u8],
+        license_tag: &str,
+        req: &BronzeFrameRequest<'_>,
+    ) -> Result<WriteResult> {
+        let clean_fmt = validate_segment(req.fmt.trim_start_matches('.'), 16, "format extension")?;
+        let feed_id = validate_segment(req.feed_id, 64, "feed_id")?;
+        let cadence = validate_segment(req.cadence, 32, "cadence")?;
+        let sha = sha256_hex(raw);
+        let (date, hour) = utc_date_hour(req.captured_ts_sec);
+        let dir = self
+            .root
+            .join("bronze")
+            .join(format!("license={license_tag}"))
+            .join(format!("feed={feed_id}"))
+            .join(format!("dt={date}"))
+            .join(format!("hr={hour:02}"));
+        fs::create_dir_all(&dir)?;
+        let stem = format!(
+            "{cadence}_{}_{}.{clean_fmt}.zst",
+            req.captured_ts_sec,
+            &sha[..12]
+        );
+        let path = dir.join(&stem);
+        let meta_path = dir.join(format!("{stem}.meta.json"));
+        if path.exists() && meta_path.exists() {
+            return Ok(WriteResult {
+                path,
+                sha256: sha,
+                rows: 1,
+                license_tag: license_tag.to_string(),
+                deduplicated: true,
+            });
+        }
+        let mut enc = zstd::Encoder::new(Vec::new(), self.bronze_zstd_level)
+            .map_err(|e| ArchiveError::Codec(e.to_string()))?;
+        enc.write_all(raw)?;
+        let compressed = enc
+            .finish()
+            .map_err(|e| ArchiveError::Codec(e.to_string()))?;
+        let meta = BronzeFrameMeta {
+            feed_id: feed_id.to_string(),
+            license_tag: license_tag.to_string(),
+            fmt: clean_fmt.to_string(),
+            cadence: cadence.to_string(),
+            captured_ts_sec: req.captured_ts_sec,
+            sha256: sha.clone(),
+            raw_bytes: raw.len(),
+            compressed_bytes: compressed.len(),
+            etag: req.etag.map(str::to_string),
+            last_modified: req.last_modified.map(str::to_string),
+            header_ts_sec: req.header_ts_sec,
+        };
+        let meta_bytes = serde_json::to_vec(&meta)?;
+        // Write sidecar before the data file so uploaders never observe a new data
+        // file (and advance ACK watermarks) before its `.meta.json` exists.
+        atomic_write(&meta_path, &meta_bytes)?;
+        if !path.exists() {
+            atomic_write(&path, &compressed)?;
+        }
+        Ok(WriteResult {
+            path,
+            sha256: sha,
+            rows: 1,
+            license_tag: license_tag.to_string(),
+            deduplicated: false,
+        })
+    }
+
     fn write_bronze_inner(
         &self,
         raw: &[u8],
@@ -637,17 +757,7 @@ impl<C: ArchiveCodec> ArchiveWriter<C> {
         fmt: &str,
         captured_ts_sec: i64,
     ) -> Result<WriteResult> {
-        let clean_fmt = fmt.trim_start_matches('.');
-        if clean_fmt.is_empty()
-            || clean_fmt.len() > 16
-            || !clean_fmt
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(ArchiveError::Schema(format!(
-                "invalid Bronze format extension {fmt:?}"
-            )));
-        }
+        let clean_fmt = validate_segment(fmt.trim_start_matches('.'), 16, "format extension")?;
         let sha = sha256_hex(raw);
         let (date, hour) = utc_date_hour(captured_ts_sec);
         let dir = self
@@ -739,6 +849,53 @@ impl<C: ArchiveCodec> ArchiveWriter<C> {
     pub fn codec(&self) -> &C {
         &self.codec
     }
+}
+
+fn validate_segment<'a>(raw: &'a str, max_len: usize, label: &str) -> Result<&'a str> {
+    if raw.is_empty()
+        || raw.len() > max_len
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ArchiveError::Schema(format!(
+            "invalid Bronze {label} {raw:?}"
+        )));
+    }
+    Ok(raw)
+}
+
+/// Per-`(license_tag, feed_id)` max uploaded frame timestamp (epoch seconds).
+pub type UploadAckWatermarks = std::collections::HashMap<(String, String), i64>;
+
+/// Parses an optional `.upload_ack.json` watermark map (`"<license>/<feed>": max_uploaded_ts_sec`).
+/// Returns `Ok(None)` when the file does not exist (no uploader active),
+/// `Ok(Some(map))` when present and valid, or `Err(msg)` if present but unreadable/corrupt.
+pub fn try_load_upload_ack_watermarks(
+    ack_path: &Path,
+) -> std::result::Result<Option<UploadAckWatermarks>, String> {
+    let raw = match fs::read(ack_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("failed to read {}: {err}", ack_path.display())),
+    };
+    let map = serde_json::from_slice::<std::collections::HashMap<String, i64>>(&raw)
+        .map_err(|err| format!("failed to parse {}: {err}", ack_path.display()))?;
+    let mut out = UploadAckWatermarks::new();
+    for (k, ts) in map {
+        if let Some((lic, feed)) = k.split_once('/') {
+            out.insert((lic.to_string(), feed.to_string()), ts);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Parses an optional `.upload_ack.json` watermark map, returning an empty map if missing or invalid.
+pub fn load_upload_ack_watermarks(ack_path: &Path) -> UploadAckWatermarks {
+    try_load_upload_ack_watermarks(ack_path)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -905,6 +1062,89 @@ mod tests {
         let compressed = enc.finish().unwrap();
         let err = ZstdNdjsonCodec::default().decode(&compressed);
         assert!(matches!(err, Err(ArchiveError::Schema(_))));
+    }
+
+    #[test]
+    fn bronze_with_meta_writes_feed_partition_and_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ArchiveWriter::new(dir.path(), ZstdNdjsonCodec::default());
+        let ts = 1_766_397_600i64;
+        let payload_bytes = b"<Siri><ServiceDelivery/></Siri>";
+        let open_raw = OpenPayload::new(OpenLicense::CcBy4, payload_bytes.as_slice());
+        let req = BronzeFrameRequest {
+            feed_id: "siri_hasaname",
+            fmt: "xml",
+            cadence: "raw_5min",
+            captured_ts_sec: ts,
+            etag: Some("W/\"abc\""),
+            last_modified: Some("Tue, 22 Dec 2026 10:00:00 GMT"),
+            header_ts_sec: Some(ts - 5),
+        };
+        let r1 = writer.write_bronze_open_with_meta(&open_raw, &req).unwrap();
+        assert!(!r1.deduplicated);
+        let p_str = r1.path.to_string_lossy();
+        assert!(p_str.contains("license=cc_by_4/feed=siri_hasaname/dt=2025-12-22/hr=10/"));
+        assert!(p_str.contains("raw_5min_1766397600_"));
+        assert!(p_str.ends_with(".xml.zst"));
+
+        let meta_path = PathBuf::from(format!("{}.meta.json", r1.path.display()));
+        assert!(meta_path.is_file());
+        let meta: BronzeFrameMeta = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        assert_eq!(meta.feed_id, "siri_hasaname");
+        assert_eq!(meta.license_tag, "cc_by_4");
+        assert_eq!(meta.fmt, "xml");
+        assert_eq!(meta.cadence, "raw_5min");
+        assert_eq!(meta.captured_ts_sec, ts);
+        assert_eq!(meta.sha256, r1.sha256);
+        assert_eq!(meta.sha256.len(), 64);
+        assert_eq!(meta.raw_bytes, payload_bytes.len());
+        assert!(meta.compressed_bytes > 0);
+        assert_eq!(meta.etag.as_deref(), Some("W/\"abc\""));
+        assert_eq!(
+            meta.last_modified.as_deref(),
+            Some("Tue, 22 Dec 2026 10:00:00 GMT")
+        );
+        assert_eq!(meta.header_ts_sec, Some(ts - 5));
+
+        let r2 = writer.write_bronze_open_with_meta(&open_raw, &req).unwrap();
+        assert!(r2.deduplicated);
+
+        // Reject path traversal / invalid feed_id and cadence.
+        for bad in ["", "../evil", "a/b", "a.b", "bad feed"] {
+            let bad_req = BronzeFrameRequest {
+                feed_id: bad,
+                ..req
+            };
+            assert!(
+                writer
+                    .write_bronze_open_with_meta(&open_raw, &bad_req)
+                    .is_err()
+            );
+            let bad_cad = BronzeFrameRequest {
+                cadence: bad,
+                ..req
+            };
+            assert!(
+                writer
+                    .write_bronze_open_with_meta(&open_raw, &bad_cad)
+                    .is_err()
+            );
+        }
+
+        // Upload ACK checked loader distinguishes absent vs valid vs corrupt.
+        let ack_path = dir.path().join(".upload_ack.json");
+        assert!(matches!(
+            try_load_upload_ack_watermarks(&ack_path),
+            Ok(None)
+        ));
+        fs::write(&ack_path, br#"{"cc_by_4/siri_hasaname": 123}"#).unwrap();
+        let loaded = try_load_upload_ack_watermarks(&ack_path).unwrap().unwrap();
+        assert_eq!(
+            loaded.get(&("cc_by_4".to_string(), "siri_hasaname".to_string())),
+            Some(&123)
+        );
+        fs::write(&ack_path, b"{corrupt").unwrap();
+        assert!(try_load_upload_ack_watermarks(&ack_path).is_err());
     }
 
     #[test]

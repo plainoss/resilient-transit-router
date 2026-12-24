@@ -20,7 +20,9 @@ use std::thread::JoinHandle;
 use std::time::{Instant, UNIX_EPOCH};
 
 use chrono::{Datelike, NaiveDate, Timelike};
-use rtr_archive::{ArchiveWriter, ZstdNdjsonCodec};
+use rtr_archive::{
+    ArchiveWriter, BronzeFrameRequest, ZstdNdjsonCodec, try_load_upload_ack_watermarks,
+};
 use rtr_ml::rtr_core::{
     AgencyId, Clock, ClusterEpoch, ClusterId, EpochSec, FactorVec, JourneyUidKey, JourneyUidV2,
     MAX_OBS_UPSTREAM_WEIGHT, MIN_LEAD_SEC, OpenLicense, OpenPayload, OperatorUid, RTRM_ALIGNMENT,
@@ -68,6 +70,8 @@ const DEFAULT_LIVE_FAR_INTERVAL_SEC: u64 = 900;
 const DEFAULT_LIVE_FAR_MAX_BATCHES: usize = 16;
 const DEFAULT_ARCHIVE_MAX_MB: u64 = 2048;
 const DEFAULT_ARCHIVE_RETENTION_HOURS: u64 = 48;
+const DEFAULT_ARCHIVE_INTERVAL_SECS: u64 = 300;
+const UPLOAD_ACK_FILENAME: &str = ".upload_ack.json";
 const MAX_PENDING_FORECASTS: usize = 200_000;
 const PENDING_TTL_SEC: i64 = 48 * 3600;
 const MAX_SETTLED_KEYS: usize = 250_000;
@@ -136,6 +140,8 @@ pub struct ControlConfig {
     pub archive_dir: Option<PathBuf>,
     pub archive_max_mb: u64,
     pub archive_retention_hours: u64,
+    /// Minimum seconds between archived Bronze frames per `(license, feed_id)` (`0` = archive every changed frame).
+    pub archive_interval_secs: u64,
     pub ml_threads: usize,
     pub ml_interval_secs: u64,
     pub live_lookahead_secs: i64,
@@ -163,6 +169,7 @@ impl Default for ControlConfig {
             archive_dir: None,
             archive_max_mb: DEFAULT_ARCHIVE_MAX_MB,
             archive_retention_hours: DEFAULT_ARCHIVE_RETENTION_HOURS,
+            archive_interval_secs: DEFAULT_ARCHIVE_INTERVAL_SECS,
             ml_threads: 0,
             ml_interval_secs: 120,
             live_lookahead_secs: DEFAULT_LIVE_WINDOW_LOOKAHEAD_SEC,
@@ -1282,9 +1289,33 @@ impl ModelReloader for ReloaderImpl {
 
 // --- Bronze archive writer & retention pruning ---
 
-type BronzeTx = SyncSender<(OpenLicense, &'static str, Vec<u8>, i64)>;
+/// Optional transport/header metadata attached to an open-licensed Bronze frame.
+#[derive(Debug, Clone, Default)]
+pub struct OpenFrameMeta {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub header_ts_sec: Option<i64>,
+}
 
-/// Per-feed licensed Bronze frame sink (reused by `http_rt` and future `siri_rt`).
+struct BronzeFrameJob {
+    feed_id: &'static str,
+    license: OpenLicense,
+    fmt: &'static str,
+    cadence: String,
+    raw_bytes: Vec<u8>,
+    ts_sec: i64,
+    meta: OpenFrameMeta,
+}
+
+type BronzeTx = SyncSender<BronzeFrameJob>;
+
+#[derive(Default)]
+struct FeedArchiveState {
+    last_archived_ts: Option<i64>,
+    last_sha256: Option<String>,
+}
+
+/// Per-feed licensed Bronze frame sink (reused by `http_rt` and `siri_rt`).
 pub trait OpenFrameSink: Send + Sync {
     fn on_open_frame(
         &self,
@@ -1294,6 +1325,18 @@ pub trait OpenFrameSink: Send + Sync {
         raw_bytes: &[u8],
         fetched_ts: EpochSec,
     );
+
+    fn on_open_frame_with_meta(
+        &self,
+        feed_id: &str,
+        license: OpenLicense,
+        fmt: &'static str,
+        raw_bytes: &[u8],
+        fetched_ts: EpochSec,
+        _meta: OpenFrameMeta,
+    ) {
+        self.on_open_frame(feed_id, license, fmt, raw_bytes, fetched_ts);
+    }
 }
 
 fn is_disallowed_bronze_feed(feed_id: &str) -> bool {
@@ -1302,69 +1345,110 @@ fn is_disallowed_bronze_feed(feed_id: &str) -> bool {
 }
 
 /// Explicit open-feed allowlist for Bronze archiving.
+/// Returns `(expected_license, expected_fmt, canonical_feed_id)`.
 /// Rejects `"openboards"`, `"commercial_gated"`, and any unrecognized feed ID.
-fn classify_open_bronze_feed(feed_id: &str) -> Option<(OpenLicense, &'static str)> {
+fn classify_open_bronze_feed(feed_id: &str) -> Option<(OpenLicense, &'static str, &'static str)> {
     if is_disallowed_bronze_feed(feed_id) {
         return None;
     }
     let norm = feed_id.trim().to_ascii_lowercase();
     match norm.as_str() {
-        "gtfs_rt" | "gtfs-rt" | "realtime.gtfs.de" | "delfi_rt" | "delfi-rt"
-        | "mobilithek_delfi" => Some((OpenLicense::CcBySa4, "pb")),
+        "gtfs_rt" | "gtfs-rt" | "gtfs_de_rt" | "realtime.gtfs.de" => {
+            Some((OpenLicense::CcBySa4, "pb", "gtfs_de_rt"))
+        }
+        "delfi_rt" | "delfi-rt" | "mobilithek_delfi" => {
+            Some((OpenLicense::CcBySa4, "pb", "delfi_rt"))
+        }
         "siri" | "siri_hasaname" | "siri-hasaname" | "siri_has_a_name" => {
-            Some((OpenLicense::CcBy4, "xml"))
+            Some((OpenLicense::CcBy4, "xml", "siri_hasaname"))
         }
         _ => None,
     }
 }
 
+fn select_bronze_cadence(ts_sec: i64, interval_secs: u64) -> String {
+    if interval_secs > 0 {
+        let interval_i64 = i64::try_from(interval_secs).unwrap_or(i64::MAX);
+        if ts_sec.rem_euclid(3600) < interval_i64 {
+            return "full_hourly".to_string();
+        }
+        if interval_secs == 300 {
+            return "raw_5min".to_string();
+        }
+        format!("raw_{interval_secs}s")
+    } else {
+        "raw".to_string()
+    }
+}
+
 /// Non-blocking Bronze frame observer that hands changed open-feed payloads to a
 /// dedicated writer thread via a bounded `sync_channel` and enforces bounded
-/// age/size retention strictly within `archive_dir/bronze`.
+/// per-`(license, feed_id)` age/size retention strictly within `archive_dir/bronze`.
 pub struct BronzeObserver {
     tx: Mutex<Option<BronzeTx>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    interval_secs: u64,
+    feed_state: Mutex<HashMap<(OpenLicense, &'static str), FeedArchiveState>>,
 }
 
 impl BronzeObserver {
     #[allow(dead_code)]
     pub fn spawn(archive_dir: PathBuf) -> Result<Arc<Self>, String> {
-        Self::spawn_with_retention(
+        Self::spawn_with_options(
             archive_dir,
             DEFAULT_ARCHIVE_MAX_MB,
             DEFAULT_ARCHIVE_RETENTION_HOURS,
+            DEFAULT_ARCHIVE_INTERVAL_SECS,
         )
     }
 
+    #[cfg(test)]
     pub fn spawn_with_retention(
         archive_dir: PathBuf,
         archive_max_mb: u64,
         archive_retention_hours: u64,
     ) -> Result<Arc<Self>, String> {
+        Self::spawn_with_options(archive_dir, archive_max_mb, archive_retention_hours, 0)
+    }
+
+    pub fn spawn_with_options(
+        archive_dir: PathBuf,
+        archive_max_mb: u64,
+        archive_retention_hours: u64,
+        archive_interval_secs: u64,
+    ) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(&archive_dir)
             .map_err(|e| format!("failed to create archive dir: {e}"))?;
         let max_bytes = archive_max_mb.saturating_mul(1024 * 1024);
         let retention_secs = archive_retention_hours.saturating_mul(3600);
-        let (tx, rx) =
-            mpsc::sync_channel::<(OpenLicense, &'static str, Vec<u8>, i64)>(BRONZE_QUEUE_CAP);
+        let (tx, rx) = mpsc::sync_channel::<BronzeFrameJob>(BRONZE_QUEUE_CAP);
         let thread = std::thread::Builder::new()
             .name("rtr-bronze".to_string())
             .spawn(move || {
                 let writer = ArchiveWriter::new(archive_dir.clone(), ZstdNdjsonCodec::default());
-                while let Ok((license, fmt, bytes, ts_sec)) = rx.recv() {
-                    let payload = OpenPayload::new(license, bytes.as_slice());
-                    match writer.write_bronze_open(&payload, fmt, ts_sec) {
+                while let Ok(job) = rx.recv() {
+                    let payload = OpenPayload::new(job.license, job.raw_bytes.as_slice());
+                    let req = BronzeFrameRequest {
+                        feed_id: job.feed_id,
+                        fmt: job.fmt,
+                        cadence: &job.cadence,
+                        captured_ts_sec: job.ts_sec,
+                        etag: job.meta.etag.as_deref(),
+                        last_modified: job.meta.last_modified.as_deref(),
+                        header_ts_sec: job.meta.header_ts_sec,
+                    };
+                    match writer.write_bronze_open_with_meta(&payload, &req) {
                         Ok(res) if !res.deduplicated => {
                             let pruned = prune_bronze_archive(
                                 &archive_dir,
                                 max_bytes,
                                 retention_secs,
-                                ts_sec,
+                                job.ts_sec,
                             );
                             if pruned > 0 {
                                 tracing::info!(
                                     pruned_files = pruned,
-                                    max_mb = archive_max_mb,
+                                    per_feed_max_mb = archive_max_mb,
                                     retention_hours = archive_retention_hours,
                                     "pruned expired Bronze archive files"
                                 );
@@ -1372,7 +1456,12 @@ impl BronzeObserver {
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            tracing::warn!(error = %err, fmt, "failed to archive Bronze open frame");
+                            tracing::warn!(
+                                error = %err,
+                                feed_id = job.feed_id,
+                                fmt = job.fmt,
+                                "failed to archive Bronze open frame"
+                            );
                         }
                     }
                 }
@@ -1381,11 +1470,15 @@ impl BronzeObserver {
         Ok(Arc::new(Self {
             tx: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
+            interval_secs: archive_interval_secs,
+            feed_state: Mutex::new(HashMap::new()),
         }))
     }
 
     /// Enqueues an open-licensed frame into the Bronze writer after enforcing
-    /// the explicit open-feed allowlist (defense-in-depth against commercial-gated leaks).
+    /// the explicit open-feed allowlist (both feed ID and exact `(license, fmt)` match),
+    /// per-feed archive cadence, and SHA-256 deduplication.
+    #[cfg(test)]
     pub fn record_open_frame(
         &self,
         feed_id: &str,
@@ -1394,20 +1487,110 @@ impl BronzeObserver {
         raw_bytes: &[u8],
         fetched_ts: EpochSec,
     ) -> bool {
-        if is_disallowed_bronze_feed(feed_id) || classify_open_bronze_feed(feed_id).is_none() {
+        self.record_open_frame_with_meta(
+            feed_id,
+            license,
+            fmt,
+            raw_bytes,
+            fetched_ts,
+            OpenFrameMeta::default(),
+        )
+    }
+
+    pub fn record_open_frame_with_meta(
+        &self,
+        feed_id: &str,
+        license: OpenLicense,
+        fmt: &'static str,
+        raw_bytes: &[u8],
+        fetched_ts: EpochSec,
+        meta: OpenFrameMeta,
+    ) -> bool {
+        let Some((expected_license, expected_fmt, canonical_feed_id)) =
+            classify_open_bronze_feed(feed_id)
+        else {
             tracing::warn!(
                 feed_id = %feed_id,
                 "dropping disallowed or commercial-gated feed from Bronze archive"
             );
             return false;
+        };
+        if license != expected_license || fmt != expected_fmt {
+            tracing::warn!(
+                feed_id = %feed_id,
+                canonical_feed_id,
+                supplied_license = %license,
+                expected_license = %expected_license,
+                supplied_fmt = fmt,
+                expected_fmt,
+                "dropping Bronze frame with mismatched allowlist license/format"
+            );
+            return false;
         }
+        let ts_sec = fetched_ts.get();
+        let key = (expected_license, canonical_feed_id);
+        // Check cadence throttle before hashing multi-MB raw frames.
+        if self.interval_secs > 0 {
+            let min_interval = i64::try_from(self.interval_secs).unwrap_or(i64::MAX);
+            let st_guard = self
+                .feed_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(last_ts) = st_guard.get(&key).and_then(|e| e.last_archived_ts) {
+                let elapsed = ts_sec.saturating_sub(last_ts);
+                if elapsed >= 0 && elapsed < min_interval {
+                    return false;
+                }
+            }
+        }
+        let sha = sha256_hex(raw_bytes);
+        let prev_state = {
+            let mut st_guard = self
+                .feed_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = st_guard.entry(key).or_default();
+            if entry.last_sha256.as_deref() == Some(sha.as_str()) {
+                return false;
+            }
+            if self.interval_secs > 0
+                && let Some(last_ts) = entry.last_archived_ts
+            {
+                let elapsed = ts_sec.saturating_sub(last_ts);
+                let min_interval = i64::try_from(self.interval_secs).unwrap_or(i64::MAX);
+                if elapsed >= 0 && elapsed < min_interval {
+                    return false;
+                }
+            }
+            let prev = (entry.last_archived_ts, entry.last_sha256.clone());
+            entry.last_archived_ts = Some(entry.last_archived_ts.map_or(ts_sec, |l| l.max(ts_sec)));
+            entry.last_sha256 = Some(sha);
+            prev
+        };
+        let cadence = select_bronze_cadence(ts_sec, self.interval_secs);
+        let job = BronzeFrameJob {
+            feed_id: canonical_feed_id,
+            license: expected_license,
+            fmt: expected_fmt,
+            cadence,
+            raw_bytes: raw_bytes.to_vec(),
+            ts_sec,
+            meta,
+        };
         let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tx) = guard.as_ref() {
-            if tx
-                .try_send((license, fmt, raw_bytes.to_vec(), fetched_ts.get()))
-                .is_err()
-            {
-                tracing::warn!(feed_id = %feed_id, "Bronze archive queue full or closed; dropping frame");
+            if tx.try_send(job).is_err() {
+                tracing::warn!(
+                    feed_id = %canonical_feed_id,
+                    "Bronze archive queue full or closed; dropping frame"
+                );
+                let mut st_guard = self
+                    .feed_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let entry = st_guard.entry(key).or_default();
+                entry.last_archived_ts = prev_state.0;
+                entry.last_sha256 = prev_state.1;
                 return false;
             }
             return true;
@@ -1440,52 +1623,153 @@ impl OpenFrameSink for BronzeObserver {
         raw_bytes: &[u8],
         fetched_ts: EpochSec,
     ) {
-        let _ = self.record_open_frame(feed_id, license, fmt, raw_bytes, fetched_ts);
+        let _ = self.record_open_frame_with_meta(
+            feed_id,
+            license,
+            fmt,
+            raw_bytes,
+            fetched_ts,
+            OpenFrameMeta::default(),
+        );
+    }
+
+    fn on_open_frame_with_meta(
+        &self,
+        feed_id: &str,
+        license: OpenLicense,
+        fmt: &'static str,
+        raw_bytes: &[u8],
+        fetched_ts: EpochSec,
+        meta: OpenFrameMeta,
+    ) {
+        let _ =
+            self.record_open_frame_with_meta(feed_id, license, fmt, raw_bytes, fetched_ts, meta);
     }
 }
 
 impl RtFrameObserver for BronzeObserver {
     fn on_frame_changed(&self, feed_id: &str, raw_bytes: &[u8], fetched_ts: EpochSec) {
-        let Some((license, fmt)) = classify_open_bronze_feed(feed_id) else {
+        let Some((license, fmt, _canonical_feed_id)) = classify_open_bronze_feed(feed_id) else {
             tracing::warn!(
                 feed_id = %feed_id,
                 "rejecting disallowed or unknown feed from Bronze archive"
             );
             return;
         };
-        let _ = self.record_open_frame(feed_id, license, fmt, raw_bytes, fetched_ts);
+        let _ = self.record_open_frame_with_meta(
+            feed_id,
+            license,
+            fmt,
+            raw_bytes,
+            fetched_ts,
+            OpenFrameMeta::default(),
+        );
     }
 }
 
 struct BronzeFileEntry {
     path: PathBuf,
+    sidecar_path: Option<PathBuf>,
     len_bytes: u64,
-    mtime_sec: i64,
+    effective_ts_sec: i64,
 }
 
-fn is_bronze_zst(path: &Path) -> bool {
+fn is_bronze_data_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|name| name.ends_with(".pb.zst") || name.ends_with(".xml.zst"))
+        .is_some_and(|name| {
+            name.ends_with(".pb.zst")
+                || name.ends_with(".xml.zst")
+                || name.ends_with(".ndjson.zst")
+                || name.ends_with(".json.zst")
+        })
 }
 
-/// Prunes oldest `.pb.zst` files strictly inside `archive_dir/bronze` by age and
-/// total byte budget. Never traverses symlinks and never deletes anything outside
-/// `archive_dir/bronze`.
+fn is_bronze_artifact(path: &Path) -> bool {
+    is_bronze_data_file(path)
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.ends_with(".meta.json"))
+}
+
+/// Extracts `(license_tag, feed_id)` from a canonical Bronze path relative to `bronze_root`.
+/// Legacy paths without `feed=<id>` fall into `(license_tag, "_legacy")`.
+fn bronze_bucket_key(bronze_root: &Path, path: &Path) -> (String, String) {
+    let mut license = "_other".to_string();
+    let mut feed = "_legacy".to_string();
+    if let Ok(rel) = path.strip_prefix(bronze_root) {
+        for comp in rel.components() {
+            if let Some(s) = comp.as_os_str().to_str() {
+                if let Some(tag) = s.strip_prefix("license=") {
+                    license = tag.to_string();
+                } else if let Some(fid) = s.strip_prefix("feed=") {
+                    feed = fid.to_string();
+                }
+            }
+        }
+    }
+    (license, feed)
+}
+
+/// Parses `<cadence>_<epoch_ts>_<sha12>.<fmt>.zst` timestamps when present.
+fn parse_bronze_filename_ts(path: &Path) -> Option<i64> {
+    let name = path.file_name()?.to_str()?;
+    let trimmed = name.strip_suffix(".meta.json").unwrap_or(name);
+    let stem = trimmed
+        .strip_suffix(".pb.zst")
+        .or_else(|| trimmed.strip_suffix(".xml.zst"))
+        .or_else(|| trimmed.strip_suffix(".ndjson.zst"))
+        .or_else(|| trimmed.strip_suffix(".json.zst"))?;
+    let mut parts = stem.rsplit('_');
+    let _sha12 = parts.next()?;
+    let ts_str = parts.next()?;
+    if ts_str.len() >= 9 && ts_str.bytes().all(|b| b.is_ascii_digit()) {
+        ts_str.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
+/// Loads optional per-bucket upload ACK watermarks (`"<license>/<feed>": max_uploaded_ts_sec`).
+/// Returns `None` when `.upload_ack.json` does not exist (no uploader configured).
+/// Returns `Some(map)` when present; if corrupt/unreadable, logs a warning and returns
+/// `Some(empty)` to fail closed and protect un-ACKed frames from age pruning.
+fn load_bronze_ack_watermarks(bronze_root: &Path) -> Option<HashMap<(String, String), i64>> {
+    match try_load_upload_ack_watermarks(&bronze_root.join(UPLOAD_ACK_FILENAME)) {
+        Ok(opt) => opt,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failing closed on upload ACK watermarks; protecting Bronze frames from age pruning"
+            );
+            Some(HashMap::new())
+        }
+    }
+}
+
+/// Prunes oldest Bronze artifacts strictly inside `archive_dir/bronze` using
+/// **per-`(license, feed_id)`** byte quotas and optional upload-ACK watermark gating.
+/// Never cross-evicts across licenses/feeds, never traverses symlinks, and never
+/// deletes anything outside `archive_dir/bronze`.
 fn prune_bronze_archive(
     archive_dir: &Path,
-    max_bytes: u64,
+    max_bytes_per_bucket: u64,
     retention_secs: u64,
     now_sec: i64,
 ) -> usize {
-    if max_bytes == 0 && retention_secs == 0 {
+    if max_bytes_per_bucket == 0 && retention_secs == 0 {
         return 0;
     }
     let bronze_raw = archive_dir.join("bronze");
     let Ok(bronze_root) = fs::canonicalize(&bronze_raw) else {
         return 0;
     };
-    let mut files: Vec<BronzeFileEntry> = Vec::new();
+    let ack_watermarks = load_bronze_ack_watermarks(&bronze_root);
+    let mut buckets: HashMap<(String, String), Vec<BronzeFileEntry>> = HashMap::new();
+    let mut sidecars_by_data: HashMap<PathBuf, (PathBuf, u64)> = HashMap::new();
+    let mut raw_data_files: Vec<(PathBuf, u64, i64)> = Vec::new();
+    let mut raw_sidecars: Vec<(PathBuf, u64, i64)> = Vec::new();
     let mut dirs_post: Vec<PathBuf> = Vec::new();
     let mut stack = vec![bronze_root.clone()];
 
@@ -1508,7 +1792,7 @@ fn prune_bronze_archive(
                 stack.push(path);
                 continue;
             }
-            if !ft.is_file() || !is_bronze_zst(&path) {
+            if !ft.is_file() || !is_bronze_artifact(&path) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -1520,24 +1804,52 @@ fn prune_bronze_archive(
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .and_then(|d| i64::try_from(d.as_secs()).ok())
                 .unwrap_or(now_sec);
-            files.push(BronzeFileEntry {
-                path,
-                len_bytes: meta.len(),
-                mtime_sec,
-            });
+            let effective_ts_sec = parse_bronze_filename_ts(&path).unwrap_or(mtime_sec);
+            if is_bronze_data_file(&path) {
+                raw_data_files.push((path, meta.len(), effective_ts_sec));
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && let Some(data_name) = name.strip_suffix(".meta.json")
+            {
+                let data_path = path.with_file_name(data_name);
+                sidecars_by_data.insert(data_path, (path.clone(), meta.len()));
+                raw_sidecars.push((path, meta.len(), effective_ts_sec));
+            }
         }
     }
 
-    let mut total_bytes: u64 = files.iter().map(|f| f.len_bytes).sum();
-    files.sort_by(|a, b| {
-        a.mtime_sec
-            .cmp(&b.mtime_sec)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    let mut pruned = 0usize;
+    let mut paired_sidecars: HashSet<PathBuf> = HashSet::new();
+    for (path, len_bytes, effective_ts_sec) in raw_data_files {
+        let bucket = bronze_bucket_key(&bronze_root, &path);
+        let (sidecar_path, sidecar_len) = match sidecars_by_data.get(&path) {
+            Some((sp, slen)) => {
+                paired_sidecars.insert(sp.clone());
+                (Some(sp.clone()), *slen)
+            }
+            None => (None, 0),
+        };
+        buckets.entry(bucket).or_default().push(BronzeFileEntry {
+            path,
+            sidecar_path,
+            len_bytes: len_bytes.saturating_add(sidecar_len),
+            effective_ts_sec,
+        });
+    }
+    // Track orphan `.meta.json` sidecars inside their bucket so they also get cleaned up.
+    for (sp, slen, effective_ts_sec) in raw_sidecars {
+        if paired_sidecars.contains(&sp) {
+            continue;
+        }
+        let bucket = bronze_bucket_key(&bronze_root, &sp);
+        buckets.entry(bucket).or_default().push(BronzeFileEntry {
+            path: sp,
+            sidecar_path: None,
+            len_bytes: slen,
+            effective_ts_sec,
+        });
+    }
 
     let try_remove = |path: &Path| -> bool {
-        if !path.starts_with(&bronze_root) || !is_bronze_zst(path) {
+        if !path.starts_with(&bronze_root) || !is_bronze_artifact(path) {
             return false;
         }
         match fs::remove_file(path) {
@@ -1549,27 +1861,80 @@ fn prune_bronze_archive(
         }
     };
 
-    let mut kept_after_age: Vec<BronzeFileEntry> = Vec::with_capacity(files.len());
-    for entry in files {
-        let expired = retention_secs > 0
-            && now_sec.saturating_sub(entry.mtime_sec)
-                > i64::try_from(retention_secs).unwrap_or(i64::MAX);
-        if expired && try_remove(&entry.path) {
-            total_bytes = total_bytes.saturating_sub(entry.len_bytes);
-            pruned = pruned.saturating_add(1);
-        } else {
-            kept_after_age.push(entry);
+    let remove_entry = |entry: &BronzeFileEntry| -> bool {
+        let ok = try_remove(&entry.path);
+        if ok && let Some(sp) = entry.sidecar_path.as_deref() {
+            let _ = try_remove(sp);
         }
-    }
+        ok
+    };
 
-    if max_bytes > 0 {
-        for entry in kept_after_age {
-            if total_bytes <= max_bytes {
-                break;
+    let mut pruned = 0usize;
+    let retention_i64 = i64::try_from(retention_secs).unwrap_or(i64::MAX);
+
+    for (bucket_key, mut files) in buckets {
+        let ack_ts = ack_watermarks.as_ref().map(|m| m.get(&bucket_key).copied());
+        let mut total_bytes: u64 = files.iter().map(|f| f.len_bytes).sum();
+        files.sort_by(|a, b| {
+            a.effective_ts_sec
+                .cmp(&b.effective_ts_sec)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+
+        let is_acked = |entry: &BronzeFileEntry| -> bool {
+            match ack_ts {
+                // No `.upload_ack.json` file exists (standalone mode without uploader).
+                None => true,
+                // `.upload_ack.json` exists, so a bucket absent from the map is un-ACKed.
+                Some(None) => false,
+                Some(Some(wm)) => entry.effective_ts_sec <= wm,
             }
-            if try_remove(&entry.path) {
+        };
+
+        // Pass 1: age pruning (only ACKed files when an upload ACK watermark exists).
+        let mut kept_after_age: Vec<BronzeFileEntry> = Vec::with_capacity(files.len());
+        for entry in files {
+            let expired = retention_secs > 0
+                && now_sec.saturating_sub(entry.effective_ts_sec) > retention_i64;
+            if expired && is_acked(&entry) && remove_entry(&entry) {
                 total_bytes = total_bytes.saturating_sub(entry.len_bytes);
                 pruned = pruned.saturating_add(1);
+            } else {
+                kept_after_age.push(entry);
+            }
+        }
+
+        // Pass 2: per-bucket byte quota (evict ACKed oldest first, then un-ACKed with loud warning).
+        if max_bytes_per_bucket > 0 && total_bytes > max_bytes_per_bucket {
+            let mut unacked_remaining: Vec<BronzeFileEntry> = Vec::new();
+            for entry in kept_after_age {
+                if total_bytes <= max_bytes_per_bucket {
+                    break;
+                }
+                if is_acked(&entry) {
+                    if remove_entry(&entry) {
+                        total_bytes = total_bytes.saturating_sub(entry.len_bytes);
+                        pruned = pruned.saturating_add(1);
+                    }
+                } else {
+                    unacked_remaining.push(entry);
+                }
+            }
+            for entry in unacked_remaining {
+                if total_bytes <= max_bytes_per_bucket {
+                    break;
+                }
+                tracing::warn!(
+                    license = %bucket_key.0,
+                    feed_id = %bucket_key.1,
+                    path = %entry.path.display(),
+                    ack_ts = ?ack_ts,
+                    "Bronze bucket over hard byte cap; evicting un-ACKed frame"
+                );
+                if remove_entry(&entry) {
+                    total_bytes = total_bytes.saturating_sub(entry.len_bytes);
+                    pruned = pruned.saturating_add(1);
+                }
             }
         }
     }
@@ -2208,10 +2573,11 @@ impl ControlPlane {
             .and_then(|p| load_holiday_calendar(p, state.now()));
 
         let bronze = match cfg.archive_dir.clone() {
-            Some(dir) => Some(BronzeObserver::spawn_with_retention(
+            Some(dir) => Some(BronzeObserver::spawn_with_options(
                 dir,
                 cfg.archive_max_mb,
                 cfg.archive_retention_hours,
+                cfg.archive_interval_secs,
             )?),
             None => None,
         };
@@ -9020,6 +9386,208 @@ mod tests {
             exts.iter().any(|n| n.ends_with(".xml.zst")),
             "expected .xml.zst for siri_hasaname: {exts:?}"
         );
+        assert!(
+            exts.iter().any(|n| n.ends_with(".meta.json")),
+            "expected .meta.json sidecars alongside bronze frames: {exts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bronze_observer_enforces_exact_license_and_fmt_allowlist() {
+        let dir = temp_dir("bronze_mismatch");
+        let obs = BronzeObserver::spawn_with_options(dir.clone(), 64, 48, 0).unwrap();
+
+        // Spoofed license on gtfs_rt (claims CcBy4 instead of CcBySa4) must be rejected.
+        assert!(!obs.record_open_frame(
+            "gtfs_rt",
+            OpenLicense::CcBy4,
+            "pb",
+            b"spoofed-gtfs",
+            EpochSec::new(1_797_940_000),
+        ));
+        // Spoofed fmt on siri_hasaname (claims pb instead of xml) must be rejected.
+        assert!(!obs.record_open_frame(
+            "siri_hasaname",
+            OpenLicense::CcBy4,
+            "pb",
+            b"spoofed-siri-fmt",
+            EpochSec::new(1_797_940_001),
+        ));
+        // Spoofed license on siri_hasaname (claims CcBySa4 instead of CcBy4) must be rejected.
+        assert!(!obs.record_open_frame(
+            "siri_hasaname",
+            OpenLicense::CcBySa4,
+            "xml",
+            b"spoofed-siri-lic",
+            EpochSec::new(1_797_940_002),
+        ));
+        obs.shutdown();
+
+        let bronze_dir = dir.join("bronze");
+        assert!(
+            !bronze_dir.exists() || std::fs::read_dir(&bronze_dir).unwrap().next().is_none(),
+            "mismatched license/fmt frames must never be written"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bronze_observer_decouples_cadence_per_feed_and_dedups() {
+        let dir = temp_dir("bronze_cadence");
+        let obs = BronzeObserver::spawn_with_options(dir.clone(), 64, 48, 300).unwrap();
+        let t0 = 1_797_940_000i64; // arbitrary base
+
+        assert!(obs.record_open_frame_with_meta(
+            "gtfs_rt",
+            OpenLicense::CcBySa4,
+            "pb",
+            b"gtfs-frame-1",
+            EpochSec::new(t0),
+            OpenFrameMeta {
+                etag: Some("\"e1\"".to_string()),
+                last_modified: Some("Thu, 24 Dec 2026 10:00:00 GMT".to_string()),
+                header_ts_sec: Some(t0 - 2),
+            },
+        ));
+        // Same feed within 300s is throttled.
+        assert!(!obs.record_open_frame(
+            "gtfs_rt",
+            OpenLicense::CcBySa4,
+            "pb",
+            b"gtfs-frame-2",
+            EpochSec::new(t0 + 60),
+        ));
+        // Different feed (siri_hasaname) at the SAME timestamp is NOT throttled.
+        assert!(obs.record_open_frame(
+            "siri_hasaname",
+            OpenLicense::CcBy4,
+            "xml",
+            b"<Siri v='1'/>",
+            EpochSec::new(t0 + 10),
+        ));
+        // Identical payload after interval elapsed is deduped.
+        assert!(!obs.record_open_frame(
+            "gtfs_rt",
+            OpenLicense::CcBySa4,
+            "pb",
+            b"gtfs-frame-1",
+            EpochSec::new(t0 + 301),
+        ));
+        // New payload after interval elapsed succeeds.
+        assert!(obs.record_open_frame(
+            "gtfs_rt",
+            OpenLicense::CcBySa4,
+            "pb",
+            b"gtfs-frame-3",
+            EpochSec::new(t0 + 301),
+        ));
+        obs.shutdown();
+
+        let gtfs_dir = dir.join("bronze/license=cc_by_sa_4/feed=gtfs_de_rt");
+        let siri_dir = dir.join("bronze/license=cc_by_4/feed=siri_hasaname");
+        assert!(gtfs_dir.exists(), "expected canonical feed=gtfs_de_rt dir");
+        assert!(
+            siri_dir.exists(),
+            "expected canonical feed=siri_hasaname dir"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_bronze_archive_isolates_quotas_and_respects_upload_ack() {
+        let dir = temp_dir("bronze_prune_iso");
+        let siri_dir = dir.join("bronze/license=cc_by_4/feed=siri_hasaname/dt=2026-12-24/hr=01");
+        let gtfs_dir = dir.join("bronze/license=cc_by_sa_4/feed=gtfs_de_rt/dt=2026-12-24/hr=01");
+        std::fs::create_dir_all(&siri_dir).unwrap();
+        std::fs::create_dir_all(&gtfs_dir).unwrap();
+
+        let now = 1_798_000_000i64;
+        // Write 1 tiny old SIRI frame (within retention of 1000s, wait: older than retention=100s)
+        // AND un-ACKed -> must NOT be evicted by gtfs_de_rt OR by age when ACK watermark is older.
+        let siri_file = siri_dir.join(format!("raw_5min_{}_aaa111222333.xml.zst", now - 500));
+        let siri_meta = siri_dir.join(format!(
+            "raw_5min_{}_aaa111222333.xml.zst.meta.json",
+            now - 500
+        ));
+        std::fs::write(&siri_file, vec![b'S'; 100]).unwrap();
+        std::fs::write(&siri_meta, b"{}").unwrap();
+
+        // Write 3 large gtfs_de_rt frames totaling 900 bytes (> max_bytes=400).
+        let gtfs_old_acked = gtfs_dir.join(format!("raw_5min_{}_bbb111222333.pb.zst", now - 400));
+        let gtfs_old_acked_meta = gtfs_dir.join(format!(
+            "raw_5min_{}_bbb111222333.pb.zst.meta.json",
+            now - 400
+        ));
+        let gtfs_mid = gtfs_dir.join(format!("raw_5min_{}_ccc111222333.pb.zst", now - 200));
+        let gtfs_new = gtfs_dir.join(format!("raw_5min_{}_ddd111222333.pb.zst", now - 10));
+        std::fs::write(&gtfs_old_acked, vec![b'G'; 300]).unwrap();
+        std::fs::write(&gtfs_old_acked_meta, b"{}").unwrap();
+        std::fs::write(&gtfs_mid, vec![b'G'; 300]).unwrap();
+        std::fs::write(&gtfs_new, vec![b'G'; 300]).unwrap();
+
+        // Also test .ndjson.zst and .json.zst extensions recognized by pruner.
+        let json_old = gtfs_dir.join(format!("raw_5min_{}_eee111222333.json.zst", now - 600));
+        let ndjson_old = gtfs_dir.join(format!("raw_5min_{}_fff111222333.ndjson.zst", now - 600));
+        std::fs::write(&json_old, vec![b'J'; 50]).unwrap();
+        std::fs::write(&ndjson_old, vec![b'N'; 50]).unwrap();
+
+        // Upload ACK watermark: siri_hasaname ACKed only up to now - 1000 (protects siri_file at now-500).
+        // gtfs_de_rt ACKed up to now - 350 (allows old/json/ndjson pruning).
+        let ack_json = format!(
+            "{{\"cc_by_4/siri_hasaname\":{},\"cc_by_sa_4/gtfs_de_rt\":{}}}",
+            now - 1000,
+            now - 350,
+        );
+        std::fs::write(dir.join("bronze").join(UPLOAD_ACK_FILENAME), ack_json).unwrap();
+
+        let pruned = prune_bronze_archive(&dir, 400, 100, now);
+        assert!(
+            pruned >= 4,
+            "expected gtfs old+oversize files pruned, got {pruned}"
+        );
+        assert!(
+            siri_file.exists(),
+            "cc_by_4 SIRI frame must NOT be evicted by cc_by_sa_4 or before ACK"
+        );
+        assert!(siri_meta.exists(), "cc_by_4 SIRI sidecar must remain");
+        assert!(
+            !gtfs_old_acked.exists(),
+            "ACKed expired gtfs frame should be pruned"
+        );
+        assert!(
+            !gtfs_old_acked_meta.exists(),
+            "sidecar should be pruned with its frame"
+        );
+        assert!(!json_old.exists(), ".json.zst should be pruned");
+        assert!(!ndjson_old.exists(), ".ndjson.zst should be pruned");
+        assert!(gtfs_new.exists(), "newest gtfs frame should remain");
+
+        // When `.upload_ack.json` exists, a brand-new unlisted bucket must NOT be age-pruned.
+        let delfi_dir = dir.join("bronze/license=cc_by_sa_4/feed=delfi_rt/dt=2026-12-24/hr=01");
+        std::fs::create_dir_all(&delfi_dir).unwrap();
+        let delfi_old = delfi_dir.join(format!("raw_5min_{}_111222333444.pb.zst", now - 900));
+        std::fs::write(&delfi_old, vec![b'D'; 50]).unwrap();
+        let pruned_delfi = prune_bronze_archive(&dir, 400, 100, now);
+        assert_eq!(
+            pruned_delfi, 0,
+            "unlisted bucket must be protected when ACK file exists"
+        );
+        assert!(
+            delfi_old.exists(),
+            "un-ACKed new feed bucket must survive age pruning"
+        );
+
+        // Corrupt `.upload_ack.json` must fail closed (protect all buckets from age pruning).
+        let gtfs_old2 = gtfs_dir.join(format!("raw_5min_{}_999888777666.pb.zst", now - 900));
+        std::fs::write(&gtfs_old2, vec![b'G'; 50]).unwrap();
+        std::fs::write(dir.join("bronze").join(UPLOAD_ACK_FILENAME), b"{broken").unwrap();
+        let _ = prune_bronze_archive(&dir, 400, 100, now);
+        assert!(
+            gtfs_old2.exists(),
+            "corrupt ACK file must fail closed on age pruning"
+        );
+        assert!(delfi_old.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -27,7 +27,7 @@ use rtr_ingest::{
 };
 use rtr_serve::{AppState, AuditEvent, RefreshOutcome};
 
-use crate::control::OpenFrameSink;
+use crate::control::{OpenFrameMeta, OpenFrameSink};
 
 const DEFAULT_USER_AGENT: &str = concat!("resilient-transit-router/", env!("CARGO_PKG_VERSION"));
 
@@ -261,6 +261,12 @@ fn apply_http_frame_blocking(
     } else {
         None
     };
+    let header_ts_sec = overlay
+        .feed_meta
+        .iter()
+        .find(|m| m.feed_id.as_str() == feed_id_str)
+        .and_then(|m| m.feed_timestamp)
+        .map(EpochSec::get);
     let Some(generation) = state.world.publish_overlay_with_meta(
         epoch,
         overlay,
@@ -272,12 +278,17 @@ fn apply_http_frame_blocking(
     };
     if changed {
         if let Some(obs) = observer {
-            obs.on_open_frame(
+            obs.on_open_frame_with_meta(
                 feed_id_str,
                 OpenLicense::CcBySa4,
                 "pb",
                 &frame.bytes,
                 fetched_ts,
+                OpenFrameMeta {
+                    etag: frame.etag.clone(),
+                    last_modified: frame.last_modified.clone(),
+                    header_ts_sec,
+                },
             );
         }
         state.notify_world_updated();

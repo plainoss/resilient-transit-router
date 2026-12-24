@@ -29,12 +29,13 @@ Environment=RTR_WEB_DIST=/opt/resilient-transit-router/web-app/dist
 Environment=RTR_AUDIT_JSONL=/opt/resilient-transit-router/data/live/audit.jsonl
 Environment=RTR_WAL_DIR=/opt/resilient-transit-router/data/live/wal
 Environment=RTR_ARCHIVE_DIR=/opt/resilient-transit-router/data/archive
+Environment=RTR_ARCHIVE_INTERVAL_SECS=300
 EnvironmentFile=/opt/resilient-transit-router/.env
 ExecStart=/opt/resilient-transit-router/target-v2/release/rtr --role monolith
 Restart=always
 RestartSec=3
 TimeoutStopSec=30
-MemoryMax=3G
+MemoryMax=6G
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

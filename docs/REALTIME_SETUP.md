@@ -85,7 +85,9 @@ DB OpenBoards v1 (`--openboards-enabled` / `RTR_OPENBOARDS_ENABLED=true`) adds a
 
 ## 5. Optional SIRI-ET (`has-a.name`, `CC BY 4.0`)
 
-Configuration flags `--rt-siri-url` (`RTR_RT_SIRI_URL`), `--rt-siri-allow-http-host` (`RTR_RT_SIRI_ALLOW_HTTP_HOST`), and `--rt-siri-poll-secs` (`RTR_RT_SIRI_POLL_SECS`, default `60`) are wired onto `ServeConfig` with host-scoped HTTP allowlisting (never a global TLS bypass). The background `siri_rt` poller task is staged behind the `World::set_rt_siri_configured(false)` hook point until `eu_xml.rs` integration lands.
+Configuration flags `--rt-siri-url` (`RTR_RT_SIRI_URL`), `--rt-siri-etag-file` (`RTR_RT_SIRI_ETAG_FILE`), `--rt-siri-allow-http-host` (`RTR_RT_SIRI_ALLOW_HTTP_HOST`), and `--rt-siri-poll-secs` (`RTR_RT_SIRI_POLL_SECS`, default `60`) drive the live `siri_rt` conditional-GET XML poller (`OpenLicense::CcBy4`, `feed_id = "siri_hasaname"`) with host-scoped HTTP allowlisting (never a global TLS bypass).
+
+When `--archive-dir` is enabled, `bins/rtr` writes open-licensed Bronze frames into license- and feed-isolated paths (`bronze/license=<tag>/feed=<feed_id>/dt=YYYY-MM-DD/hr=HH/<cadence>_<epoch_ts>_<sha12>.<fmt>.zst` plus `.meta.json` sidecar) at `--archive-interval-secs` (default `300`, decoupled from live routing polls) with **per-`(license, feed_id)`** byte quotas and upload-ACK watermark gating via `scripts/sync_bronze_r2.py`.
 
 ## 6. Verification & Offline Replay
 

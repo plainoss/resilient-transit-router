@@ -224,15 +224,20 @@ struct Args {
     #[arg(long, env = "RTR_ARCHIVE_DIR")]
     archive_dir: Option<PathBuf>,
 
-    /// Max disk budget in MiB for Bronze `.pb.zst` archives (`0` = disable size pruning).
+    /// Max disk budget in MiB per `(license, feed_id)` Bronze archive bucket (`0` = disable size pruning).
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_ARCHIVE_MAX_MB", default_value_t = 2048)]
     archive_max_mb: u64,
 
-    /// Retention window in hours for Bronze `.pb.zst` archives (`0` = disable age pruning).
+    /// Retention window in hours for Bronze archives (`0` = disable age pruning).
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_ARCHIVE_RETENTION_HOURS", default_value_t = 48)]
     archive_retention_hours: u64,
+
+    /// Minimum seconds between archived Bronze frames per `(license, feed_id)` (`0` = every changed frame).
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_ARCHIVE_INTERVAL_SECS", default_value_t = 300)]
+    archive_interval_secs: u64,
 
     /// Live ML inference lookahead horizon in seconds (default `21600` = 6h).
     #[cfg(feature = "control")]
@@ -348,10 +353,15 @@ struct Args {
     )]
     openboards_allow_ml_features: bool,
 
-    /// Optional `has-a.name` SIRI-ET feed URL (`cc_by_4`; poller hook staged).
+    /// Optional `has-a.name` SIRI-ET feed URL (`cc_by_4`).
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_RT_SIRI_URL")]
     rt_siri_url: Option<String>,
+
+    /// Persistent `ETag` / `If-Modified-Since` state file for `--rt-siri-url`.
+    #[cfg(feature = "control")]
+    #[arg(long, env = "RTR_RT_SIRI_ETAG_FILE")]
+    rt_siri_etag_file: Option<PathBuf>,
 
     /// Explicit host-scoped HTTP allowlist entry for `--rt-siri-url` (never global TLS bypass).
     #[cfg(feature = "control")]
@@ -704,12 +714,19 @@ async fn run(args: Args) -> Result<(), String> {
         None => None,
     };
     #[cfg(feature = "control")]
+    let rt_siri_etag_file = args.rt_siri_etag_file.clone();
+    #[cfg(feature = "control")]
+    if rt_siri_etag_file.is_some() && rt_siri_url.is_none() {
+        return Err("--rt-siri-etag-file requires --rt-siri-url".to_string());
+    }
+    #[cfg(feature = "control")]
     let siri_rt_source = match rt_siri_url.as_deref() {
         Some(url) => {
             let mut siri_cfg =
                 siri_rt::SiriRtConfig::new(url, Duration::from_secs(rt_siri_poll_secs.max(1)));
             siri_cfg.stations_file = Some(args.openboards_stations_file.clone());
             siri_cfg.stations_csv_file = stations_csv_file;
+            siri_cfg.etag_file = rt_siri_etag_file;
             if let Some(host) = rt_siri_allow_http_host_copy {
                 siri_cfg.allow_insecure_http_hosts.push(host);
             }
@@ -752,6 +769,7 @@ async fn run(args: Args) -> Result<(), String> {
             archive_dir: args.archive_dir.clone(),
             archive_max_mb: args.archive_max_mb,
             archive_retention_hours: args.archive_retention_hours,
+            archive_interval_secs: args.archive_interval_secs,
             ml_threads: args.ml_threads,
             ml_interval_secs: args.ml_interval_secs,
             live_lookahead_secs: args.live_lookahead_secs,
