@@ -82,6 +82,9 @@ pub const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_LOOKBACK_MIN: u32 = 5;
 /// Default lookahead after `now` for `timeWindow.timeEnd` (minutes).
 pub const DEFAULT_LOOKAHEAD_MIN: u32 = 45;
+/// Hard cap on `timeWindow.timeEnd` lookahead after `now` (minutes).
+/// Live-probed DB OpenBoards v1 accepts 3–4h windows in a single POST.
+pub const MAX_LOOKAHEAD_MIN: u32 = 240;
 /// Default maximum recursive time-window split depth for saturated transport types
 /// (`depth 1` -> ~25m halves, `depth 2` -> ~12–13m quarters).
 pub const DEFAULT_MAX_SPLIT_DEPTH: u8 = 2;
@@ -927,7 +930,7 @@ impl OpenBoardsClient {
             .saturating_sub(i64::from(self.cfg.lookback_min.min(60)) * 60);
         let end_sec = now
             .get()
-            .saturating_add(i64::from(self.cfg.lookahead_min.clamp(1, 60)) * 60);
+            .saturating_add(i64::from(self.cfg.lookahead_min.clamp(1, MAX_LOOKAHEAD_MIN)) * 60);
         self.fetch_board_window(direction, evas, board_config, start_sec, end_sec, group)
             .await
     }
@@ -1188,7 +1191,7 @@ impl OpenBoardsClient {
             .saturating_sub(i64::from(self.cfg.lookback_min.min(60)) * 60);
         let end_sec = now
             .get()
-            .saturating_add(i64::from(self.cfg.lookahead_min.clamp(1, 60)) * 60);
+            .saturating_add(i64::from(self.cfg.lookahead_min.clamp(1, MAX_LOOKAHEAD_MIN)) * 60);
         let max_depth = self.cfg.max_split_depth.min(2);
         let max_splits = self.cfg.max_split_requests_per_board;
 
@@ -4271,5 +4274,69 @@ mod tests {
                 Some(120)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_board_clamps_lookahead_between_1_and_240_minutes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut windows = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let slice = buf.get(..n).unwrap();
+                let req = String::from_utf8_lossy(slice);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+                let tw = parsed.get("timeWindow").unwrap();
+                windows.push((
+                    tw.get("timeStart").unwrap().as_str().unwrap().to_string(),
+                    tw.get("timeEnd").unwrap().as_str().unwrap().to_string(),
+                ));
+                let payload = br#"{"departures":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.write_all(payload).await.unwrap();
+            }
+            windows
+        });
+
+        let now = EpochSec::new(1_798_103_400); // 2026-12-24T09:10:00Z
+        for lookahead in [0u32, 180, 999] {
+            let mut cfg =
+                OpenBoardsConfig::new(OpenBoardsApiKey::new("k"), OpenBoardsClientId::new("c"));
+            cfg.base_url = format!("http://{addr}");
+            cfg.allow_http_loopback = true;
+            cfg.lookback_min = 5;
+            cfg.lookahead_min = lookahead;
+            cfg.max_req_per_min = 55;
+            cfg.max_burst = 10;
+            let client = OpenBoardsClient::new(cfg).unwrap();
+            let _ = client
+                .fetch_departures(
+                    &["8001080"],
+                    BoardConfiguration::Direct,
+                    now,
+                    TransportGroup::All,
+                )
+                .await
+                .unwrap();
+        }
+        let windows = server.await.unwrap();
+        let parse_span_min = |pair: &(String, String)| -> i64 {
+            let s = DateTime::parse_from_rfc3339(&pair.0).unwrap().timestamp();
+            let e = DateTime::parse_from_rfc3339(&pair.1).unwrap().timestamp();
+            (e - s) / 60
+        };
+        assert_eq!(windows.len(), 3);
+        // 0 clamped to 1m, 180 preserved, 999 clamped to 240m.
+        assert_eq!(parse_span_min(windows.first().unwrap()), 5 + 1);
+        assert_eq!(parse_span_min(windows.get(1).unwrap()), 5 + 180);
+        assert_eq!(parse_span_min(windows.get(2).unwrap()), 5 + 240);
     }
 }

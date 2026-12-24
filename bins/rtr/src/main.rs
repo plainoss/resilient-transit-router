@@ -319,7 +319,7 @@ struct Args {
     #[arg(long, env = "RTR_OPENBOARDS_BURST", default_value_t = 5)]
     openboards_burst: u32,
 
-    /// DB OpenBoards `timeWindow` lookahead in minutes (`1..=60`).
+    /// DB OpenBoards `timeWindow` lookahead in minutes (`1..=240`).
     #[cfg(feature = "control")]
     #[arg(long, env = "RTR_OPENBOARDS_LOOKAHEAD_MIN", default_value_t = 45)]
     openboards_lookahead_min: u32,
