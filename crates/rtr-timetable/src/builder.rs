@@ -985,6 +985,57 @@ fn build_clusters(
         }
     }
 
+    // Surgical post-clique merge for duplicate main Hbf parent stations split
+    // slightly past `clique_radius_m` (e.g. `100h` "Bremen Hauptbahnhof" and
+    // `asjv` "Bremen Hbf" at 171.7 m, which hosts FlixTrain child `aywl`).
+    // Never raises `clique_radius_m` globally and never merges Vorplatz /
+    // Bahnhofstr / (HSB) / (tief) / ZOB stations.
+    const SAME_HBF_MERGE_RADIUS_M: f64 = 250.0;
+    if radius_m >= 50.0 {
+        let mut hbf_buckets: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, s) in stops.iter().enumerate() {
+            if s.kind != LocationKind::Station
+                || s.parent.is_some()
+                || !s.lat.is_finite()
+                || !s.lon.is_finite()
+            {
+                continue;
+            }
+            if let Some(key) = normalized_hbf_merge_key(&s.name) {
+                hbf_buckets.entry(key).or_default().push(i);
+            }
+        }
+        let mut hbf_keys: Vec<String> = hbf_buckets.keys().cloned().collect();
+        hbf_keys.sort();
+        for key in hbf_keys {
+            let Some(mut members) = hbf_buckets.remove(&key) else {
+                continue;
+            };
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_by(|&a, &b| {
+                let id_a = stops.get(a).map(|s| s.id.as_str()).unwrap_or("");
+                let id_b = stops.get(b).map(|s| s.id.as_str()).unwrap_or("");
+                id_a.cmp(id_b).then_with(|| a.cmp(&b))
+            });
+            for idx_a in 0..members.len() {
+                let ia = members[idx_a];
+                let Some(sa) = stops.get(ia) else {
+                    continue;
+                };
+                for &ib in &members[idx_a + 1..] {
+                    let Some(sb) = stops.get(ib) else {
+                        continue;
+                    };
+                    if haversine_m(sa.lat, sa.lon, sb.lat, sb.lon) <= SAME_HBF_MERGE_RADIUS_M {
+                        uf.union(ia, ib);
+                    }
+                }
+            }
+        }
+    }
+
     // Group all stops by their union-find root.
     let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..n {
@@ -1048,6 +1099,35 @@ fn build_clusters(
     }
 
     Ok((clusters, cluster_by_id))
+}
+
+/// Returns a canonical `"<city> hbf"` key for clean main-station parent names
+/// (folding `"Hauptbahnhof"` -> `"Hbf"` and ignoring commas/whitespace), or
+/// `None` if the name is bare (`"Hauptbahnhof"`/`"Hbf"`) or carries qualifiers
+/// like `(Vorplatz)`, `Bahnhofstr`, `(HSB)`, `(tief)`, `ZOB`, `Bus`, `S+U`, etc.
+fn normalized_hbf_merge_key(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase().replace(',', " ");
+    let mut tokens: Vec<&str> = Vec::new();
+    for raw in lower.split_whitespace() {
+        if raw.contains('(')
+            || raw.contains(')')
+            || raw.contains('/')
+            || raw.contains("vorplatz")
+            || raw.contains("bahnhofstr")
+            || raw.contains("zob")
+            || raw.contains("tief")
+            || raw.contains("hsb")
+            || raw.contains("bus")
+            || matches!(raw, "s" | "u" | "s+u")
+        {
+            return None;
+        }
+        tokens.push(if raw == "hauptbahnhof" { "hbf" } else { raw });
+    }
+    if tokens.len() < 2 || tokens.last().copied() != Some("hbf") {
+        return None;
+    }
+    Some(tokens.join(" "))
 }
 
 /// Replaces generic cluster display names (e.g. `"Hauptbahnhof"`,
@@ -2385,6 +2465,187 @@ mod tests {
         assert_eq!(
             idx.search("Mönchengladbach", 1)[0].name,
             "Mönchengladbach Hbf"
+        );
+    }
+
+    #[test]
+    fn merges_split_duplicate_hbf_parents_within_250m_with_negative_guards() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop = |b: &mut TimetableBuilder,
+                       id: &str,
+                       name: &str,
+                       lat: f64,
+                       lon: f64,
+                       kind: LocationKind,
+                       parent: Option<&str>| {
+            StopIdx(
+                b.add_stop(RawStop {
+                    feed,
+                    id: StopId::new(id).unwrap(),
+                    name: name.to_string(),
+                    lat,
+                    lon,
+                    kind,
+                    parent_id: parent.map(|p| StopId::new(p).unwrap()),
+                    tz: tz.clone(),
+                    level: LevelTag::Surface,
+                    platform_code: None,
+                    global_ref: None,
+                })
+                .unwrap(),
+            )
+        };
+
+        // Bremen Hbf split: 100h <-> asjv is 171.7 m (> 150 m clique_radius_m).
+        let s_100h = mk_stop(
+            &mut b,
+            "100h",
+            "Bremen Hauptbahnhof",
+            53.081_783,
+            8.813_086,
+            LocationKind::Station,
+            None,
+        );
+        let s_6133 = mk_stop(
+            &mut b,
+            "6133",
+            "Bremen Hbf",
+            53.081_806,
+            8.814_023,
+            LocationKind::Platform,
+            Some("100h"),
+        );
+        let s_asjv = mk_stop(
+            &mut b,
+            "asjv",
+            "Bremen Hbf",
+            53.083_256,
+            8.813_857,
+            LocationKind::Station,
+            None,
+        );
+        let s_aywl = mk_stop(
+            &mut b,
+            "aywl",
+            "Bremen Central Station (FlixTrain)",
+            53.083_515,
+            8.813_323,
+            LocationKind::Platform,
+            Some("asjv"),
+        );
+
+        // Negative guard 1: Karlsruhe Hauptbahnhof <-> KA Hauptbahnhof (Vorplatz) (151.2 m)
+        let s_ka = mk_stop(
+            &mut b,
+            "dive",
+            "Karlsruhe Hauptbahnhof",
+            48.993_51,
+            8.401_42,
+            LocationKind::Station,
+            None,
+        );
+        let s_ka_vor = mk_stop(
+            &mut b,
+            "3qso",
+            "KA Hauptbahnhof (Vorplatz)",
+            48.994_68,
+            8.400_39,
+            LocationKind::Station,
+            None,
+        );
+
+        // Negative guard 2: Chemnitz, Hauptbahnhof <-> Chemnitz, Hbf Bahnhofstr (191.5 m)
+        let s_ch = mk_stop(
+            &mut b,
+            "3aix",
+            "Chemnitz, Hauptbahnhof",
+            50.839_80,
+            12.930_40,
+            LocationKind::Station,
+            None,
+        );
+        let s_ch_str = mk_stop(
+            &mut b,
+            "3lid",
+            "Chemnitz, Hbf Bahnhofstr",
+            50.838_20,
+            12.929_40,
+            LocationKind::Station,
+            None,
+        );
+
+        // Negative guard 3: Wernigerode Hbf <-> Wernigerode Hbf (HSB) (179.0 m)
+        let s_we = mk_stop(
+            &mut b,
+            "1bjj",
+            "Wernigerode Hbf",
+            51.838_50,
+            10.785_60,
+            LocationKind::Station,
+            None,
+        );
+        let s_we_hsb = mk_stop(
+            &mut b,
+            "c6ws",
+            "Wernigerode Hbf (HSB)",
+            51.839_70,
+            10.787_30,
+            LocationKind::Station,
+            None,
+        );
+
+        // Negative guard 4: identical normalized Hbf name > 250 m (~300 m) stays split.
+        let s_far_a = mk_stop(
+            &mut b,
+            "fara",
+            "Beispielstadt Hauptbahnhof",
+            50.000_00,
+            8.000_00,
+            LocationKind::Station,
+            None,
+        );
+        let s_far_b = mk_stop(
+            &mut b,
+            "farb",
+            "Beispielstadt Hbf",
+            50.002_70,
+            8.000_00,
+            LocationKind::Station,
+            None,
+        );
+
+        let tt = b.build().unwrap();
+        let c_100h = tt.cluster_of(s_100h).unwrap();
+        assert_eq!(tt.cluster(c_100h).unwrap().id.canonical_key(), "e1:100h");
+        assert_eq!(tt.cluster_of(s_6133).unwrap(), c_100h);
+        assert_eq!(tt.cluster_of(s_asjv).unwrap(), c_100h);
+        assert_eq!(tt.cluster_of(s_aywl).unwrap(), c_100h);
+        assert_eq!(tt.cluster(c_100h).unwrap().members.len(), 4);
+
+        assert_ne!(
+            tt.cluster_of(s_ka).unwrap(),
+            tt.cluster_of(s_ka_vor).unwrap()
+        );
+        assert_ne!(
+            tt.cluster_of(s_ch).unwrap(),
+            tt.cluster_of(s_ch_str).unwrap()
+        );
+        assert_ne!(
+            tt.cluster_of(s_we).unwrap(),
+            tt.cluster_of(s_we_hsb).unwrap()
+        );
+        assert_ne!(
+            tt.cluster_of(s_far_a).unwrap(),
+            tt.cluster_of(s_far_b).unwrap()
         );
     }
 }
