@@ -18,6 +18,7 @@ import {
   extractApiErrorMessage,
   fastestFilterLabel,
   fmtTime,
+  formatTrainLabel,
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
   isItineraryPast,
@@ -886,4 +887,17 @@ test('customWalkInfeasibleSummary names the offending hub walk over the transfer
     customWalkInfeasibleSummary(it, { other: { walkMin: 12, label: 'Lübeck' } }),
     'Lübeck 12m'
   );
+});
+
+test('formatTrainLabel deduplicates doubled cross-border category prefixes', () => {
+  assert.equal(formatTrainLabel('IC IC', 'IC'), 'IC');
+  assert.equal(formatTrainLabel('EC ECM', 'EC'), 'ECM');
+  assert.equal(formatTrainLabel('11', 'ICE'), 'ICE 11');
+  assert.equal(formatTrainLabel('ICE 11', 'ICE'), 'ICE 11');
+  assert.equal(formatTrainLabel('RE1', 'RE'), 'RE1');
+  assert.equal(formatTrainLabel('S3', 'S'), 'S3');
+  assert.equal(formatTrainLabel('ICE ICE 11', 'ICE'), 'ICE 11');
+  assert.equal(formatTrainLabel('EC EC8', 'EC'), 'EC8');
+  assert.equal(formatTrainLabel('RE 1', 'RE'), 'RE 1');
+  assert.equal(formatTrainLabel('IC 87', 'IC'), 'IC 87');
 });

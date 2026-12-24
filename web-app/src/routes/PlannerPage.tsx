@@ -33,6 +33,7 @@ import {
   fmtDur,
   fmtShortTime,
   fmtTime,
+  formatTrainLabel,
   isItineraryCanceled,
   isItineraryPast,
   itinEffArr,
@@ -1044,7 +1045,7 @@ export function PlannerPage() {
                             className={`u4b-track is-${delayTone(Math.round(upstreamLeg.live_upstream_delay_min))}`}
                             title={`Last live DB report at ${upstreamLeg.live_upstream_station || 'upstream stop'}`}
                           >
-                            {upstreamLeg.route_short}{' '}
+                            {formatTrainLabel(upstreamLeg.route_short, upstreamLeg.train_cat)}{' '}
                             {Math.round(upstreamLeg.live_upstream_delay_min) === 0
                               ? 'on time'
                               : `${Math.round(upstreamLeg.live_upstream_delay_min) > 0 ? '+' : ''}${Math.round(upstreamLeg.live_upstream_delay_min)}m`}{' '}
