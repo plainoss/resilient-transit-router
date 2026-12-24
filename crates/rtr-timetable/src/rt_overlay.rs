@@ -1712,6 +1712,7 @@ fn merge_trip_rt(
     }
 
     suppress_bogus_interior_dips(&mut merged_events, sched_stops);
+    suppress_non_causal_early_arrivals(&mut merged_events, sched_stops);
     let state = derive_trip_state(&merged_events, &track_overrides);
     let trip = TripRt {
         // Explicit stop_events are now populated; keep trip_delay_sec = None so
@@ -1732,17 +1733,78 @@ fn merge_trip_rt(
     (trip, any_prov.then_some(merged_provs))
 }
 
-/// Runs [`suppress_bogus_interior_dips`] on a single trip's `stop_events` and
-/// recomputes `state` when any stop is repaired (zero-allocation fast path
-/// when no repair is needed).
+/// Runs [`suppress_bogus_interior_dips`] and [`suppress_non_causal_early_arrivals`]
+/// on a single trip's `stop_events` and recomputes `state` (clearing stale
+/// `trip_delay_sec` so it cannot resurrect a repaired stop's delay) when any
+/// stop is repaired (zero-allocation fast path when no repair is needed).
 pub fn sanitize_trip_rt(tt: &Timetable, tidx: TripIdx, tr: &mut TripRt) -> u64 {
     if tr.stop_events.is_empty() || tr.state.is_unavailable() {
         return 0;
     }
     let sched_stops = tt.stop_times_of_trip(tidx);
-    let repaired = suppress_bogus_interior_dips(&mut tr.stop_events, sched_stops);
+    let repaired = suppress_bogus_interior_dips(&mut tr.stop_events, sched_stops).saturating_add(
+        suppress_non_causal_early_arrivals(&mut tr.stop_events, sched_stops),
+    );
     if repaired > 0 {
+        tr.trip_delay_sec = None;
         tr.state = derive_trip_state(&tr.stop_events, &tr.track_overrides);
+    }
+    repaired
+}
+
+/// Drops negative (`< 0s`) stop arrival delays that violate physical causality
+/// against the preceding observed stop's effective departure (e.g. `RE1 11sak`
+/// arriving Köln Hbf at `-9.28m`, 6 minutes before departing Köln Messe/Deutz).
+/// Zero-allocation single pass; resets at `Cancelled`/`Skipped` boundaries.
+pub fn suppress_non_causal_early_arrivals(
+    stop_events: &mut [StopEventRt],
+    sched_stops: &[StopTime],
+) -> u64 {
+    let n = stop_events.len();
+    if n < 2 || sched_stops.len() < n {
+        return 0;
+    }
+    let mut prev_dep_pair: Option<(i64, i64)> = None; // (sched_dep, eff_dep)
+    let mut repaired = 0u64;
+    for (ev, st) in stop_events.iter_mut().zip(sched_stops.iter()) {
+        if ev.is_unavailable() {
+            prev_dep_pair = None;
+            continue;
+        }
+        if let (Some((prev_sched_dep, prev_eff_dep)), Some(ad)) = (prev_dep_pair, ev.arr_delay_sec)
+            && ad < 0
+            && prev_sched_dep <= st.arr.get()
+            && st.arr.get().saturating_add(i64::from(ad)) < prev_eff_dep
+        {
+            let prev_state = ev.state;
+            let tc = ev.track_changed;
+            let unc = ev.uncertainty_sec;
+            let mut next_ev = StopEventRt::from_delays(None, ev.dep_delay_sec);
+            next_ev.track_changed = tc;
+            if next_ev.state == RealtimeState::NoData {
+                if matches!(
+                    prev_state,
+                    RealtimeState::Added | RealtimeState::Duplicated | RealtimeState::TrackChanged
+                ) {
+                    next_ev.state = prev_state;
+                    next_ev.uncertainty_sec = unc;
+                } else if tc {
+                    next_ev.state = RealtimeState::TrackChanged;
+                    next_ev.uncertainty_sec = unc;
+                }
+            } else {
+                next_ev.uncertainty_sec = unc;
+            }
+            *ev = next_ev;
+            repaired = repaired.saturating_add(1);
+        }
+        if ev.state != RealtimeState::NoData
+            && let Some(dep_d) = ev
+                .dep_delay_sec
+                .or_else(|| ev.arr_delay_sec.filter(|_| st.dep.get() <= st.arr.get()))
+        {
+            prev_dep_pair = Some((st.dep.get(), st.dep.get().saturating_add(i64::from(dep_d))));
+        }
     }
     repaired
 }
@@ -4127,5 +4189,201 @@ mod tests {
         assert!(ev0.track_changed);
         // Stop 1: explicit gtfs_rt provenance does NOT inherit openboards stickiness.
         assert_eq!(merged.dep_delay_sec(tidx, 1), Some(240));
+    }
+
+    #[test]
+    fn suppress_non_causal_early_arrivals_re1_11sak_repro() {
+        let base = 1_798_066_800i64;
+        let mk_st = |arr_m: i64, dep_m: i64, seq: u32| StopTime {
+            arr: SchedEpoch::from_utc(base + arr_m * 60),
+            dep: SchedEpoch::from_utc(base + dep_m * 60),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        // RE1 11sak: Köln Messe/Deutz 967/968 (ld=0), Köln Hbf 971/976 (la=-557s, ld=0).
+        let sched = vec![mk_st(967, 968, 16), mk_st(971, 976, 17)];
+        let mut evs = vec![
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt::from_delays(Some(-557), Some(0)),
+        ];
+        evs[1].track_changed = true;
+        let repaired = suppress_non_causal_early_arrivals(&mut evs, &sched);
+        assert_eq!(repaired, 1);
+        assert_eq!(evs[1].arr_delay_sec, None);
+        assert_eq!(evs[1].dep_delay_sec, Some(0));
+        assert!(evs[1].track_changed);
+
+        // Legitimate early arrival (dep 968-60s=967, arr 970-120s=968 >= 967) is preserved.
+        let sched_ok = vec![mk_st(967, 968, 1), mk_st(970, 972, 2)];
+        let mut evs_ok = vec![
+            StopEventRt::from_delays(Some(-60), Some(-60)),
+            StopEventRt::from_delays(Some(-120), Some(-60)),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_ok, &sched_ok),
+            0
+        );
+        assert_eq!(evs_ok[1].arr_delay_sec, Some(-120));
+
+        // Skipped boundary resets prev_eff_dep so later early arrival is preserved.
+        let sched_skip = vec![mk_st(967, 968, 1), mk_st(970, 971, 2), mk_st(972, 975, 3)];
+        let mut evs_skip = vec![
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt {
+                arr_delay_sec: None,
+                dep_delay_sec: None,
+                state: RealtimeState::Skipped,
+                track_changed: false,
+                uncertainty_sec: None,
+            },
+            StopEventRt::from_delays(Some(-300), Some(0)),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_skip, &sched_skip),
+            0
+        );
+        assert_eq!(evs_skip[2].arr_delay_sec, Some(-300));
+
+        // Cancelled boundary also resets prev_dep_pair.
+        let mut evs_canc = vec![
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt {
+                arr_delay_sec: None,
+                dep_delay_sec: None,
+                state: RealtimeState::Cancelled,
+                track_changed: false,
+                uncertainty_sec: None,
+            },
+            StopEventRt::from_delays(Some(-300), Some(0)),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_canc, &sched_skip),
+            0
+        );
+        assert_eq!(evs_canc[2].arr_delay_sec, Some(-300));
+
+        // dep_delay_sec == None clears uncertainty_sec on resulting NoData, preserves TrackChanged.
+        let mut evs_nodata = vec![
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt {
+                arr_delay_sec: Some(-557),
+                dep_delay_sec: None,
+                state: RealtimeState::Early(-557),
+                track_changed: false,
+                uncertainty_sec: Some(30),
+            },
+            StopEventRt {
+                arr_delay_sec: Some(-600),
+                dep_delay_sec: None,
+                state: RealtimeState::Early(-600),
+                track_changed: true,
+                uncertainty_sec: Some(30),
+            },
+        ];
+        let sched_3 = vec![mk_st(967, 968, 1), mk_st(971, 976, 2), mk_st(977, 980, 3)];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_nodata, &sched_3),
+            2
+        );
+        assert_eq!(evs_nodata[1].state, RealtimeState::NoData);
+        assert_eq!(evs_nodata[1].uncertainty_sec, None);
+        assert_eq!(evs_nodata[2].state, RealtimeState::TrackChanged);
+        assert_eq!(evs_nodata[2].uncertainty_sec, Some(30));
+
+        // Inverted static schedule (st.arr < prev_sched_dep) does not trigger suppression.
+        let sched_inv = vec![mk_st(967, 970, 1), mk_st(969, 971, 2)];
+        let mut evs_inv = vec![
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt::from_delays(Some(-1), Some(0)),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_inv, &sched_inv),
+            0
+        );
+
+        // sanitize_trip_rt clears stale trip_delay_sec when repairing a stop.
+        use crate::{LocationKind, RawLine, RawStop, RawTrip, TimetableBuilder, TransferPolicy};
+        use rtr_core::{ClusterEpoch, LevelTag, OpenLicense, RouteId, TzId};
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("gtfs").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "aa".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s0 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S0").unwrap(),
+                name: "Deutz".into(),
+                lat: 50.94,
+                lon: 6.97,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S1").unwrap(),
+                name: "Koeln".into(),
+                lat: 50.943,
+                lon: 6.958,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("RE1").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "RE1".into(),
+                long_name: "RE1".into(),
+                route_type: 100,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t11sak").unwrap(),
+            service_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            short_name: "RE1".into(),
+            headsign: "Koeln".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![(s0, mk_st(967, 968, 16)), (s1, mk_st(971, 976, 17))],
+        });
+        let tt = b.build().unwrap();
+        let tidx = TripIdx(0);
+        let mut tr = TripRt {
+            trip_delay_sec: Some(-557),
+            state: RealtimeState::Early(-557),
+            stop_events: vec![
+                StopEventRt::from_delays(Some(0), Some(0)),
+                StopEventRt::from_delays(Some(-557), None),
+            ],
+            ..TripRt::NO_DATA
+        };
+        assert_eq!(sanitize_trip_rt(&tt, tidx, &mut tr), 1);
+        assert_eq!(tr.trip_delay_sec, None);
+        assert_eq!(tr.stop_events[1].arr_delay_sec, None);
+        assert_eq!(tr.state, RealtimeState::Scheduled);
     }
 }
