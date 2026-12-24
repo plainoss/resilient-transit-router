@@ -142,16 +142,32 @@ export function PlannerPage() {
   const dlState = deadlineBannerState(routeData?.deadline_min ?? null, allItins);
   const dlImpossible = dlState.kind === 'impossible';
 
-  // DB-style Fastest Connections pruning (with Resilient Backup exemption)
+  // DB-style Fastest Connections pruning (with Resilient Backup exemption).
+  // Prefer server-computed order-independent `pruned_by` when it covers the loaded slice.
   const fastestOnly = search.fastest !== false;
-  const { kept: fastestPool, hiddenBy } = useMemo(
-    () =>
-      pruneSlowerConnections(allItins, {
-        bestTradeoffId: routeData?.best_tradeoff_id,
-        deadlineMin: routeData?.deadline_min,
-      }),
-    [allItins, routeData?.best_tradeoff_id, routeData?.deadline_min]
-  );
+  const { kept: fastestPool, hiddenBy } = useMemo(() => {
+    const serverPruned = routeData?.pruned_by;
+    if (
+      serverPruned &&
+      routeData &&
+      allItins.length === routeData.itineraries.length &&
+      Object.keys(serverPruned).length > 0
+    ) {
+      const byId = new Map(allItins.map((x) => [x.id, x]));
+      const hMap = new Map<string, { witness: (typeof allItins)[number]; reason: 'overtaken' | 'slower' }>();
+      for (const [id, entry] of Object.entries(serverPruned)) {
+        const w = byId.get(entry.witness_id);
+        if (w) hMap.set(id, { witness: w, reason: entry.reason });
+      }
+      if (hMap.size === Object.keys(serverPruned).length) {
+        return { kept: allItins.filter((x) => !hMap.has(x.id)), hiddenBy: hMap };
+      }
+    }
+    return pruneSlowerConnections(allItins, {
+      bestTradeoffId: routeData?.best_tradeoff_id,
+      deadlineMin: routeData?.deadline_min,
+    });
+  }, [allItins, routeData]);
 
   // Compute departure horizon from fastestPool first so toggling Fastest ON/OFF reveals hidden trains in-place
   const todayISO = berlinDate;

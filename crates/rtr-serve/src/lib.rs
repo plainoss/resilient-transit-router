@@ -25,6 +25,7 @@ pub mod error;
 pub mod events;
 pub mod forecast;
 pub mod manifest;
+pub mod planner_views;
 pub mod query;
 pub mod readiness;
 pub mod refresh;

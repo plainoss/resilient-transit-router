@@ -374,6 +374,24 @@ export interface ResilientItinerary {
   forecast_status?: ForecastStatus;
   /** Minutes until the first leg enters the live forecast horizon (`beyond_horizon` only). */
   forecast_opens_in_min?: number;
+  /** Server-computed cascade scenarios (present on newer servers). */
+  cascade_scenarios?: Array<{
+    id: string;
+    title: string;
+    sub: string;
+    prob_val: number;
+    prob: string;
+    arr_min: number;
+    exp_arr_min?: number;
+    total_dur_min: number;
+    delta: string;
+    is_rare: boolean;
+    branch_min?: number;
+    keep_prefix: number;
+    segs: Array<{ a: number; b: number; l: number; t: string; dim?: boolean }>;
+    waits: Array<{ a: number; b: number; txt: string; err?: boolean; dim?: boolean }>;
+    delay_ext?: { a: number; b: number; min_delay: number; missed_cuts: number[] };
+  }>;
 }
 
 export interface RouteApiResponse {
@@ -405,6 +423,8 @@ export interface RouteApiResponse {
   total_candidates?: number;
   forecast_warming?: boolean;
   generations?: Generations;
+  /** Server-computed order-independent Fastest Connections witness map (`itin_id -> witness`). */
+  pruned_by?: Record<string, { witness_id: string; reason: 'overtaken' | 'slower' }>;
   live: LiveOverlay;
 }
 

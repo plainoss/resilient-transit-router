@@ -1771,7 +1771,11 @@ fn longest_nondecreasing_pos_chain(hits: &[(usize, u32, i64)]) -> usize {
 
 /// One deterministic row in the offline `eva <-> ifopt <-> gtfs_parent`
 /// canonical station crosswalk table.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    any(feature = "http", feature = "openboards", feature = "eu-xml"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct CanonicalStationRow {
     pub eva: Option<String>,
     pub ifopt: Option<String>,

@@ -1766,6 +1766,9 @@ struct ItineraryApiView {
     /// Minutes until the first leg enters the forecast horizon (`beyond_horizon` only).
     #[serde(skip_serializing_if = "Option::is_none")]
     forecast_opens_in_min: Option<i64>,
+    /// Server-computed cascade scenarios for Connection Detail timelines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cascade_scenarios: Vec<crate::planner_views::CascadeScenarioView>,
 }
 
 #[derive(Serialize)]
@@ -1811,6 +1814,9 @@ struct RouteApiResponse<'a> {
     query_ms: u64,
     delay_bin_upper: &'static [f64],
     delay_bin_labels: &'static [&'static str],
+    /// Server-side order-independent Fastest Connections witness map (`itin_id -> witness`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pruned_by: BTreeMap<String, crate::planner_views::PrunedWitnessView>,
     live: LiveOverlayBody,
 }
 
@@ -4712,6 +4718,7 @@ fn build_itinerary_views_with_hub_fallbacks(
                     score,
                     forecast_status,
                     forecast_opens_in_min,
+                    cascade_scenarios: Vec::new(),
                 },
                 plan_sched_arr_min,
             )
@@ -4725,7 +4732,139 @@ fn build_itinerary_views_with_hub_fallbacks(
         deadline_min,
         f64::from(route.theta.max(0.0)),
     );
-    deduplicate_alias_itinerary_views(views)
+    let mut views = deduplicate_alias_itinerary_views(views);
+    for v in &mut views {
+        v.cascade_scenarios = build_cascade_scenarios_for_view(v);
+    }
+    views
+}
+
+fn build_cascade_scenarios_for_view(
+    v: &ItineraryApiView,
+) -> Vec<crate::planner_views::CascadeScenarioView> {
+    let eff_dep = v.effective_dep_min.unwrap_or(v.scheduled_dep_min as f64);
+    let eff_arr = v.effective_arr_min.unwrap_or(v.scheduled_arr_min as f64);
+    let eff_dur = v
+        .effective_duration_min
+        .unwrap_or((eff_arr - eff_dep).max(1.0));
+    let conv_fb = |fb: &FallbackOptionApiView| crate::planner_views::CascadeFallbackInput {
+        next_route_short: fb.next_route_short.clone(),
+        next_dep_min: fb.next_dep_min,
+        next_eff_dep_min: fb.next_eff_dep_min,
+        missed_route_short: fb.missed_route_short.clone(),
+        missed_dep_min: fb.missed_dep_min,
+        scheduled_final_arr_min: fb.scheduled_final_arr_min,
+        expected_final_arr_min: fb.expected_final_arr_min,
+        later_than_plan_min: fb.later_than_plan_min,
+        trigger_prob: fb.trigger_prob,
+        joint_prob: fb.joint_prob,
+        min_trigger_delay_min: fb.min_trigger_delay_min,
+        max_trigger_delay_min: fb.max_trigger_delay_min,
+        expected_trigger_arr_min: fb.expected_trigger_arr_min,
+        trigger_label: fb.trigger_label.clone(),
+        is_delayed_earlier_catch: fb.is_delayed_earlier_catch,
+        fallback_legs: fb
+            .fallback_legs
+            .iter()
+            .map(|fl| crate::planner_views::CascadeFallbackLegInput {
+                dep_min: fl.dep_min,
+                arr_min: fl.arr_min,
+                route_short: fl.route_short.clone(),
+                live_dep_delay_min: fl.live_dep_delay_min,
+                live_arr_delay_min: fl.live_arr_delay_min,
+            })
+            .collect(),
+    };
+    let input = crate::planner_views::CascadeItineraryInput {
+        transfers: v.transfers,
+        scheduled_arr_min: v.scheduled_arr_min,
+        eff_dep_min: eff_dep,
+        eff_arr_min: eff_arr,
+        eff_dur_min: eff_dur,
+        expected_arr_min: v.metrics.expected_arr_min,
+        has_delayed_earlier_catch: v.has_delayed_earlier_catch,
+        has_forecast: v.metrics.has_forecast,
+        forecast_status: v.forecast_status.to_string(),
+        prob_no_missed_transfer: v.metrics.prob_no_missed_transfer,
+        legs: v
+            .legs
+            .iter()
+            .map(|lg| crate::planner_views::CascadeLegInput {
+                route_short: lg.route_short.clone(),
+                eff_dep_min: lg.dep_min as f64 + lg.live_dep_delay_min.unwrap_or(0.0),
+                eff_arr_min: lg.arr_min as f64 + lg.live_arr_delay_min.unwrap_or(0.0),
+                live_canceled: lg.live_canceled,
+                has_db_arr_delay: lg.live_arr_delay_min.is_some(),
+                p_cancel: lg.p_cancel,
+            })
+            .collect(),
+        transfer_nodes: v
+            .transfer_nodes
+            .iter()
+            .map(|tn| crate::planner_views::CascadeTransferInput {
+                station_name: tn.station_name.clone(),
+                scheduled_buffer_min: tn.scheduled_buffer_min,
+                effective_buffer_min: tn.effective_buffer_min,
+                min_transfer_min: tn.min_transfer_min,
+                catch_prob: tn.catch_prob,
+                fallbacks: tn.fallbacks.iter().map(conv_fb).collect(),
+            })
+            .collect(),
+        origin_cancel_fallbacks: v.origin_cancel_fallbacks.iter().map(conv_fb).collect(),
+    };
+    crate::planner_views::build_cascade_scenarios(&input)
+}
+
+fn compute_pruned_by(
+    views: &[ItineraryApiView],
+    best_tradeoff_id: Option<&str>,
+    deadline_min: Option<f64>,
+) -> BTreeMap<String, crate::planner_views::PrunedWitnessView> {
+    let inputs: Vec<crate::planner_views::PruneCandidateInput> = views
+        .iter()
+        .map(|v| {
+            let eff_arr = v.effective_arr_min.unwrap_or(v.scheduled_arr_min as f64);
+            let eff_dep = v.effective_dep_min.unwrap_or(v.scheduled_dep_min as f64);
+            crate::planner_views::PruneCandidateInput {
+                id: v.id.clone(),
+                dep_min: v.dep_min,
+                scheduled_arr_min: v.scheduled_arr_min,
+                eff_arr_min: eff_arr,
+                eff_dur_min: v
+                    .effective_duration_min
+                    .unwrap_or((eff_arr - eff_dep).max(1.0)),
+                transfers: v.transfers,
+                is_canceled: v.is_canceled,
+                has_delayed_earlier_catch: v.has_delayed_earlier_catch,
+                prob_no_missed_transfer: v.metrics.prob_no_missed_transfer,
+                prob_arrive_by_deadline: v.metrics.prob_arrive_by_deadline,
+                expected_arr_min: v.metrics.expected_arr_min,
+                cvar90_arr_min: v.metrics.cvar90_arr_min,
+                expected_duration_min: v.metrics.expected_duration_min,
+                legs: v
+                    .legs
+                    .iter()
+                    .map(|l| crate::planner_views::PruneLegInput {
+                        live_canceled: l.live_canceled,
+                        p_cancel: l.p_cancel,
+                        live_delay_min: l.live_delay_min,
+                        expected_arr_delay_min: l.expected_arr_delay_min,
+                    })
+                    .collect(),
+                transfer_nodes: v
+                    .transfer_nodes
+                    .iter()
+                    .map(|tn| crate::planner_views::PruneTransferInput {
+                        effective_buffer_min: tn.effective_buffer_min,
+                        scheduled_buffer_min: tn.scheduled_buffer_min,
+                        floor_walk_min: tn.floor_walk_min,
+                        min_transfer_min: tn.min_transfer_min,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    crate::planner_views::prune_slower_connections(&inputs, best_tradeoff_id, deadline_min)
 }
 
 /// Returns `true` only when a leg carries a genuinely active live RT observation
@@ -5763,6 +5902,11 @@ async fn execute_route(
         .map(|(k, &sec)| (k.clone(), f64::from(sec) / 60.0))
         .collect();
     let query_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let pruned_by = compute_pruned_by(
+        &itineraries,
+        best_tradeoff_id.as_deref(),
+        req.deadline_min.map(f64::from),
+    );
     let body = RouteApiResponse {
         origin: &route.origin,
         destination: &route.destination,
@@ -5801,6 +5945,7 @@ async fn execute_route(
         query_ms,
         delay_bin_upper: &rtr_routing::DELAY_BIN_UPPER_MIN,
         delay_bin_labels: &DELAY_BIN_LABELS,
+        pruned_by,
         live,
     };
     let header_value = HeaderValue::from_str(&manifest.stamp_sha256)
@@ -7073,6 +7218,7 @@ mod tests {
             score: Some(exp),
             forecast_status: "full",
             forecast_opens_in_min: None,
+            cascade_scenarios: Vec::new(),
         };
         let mut views = vec![
             mk_view("fast_risky", 100.0, 140.0, 0.80),
@@ -7282,6 +7428,7 @@ mod tests {
             score: Some(exp_arr - dep_min as f64 + 2.0),
             forecast_status: "full",
             forecast_opens_in_min: None,
+            cascade_scenarios: Vec::new(),
         };
 
         // Repro #421:
@@ -7859,6 +8006,7 @@ mod tests {
                 score: (!is_canceled).then_some(dur),
                 forecast_status: "full",
                 forecast_opens_in_min: None,
+            cascade_scenarios: Vec::new(),
             }
         };
 
@@ -10247,6 +10395,7 @@ mod tests {
             score: None,
             forecast_status: "not_covered",
             forecast_opens_in_min: None,
+            cascade_scenarios: Vec::new(),
         };
 
         // 41 viable itineraries arriving later than the canceled 10:11 -> 12:22 connection.

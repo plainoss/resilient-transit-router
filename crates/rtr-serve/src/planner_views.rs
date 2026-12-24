@@ -1,0 +1,868 @@
+//! Server-side Planner pruning (`pruned_by`) and Connection Detail cascade
+//! scenario builder (`cascade_scenarios`), keeping Planner pagination strictly
+//! order-independent and backed by golden snapshot tests.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Reason an itinerary is hidden under DB-style "Fastest connections" pruning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneReason {
+    Overtaken,
+    Slower,
+}
+
+/// Witness entry naming the faster/dominating itinerary that hides a row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunedWitnessView {
+    pub witness_id: String,
+    pub reason: PruneReason,
+}
+
+/// Compact transfer-buffer view used by [`prune_slower_connections`].
+#[derive(Debug, Clone)]
+pub struct PruneTransferInput {
+    pub effective_buffer_min: Option<i64>,
+    pub scheduled_buffer_min: i64,
+    pub floor_walk_min: Option<i64>,
+    pub min_transfer_min: i64,
+}
+
+/// Compact leg view used by [`prune_slower_connections`].
+#[derive(Debug, Clone)]
+pub struct PruneLegInput {
+    pub live_canceled: bool,
+    pub p_cancel: Option<f64>,
+    pub live_delay_min: Option<f64>,
+    pub expected_arr_delay_min: Option<f64>,
+}
+
+/// Order-independent input record for [`prune_slower_connections`].
+#[derive(Debug, Clone)]
+pub struct PruneCandidateInput {
+    pub id: String,
+    pub dep_min: i64,
+    pub scheduled_arr_min: i64,
+    pub eff_arr_min: f64,
+    pub eff_dur_min: f64,
+    pub transfers: u8,
+    pub is_canceled: bool,
+    pub has_delayed_earlier_catch: bool,
+    pub prob_no_missed_transfer: Option<f64>,
+    pub prob_arrive_by_deadline: Option<f64>,
+    pub expected_arr_min: Option<f64>,
+    pub cvar90_arr_min: Option<f64>,
+    pub expected_duration_min: Option<f64>,
+    pub legs: Vec<PruneLegInput>,
+    pub transfer_nodes: Vec<PruneTransferInput>,
+}
+
+/// Server-side port of `pruneSlowerConnections`.
+///
+/// Always sorts active rows in strict reverse chronological order before
+/// evaluating witnesses, guaranteeing 100% order-independent pagination.
+pub fn prune_slower_connections(
+    items: &[PruneCandidateInput],
+    best_tradeoff_id: Option<&str>,
+    deadline_min: Option<f64>,
+) -> BTreeMap<String, PrunedWitnessView> {
+    let mut hidden_by: BTreeMap<String, PrunedWitnessView> = BTreeMap::new();
+    let active: Vec<&PruneCandidateInput> = items.iter().filter(|x| !x.is_canceled).collect();
+    if active.is_empty() {
+        return hidden_by;
+    }
+
+    let dl_active = deadline_min.is_some()
+        && active
+            .iter()
+            .any(|x| x.prob_arrive_by_deadline.unwrap_or(0.0) >= 0.05);
+
+    let ok_prob = |x: &PruneCandidateInput| -> f64 {
+        if x.transfers == 0 {
+            1.0
+        } else {
+            x.prob_no_missed_transfer.unwrap_or(0.0)
+        }
+    };
+    let exp_arr_of = |x: &PruneCandidateInput| -> f64 { x.expected_arr_min.unwrap_or(x.eff_arr_min) };
+    let cvar_arr_of = |x: &PruneCandidateInput| -> f64 { x.cvar90_arr_min.unwrap_or(exp_arr_of(x)) };
+    let exp_dur_of =
+        |x: &PruneCandidateInput| -> f64 { x.expected_duration_min.unwrap_or(x.eff_dur_min) };
+
+    let mut desc = active;
+    desc.sort_by(|a, b| {
+        b.dep_min
+            .cmp(&a.dep_min)
+            .then_with(|| exp_arr_of(a).total_cmp(&exp_arr_of(b)))
+            .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
+            .then_with(|| cvar_arr_of(a).total_cmp(&cvar_arr_of(b)))
+            .then_with(|| a.transfers.cmp(&b.transfers))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut kept_desc: Vec<&PruneCandidateInput> = Vec::with_capacity(desc.len());
+
+    for a in desc {
+        let p_ok_a = ok_prob(a);
+        let p_dl_a = a.prob_arrive_by_deadline.unwrap_or(0.0);
+        let a_catchable = p_ok_a >= 0.05
+            || (!a.transfer_nodes.is_empty()
+                && !a
+                    .legs
+                    .iter()
+                    .any(|l| l.live_canceled || l.p_cancel.unwrap_or(0.0) >= 0.95)
+                && a.transfer_nodes.iter().enumerate().all(|(idx, tn)| {
+                    let leg = a.legs.get(idx);
+                    let eff_buf = tn.effective_buffer_min.unwrap_or(tn.scheduled_buffer_min) as f64;
+                    let floor_walk = tn.floor_walk_min.unwrap_or(tn.min_transfer_min) as f64;
+                    let live_d = leg.and_then(|l| l.live_delay_min).unwrap_or(0.0).max(0.0);
+                    let extra_shift = (leg
+                        .and_then(|l| l.expected_arr_delay_min)
+                        .unwrap_or(0.0)
+                        - live_d)
+                        .max(0.0);
+                    eff_buf >= floor_walk && eff_buf - extra_shift >= -3.0
+                }));
+
+        let mut pruned: Option<PrunedWitnessView> = None;
+        for b in &kept_desc {
+            let dep_diff = (b.dep_min - a.dep_min) as f64;
+            if dep_diff < 0.0 {
+                continue;
+            }
+            let arr_sched_diff = b.eff_arr_min - a.eff_arr_min;
+            let arr_exp_diff = exp_arr_of(b) - exp_arr_of(a);
+            let arr_cvar_diff = cvar_arr_of(b) - cvar_arr_of(a);
+            let p_ok_b = ok_prob(b);
+            let ok_gain = p_ok_a - p_ok_b;
+            let dur_sched_extra = a.eff_dur_min - b.eff_dur_min;
+
+            // Guard 0: Arrive-by deadline protection
+            if dl_active
+                && p_dl_a >= 0.1
+                && p_dl_a - b.prob_arrive_by_deadline.unwrap_or(0.0) >= 0.05
+            {
+                continue;
+            }
+
+            // Check 1: Strict / Stochastic overtake (no backup exemption)
+            let b_is_late_catch_over_normal =
+                b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch;
+            let same_min_dup = dep_diff == 0.0
+                && !b_is_late_catch_over_normal
+                && arr_sched_diff <= 2.0
+                && arr_exp_diff <= 2.0
+                && arr_cvar_diff <= 5.0
+                && ok_gain < 0.1;
+            let block_stoch_overtake =
+                (arr_sched_diff >= 15.0 && a_catchable) || b_is_late_catch_over_normal;
+            let stoch_overtake = !block_stoch_overtake
+                && dep_diff > 0.0
+                && arr_exp_diff <= 2.0
+                && arr_cvar_diff <= 5.0
+                && ok_gain <= 0.03;
+            if same_min_dup || stoch_overtake {
+                pruned = Some(PrunedWitnessView {
+                    witness_id: b.id.clone(),
+                    reason: PruneReason::Overtaken,
+                });
+                break;
+            }
+
+            // Protect global best trade-off from heuristic cutoffs.
+            if best_tradeoff_id == Some(a.id.as_str()) {
+                continue;
+            }
+
+            let max_backup_lead = (0.25 * exp_dur_of(b)).max(30.0).min(45.0);
+            let is_direct_advantage = a.transfers == 0 && b.transfers >= 1 && dep_diff <= 20.0;
+            let is_resilient_backup = dep_diff <= max_backup_lead
+                && (ok_gain >= 0.15
+                    || arr_cvar_diff >= 15.0
+                    || arr_exp_diff >= 10.0
+                    || is_direct_advantage
+                    || b_is_late_catch_over_normal
+                    || (ok_gain >= 0.05 && arr_exp_diff >= 3.0)
+                    || (b.has_delayed_earlier_catch && (ok_gain >= 0.05 || arr_exp_diff >= 5.0)));
+
+            // Check 2: Scheduled arrival-wave overtake
+            let near_arr_tol = if dep_diff >= 15.0 { 5.0 } else { 0.0 };
+            if dep_diff > 0.0 && arr_sched_diff <= near_arr_tol && !is_resilient_backup {
+                pruned = Some(PrunedWitnessView {
+                    witness_id: b.id.clone(),
+                    reason: PruneReason::Overtaken,
+                });
+                break;
+            }
+
+            // Check 3: Excessively slow non-overtaken detour
+            let min_slow_extra = (0.2 * b.eff_dur_min).min(45.0).max(25.0);
+            let max_small_arr_gain = (0.35 * dep_diff).min(30.0);
+            if dep_diff > 0.0
+                && arr_sched_diff > near_arr_tol
+                && dur_sched_extra >= min_slow_extra
+                && arr_sched_diff <= max_small_arr_gain
+                && arr_exp_diff <= max_small_arr_gain
+                && !is_resilient_backup
+            {
+                pruned = Some(PrunedWitnessView {
+                    witness_id: b.id.clone(),
+                    reason: PruneReason::Slower,
+                });
+                break;
+            }
+        }
+
+        if let Some(w) = pruned {
+            hidden_by.insert(a.id.clone(), w);
+        } else {
+            kept_desc.push(a);
+        }
+    }
+
+    hidden_by
+}
+
+/// One segment in a server-computed cascade scenario timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CascadeSegView {
+    pub a: f64,
+    pub b: f64,
+    pub l: usize,
+    pub t: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dim: bool,
+}
+
+/// One wait/transfer connector in a server-computed cascade scenario timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CascadeWaitView {
+    pub a: f64,
+    pub b: f64,
+    pub txt: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub err: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dim: bool,
+}
+
+/// Delay extension bar metadata for transfer-miss scenarios.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CascadeDelayExtView {
+    pub a: f64,
+    pub b: f64,
+    pub min_delay: i64,
+    pub missed_cuts: Vec<f64>,
+}
+
+/// Server-computed cascade scenario mirroring the Connection Detail view model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CascadeScenarioView {
+    pub id: String,
+    pub title: String,
+    pub sub: String,
+    pub prob_val: f64,
+    pub prob: String,
+    pub arr_min: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp_arr_min: Option<i64>,
+    pub total_dur_min: i64,
+    pub delta: String,
+    pub is_rare: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_min: Option<f64>,
+    pub keep_prefix: usize,
+    pub segs: Vec<CascadeSegView>,
+    pub waits: Vec<CascadeWaitView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ext: Option<CascadeDelayExtView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CascadeFallbackLegInput {
+    pub dep_min: i64,
+    pub arr_min: i64,
+    pub route_short: String,
+    pub live_dep_delay_min: Option<f64>,
+    pub live_arr_delay_min: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CascadeFallbackInput {
+    pub next_route_short: String,
+    pub next_dep_min: i64,
+    pub next_eff_dep_min: f64,
+    pub missed_route_short: String,
+    pub missed_dep_min: i64,
+    pub scheduled_final_arr_min: i64,
+    pub expected_final_arr_min: f64,
+    pub later_than_plan_min: i64,
+    pub trigger_prob: f64,
+    pub joint_prob: f64,
+    pub min_trigger_delay_min: i64,
+    pub max_trigger_delay_min: i64,
+    pub expected_trigger_arr_min: f64,
+    pub trigger_label: String,
+    pub is_delayed_earlier_catch: bool,
+    pub fallback_legs: Vec<CascadeFallbackLegInput>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CascadeTransferInput {
+    pub station_name: String,
+    pub scheduled_buffer_min: i64,
+    pub effective_buffer_min: Option<i64>,
+    pub min_transfer_min: i64,
+    pub catch_prob: Option<f64>,
+    pub fallbacks: Vec<CascadeFallbackInput>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CascadeLegInput {
+    pub route_short: String,
+    pub eff_dep_min: f64,
+    pub eff_arr_min: f64,
+    pub live_canceled: bool,
+    pub has_db_arr_delay: bool,
+    pub p_cancel: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CascadeItineraryInput {
+    pub transfers: u8,
+    pub scheduled_arr_min: i64,
+    pub eff_dep_min: f64,
+    pub eff_arr_min: f64,
+    pub eff_dur_min: f64,
+    pub expected_arr_min: Option<f64>,
+    pub has_delayed_earlier_catch: bool,
+    pub has_forecast: bool,
+    pub forecast_status: String,
+    pub prob_no_missed_transfer: Option<f64>,
+    pub legs: Vec<CascadeLegInput>,
+    pub transfer_nodes: Vec<CascadeTransferInput>,
+    pub origin_cancel_fallbacks: Vec<CascadeFallbackInput>,
+}
+
+fn fmt_pct(x: f64) -> String {
+    format!("{}%", (x.clamp(0.0, 1.0) * 100.0).round() as i64)
+}
+
+fn fmt_scenario_prob(jp: f64, known: bool) -> String {
+    if !known {
+        "—".to_string()
+    } else if jp > 0.0 && jp < 0.005 {
+        "<1%".to_string()
+    } else {
+        fmt_pct(jp)
+    }
+}
+
+fn fmt_hhmm(mins: i64) -> String {
+    let day_mod = mins.rem_euclid(1440);
+    format!("{:02}:{:02}", day_mod / 60, day_mod % 60)
+}
+
+fn fmt_later(slip: i64) -> String {
+    if slip == 0 {
+        "Same time".to_string()
+    } else if slip > 0 {
+        format!("+{slip}m later")
+    } else {
+        format!("{slip}m earlier")
+    }
+}
+
+/// Server-side port of `buildCascadeScenarios`.
+pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenarioView> {
+    let plan_sched_arr = if it.has_delayed_earlier_catch {
+        it.eff_arr_min.round() as i64
+    } else {
+        it.scheduled_arr_min
+    };
+    let is_single_direct_no_db = it.transfers == 0
+        && it.legs.len() == 1
+        && !it.legs[0].live_canceled
+        && !it.legs[0].has_db_arr_delay;
+    let plan_exp_arr = if is_single_direct_no_db && let Some(ea) = it.expected_arr_min {
+        ea.round() as i64
+    } else {
+        it.expected_arr_min.unwrap_or(it.eff_arr_min).round() as i64
+    };
+    let has_itin_fc = it.has_forecast || it.prob_no_missed_transfer.is_some();
+    let has_cancel_fc = it.has_forecast
+        || (it.legs.first().and_then(|l| l.p_cancel).is_some()
+            && it.forecast_status != "beyond_horizon"
+            && it.forecast_status != "completed");
+    let prob_no_miss = if !has_itin_fc {
+        None
+    } else if it.transfers == 0 {
+        Some(it.prob_no_missed_transfer.unwrap_or(1.0))
+    } else {
+        it.prob_no_missed_transfer
+    };
+
+    let mut scens = Vec::new();
+    scens.push(CascadeScenarioView {
+        id: "A".to_string(),
+        title: "Plan A".to_string(),
+        sub: if it.has_delayed_earlier_catch {
+            "Live catch".to_string()
+        } else {
+            "On schedule".to_string()
+        },
+        prob_val: prob_no_miss.unwrap_or(0.0),
+        prob: prob_no_miss.map_or_else(|| "—".to_string(), fmt_pct),
+        arr_min: plan_sched_arr,
+        exp_arr_min: ((plan_exp_arr - plan_sched_arr).abs() >= 2).then_some(plan_exp_arr),
+        total_dur_min: it.eff_dur_min.round().max(1.0) as i64,
+        delta: if it.has_delayed_earlier_catch {
+            "Live plan".to_string()
+        } else {
+            "On plan".to_string()
+        },
+        is_rare: false,
+        branch_min: None,
+        keep_prefix: it.legs.len(),
+        segs: it
+            .legs
+            .iter()
+            .enumerate()
+            .map(|(i, lg)| CascadeSegView {
+                a: lg.eff_dep_min,
+                b: lg.eff_arr_min,
+                l: i,
+                t: lg.route_short.clone(),
+                dim: false,
+            })
+            .collect(),
+        waits: it
+            .transfer_nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tn)| {
+                let prev = it.legs.get(i)?;
+                let next = it.legs.get(i + 1)?;
+                let buf = tn.effective_buffer_min.unwrap_or(tn.scheduled_buffer_min);
+                Some(CascadeWaitView {
+                    a: prev.eff_arr_min,
+                    b: next.eff_dep_min,
+                    txt: format!("{buf}m"),
+                    err: tn.catch_prob.is_some_and(|p| p < 0.5),
+                    dim: false,
+                })
+            })
+            .collect(),
+        delay_ext: None,
+    });
+
+    if let Some(ocf) = it.origin_cancel_fallbacks.first()
+        && !ocf.fallback_legs.is_empty()
+    {
+        let jp = ocf.joint_prob;
+        let f_segs: Vec<CascadeSegView> = ocf
+            .fallback_legs
+            .iter()
+            .enumerate()
+            .map(|(k, fl)| CascadeSegView {
+                a: fl.dep_min as f64,
+                b: fl.arr_min as f64,
+                l: k.min(3),
+                t: fl.route_short.clone(),
+                dim: false,
+            })
+            .collect();
+        let sched_arr_m = ocf.scheduled_final_arr_min;
+        let exp_arr_m = ocf.expected_final_arr_min.round() as i64;
+        let mut f_waits = vec![CascadeWaitView {
+            a: it.eff_dep_min,
+            b: f_segs[0].a,
+            txt: format!("{}m wait", (f_segs[0].a - it.eff_dep_min).round().max(0.0) as i64),
+            err: true,
+            dim: false,
+        }];
+        for w in f_segs.windows(2) {
+            f_waits.push(CascadeWaitView {
+                a: w[0].b,
+                b: w[1].a,
+                txt: format!("{}m", (w[1].a - w[0].b).round().max(0.0) as i64),
+                err: false,
+                dim: false,
+            });
+        }
+        scens.push(CascadeScenarioView {
+            id: "C0".to_string(),
+            title: format!("{} {}", ocf.next_route_short, fmt_hhmm(ocf.next_dep_min)),
+            sub: "If cancelled".to_string(),
+            prob_val: jp,
+            prob: fmt_scenario_prob(jp, has_cancel_fc),
+            arr_min: sched_arr_m,
+            exp_arr_min: ((exp_arr_m - sched_arr_m).abs() >= 2).then_some(exp_arr_m),
+            total_dur_min: (sched_arr_m as f64 - it.eff_dep_min).round().max(1.0) as i64,
+            delta: fmt_later(ocf.later_than_plan_min),
+            is_rare: has_cancel_fc && jp < 0.05,
+            branch_min: Some(it.eff_dep_min),
+            keep_prefix: 0,
+            segs: f_segs,
+            waits: f_waits,
+            delay_ext: None,
+        });
+    }
+
+    for (ti, tn) in it.transfer_nodes.iter().enumerate() {
+        let Some(inc_leg) = it.legs.get(ti) else {
+            continue;
+        };
+        let missed_leg = it.legs.get(ti + 1);
+        let mut sorted_fbs: Vec<(usize, &CascadeFallbackInput)> =
+            tn.fallbacks.iter().enumerate().collect();
+        sorted_fbs.sort_by(|a, b| a.1.next_eff_dep_min.total_cmp(&b.1.next_eff_dep_min));
+        let miss_train_dep = sorted_fbs
+            .first()
+            .map(|(_, fb)| fb.missed_dep_min as f64)
+            .or_else(|| missed_leg.map(|l| l.eff_dep_min))
+            .unwrap_or(0.0);
+
+        for (fi, &(orig_fi, fb)) in sorted_fbs.iter().enumerate() {
+            if fb.fallback_legs.is_empty() {
+                continue;
+            }
+            let jp = fb.joint_prob;
+            let fb_eff_dep = fb.next_eff_dep_min;
+            let prev_arr = inc_leg.eff_arr_min;
+            let max_catch_tn = (tn.scheduled_buffer_min - tn.min_transfer_min).max(0);
+            let is_cancel_fb =
+                fb.is_delayed_earlier_catch && fb.max_trigger_delay_min <= max_catch_tn;
+            let min_d = fb.min_trigger_delay_min;
+            let mut segs: Vec<CascadeSegView> = it
+                .legs
+                .iter()
+                .take(ti + 1)
+                .enumerate()
+                .map(|(k, lg)| CascadeSegView {
+                    a: lg.eff_dep_min,
+                    b: lg.eff_arr_min,
+                    l: k,
+                    t: lg.route_short.clone(),
+                    dim: true,
+                })
+                .collect();
+            let mut prev_tail_b = prev_arr;
+            let mut tail_segs = Vec::with_capacity(fb.fallback_legs.len());
+            for (k, fl) in fb.fallback_legs.iter().enumerate() {
+                let is_live_later =
+                    k > 0 && fl.live_dep_delay_min.unwrap_or(0.0) > 0.0 && (fl.dep_min as f64) < prev_tail_b;
+                let shift_live = (k == 0 && fb.is_delayed_earlier_catch) || is_live_later;
+                let shift_dep = if shift_live {
+                    fl.live_dep_delay_min.unwrap_or(0.0).max(0.0)
+                } else {
+                    0.0
+                };
+                let shift_arr = if shift_live {
+                    fl.live_arr_delay_min
+                        .or(fl.live_dep_delay_min)
+                        .unwrap_or(0.0)
+                        .max(0.0)
+                } else {
+                    0.0
+                };
+                let seg_a = if k == 0 && fb.is_delayed_earlier_catch {
+                    fb_eff_dep
+                } else {
+                    fl.dep_min as f64 + shift_dep
+                };
+                let seg_b = fl.arr_min as f64 + shift_arr;
+                prev_tail_b = seg_b;
+                tail_segs.push(CascadeSegView {
+                    a: seg_a,
+                    b: seg_b,
+                    l: (ti + 1 + k).min(3),
+                    t: fl.route_short.clone(),
+                    dim: false,
+                });
+            }
+
+            let mut waits = Vec::new();
+            for k in 0..ti {
+                let buf_k = it.transfer_nodes[k]
+                    .effective_buffer_min
+                    .unwrap_or(it.transfer_nodes[k].scheduled_buffer_min);
+                waits.push(CascadeWaitView {
+                    a: it.legs[k].eff_arr_min,
+                    b: it.legs[k + 1].eff_dep_min,
+                    txt: format!("{buf_k}m"),
+                    err: false,
+                    dim: true,
+                });
+            }
+            let trig_arr = if is_cancel_fb {
+                prev_arr
+            } else {
+                (prev_arr + min_d as f64).max(fb.expected_trigger_arr_min)
+            };
+            let min_tr = if tn.min_transfer_min > 0 {
+                tn.min_transfer_min as f64
+            } else {
+                6.0
+            };
+            let wait_from_trig = (tail_segs[0].a - trig_arr).round().max(0.0) as i64;
+            waits.push(CascadeWaitView {
+                a: trig_arr,
+                b: tail_segs[0].a,
+                txt: if wait_from_trig >= 8 {
+                    format!("{wait_from_trig}m wait")
+                } else {
+                    String::new()
+                },
+                err: false,
+                dim: false,
+            });
+            let mut missed_cuts = vec![prev_arr.max(miss_train_dep - min_tr + 1.0)];
+            for &(_, pk) in sorted_fbs.iter().take(fi) {
+                missed_cuts.push(prev_arr.max(pk.next_eff_dep_min - min_tr + 1.0));
+            }
+            for w in tail_segs.windows(2) {
+                let wm = (w[1].a - w[0].b).round().max(0.0) as i64;
+                waits.push(CascadeWaitView {
+                    a: w[0].b,
+                    b: w[1].a,
+                    txt: if wm >= 25 {
+                        format!("{wm}m wait")
+                    } else {
+                        format!("{wm}m")
+                    },
+                    err: false,
+                    dim: false,
+                });
+            }
+            let sched_arr_m = fb.scheduled_final_arr_min;
+            let exp_arr_m = fb.expected_final_arr_min.round() as i64;
+            let headway = (fb_eff_dep - miss_train_dep).round().max(0.0) as i64;
+            let sub = if is_cancel_fb {
+                "If plan canceled".to_string()
+            } else if min_d >= 10 {
+                format!("If ≥+{min_d}m late")
+            } else {
+                format!("departs {headway}m after {}", fb.missed_route_short)
+            };
+            segs.extend(tail_segs);
+            scens.push(CascadeScenarioView {
+                id: format!("T{ti}F{orig_fi}"),
+                title: format!(
+                    "{} {}",
+                    fb.next_route_short,
+                    fmt_hhmm(if fb.is_delayed_earlier_catch {
+                        fb.next_eff_dep_min.round() as i64
+                    } else {
+                        fb.next_dep_min
+                    })
+                ),
+                sub,
+                prob_val: jp,
+                prob: fmt_scenario_prob(jp, has_itin_fc && (tn.catch_prob.is_some() || jp > 0.0)),
+                arr_min: sched_arr_m,
+                exp_arr_min: ((exp_arr_m - sched_arr_m).abs() >= 2).then_some(exp_arr_m),
+                total_dur_min: (sched_arr_m as f64 - it.eff_dep_min).round().max(1.0) as i64,
+                delta: fmt_later(fb.later_than_plan_min),
+                is_rare: has_itin_fc && jp < 0.05,
+                branch_min: Some(prev_arr),
+                keep_prefix: ti + 1,
+                segs,
+                waits,
+                delay_ext: (!is_cancel_fb).then_some(CascadeDelayExtView {
+                    a: prev_arr,
+                    b: trig_arr,
+                    min_delay: min_d,
+                    missed_cuts,
+                }),
+            });
+        }
+    }
+
+    scens
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn mk_prune_item(
+        id: &str,
+        dep: i64,
+        arr: i64,
+        late_catch: bool,
+        ok: f64,
+    ) -> PruneCandidateInput {
+        PruneCandidateInput {
+            id: id.into(),
+            dep_min: dep,
+            scheduled_arr_min: arr,
+            eff_arr_min: arr as f64,
+            eff_dur_min: (arr - dep) as f64,
+            transfers: 1,
+            is_canceled: false,
+            has_delayed_earlier_catch: late_catch,
+            prob_no_missed_transfer: Some(ok),
+            prob_arrive_by_deadline: None,
+            expected_arr_min: Some(arr as f64),
+            cvar90_arr_min: Some(arr as f64 + 10.0),
+            expected_duration_min: Some((arr - dep) as f64),
+            legs: vec![],
+            transfer_nodes: vec![],
+        }
+    }
+
+    #[test]
+    fn prune_slower_connections_is_order_independent_and_preserves_normal_over_late_catch() {
+        let normal = mk_prune_item("normal", 600, 720, false, 0.90);
+        let late_catch = mk_prune_item("late_catch", 600, 720, true, 0.90);
+        let slower_early = mk_prune_item("slower_early", 570, 722, false, 0.85);
+        let dup_normal = mk_prune_item("dup_normal", 600, 721, false, 0.90);
+
+        let a = prune_slower_connections(&[normal.clone(), late_catch.clone(), slower_early.clone()], None, None);
+        let b = prune_slower_connections(&[slower_early, late_catch, normal.clone()], None, None);
+        assert_eq!(a, b, "pruning must be strictly order-independent");
+        assert!(!a.contains_key("normal"), "normal sibling must not be hidden by late_catch");
+        assert!(!a.contains_key("late_catch"), "late_catch sibling must stay visible");
+        assert_eq!(
+            a.get("slower_early").map(|w| w.reason),
+            Some(PruneReason::Overtaken)
+        );
+
+        let dup_res = prune_slower_connections(&[normal, dup_normal], None, None);
+        assert_eq!(dup_res.get("dup_normal").map(|w| w.witness_id.as_str()), Some("normal"));
+    }
+
+    #[test]
+    fn build_cascade_scenarios_golden_snapshot_covers_direct_beyond_horizon_and_transfers() {
+        let direct_beyond = CascadeItineraryInput {
+            transfers: 0,
+            scheduled_arr_min: 720,
+            eff_dep_min: 600.0,
+            eff_arr_min: 720.0,
+            eff_dur_min: 120.0,
+            expected_arr_min: None,
+            has_delayed_earlier_catch: false,
+            has_forecast: false,
+            forecast_status: "beyond_horizon".into(),
+            prob_no_missed_transfer: None,
+            legs: vec![CascadeLegInput {
+                route_short: "ICE 593".into(),
+                eff_dep_min: 600.0,
+                eff_arr_min: 720.0,
+                live_canceled: false,
+                has_db_arr_delay: false,
+                p_cancel: None,
+            }],
+            transfer_nodes: vec![],
+            origin_cancel_fallbacks: vec![CascadeFallbackInput {
+                next_route_short: "ICE 595".into(),
+                next_dep_min: 660,
+                next_eff_dep_min: 660.0,
+                missed_route_short: "ICE 593".into(),
+                missed_dep_min: 600,
+                scheduled_final_arr_min: 780,
+                expected_final_arr_min: 780.0,
+                later_than_plan_min: 60,
+                trigger_prob: 0.0,
+                joint_prob: 0.0,
+                min_trigger_delay_min: 0,
+                max_trigger_delay_min: 999,
+                expected_trigger_arr_min: 600.0,
+                trigger_label: "If canceled".into(),
+                is_delayed_earlier_catch: false,
+                fallback_legs: vec![CascadeFallbackLegInput {
+                    dep_min: 660,
+                    arr_min: 780,
+                    route_short: "ICE 595".into(),
+                    live_dep_delay_min: None,
+                    live_arr_delay_min: None,
+                }],
+            }],
+        };
+        let scens = build_cascade_scenarios(&direct_beyond);
+        assert_eq!(scens.len(), 2);
+        assert_eq!(scens[0].id, "A");
+        assert_eq!(scens[0].prob, "—");
+        assert_eq!(scens[1].id, "C0");
+        assert_eq!(scens[1].prob, "—");
+        assert!(!scens[1].is_rare, "beyond_horizon must never flag C0 as rare");
+        assert_eq!(scens[1].delta, "+60m later");
+
+        let transfer_it = CascadeItineraryInput {
+            transfers: 1,
+            scheduled_arr_min: 720,
+            eff_dep_min: 600.0,
+            eff_arr_min: 720.0,
+            eff_dur_min: 120.0,
+            expected_arr_min: Some(725.0),
+            has_delayed_earlier_catch: false,
+            has_forecast: true,
+            forecast_status: "full".into(),
+            prob_no_missed_transfer: Some(0.82),
+            legs: vec![
+                CascadeLegInput {
+                    route_short: "RE 2".into(),
+                    eff_dep_min: 600.0,
+                    eff_arr_min: 650.0,
+                    live_canceled: false,
+                    has_db_arr_delay: false,
+                    p_cancel: Some(0.01),
+                },
+                CascadeLegInput {
+                    route_short: "IC 87".into(),
+                    eff_dep_min: 660.0,
+                    eff_arr_min: 720.0,
+                    live_canceled: false,
+                    has_db_arr_delay: false,
+                    p_cancel: Some(0.01),
+                },
+            ],
+            transfer_nodes: vec![CascadeTransferInput {
+                station_name: "Stuttgart Hbf".into(),
+                scheduled_buffer_min: 10,
+                effective_buffer_min: Some(10),
+                min_transfer_min: 5,
+                catch_prob: Some(0.82),
+                fallbacks: vec![CascadeFallbackInput {
+                    next_route_short: "ICE 593".into(),
+                    next_dep_min: 690,
+                    next_eff_dep_min: 690.0,
+                    missed_route_short: "IC 87".into(),
+                    missed_dep_min: 660,
+                    scheduled_final_arr_min: 750,
+                    expected_final_arr_min: 754.0,
+                    later_than_plan_min: 30,
+                    trigger_prob: 0.18,
+                    joint_prob: 0.18,
+                    min_trigger_delay_min: 6,
+                    max_trigger_delay_min: 999,
+                    expected_trigger_arr_min: 659.0,
+                    trigger_label: "If ≥+6m late".into(),
+                    is_delayed_earlier_catch: false,
+                    fallback_legs: vec![CascadeFallbackLegInput {
+                        dep_min: 690,
+                        arr_min: 750,
+                        route_short: "ICE 593".into(),
+                        live_dep_delay_min: None,
+                        live_arr_delay_min: None,
+                    }],
+                }],
+            }],
+            origin_cancel_fallbacks: vec![],
+        };
+        let t_scens = build_cascade_scenarios(&transfer_it);
+        assert_eq!(t_scens.len(), 2);
+        assert_eq!(t_scens[0].prob, "82%");
+        assert_eq!(t_scens[0].exp_arr_min, Some(725));
+        assert_eq!(t_scens[1].id, "T0F0");
+        assert_eq!(t_scens[1].title, "ICE 593 11:30");
+        assert_eq!(t_scens[1].prob, "18%");
+        assert_eq!(t_scens[1].exp_arr_min, Some(754));
+        assert_eq!(t_scens[1].delta, "+30m later");
+        assert!(t_scens[1].delay_ext.is_some());
+    }
+}
