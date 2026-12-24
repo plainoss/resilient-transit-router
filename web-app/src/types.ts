@@ -130,6 +130,22 @@ export interface McMetrics {
   arrival_density?: ArrivalDensity;
 }
 
+export type BoardingBucket = 'front' | 'middle' | 'back';
+export type BoardingTier = 'tier_a' | 'tier_b' | 'tier_c';
+
+export interface BoardingPositionSuggestion {
+  bucket: BoardingBucket;
+  sector_range?: string | null;
+  coach_range?: string | null;
+  estimated_savings_m: number;
+  estimated_savings_sec: number;
+  tier: BoardingTier;
+  confidence: number;
+  rationale: string;
+  valid_until?: string | null;
+  portion_note?: string | null;
+}
+
 export interface LegInfo {
   trip_id: string;
   raw_trip_id: string;
@@ -171,6 +187,8 @@ export interface LegInfo {
   to_bottleneck_added_delay: number;
   to_station_rho: number;
   is_bottleneck_hub: boolean;
+  boarding_suggestion?: BoardingPositionSuggestion | null;
+  portion_warning?: string | null;
 }
 
 export interface FallbackLeg {
@@ -249,6 +267,8 @@ export interface TransferNode {
   hold_policy_label?: string | null;
   likely_hold_max_min?: number | null;
   is_tier1_systemanschluss?: boolean;
+  boarding_suggestion?: BoardingPositionSuggestion | null;
+  guided_catch_prob?: number | null;
   fallbacks: FallbackOption[];
 }
 

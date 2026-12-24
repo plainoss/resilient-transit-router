@@ -44,6 +44,7 @@ use rtr_core::{
 use rtr_timetable::{
     AddedTrip, AddedTripSignature, ClusterIdx, FeedRtMeta, RtOverlay, StopEventRt, StopIdx,
     StopProvenance, StopTime, Timetable, TripIdx, TripRt,
+    rt_overlay::{RtCouplingHint, RtCouplingKind},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,7 +56,9 @@ use crate::crosswalk::{
     TripEventKind, TripMatchKey, TripMatcher, clean_platform_label, normalize_eva_ref,
     normalize_ifopt_ref, normalize_platform_base, normalize_train_category, normalize_train_number,
 };
+use crate::error::IngestError;
 use crate::health::HealthCounters;
+use crate::{LicensedRtOverlay, LiveRtAdapter};
 
 /// Default DB OpenBoards v1 base URL.
 pub const DEFAULT_OPENBOARDS_BASE_URL: &str =
@@ -449,7 +452,7 @@ pub struct JourneyInfo {
     pub transport_at_start: Option<TransportInfo>,
 }
 
-/// Nested coupling entry (`travelsWith` / `continuationFor`).
+/// Nested coupling / replacement entry (`travelsWith` / `continuationFor` / `replacementFor` / `replacedBy`).
 /// Handles live casing quirk where nested entries use uppercase `journeyID`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CoupledJourney {
@@ -461,6 +464,8 @@ pub struct CoupledJourney {
     pub journey_description: Option<String>,
     #[serde(default, rename = "journeyNumber")]
     pub journey_number: Option<i64>,
+    #[serde(default, rename = "operationalJourneyNumber")]
+    pub operational_journey_number: Option<String>,
     #[serde(default)]
     pub line: Option<LineInfo>,
     #[serde(default)]
@@ -506,6 +511,14 @@ pub struct BoardEntry {
     pub travels_with: Vec<CoupledJourney>,
     #[serde(default, rename = "continuationFor")]
     pub continuation_for: Vec<CoupledJourney>,
+    #[serde(default, rename = "replacementFor")]
+    pub replacement_for: Vec<CoupledJourney>,
+    #[serde(default, rename = "replacedBy")]
+    pub replaced_by: Vec<CoupledJourney>,
+    #[serde(default, rename = "vehicleSequenceAvailable")]
+    pub vehicle_sequence_available: bool,
+    #[serde(default)]
+    pub additional: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -1440,6 +1453,17 @@ fn classify_truncation_log(
 
 // --- Normalization, dedup, canonical hashing, and RtOverlay decoding ---------
 
+/// Normalized coupling/replacement hint extracted from a [`BoardEntry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedCouplingHint {
+    pub kind: RtCouplingKind,
+    pub partner_category: String,
+    pub partner_number: Option<String>,
+    pub partner_line: Option<String>,
+    pub partner_dest_eva: Option<String>,
+    pub separation_eva: Option<String>,
+}
+
 /// Normalized, deduplicated OpenBoards event suitable for canonical hashing
 /// and overlay construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1455,6 +1479,8 @@ pub struct NormalizedBoardEvent {
     pub journey_cancelled: bool,
     pub downstream_only_cancelled: bool,
     pub is_extra: bool,
+    pub additional: bool,
+    pub vehicle_sequence_available: bool,
     pub platform_name: Option<String>,
     pub platform_ifopt: Option<String>,
     pub platform_schedule_name: Option<String>,
@@ -1467,6 +1493,7 @@ pub struct NormalizedBoardEvent {
     pub origin_eva: Option<String>,
     pub dest_eva: Option<String>,
     pub scheduled_start_epoch: Option<i64>,
+    pub coupling_hints: Vec<NormalizedCouplingHint>,
 }
 
 /// Statistics emitted when decoding OpenBoards responses into an [`RtOverlay`].
@@ -1568,6 +1595,154 @@ fn should_replace_dedup(existing: &NormalizedBoardEvent, candidate: &NormalizedB
     false
 }
 
+/// [`LiveRtAdapter`] implementation for DB `open-boards/v1` JSON payloads,
+/// strictly emitting [`GatedPayload<RtOverlay>`] (`commercial_gated`).
+#[derive(Debug, Clone)]
+pub struct OpenBoardsAdapter {
+    pub feed_id: FeedId,
+    pub direction: BoardDirection,
+    pub requested_evas: Vec<String>,
+    pub board_config: BoardConfiguration,
+}
+
+impl OpenBoardsAdapter {
+    pub fn new(
+        feed_id: FeedId,
+        direction: BoardDirection,
+        requested_evas: Vec<String>,
+        board_config: BoardConfiguration,
+    ) -> Self {
+        Self {
+            feed_id,
+            direction,
+            requested_evas,
+            board_config,
+        }
+    }
+}
+
+impl LiveRtAdapter for OpenBoardsAdapter {
+    fn feed_id(&self) -> &str {
+        self.feed_id.as_str()
+    }
+
+    fn is_commercial_gated(&self) -> bool {
+        true
+    }
+
+    fn license_tag(&self) -> &'static str {
+        COMMERCIAL_GATED_TAG
+    }
+
+    fn decode_bytes_into_overlay(
+        &self,
+        bytes: &[u8],
+        fetched_ts: EpochSec,
+        tt: &Timetable,
+        crosswalk: &mut StationCrosswalk,
+        resolver: &TieredStopResolver,
+        matcher: &TripMatcher,
+        health: &mut HealthCounters,
+        generation: u64,
+    ) -> Result<LicensedRtOverlay, IngestError> {
+        let json_bytes = maybe_gunzip(bytes, false, DEFAULT_MAX_BYTES).map_err(|e| {
+            IngestError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            ))
+        })?;
+        let response: BoardResponse = serde_json::from_slice(&json_bytes).map_err(|e| {
+            IngestError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            ))
+        })?;
+        let raw_sha256 = HealthCounters::payload_hash(&json_bytes);
+        let batch = GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
+            direction: self.direction,
+            requested_evas: self.requested_evas.clone(),
+            board_config: self.board_config,
+            response,
+            raw_sha256,
+            truncated_types: Vec::new(),
+            elapsed: Duration::ZERO,
+        });
+        let res = decode_openboards_inner(
+            &[batch],
+            self.feed_id.clone(),
+            fetched_ts,
+            tt,
+            crosswalk,
+            resolver,
+            matcher,
+            health,
+            generation,
+        );
+        Ok(LicensedRtOverlay::Gated(
+            GatedPayload::new_commercial_gated(res.overlay),
+        ))
+    }
+}
+
+fn normalize_coupled_journey(
+    kind: RtCouplingKind,
+    cj: &CoupledJourney,
+) -> Option<NormalizedCouplingHint> {
+    let partner_line = cj
+        .line
+        .as_ref()
+        .and_then(|l| l.name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_cat = cj.category.as_deref().unwrap_or("");
+    let partner_category = if !raw_cat.trim().is_empty() {
+        normalize_train_category(raw_cat)
+    } else if let Some(ref ln) = partner_line {
+        let alpha: String = ln.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        normalize_train_category(&alpha)
+    } else {
+        String::new()
+    };
+    let partner_number = cj
+        .journey_number
+        .map(|n| n.to_string())
+        .or_else(|| cj.operational_journey_number.clone())
+        .or_else(|| {
+            cj.journey_description
+                .as_deref()
+                .and_then(normalize_train_number)
+        })
+        .and_then(|s| normalize_train_number(&s));
+    if partner_category.is_empty() && partner_number.is_none() && partner_line.is_none() {
+        return None;
+    }
+    Some(NormalizedCouplingHint {
+        kind,
+        partner_category,
+        partner_number,
+        partner_line,
+        partner_dest_eva: cj
+            .destination
+            .as_ref()
+            .and_then(|d| d.eva_number.as_deref())
+            .and_then(normalize_eva_ref),
+        separation_eva: cj
+            .separation_at
+            .as_ref()
+            .and_then(|s| s.eva_number.as_deref())
+            .and_then(normalize_eva_ref),
+    })
+}
+
+fn upsert_pos_override(vec: &mut Vec<(u32, String)>, pos_u32: u32, value: &str) {
+    if let Some((_, existing)) = vec.iter_mut().find(|(p, _)| *p == pos_u32) {
+        *existing = value.to_string();
+    } else {
+        vec.push((pos_u32, value.to_string()));
+    }
+}
+
 /// Decodes one or more [`GatedPayload<OpenBoardsFetchResult>`] batches into a
 /// commercial-gated [`RtOverlay`], enforcing all Phase 0 & design-review guards.
 ///
@@ -1585,6 +1760,23 @@ pub fn decode_openboards_into_overlay(
     health: &mut HealthCounters,
     generation: u64,
 ) -> GatedPayload<OpenBoardsOverlayResult> {
+    GatedPayload::new_commercial_gated(decode_openboards_inner(
+        batches, feed_id, fetched_ts, tt, crosswalk, resolver, matcher, health, generation,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_openboards_inner(
+    batches: &[GatedPayload<OpenBoardsFetchResult>],
+    feed_id: FeedId,
+    fetched_ts: EpochSec,
+    tt: &Timetable,
+    crosswalk: &mut StationCrosswalk,
+    resolver: &TieredStopResolver,
+    matcher: &TripMatcher,
+    health: &mut HealthCounters,
+    generation: u64,
+) -> OpenBoardsOverlayResult {
     let mut stats = OpenBoardsDecodeStats::default();
     let mut dedup: HashMap<DedupKey, NormalizedBoardEvent> = HashMap::new();
 
@@ -1672,7 +1864,8 @@ pub fn decode_openboards_into_overlay(
             let downstream_only_cancelled = dest_cancelled && !stop_cancelled && !journey_cancelled;
             let is_extra = jinfo
                 .and_then(|ji| ji.journey_type.as_deref())
-                .is_some_and(|t| t.eq_ignore_ascii_case("EXTRA"));
+                .is_some_and(|t| t.eq_ignore_ascii_case("EXTRA"))
+                || entry.additional;
 
             let tr = entry
                 .transport
@@ -1728,6 +1921,25 @@ pub fn decode_openboards_into_overlay(
                 .and_then(PlatformField::name)
                 .and_then(|s| clean_platform_label(Some(s)));
 
+            let mut coupling_hints = Vec::with_capacity(
+                entry.travels_with.len()
+                    + entry.continuation_for.len()
+                    + entry.replacement_for.len()
+                    + entry.replaced_by.len(),
+            );
+            for (kind, list) in [
+                (RtCouplingKind::TravelsWith, &entry.travels_with),
+                (RtCouplingKind::ContinuationFor, &entry.continuation_for),
+                (RtCouplingKind::ReplacementFor, &entry.replacement_for),
+                (RtCouplingKind::ReplacedBy, &entry.replaced_by),
+            ] {
+                for cj in list {
+                    if let Some(hint) = normalize_coupled_journey(kind, cj) {
+                        coupling_hints.push(hint);
+                    }
+                }
+            }
+
             let ev = NormalizedBoardEvent {
                 direction: fetch.direction,
                 journey_id: journey_id.clone(),
@@ -1740,6 +1952,8 @@ pub fn decode_openboards_into_overlay(
                 journey_cancelled,
                 downstream_only_cancelled,
                 is_extra,
+                additional: entry.additional,
+                vehicle_sequence_available: entry.vehicle_sequence_available,
                 platform_name,
                 platform_ifopt,
                 platform_schedule_name,
@@ -1764,6 +1978,7 @@ pub fn decode_openboards_into_overlay(
                             .and_then(normalize_eva_ref)
                     }),
                 scheduled_start_epoch,
+                coupling_hints,
             };
 
             // Guard #2: dedup strictly by (journeyId, evaNumber, timeSchedule, direction)
@@ -1962,6 +2177,7 @@ pub fn decode_openboards_into_overlay(
             stop_events: vec![StopEventRt::NO_DATA; n_stops],
             update_ts: Some(fetched_ts),
             track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
         });
         if trip_rt.stop_events.len() < n_stops {
             trip_rt.stop_events.resize(n_stops, StopEventRt::NO_DATA);
@@ -2029,16 +2245,75 @@ pub fn decode_openboards_into_overlay(
         if let Some(live) = live_platform
             && (track_changed || static_platform.is_none())
             && wins_rank
+            && let Ok(pos_u32) = u32::try_from(pos)
         {
-            let pos_u32 = pos as u32;
-            if let Some((_, existing)) = trip_rt
-                .track_overrides
-                .iter_mut()
-                .find(|(p, _)| *p == pos_u32)
-            {
-                *existing = live.to_string();
-            } else {
-                trip_rt.track_overrides.push((pos_u32, live.to_string()));
+            upsert_pos_override(&mut trip_rt.track_overrides, pos_u32, live);
+        }
+
+        // Populate live quay IFOPT IDs strictly separate from `track_overrides`
+        // so UI `Gl.` labels never leak raw IFOPTs.
+        if let Some(ref ifopt) = ev.platform_ifopt
+            && wins_rank
+            && let Ok(pos_u32) = u32::try_from(pos)
+        {
+            upsert_pos_override(&mut trip_rt.platform_ifopt_overrides, pos_u32, ifopt);
+        }
+
+        // Propagate vehicleSequenceAvailable and coupling/replacement hints.
+        trip_rt.vehicle_sequence_available = Some(
+            trip_rt.vehicle_sequence_available.unwrap_or(false) || ev.vehicle_sequence_available,
+        );
+        if let Ok(pos_u32) = u32::try_from(pos) {
+            for nh in &ev.coupling_hints {
+                let matched_partner_trip = if nh.kind == RtCouplingKind::TravelsWith
+                    && (!nh.partner_category.is_empty() || nh.partner_line.is_some())
+                {
+                    matcher
+                        .match_trip(
+                            tt,
+                            &TripMatchKey {
+                                service_date: ev.service_date,
+                                category: &nh.partner_category,
+                                train_number: nh.partner_number.as_deref(),
+                                line_name: nh.partner_line.as_deref(),
+                                cluster,
+                                sched_epoch_sec: ev.time_schedule_epoch,
+                                event_kind,
+                                tolerance_sec: DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
+                            },
+                        )
+                        .map(|pm| pm.trip_idx)
+                } else {
+                    None
+                };
+                if let Some(existing) = trip_rt.coupling_hints.iter_mut().find(|h| {
+                    h.kind == nh.kind
+                        && h.at_pos == pos_u32
+                        && h.partner_category == nh.partner_category
+                        && h.partner_number == nh.partner_number
+                        && h.partner_line == nh.partner_line
+                }) {
+                    if existing.partner_dest_eva.is_none() {
+                        existing.partner_dest_eva = nh.partner_dest_eva.clone();
+                    }
+                    if existing.separation_eva.is_none() {
+                        existing.separation_eva = nh.separation_eva.clone();
+                    }
+                    if existing.matched_partner_trip.is_none() {
+                        existing.matched_partner_trip = matched_partner_trip;
+                    }
+                } else {
+                    trip_rt.coupling_hints.push(RtCouplingHint {
+                        kind: nh.kind,
+                        at_pos: pos_u32,
+                        partner_category: nh.partner_category.clone(),
+                        partner_number: nh.partner_number.clone(),
+                        partner_line: nh.partner_line.clone(),
+                        partner_dest_eva: nh.partner_dest_eva.clone(),
+                        separation_eva: nh.separation_eva.clone(),
+                        matched_partner_trip,
+                    });
+                }
             }
         }
 
@@ -2083,11 +2358,11 @@ pub fn decode_openboards_into_overlay(
     overlay.rebuild_fast_index(tt.n_trips());
     health.update_from_overlay(tt, &overlay, fetched_ts);
 
-    GatedPayload::new_commercial_gated(OpenBoardsOverlayResult {
+    OpenBoardsOverlayResult {
         overlay,
         stats,
         canonical_sha256,
-    })
+    }
 }
 
 fn resolve_board_stop(
@@ -3615,5 +3890,188 @@ mod tests {
         let mixed = vec!["CITY_TRAIN".to_string(), "REGIONAL_TRAIN".to_string()];
         assert_eq!(classify_truncation_log(&mixed, false), Some("WARN"));
         assert_eq!(classify_truncation_log(&mixed, true), Some("INFO"));
+    }
+
+    #[test]
+    fn openboards_populates_ifopt_overrides_coupling_hints_vehicle_seq_and_adapter_boundary() {
+        let dep_bytes = load_fixture("departures_sample.json").into_bytes();
+        let dep_resp: BoardResponse = serde_json::from_slice(&dep_bytes).unwrap();
+        // Fixture entries expose vehicleSequenceAvailable=true cleanly.
+        assert!(
+            dep_resp
+                .departures
+                .first()
+                .is_some_and(|d| d.vehicle_sequence_available)
+        );
+
+        let (tt, t_re60, _t_rb10, t_re14) = make_ffm_timetable(true);
+        let mut cw = StationCrosswalk::load_hubs_json_file(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json"),
+        )
+        .unwrap();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut health = HealthCounters::new(900);
+        let now = EpochSec::new(1_766_518_500);
+
+        // Decode departures_sample.json via OpenBoardsAdapter (commercial_gated only).
+        let adapter = OpenBoardsAdapter::new(
+            FeedId::new("openboards").unwrap(),
+            BoardDirection::Departure,
+            vec!["8000105".into()],
+            BoardConfiguration::Direct,
+        );
+        assert_eq!(adapter.feed_id(), "openboards");
+        assert!(adapter.is_commercial_gated());
+        assert_eq!(adapter.license_tag(), COMMERCIAL_GATED_TAG);
+
+        let licensed = adapter
+            .decode_bytes_into_overlay(
+                &dep_bytes,
+                now,
+                &tt,
+                &mut cw,
+                &resolver,
+                &matcher,
+                &mut health,
+                1,
+            )
+            .unwrap();
+        assert!(licensed.is_commercial_gated());
+        assert_eq!(licensed.license_tag(), COMMERCIAL_GATED_TAG);
+        assert!(licensed.overlay().contains_commercial_gated());
+        assert!(licensed.clone().into_open().is_err());
+
+        // RE60 matched: live IFOPT populated on platform_ifopt_overrides, NOT leaked into track_overrides.
+        assert_eq!(
+            licensed.overlay().live_platform_ifopt_at(t_re60, 0),
+            Some("de:06412:10:16:12")
+        );
+        assert!(
+            licensed
+                .overlay()
+                .trip_rt(t_re60)
+                .unwrap()
+                .track_overrides
+                .iter()
+                .all(|(_, t)| !t.starts_with("de:"))
+        );
+        assert_eq!(
+            licensed
+                .overlay()
+                .trip_rt(t_re60)
+                .unwrap()
+                .vehicle_sequence_available,
+            Some(true)
+        );
+
+        // Verify replacementFor, replacedBy, additional, travelsWith, continuationFor
+        // and separationAt on BoardEntry JSON + overlay.
+        let json_payload = serde_json::json!({
+            "departures": [
+                {
+                    "evaNumber": "8000105",
+                    "journeyId": "J_RE60_COUPLED",
+                    "timeSchedule": "2026-12-23T20:34:00+01:00",
+                    "time": "2026-12-23T20:36:00+01:00",
+                    "timeType": "REAL",
+                    "vehicleSequenceAvailable": true,
+                    "additional": false,
+                    "platform": { "name": "8", "ifopt": "de:06412:10:15:3" },
+                    "platformSchedule": { "name": "8", "ifopt": "de:06412:10:15:3" },
+                    "transport": {
+                        "category": "RE",
+                        "journeyNumber": 4681,
+                        "line": { "name": "RE60" }
+                    },
+                    "travelsWith": [
+                        {
+                            "category": "RE",
+                            "journeyNumber": 4683,
+                            "line": { "name": "RE60" },
+                            "destination": { "evaNumber": "8000244" },
+                            "separationAt": { "evaNumber": "8000068" }
+                        }
+                    ],
+                    "continuationFor": [
+                        {
+                            "category": "RB",
+                            "journeyNumber": 25186,
+                            "line": { "name": "RB82" }
+                        }
+                    ],
+                    "replacementFor": [
+                        {
+                            "category": "RE",
+                            "journeyNumber": 4600
+                        }
+                    ],
+                    "replacedBy": [
+                        {
+                            "category": "ICE",
+                            "journeyNumber": 2804
+                        }
+                    ]
+                },
+                {
+                    "evaNumber": "8000105",
+                    "journeyId": "J_EXTRA_ADD",
+                    "timeSchedule": "2026-12-23T20:45:00+01:00",
+                    "time": "2026-12-23T20:45:00+01:00",
+                    "timeType": "PREVIEW",
+                    "additional": true,
+                    "transport": {
+                        "category": "ICE",
+                        "journeyNumber": 2899
+                    }
+                }
+            ]
+        });
+        let licensed2 = adapter
+            .decode_bytes_into_overlay(
+                &serde_json::to_vec(&json_payload).unwrap(),
+                now,
+                &tt,
+                &mut cw,
+                &resolver,
+                &matcher,
+                &mut health,
+                2,
+            )
+            .unwrap();
+        let trt = licensed2.overlay().trip_rt(t_re60).unwrap();
+        assert_eq!(trt.vehicle_sequence_available, Some(true));
+        assert_eq!(
+            licensed2.overlay().live_platform_ifopt_at(t_re60, 0),
+            Some("de:06412:10:15:3")
+        );
+        // Track didn't swap (8 == 8) and static_platform was "8", so track_overrides stays clean.
+        assert!(trt.track_overrides.is_empty());
+        assert_eq!(trt.coupling_hints.len(), 4);
+        assert_eq!(
+            trt.coupling_hints.first().map(|h| h.kind),
+            Some(RtCouplingKind::TravelsWith)
+        );
+        assert_eq!(
+            trt.coupling_hints
+                .first()
+                .and_then(|h| h.separation_eva.as_deref()),
+            Some("8000068")
+        );
+        assert_eq!(
+            trt.coupling_hints.get(1).map(|h| h.kind),
+            Some(RtCouplingKind::ContinuationFor)
+        );
+        assert_eq!(
+            trt.coupling_hints.get(2).map(|h| h.kind),
+            Some(RtCouplingKind::ReplacementFor)
+        );
+        assert_eq!(
+            trt.coupling_hints.get(3).map(|h| h.kind),
+            Some(RtCouplingKind::ReplacedBy)
+        );
+        // Additional=true unmatched train recorded as added trip.
+        assert_eq!(licensed2.overlay().added_trips.len(), 1);
+        let _ = t_re14;
     }
 }

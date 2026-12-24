@@ -52,6 +52,7 @@ use crate::crosswalk::{
 };
 use crate::error::IngestError;
 use crate::health::HealthCounters;
+use crate::{LicensedRtOverlay, LiveRtAdapter};
 
 const MAX_XML_DEPTH: usize = 64;
 const MAX_LEAF_TEXT_BYTES: usize = 4096;
@@ -183,6 +184,61 @@ enum LeafTarget {
     Cancellation,
     ExtraCall,
     CallRecordedAtTime,
+}
+
+/// [`LiveRtAdapter`] implementation for `has-a.name` SIRI-ET XML feeds (`CcBy4`).
+#[derive(Debug, Clone)]
+pub struct SiriEtAdapter {
+    pub feed_id: FeedId,
+}
+
+impl SiriEtAdapter {
+    pub fn new(feed_id: FeedId) -> Self {
+        Self { feed_id }
+    }
+
+    pub fn has_a_name(feed_id: FeedId) -> Self {
+        Self { feed_id }
+    }
+}
+
+impl LiveRtAdapter for SiriEtAdapter {
+    fn feed_id(&self) -> &str {
+        self.feed_id.as_str()
+    }
+
+    fn is_commercial_gated(&self) -> bool {
+        false
+    }
+
+    fn license_tag(&self) -> &'static str {
+        OpenLicense::CcBy4.as_tag()
+    }
+
+    fn decode_bytes_into_overlay(
+        &self,
+        bytes: &[u8],
+        fetched_ts: EpochSec,
+        tt: &Timetable,
+        crosswalk: &mut StationCrosswalk,
+        resolver: &TieredStopResolver,
+        matcher: &TripMatcher,
+        health: &mut HealthCounters,
+        generation: u64,
+    ) -> Result<LicensedRtOverlay, IngestError> {
+        let payload = decode_siri_et_into_overlay(
+            bytes,
+            self.feed_id.clone(),
+            fetched_ts,
+            tt,
+            crosswalk,
+            resolver,
+            matcher,
+            health,
+            generation,
+        )?;
+        Ok(LicensedRtOverlay::Open(payload.map(|r| r.overlay)))
+    }
 }
 
 /// Computes a canonical SHA-256 hex digest over parsed SIRI-ET journey content,
@@ -386,6 +442,7 @@ pub fn decode_siri_et_into_overlay(
             stop_events: vec![StopEventRt::NO_DATA; n_stops],
             update_ts: Some(trip_obs_ts),
             track_overrides: Vec::new(),
+            ..TripRt::NO_DATA
         });
         if trip_rt.stop_events.len() < n_stops {
             trip_rt.stop_events.resize(n_stops, StopEventRt::NO_DATA);
@@ -2662,5 +2719,35 @@ mod tests {
             res.overlay.trips.get(&t_wb).unwrap().stop_events[1].arr_delay_sec,
             Some(300)
         );
+    }
+
+    #[test]
+    fn siri_et_adapter_decodes_has_a_name_fixture_as_open_cc_by_4() {
+        let (tt, mut cw, resolver, matcher) = build_fixture_timetable(true);
+        let mut hc = HealthCounters::with_defaults();
+
+        let adapter = SiriEtAdapter::has_a_name(FeedId::new("siri_hasaname").unwrap());
+        assert_eq!(adapter.feed_id(), "siri_hasaname");
+        assert!(!adapter.is_commercial_gated());
+        assert_eq!(adapter.license_tag(), "cc_by_4");
+
+        let licensed = adapter
+            .decode_bytes_into_overlay(
+                SAMPLE_XML.as_bytes(),
+                EpochSec::new(1_766_518_500),
+                &tt,
+                &mut cw,
+                &resolver,
+                &matcher,
+                &mut hc,
+                1,
+            )
+            .unwrap();
+        assert!(!licensed.is_commercial_gated());
+        assert_eq!(licensed.license_tag(), "cc_by_4");
+        assert!(!licensed.overlay().contains_commercial_gated());
+        assert!(!licensed.overlay().trips.is_empty());
+        let open = licensed.into_open().unwrap();
+        assert_eq!(open.license(), OpenLicense::CcBy4);
     }
 }

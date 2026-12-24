@@ -31,26 +31,49 @@ pub const DEFAULT_TRIP_MATCH_TOLERANCE_SEC: i64 = 120;
 
 /// Cleans a raw platform label for display and `track_overrides`.
 ///
-/// Suppresses empty strings and raw German IFOPT identifiers (e.g.
-/// `"de:07334:35001:4:2"`) so `track_overrides` never leaks internal stop IDs.
+/// Suppresses empty strings and raw IFOPT identifiers (e.g.
+/// `"de:07334:35001:4:2"`, `"ch:1:sloid:90:0:1"`) so `track_overrides`
+/// never leaks internal stop IDs.
 pub fn clean_platform_label(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if s.len() >= 3
-        && s.get(0..3).is_some_and(|p| p.eq_ignore_ascii_case("de:"))
-        && s.matches(':').count() >= 2
-    {
+    if s.is_empty() || is_raw_ifopt_like(s) {
         return None;
     }
     Some(s.to_string())
 }
 
-/// Normalizes a platform label to its base track identifier by stripping
-/// optional `"Gleis "`/`"Gl. "`/`"Gl "` prefixes and sector suffixes
-/// (e.g. `"6D-F"` -> `"6"`, `" 7 A "` -> `"7"`, `"12B"` -> `"12"`,
-/// `"Gleis 101a-c"` -> `"101"`).
+fn is_raw_ifopt_like(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1).is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(2) == Some(&b':')
+        && s.matches(':').count() >= 2
+}
+
+fn strip_track_prefix(mut s: &str) -> &str {
+    s = s.trim();
+    for prefix in ["gleis ", "gl. ", "gl.", "gl "] {
+        if let Some(head) = s.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+            && let Some(rest) = s.get(prefix.len()..)
+        {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    s
+}
+
+/// Normalizes a platform label to its base track identifier:
+/// - Strips optional trailing `_G` suffix first.
+/// - Extracts the trailing quay/track segment on 5+-segment IFOPT IDs
+///   (e.g. `"de:08111:6118:0:101"` -> `"101"`, `"de:07334:35001:4:2"` -> `"2"`),
+///   and returns `""` for 3–4 segment station-level IFOPTs (e.g. `"de:08111:6115"`).
+/// - Extracts the right-hand `<track>` token on `<island>:<track>`
+///   (e.g. `"4:2"` -> `"2"`, `"1:15"` -> `"15"`, `"8:15a"` -> `"15"`).
+/// - Strips `"Gleis "`/`"Gl. "`/`"Gl "` prefixes and trailing sector suffixes
+///   (e.g. `"6D-F"` -> `"6"`, `" 7 A "` -> `"7"`, `"12B"` -> `"12"`,
+///   `"Gleis 101a-c"` -> `"101"`).
 ///
 /// Non-numeric platform names (e.g. `"Bus"`, `"S1"`) are returned trimmed and
 /// uppercased.
@@ -59,14 +82,44 @@ pub fn normalize_platform_base(label: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    for prefix in ["gleis ", "gl. ", "gl "] {
-        if let Some(head) = s.get(..prefix.len())
-            && head.eq_ignore_ascii_case(prefix)
-            && let Some(rest) = s.get(prefix.len()..)
-        {
-            s = rest.trim_start();
-            break;
+    while let Some(stripped) = s.strip_suffix("_G").or_else(|| s.strip_suffix("_g")) {
+        s = stripped.trim_end();
+    }
+    if s.is_empty() {
+        return String::new();
+    }
+
+    if is_raw_ifopt_like(s) {
+        let segments: Vec<&str> = s.split(':').collect();
+        if segments.len() >= 5 {
+            let Some(last) = segments
+                .last()
+                .map(|seg| seg.trim())
+                .filter(|seg| !seg.is_empty())
+            else {
+                return String::new();
+            };
+            s = last;
+        } else {
+            return String::new();
         }
+    } else {
+        s = strip_track_prefix(s);
+        if let Some((left, right)) = s.split_once(':')
+            && !right.contains(':')
+        {
+            let left_t = left.trim();
+            let right_t = right.trim();
+            if left_t.is_empty() || right_t.is_empty() {
+                return String::new();
+            }
+            s = right_t;
+        }
+    }
+
+    s = strip_track_prefix(s);
+    if s.is_empty() {
+        return String::new();
     }
     let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digit_len > 0
@@ -1506,13 +1559,32 @@ mod tests {
     fn platform_cleaning_and_base_normalization() {
         assert_eq!(clean_platform_label(Some(" 7 A ")), Some("7 A".into()));
         assert_eq!(clean_platform_label(Some("de:07334:35001:4:2")), None);
+        assert_eq!(clean_platform_label(Some("ch:1:sloid:90:0:1")), None);
+        assert_eq!(clean_platform_label(Some("at:49:123:0")), None);
+        assert_eq!(clean_platform_label(Some("4:2")), Some("4:2".into()));
         assert_eq!(clean_platform_label(Some("   ")), None);
         assert_eq!(normalize_platform_base("6D-F"), "6");
         assert_eq!(normalize_platform_base(" 7 A "), "7");
         assert_eq!(normalize_platform_base("Gleis 101a-c"), "101");
-        assert_eq!(normalize_platform_base("12B"), "12");
+        assert_eq!(normalize_platform_base("Gl. 12B"), "12");
         assert_eq!(normalize_platform_base("4"), "4");
         assert_eq!(normalize_platform_base("S1"), "S1");
+        assert_eq!(normalize_platform_base("Bus"), "BUS");
+        // IFOPT quay vs station-level IFOPT + _G suffix
+        assert_eq!(normalize_platform_base("de:08111:6118:0:101"), "101");
+        assert_eq!(normalize_platform_base("de:08111:6118:0:101_G"), "101");
+        assert_eq!(normalize_platform_base("de:07334:35001:4:2"), "2");
+        assert_eq!(normalize_platform_base("de:08111:6115"), "");
+        assert_eq!(normalize_platform_base("de:08111:6115_G"), "");
+        assert_eq!(normalize_platform_base("de:08111:6115:1"), "");
+        assert_eq!(normalize_platform_base("ch:1:sloid:90"), "");
+        assert_eq!(normalize_platform_base("ch:1:sloid:90:0:1"), "1");
+        // <island>:<track>
+        assert_eq!(normalize_platform_base("4:2"), "2");
+        assert_eq!(normalize_platform_base("1:15"), "15");
+        assert_eq!(normalize_platform_base("8:15a"), "15");
+        assert_eq!(normalize_platform_base("4:2_G"), "2");
+        assert_eq!(normalize_platform_base("Gleis 4:2"), "2");
     }
 
     #[test]

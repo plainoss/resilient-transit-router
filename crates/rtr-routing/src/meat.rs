@@ -12,6 +12,7 @@ use rtr_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::boarding::{BoardingScoringContext, compute_leg_boarding_advice};
 use crate::copula::{
     Chi2Params, StudentTCdfParams, credited_live_dep_delay_min, entropic_combine_two,
     entropic_combine_uniform, factor_copula_u_fast, precompute_pmf15_cdf, sample_delay_from_cdf15,
@@ -116,6 +117,8 @@ pub struct ItineraryMetrics {
     pub prob_no_missed_transfer: Option<f64>,
     #[serde(default)]
     pub transfer_catch_probs: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guided_transfer_catch_probs: Vec<Option<f64>>,
     pub prob_origin_cancel: Option<f64>,
     pub prob_on_time_10m: Option<f64>,
     pub prob_on_time_15m: Option<f64>,
@@ -278,6 +281,7 @@ struct PrecompLeg {
     is_stay_seated: bool,
     is_unavailable: bool,
     walk_params: (f64, f64, f64),
+    guided_walk_params: Option<(f64, f64, f64)>,
     fc: Option<PrecompFc>,
 }
 
@@ -299,6 +303,7 @@ fn rescore_candidate(
     itin_seed: u64,
     trials: usize,
     wall_clock_now: i64,
+    ctx: Option<&BoardingScoringContext<'_>>,
 ) -> ItineraryMetrics {
     let any_forecast = leg_forecasts.iter().any(Option::is_some);
     if !any_forecast {
@@ -345,9 +350,9 @@ fn rescore_candidate(
                         (eff_walk_min * 0.7).max(1.5),
                         true,
                         req.walk_pace,
-                        false,
-                        false,
-                        None,
+                        leg.transfer_is_same_platform,
+                        leg.transfer_is_same_island,
+                        leg.transfer_distance_m,
                     )
                 } else {
                     // The walk the UI shows (and RAPTOR feasibility uses) is the base walk scaled
@@ -372,13 +377,64 @@ fn rescore_candidate(
                         (paced_walk_min * 0.7).max(1.5),
                         false,
                         req.walk_pace,
-                        false,
-                        false,
-                        None,
+                        leg.transfer_is_same_platform,
+                        leg.transfer_is_same_island,
+                        leg.transfer_distance_m,
                     )
                 }
             } else {
                 (0.0, 0.0, 0.0)
+            };
+            let guided_walk_params = if i > 0
+                && !leg.is_stay_seated_from_prev
+                && !leg.is_user_override
+                && let Some(bctx) = ctx
+                && let Some(prev_leg) = cand.legs.get(i - 1)
+            {
+                let advice = compute_leg_boarding_advice(
+                    bctx.view,
+                    bctx.platform_layouts,
+                    bctx.formation_provider,
+                    prev_leg,
+                    Some(leg),
+                    req.walk_pace,
+                );
+                advice.boarding_suggestion.map(|sugg| {
+                    let paced_walk_min = if leg.base_transfer_walk_before_sec == 0 {
+                        0.0
+                    } else {
+                        f64::from(scale_intermediate_transfer_sec(
+                            leg.base_transfer_walk_before_sec,
+                            req.walk_pace,
+                            1.0,
+                        )) / 60.0
+                    };
+                    let floor_sec = bctx.hub_floor_sec(
+                        prev_leg.alight_stop_idx,
+                        leg.board_stop_idx,
+                        leg.base_transfer_walk_before_sec,
+                    );
+                    let hub_floor_min =
+                        (f64::from(floor_sec) / 60.0).max(if leg.transfer_is_same_platform {
+                            1.5
+                        } else {
+                            2.0
+                        });
+                    let guided_walk_min = (paced_walk_min.max(1.0)
+                        - f64::from(sugg.estimated_savings_sec) / 60.0)
+                        .max(hub_floor_min);
+                    walk_triangular_params_with_platform(
+                        guided_walk_min,
+                        hub_floor_min,
+                        false,
+                        WalkPace::Fast,
+                        leg.transfer_is_same_platform,
+                        leg.transfer_is_same_island,
+                        leg.transfer_distance_m,
+                    )
+                })
+            } else {
+                None
             };
             let fc = leg_forecasts.get(i).copied().flatten().map(|f| {
                 let mut loadings = [0.0f64; FactorVec::DIM];
@@ -404,6 +460,7 @@ fn rescore_candidate(
                 is_stay_seated: leg.is_stay_seated_from_prev,
                 is_unavailable: leg.rt_state.is_unavailable(),
                 walk_params,
+                guided_walk_params,
                 fc,
             }
         })
@@ -428,6 +485,7 @@ fn rescore_candidate(
     let n_transfers = precomp.len().saturating_sub(1);
     let mut transfer_attempts = vec![0usize; n_transfers];
     let mut transfer_misses = vec![0usize; n_transfers];
+    let mut guided_transfer_misses = vec![0usize; n_transfers];
     let mut on_time_10 = 0usize;
     let mut on_time_15 = 0usize;
     let mut arrive_by_deadline = 0usize;
@@ -471,7 +529,8 @@ fn rescore_candidate(
                     }
                     if !leg.is_stay_seated {
                         let (w_min, w_mode, w_max) = leg.walk_params;
-                        let walk = sample_triangular_with(|| trng.gen_u(), w_min, w_mode, w_max);
+                        let u_walk = trng.gen_u();
+                        let walk = sample_triangular_with(|| u_walk, w_min, w_mode, w_max);
                         let eff_dep_min = leg.sched_dep_min + leg.live_dep_delay_min;
                         if cur_arr_min + walk > eff_dep_min {
                             trial_missed = true;
@@ -479,6 +538,15 @@ fn rescore_candidate(
                                 *ms += 1;
                             }
                             miss_extra_penalty += miss_pen_tr;
+                        }
+                        if let Some((gw_min, gw_mode, gw_max)) = leg.guided_walk_params {
+                            let walk_guided =
+                                sample_triangular_with(|| u_walk, gw_min, gw_mode, gw_max);
+                            if cur_arr_min + walk_guided > eff_dep_min
+                                && let Some(gms) = guided_transfer_misses.get_mut(ti)
+                            {
+                                *gms += 1;
+                            }
                         }
                     }
                 }
@@ -609,6 +677,27 @@ fn rescore_candidate(
                 }
             })
             .collect(),
+        guided_transfer_catch_probs: if ctx.is_some() && n_transfers > 0 {
+            (0..n_transfers)
+                .map(|ti| {
+                    let has_guided = precomp
+                        .get(ti + 1)
+                        .is_some_and(|l| l.guided_walk_params.is_some());
+                    if !has_guided {
+                        return None;
+                    }
+                    let att = transfer_attempts.get(ti).copied().unwrap_or(0);
+                    let miss = guided_transfer_misses.get(ti).copied().unwrap_or(0);
+                    Some(if att > 0 {
+                        (1.0 - (miss as f64 / att as f64)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         prob_origin_cancel: Some(origin_cancels as f64 / total_n),
         prob_on_time_10m: Some(on_time_10 as f64 / total_n),
         prob_on_time_15m: Some(on_time_15 as f64 / total_n),
@@ -626,6 +715,20 @@ pub fn score_candidates<F: ForecastSource>(
     req: &QueryRequest,
     wall_clock_now: EpochSec,
     config: &RoutingConfig,
+) -> RouteResponse {
+    score_candidates_with_context(candidates, forecast, req, wall_clock_now, config, None)
+}
+
+/// Scores already-discovered [`CandidateItinerary`] values with optional
+/// [`BoardingScoringContext`] to evaluate distinct baseline vs. guided
+/// transfer catch probabilities (`guided_transfer_catch_probs`).
+pub fn score_candidates_with_context<F: ForecastSource>(
+    candidates: Vec<CandidateItinerary>,
+    forecast: &F,
+    req: &QueryRequest,
+    wall_clock_now: EpochSec,
+    config: &RoutingConfig,
+    ctx: Option<&BoardingScoringContext<'_>>,
 ) -> RouteResponse {
     let meta = forecast.meta();
     let availability = meta.effective_availability(wall_clock_now);
@@ -669,6 +772,7 @@ pub fn score_candidates<F: ForecastSource>(
                 itin_seed,
                 config.mc_trials,
                 wall_clock_now.get(),
+                ctx,
             )
         } else {
             ItineraryMetrics::default()
@@ -1007,6 +1111,9 @@ mod tests {
             base_transfer_walk_before_sec: base_walk_sec,
             is_user_override: false,
             default_transfer_walk_before_sec: 0,
+            transfer_is_same_platform: false,
+            transfer_is_same_island: false,
+            transfer_distance_m: None,
             run_key: key,
         }
     }
@@ -1918,6 +2025,360 @@ mod tests {
         assert_eq!(
             pick_best_reliable(&dl_partial_itins, true).as_deref(),
             Some("arr_maybe")
+        );
+    }
+
+    #[test]
+    fn guided_transfer_catch_prob_improves_tight_stuttgart_transfer_and_respects_user_override() {
+        use crate::boarding::{
+            BoardingScoringContext, NoopFormationProvider, PlatformLayoutIndex,
+            PlatformLayoutsConfig,
+        };
+        use crate::hub_transfers::{HubTransferRule, HubTransferRules, HubZonePairRule};
+        use crate::rtr_timetable_adapter::TimetableRtView;
+        use chrono::NaiveDate;
+        use rtr_core::{LevelTag, OpenLicense, RouteId, TripId, TzId};
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, RtOverlay, StopTime, TimetableBuilder,
+            TransferPolicy,
+        };
+
+        let raw_layouts = include_str!("../../../data/platform_layouts.json");
+        let cfg_layouts = PlatformLayoutsConfig::from_json_str(raw_layouts).unwrap();
+        let layouts = PlatformLayoutIndex::compile(cfg_layouts);
+
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s_man = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08222:2417:0:4").unwrap(),
+                name: "Mannheim Hbf".to_string(),
+                lat: 49.4793,
+                lon: 8.4689,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("4".to_string()),
+                global_ref: Some("de:08222:2417:0:4".to_string()),
+            })
+            .unwrap();
+        let s_str_15 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08111:6115:0:15").unwrap(),
+                name: "Hauptbahnhof".to_string(),
+                lat: 48.7834,
+                lon: 9.1802,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("15".to_string()),
+                global_ref: Some("de:08111:6115:0:15".to_string()),
+            })
+            .unwrap();
+        let s_str_2 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08111:6115:0:2").unwrap(),
+                name: "Hauptbahnhof".to_string(),
+                lat: 48.7836,
+                lon: 9.1804,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: Some("2".to_string()),
+                global_ref: Some("de:08111:6115:0:2".to_string()),
+            })
+            .unwrap();
+        let s_bon = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("de:08115:4510:0:2").unwrap(),
+                name: "Bondorf (b Herrenberg)".to_string(),
+                lat: 48.523,
+                lon: 8.831,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: Some("2".to_string()),
+                global_ref: Some("de:08115:4510:0:2".to_string()),
+            })
+            .unwrap();
+        let l_ice = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ICE11").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: None,
+                agency_name: None,
+                short_name: "ICE 11".to_string(),
+                long_name: "ICE 11".to_string(),
+                route_type: 101,
+                service_class: "ICE".to_string(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let l_re = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("RE14").unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                operator_uid: None,
+                agency_name: None,
+                short_name: "RE 14".to_string(),
+                long_name: "RE 14".to_string(),
+                route_type: 106,
+                service_class: "RE".to_string(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let st = |t: i64, seq: u32| StopTime {
+            arr: SchedEpoch::from_utc(t),
+            dep: SchedEpoch::from_utc(t),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_ice,
+            id: TripId::new("ice_man_str").unwrap(),
+            service_date: date,
+            short_name: "591".to_string(),
+            headsign: "Stuttgart".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![(s_man, st(0, 1)), (s_str_15, st(2400, 2))],
+        });
+        // Tight 6-min (360s) onward departure at Stuttgart against 7-min (420s) baseline MUZ
+        b.add_trip(RawTrip {
+            feed,
+            line_key: l_re,
+            id: TripId::new("re_str_bon").unwrap(),
+            service_date: date,
+            short_name: "RE 14".to_string(),
+            headsign: "Bondorf".to_string(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![(s_str_2, st(2760, 1)), (s_bon, st(4500, 2))],
+        });
+        let tt = b.build().unwrap();
+        let rt = RtOverlay::empty();
+        let mut rules = HubTransferRules::new();
+        rules.insert(
+            "stuttgart hbf",
+            HubTransferRule {
+                same_zone_sec: 420,
+                same_zone_floor_sec: 240,
+                zone_same_sec: Default::default(),
+                zone_pairs: vec![HubZonePairRule::default()],
+                ifopt_prefixes: vec!["de:08111:6115".to_string()],
+                ..HubTransferRule::default()
+            },
+        );
+        let compiled = rules.compile_for(&tt);
+        let view = TimetableRtView::new(&tt, &rt)
+            .with_hub_transfers(Some(&compiled))
+            .with_platform_layouts(Some(&layouts));
+
+        let t1 = tt
+            .trip_idx(&TripId::new("ice_man_str").unwrap(), date)
+            .unwrap()
+            .0;
+        let t2 = tt
+            .trip_idx(&TripId::new("re_str_bon").unwrap(), date)
+            .unwrap()
+            .0;
+        let m1 = view.trip_meta(t1).unwrap();
+        let m2 = view.trip_meta(t2).unwrap();
+
+        let leg1 = CandidateTransitLeg {
+            trip_idx: t1,
+            line_name: m1.line_name,
+            service_class: m1.service_class,
+            is_long_distance: true,
+            board_stop_idx: s_man,
+            alight_stop_idx: s_str_15,
+            board_stop: view.stop_id(s_man).unwrap().clone(),
+            alight_stop: view.stop_id(s_str_15).unwrap().clone(),
+            board_stop_name: "Mannheim Hbf".to_string(),
+            alight_stop_name: "Hauptbahnhof".to_string(),
+            board_seq: 1,
+            alight_seq: 2,
+            sched_dep: SchedEpoch::from_utc(0),
+            sched_arr: SchedEpoch::from_utc(2400),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::Scheduled,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            transfer_is_same_platform: false,
+            transfer_is_same_island: false,
+            transfer_distance_m: None,
+            run_key: TransitRunKey::try_new(
+                LegKind::Transit,
+                m1.operator_uid,
+                m1.journey_uid.clone(),
+                view.stop_id(s_man).unwrap().clone(),
+                view.stop_id(s_str_15).unwrap().clone(),
+                SchedEpoch::from_utc(0),
+            )
+            .unwrap(),
+        };
+        let leg2 = CandidateTransitLeg {
+            trip_idx: t2,
+            line_name: m2.line_name,
+            service_class: m2.service_class,
+            is_long_distance: false,
+            board_stop_idx: s_str_2,
+            alight_stop_idx: s_bon,
+            board_stop: view.stop_id(s_str_2).unwrap().clone(),
+            alight_stop: view.stop_id(s_bon).unwrap().clone(),
+            board_stop_name: "Hauptbahnhof".to_string(),
+            alight_stop_name: "Bondorf".to_string(),
+            board_seq: 1,
+            alight_seq: 2,
+            sched_dep: SchedEpoch::from_utc(2760),
+            sched_arr: SchedEpoch::from_utc(4500),
+            rt_dep: None,
+            rt_arr: None,
+            dep_delay_sec: None,
+            arr_delay_sec: None,
+            rt_state: RealtimeState::Scheduled,
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 420,
+            base_transfer_walk_before_sec: 420,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            transfer_is_same_platform: false,
+            transfer_is_same_island: false,
+            transfer_distance_m: Some(120.0),
+            run_key: TransitRunKey::try_new(
+                LegKind::Transit,
+                m2.operator_uid,
+                m2.journey_uid.clone(),
+                view.stop_id(s_str_2).unwrap().clone(),
+                view.stop_id(s_bon).unwrap().clone(),
+                SchedEpoch::from_utc(2760),
+            )
+            .unwrap(),
+        };
+        let cand = CandidateItinerary {
+            dep_sched: SchedEpoch::from_utc(0),
+            arr_sched: SchedEpoch::from_utc(4500),
+            dep_rt: None,
+            arr_rt: None,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            transit_keys: vec![leg1.run_key.clone(), leg2.run_key.clone()],
+            legs: vec![leg1.clone(), leg2.clone()],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        let mut fc_src = InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(EpochSec::new(0)),
+            bundle_sha256: None,
+            copula_nu: StudentNu::GAUSSIAN_SENTINEL,
+        });
+        let zero_fc = StopEventForecast::from_factor_vec_with_stats(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            None,
+            FactorVec::zero(),
+        );
+        fc_src.insert(m1.journey_uid, 2, zero_fc.clone());
+        fc_src.insert(m2.journey_uid, 2, zero_fc);
+        let cfg = RoutingConfig {
+            mc_trials: 1000,
+            ..RoutingConfig::default()
+        };
+        let fp = NoopFormationProvider;
+        let ctx =
+            BoardingScoringContext::new(&view, &layouts, &fp).with_hub_transfers(Some(&compiled));
+
+        // Baseline vs Guided: guided_transfer_catch_probs[0] > transfer_catch_probs[0],
+        // and baseline transfer_catch_probs stays unchanged vs 5-arg `score_candidates`.
+        let base_resp = score_candidates(
+            vec![cand.clone()],
+            &fc_src,
+            &make_req(),
+            EpochSec::new(0),
+            &cfg,
+        );
+        let guided_resp = score_candidates_with_context(
+            vec![cand.clone()],
+            &fc_src,
+            &make_req(),
+            EpochSec::new(0),
+            &cfg,
+            Some(&ctx),
+        );
+        let m_base = &base_resp.itineraries[0].metrics;
+        let m_guid = &guided_resp.itineraries[0].metrics;
+        assert!(m_base.guided_transfer_catch_probs.is_empty());
+        assert_eq!(m_base.transfer_catch_probs, m_guid.transfer_catch_probs);
+        assert_eq!(
+            m_base.prob_no_missed_transfer,
+            m_guid.prob_no_missed_transfer
+        );
+        let p_base = m_guid.transfer_catch_probs[0];
+        let p_guid = m_guid.guided_transfer_catch_probs[0].expect("expected guided prob");
+        assert!(
+            p_guid > p_base + 0.15,
+            "expected guided {p_guid} > baseline {p_base}"
+        );
+
+        // With `is_user_override == true`: `guided_transfer_catch_probs[0]` MUST be `None`!
+        let mut leg2_ov = leg2;
+        leg2_ov.is_user_override = true;
+        leg2_ov.base_transfer_walk_before_sec = 240;
+        let mut cand_ov = cand;
+        cand_ov.legs = vec![leg1, leg2_ov];
+        let ov_resp = score_candidates_with_context(
+            vec![cand_ov],
+            &fc_src,
+            &make_req(),
+            EpochSec::new(0),
+            &cfg,
+            Some(&ctx),
+        );
+        assert_eq!(
+            ov_resp.itineraries[0].metrics.guided_transfer_catch_probs,
+            vec![None]
         );
     }
 }

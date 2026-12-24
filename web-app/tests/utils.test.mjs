@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  boardingTierLabel,
   buildCascadeScenarios,
   canceledTimeFlags,
   classifyTransitProduct,
@@ -18,18 +19,23 @@ import {
   extractApiErrorMessage,
   fastestFilterLabel,
   fmtTime,
+  formatBoardingBucket,
+  formatBoardingLabel,
+  formatBoardingSavings,
   formatTrainLabel,
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
   isItineraryPast,
   itinPlanDur,
   ledgerColumnLabels,
+  legPortionWarningText,
   legResidualOverrun,
   legTrackChanged,
   liveBadgeState,
   matchesStationFilter,
   okToneClass,
   shallowSearchEqual,
+  shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
   topFallbackOf,
   transferRiskAssessment,
@@ -999,6 +1005,196 @@ test('shallowSearchEqual detects Earlier winStart/winSpan updates and ignores om
   );
   assert.equal(
     shallowSearchEqual({ from: 'A', to: 'B', winStart: 0 }, { from: 'A', to: 'B', winStart: undefined }),
+    false
+  );
+});
+
+test('boarding suggestion labels cover front/middle/back and never fabricate null sectors or coaches', () => {
+  assert.equal(formatBoardingBucket('front'), 'Board front');
+  assert.equal(formatBoardingBucket('middle'), 'Board middle');
+  assert.equal(formatBoardingBucket('back'), 'Board back');
+
+  const tierBNoRanges = {
+    bucket: 'front',
+    sector_range: null,
+    coach_range: null,
+    estimated_savings_m: 346,
+    estimated_savings_sec: 346,
+    tier: 'tier_b',
+    confidence: 0.85,
+    rationale: 'Stub-end head at Stuttgart Hbf',
+  };
+  const labelNoRanges = formatBoardingLabel(tierBNoRanges);
+  assert.equal(labelNoRanges, 'Board front');
+  assert.ok(!/sector/i.test(labelNoRanges));
+  assert.ok(!/coach/i.test(labelNoRanges));
+
+  assert.equal(
+    formatBoardingLabel({ bucket: 'middle', sector_range: '  ', coach_range: undefined }),
+    'Board middle'
+  );
+  assert.equal(
+    formatBoardingLabel({ bucket: 'middle', sector_range: 'C–D', coach_range: null }),
+    'Board middle · Sectors C–D'
+  );
+  assert.equal(
+    formatBoardingLabel({ bucket: 'back', sector_range: 'E–G', coach_range: '12–14' }),
+    'Board back · Sectors E–G · Coaches 12–14'
+  );
+});
+
+test('formatBoardingSavings formats >= 60 s in minutes and < 60 s in seconds', () => {
+  assert.equal(
+    formatBoardingSavings({ estimated_savings_m: 346, estimated_savings_sec: 346 }),
+    'saves ~346 m (~6 min)'
+  );
+  assert.equal(
+    formatBoardingSavings({ estimated_savings_m: 72, estimated_savings_sec: 60 }),
+    'saves ~72 m (~1 min)'
+  );
+  assert.equal(
+    formatBoardingSavings({ estimated_savings_m: 50, estimated_savings_sec: 45 }),
+    'saves ~50 m (~45 s)'
+  );
+});
+
+test('boardingTierLabel maps tier_a, tier_b, and tier_c cleanly', () => {
+  assert.equal(boardingTierLabel('tier_a'), 'Live formation');
+  assert.equal(boardingTierLabel('tier_b'), 'Stopping rule');
+  assert.equal(boardingTierLabel('tier_c'), 'Layout prior');
+});
+
+test('legPortionWarningText shows neutral portion warning only when boarding_suggestion is absent and leg is active', () => {
+  const warningLeg = makeLeg({
+    boarding_suggestion: null,
+    portion_warning: 'Train splits at Eutingen; board the section signed for Freudenstadt',
+    live_canceled: false,
+  });
+  assert.equal(
+    legPortionWarningText(warningLeg),
+    'Train splits at Eutingen; board the section signed for Freudenstadt'
+  );
+
+  assert.equal(
+    legPortionWarningText(
+      makeLeg({
+        boarding_suggestion: {
+          bucket: 'front',
+          estimated_savings_m: 145,
+          estimated_savings_sec: 145,
+          tier: 'tier_b',
+          confidence: 0.8,
+          rationale: 'Stub-end concourse',
+          portion_note: 'Front unit continues to Horb',
+        },
+        portion_warning: 'Should be suppressed when boarding_suggestion exists',
+        live_canceled: false,
+      })
+    ),
+    null
+  );
+
+  assert.equal(
+    legPortionWarningText(makeLeg({ boarding_suggestion: null, portion_warning: 'Train splits', live_canceled: true })),
+    null
+  );
+  assert.equal(
+    legPortionWarningText(makeLeg({ boarding_suggestion: null, portion_warning: '   ', live_canceled: false })),
+    null
+  );
+});
+
+test('shouldShowGuidedCatchHint enforces >1% gain, non-null suggestion, and is_user_override suppression', () => {
+  const sug = {
+    bucket: 'front',
+    estimated_savings_m: 346,
+    estimated_savings_sec: 346,
+    tier: 'tier_b',
+    confidence: 0.85,
+    rationale: 'Stub-end concourse',
+  };
+
+  assert.equal(
+    shouldShowGuidedCatchHint(
+      makeTransfer({
+        is_user_override: false,
+        catch_prob: 0.72,
+        guided_catch_prob: 0.89,
+        boarding_suggestion: sug,
+      })
+    ),
+    true
+  );
+
+  // Suppressed when user manually overrode walk time
+  assert.equal(
+    shouldShowGuidedCatchHint(
+      makeTransfer({
+        is_user_override: true,
+        catch_prob: 0.72,
+        guided_catch_prob: 0.89,
+        boarding_suggestion: sug,
+      })
+    ),
+    false
+  );
+
+  // Suppressed when gain <= 1%
+  assert.equal(
+    shouldShowGuidedCatchHint(
+      makeTransfer({
+        is_user_override: false,
+        catch_prob: 0.85,
+        guided_catch_prob: 0.86,
+        boarding_suggestion: sug,
+      })
+    ),
+    false
+  );
+  assert.equal(
+    shouldShowGuidedCatchHint(
+      makeTransfer({
+        is_user_override: false,
+        catch_prob: 0.85,
+        guided_catch_prob: 0.85,
+        boarding_suggestion: sug,
+      })
+    ),
+    false
+  );
+
+  // Suppressed when boarding_suggestion or probabilities are absent
+  assert.equal(
+    shouldShowGuidedCatchHint(
+      makeTransfer({
+        is_user_override: false,
+        catch_prob: 0.72,
+        guided_catch_prob: 0.89,
+        boarding_suggestion: null,
+      })
+    ),
+    false
+  );
+  assert.equal(
+    shouldShowGuidedCatchHint(
+      makeTransfer({
+        is_user_override: false,
+        catch_prob: null,
+        guided_catch_prob: 0.89,
+        boarding_suggestion: sug,
+      })
+    ),
+    false
+  );
+  assert.equal(
+    shouldShowGuidedCatchHint(
+      makeTransfer({
+        is_user_override: false,
+        catch_prob: 0.72,
+        guided_catch_prob: null,
+        boarding_suggestion: sug,
+      })
+    ),
     false
   );
 });

@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react';
 import type {
   ArrivalDensity,
   ArrivalPeak,
+  BoardingBucket,
+  BoardingPositionSuggestion,
+  BoardingTier,
   FallbackOption,
   LegInfo,
   LiveOverlay,
@@ -2056,4 +2059,71 @@ export function shallowSearchEqual(a: PlannerSearch, b: PlannerSearch): boolean 
     if (aRec[k] !== bRec[k]) return false;
   }
   return true;
+}
+
+export function formatBoardingBucket(bucket: BoardingBucket): string {
+  switch (bucket) {
+    case 'front':
+      return 'Board front';
+    case 'middle':
+      return 'Board middle';
+    case 'back':
+      return 'Board back';
+  }
+}
+
+export function formatBoardingLabel(
+  suggestion: Pick<BoardingPositionSuggestion, 'bucket' | 'sector_range' | 'coach_range'>
+): string {
+  const parts: string[] = [formatBoardingBucket(suggestion.bucket)];
+  const sector = typeof suggestion.sector_range === 'string' ? suggestion.sector_range.trim() : '';
+  const coach = typeof suggestion.coach_range === 'string' ? suggestion.coach_range.trim() : '';
+  if (sector) parts.push(`Sectors ${sector}`);
+  if (coach) parts.push(`Coaches ${coach}`);
+  return parts.join(' · ');
+}
+
+export function formatBoardingSavings(
+  suggestion: Pick<BoardingPositionSuggestion, 'estimated_savings_m' | 'estimated_savings_sec'>
+): string {
+  const distM = Number.isFinite(suggestion.estimated_savings_m)
+    ? Math.max(0, Math.round(suggestion.estimated_savings_m))
+    : 0;
+  const sec = Number.isFinite(suggestion.estimated_savings_sec)
+    ? Math.max(0, Math.round(suggestion.estimated_savings_sec))
+    : 0;
+  if (sec >= 60) {
+    const mins = Math.max(1, Math.round(sec / 60));
+    return `saves ~${distM} m (~${mins} min)`;
+  }
+  return `saves ~${distM} m (~${sec} s)`;
+}
+
+export function boardingTierLabel(tier: BoardingTier): string {
+  switch (tier) {
+    case 'tier_a':
+      return 'Live formation';
+    case 'tier_b':
+      return 'Stopping rule';
+    case 'tier_c':
+      return 'Layout prior';
+  }
+}
+
+export function legPortionWarningText(
+  lg: Pick<LegInfo, 'live_canceled' | 'boarding_suggestion' | 'portion_warning'>
+): string | null {
+  if (lg.live_canceled || lg.boarding_suggestion != null) return null;
+  const text = typeof lg.portion_warning === 'string' ? lg.portion_warning.trim() : '';
+  return text ? text : null;
+}
+
+export function shouldShowGuidedCatchHint(
+  tn: Pick<TransferNode, 'is_user_override' | 'guided_catch_prob' | 'catch_prob' | 'boarding_suggestion'>
+): boolean {
+  if (tn.is_user_override) return false;
+  if (tn.boarding_suggestion == null) return false;
+  if (tn.guided_catch_prob == null || !Number.isFinite(tn.guided_catch_prob)) return false;
+  if (tn.catch_prob == null || !Number.isFinite(tn.catch_prob)) return false;
+  return tn.guided_catch_prob > tn.catch_prob + 0.01;
 }
