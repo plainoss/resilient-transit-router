@@ -37,6 +37,7 @@ import {
   matchesStationFilter,
   okToneClass,
   pruneSlowerConnections,
+  resetSearchToNow,
   shallowSearchEqual,
   shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
@@ -1359,4 +1360,40 @@ test('pruneSlowerConnections keeps normal train when same-minute sibling is a de
   const control = pruneSlowerConnections([normal, normalDup]);
   assert.equal(control.kept.length, 1);
   assert.equal(control.hiddenBy.size, 1);
+});
+
+test('resetSearchToNow clears date/time/window fields while preserving corridor and preferences', () => {
+  const input = {
+    from: 'Lübeck Hbf',
+    to: 'Konstanz Bahnhof',
+    date: '2026-12-26',
+    time: '18:00',
+    timeMode: 'arr',
+    winStart: 345,
+    winSpan: 684,
+    mode: 'sparpreis',
+    transfers: 2,
+    pace: 'relaxed3',
+    sort: 'best',
+    fastest: false,
+    chart: true,
+    shadows: true,
+    sim: 'jn4b:15',
+  };
+  const next = resetSearchToNow(input);
+  assert.deepEqual(next, {
+    from: 'Lübeck Hbf',
+    to: 'Konstanz Bahnhof',
+    mode: 'sparpreis',
+    transfers: 2,
+    pace: 'relaxed3',
+    sort: 'best',
+    fastest: false,
+    chart: true,
+    shadows: true,
+    sim: 'jn4b:15',
+  });
+  // Input object is not mutated
+  assert.equal(input.date, '2026-12-26');
+  assert.equal(input.winStart, 345);
 });
