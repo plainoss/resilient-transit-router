@@ -3660,7 +3660,10 @@ fn prune_same_train_bypass<T: TimetableView>(
                     } else {
                         st.sched_arr.get()
                     };
-                    if st_eff_arr > next_eff_arr {
+                    let impossible_missed_bypass = cand.from_static_pass
+                        && l_i.eff_arr_sec() > l_next.eff_dep_sec()
+                        && st.sched_arr.get() <= next_sched_arr;
+                    if st_eff_arr > next_eff_arr && !impossible_missed_bypass {
                         continue;
                     }
                     if cand.from_static_pass && st.sched_arr.get() > next_sched_arr {
@@ -4579,12 +4582,15 @@ fn is_temporally_valid_candidate(cand: &CandidateItinerary) -> bool {
             return false;
         }
         if let Some(p) = prev {
-            // Even schedule-only fallback warnings must be schedule-ordered;
-            // RT-pass candidates additionally must never have `prev.eff_arr > next.eff_dep`.
-            if p.sched_arr.get() > leg.sched_dep.get() {
-                return false;
-            }
-            if !cand.from_static_pass && p.eff_arr_sec() > leg.eff_dep_sec() {
+            // Schedule-only fallback warnings must be schedule-ordered;
+            // RT-pass candidates must be effectively ordered (`prev.eff_arr <= next.eff_dep`)
+            // so delayed-earlier-catch transfers (`prev.sched_arr > next.sched_dep`, yet
+            // `prev.eff_arr + walk <= next.eff_dep`) stay alive.
+            if cand.from_static_pass {
+                if p.sched_arr.get() > leg.sched_dep.get() {
+                    return false;
+                }
+            } else if p.eff_arr_sec() > leg.eff_dep_sec() {
                 return false;
             }
         }
@@ -9525,6 +9531,302 @@ mod tests {
         assert!(
             final_kept.is_empty(),
             "post-collapse sibling origin pass-through (2586) must be pruned"
+        );
+    }
+
+    #[test]
+    fn delayed_earlier_catch_survives_discover_candidates_and_c14_bypass_pruned() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::{SyntheticTimetable, ViewStopRt, ViewStopTime};
+        use rtr_core::{LevelTag, QueryRequest, RiskProfile};
+
+        let op = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let c_a = SyntheticTimetable::cluster("a_orig").unwrap();
+        let c_h = SyntheticTimetable::cluster("h_mid").unwrap();
+        let c_b = SyntheticTimetable::cluster("b_dest").unwrap();
+        let mk_uid = |line: &str| {
+            JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: "ICE".to_string(),
+                line_token: line.to_string(),
+                origin_cluster: c_a.clone(),
+                dest_cluster: c_b.clone(),
+                service_date: "2026-12-24".to_string(),
+                disambig: line.to_string(),
+            })
+            .unwrap()
+        };
+        let vst = |stop: u32, seq: u32, arr: i64, dep: i64| ViewStopTime {
+            stop,
+            seq,
+            sched_arr: SchedEpoch::from_utc(arr),
+            sched_dep: SchedEpoch::from_utc(dep),
+            pickup: true,
+            drop_off: true,
+        };
+        let t0 = 1_798_095_000i64;
+        let m = |min: i64| t0 + min * 60;
+
+        // 1. End-to-end discover_candidates test for delayed-earlier-catch (fixes #446 P0):
+        //    Leg 0 arrives 10:30 (sched & RT).
+        //    Leg 1 was scheduled to depart 10:05 (< 10:30!), delayed +40m -> eff_dep 10:45.
+        //    10:30 + 3m walk <= 10:45 -> 100% physically valid RT transfer!
+        let mut tt = SyntheticTimetable::new().with_policy(180, 180);
+        let sa = tt.add_stop(
+            StopId::new("sa").unwrap(),
+            "A",
+            c_a.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let sh = tt.add_stop(
+            StopId::new("sh").unwrap(),
+            "H",
+            c_h.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let sb = tt.add_stop(
+            StopId::new("sb").unwrap(),
+            "B",
+            c_b.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE1",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE1"),
+                false,
+            ),
+            vec![vst(sa, 1, m(0), m(0)), vst(sh, 2, m(30), m(30))],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::NoData,
+        );
+        tt.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "ICE10",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("ICE10"),
+                false,
+            ),
+            vec![vst(sh, 1, m(5), m(5)), vst(sb, 2, m(45), m(45))],
+            vec![
+                ViewStopRt {
+                    state: RealtimeState::Delayed(40 * 60),
+                    arr_delay_sec: Some(40 * 60),
+                    dep_delay_sec: Some(40 * 60),
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Delayed(40 * 60),
+                    arr_delay_sec: Some(40 * 60),
+                    dep_delay_sec: Some(40 * 60),
+                    track_changed: false,
+                },
+            ],
+            RealtimeState::Delayed(40 * 60),
+        );
+        let req = QueryRequest {
+            origin: c_a.clone(),
+            destination: c_b.clone(),
+            min_dep: SchedEpoch::from_utc(m(-5)),
+            max_dep: SchedEpoch::from_utc(m(15)),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 2,
+            risk: RiskProfile::Balanced,
+            theta: 0.025,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let cands =
+            discover_candidates(&tt, &NoForecastSource, &req, &RaptorConfig::default()).unwrap();
+        let late_catch = cands
+            .iter()
+            .find(|c| c.legs.len() == 2 && !c.from_static_pass)
+            .expect("RT delayed-earlier-catch transfer must survive pruning");
+        assert!(late_catch.legs[0].sched_arr.get() > late_catch.legs[1].sched_dep.get());
+        assert!(late_catch.legs[0].eff_arr_sec() + 180 <= late_catch.legs[1].eff_dep_sec());
+
+        // 2. c14 static-pass impossible bypass: ICE 12 (Offenburg +21m -> Freiburg +16m)
+        //    vs getting off at Offenburg for RE7 (0m, already left 14m before ICE 12 arrives!).
+        let mut tt_c14 = SyntheticTimetable::new().with_policy(180, 180);
+        let sm = tt_c14.add_stop(
+            StopId::new("ma").unwrap(),
+            "Mannheim",
+            c_a.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let so = tt_c14.add_stop(
+            StopId::new("off").unwrap(),
+            "Offenburg",
+            c_h.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let sf = tt_c14.add_stop(
+            StopId::new("fr").unwrap(),
+            "Freiburg",
+            c_b.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        tt_c14.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "ICE12",
+                "ICE",
+                true,
+                op.clone(),
+                mk_uid("ICE12"),
+                false,
+            ),
+            vec![
+                vst(sm, 1, m(0), m(0)),
+                vst(so, 2, m(53), m(54)),
+                vst(sf, 3, m(86), m(88)),
+            ],
+            vec![
+                ViewStopRt {
+                    state: RealtimeState::Delayed(23 * 60),
+                    arr_delay_sec: Some(23 * 60),
+                    dep_delay_sec: Some(23 * 60),
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Delayed(21 * 60),
+                    arr_delay_sec: Some(21 * 60),
+                    dep_delay_sec: Some(22 * 60),
+                    track_changed: false,
+                },
+                ViewStopRt {
+                    state: RealtimeState::Delayed(16 * 60),
+                    arr_delay_sec: Some(16 * 60),
+                    dep_delay_sec: Some(16 * 60),
+                    track_changed: false,
+                },
+            ],
+            RealtimeState::Delayed(21 * 60),
+        );
+        tt_c14.add_route_with_trip(
+            SyntheticTimetable::make_trip_meta(
+                "RE7",
+                "RE",
+                false,
+                op.clone(),
+                mk_uid("RE7"),
+                false,
+            ),
+            vec![vst(so, 1, m(60), m(60)), vst(sf, 2, m(98), m(98))],
+            vec![ViewStopRt::NO_DATA; 2],
+            RealtimeState::NoData,
+        );
+        let mk_c14_leg = |trip_idx: u32,
+                          line: &str,
+                          bs: u32,
+                          as_: u32,
+                          bseq: u32,
+                          aseq: u32,
+                          dep: i64,
+                          arr: i64,
+                          rt_dep: Option<i64>,
+                          rt_arr: Option<i64>| {
+            let base = mk_cand(line, true, dep, arr, rt_arr, 10_000);
+            CandidateTransitLeg {
+                trip_idx,
+                line_name: line.to_string(),
+                service_class: "ICE".to_string(),
+                is_long_distance: true,
+                board_stop_idx: bs,
+                alight_stop_idx: as_,
+                board_stop: StopId::new("a").unwrap(),
+                alight_stop: StopId::new("b").unwrap(),
+                board_stop_name: "A".to_string(),
+                alight_stop_name: "B".to_string(),
+                board_seq: bseq,
+                alight_seq: aseq,
+                sched_dep: SchedEpoch::from_utc(dep),
+                sched_arr: SchedEpoch::from_utc(arr),
+                rt_dep: rt_dep.map(RtEpoch::from_utc),
+                rt_arr: rt_arr.map(RtEpoch::from_utc),
+                dep_delay_sec: None,
+                arr_delay_sec: None,
+                rt_state: RealtimeState::NoData,
+                track_changed: false,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                is_user_override: false,
+                default_transfer_walk_before_sec: 0,
+                transfer_is_same_platform: false,
+                transfer_is_same_island: false,
+                transfer_distance_m: None,
+                run_key: base.transit_keys[0].clone(),
+            }
+        };
+        let mut c14_cand = mk_cand("ICE12", true, m(0), m(98), Some(m(98)), 10_000);
+        c14_cand.legs = vec![
+            mk_c14_leg(
+                0,
+                "ICE12",
+                sm,
+                so,
+                1,
+                2,
+                m(0),
+                m(53),
+                Some(m(23)),
+                Some(m(74)),
+            ),
+            mk_c14_leg(1, "RE7", so, sf, 1, 2, m(60), m(98), None, None),
+        ];
+        let is_dest = vec![false, false, true];
+        assert!(
+            prune_same_train_bypass(&tt_c14, &is_dest, &c_b, WalkPace::Normal, vec![c14_cand])
+                .is_empty(),
+            "c14 impossible static-pass bypass (ICE 12 +21m -> RE7 already left) must be pruned"
+        );
+
+        // Negative guard: if ICE 12 IS actually on time to catch a faster overtake RE7 (arr 98 < ICE 102), KEEP.
+        let mut overtake = mk_cand("ICE12", true, m(0), m(98), Some(m(98)), 10_000);
+        overtake.legs = vec![
+            mk_c14_leg(
+                0,
+                "ICE12",
+                sm,
+                so,
+                1,
+                2,
+                m(0),
+                m(53),
+                Some(m(0)),
+                Some(m(53)),
+            ),
+            mk_c14_leg(1, "RE7", so, sf, 1, 2, m(60), m(98), None, None),
+        ];
+        assert!(
+            !prune_same_train_bypass(&tt_c14, &is_dest, &c_b, WalkPace::Normal, vec![overtake])
+                .is_empty(),
+            "catchable faster overtake must remain allowed"
         );
     }
 }
