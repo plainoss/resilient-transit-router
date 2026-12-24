@@ -414,20 +414,26 @@ fn rescore_candidate(
                         leg.board_stop_idx,
                         leg.base_transfer_walk_before_sec,
                     );
+                    let base_floor_min = (paced_walk_min * 0.7).max(1.5);
                     let hub_floor_min =
                         (f64::from(floor_sec) / 60.0).max(if leg.transfer_is_same_platform {
                             1.5
                         } else {
                             2.0
                         });
+                    // Cap the hub floor at baseline's floor so Fast pace never pushes
+                    // the guided distribution above baseline, and preserve `req.walk_pace`
+                    // so Relaxed3/Relaxed5 keep their wider right-skewed walk tail.
+                    let eff_floor_min = hub_floor_min.min(base_floor_min);
                     let guided_walk_min = (paced_walk_min.max(1.0)
                         - f64::from(sugg.estimated_savings_sec) / 60.0)
-                        .max(hub_floor_min);
+                        .max(eff_floor_min)
+                        .min(paced_walk_min.max(1.0));
                     walk_triangular_params_with_platform(
                         guided_walk_min,
-                        hub_floor_min,
+                        eff_floor_min,
                         false,
-                        WalkPace::Fast,
+                        req.walk_pace,
                         leg.transfer_is_same_platform,
                         leg.transfer_is_same_island,
                         leg.transfer_distance_m,
@@ -2361,6 +2367,58 @@ mod tests {
             p_guid > p_base + 0.15,
             "expected guided {p_guid} > baseline {p_base}"
         );
+
+        // With `WalkPace::Fast` and base walk 300s (paced 3.5m < hub_floor_min 4.0m),
+        // guided must NOT be pushed above baseline.
+        let mut leg2_fast = leg2.clone();
+        leg2_fast.base_transfer_walk_before_sec = 300;
+        leg2_fast.transfer_walk_before_sec = 210;
+        let mut cand_fast = cand.clone();
+        cand_fast.legs = vec![leg1.clone(), leg2_fast];
+        let mut req_fast = make_req();
+        req_fast.walk_pace = WalkPace::Fast;
+        let fast_resp = score_candidates_with_context(
+            vec![cand_fast],
+            &fc_src,
+            &req_fast,
+            EpochSec::new(0),
+            &cfg,
+            Some(&ctx),
+        );
+        let fast_m = &fast_resp.itineraries[0].metrics;
+        let fast_base = fast_m.transfer_catch_probs[0];
+        let fast_guid = fast_m.guided_transfer_catch_probs[0].expect("expected guided fast prob");
+        assert!(
+            fast_guid >= fast_base,
+            "Fast guided {fast_guid} must not drop below baseline {fast_base}"
+        );
+
+        // With `WalkPace::Relaxed3` and `Relaxed5`, guided must stay >= baseline and
+        // respect `req.walk_pace` (wider tail -> strictly < 1.0 on the 6m buffer rather
+        // than saturating to 1.0 under hardcoded `WalkPace::Fast`).
+        for pace in [WalkPace::Relaxed3, WalkPace::Relaxed5] {
+            let mut req_p = make_req();
+            req_p.walk_pace = pace;
+            let resp_p = score_candidates_with_context(
+                vec![cand.clone()],
+                &fc_src,
+                &req_p,
+                EpochSec::new(0),
+                &cfg,
+                Some(&ctx),
+            );
+            let mp = &resp_p.itineraries[0].metrics;
+            let pb = mp.transfer_catch_probs[0];
+            let pg = mp.guided_transfer_catch_probs[0].expect("expected guided relaxed prob");
+            assert!(
+                pg >= pb,
+                "{pace:?} guided {pg} must not drop below baseline {pb}"
+            );
+            assert!(
+                pg < 0.999,
+                "{pace:?} guided {pg} should reflect wider {pace:?} walk tail, not hardcoded Fast"
+            );
+        }
 
         // With `is_user_override == true`: `guided_transfer_catch_probs[0]` MUST be `None`!
         let mut leg2_ov = leg2;
