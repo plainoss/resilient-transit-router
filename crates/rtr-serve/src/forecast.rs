@@ -248,7 +248,10 @@ pub(crate) fn compute_live_anchor_run_min(
         .arr_delay_sec(tidx, target_pos)
         .or_else(|| overlay.dep_delay_sec(tidx, target_pos))
         .map(|s| f64::from(s) / 60.0);
-    let d_obs = direct_d.or(last_live_delay)?;
+    if let Some(d_obs) = direct_d {
+        return Some((d_obs, 0.0));
+    }
+    let d_obs = last_live_delay?;
     let run_min = match last_live_pos.and_then(|p| stop_times.get(p)) {
         Some(p_st) => ((target_st.arr.get() - p_st.dep.get()).max(0) as f64) / 60.0,
         None => ((target_st.arr.get() - first_dep_sec).max(0) as f64) / 60.0,
@@ -319,24 +322,29 @@ pub(crate) fn build_anchored_forecast<'a>(
                 continue;
             }
             let uid = leg.run_key.journey_uid();
-            let key = (uid.clone(), leg.alight_seq);
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let Some(fc) = base.event_forecast(uid, leg.alight_seq) else {
-                continue;
-            };
             let tidx = TripIdx(leg.trip_idx);
             let stop_times = tt.stop_times_of_trip(tidx);
-            let Some(target_pos) = stop_times.iter().position(|st| st.seq == leg.alight_seq) else {
-                continue;
-            };
-            let Some((d_obs, run_min)) = compute_live_anchor_run_min(tt, overlay, tidx, target_pos)
-            else {
-                continue;
-            };
-            if let Some(anchored) = anchor_forecast_to_live_delay(fc, Some(d_obs), run_min, false) {
-                overrides.insert(key, anchored);
+            for seq in [leg.board_seq, leg.alight_seq] {
+                let key = (uid.clone(), seq);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let Some(fc) = base.event_forecast(uid, seq) else {
+                    continue;
+                };
+                let Some(target_pos) = stop_times.iter().position(|st| st.seq == seq) else {
+                    continue;
+                };
+                let Some((d_obs, run_min)) =
+                    compute_live_anchor_run_min(tt, overlay, tidx, target_pos)
+                else {
+                    continue;
+                };
+                if let Some(anchored) =
+                    anchor_forecast_to_live_delay(fc, Some(d_obs), run_min, false)
+                {
+                    overrides.insert(key, anchored);
+                }
             }
         }
     }
@@ -412,5 +420,162 @@ impl ForecastSource for ForecastSnapshot {
         journey_uid: &JourneyUidV2,
     ) -> Option<Option<&[(u32, StopEventForecast)]>> {
         self.source.trip_events(journey_uid)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use rtr_core::{
+        ClusterEpoch, FeedId, LevelTag, OpenLicense, RealtimeState, RouteId, SchedEpoch, StopId,
+        TripId, TzId,
+    };
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopEventRt, StopTime, TimetableBuilder,
+        TransferPolicy, TripRt,
+    };
+
+    #[test]
+    fn direct_live_delay_at_target_pos_uses_zero_run_min() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("f").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "11".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let s0 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("s0").unwrap(),
+                name: "A".into(),
+                lat: 49.0,
+                lon: 8.0,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("s1").unwrap(),
+                name: "B".into(),
+                lat: 49.1,
+                lon: 8.1,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s2 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("s2").unwrap(),
+                name: "C".into(),
+                lat: 49.2,
+                lon: 8.2,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("l").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "RE1".into(),
+                long_name: String::new(),
+                route_type: 2,
+                service_class: "RE".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let base = 1_798_100_000_i64;
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("t0").unwrap(),
+            service_date: d,
+            short_name: String::new(),
+            headsign: String::new(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s0,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(base),
+                        dep: SchedEpoch::from_utc(base),
+                        seq: 0,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(base + 900),
+                        dep: SchedEpoch::from_utc(base + 960),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s2,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(base + 1860),
+                        dep: SchedEpoch::from_utc(base + 1860),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let tidx = tt.trip_idx(&TripId::new("t0").unwrap(), d).unwrap();
+        let mut ov = RtOverlay::empty();
+        ov.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Delayed(600),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(300), Some(300)),
+                    StopEventRt::from_delays(Some(600), Some(600)),
+                    StopEventRt::NO_DATA,
+                ],
+                ..TripRt::NO_DATA
+            },
+        );
+        // Direct observation at stop 1 must report run_min = 0.0 (no decay from stop 0).
+        assert_eq!(
+            compute_live_anchor_run_min(&tt, &ov, tidx, 1),
+            Some((10.0, 0.0))
+        );
+        // Downstream stop 2 without direct observation decays by elapsed 15m from stop 1.
+        assert_eq!(
+            compute_live_anchor_run_min(&tt, &ov, tidx, 2),
+            Some((10.0, 15.0))
+        );
     }
 }

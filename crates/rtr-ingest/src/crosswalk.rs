@@ -1391,8 +1391,9 @@ impl TripMatcher {
         };
 
         // Rank: (endpoint_tier: 0 = exact first/last, 1 = sub-path containment,
-        //        exact_cat_mismatch: false = exact category match, true = family-only).
-        let mut best_rank: Option<(u8, bool)> = None;
+        //        exact_cat_mismatch: false = exact category match, true = family-only,
+        //        diff_i64: closer scheduled timestamp breaks remaining ties).
+        let mut best_rank: Option<(u8, bool, i64)> = None;
         let mut best_trip: Option<TripIdx> = None;
         let mut tied = false;
 
@@ -1460,7 +1461,7 @@ impl TripMatcher {
 
                 let tr_cat = normalize_train_category(&line.service_class);
                 let exact_cat_mismatch = norm_cat.is_empty() || norm_cat != tr_cat;
-                let rank = (tier, exact_cat_mismatch);
+                let rank = (tier, exact_cat_mismatch, diff_i64);
                 match best_rank {
                     None => {
                         best_rank = Some(rank);
@@ -1518,6 +1519,36 @@ impl TripMatcher {
             }
         }
         best.map(|(_, pos)| pos)
+    }
+}
+
+/// Formats a live numeric long-distance train number override for `TripRt`.
+///
+/// Only accepts `HS`/`IC` category families and ASCII-digit train numbers
+/// (leading zeros stripped). When the matched static `Line::service_class` is
+/// opaque `"FV"` (e.g. `WS` for WESTbahn or numeric TGV routes), formats as
+/// `"<CAT> <NUM>"` so the API displays `"WB 965"` rather than `"FV 965"`.
+pub fn format_fv_train_number_override(
+    category: &str,
+    raw_num: &str,
+    trip_service_class: &str,
+) -> Option<String> {
+    if !matches!(train_category_family(category), "HS" | "IC") {
+        return None;
+    }
+    let trimmed = raw_num.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let norm = trimmed.trim_start_matches('0');
+    let clean_num = if norm.is_empty() { "0" } else { norm };
+    if trip_service_class.eq_ignore_ascii_case("FV") {
+        Some(format!(
+            "{} {clean_num}",
+            normalize_train_category(category)
+        ))
+    } else {
+        Some(clean_num.to_string())
     }
 }
 
@@ -3002,5 +3033,126 @@ mod tests {
             120,
         );
         assert_eq!(hit, tt.trip_idx(&TripId::new("j7m2").unwrap(), d));
+    }
+
+    #[test]
+    fn match_by_single_stop_prefers_closer_timestamp_when_tier_and_cat_tie() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "88".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let base = 1_798_105_920_i64;
+        let muc = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8000261").unwrap(),
+                name: "München Hbf".into(),
+                lat: 48.1402,
+                lon: 11.5583,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let dest = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8000284").unwrap(),
+                name: "Nürnberg Hbf".into(),
+                lat: 49.4456,
+                lon: 11.0829,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let l_ice = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ice25").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "ICE 25".into(),
+                long_name: String::new(),
+                route_type: 2,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        for (id, off) in [("exact", 0i64), ("offset59", 59i64)] {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: l_ice,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: String::new(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        muc,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(base + off),
+                            dep: SchedEpoch::from_utc(base + off),
+                            seq: 0,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        dest,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(base + off + 3600),
+                            dep: SchedEpoch::from_utc(base + off + 3600),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        let tt = b.build().unwrap();
+        let matcher = TripMatcher::build(&tt);
+        let c_muc = tt.cluster_of(rtr_timetable::StopIdx(muc)).unwrap();
+        let c_dest = tt.cluster_of(rtr_timetable::StopIdx(dest)).unwrap();
+        assert_eq!(
+            matcher.match_by_single_stop_and_endpoints(
+                &tt,
+                c_muc,
+                TripEventKind::Departure,
+                EpochSec::new(base),
+                "ICE",
+                Some(c_muc),
+                Some(c_dest),
+                120,
+            ),
+            tt.trip_idx(&TripId::new("exact").unwrap(), d)
+        );
+        // Shared FV train-number override formatter.
+        assert_eq!(
+            format_fv_train_number_override("ICE", "00593", "ICE"),
+            Some("593".to_string())
+        );
+        assert_eq!(
+            format_fv_train_number_override("WB", "0965", "FV"),
+            Some("WB 965".to_string())
+        );
+        assert_eq!(format_fv_train_number_override("RE", "17631", "RE"), None);
     }
 }
