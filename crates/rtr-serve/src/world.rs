@@ -26,6 +26,7 @@ use rtr_routing::{
     TimetableCouplingIndex, TimetableRtView, build_static_corridor_graph,
     compute_route_delay_bounds,
 };
+use rtr_timetable::rt_overlay::sanitize_overlay;
 use rtr_timetable::station_search::StationSearchIndex;
 use rtr_timetable::{
     FeedRtMeta, RtOverlay, Timetable, TripIdx, TripRt, merge_open_rt_overlays, merge_rt_overlays,
@@ -1426,34 +1427,44 @@ impl World {
         });
 
         // 3. Build served overlay borrowing gated via GatedPayload::inner().
-        let (mut served, fallback_active) = match (mode, &gated) {
-            (RtMergeMode::Layered, Some(g)) if !circuit_open => {
-                let merged = match &tt_opt {
-                    Some(tt) => merge_rt_overlays(tt, &open_base, g.inner(), served_gen),
-                    None => clone_overlay_with_gen(g.inner(), served_gen),
-                };
-                (merged, openboards_enabled && !gated_fresh)
-            }
+        let (mut served, fallback_active, already_sanitized) = match (mode, &gated) {
+            (RtMergeMode::Layered, Some(g)) if !circuit_open => match &tt_opt {
+                Some(tt) => (
+                    merge_rt_overlays(tt, &open_base, g.inner(), served_gen),
+                    openboards_enabled && !gated_fresh,
+                    true,
+                ),
+                None => (
+                    clone_overlay_with_gen(g.inner(), served_gen),
+                    openboards_enabled && !gated_fresh,
+                    false,
+                ),
+            },
             (RtMergeMode::Layered, _) => (
                 clone_overlay_with_gen(&open_base, served_gen),
                 openboards_enabled,
+                false,
             ),
             (RtMergeMode::Failover, Some(g)) if gated_fresh => {
-                (clone_overlay_with_gen(g.inner(), served_gen), false)
+                (clone_overlay_with_gen(g.inner(), served_gen), false, false)
             }
             (RtMergeMode::Failover, _) => (
                 clone_overlay_with_gen(&open_base, served_gen),
                 openboards_enabled,
+                false,
             ),
             (RtMergeMode::PrimaryOnly, Some(g)) => {
-                (clone_overlay_with_gen(g.inner(), served_gen), false)
+                (clone_overlay_with_gen(g.inner(), served_gen), false, false)
             }
             (RtMergeMode::PrimaryOnly, None) => {
                 let mut empty = RtOverlay::empty();
                 empty.generation = served_gen;
-                (empty, false)
+                (empty, false, true)
             }
         };
+        if !already_sanitized && let Some(tt) = tt_opt.as_ref() {
+            sanitize_overlay(tt, &mut served);
+        }
 
         let commercial_gated_active = served.contains_commercial_gated()
             || matches!(
@@ -2551,5 +2562,113 @@ mod tests {
         assert!(world.overlay().contains_commercial_gated());
         assert!(!world.open_overlay().contains_commercial_gated());
         assert!(world.rt_commercial_gated_active());
+    }
+
+    #[test]
+    fn failover_primary_only_and_circuit_open_paths_sanitize_terminus_mismatch() {
+        let make_terminus_ov = |dep_delay: i32, ts: i64| {
+            let mut ov = RtOverlay::empty();
+            ov.snapshot_ts = Some(EpochSec::new(ts));
+            ov.set_trip(
+                TripIdx(0),
+                TripRt {
+                    trip_delay_sec: None,
+                    state: RealtimeState::Early(dep_delay),
+                    stop_events: vec![
+                        StopEventRt::from_delays(Some(0), Some(0)),
+                        StopEventRt::from_delays(Some(0), Some(dep_delay)),
+                    ],
+                    update_ts: Some(EpochSec::new(ts)),
+                    track_overrides: Vec::new(),
+                },
+            );
+            ov
+        };
+
+        // 1. PrimaryOnly: 0/-900 terminus mismatch repaired -> arr=0, dep=None, Scheduled.
+        let (tt, tidx) = test_timetable();
+        let w_primary = World::new(900, EpochSec::new(1000));
+        w_primary.install_timetable(Arc::clone(&tt));
+        w_primary.set_rt_merge_mode(RtMergeMode::PrimaryOnly);
+        let ep = w_primary.epoch();
+        assert!(w_primary.publish_gated_overlay(
+            ep,
+            GatedPayload::new_commercial_gated(make_terminus_ov(-900, 1010)),
+            HealthCounters::new(900),
+        ));
+        let ov_p = w_primary.overlay();
+        assert_eq!(ov_p.arr_delay_sec(tidx, 1), Some(0));
+        assert_eq!(ov_p.dep_delay_sec(tidx, 1), None);
+        assert_eq!(ov_p.stop_event(tidx, 1).state, RealtimeState::Scheduled);
+        assert_eq!(ov_p.trip_state(tidx), RealtimeState::Scheduled);
+
+        // 2. Failover (fresh gated): 0/-900 repaired, while < 15m (0/-600) stays untouched.
+        let w_fail = World::new(900, EpochSec::new(1000));
+        w_fail.install_timetable(Arc::clone(&tt));
+        w_fail.set_rt_merge_mode(RtMergeMode::Failover);
+        let ep = w_fail.epoch();
+        assert!(w_fail.publish_gated_overlay(
+            ep,
+            GatedPayload::new_commercial_gated(make_terminus_ov(-900, 1010)),
+            HealthCounters::new(900),
+        ));
+        assert_eq!(w_fail.overlay().dep_delay_sec(tidx, 1), None);
+        assert_eq!(w_fail.overlay().trip_state(tidx), RealtimeState::Scheduled);
+
+        assert!(w_fail.publish_gated_overlay(
+            ep,
+            GatedPayload::new_commercial_gated(make_terminus_ov(-600, 1020)),
+            HealthCounters::new(900),
+        ));
+        assert_eq!(w_fail.overlay().dep_delay_sec(tidx, 1), Some(-600));
+        assert_eq!(
+            w_fail.overlay().trip_state(tidx),
+            RealtimeState::Early(-600)
+        );
+
+        // 3. Layered circuit-open (open_base re-combining arr=0 and dep=-900 via history).
+        let w_cb = World::new(900, EpochSec::new(1000));
+        w_cb.install_timetable(Arc::clone(&tt));
+        w_cb.set_rt_merge_mode(RtMergeMode::Layered);
+        w_cb.set_rt_openboards_enabled(true);
+        w_cb.set_openboards_circuit_open(true);
+        let ep = w_cb.epoch();
+        let mut t1 = RtOverlay::empty();
+        t1.snapshot_ts = Some(EpochSec::new(1010));
+        t1.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Scheduled,
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(0), Some(0)),
+                    StopEventRt::from_delays(Some(0), None),
+                ],
+                update_ts: Some(EpochSec::new(1010)),
+                track_overrides: Vec::new(),
+            },
+        );
+        let mut t2 = RtOverlay::empty();
+        t2.snapshot_ts = Some(EpochSec::new(1020));
+        t2.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: None,
+                state: RealtimeState::Early(-900),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(0), Some(0)),
+                    StopEventRt::from_delays(None, Some(-900)),
+                ],
+                update_ts: Some(EpochSec::new(1020)),
+                track_overrides: Vec::new(),
+            },
+        );
+        assert!(w_cb.publish_overlay(ep, t1, HealthCounters::new(900)));
+        assert!(w_cb.publish_overlay(ep, t2, HealthCounters::new(900)));
+        let ov_cb = w_cb.overlay();
+        assert_eq!(ov_cb.arr_delay_sec(tidx, 1), Some(0));
+        assert_eq!(ov_cb.dep_delay_sec(tidx, 1), None);
+        assert_eq!(ov_cb.stop_event(tidx, 1).state, RealtimeState::Scheduled);
+        assert_eq!(ov_cb.trip_state(tidx), RealtimeState::Scheduled);
     }
 }
