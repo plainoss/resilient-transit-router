@@ -16,6 +16,8 @@ import {
   fmtDbStatus,
   fmtFeedFreshness,
   fmtTime,
+  formatTrainLabel,
+  ledgerColumnLabels,
   legDbArrDelay,
   legDbDepDelay,
   legEstArrDelay,
@@ -303,7 +305,10 @@ export function TripTrajectoryRoute() {
         </button>
         <div className="detail-modal-title-wrap">
           {(() => {
-            const rShort = trajectory?.route_short || leg?.route_short || tripId;
+            const rShort = formatTrainLabel(
+              trajectory?.route_short || leg?.route_short || tripId,
+              trajectory?.train_cat || leg?.train_cat
+            );
             const prod = productColors(classifyTransitProduct(rShort, trajectory?.train_cat || leg?.train_cat));
             return (
               <h3 id="trip-modal-title" className="trip-title-row">
@@ -352,7 +357,7 @@ export function TripTrajectoryRoute() {
               }
             >
               {lg.trip_id === tripId && <IconCheck size={15} />}
-              <span>{lg.route_short}</span>
+              <span>{formatTrainLabel(lg.route_short, lg.train_cat)}</span>
             </button>
           ))}
         </div>
@@ -407,14 +412,20 @@ export function TripTrajectoryRoute() {
 
         {!loading && trajectory && (
           <>
-            {stops.length > 0 && (
-              <div className="trip-stops-head trip-stops-head-ledger" aria-label="Stop table columns">
-                <span className="ledger-col-hdr">DB</span>
-                <span className="ledger-col-hdr">Est</span>
-                <span aria-hidden="true" />
-                <span>Stop (arr / dep)</span>
-              </div>
-            )}
+            {stops.length > 0 && (() => {
+              const hasAnyLiveStop = stops.some(
+                (st) => st.live_dep_delay_min != null || st.live_arr_delay_min != null || st.live_canceled
+              );
+              const stopLabels = ledgerColumnLabels(hasAnyLiveStop);
+              return (
+                <div className="trip-stops-head trip-stops-head-ledger" aria-label="Stop table columns">
+                  <span className="ledger-col-hdr">{stopLabels.leftCol}</span>
+                  <span className="ledger-col-hdr">Est</span>
+                  <span aria-hidden="true" />
+                  <span>Stop (arr / dep)</span>
+                </div>
+              );
+            })()}
             <div className="trip-stop-list">
               {upstreamStops.length > 0 && (
                 <button

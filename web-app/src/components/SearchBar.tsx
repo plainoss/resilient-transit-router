@@ -556,14 +556,20 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
                 <button
                   type="button"
                   className="btn btn-tonal btn-sm time-reset-btn"
-                  aria-label={isToday ? 'Reset departure time to now' : 'Clear departure time (start at 05:00)'}
+                  aria-label={
+                    timeMode === 'arr'
+                      ? 'Clear arrival deadline'
+                      : isToday
+                      ? 'Reset departure time to now'
+                      : 'Clear departure time (start at 05:00)'
+                  }
                   onClick={() => {
                     setTimeVal('');
                     setTimeMode('dep');
                     onUpdateSearch({ time: undefined, timeMode: 'dep', winStart: undefined });
                   }}
                 >
-                  {isToday ? 'Now' : 'Clear'}
+                  {isToday && timeMode === 'dep' ? 'Now' : 'Clear'}
                 </button>
               )}
             </div>

@@ -5,6 +5,7 @@ import {
   buildDelayPdfCurve,
   fmtDur,
   fmtTime,
+  formatTrainLabel,
   itinEffArr,
   legEffDep,
   matchPeakIdx,
@@ -509,7 +510,7 @@ export function UnifiedHistograms({
           <div className="hist-panel">
             <div className="hist-head">
               <span>
-                {shortHubName(tn.station_name)}: {incLeg?.route_short} arrival delay
+                {shortHubName(tn.station_name)}: {formatTrainLabel(incLeg?.route_short, incLeg?.train_cat)} arrival delay
               </span>
               <span className="muted">
                 {tn.walk_min_bound != null && tn.walk_max_bound != null
@@ -821,7 +822,7 @@ export function UnifiedHistograms({
                 <>
                   {tn.is_delayed_earlier_catch && nextLeg && (
                     <div className="hist-readout muted" style={{ marginBottom: 8 }}>
-                      Outgoing {nextLeg.route_short} (sched. {fmtTime(nextLeg.dep_min)}) is running late (~
+                      Outgoing {formatTrainLabel(nextLeg.route_short, nextLeg.train_cat)} (sched. {fmtTime(nextLeg.dep_min)}) is running late (~
                       {fmtTime(legEffDep(nextLeg))}) — miss risk includes early train recovery.
                     </div>
                   )}
@@ -842,7 +843,7 @@ export function UnifiedHistograms({
                       <span className="outcome-dot" style={{ background: 'var(--good)' }} aria-hidden="true" />
                       <div className="outcome-left">
                         <strong>
-                          {nextLeg?.route_short || 'Next'}{' '}
+                          {formatTrainLabel(nextLeg?.route_short, nextLeg?.train_cat) || 'Next'}{' '}
                           {nextLeg?.is_delayed_earlier_catch
                             ? `~${fmtTime(legEffDep(nextLeg))} (sched. ${fmtTime(nextLeg.dep_min)})`
                             : fmtTime(nextLeg?.dep_min || 0)}

@@ -32,6 +32,7 @@ import {
   fmtDur,
   fmtFeedFreshness,
   fmtTime,
+  formatTrainLabel,
   itinEffDur,
   itinEstArrMin,
   itinEstDepMin,
@@ -509,7 +510,7 @@ export function ConnectionDetailRoute() {
                             onClick={() => setSimLegIdx(li)}
                           >
                             {li === simLegIdx && <IconCheck size={14} />}
-                            <span>{lg.route_short}</span>
+                            <span>{formatTrainLabel(lg.route_short, lg.train_cat)}</span>
                           </button>
                         ))}
                       </div>
@@ -525,7 +526,7 @@ export function ConnectionDetailRoute() {
                           aria-pressed={Boolean(activeLegSim && !activeLegSim.canceled && activeLegSim.delayMin === 15)}
                           onClick={() => injectDisruption(simLeg.trip_id, 15, false)}
                         >
-                          +15m on {simLeg.route_short}
+                          +15m on {formatTrainLabel(simLeg.route_short, simLeg.train_cat)}
                         </button>
                         <button
                           type="button"
@@ -922,7 +923,7 @@ export function ConnectionDetailRoute() {
                                     className="itin-route-pill"
                                     style={{ background: prod.bg, color: prod.fg }}
                                   >
-                                    {lg.route_short}
+                                    {formatTrainLabel(lg.route_short, lg.train_cat)}
                                   </span>
                                   {lg.terminus_name && (
                                     <span className="itin-headsign muted">

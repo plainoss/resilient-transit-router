@@ -401,6 +401,29 @@ export function itinEffDur(it: ResilientItinerary): number {
   return it.effective_duration_min ?? it.scheduled_duration_min;
 }
 
+export function formatTrainLabel(routeShort?: string | null, trainCat?: string | null): string {
+  const raw = String(routeShort || '').trim().replace(/\s+/g, ' ');
+  const cat = String(trainCat || '').trim();
+  if (!raw) return cat;
+  // Deduplicate doubled leading category tokens emitted by some cross-border GTFS feeds
+  // (e.g. "IC IC" -> "IC", "EC ECM" -> "ECM", "ICE ICE 11" -> "ICE 11").
+  const parts = raw.split(' ');
+  if (parts.length >= 2) {
+    const p0 = parts[0].toUpperCase();
+    const p1 = parts[1].toUpperCase();
+    if (p1 === p0 || (p1.startsWith(p0) && /^[A-Z0-9]/.test(p1.slice(p0.length)))) {
+      return parts.slice(1).join(' ');
+    }
+  }
+  if (!cat) return raw;
+  const rawUp = raw.toUpperCase();
+  const catUp = cat.toUpperCase();
+  if (rawUp === catUp || rawUp.startsWith(`${catUp} `) || rawUp.startsWith(catUp)) {
+    return raw;
+  }
+  return `${cat} ${raw}`;
+}
+
 export function fastestFilterLabel(
   fastestOnly: boolean,
   hiddenInWin: number,
@@ -1204,7 +1227,7 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         a: legEffDep(lg),
         b: legEffArr(lg),
         l: i,
-        t: lg.route_short,
+        t: formatTrainLabel(lg.route_short, lg.train_cat),
         overrun: legShadowOverrun(lg),
       })),
       waits: tns.flatMap((tn, i) => {
@@ -1291,7 +1314,7 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         a: legEffDep(lg),
         b: legEffArr(lg),
         l: k,
-        t: lg.route_short,
+        t: formatTrainLabel(lg.route_short, lg.train_cat),
         dim: true,
       }));
       let prevTailB = prevArr;
@@ -1371,7 +1394,7 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         keepPrefix: ti + 1,
         impact: `${
           hasItinForecast
-            ? `${pct(jp)} overall (${pct(condP)} if aboard ${incLeg.route_short}): `
+            ? `${pct(jp)} overall (${pct(condP)} if aboard ${formatTrainLabel(incLeg.route_short, incLeg.train_cat)}): `
             : 'If missed (forecast unavailable): '
         }${
           fb.is_recovery_fallback

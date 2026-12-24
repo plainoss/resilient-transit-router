@@ -3,6 +3,7 @@ import {
   classifyTransitProduct,
   fmtDur,
   fmtTime,
+  formatTrainLabel,
   hasUnabsorbedChronicTrain,
   itinEffArr,
   itinEffDep,
@@ -83,7 +84,7 @@ function buildCompactTimeMapper(
     if (dep > cursor) {
       intervals.push({ a: cursor, b: dep, minW: 5, w: 0, x1: 0, x2: 0 });
     }
-    const minLegW = Math.min(54, Math.max(24, estTextWidth(lg.route_short, 10) + 8));
+    const minLegW = Math.min(54, Math.max(24, estTextWidth(formatTrainLabel(lg.route_short, lg.train_cat), 10) + 8));
     intervals.push({ a: dep, b: arr, minW: minLegW, w: 0, x1: 0, x2: 0 });
     cursor = arr;
   });
@@ -188,7 +189,8 @@ export function OverviewTimeline({
     const rawW = x2 - x1;
     const nextStart = i < (it.legs || []).length - 1 ? activeXFn(legEffDep(it.legs[i + 1])) - (compact ? 1.5 : 2) : vbW;
     const maxAvail = i < (it.legs || []).length - 1 ? Math.max(8, nextStart - x1) : vbW - x1;
-    const compactRoute = (lg.route_short || '').replace(/\s+/g, '');
+    const label = formatTrainLabel(lg.route_short, lg.train_cat);
+    const compactRoute = label.replace(/\s+/g, '');
     const minLabelW = estTextWidth(compactRoute, 8.5) + 5;
     const drawW = compact
       ? Math.max(Math.min(20, maxAvail), Math.min(rawW, maxAvail))
@@ -197,11 +199,12 @@ export function OverviewTimeline({
     const dotW = live?.agreed ? (compact ? 8 : 9) : 0;
     const badgeBoxW = live ? Math.max(compact ? 24 : 26, live.text.length * (compact ? 5.9 : 6.2) + (compact ? 8 : 10)) : 0;
     const badgeW = badgeBoxW + dotW;
-    const routeW = compact ? estTextWidth(lg.route_short, 11.5) : lg.route_short.length * 6.6;
+    const routeW = compact ? estTextWidth(label, 11.5) : label.length * 6.6;
     const canFitInline = Boolean(live && drawW >= routeW + badgeW + (compact ? 11 : 14));
     const idealAboveX = Math.max(2, Math.min(vbW - badgeW - 2, x1 + drawW / 2 - badgeW / 2));
     return {
       lg,
+      label,
       x1,
       x2,
       drawW,
@@ -258,7 +261,7 @@ export function OverviewTimeline({
       const fitsLarge = compact ? g.drawW >= g.routeW + 7 : g.drawW >= g.routeW + 8;
       const fitsSmall =
         !fitsLarge &&
-        (compact ? g.drawW >= estTextWidth(g.lg.route_short, 10) + 5 : g.drawW >= g.lg.route_short.length * 5.2 + 4);
+        (compact ? g.drawW >= estTextWidth(g.label, 10) + 5 : g.drawW >= g.label.length * 5.2 + 4);
       const fitsTiny = !fitsLarge && !fitsSmall && g.drawW >= estTextWidth(g.compactRoute, 8.5) + 3;
       if (!fitsLarge && !fitsSmall && !fitsTiny) {
         const tw = estTextWidth(g.compactRoute, 9.5) + 4;
@@ -339,7 +342,7 @@ export function OverviewTimeline({
 
   const anyTinyLabelAbove = legGeom.some((g) => {
     const fitsLarge = compact ? g.drawW >= g.routeW + 7 : g.drawW >= g.routeW + 8;
-    const fitsSmall = !fitsLarge && (compact ? g.drawW >= estTextWidth(g.lg.route_short, 10) + 5 : g.drawW >= g.lg.route_short.length * 5.2 + 4);
+    const fitsSmall = !fitsLarge && (compact ? g.drawW >= estTextWidth(g.label, 10) + 5 : g.drawW >= g.label.length * 5.2 + 4);
     const fitsTiny = !fitsLarge && !fitsSmall && g.drawW >= estTextWidth(g.compactRoute, 8.5) + 3;
     return !fitsLarge && !fitsSmall && !fitsTiny && !g.liveAbove;
   });
@@ -384,16 +387,16 @@ export function OverviewTimeline({
           );
         })}
 
-        {legGeom.map(({ lg, x1, drawW, live, dotW, badgeBoxW, badgeW, routeW, compactRoute, liveInline, liveAbove, aboveBadgeX }, i) => {
-          const clr = productColors(classifyTransitProduct(lg.route_short, lg.train_cat));
+        {legGeom.map(({ lg, label, x1, drawW, live, dotW, badgeBoxW, badgeW, routeW, compactRoute, liveInline, liveAbove, aboveBadgeX }, i) => {
+          const clr = productColors(classifyTransitProduct(label, lg.train_cat));
           const { overrun, barW, lane } = overrunMeta[i];
           const shClr = overrun >= 12 ? 'var(--bad)' : 'var(--mid)';
           const fitsLarge = compact
             ? drawW >= routeW + 7
             : drawW >= routeW + 8;
           const fitsSmall = !fitsLarge && (compact
-            ? drawW >= estTextWidth(lg.route_short, 10) + 5
-            : drawW >= lg.route_short.length * 5.2 + 4);
+            ? drawW >= estTextWidth(label, 10) + 5
+            : drawW >= label.length * 5.2 + 4);
           const fitsTiny = !fitsLarge && !fitsSmall && drawW >= estTextWidth(compactRoute, 8.5) + 3;
           const fitsMicro =
             !fitsLarge && !fitsSmall && !fitsTiny && liveAbove && drawW >= estTextWidth(compactRoute, 7.5) + 1;
@@ -421,7 +424,7 @@ export function OverviewTimeline({
 
           return (
             <g key={`lg-${i}`}>
-              <title>{lg.route_short}</title>
+              <title>{label}</title>
               <rect
                 className="overview-leg-pill"
                 x={x1.toFixed(1)}
@@ -447,7 +450,7 @@ export function OverviewTimeline({
                     fill={clr.fg}
                     textDecoration={live.isCanceled ? 'line-through' : undefined}
                   >
-                    {lg.route_short}
+                    {label}
                   </text>
                   {live.agreed && (
                     <circle
@@ -502,7 +505,7 @@ export function OverviewTimeline({
                       fill={clr.fg}
                       textDecoration={live?.isCanceled ? 'line-through' : undefined}
                     >
-                      {fitsTiny || fitsMicro ? compactRoute : lg.route_short}
+                      {fitsTiny || fitsMicro ? compactRoute : label}
                     </text>
                   ) : !liveAbove ? (
                     <text
