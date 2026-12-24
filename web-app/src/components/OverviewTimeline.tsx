@@ -4,6 +4,7 @@ import {
   formatOverviewFallbackLabel,
   formatTrainLabel,
   hasUnabsorbedChronicTrain,
+  isStayOnBoardFallback,
   itinEffArr,
   itinEffDep,
   legDbAgrees,
@@ -171,6 +172,7 @@ export function OverviewTimeline({
   const effDep = itinEffDep(it);
   const effArr = itinEffArr(it);
   const fb = it.is_canceled ? null : topFallbackOf(it);
+  const fbStayOnBoard = fb ? isStayOnBoardFallback({ trip_id: fb.incTripId ?? '' }, fb) : false;
   const whEnd = fb ? Math.round(fb.expected_final_arr_min) : 0;
   const compactMapper = compact ? buildCompactTimeMapper(it, showDelayShadows, 2, endCap, whEnd) : null;
   const activeXFn = compactMapper ? compactMapper.xFn : xFn;
@@ -353,7 +355,7 @@ export function OverviewTimeline({
     ? whiskerY + (compact ? 6 : 10)
     : barY + barH + (compact ? (hasSecondOverrunLane ? 13.5 : hasAnyOverrun ? 9 : 4) : 8);
   const desktopLabel = !compact && fb
-    ? formatOverviewFallbackLabel(it, effArr, effDep, fb, jp, false)
+    ? formatOverviewFallbackLabel(it, effArr, effDep, fb, jp, false, fbStayOnBoard)
     : '';
   const desktopEstW = desktopLabel.length * 6.0;
   const fitsDesktopRight = Boolean(!compact && desktopLabel && ex + 6 + desktopEstW < vbW - 4);
@@ -618,7 +620,7 @@ export function OverviewTimeline({
 
       {fb && (compact || !fitsDesktopRight) && (
         <div className="overview-fb-note" style={{ color: whClr }}>
-          {formatOverviewFallbackLabel(it, effArr, effDep, fb, jp, true)}
+          {formatOverviewFallbackLabel(it, effArr, effDep, fb, jp, true, fbStayOnBoard)}
         </div>
       )}
     </div>

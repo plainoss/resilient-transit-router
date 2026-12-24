@@ -7,6 +7,7 @@ import {
   fmtTime,
   formatFallbackTitle,
   formatTrainLabel,
+  isStayOnBoardFallback,
   itinEffArr,
   legEffDep,
   matchPeakIdx,
@@ -906,7 +907,7 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                   >
                     <span className="outcome-dot" style={{ background: zoneClr }} aria-hidden="true" />
                     <div className="outcome-left">
-                      <strong>{formatFallbackTitle(fb, true)}</strong>
+                      <strong>{formatFallbackTitle(fb, true, isStayOnBoardFallback(it.legs?.[hi], fb))}</strong>
                       <span className="muted">
                         {rngTxt}
                         {showOverall ? ` · ${jTxt} overall` : ''}

@@ -5139,6 +5139,7 @@ fn build_cascade_scenarios_for_view(
         .effective_duration_min
         .unwrap_or((eff_arr - eff_dep).max(1.0));
     let conv_fb = |fb: &FallbackOptionApiView| crate::planner_views::CascadeFallbackInput {
+        next_trip_id: fb.next_trip_id.clone(),
         next_route_short: fb.next_route_short.clone(),
         next_dep_min: fb.next_dep_min,
         next_eff_dep_min: fb.next_eff_dep_min,
@@ -5158,6 +5159,7 @@ fn build_cascade_scenarios_for_view(
             .fallback_legs
             .iter()
             .map(|fl| crate::planner_views::CascadeFallbackLegInput {
+                trip_id: fl.trip_id.clone(),
                 dep_min: fl.dep_min,
                 arr_min: fl.arr_min,
                 route_short: fl.route_short.clone(),
@@ -5181,6 +5183,7 @@ fn build_cascade_scenarios_for_view(
             .legs
             .iter()
             .map(|lg| crate::planner_views::CascadeLegInput {
+                trip_id: lg.trip_id.clone(),
                 route_short: lg.route_short.clone(),
                 eff_dep_min: lg.dep_min as f64 + lg.live_dep_delay_min.unwrap_or(0.0),
                 eff_arr_min: lg.arr_min as f64 + lg.live_arr_delay_min.unwrap_or(0.0),

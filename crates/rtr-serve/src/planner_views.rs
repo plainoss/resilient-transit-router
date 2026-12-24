@@ -295,6 +295,7 @@ pub struct CascadeScenarioView {
 
 #[derive(Debug, Clone)]
 pub struct CascadeFallbackLegInput {
+    pub trip_id: String,
     pub dep_min: i64,
     pub arr_min: i64,
     pub route_short: String,
@@ -304,6 +305,7 @@ pub struct CascadeFallbackLegInput {
 
 #[derive(Debug, Clone)]
 pub struct CascadeFallbackInput {
+    pub next_trip_id: String,
     pub next_route_short: String,
     pub next_dep_min: i64,
     pub next_eff_dep_min: f64,
@@ -334,6 +336,7 @@ pub struct CascadeTransferInput {
 
 #[derive(Debug, Clone)]
 pub struct CascadeLegInput {
+    pub trip_id: String,
     pub route_short: String,
     pub eff_dep_min: f64,
     pub eff_arr_min: f64,
@@ -698,17 +701,30 @@ pub fn build_cascade_scenarios(it: &CascadeItineraryInput) -> Vec<CascadeScenari
                 format!("departs {headway}m after {missed_lbl}")
             };
             segs.extend(tail_segs);
+            let first_fb_tid = fb
+                .fallback_legs
+                .first()
+                .map(|fl| fl.trip_id.as_str())
+                .filter(|id| !id.is_empty())
+                .unwrap_or(fb.next_trip_id.as_str());
+            let stay_on_board = !inc_leg.trip_id.is_empty() && first_fb_tid == inc_leg.trip_id;
+            let base_title = format!(
+                "{} {}",
+                fb.next_route_short,
+                fmt_hhmm(if fb.is_delayed_earlier_catch {
+                    fb.next_eff_dep_min.round() as i64
+                } else {
+                    fb.next_dep_min
+                })
+            );
+            let title = if stay_on_board {
+                format!("Stay on board {base_title}")
+            } else {
+                base_title
+            };
             scens.push(CascadeScenarioView {
                 id: format!("T{ti}F{orig_fi}"),
-                title: format!(
-                    "{} {}",
-                    fb.next_route_short,
-                    fmt_hhmm(if fb.is_delayed_earlier_catch {
-                        fb.next_eff_dep_min.round() as i64
-                    } else {
-                        fb.next_dep_min
-                    })
-                ),
+                title,
                 sub,
                 prob_val: jp,
                 prob: fmt_scenario_prob(jp, has_itin_fc && (tn.catch_prob.is_some() || jp > 0.0)),
@@ -844,6 +860,7 @@ mod tests {
             forecast_status: "beyond_horizon".into(),
             prob_no_missed_transfer: None,
             legs: vec![CascadeLegInput {
+                trip_id: "t1".into(),
                 route_short: "ICE 593".into(),
                 eff_dep_min: 600.0,
                 eff_arr_min: 720.0,
@@ -853,6 +870,7 @@ mod tests {
             }],
             transfer_nodes: vec![],
             origin_cancel_fallbacks: vec![CascadeFallbackInput {
+                next_trip_id: "t2".into(),
                 next_route_short: "ICE 595".into(),
                 next_dep_min: 660,
                 next_eff_dep_min: 660.0,
@@ -869,6 +887,7 @@ mod tests {
                 trigger_label: "If canceled".into(),
                 is_delayed_earlier_catch: false,
                 fallback_legs: vec![CascadeFallbackLegInput {
+                    trip_id: "t2".into(),
                     dep_min: 660,
                     arr_min: 780,
                     route_short: "ICE 595".into(),
@@ -902,6 +921,7 @@ mod tests {
             prob_no_missed_transfer: Some(0.82),
             legs: vec![
                 CascadeLegInput {
+                    trip_id: "re2".into(),
                     route_short: "RE 2".into(),
                     eff_dep_min: 600.0,
                     eff_arr_min: 650.0,
@@ -910,6 +930,7 @@ mod tests {
                     p_cancel: Some(0.01),
                 },
                 CascadeLegInput {
+                    trip_id: "ic87".into(),
                     route_short: "IC 87".into(),
                     eff_dep_min: 660.0,
                     eff_arr_min: 720.0,
@@ -925,6 +946,7 @@ mod tests {
                 min_transfer_min: 5,
                 catch_prob: Some(0.82),
                 fallbacks: vec![CascadeFallbackInput {
+                    next_trip_id: "ice593".into(),
                     next_route_short: "ICE 593".into(),
                     next_dep_min: 690,
                     next_eff_dep_min: 690.0,
@@ -941,6 +963,7 @@ mod tests {
                     trigger_label: "If ≥+6m late".into(),
                     is_delayed_earlier_catch: false,
                     fallback_legs: vec![CascadeFallbackLegInput {
+                        trip_id: "ice593".into(),
                         dep_min: 690,
                         arr_min: 750,
                         route_short: "ICE 593".into(),
@@ -964,7 +987,7 @@ mod tests {
         assert!(t_scens[1].delay_ext.is_some());
 
         // Empty missed_route_short must fall back to "the missed train" without trailing space.
-        let mut empty_missed = transfer_it;
+        let mut empty_missed = transfer_it.clone();
         empty_missed.transfer_nodes[0].fallbacks[0].missed_route_short = String::new();
         empty_missed.transfer_nodes[0].fallbacks[0].min_trigger_delay_min = 5;
         let em_scens = build_cascade_scenarios(&empty_missed);
@@ -973,5 +996,14 @@ mod tests {
             "unexpected sub: {}",
             em_scens[1].sub
         );
+
+        // Same-trip_id fallback labels clearly as "Stay on board".
+        let mut stay = transfer_it;
+        stay.transfer_nodes[0].fallbacks[0].next_trip_id = "re2".into();
+        stay.transfer_nodes[0].fallbacks[0].next_route_short = "RE 2".into();
+        stay.transfer_nodes[0].fallbacks[0].fallback_legs[0].trip_id = "re2".into();
+        stay.transfer_nodes[0].fallbacks[0].fallback_legs[0].route_short = "RE 2".into();
+        let stay_scens = build_cascade_scenarios(&stay);
+        assert_eq!(stay_scens[1].title, "Stay on board RE 2 11:30");
     }
 }

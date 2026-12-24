@@ -705,7 +705,7 @@ export function itinTopDbDivergence(
   return best ? { route: best.route, dbArrD: best.dbArrD, estArrD: best.estArrD } : null;
 }
 
-export type TopFallback = FallbackOption & { splitArr: number };
+export type TopFallback = FallbackOption & { splitArr: number; incTripId?: string };
 
 export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
   let best: TopFallback | null = null;
@@ -717,7 +717,7 @@ export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
       const mass = fb.joint_prob ?? fb.trigger_prob ?? 0;
       if (mass > bestMass) {
         bestMass = mass;
-        best = { ...fb, splitArr: legEffArr(leg) };
+        best = { ...fb, splitArr: legEffArr(leg), incTripId: leg.trip_id };
       }
     }
   });
@@ -1297,10 +1297,13 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         ? `If ≥+${minD}m late`
         : `departs ${headway}m after ${formatTrainLabel(fb.missed_route_short) || 'the missed train'}`;
       const subTxt = fb.is_crowded_fallback ? `${baseSub} · Crowded fallback risk` : baseSub;
+      const stayOnBoard = isStayOnBoardFallback(incLeg, fb);
       const expNote = Math.abs(expArrM - schedArrM) >= 2 ? `, ~${fmtTime(expArrM)} exp.` : '';
+      const tailSummary = tailSegs.map((s) => `${s.t} ${fmtTime(s.a)}`).join(' → ');
+      const actionTxt = stayOnBoard ? `stay on board ${tailSummary}` : `→ ${tailSummary}`;
       scens.push({
         id: `T${ti}F${origFi}`,
-        title: formatFallbackTitle(fb, false),
+        title: formatFallbackTitle(fb, false, stayOnBoard),
         sub: subTxt,
         probVal: jp,
         prob: fmtScenarioProb(jp, hasItinForecast && (tn.catch_prob != null || jp > 0)),
@@ -1321,7 +1324,7 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
             : isCancelFb
             ? `if ${formatTrainLabel(fb.missed_route_short) || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)} canceled`
             : `miss ${formatTrainLabel(fb.missed_route_short) || 'plan'} ${fmtTime(fb.missed_dep_min ?? missTrainDep)}`
-        } at ${shortHubName(tn.station_name)} → ${tailSegs.map((s) => `${s.t} ${fmtTime(s.a)}`).join(' → ')} (${fmtTime(schedArrM)}${expNote})`,
+        } at ${shortHubName(tn.station_name)} ${actionTxt} (${fmtTime(schedArrM)}${expNote})`,
         segs: [...prefixSegs, ...tailSegs],
         waits,
         delayExt: fb.is_recovery_fallback || isCancelFb ? undefined : { a: prevArr, b: trigArr, minDelay: minD, missedCuts },
@@ -2021,20 +2024,37 @@ export function shouldShowGuidedCatchHint(
 }
 
 /**
+ * True when a transfer fallback boards the exact same trip the rider is already aboard
+ * (e.g. a dwelling RE96/ICE 26 staying in the station past the missed onward connection).
+ */
+export function isStayOnBoardFallback(
+  incLeg: Pick<LegInfo, 'trip_id'> | undefined,
+  fb: Pick<FallbackOption, 'next_trip_id' | 'fallback_legs'> | undefined
+): boolean {
+  const incId = incLeg?.trip_id;
+  if (!incId || !fb) return false;
+  const firstFbTid = fb.fallback_legs?.[0]?.trip_id || fb.next_trip_id;
+  return firstFbTid === incId;
+}
+
+/**
  * Formats a fallback train label with its effective departure time whenever live delay
  * shifts it away from schedule (keeping trigger-ordered rows monotonic).
  */
 export function formatFallbackTitle(
   fb: Pick<FallbackOption, 'next_route_short' | 'next_dep_min' | 'next_eff_dep_min' | 'is_delayed_earlier_catch'>,
-  includeSched = false
+  includeSched = false,
+  stayOnBoard = false
 ): string {
   const train = formatTrainLabel(fb.next_route_short);
   const fbEffDep = fb.next_eff_dep_min ?? fb.next_dep_min;
   const shifted = Boolean(fb.is_delayed_earlier_catch) || Math.round(fbEffDep) !== Math.round(fb.next_dep_min);
-  if (!shifted) return `${train} ${fmtTime(fb.next_dep_min)}`;
-  return includeSched
+  const body = !shifted
+    ? `${train} ${fmtTime(fb.next_dep_min)}`
+    : includeSched
     ? `${train} ~${fmtTime(fbEffDep)} (sched. ${fmtTime(fb.next_dep_min)})`
     : `${train} ~${fmtTime(fbEffDep)}`;
+  return stayOnBoard ? `Stay on board ${body}` : body;
 }
 
 /**
@@ -2047,7 +2067,8 @@ export function formatOverviewFallbackLabel(
   effDep: number,
   fb: Pick<FallbackOption, 'scheduled_final_arr_min' | 'expected_final_arr_min' | 'later_than_plan_min' | 'next_route_short'>,
   jp: number,
-  prefixFallback = false
+  prefixFallback = false,
+  stayOnBoard = false
 ): string {
   const planSchedArr = it.has_delayed_earlier_catch ? effArr : it.scheduled_arr_min;
   const fbSchedArr = fb.scheduled_final_arr_min ?? Math.round(fb.expected_final_arr_min);
@@ -2059,7 +2080,9 @@ export function formatOverviewFallbackLabel(
     fb.scheduled_final_arr_min != null && Math.abs(fbExpArr - fbSchedArr) >= 2;
   const expNote = hasExpDiff ? ` · exp. ~${fmtTime(fbExpArr)}` : '';
   const lead = prefixFallback ? 'Fallback: ' : '';
-  return `${lead}${pct(jp)} → ${fmtDur(fbDur)} (${fmtTime(fbSchedArr)}, ${formatTrainLabel(fb.next_route_short)}${slipNote})${expNote}`;
+  const rawTrain = formatTrainLabel(fb.next_route_short);
+  const train = stayOnBoard ? `stay on board ${rawTrain}` : rawTrain;
+  return `${lead}${pct(jp)} → ${fmtDur(fbDur)} (${fmtTime(fbSchedArr)}, ${train}${slipNote})${expNote}`;
 }
 
 /**

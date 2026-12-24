@@ -33,6 +33,7 @@ import {
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
   isItineraryPast,
+  isStayOnBoardFallback,
   itinPlanDur,
   ledgerColumnLabels,
   legPortionWarningText,
@@ -1563,4 +1564,88 @@ test('isRawStationId and displayEndpointName resolve opaque cluster IDs safely',
   assert.equal(displayEndpointName('e1:4030', 'e1:4030'), 'e1:4030');
   assert.equal(displayEndpointName('e1:4030', ''), 'e1:4030');
   assert.equal(displayEndpointName('Berlin Hbf', 'Köln Hbf'), 'Berlin Hbf');
+});
+
+test('isStayOnBoardFallback detects same-trip fallbacks and labels clearly', () => {
+  const inc = { trip_id: 're96_z7uj' };
+  const sameNext = { next_trip_id: 're96_z7uj', fallback_legs: [] };
+  const sameFirstLeg = { next_trip_id: 'other', fallback_legs: [{ trip_id: 're96_z7uj' }] };
+  const diffFirstLeg = { next_trip_id: 're96_z7uj', fallback_legs: [{ trip_id: 's_123' }] };
+  const diffTrip = { next_trip_id: 's_123', fallback_legs: [{ trip_id: 's_123' }] };
+  assert.equal(isStayOnBoardFallback(inc, sameNext), true);
+  assert.equal(isStayOnBoardFallback(inc, sameFirstLeg), true);
+  assert.equal(isStayOnBoardFallback(inc, diffFirstLeg), false);
+  assert.equal(isStayOnBoardFallback(inc, diffTrip), false);
+  assert.equal(isStayOnBoardFallback({ trip_id: '' }, sameNext), false);
+  assert.equal(isStayOnBoardFallback(undefined, sameNext), false);
+
+  const itStay = {
+    has_delayed_earlier_catch: false,
+    scheduled_dep_min: 642,
+    scheduled_arr_min: 752,
+    transfers: 1,
+    forecast_status: 'full',
+    metrics: { has_forecast: true, prob_no_missed_transfer: 0.9 },
+    legs: [
+      { trip_id: 're96_z7uj', route_short: 'RE96', dep_min: 642, arr_min: 735, live_canceled: false },
+      { trip_id: 's_742', route_short: 'S', dep_min: 742, arr_min: 752, live_canceled: false },
+    ],
+    transfer_nodes: [
+      {
+        station_name: 'Lindau-Insel',
+        scheduled_buffer_min: 7,
+        min_transfer_min: 4,
+        catch_prob: 0.9,
+        fallbacks: [
+          {
+            next_trip_id: 're96_z7uj',
+            next_route_short: 'RE96',
+            next_dep_min: 757,
+            next_eff_dep_min: 757,
+            missed_route_short: 'S',
+            missed_dep_min: 742,
+            scheduled_final_arr_min: 761,
+            expected_final_arr_min: 761,
+            later_than_plan_min: 9,
+            trigger_prob: 0.1,
+            joint_prob: 0.1,
+            min_trigger_delay_min: 4,
+            max_trigger_delay_min: 18,
+            trigger_label: 'If +4..18m late',
+            fallback_legs: [{ trip_id: 're96_z7uj', dep_min: 757, arr_min: 761, route_short: 'RE96' }],
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(topFallbackOf(itStay)?.incTripId, 're96_z7uj');
+  const scens = buildCascadeScenarios(itStay);
+  assert.equal(scens[1].title, 'Stay on board RE96 12:37');
+  assert.match(scens[1].impact, /stay on board RE96 12:37/);
+
+  assert.equal(
+    formatFallbackTitle({ next_route_short: 'RE96', next_dep_min: 757 }, true, true),
+    'Stay on board RE96 12:37'
+  );
+  assert.equal(
+    formatFallbackTitle({ next_route_short: 'RE96', next_dep_min: 757, next_eff_dep_min: 760 }, true, true),
+    'Stay on board RE96 ~12:40 (sched. 12:37)'
+  );
+  assert.equal(
+    formatOverviewFallbackLabel(
+      { has_delayed_earlier_catch: false, scheduled_arr_min: 752 },
+      752,
+      642,
+      {
+        next_route_short: 'RE96',
+        scheduled_final_arr_min: 761,
+        expected_final_arr_min: 761,
+        later_than_plan_min: 9,
+      },
+      0.074,
+      true,
+      true
+    ),
+    'Fallback: 7% → 1h 59m (12:41, stay on board RE96, +9m later)'
+  );
 });
