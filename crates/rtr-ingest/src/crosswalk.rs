@@ -255,7 +255,7 @@ pub fn normalize_train_category(raw: &str) -> String {
     match up.as_str() {
         "NRE" | "DRE" => "RE".to_string(),
         "NRB" | "DRB" => "RB".to_string(),
-        "S-BAHN" | "SBAHN" => "S".to_string(),
+        "S-BAHN" | "SBAHN" | "DRS" | "DBS" | "MDS" => "S".to_string(),
         _ => up,
     }
 }
@@ -272,8 +272,8 @@ pub fn train_category_family(raw: &str) -> &'static str {
         "ICE" | "ECE" | "TGV" | "EST" | "ES" | "RJ" | "RJX" => "HS",
         "IC" | "EC" | "EN" | "NJ" | "FLX" | "THA" | "WB" => "IC",
         "RE" | "RB" | "REG" | "IRE" | "REX" | "MEX" | "RRX" | "VIA" | "HLB" | "ERX" | "ERB"
-        | "ME" | "MRB" | "ALX" | "BRB" | "NEB" | "ODE" | "ODEG" | "SWE" | "BOB" | "WFB" | "NWB"
-        | "ENB" | "NX" | "NXR" | "TR" | "TRI" | "AG" | "VBG" | "CAN" | "GAB" => "REG",
+        | "ME" | "MRB" | "ALX" | "ARV" | "BRB" | "NEB" | "ODE" | "ODEG" | "SWE" | "BOB" | "WFB"
+        | "NWB" | "ENB" | "NX" | "NXR" | "TR" | "TRI" | "AG" | "VBG" | "CAN" | "GAB" => "REG",
         "S" => "S",
         _ => "OTHER",
     }
@@ -1015,6 +1015,13 @@ impl TripMatcher {
             (!norm_cat.is_empty() && nl.as_bytes().first().is_some_and(u8::is_ascii_digit))
                 .then(|| format!("{norm_cat}{nl}"))
         });
+        // Family inferred directly from `line_name` so dual-branded RE/IC trains
+        // (e.g. Gäubahn OpenBoards category="RE", line="IC87") still match
+        // static `IC 87` on exact normalized line name.
+        let line_fam = key
+            .line_name
+            .and_then(infer_category_from_line_name)
+            .map(|c| train_category_family(&c));
 
         let map = match key.event_kind {
             TripEventKind::Departure => &self.by_cluster_dep_min,
@@ -1067,6 +1074,7 @@ impl TripMatcher {
                         .is_some_and(|cl| cl == tr_line || cl == tr_short);
                 let date_match = key.service_date.is_none_or(|d| tr.service_date == d);
 
+                let line_fam_match = line_fam.is_some_and(|lf| lf != "OTHER" && lf == tr_fam);
                 let tier = if num_match && exact_cat && date_match {
                     0u8
                 } else if num_match && exact_cat {
@@ -1075,9 +1083,9 @@ impl TripMatcher {
                     2u8
                 } else if num_match && fam_match {
                     3u8
-                } else if line_match && (exact_cat || fam_match) && date_match {
+                } else if line_match && (exact_cat || fam_match || line_fam_match) && date_match {
                     4u8
-                } else if line_match && (exact_cat || fam_match) {
+                } else if line_match && (exact_cat || fam_match || line_fam_match) {
                     5u8
                 } else if num_match && date_match {
                     6u8
@@ -2039,5 +2047,236 @@ mod tests {
             },
         );
         assert!(no_match.is_none());
+    }
+
+    #[test]
+    fn stuttgart_arv_mex_leipzig_mds_sbahn_and_dual_branded_ic87_match_safely() {
+        use rtr_core::{ClusterEpoch, LevelTag, OpenLicense, RouteId, TzId};
+        use rtr_timetable::{RawLine, RawStop, RawTrip, StopTime, TimetableBuilder};
+
+        let mut b =
+            TimetableBuilder::new(ClusterEpoch(1), rtr_timetable::TransferPolicy::default());
+        let rv = b
+            .add_feed(
+                FeedId::new("rv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "sha_rv2".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s_a = b
+            .add_stop(RawStop {
+                feed: rv,
+                id: StopId::new("HUB_A").unwrap(),
+                name: "Hub A".into(),
+                lat: 48.784,
+                lon: 9.182,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s_b = b
+            .add_stop(RawStop {
+                feed: rv,
+                id: StopId::new("HUB_B").unwrap(),
+                name: "Hub B".into(),
+                lat: 48.8,
+                lon: 9.2,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let base = 1_798_102_000i64;
+        let add_trip = |b: &mut TimetableBuilder, id: &str, cls: &str, ln: &str, offset: i64| {
+            let l = b
+                .add_line(RawLine {
+                    feed: rv,
+                    id: RouteId::new(format!("L2_{id}")).unwrap(),
+                    agency: None,
+                    operator_uid: None,
+                    agency_name: None,
+                    short_name: ln.into(),
+                    long_name: String::new(),
+                    route_type: 109,
+                    service_class: cls.into(),
+                    is_long_distance: cls == "IC",
+                })
+                .unwrap();
+            b.add_trip(RawTrip {
+                feed: rv,
+                line_key: l,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: id.into(),
+                headsign: "Dest".into(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        s_a,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(base + offset),
+                            dep: SchedEpoch::from_utc(base + offset),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: false,
+                        },
+                    ),
+                    (
+                        s_b,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(base + offset + 300),
+                            dep: SchedEpoch::from_utc(base + offset + 300),
+                            seq: 2,
+                            pickup: false,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        };
+        add_trip(&mut b, "mex12", "MEX", "MEX12", 0);
+        add_trip(&mut b, "mex13", "MEX", "MEX13", 600);
+        add_trip(&mut b, "s5x", "S", "S5X", 1200);
+        add_trip(&mut b, "s3", "S", "S3", 1800);
+        add_trip(&mut b, "ic87", "IC", "IC 87", 2400);
+        add_trip(&mut b, "ic55", "IC", "IC 55", 3000);
+        let tt = b.build().unwrap();
+        let cluster = tt.cluster_of(rtr_timetable::StopIdx(s_a)).unwrap();
+        let matcher = TripMatcher::build(&tt);
+
+        assert_eq!(normalize_train_category("MDS"), "S");
+        assert_eq!(normalize_train_category("DRS"), "S");
+        assert_eq!(train_category_family("ARV"), "REG");
+
+        // 1. Stuttgart ARV MEX12 & MEX13.
+        assert_eq!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "ARV",
+                        train_number: Some("19327"),
+                        line_name: Some("MEX12"),
+                        cluster,
+                        sched_epoch_sec: base,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .unwrap()
+                .trip_idx,
+            tt.trip_idx(&TripId::new("mex12").unwrap(), d).unwrap()
+        );
+        assert_eq!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "ARV",
+                        train_number: Some("19422"),
+                        line_name: Some("MEX13"),
+                        cluster,
+                        sched_epoch_sec: base + 600,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .unwrap()
+                .trip_idx,
+            tt.trip_idx(&TripId::new("mex13").unwrap(), d).unwrap()
+        );
+
+        // 2. Leipzig MDS S5X & DRS S3.
+        assert_eq!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "MDS",
+                        train_number: Some("37513"),
+                        line_name: Some("S5X"),
+                        cluster,
+                        sched_epoch_sec: base + 1200,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .unwrap()
+                .trip_idx,
+            tt.trip_idx(&TripId::new("s5x").unwrap(), d).unwrap()
+        );
+        assert_eq!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "DRS",
+                        train_number: Some("37320"),
+                        line_name: Some("S3"),
+                        cluster,
+                        sched_epoch_sec: base + 1800,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .unwrap()
+                .trip_idx,
+            tt.trip_idx(&TripId::new("s3").unwrap(), d).unwrap()
+        );
+
+        // 3. Dual-branded Gäubahn OpenBoards category="RE", line="IC87" matches static "IC 87".
+        assert_eq!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "RE",
+                        train_number: Some("50185"),
+                        line_name: Some("IC87"),
+                        cluster,
+                        sched_epoch_sec: base + 2400,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .unwrap()
+                .trip_idx,
+            tt.trip_idx(&TripId::new("ic87").unwrap(), d).unwrap()
+        );
+
+        // 4. Negative guard: category="RE", line="IC87" must NOT match "IC 55".
+        assert!(
+            matcher
+                .match_trip(
+                    &tt,
+                    &TripMatchKey {
+                        service_date: Some(d),
+                        category: "RE",
+                        train_number: Some("50185"),
+                        line_name: Some("IC87"),
+                        cluster,
+                        sched_epoch_sec: base + 3000,
+                        event_kind: TripEventKind::Departure,
+                        tolerance_sec: 120,
+                    },
+                )
+                .is_none()
+        );
     }
 }
