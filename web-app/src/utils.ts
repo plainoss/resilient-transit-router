@@ -915,7 +915,12 @@ export function hasUnabsorbedChronicTrain(it: ResilientItinerary): boolean {
   });
 }
 
-export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode, idx: number) {
+export function transferRiskAssessment(
+  it: ResilientItinerary,
+  tn: TransferNode,
+  idx: number,
+  simulatedTripIds?: string[]
+) {
   const leg = it.legs?.[idx];
   const nextLeg = it.legs?.[idx + 1];
   if (nextLeg?.live_canceled) {
@@ -976,13 +981,23 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
         leg.live_dep_delay_min != null ||
         leg.live_upstream_delay_min != null)
   );
-  const delayTag = telemMissing ? 'no live feed · hist. avg' : isLiveDriven ? 'live' : hasTelemetry ? 'est.' : 'hist. avg';
+  const isIncomingSim = Boolean(leg && simulatedTripIds?.includes(leg.trip_id));
+  const srcTag = isIncomingSim ? 'sim' : 'live';
+  const delayTag = isIncomingSim
+    ? 'sim'
+    : telemMissing
+    ? 'no live feed · hist. avg'
+    : isLiveDriven
+    ? 'live'
+    : hasTelemetry
+    ? 'est.'
+    : 'hist. avg';
   // Only escalate to 'bad' via point-estimate heuristics when no MC forecast exists or MC catch_prob < 0.72.
   const allowHeuristicBad = cp == null || cp < 0.72;
   if (allowHeuristicBad && liveArrDelay > 0 && netLiveOverrun > schedPuf) {
     return {
       level: 'bad' as const,
-      reason: `Likely miss · ${formatTrainLabel(leg?.route_short, leg?.train_cat) || 'train'} live +${liveArrDelay}m breaks ${schedBuf}m gap`,
+      reason: `Likely miss · ${formatTrainLabel(leg?.route_short, leg?.train_cat) || 'train'} ${srcTag} +${liveArrDelay}m breaks ${schedBuf}m gap`,
     };
   }
   if (allowHeuristicBad && expDelay >= 12 && expDelay > puf - 1) {
@@ -1022,7 +1037,7 @@ export function transferRiskAssessment(it: ResilientItinerary, tn: TransferNode,
   if (expDelay >= 12 && expDelay <= puf) {
     return {
       level: 'good' as const,
-      reason: `${buf}m gap absorbs ${formatTrainLabel(leg?.route_short, leg?.train_cat) || 'train'} ${telemMissing ? 'hist. avg' : isLiveDriven ? 'live' : hasTelemetry ? 'est.' : 'avg'} +${expDelay}m`,
+      reason: `${buf}m gap absorbs ${formatTrainLabel(leg?.route_short, leg?.train_cat) || 'train'} ${isIncomingSim ? 'sim' : telemMissing ? 'hist. avg' : isLiveDriven ? 'live' : hasTelemetry ? 'est.' : 'avg'} +${expDelay}m`,
     };
   }
   return { level: 'good' as const, reason: '' };
