@@ -2249,6 +2249,20 @@ mod tests {
         );
         let hbn_clean = mk_child(&mut b, "5qbv_p1", "Heilbronn Hbf", "5qbv", 49.143, 9.208);
 
+        // 10. Mönchengladbach: compound plaza suffix "MG Hbf /Europaplatz" -> "Mönchengladbach Hbf"
+        let mg_a = mk_station(&mut b, "7nrd", "MG Hbf /Europaplatz", 51.196, 6.446);
+        let mg_clean = mk_child(
+            &mut b,
+            "7nrd_p1",
+            "Mönchengladbach Hbf",
+            "7nrd",
+            51.196,
+            6.446,
+        );
+        // Non-Hbf plaza station stays untouched even with a different served member name.
+        let kp_a = mk_station(&mut b, "kp1", "Karlsplatz", 48.139, 11.566);
+        let kp_other = mk_child(&mut b, "kp1_p1", "Stachus", "kp1", 48.139, 11.566);
+
         // Serve all stops so departure aggregation picks clean high-departure names.
         serve(&mut b, hh_a, ber_a, 10);
         serve(&mut b, hh_clean, ber_clean, 2);
@@ -2263,6 +2277,8 @@ mod tests {
         serve(&mut b, only_junk_a, only_junk_p, 5);
         serve(&mut b, mag_a, mag_clean, 5);
         serve(&mut b, hbn_a, hbn_clean, 5);
+        serve(&mut b, mg_a, mg_clean, 5);
+        serve(&mut b, kp_a, kp_other, 5);
 
         let tt = b.build().unwrap();
 
@@ -2285,6 +2301,20 @@ mod tests {
         check("junk_a", "Teststadt, HBF/Kirchenallee", 2);
         check("41g7", "Magdeburg Hbf", 2);
         check("5qbv", "Heilbronn Hbf", 2);
+        check("7nrd", "Mönchengladbach Hbf", 2);
+        check("kp1", "Karlsplatz", 2);
+        assert_eq!(
+            crate::station_search::display_name_sub_hub_penalty("Platz der Republik"),
+            0
+        );
+        assert_eq!(
+            crate::station_search::display_name_sub_hub_penalty("Willy-Brandt-Platz"),
+            0
+        );
+        assert_eq!(
+            crate::station_search::display_name_sub_hub_penalty("MG Hbf /Europaplatz"),
+            25
+        );
 
         // Aliases remain searchable via StationSearchIndex / search_hubs.
         let idx = crate::station_search::StationSearchIndex::build(&tt);
@@ -2299,5 +2329,9 @@ mod tests {
         assert_eq!(idx.search("Ostkreuz", 1)[0].name, "Berlin Ostkreuz");
         assert_eq!(idx.search("Magdeburg", 1)[0].name, "Magdeburg Hbf");
         assert_eq!(idx.search("Heilbronn", 1)[0].name, "Heilbronn Hbf");
+        assert_eq!(
+            idx.search("Mönchengladbach", 1)[0].name,
+            "Mönchengladbach Hbf"
+        );
     }
 }
