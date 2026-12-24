@@ -827,10 +827,19 @@ export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
   return best;
 }
 
-export function ledgerColumnLabels(hasAnyLive: boolean): {
-  leftCol: 'DB' | 'Sched';
-  keyHint: 'DB left · Est if ≠' | 'Sched left · Est if ≠';
+export function ledgerColumnLabels(
+  hasAnyLive: boolean,
+  hasSimulated = false
+): {
+  leftCol: 'DB' | 'Sched' | 'Sim' | 'DB/Sim';
+  keyHint: 'DB left · Est if ≠' | 'Sched left · Est if ≠' | 'What-if · Est if ≠' | 'DB/Sim left · Est if ≠';
 } {
+  if (!hasAnyLive && hasSimulated) {
+    return { leftCol: 'Sim', keyHint: 'What-if · Est if ≠' };
+  }
+  if (hasAnyLive && hasSimulated) {
+    return { leftCol: 'DB/Sim', keyHint: 'DB/Sim left · Est if ≠' };
+  }
   return hasAnyLive
     ? { leftCol: 'DB', keyHint: 'DB left · Est if ≠' }
     : { leftCol: 'Sched', keyHint: 'Sched left · Est if ≠' };

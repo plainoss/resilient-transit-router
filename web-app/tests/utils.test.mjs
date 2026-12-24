@@ -756,6 +756,14 @@ test('ledgerColumnLabels uses Sched copy when no live DB telemetry is present', 
     leftCol: 'DB',
     keyHint: 'DB left · Est if ≠',
   });
+  assert.deepEqual(ledgerColumnLabels(false, true), {
+    leftCol: 'Sim',
+    keyHint: 'What-if · Est if ≠',
+  });
+  assert.deepEqual(ledgerColumnLabels(true, true), {
+    leftCol: 'DB/Sim',
+    keyHint: 'DB/Sim left · Est if ≠',
+  });
 });
 
 test('detailVerdict avoids crowning single-row refetches and low-reliability Pareto rows', () => {

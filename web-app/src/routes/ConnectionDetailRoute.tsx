@@ -97,21 +97,29 @@ export function ConnectionDetailRoute() {
   const infeasibleWalkDetail =
     it && isInfeasibleCustomWalk ? customWalkInfeasibleSummary(it, hubWalks) : '';
   const isFutureDate = tripDate > todayLocalISO();
-  const hasAnyLiveLeg = useMemo(
-    () =>
-      Boolean(
-        it?.legs?.some(
-          (lg) =>
-            lg.live_delay_min != null ||
-            lg.live_dep_delay_min != null ||
-            lg.live_arr_delay_min != null ||
-            lg.live_upstream_delay_min != null ||
-            lg.live_canceled
-        )
-      ),
-    [it]
-  );
-  const freshnessLabel = isFutureDate && !hasAnyLiveLeg ? null : fmtFeedFreshness(live?.feed_timestamp, nowMs);
+  const { hasRealLiveLeg, hasSimulatedLeg } = useMemo(() => {
+    const legs = it?.legs || [];
+    const simIds = live?.simulated_trip_ids || [];
+    let real = false;
+    let sim = false;
+    for (const lg of legs) {
+      const isSim = Boolean(simOverrides[lg.trip_id] || simIds.includes(lg.trip_id));
+      if (isSim) {
+        sim = true;
+      } else if (
+        lg.live_delay_min != null ||
+        lg.live_dep_delay_min != null ||
+        lg.live_arr_delay_min != null ||
+        lg.live_upstream_delay_min != null ||
+        lg.live_canceled
+      ) {
+        real = true;
+      }
+    }
+    return { hasRealLiveLeg: real, hasSimulatedLeg: sim };
+  }, [it, simOverrides, live?.simulated_trip_ids]);
+  const freshnessLabel =
+    !hasRealLiveLeg && (isFutureDate || hasSimulatedLeg) ? null : fmtFeedFreshness(live?.feed_timestamp, nowMs);
 
   const [selectedTransferIdx, setSelectedTransferIdx] = useState(0);
   const [selectedCaseId, setSelectedCaseId] = useState('A');
@@ -396,7 +404,7 @@ export function ConnectionDetailRoute() {
   const cancelFlags = it ? canceledTimeFlags(it) : { strikeDep: false, strikeArr: false };
 
   const verdict = isInfeasibleCustomWalk ? null : detailVerdict(it, routeData, dlImpossible, dlStr);
-  const ledgerLabels = ledgerColumnLabels(hasAnyLiveLeg);
+  const ledgerLabels = ledgerColumnLabels(hasRealLiveLeg, hasSimulatedLeg);
 
   return (
     <dialog

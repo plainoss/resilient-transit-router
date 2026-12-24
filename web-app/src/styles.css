@@ -4159,6 +4159,13 @@ td {
   }
 }
 
+.trip-stop-name {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
 .pager-note {
   display: flex;
   flex-wrap: wrap;
