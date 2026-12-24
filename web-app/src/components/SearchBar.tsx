@@ -123,7 +123,8 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
     setTimeMode(search.timeMode || 'dep');
   }, [search.from, search.to, search.date, search.time, search.timeMode]);
 
-  const { hubWalks, resetHubWalk, clearAllHubWalks } = useRouteData();
+  const { hubWalks, resetHubWalk, clearAllHubWalks, showBoardingTips, setShowBoardingTips } =
+    useRouteData();
   const { style, theta, miss } = effectiveStyleParams(search);
   const mode: TicketMode = search.mode || 'flex';
   const transfers = search.transfers ?? null;
@@ -163,6 +164,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
     ...(transfersSummary ? [transfersSummary] : []),
     ...(walkSummary ? [walkSummary] : []),
     ...(customWalkSummary ? [customWalkSummary] : []),
+    ...(!showBoardingTips ? ['No boarding tips'] : []),
     ...(!fastestOnly ? ['All trains'] : []),
   ].join(' · ');
 
@@ -776,6 +778,20 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
                 <span className="md-switch-thumb">{shadows && <IconCheck size={14} />}</span>
               </span>
               <span className="md-switch-label">Show expected delay shadows</span>
+            </label>
+
+            <label className="md-switch">
+              <input
+                type="checkbox"
+                role="switch"
+                className="md-switch-input"
+                checked={showBoardingTips}
+                onChange={(e) => setShowBoardingTips(e.target.checked)}
+              />
+              <span className="md-switch-track" aria-hidden="true">
+                <span className="md-switch-thumb">{showBoardingTips && <IconCheck size={14} />}</span>
+              </span>
+              <span className="md-switch-label">Show boarding position tips</span>
             </label>
           </div>
 

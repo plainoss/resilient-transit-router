@@ -2111,9 +2111,16 @@ export function boardingTierLabel(tier: BoardingTier): string {
 }
 
 export function legPortionWarningText(
-  lg: Pick<LegInfo, 'live_canceled' | 'boarding_suggestion' | 'portion_warning'>
+  lg: Pick<LegInfo, 'live_canceled' | 'boarding_suggestion' | 'portion_warning'>,
+  boardingTipsShown = true
 ): string | null {
-  if (lg.live_canceled || lg.boarding_suggestion != null) return null;
+  if (lg.live_canceled) return null;
+  if (boardingTipsShown && lg.boarding_suggestion != null) return null;
+  const note =
+    !boardingTipsShown && lg.boarding_suggestion?.portion_note
+      ? lg.boarding_suggestion.portion_note.trim()
+      : '';
+  if (note) return note;
   const text = typeof lg.portion_warning === 'string' ? lg.portion_warning.trim() : '';
   return text ? text : null;
 }

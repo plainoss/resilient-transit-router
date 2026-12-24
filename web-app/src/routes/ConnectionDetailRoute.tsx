@@ -71,7 +71,7 @@ export function ConnectionDetailRoute() {
   const navigate = useNavigate();
   const matchRoute = useMatchRoute();
   const isTripView = Boolean(matchRoute({ to: '/connection/$depId/trip/$tripId', fuzzy: true }));
-  const { routeData, loading, live, simParam, rtRefreshSeq, hubWalks, simOverrides, injectDisruption, clearSim, setHubWalk, resetHubWalk, clearAllHubWalks } = useRouteData();
+  const { routeData, loading, live, simParam, rtRefreshSeq, hubWalks, showBoardingTips, simOverrides, injectDisruption, clearSim, setHubWalk, resetHubWalk, clearAllHubWalks } = useRouteData();
   const compact = useCompactView(720);
   const tripDate = search.date || todayLocalISO();
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -872,8 +872,9 @@ export function ConnectionDetailRoute() {
                       });
                       const trackChg = legTrackChanged(lg);
                       const schedDur = Math.max(1, lg.arr_min - lg.dep_min);
-                      const boardingSug = !lg.live_canceled ? lg.boarding_suggestion ?? null : null;
-                      const portionWarn = legPortionWarningText(lg);
+                      const boardingSug =
+                        showBoardingTips && !lg.live_canceled ? lg.boarding_suggestion ?? null : null;
+                      const portionWarn = legPortionWarningText(lg, showBoardingTips);
                       const interCount = lg.intermediate_stops_count;
                       const hasInlineStops = interCount == null || interCount > 0;
                       const isInlineOpen = Boolean(expandedInlineLegs[li]);
@@ -1390,7 +1391,7 @@ export function ConnectionDetailRoute() {
                                               ? `${pct(tn.catch_prob)} catch`
                                               : fcLabel.short}
                                           </button>
-                                          {!hasCanceledLeg && !isWalkTooLong && shouldShowGuidedCatchHint(tn) && (
+                                          {!hasCanceledLeg && !isWalkTooLong && showBoardingTips && shouldShowGuidedCatchHint(tn) && (
                                             <span
                                               className="itin-guided-catch-hint"
                                               data-testid="guided-catch-hint"

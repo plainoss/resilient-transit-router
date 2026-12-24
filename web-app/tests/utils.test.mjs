@@ -1094,6 +1094,45 @@ test('legPortionWarningText shows neutral portion warning only when boarding_sug
     null
   );
 
+  // When boarding tips are toggled off, still surface portion_note / portion_warning as a safety alert.
+  assert.equal(
+    legPortionWarningText(
+      makeLeg({
+        boarding_suggestion: {
+          bucket: 'front',
+          estimated_savings_m: 145,
+          estimated_savings_sec: 145,
+          tier: 'tier_b',
+          confidence: 0.8,
+          rationale: 'Stub-end concourse',
+          portion_note: 'Front unit continues to Horb',
+        },
+        portion_warning: 'Fallback split warning',
+        live_canceled: false,
+      }),
+      false
+    ),
+    'Front unit continues to Horb'
+  );
+  assert.equal(
+    legPortionWarningText(
+      makeLeg({
+        boarding_suggestion: {
+          bucket: 'front',
+          estimated_savings_m: 145,
+          estimated_savings_sec: 145,
+          tier: 'tier_b',
+          confidence: 0.8,
+          rationale: 'Stub-end concourse',
+        },
+        portion_warning: 'Fallback split warning',
+        live_canceled: false,
+      }),
+      false
+    ),
+    'Fallback split warning'
+  );
+
   assert.equal(
     legPortionWarningText(makeLeg({ boarding_suggestion: null, portion_warning: 'Train splits', live_canceled: true })),
     null
