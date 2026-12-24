@@ -3299,6 +3299,15 @@ struct DisplaySignature {
     legs: Vec<DisplayLegKey>,
 }
 
+#[inline]
+fn canonical_display_route_key(raw_short: &str, train_cat: &str) -> String {
+    format_display_route_label(raw_short, train_cat)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
 fn display_signature<T: TimetableView>(
     view: &T,
     cand: &CandidateItinerary,
@@ -3310,8 +3319,8 @@ fn display_signature<T: TimetableView>(
         .legs
         .iter()
         .map(|l| DisplayLegKey {
-            route_label: format_display_route_label(&l.line_name, &l.service_class),
-            service_class: l.service_class.clone(),
+            route_label: canonical_display_route_key(&l.line_name, &l.service_class),
+            service_class: l.service_class.trim().to_ascii_uppercase(),
             board_cluster: view
                 .cluster_of_stop(l.board_stop_idx)
                 .map(ToString::to_string)
@@ -3335,7 +3344,7 @@ fn display_candidate_rank<F: ForecastSource>(
     cand: &CandidateItinerary,
     forecast: &F,
     fc_enabled: bool,
-) -> (bool, bool, bool, bool, i64, u32, u8, i64, u32) {
+) -> (bool, bool, bool, bool, i64, u32, u8, i64, u32, bool) {
     let any_unavail = cand.legs.iter().any(|l| l.rt_state.is_unavailable());
     let has_full_fc = fc_enabled
         && cand.legs.iter().all(|l| {
@@ -3348,6 +3357,10 @@ fn display_candidate_rank<F: ForecastSource>(
         .iter()
         .any(|l| l.rt_dep.is_some() || l.rt_arr.is_some() || l.rt_state != RealtimeState::NoData);
     let total_walk: u32 = cand.legs.iter().map(|l| l.transfer_walk_before_sec).sum();
+    let has_spaced_label = cand
+        .legs
+        .iter()
+        .any(|l| format_display_route_label(&l.line_name, &l.service_class).contains(' '));
     (
         any_unavail,
         cand.from_static_pass,
@@ -3358,6 +3371,7 @@ fn display_candidate_rank<F: ForecastSource>(
         cand.transfers,
         cand.risk_upper_bound,
         cand.k_sweep_scale_bps,
+        !has_spaced_label,
     )
 }
 
@@ -9864,5 +9878,113 @@ mod tests {
                 .is_empty(),
             "catchable faster overtake must remain allowed"
         );
+    }
+
+    #[test]
+    fn display_signature_collapses_whitespace_and_casing_preferring_spaced_label() {
+        use crate::forecast::NoForecastSource;
+        use crate::timetable_view::SyntheticTimetable;
+        use rtr_core::LevelTag;
+
+        let mut tt = SyntheticTimetable::new();
+        let c_a = ClusterId::new(ClusterEpoch(1), StopId::new("a").unwrap());
+        let c_b = ClusterId::new(ClusterEpoch(1), StopId::new("b").unwrap());
+        let sa = tt.add_stop(
+            StopId::new("a").unwrap(),
+            "A",
+            c_a.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let sb = tt.add_stop(
+            StopId::new("b").unwrap(),
+            "B",
+            c_b.clone(),
+            LevelTag::Surface,
+            0,
+            true,
+        );
+        let op_fv = OperatorUid::from_parts(
+            &FeedId::new("fv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let op_rv = OperatorUid::from_parts(
+            &FeedId::new("rv_free").unwrap(),
+            &AgencyId::new("DB").unwrap(),
+        )
+        .unwrap();
+        let mk_cand_alias = |op: OperatorUid, line: &str, class: &str, t_idx: u32, id: &str| {
+            let uid = JourneyUidV2::compute(&JourneyUidKey {
+                operator_uid: op.clone(),
+                service_class: class.to_string(),
+                line_token: line.to_string(),
+                origin_cluster: c_a.clone(),
+                dest_cluster: c_b.clone(),
+                service_date: "2026-12-24".to_string(),
+                disambig: id.to_string(),
+            })
+            .unwrap();
+            let rk = TransitRunKey::try_new(
+                LegKind::Transit,
+                op,
+                uid,
+                StopId::new("a").unwrap(),
+                StopId::new("b").unwrap(),
+                SchedEpoch::from_utc(3600),
+            )
+            .unwrap();
+            CandidateItinerary {
+                dep_sched: SchedEpoch::from_utc(3600),
+                arr_sched: SchedEpoch::from_utc(7200),
+                dep_rt: Some(RtEpoch::from_utc(3600)),
+                arr_rt: Some(RtEpoch::from_utc(7200)),
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: 0,
+                transit_keys: vec![rk.clone()],
+                legs: vec![CandidateTransitLeg {
+                    trip_idx: t_idx,
+                    line_name: line.to_string(),
+                    service_class: class.to_string(),
+                    is_long_distance: true,
+                    board_stop_idx: sa,
+                    alight_stop_idx: sb,
+                    board_stop: StopId::new("a").unwrap(),
+                    alight_stop: StopId::new("b").unwrap(),
+                    board_stop_name: "A".to_string(),
+                    alight_stop_name: "B".to_string(),
+                    board_seq: 1,
+                    alight_seq: 2,
+                    sched_dep: SchedEpoch::from_utc(3600),
+                    sched_arr: SchedEpoch::from_utc(7200),
+                    rt_dep: Some(RtEpoch::from_utc(3600)),
+                    rt_arr: Some(RtEpoch::from_utc(7200)),
+                    dep_delay_sec: Some(0),
+                    arr_delay_sec: Some(0),
+                    rt_state: RealtimeState::Scheduled,
+                    track_changed: false,
+                    is_stay_seated_from_prev: false,
+                    transfer_walk_before_sec: 0,
+                    base_transfer_walk_before_sec: 0,
+                    is_user_override: false,
+                    default_transfer_walk_before_sec: 0,
+                    transfer_is_same_platform: false,
+                    transfer_is_same_island: false,
+                    transfer_distance_m: None,
+                    run_key: rk,
+                }],
+                from_static_pass: false,
+                risk_upper_bound: 0,
+                k_sweep_scale_bps: 10_000,
+            }
+        };
+        let c_unspaced = mk_cand_alias(op_rv, "IC87", "ic", 0, "t_rv");
+        let c_spaced = mk_cand_alias(op_fv, "IC 87", "IC", 1, "t_fv");
+        let out =
+            deduplicate_display_candidates(&tt, &NoForecastSource, vec![c_unspaced, c_spaced]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].legs[0].line_name, "IC 87");
     }
 }

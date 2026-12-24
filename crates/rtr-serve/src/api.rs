@@ -41,6 +41,7 @@ use crate::audit::AuditEvent;
 use crate::error::ApiError;
 use crate::forecast::{
     AnchoredForecastSource, anchor_forecast_to_live_delay, build_anchored_forecast,
+    resolve_live_anchor_step,
 };
 use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request, parse_hub_walks};
@@ -266,6 +267,7 @@ struct HealthBody {
     inference_failed: bool,
     forecast_warming: bool,
     boot_id: String,
+    build_sha: &'static str,
     berlin_date: String,
     calib_wal_offset: u64,
     health_rev: u64,
@@ -343,6 +345,7 @@ pub async fn health(State(state): Shared) -> Response {
             inference_failed: a.inference_failed,
             forecast_warming,
             boot_id: state.world.boot_id().to_string(),
+            build_sha: env!("RTR_BUILD_SHA"),
             berlin_date: default_date.clone(),
             calib_wal_offset: state.world.calib_wal_offset(),
             health_rev: state.world.health_rev(),
@@ -1051,19 +1054,18 @@ pub async fn trip(
             last_live_delay = None;
             last_live_pos = None;
         }
-        let anchor_d = if stop_canceled {
-            None
+        let (anchor_d, anchor_run_min) = if stop_canceled {
+            (None, 0.0)
         } else {
-            live_delay_min.or(last_live_delay)
-        };
-        let anchor_run_min = if stop_canceled {
-            0.0
-        } else {
-            match last_live_pos.and_then(|p| stop_times.get(p)) {
-                Some(p_st) => ((arr_sched - p_st.dep.get()).max(0) as f64) / 60.0,
-                None => stop_times
-                    .first()
-                    .map_or(0.0, |f| ((arr_sched - f.dep.get()).max(0) as f64) / 60.0),
+            match resolve_live_anchor_step(
+                stop_times,
+                arr_sched,
+                live_delay_min,
+                last_live_delay,
+                last_live_pos,
+            ) {
+                Some((d, run)) => (Some(d), run),
+                None => (None, 0.0),
             }
         };
         if !stop_canceled && let Some(dm) = live_delay_min {

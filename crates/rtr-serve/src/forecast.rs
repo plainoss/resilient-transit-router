@@ -15,7 +15,7 @@ use rtr_routing::{
     CandidateItinerary, DELAY_BIN_BOUNDS_MIN, ForecastSnapshotMeta, ForecastSource, NUM_DELAY_BINS,
     NoForecastSource, StopEventForecast,
 };
-use rtr_timetable::{RtOverlay, Timetable, TripIdx};
+use rtr_timetable::{RtOverlay, StopTime, Timetable, TripIdx};
 
 const LIVE_ANCHOR_MIN_DELAY_MIN: f64 = 10.0;
 const LIVE_ANCHOR_RECOVERY_FRAC: f64 = 0.20;
@@ -213,6 +213,30 @@ pub(crate) fn anchor_forecast_to_live_delay(
     ))
 }
 
+/// Resolves `(live_delay_min, anchor_run_min)` for a single non-canceled stop
+/// given an optional direct observation at that stop and the most recent
+/// upstream observation. A direct observation always yields `run_min = 0.0` so
+/// live delays measured right at the stop never decay downward.
+#[inline]
+pub(crate) fn resolve_live_anchor_step(
+    stop_times: &[StopTime],
+    target_arr_sec: i64,
+    direct_d: Option<f64>,
+    last_live_delay: Option<f64>,
+    last_live_pos: Option<usize>,
+) -> Option<(f64, f64)> {
+    if let Some(d_obs) = direct_d {
+        return Some((d_obs, 0.0));
+    }
+    let d_obs = last_live_delay?;
+    let first_dep_sec = stop_times.first().map_or(target_arr_sec, |s| s.dep.get());
+    let run_min = match last_live_pos.and_then(|p| stop_times.get(p)) {
+        Some(p_st) => ((target_arr_sec - p_st.dep.get()).max(0) as f64) / 60.0,
+        None => ((target_arr_sec - first_dep_sec).max(0) as f64) / 60.0,
+    };
+    Some((d_obs, run_min))
+}
+
 /// Computes `(live_delay_min, anchor_run_min)` causally at `target_pos` on the
 /// served overlay, resetting upstream state across skipped/canceled stops.
 pub(crate) fn compute_live_anchor_run_min(
@@ -222,7 +246,6 @@ pub(crate) fn compute_live_anchor_run_min(
     target_pos: usize,
 ) -> Option<(f64, f64)> {
     let stop_times = tt.stop_times_of_trip(tidx);
-    let first_dep_sec = stop_times.first()?.dep.get();
     let target_st = stop_times.get(target_pos)?;
     if overlay.is_unavailable(tidx, target_pos) {
         return None;
@@ -248,15 +271,13 @@ pub(crate) fn compute_live_anchor_run_min(
         .arr_delay_sec(tidx, target_pos)
         .or_else(|| overlay.dep_delay_sec(tidx, target_pos))
         .map(|s| f64::from(s) / 60.0);
-    if let Some(d_obs) = direct_d {
-        return Some((d_obs, 0.0));
-    }
-    let d_obs = last_live_delay?;
-    let run_min = match last_live_pos.and_then(|p| stop_times.get(p)) {
-        Some(p_st) => ((target_st.arr.get() - p_st.dep.get()).max(0) as f64) / 60.0,
-        None => ((target_st.arr.get() - first_dep_sec).max(0) as f64) / 60.0,
-    };
-    Some((d_obs, run_min))
+    resolve_live_anchor_step(
+        stop_times,
+        target_st.arr.get(),
+        direct_d,
+        last_live_delay,
+        last_live_pos,
+    )
 }
 
 /// Per-query read-only [`ForecastSource`] wrapper holding live-anchored
