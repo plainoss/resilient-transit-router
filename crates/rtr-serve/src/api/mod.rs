@@ -3437,7 +3437,11 @@ fn fallback_arr_dist_from_itinerary(
 }
 
 fn fallback_arr_dist_from_view(it: &ItineraryApiView, plan_sched_arr_min: f64) -> FallbackArrDist {
-    let dep = it.scheduled_dep_min as f64;
+    let dep = if it.has_delayed_earlier_catch {
+        it.effective_dep_min.unwrap_or(it.scheduled_dep_min as f64)
+    } else {
+        it.scheduled_dep_min as f64
+    };
     let fallback_arr = it
         .effective_arr_min
         .or(it.metrics.expected_arr_min)
@@ -3938,7 +3942,11 @@ fn reconcile_all_views_topologically(
         let Some(v) = views.get_mut(i) else {
             continue;
         };
-        let dep_min_local_f64 = v.scheduled_dep_min as f64;
+        let dep_min_local_f64 = if v.has_delayed_earlier_catch {
+            v.effective_dep_min.unwrap_or(v.scheduled_dep_min as f64)
+        } else {
+            v.scheduled_dep_min as f64
+        };
         reconcile_metrics_with_fallbacks(
             &mut v.metrics,
             &mut v.transfer_nodes,
@@ -4521,7 +4529,11 @@ fn build_itinerary_views_with_hub_fallbacks(
         .map(|it| {
             let dep_min_local = (it.dep_sched.get() - day_anchor).div_euclid(60);
             let arr_min_local = (it.arr_sched.get() - day_anchor).div_euclid(60);
-            let dep_min_local_f64 = (it.dep_sched.get() - day_anchor) as f64 / 60.0;
+            let dep_min_local_f64 = if it.has_delayed_earlier_catch() {
+                (it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get) - day_anchor) as f64 / 60.0
+            } else {
+                (it.dep_sched.get() - day_anchor) as f64 / 60.0
+            };
             let (effective_dep_min, effective_arr_min, effective_duration_min) =
                 if it.dep_rt.is_some() || it.arr_rt.is_some() {
                     let dep_eff = it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get);
