@@ -1917,7 +1917,7 @@ fn onward_catch_prob(alt: &ResilientItinerary, li: usize) -> f64 {
     }
 }
 
-fn it_expected_final_arr_min(it: &ResilientItinerary, day_anchor: i64) -> f64 {
+fn it_expected_final_arr_sec_forecast(it: &ResilientItinerary) -> Option<f64> {
     if it.metrics.has_forecast
         && let Some(dur) = finite_opt(it.metrics.expected_duration_min)
     {
@@ -1926,7 +1926,14 @@ fn it_expected_final_arr_min(it: &ResilientItinerary, day_anchor: i64) -> f64 {
         } else {
             it.dep_sched.get()
         };
-        return (base_dep - day_anchor) as f64 / 60.0 + dur;
+        return Some(base_dep as f64 + dur * 60.0);
+    }
+    None
+}
+
+fn it_expected_final_arr_min(it: &ResilientItinerary, day_anchor: i64) -> f64 {
+    if let Some(exp_sec) = it_expected_final_arr_sec_forecast(it) {
+        return (exp_sec - day_anchor as f64) / 60.0;
     }
     let arr_eff = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
     (arr_eff - day_anchor) as f64 / 60.0
@@ -1983,17 +1990,32 @@ struct FallbackCand<'a> {
     viable: bool,
 }
 
+fn fallback_cand_exp_arr_rank(alt: &ResilientItinerary) -> (bool, i64) {
+    match it_expected_final_arr_sec_forecast(alt) {
+        Some(exp_sec) if exp_sec.is_finite() => (false, exp_sec.round() as i64),
+        _ => (true, alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get)),
+    }
+}
+
 fn fallback_cand_rank<'b>(
     c: &'b FallbackCand<'_>,
-) -> (bool, bool, usize, i64, bool, &'b str, &'b str) {
+) -> (bool, bool, usize, i64, bool, bool, i64, &'b str, &'b str) {
     let onward_legs = c.alt.legs.len().saturating_sub(c.li);
     let has_space = c.route_label.contains(' ');
+    // When two candidates share identical onward legs and effective arrival
+    // (e.g. `S3 -> 7m -> ICE 1073 -> RE14a` vs `S2 -> 29m -> ICE 1073 -> RE14a`),
+    // prefer forecast-backed candidates and then the lower expected arrival so
+    // upstream miss mass from before `li` does not contaminate this fallback's
+    // forecast via lexicographic `alt.id` tie-breaking.
+    let (no_forecast, exp_arr_rank) = fallback_cand_exp_arr_rank(c.alt);
     (
         !c.viable,
         c.is_synth,
         onward_legs,
         c.eff_arr,
         !has_space,
+        no_forecast,
+        exp_arr_rank,
         c.route_label.as_str(),
         c.alt.id.as_str(),
     )
@@ -11077,5 +11099,95 @@ mod tests {
         assert_eq!(fallback_max_internal_wait_sec(&overnight, 0), 560 * 60);
         assert!(fallback_max_internal_wait_sec(&overnight, 0) > MAX_FALLBACK_INTERNAL_WAIT_SEC);
         assert_eq!(fallback_max_internal_wait_sec(&overnight, 1), 0);
+    }
+
+    #[test]
+    fn dedup_fallback_cands_prefers_lower_expected_arrival_over_lex_id() {
+        let mk_alt = |id: &str, dep_min: i64, exp_dur_min: f64| ResilientItinerary {
+            id: id.into(),
+            dep_sched: SchedEpoch::from_utc(dep_min * 60),
+            arr_sched: SchedEpoch::from_utc(790 * 60),
+            dep_rt: None,
+            arr_rt: None,
+            dep_min,
+            arr_min: 790,
+            scheduled_duration_min: (790 - dep_min) as f64,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 2,
+            transit_keys: vec![],
+            legs: vec![],
+            from_static_pass: false,
+            metrics: rtr_routing::ItineraryMetrics {
+                has_forecast: true,
+                expected_duration_min: Some(exp_dur_min),
+                ..rtr_routing::ItineraryMetrics::default()
+            },
+            risk_upper_bound: 0,
+        };
+        // it_066daf752ab5 sorts before it_ed2686f05061 lexicographically, but has
+        // higher expected arrival (833.4m vs 792.7m) due to tight upstream transfer.
+        let tight = mk_alt("it_066daf752ab5", 671, 162.4);
+        let clean = mk_alt("it_ed2686f05061", 645, 147.7);
+        let cands = vec![
+            FallbackCand {
+                eff_dep: 693 * 60,
+                eff_arr: 790 * 60,
+                li: 0,
+                alt: &tight,
+                is_synth: false,
+                route_key: "ICE1073".into(),
+                route_label: "ICE 1073".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 693 * 60,
+                eff_arr: 790 * 60,
+                li: 0,
+                alt: &clean,
+                is_synth: false,
+                route_key: "ICE1073".into(),
+                route_label: "ICE 1073".into(),
+                viable: true,
+            },
+        ];
+        let deduped = dedup_fallback_cands(cands);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(
+            deduped.first().map(|c| c.alt.id.as_str()),
+            Some("it_ed2686f05061")
+        );
+
+        // Forecast-backed candidate beats forecast-less candidate even with higher exp_arr.
+        let mut no_fc = mk_alt("it_000000000001", 645, 0.0);
+        no_fc.metrics.has_forecast = false;
+        no_fc.metrics.expected_duration_min = None;
+        let deduped_fc = dedup_fallback_cands(vec![
+            FallbackCand {
+                eff_dep: 693 * 60,
+                eff_arr: 790 * 60,
+                li: 0,
+                alt: &no_fc,
+                is_synth: false,
+                route_key: "ICE1073".into(),
+                route_label: "ICE 1073".into(),
+                viable: true,
+            },
+            FallbackCand {
+                eff_dep: 693 * 60,
+                eff_arr: 790 * 60,
+                li: 0,
+                alt: &tight,
+                is_synth: false,
+                route_key: "ICE1073".into(),
+                route_label: "ICE 1073".into(),
+                viable: true,
+            },
+        ]);
+        assert_eq!(deduped_fc.len(), 1);
+        assert_eq!(
+            deduped_fc.first().map(|c| c.alt.id.as_str()),
+            Some("it_066daf752ab5")
+        );
     }
 }
