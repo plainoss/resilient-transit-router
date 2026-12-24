@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  applyOptimisticSimCancel,
   boardingTierLabel,
   buildCascadeScenarios,
   canceledReasonCopy,
@@ -24,6 +25,7 @@ import {
   formatBoardingBucket,
   formatBoardingLabel,
   formatBoardingSavings,
+  formatFallbackTitle,
   formatTrainLabel,
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
@@ -39,6 +41,7 @@ import {
   pruneSlowerConnections,
   resetSearchToNow,
   shallowSearchEqual,
+  shortHubName,
   shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
   topFallbackOf,
@@ -1396,4 +1399,55 @@ test('resetSearchToNow clears date/time/window fields while preserving corridor 
   // Input object is not mutated
   assert.equal(input.date, '2026-12-26');
   assert.equal(input.winStart, 345);
+});
+
+test('applyOptimisticSimCancel immediately marks leg/itinerary canceled and clears boarding tips', () => {
+  const sug = {
+    bucket: 'front',
+    sector_range: 'A–B',
+    coach_range: '1–2',
+    estimated_savings_m: 120,
+    estimated_savings_sec: 110,
+    tier: 'tier_a',
+    confidence: 0.9,
+    rationale: 'Underpass',
+  };
+  const base = makeItinerary({
+    is_canceled: false,
+    legs: [
+      makeLeg({ trip_id: 'f6u7', route_short: 'S3', live_canceled: false, live_delay_min: 1 }),
+      makeLeg({ trip_id: 'etje', route_short: 'ICE 11', live_canceled: false, boarding_suggestion: sug }),
+    ],
+  });
+  const overlaid = applyOptimisticSimCancel(base, { f6u7: { canceled: true } });
+  assert.equal(overlaid.is_canceled, true);
+  assert.equal(overlaid.canceled_reason, 'Canceled in your what-if simulation.');
+  assert.equal(overlaid.legs[0].live_canceled, true);
+  assert.equal(overlaid.legs[0].live_delay_min, null);
+  assert.equal(overlaid.legs[1].boarding_suggestion, null);
+  // Original is untouched
+  assert.equal(base.is_canceled, false);
+  assert.equal(base.legs[1].boarding_suggestion, sug);
+  // Delay-only override is a no-op
+  assert.equal(applyOptimisticSimCancel(base, { f6u7: { canceled: false } }), base);
+  // Canceling leg 0 also suppresses leg 1 via effectiveLegBoardingSuggestion
+  assert.equal(effectiveLegBoardingSuggestion(base.legs, 1, true, { f6u7: { canceled: true } }), null);
+});
+
+test('formatFallbackTitle shows effective departure when delayed and shortHubName strips Bahnhof', () => {
+  assert.equal(
+    formatFallbackTitle({ next_route_short: 'ICE 47', next_dep_min: 656, next_eff_dep_min: 694 }, true),
+    'ICE 47 ~11:34 (sched. 10:56)'
+  );
+  assert.equal(
+    formatFallbackTitle({ next_route_short: 'ICE 47', next_dep_min: 656, next_eff_dep_min: 694 }, false),
+    'ICE 47 ~11:34'
+  );
+  assert.equal(
+    formatFallbackTitle({ next_route_short: 'ICE 42', next_dep_min: 693, next_eff_dep_min: 693 }, true),
+    'ICE 42 11:33'
+  );
+  assert.equal(shortHubName('Schifferstadt, Bahnhof'), 'Schifferstadt');
+  assert.equal(shortHubName('Konstanz Bahnhof'), 'Konstanz');
+  assert.equal(shortHubName('Frankfurt(Main)Hbf'), 'Frankfurt');
 });

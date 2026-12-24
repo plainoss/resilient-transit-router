@@ -5,6 +5,7 @@ import {
   buildDelayPdfCurve,
   fmtDur,
   fmtTime,
+  formatFallbackTitle,
   formatTrainLabel,
   itinEffArr,
   legEffDep,
@@ -880,7 +881,6 @@ export function UnifiedHistograms({
                   : 'var(--muted)';
                 const zMatch = delayCurve?.zones.find((z) => z.outcomeIdx === oid);
                 const zoneClr = zMatch?.tone ?? (fi === 0 ? 'var(--mid)' : 'var(--bad)');
-                const fbEffDep = fb.next_eff_dep_min ?? fb.next_dep_min;
                 const isCancelFb =
                   !fb.is_recovery_fallback &&
                   Boolean(fb.is_delayed_earlier_catch) &&
@@ -906,11 +906,7 @@ export function UnifiedHistograms({
                   >
                     <span className="outcome-dot" style={{ background: zoneClr }} aria-hidden="true" />
                     <div className="outcome-left">
-                      <strong>
-                        {fb.is_delayed_earlier_catch
-                          ? `${formatTrainLabel(fb.next_route_short)} ~${fmtTime(fbEffDep)} (sched. ${fmtTime(fb.next_dep_min)})`
-                          : `${formatTrainLabel(fb.next_route_short)} ${fmtTime(fb.next_dep_min)}`}
-                      </strong>
+                      <strong>{formatFallbackTitle(fb, true)}</strong>
                       <span className="muted">
                         {rngTxt}
                         {showOverall ? ` · ${jTxt} overall` : ''}
