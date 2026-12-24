@@ -1390,8 +1390,9 @@ impl TripMatcher {
             TripEventKind::Arrival => &self.by_cluster_arr_min,
         };
 
-        // Rank: (endpoint_tier: 0 = exact first/last, 1 = sub-path containment).
-        let mut best_tier: Option<u8> = None;
+        // Rank: (endpoint_tier: 0 = exact first/last, 1 = sub-path containment,
+        //        exact_cat_mismatch: false = exact category match, true = family-only).
+        let mut best_rank: Option<(u8, bool)> = None;
         let mut best_trip: Option<TripIdx> = None;
         let mut tied = false;
 
@@ -1457,18 +1458,21 @@ impl TripMatcher {
                     }
                 };
 
-                match best_tier {
+                let tr_cat = normalize_train_category(&line.service_class);
+                let exact_cat_mismatch = norm_cat.is_empty() || norm_cat != tr_cat;
+                let rank = (tier, exact_cat_mismatch);
+                match best_rank {
                     None => {
-                        best_tier = Some(tier);
+                        best_rank = Some(rank);
                         best_trip = Some(tidx);
                         tied = false;
                     }
-                    Some(cur) if tier < cur => {
-                        best_tier = Some(tier);
+                    Some(cur) if rank < cur => {
+                        best_rank = Some(rank);
                         best_trip = Some(tidx);
                         tied = false;
                     }
-                    Some(cur) if tier == cur => {
+                    Some(cur) if rank == cur => {
                         if best_trip != Some(tidx) {
                             tied = true;
                         }
@@ -2899,5 +2903,104 @@ mod tests {
                 .match_trip_duplicates(&tt, &re2_key, Some(c_bln), None)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn match_by_single_stop_prefers_exact_category_over_family_tie() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "66".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let base = 1_798_105_920_i64; // 2026-12-24T10:52:00+01:00
+
+        let mut add_s = |id: &str, name: &str, lat: f64, lon: f64| -> u32 {
+            b.add_stop(RawStop {
+                feed,
+                id: StopId::new(id).unwrap(),
+                name: name.into(),
+                lat,
+                lon,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap()
+        };
+        let muc = add_s("8000261", "München Hbf", 48.1402, 11.5583);
+        let lindau = add_s("8003693", "Lindau-Reutin", 47.5529, 9.6960);
+        let essen = add_s("8000098", "Essen Hbf", 51.4514, 7.0148);
+        let mk_st = |t: i64, seq: u32| StopTime {
+            arr: SchedEpoch::from_utc(t),
+            dep: SchedEpoch::from_utc(t),
+            seq,
+            pickup: true,
+            drop_off: true,
+        };
+        let l_ece = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ece88").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "ECE 88".into(),
+                long_name: String::new(),
+                route_type: 2,
+                service_class: "ECE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        let l_ice = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("ice40").unwrap(),
+                agency: None,
+                agency_name: None,
+                operator_uid: None,
+                short_name: "ICE 40".into(),
+                long_name: String::new(),
+                route_type: 2,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        for (id, lk, dest) in [("j7m2", l_ece, lindau), ("syhs", l_ice, essen)] {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: lk,
+                id: TripId::new(id).unwrap(),
+                service_date: d,
+                short_name: String::new(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![(muc, mk_st(base, 0)), (dest, mk_st(base + 7200, 1))],
+            });
+        }
+        let tt = b.build().unwrap();
+        let matcher = TripMatcher::build(&tt);
+        let c_muc = tt.cluster_of(rtr_timetable::StopIdx(muc)).unwrap();
+        // Foreign dest (Zürich HB) yields dest_cluster=None; exact ECE beats family-only ICE.
+        let hit = matcher.match_by_single_stop_and_endpoints(
+            &tt,
+            c_muc,
+            TripEventKind::Departure,
+            EpochSec::new(base),
+            "ECE",
+            Some(c_muc),
+            None,
+            120,
+        );
+        assert_eq!(hit, tt.trip_idx(&TripId::new("j7m2").unwrap(), d));
     }
 }
