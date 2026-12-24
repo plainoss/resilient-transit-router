@@ -1815,6 +1815,495 @@ fn it_expected_final_arr_min(it: &ResilientItinerary, day_anchor: i64) -> f64 {
 /// `(eff_dep_utc, trip_idx, itin_idx, leg_idx)`.
 type ClusterLegIndex = HashMap<rtr_timetable::ClusterIdx, Vec<(i64, u32, usize, usize)>>;
 
+/// Per-transfer-cluster supplemental timetable-backed fallback itineraries
+/// discovered outside the 40-capped origin `route.itineraries` slice.
+type HubFallbackMap = HashMap<rtr_timetable::ClusterIdx, Vec<ResilientItinerary>>;
+
+const MAX_HUB_FALLBACK_QUERIES: usize = 8;
+const HUB_FALLBACK_WINDOW_SEC: i64 = 240 * 60;
+const HUB_FALLBACK_MAX_SPAN_SEC: i64 = 360 * 60;
+const HUB_FALLBACK_LOOKBACK_SEC: i64 = 30 * 60;
+const HUB_FALLBACK_MAX_CANDS_PER_HUB: usize = 24;
+const HUB_FALLBACK_FIRST_GAP_SEC: i64 = 45 * 60;
+const HUB_FALLBACK_STEP_GAP_SEC: i64 = 65 * 60;
+
+fn build_cluster_index(tt: &Timetable, route: &RouteResponse) -> ClusterLegIndex {
+    // Pre-index non-canceled legs by boarding cluster sorted by eff_dep (RT if reported,
+    // else sched_dep) so delayed earlier trains departing later are eligible fallback backups.
+    let mut cluster_index: ClusterLegIndex = HashMap::new();
+    for (alt_idx, alt) in route.itineraries.iter().enumerate() {
+        if alt.legs.iter().any(|l| l.rt_state.is_unavailable()) {
+            continue;
+        }
+        for (li, al) in alt.legs.iter().enumerate() {
+            if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(al.board_stop_idx)) {
+                let eff_dep = al.rt_dep.map_or(al.sched_dep.get(), RtEpoch::get);
+                cluster_index
+                    .entry(cl)
+                    .or_default()
+                    .push((eff_dep, al.trip_idx, alt_idx, li));
+            }
+        }
+    }
+    for list in cluster_index.values_mut() {
+        list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
+    }
+    cluster_index
+}
+
+struct FallbackCand<'a> {
+    eff_dep: i64,
+    eff_arr: i64,
+    li: usize,
+    alt: &'a ResilientItinerary,
+    is_synth: bool,
+    route_key: String,
+    route_label: String,
+    viable: bool,
+}
+
+fn fallback_cand_rank<'b>(
+    c: &'b FallbackCand<'_>,
+) -> (bool, bool, usize, i64, bool, &'b str, &'b str) {
+    let onward_legs = c.alt.legs.len().saturating_sub(c.li);
+    let has_space = c.route_label.contains(' ');
+    (
+        !c.viable,
+        c.is_synth,
+        onward_legs,
+        c.eff_arr,
+        !has_space,
+        c.route_label.as_str(),
+        c.alt.id.as_str(),
+    )
+}
+
+/// Two-pass deduplication for transfer and origin-cancel fallback candidates:
+/// 1) `(eff_dep_whole_min, canonical_route_short_key)` collapses cross-feed aliases
+///    (e.g. `"IC87"` vs `"IC 87"`) even when onward legs differ slightly.
+/// 2) `(eff_dep_whole_min, eff_arr_whole_min)` collapses cross-label aliases at the
+///    exact same departure and arrival minute (e.g. `"RE14a@929"` vs `"RE14b@929"`).
+///
+/// Returns candidates sorted ascending by `(eff_dep, eff_arr)`.
+fn dedup_fallback_cands<'a>(
+    cands: impl IntoIterator<Item = FallbackCand<'a>>,
+) -> Vec<FallbackCand<'a>> {
+    let mut by_route: HashMap<(i64, String), FallbackCand<'a>> = HashMap::new();
+    for c in cands {
+        let key = (c.eff_dep.div_euclid(60), c.route_key.clone());
+        match by_route.get_mut(&key) {
+            Some(existing) => {
+                if fallback_cand_rank(&c) < fallback_cand_rank(existing) {
+                    *existing = c;
+                }
+            }
+            None => {
+                by_route.insert(key, c);
+            }
+        }
+    }
+    let mut by_dep_arr: HashMap<(i64, i64), FallbackCand<'a>> =
+        HashMap::with_capacity(by_route.len());
+    for c in by_route.into_values() {
+        let key = (c.eff_dep.div_euclid(60), c.eff_arr.div_euclid(60));
+        match by_dep_arr.get_mut(&key) {
+            Some(existing) => {
+                if fallback_cand_rank(&c) < fallback_cand_rank(existing) {
+                    *existing = c;
+                }
+            }
+            None => {
+                by_dep_arr.insert(key, c);
+            }
+        }
+    }
+    let mut out: Vec<FallbackCand<'a>> = by_dep_arr.into_values().collect();
+    out.sort_by_key(|c| (c.eff_dep, c.eff_arr, c.is_synth));
+    out
+}
+
+/// Returns `true` when `cluster_index` fallbacks miss near-term onward service
+/// (empty, `< 3` options, earliest departs `> 45m` after missed train, or any
+/// consecutive departure gap `> 65m`).
+fn needs_timetable_fallback_supplement(next_eff_dep_sec: i64, pruned_dep_secs: &[i64]) -> bool {
+    if pruned_dep_secs.len() < 3 {
+        return true;
+    }
+    if let Some(&first_dep) = pruned_dep_secs.first()
+        && first_dep > next_eff_dep_sec.saturating_add(HUB_FALLBACK_FIRST_GAP_SEC)
+    {
+        return true;
+    }
+    for w in pruned_dep_secs.windows(2) {
+        if let (Some(&d0), Some(&d1)) = (w.first(), w.get(1))
+            && d1.saturating_sub(d0) > HUB_FALLBACK_STEP_GAP_SEC
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Converts a timetable-discovered onward `CandidateItinerary` into a lightweight
+/// `ResilientItinerary` with forecast/RT-backed `expected_duration_min` (anchored to
+/// `dep_sched` to match `it_expected_final_arr_min`) and per-transfer catch probabilities.
+fn candidate_to_fallback_itinerary<F: ForecastSource>(
+    cand: &rtr_routing::CandidateItinerary,
+    forecast: &F,
+    hub_idx: rtr_timetable::ClusterIdx,
+    seq: usize,
+) -> Option<ResilientItinerary> {
+    if cand.legs.is_empty() || cand.legs.iter().any(|l| l.rt_state.is_unavailable()) {
+        return None;
+    }
+    let first = cand.legs.first()?;
+    let last = cand.legs.last()?;
+    let mut legs = Vec::with_capacity(cand.legs.len());
+    let mut transfer_catch_probs = Vec::with_capacity(cand.legs.len().saturating_sub(1));
+    let mut prob_runs = 1.0f64;
+    let mut any_fc = false;
+    let mut prev_leg_info: Option<(&rtr_routing::CandidateTransitLeg, Option<[f32; 15]>, bool)> =
+        None;
+    for l in &cand.legs {
+        let fc = forecast.event_forecast(l.run_key.journey_uid(), l.alight_seq);
+        let has_fc = fc.is_some();
+        any_fc |= has_fc;
+        let (p_cancel, p_gt5, p_gt15, exp_delay, pmf) = match fc {
+            Some(f) => {
+                let pc = finite_opt(Some(f.p_cancel)).unwrap_or(0.0).clamp(0.0, 1.0);
+                prob_runs *= 1.0 - pc;
+                (
+                    Some(pc),
+                    Some(finite_opt(Some(f.p_gt5)).unwrap_or(0.0).clamp(0.0, 1.0)),
+                    Some(finite_opt(Some(f.p_gt15)).unwrap_or(0.0).clamp(0.0, 1.0)),
+                    finite_opt(Some(f.expected_delay_min)),
+                    Some(f.pmf15),
+                )
+            }
+            None => (None, None, None, None, None),
+        };
+        if let Some((prev, prev_pmf, prev_has_fc)) = prev_leg_info {
+            let walk_sec = if l.is_stay_seated_from_prev {
+                0
+            } else {
+                i64::from(l.transfer_walk_before_sec)
+            };
+            let next_eff_dep = l.rt_dep.map_or(l.sched_dep.get(), RtEpoch::get);
+            let prev_eff_arr = prev.rt_arr.map_or(prev.sched_arr.get(), RtEpoch::get);
+            let catch = if l.is_stay_seated_from_prev {
+                1.0
+            } else if prev_has_fc && let Some(ref p) = prev_pmf {
+                let slack_min =
+                    ((next_eff_dep - prev.sched_arr.get() - walk_sec) as f64 / 60.0).floor() as i64;
+                if slack_min < 0 {
+                    0.0
+                } else {
+                    pmf_prob_in_range(p, 0, slack_min)
+                }
+            } else if next_eff_dep - prev_eff_arr >= walk_sec {
+                1.0
+            } else {
+                0.0
+            };
+            transfer_catch_probs.push(catch.clamp(0.0, 1.0));
+        }
+        legs.push(rtr_routing::LegSummary {
+            trip_idx: l.trip_idx,
+            line_name: l.line_name.clone(),
+            service_class: l.service_class.clone(),
+            is_long_distance: l.is_long_distance,
+            from_stop: l.board_stop.to_string(),
+            to_stop: l.alight_stop.to_string(),
+            from_name: l.board_stop_name.clone(),
+            to_name: l.alight_stop_name.clone(),
+            board_stop_idx: l.board_stop_idx,
+            alight_stop_idx: l.alight_stop_idx,
+            board_seq: l.board_seq,
+            alight_seq: l.alight_seq,
+            sched_dep: l.sched_dep,
+            sched_arr: l.sched_arr,
+            rt_dep: l.rt_dep,
+            rt_arr: l.rt_arr,
+            dep_delay_sec: l.dep_delay_sec,
+            arr_delay_sec: l.arr_delay_sec,
+            rt_state: l.rt_state,
+            track_changed: l.track_changed,
+            is_stay_seated_from_prev: l.is_stay_seated_from_prev,
+            transfer_walk_before_sec: l.transfer_walk_before_sec,
+            base_transfer_walk_before_sec: l.base_transfer_walk_before_sec,
+            is_user_override: l.is_user_override,
+            default_transfer_walk_before_sec: l.default_transfer_walk_before_sec,
+            has_forecast: has_fc,
+            p_cancel,
+            p_delay_gt5: p_gt5,
+            p_delay_gt15: p_gt15,
+            expected_delay_min: exp_delay,
+        });
+        prev_leg_info = Some((l, pmf, has_fc));
+    }
+    let last_eff_arr = cand.arr_rt.map_or(cand.arr_sched.get(), RtEpoch::get);
+    let last_fc = forecast.event_forecast(last.run_key.journey_uid(), last.alight_seq);
+    let exp_arr_sec = match last_fc.and_then(|f| finite_opt(Some(f.expected_delay_min))) {
+        Some(exp_delay_min) => (last.sched_arr.get() as f64 + exp_delay_min.max(0.0) * 60.0)
+            .max(last_eff_arr as f64 - 60.0),
+        None => last_eff_arr as f64,
+    };
+    // `it_expected_final_arr_min` adds `expected_duration_min` to `dep_sched`.
+    let expected_duration_min = ((exp_arr_sec - cand.dep_sched.get() as f64) / 60.0).max(0.0);
+    let catch_prod = transfer_catch_probs
+        .iter()
+        .fold(1.0f64, |acc, &p| acc * p.clamp(0.0, 1.0));
+    let prob_on_plan = (prob_runs * catch_prod).clamp(0.0, 1.0);
+    Some(ResilientItinerary {
+        id: format!("fb_{}_{}_{}", hub_idx.0, seq, first.trip_idx),
+        dep_sched: cand.dep_sched,
+        arr_sched: cand.arr_sched,
+        dep_rt: cand.dep_rt,
+        arr_rt: cand.arr_rt,
+        dep_min: cand.dep_sched.get().div_euclid(60),
+        arr_min: cand.arr_sched.get().div_euclid(60),
+        scheduled_duration_min: ((cand.arr_sched.get() - cand.dep_sched.get()) as f64 / 60.0)
+            .max(0.0),
+        origin_access_sec: cand.origin_access_sec,
+        dest_access_sec: cand.dest_access_sec,
+        transfers: cand.transfers,
+        transit_keys: cand.transit_keys.clone(),
+        legs,
+        from_static_pass: cand.from_static_pass,
+        metrics: rtr_routing::ItineraryMetrics {
+            has_forecast: any_fc,
+            expected_duration_min: Some(expected_duration_min),
+            prob_no_missed_transfer: Some(prob_on_plan),
+            prob_origin_cancel: first
+                .run_key
+                .journey_uid()
+                .as_str()
+                .is_empty()
+                .then_some(0.0)
+                .or_else(|| {
+                    forecast
+                        .event_forecast(first.run_key.journey_uid(), first.alight_seq)
+                        .and_then(|f| finite_opt(Some(f.p_cancel)))
+                }),
+            transfer_catch_probs,
+            ..rtr_routing::ItineraryMetrics::default()
+        },
+        risk_upper_bound: cand.risk_upper_bound,
+    })
+}
+
+/// Discovers supplemental timetable-backed onward itineraries for transfer hubs
+/// where the 40-capped origin `route.itineraries` slice leaves empty slots or big gaps.
+/// Reuses the precomputed destination `corridor` and caps unique hub sub-queries to
+/// [`MAX_HUB_FALLBACK_QUERIES`] for bounded latency.
+#[allow(clippy::too_many_arguments)]
+fn collect_timetable_hub_fallbacks<T: rtr_routing::TimetableView, F: ForecastSource>(
+    tt: &Timetable,
+    view: &T,
+    forecast: &F,
+    req: &QueryRequest,
+    raptor_cfg: &rtr_routing::RaptorConfig,
+    corridor: Option<&rtr_routing::BackwardCorridorBound>,
+    route: &RouteResponse,
+    keep_id: Option<&str>,
+) -> HubFallbackMap {
+    let cluster_index = build_cluster_index(tt, route);
+    // Track `(cluster_id, min_dep_sec, max_dep_sec, max_gap_sec)` per needing transfer hub.
+    let mut needs: HashMap<rtr_timetable::ClusterIdx, (ClusterId, i64, i64, i64)> = HashMap::new();
+    for it in &route.itineraries {
+        if let Some(kid) = keep_id
+            && it.id != kid
+        {
+            continue;
+        }
+        if it.legs.len() < 2 || it.legs.iter().any(|l| l.rt_state.is_unavailable()) {
+            continue;
+        }
+        for pair in it.legs.windows(2) {
+            let (Some(prev), Some(next)) = (pair.first(), pair.get(1)) else {
+                continue;
+            };
+            let Some(t_cluster) = tt
+                .cluster_of(rtr_timetable::StopIdx(next.board_stop_idx))
+                .or_else(|| tt.cluster_of(rtr_timetable::StopIdx(prev.alight_stop_idx)))
+            else {
+                continue;
+            };
+            let Some(t_cl_id) = tt.cluster(t_cluster).map(|c| c.id.clone()) else {
+                continue;
+            };
+            if t_cl_id == req.destination {
+                continue;
+            }
+            let next_eff_dep_sec = next.rt_dep.map_or(next.sched_dep.get(), RtEpoch::get);
+            let next_eff_dep_whole_min = next_eff_dep_sec.div_euclid(60);
+            let it_eff_arr_whole_min = it
+                .arr_rt
+                .map_or(it.arr_sched.get(), RtEpoch::get)
+                .div_euclid(60);
+            let missed_route_short = format_train_label(&next.line_name, &next.service_class);
+            let missed_route_key = canonical_route_short_key(&missed_route_short);
+            let mut existing_cands = Vec::new();
+            if let Some(sorted_legs) = cluster_index.get(&t_cluster) {
+                let start = sorted_legs.partition_point(|&(dep, _, _, _)| dep <= next_eff_dep_sec);
+                for &(al_eff_dep, trip_idx, alt_idx, li) in sorted_legs.iter().skip(start) {
+                    if trip_idx == next.trip_idx {
+                        continue;
+                    }
+                    let Some(alt) = route.itineraries.get(alt_idx) else {
+                        continue;
+                    };
+                    if alt.id == it.id {
+                        continue;
+                    }
+                    let Some(al) = alt.legs.get(li) else {
+                        continue;
+                    };
+                    let al_label = format_train_label(&al.line_name, &al.service_class);
+                    let al_key = canonical_route_short_key(&al_label);
+                    let al_dep_whole_min = al_eff_dep.div_euclid(60);
+                    let eff_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
+                    let al_arr_whole_min = eff_arr.div_euclid(60);
+                    if al_dep_whole_min == next_eff_dep_whole_min
+                        && (al_key == missed_route_key || al_arr_whole_min == it_eff_arr_whole_min)
+                    {
+                        continue;
+                    }
+                    existing_cands.push(FallbackCand {
+                        eff_dep: al_eff_dep,
+                        eff_arr,
+                        li,
+                        alt,
+                        is_synth: false,
+                        route_key: al_key,
+                        route_label: al_label,
+                        viable: onward_catch_prob(alt, li) >= 0.05,
+                    });
+                }
+            }
+            let deduped = dedup_fallback_cands(existing_cands);
+            let prune_keys: Vec<(i64, i64, bool)> = deduped
+                .iter()
+                .map(|c| (c.eff_dep.div_euclid(60), c.eff_arr.div_euclid(60), c.viable))
+                .collect();
+            let keep_idxs = prune_dominated_fallback_indices(&prune_keys);
+            let pruned_deps: Vec<i64> = keep_idxs
+                .into_iter()
+                .filter_map(|i| deduped.get(i).map(|c| c.eff_dep))
+                .collect();
+            if !needs_timetable_fallback_supplement(next_eff_dep_sec, &pruned_deps) {
+                continue;
+            }
+            let gap_score = match pruned_deps.first() {
+                None => i64::MAX / 2,
+                Some(&first_dep) => {
+                    let mut best = first_dep.saturating_sub(next_eff_dep_sec);
+                    for w in pruned_deps.windows(2) {
+                        if let (Some(&d0), Some(&d1)) = (w.first(), w.get(1)) {
+                            best = best.max(d1.saturating_sub(d0));
+                        }
+                    }
+                    best
+                }
+            };
+            needs
+                .entry(t_cluster)
+                .and_modify(|entry| {
+                    entry.1 = entry.1.min(next_eff_dep_sec);
+                    entry.2 = entry.2.max(next_eff_dep_sec);
+                    entry.3 = entry.3.max(gap_score);
+                })
+                .or_insert((t_cl_id, next_eff_dep_sec, next_eff_dep_sec, gap_score));
+        }
+    }
+    if needs.is_empty() {
+        return HubFallbackMap::new();
+    }
+    let mut ranked: Vec<(rtr_timetable::ClusterIdx, ClusterId, i64, i64, i64)> = needs
+        .into_iter()
+        .map(|(idx, (cid, mn, mx, gap))| (idx, cid, mn, mx, gap))
+        .collect();
+    ranked.sort_by_key(|&(idx, _, mn, _, gap)| (std::cmp::Reverse(gap), mn, idx.0));
+    ranked.truncate(MAX_HUB_FALLBACK_QUERIES);
+
+    let mut sub_cfg = raptor_cfg.clone();
+    sub_cfg.k_sweep_scales = vec![1.0];
+    sub_cfg.static_k_sweep_scales = vec![1.0];
+    sub_cfg.max_labels_per_bag = sub_cfg.max_labels_per_bag.min(12);
+    sub_cfg.adaptive_extra_rounds = Some(1);
+
+    let mut out = HubFallbackMap::with_capacity(ranked.len());
+    for (hub_idx, hub_id, min_dep_sec, max_dep_sec, _) in ranked {
+        let win_min = min_dep_sec.saturating_sub(HUB_FALLBACK_LOOKBACK_SEC);
+        let win_max = max_dep_sec
+            .saturating_add(HUB_FALLBACK_WINDOW_SEC)
+            .min(min_dep_sec.saturating_add(HUB_FALLBACK_MAX_SPAN_SEC));
+        let sub_req = QueryRequest {
+            origin: hub_id,
+            destination: req.destination.clone(),
+            min_dep: SchedEpoch::from_utc(win_min),
+            max_dep: SchedEpoch::from_utc(win_max.max(win_min)),
+            mode: req.mode,
+            walk_pace: req.walk_pace,
+            max_transfers: req.max_transfers.min(2),
+            risk: req.risk,
+            theta: req.theta,
+            include_alternatives: true,
+            miss_penalty_min: req.miss_penalty_min,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let Ok(cands) =
+            discover_candidates_with_corridor(view, forecast, &sub_req, &sub_cfg, corridor)
+        else {
+            continue;
+        };
+        let mut synth: Vec<ResilientItinerary> = Vec::with_capacity(cands.len());
+        let mut seen_dep_arr: HashMap<(i64, i64), usize> = HashMap::new();
+        for (seq, cand) in cands.iter().enumerate() {
+            let Some(it) = candidate_to_fallback_itinerary(cand, forecast, hub_idx, seq) else {
+                continue;
+            };
+            let dep_m = it
+                .dep_rt
+                .map_or(it.dep_sched.get(), RtEpoch::get)
+                .div_euclid(60);
+            let arr_m = it
+                .arr_rt
+                .map_or(it.arr_sched.get(), RtEpoch::get)
+                .div_euclid(60);
+            match seen_dep_arr.get(&(dep_m, arr_m)).copied() {
+                Some(idx) => {
+                    let replace = synth.get(idx).is_some_and(|ex| {
+                        let new_viable = onward_catch_prob(&it, 0) >= 0.05;
+                        let ex_viable = onward_catch_prob(ex, 0) >= 0.05;
+                        (!new_viable, it.legs.len(), it.id.as_str())
+                            < (!ex_viable, ex.legs.len(), ex.id.as_str())
+                    });
+                    if replace && let Some(slot) = synth.get_mut(idx) {
+                        *slot = it;
+                    }
+                }
+                None => {
+                    seen_dep_arr.insert((dep_m, arr_m), synth.len());
+                    synth.push(it);
+                }
+            }
+        }
+        synth.sort_by_key(|it| {
+            let d = it.dep_rt.map_or(it.dep_sched.get(), RtEpoch::get);
+            let a = it.arr_rt.map_or(it.arr_sched.get(), RtEpoch::get);
+            (d, a)
+        });
+        synth.truncate(HUB_FALLBACK_MAX_CANDS_PER_HUB);
+        if !synth.is_empty() {
+            out.insert(hub_idx, synth);
+        }
+    }
+    out
+}
+
 /// Drops strictly arrival-dominated fallback options before `truncate(3)`.
 ///
 /// Expects `items` sorted ascending by effective departure (`(eff_dep, eff_arr)`),
@@ -1851,6 +2340,7 @@ fn build_transfer_fallbacks(
     tt: &Timetable,
     route: &RouteResponse,
     cluster_index: &ClusterLegIndex,
+    hub_fallbacks: Option<&HubFallbackMap>,
     it: &ResilientItinerary,
     prev: &rtr_routing::LegSummary,
     next: &rtr_routing::LegSummary,
@@ -1868,80 +2358,102 @@ fn build_transfer_fallbacks(
     let Some(t_cluster) = transfer_cluster else {
         return Vec::new();
     };
-    let Some(sorted_legs) = cluster_index.get(&t_cluster) else {
+    let synth_slice = hub_fallbacks
+        .and_then(|m| m.get(&t_cluster))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let sorted_legs = cluster_index.get(&t_cluster);
+    if sorted_legs.is_none() && synth_slice.is_empty() {
         return Vec::new();
-    };
+    }
     let next_eff_dep_sec = next.rt_dep.map_or(next.sched_dep.get(), RtEpoch::get);
     let next_eff_dep_whole_min = next_eff_dep_sec.div_euclid(60);
+    let it_eff_arr_whole_min = it
+        .arr_rt
+        .map_or(it.arr_sched.get(), RtEpoch::get)
+        .div_euclid(60);
     let missed_route_short = format_train_label(&next.line_name, &next.service_class);
     let missed_route_key = canonical_route_short_key(&missed_route_short);
-    let start = sorted_legs.partition_point(|&(dep, _, _, _)| dep <= next_eff_dep_sec);
-    let mut best_by_key: HashMap<(i64, String), (usize, &ResilientItinerary)> = HashMap::new();
-    for &(al_eff_dep, trip_idx, alt_idx, li) in sorted_legs.iter().skip(start) {
-        if trip_idx == next.trip_idx {
-            continue;
+    let mut raw_cands: Vec<FallbackCand<'_>> = Vec::new();
+    if let Some(legs) = sorted_legs {
+        let start = legs.partition_point(|&(dep, _, _, _)| dep <= next_eff_dep_sec);
+        for &(al_eff_dep, trip_idx, alt_idx, li) in legs.iter().skip(start) {
+            if trip_idx == next.trip_idx {
+                continue;
+            }
+            let Some(alt) = route.itineraries.get(alt_idx) else {
+                continue;
+            };
+            if alt.id == it.id {
+                continue;
+            }
+            let Some(al) = alt.legs.get(li) else {
+                continue;
+            };
+            let al_label = format_train_label(&al.line_name, &al.service_class);
+            let al_key = canonical_route_short_key(&al_label);
+            let al_dep_whole_min = al_eff_dep.div_euclid(60);
+            let eff_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
+            let al_arr_whole_min = eff_arr.div_euclid(60);
+            // Never offer a cross-feed or cross-label alias of the missed train for itself.
+            if al_dep_whole_min == next_eff_dep_whole_min
+                && (al_key == missed_route_key || al_arr_whole_min == it_eff_arr_whole_min)
+            {
+                continue;
+            }
+            raw_cands.push(FallbackCand {
+                eff_dep: al_eff_dep,
+                eff_arr,
+                li,
+                alt,
+                is_synth: false,
+                route_key: al_key,
+                route_label: al_label,
+                viable: onward_catch_prob(alt, li) >= 0.05,
+            });
         }
-        let Some(alt) = route.itineraries.get(alt_idx) else {
+    }
+    for alt in synth_slice {
+        let Some(al) = alt.legs.first() else {
             continue;
         };
-        if alt.id == it.id {
+        if al.trip_idx == next.trip_idx {
             continue;
         }
-        let Some(al) = alt.legs.get(li) else {
+        let al_eff_dep = al.rt_dep.map_or(al.sched_dep.get(), RtEpoch::get);
+        if al_eff_dep <= next_eff_dep_sec {
             continue;
-        };
+        }
         let al_label = format_train_label(&al.line_name, &al.service_class);
         let al_key = canonical_route_short_key(&al_label);
         let al_dep_whole_min = al_eff_dep.div_euclid(60);
-        // Never offer a cross-feed alias (e.g. "IC87" vs "IC 87") as a fallback for the same departure.
-        if al_dep_whole_min == next_eff_dep_whole_min && al_key == missed_route_key {
+        let eff_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
+        let al_arr_whole_min = eff_arr.div_euclid(60);
+        if al_dep_whole_min == next_eff_dep_whole_min
+            && (al_key == missed_route_key || al_arr_whole_min == it_eff_arr_whole_min)
+        {
             continue;
         }
-        let dedup_key = (al_dep_whole_min, al_key);
-        match best_by_key.get_mut(&dedup_key) {
-            Some(existing) => {
-                // Same train / alias at same effective departure: prefer non-doomed, then earliest arrival.
-                let doomed = |a: &ResilientItinerary, l: usize| onward_catch_prob(a, l) < 0.05;
-                let better = match (doomed(alt, li), doomed(existing.1, existing.0)) {
-                    (false, true) => true,
-                    (true, false) => false,
-                    _ => {
-                        let alt_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
-                        let ex_arr = existing
-                            .1
-                            .arr_rt
-                            .map_or(existing.1.arr_sched.get(), RtEpoch::get);
-                        alt_arr < ex_arr
-                    }
-                };
-                if better {
-                    *existing = (li, alt);
-                }
-            }
-            None => {
-                best_by_key.insert(dedup_key, (li, alt));
-            }
-        }
+        raw_cands.push(FallbackCand {
+            eff_dep: al_eff_dep,
+            eff_arr,
+            li: 0,
+            alt,
+            is_synth: true,
+            route_key: al_key,
+            route_label: al_label,
+            viable: onward_catch_prob(alt, 0) >= 0.05,
+        });
     }
-    let mut cands: Vec<(i64, i64, bool, usize, &ResilientItinerary)> = best_by_key
-        .into_values()
-        .filter_map(|(li, alt)| {
-            let al = alt.legs.get(li)?;
-            let eff_dep = al.rt_dep.map_or(al.sched_dep.get(), RtEpoch::get);
-            let eff_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
-            let viable = onward_catch_prob(alt, li) >= 0.05;
-            Some((eff_dep, eff_arr, viable, li, alt))
-        })
-        .collect();
-    cands.sort_by_key(|&(dep, arr, _, _, _)| (dep, arr));
-    let prune_keys: Vec<(i64, i64, bool)> = cands
+    let deduped = dedup_fallback_cands(raw_cands);
+    let prune_keys: Vec<(i64, i64, bool)> = deduped
         .iter()
-        .map(|&(dep, arr, viable, _, _)| (dep.div_euclid(60), arr.div_euclid(60), viable))
+        .map(|c| (c.eff_dep.div_euclid(60), c.eff_arr.div_euclid(60), c.viable))
         .collect();
     let keep_idxs = prune_dominated_fallback_indices(&prune_keys);
-    let mut cands: Vec<(usize, &ResilientItinerary)> = keep_idxs
+    let mut cands: Vec<(usize, &ResilientItinerary, bool)> = keep_idxs
         .into_iter()
-        .filter_map(|i| cands.get(i).map(|&(_, _, _, li, alt)| (li, alt)))
+        .filter_map(|i| deduped.get(i).map(|c| (c.li, c.alt, c.is_synth)))
         .collect();
     cands.truncate(3);
 
@@ -1957,7 +2469,7 @@ fn build_transfer_fallbacks(
 
     let mut out = Vec::with_capacity(cands.len());
     let mut cursor_min = (max_catch_delay_min + 1).max(0);
-    for (fi, (li, alt)) in cands.iter().enumerate() {
+    for (fi, (li, alt, is_synth)) in cands.iter().enumerate() {
         let Some(al) = alt.legs.get(*li) else {
             continue;
         };
@@ -2007,7 +2519,7 @@ fn build_transfer_fallbacks(
             walk_min: min_transfer_min,
             fallback_legs: build_fallback_legs(tt, alt, *li, day_anchor),
             is_delayed_earlier_catch: is_delayed_earlier_catch_pair(prev, al),
-            source_it_id: Some(alt.id.clone()),
+            source_it_id: (!is_synth).then(|| alt.id.clone()),
         });
         cursor_min = max_trigger_delay_min.saturating_add(1);
     }
@@ -2042,9 +2554,13 @@ fn build_origin_cancel_fallbacks(
     };
     let it_eff_dep_sec = first.rt_dep.map_or(it.dep_sched.get(), RtEpoch::get);
     let it_eff_dep_whole_min = it_eff_dep_sec.div_euclid(60);
+    let it_eff_arr_whole_min = it
+        .arr_rt
+        .map_or(it.arr_sched.get(), RtEpoch::get)
+        .div_euclid(60);
     let missed_route_short = format_train_label(&first.line_name, &first.service_class);
     let missed_route_key = canonical_route_short_key(&missed_route_short);
-    let mut best_by_key: HashMap<(i64, String), &ResilientItinerary> = HashMap::new();
+    let mut raw_cands: Vec<FallbackCand<'_>> = Vec::new();
     for alt in &route.itineraries {
         if alt.id == it.id || alt.legs.iter().any(|l| l.rt_state.is_unavailable()) {
             continue;
@@ -2059,49 +2575,39 @@ fn build_origin_cancel_fallbacks(
         let af_label = format_train_label(&alt_first.line_name, &alt_first.service_class);
         let af_key = canonical_route_short_key(&af_label);
         let af_dep_whole_min = alt_eff_dep_sec.div_euclid(60);
-        if af_dep_whole_min == it_eff_dep_whole_min && af_key == missed_route_key {
+        let eff_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
+        let af_arr_whole_min = eff_arr.div_euclid(60);
+        if af_dep_whole_min == it_eff_dep_whole_min
+            && (af_key == missed_route_key || af_arr_whole_min == it_eff_arr_whole_min)
+        {
             continue;
         }
-        let dedup_key = (af_dep_whole_min, af_key);
-        match best_by_key.get_mut(&dedup_key) {
-            Some(existing) => {
-                let alt_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
-                let ex_arr = existing
-                    .arr_rt
-                    .map_or(existing.arr_sched.get(), RtEpoch::get);
-                if alt_arr < ex_arr {
-                    *existing = alt;
-                }
-            }
-            None => {
-                best_by_key.insert(dedup_key, alt);
-            }
-        }
+        let af_cancel = if alt_first.has_forecast {
+            finite_opt(alt_first.p_cancel).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let viable = af_cancel < 0.50 && onward_catch_prob(alt, 0) >= 0.05;
+        raw_cands.push(FallbackCand {
+            eff_dep: alt_eff_dep_sec,
+            eff_arr,
+            li: 0,
+            alt,
+            is_synth: false,
+            route_key: af_key,
+            route_label: af_label,
+            viable,
+        });
     }
-    let mut cands_keyed: Vec<(i64, i64, bool, &ResilientItinerary)> = best_by_key
-        .into_values()
-        .filter_map(|alt| {
-            let af = alt.legs.first()?;
-            let eff_dep = af.rt_dep.map_or(af.sched_dep.get(), RtEpoch::get);
-            let eff_arr = alt.arr_rt.map_or(alt.arr_sched.get(), RtEpoch::get);
-            let af_cancel = if af.has_forecast {
-                finite_opt(af.p_cancel).unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let viable = af_cancel < 0.50 && onward_catch_prob(alt, 0) >= 0.05;
-            Some((eff_dep, eff_arr, viable, alt))
-        })
-        .collect();
-    cands_keyed.sort_by_key(|&(dep, arr, _, _)| (dep, arr));
-    let prune_keys: Vec<(i64, i64, bool)> = cands_keyed
+    let deduped = dedup_fallback_cands(raw_cands);
+    let prune_keys: Vec<(i64, i64, bool)> = deduped
         .iter()
-        .map(|&(dep, arr, viable, _)| (dep.div_euclid(60), arr.div_euclid(60), viable))
+        .map(|c| (c.eff_dep.div_euclid(60), c.eff_arr.div_euclid(60), c.viable))
         .collect();
     let keep_idxs = prune_dominated_fallback_indices(&prune_keys);
     let mut cands: Vec<&ResilientItinerary> = keep_idxs
         .into_iter()
-        .filter_map(|i| cands_keyed.get(i).map(|&(_, _, _, alt)| alt))
+        .filter_map(|i| deduped.get(i).map(|c| c.alt))
         .collect();
     cands.truncate(3);
 
@@ -2904,6 +3410,7 @@ fn deduplicate_alias_itinerary_views(views: Vec<ItineraryApiView>) -> Vec<Itiner
         .collect()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_itinerary_views(
     tt: &Timetable,
@@ -2918,26 +3425,38 @@ fn build_itinerary_views(
     deadline_min: Option<f64>,
     fctx: ForecastCtx,
 ) -> Vec<ItineraryApiView> {
-    // Pre-index non-canceled legs by boarding cluster sorted by eff_dep (RT if reported,
-    // else sched_dep) so delayed earlier trains departing later are eligible fallback backups.
-    let mut cluster_index: ClusterLegIndex = HashMap::new();
-    for (alt_idx, alt) in route.itineraries.iter().enumerate() {
-        if alt.legs.iter().any(|l| l.rt_state.is_unavailable()) {
-            continue;
-        }
-        for (li, al) in alt.legs.iter().enumerate() {
-            if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(al.board_stop_idx)) {
-                let eff_dep = al.rt_dep.map_or(al.sched_dep.get(), RtEpoch::get);
-                cluster_index
-                    .entry(cl)
-                    .or_default()
-                    .push((eff_dep, al.trip_idx, alt_idx, li));
-            }
-        }
-    }
-    for list in cluster_index.values_mut() {
-        list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
-    }
+    build_itinerary_views_with_hub_fallbacks(
+        tt,
+        overlay,
+        forecast,
+        hub_transfers,
+        route,
+        boarding_by_itin,
+        None,
+        keep_id,
+        day_anchor,
+        fastest_exp_dur,
+        deadline_min,
+        fctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_itinerary_views_with_hub_fallbacks(
+    tt: &Timetable,
+    overlay: &RtOverlay,
+    forecast: &dyn ForecastSource,
+    hub_transfers: Option<&CompiledHubTransfers>,
+    route: &RouteResponse,
+    boarding_by_itin: &HashMap<String, Vec<LegBoardingAdvice>>,
+    hub_fallbacks: Option<&HubFallbackMap>,
+    keep_id: Option<&str>,
+    day_anchor: i64,
+    fastest_exp_dur: Option<f64>,
+    deadline_min: Option<f64>,
+    fctx: ForecastCtx,
+) -> Vec<ItineraryApiView> {
+    let cluster_index = build_cluster_index(tt, route);
 
     let mut pairs: Vec<(ItineraryApiView, f64)> = route
         .itineraries
@@ -3132,6 +3651,7 @@ fn build_itinerary_views(
                     tt,
                     route,
                     &cluster_index,
+                    hub_fallbacks,
                     it,
                     prev,
                     next,
@@ -3972,7 +4492,7 @@ async fn execute_route(
     let job_state = Arc::clone(state);
     let job_snapshot = snapshot.clone();
     let job_req = req.clone();
-    let (route, boarding_by_itin, phase_timings, anchored_overrides) =
+    let (route, boarding_by_itin, phase_timings, anchored_overrides, hub_fallbacks) =
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let t_corr = Instant::now();
@@ -4053,6 +4573,7 @@ async fn execute_route(
                 HashMap<String, Vec<LegBoardingAdvice>>,
                 PhaseTimings,
                 Option<HashMap<(JourneyUidV2, u32), rtr_routing::StopEventForecast>>,
+                HubFallbackMap,
             );
             job_state
                 .pool
@@ -4128,6 +4649,35 @@ async fn execute_route(
                         .zip(advices_per_cand)
                         .map(|(it, adv)| (it.id.clone(), adv))
                         .collect();
+                    let resp_keep_id = if job_req.include_alternatives {
+                        None
+                    } else {
+                        resp.best_tradeoff_id
+                            .as_deref()
+                            .or_else(|| resp.itineraries.first().map(|i| i.id.as_str()))
+                    };
+                    let hub_fallbacks = match anchored {
+                        Some(ref a) => collect_timetable_hub_fallbacks(
+                            &job_snapshot.timetable,
+                            &view,
+                            a,
+                            &job_req,
+                            &routing_cfg.raptor,
+                            corridor.as_deref(),
+                            &resp,
+                            resp_keep_id,
+                        ),
+                        None => collect_timetable_hub_fallbacks(
+                            &job_snapshot.timetable,
+                            &view,
+                            &*forecast,
+                            &job_req,
+                            &routing_cfg.raptor,
+                            corridor.as_deref(),
+                            &resp,
+                            resp_keep_id,
+                        ),
+                    };
                     let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
                     Ok((
                         resp,
@@ -4141,6 +4691,7 @@ async fn execute_route(
                             n_pruned,
                         },
                         anchored.map(AnchoredForecastSource::into_overrides),
+                        hub_fallbacks,
                     ))
                 })
         })
@@ -4233,13 +4784,14 @@ async fn execute_route(
         Some(a) => a,
         None => &*snapshot.forecast,
     };
-    let mut itineraries = build_itinerary_views(
+    let mut itineraries = build_itinerary_views_with_hub_fallbacks(
         &snapshot.timetable,
         &effective_overlay,
         view_forecast,
         snapshot.hub_transfers.as_deref(),
         &route,
         &boarding_by_itin,
+        Some(&hub_fallbacks),
         keep_id.as_deref(),
         day_anchor,
         fastest_expected_duration_min,
@@ -7367,6 +7919,7 @@ mod tests {
             &tt,
             &route,
             &cidx,
+            None,
             &plan,
             &plan_prev,
             &plan_next,
@@ -8073,5 +8626,472 @@ mod tests {
             &fb_dists,
         );
         assert!((oc_zero.first().unwrap().expected_final_arr_min - 1126.51).abs() < 1e-6);
+    }
+
+    #[test]
+    fn timetable_backed_fallbacks_recover_hourly_trains_and_dedup_re14ab() {
+        use rtr_core::OpenLicense;
+        use rtr_routing::{ItineraryMetrics, RngSeedRecord, StopEventForecast};
+        use rtr_timetable::{
+            LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+        };
+
+        // 1) Trigger conditions for timetable supplement.
+        assert!(needs_timetable_fallback_supplement(600, &[]));
+        assert!(needs_timetable_fallback_supplement(600, &[900, 1200]));
+        assert!(needs_timetable_fallback_supplement(
+            600,
+            &[600 + 50 * 60, 600 + 70 * 60, 600 + 90 * 60]
+        ));
+        assert!(needs_timetable_fallback_supplement(
+            600,
+            &[600 + 15 * 60, 600 + 90 * 60, 600 + 120 * 60]
+        ));
+        assert!(!needs_timetable_fallback_supplement(
+            600,
+            &[600 + 15 * 60, 600 + 45 * 60, 600 + 75 * 60]
+        ));
+
+        // 2) Build timetable: Origin (MA) -> Hub (ST) -> Dest (BO).
+        // Origin route response only contains the plan (RE14a@12:29) and a +3h train
+        // (MEX14@15:29), simulating the 40-capped slice dropping 13:29 & 14:29.
+        // Plus duplicate RE14a / RE14b at the exact same (dep=15:29, arr=16:29)!
+        let anchor = 1_798_066_800i64; // 2026-12-24 00:00
+        let svc_date = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                rtr_core::FeedId::new("rv").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "12".repeat(32),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let mk_stop = |id: &str, name: &str, lat: f64, lon: f64| RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.into(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        };
+        let ma = b
+            .add_stop(mk_stop("MA", "Mannheim Hbf", 49.479, 8.469))
+            .unwrap();
+        let st = b
+            .add_stop(mk_stop("ST", "Stuttgart Hbf", 48.784, 9.182))
+            .unwrap();
+        let bo = b.add_stop(mk_stop("BO", "Bondorf", 48.523, 8.831)).unwrap();
+        let mk_line = |b: &mut TimetableBuilder, id: &str, name: &str, cat: &str| {
+            b.add_line(RawLine {
+                feed,
+                id: rtr_core::RouteId::new(id).unwrap(),
+                agency: Some(AgencyId::new("DB").unwrap()),
+                agency_name: Some("DB".into()),
+                operator_uid: None,
+                short_name: name.into(),
+                long_name: name.into(),
+                route_type: 109,
+                service_class: cat.into(),
+                is_long_distance: false,
+            })
+            .unwrap()
+        };
+        let l_ic = mk_line(&mut b, "IC1", "IC 1", "IC");
+        let l_re14a = mk_line(&mut b, "RE14a", "RE14a", "RE");
+        let l_re14b = mk_line(&mut b, "RE14b", "RE14b", "RE");
+        let l_mex14 = mk_line(&mut b, "MEX14", "MEX14", "MEX");
+        let add_leg_trip = |b: &mut TimetableBuilder,
+                            line,
+                            tid: &str,
+                            name: &str,
+                            s0,
+                            s1,
+                            dep_m: i64,
+                            arr_m: i64| {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: line,
+                id: TripId::new(tid).unwrap(),
+                service_date: svc_date,
+                short_name: name.into(),
+                headsign: "Bondorf".into(),
+                direction_id: Some(0),
+                block_id: None,
+                stop_times: vec![
+                    (
+                        s0,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(anchor + dep_m * 60),
+                            dep: SchedEpoch::from_utc(anchor + dep_m * 60),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        s1,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(anchor + arr_m * 60),
+                            dep: SchedEpoch::from_utc(anchor + arr_m * 60),
+                            seq: 2,
+                            pickup: false,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        };
+        // Plan: MA->ST 11:40-12:20 (700-740), ST->BO 12:29-13:29 (749-809).
+        add_leg_trip(&mut b, l_ic, "ic_plan", "IC 1", ma, st, 700, 740);
+        add_leg_trip(&mut b, l_re14a, "re14a_1229", "RE14a", st, bo, 749, 809);
+        // Hourly backups missing from route.itineraries: 13:29 (809-869), 14:29 (869-929).
+        add_leg_trip(&mut b, l_mex14, "mex14_1329", "MEX14", st, bo, 809, 869);
+        add_leg_trip(&mut b, l_mex14, "mex14_1429", "MEX14", st, bo, 869, 929);
+        // Duplicate pair at 15:29 (929-989) inside route.itineraries!
+        add_leg_trip(&mut b, l_re14a, "re14a_1529", "RE14a", st, bo, 929, 989);
+        add_leg_trip(&mut b, l_re14b, "re14b_1529", "RE14b", st, bo, 929, 989);
+        let tt = b.build().unwrap();
+
+        let st_cl_idx = tt.cluster_of(rtr_timetable::StopIdx(1)).unwrap();
+        let bo_cl_idx = tt.cluster_of(rtr_timetable::StopIdx(2)).unwrap();
+        let bo_cl_id = tt.cluster(bo_cl_idx).unwrap().id.clone();
+
+        let mk_leg = |trip_idx: u32,
+                      label: &str,
+                      cat: &str,
+                      from: &str,
+                      to: &str,
+                      b_idx: u32,
+                      a_idx: u32,
+                      dep_m: i64,
+                      arr_m: i64,
+                      dep_delay_m: Option<i64>|
+         -> rtr_routing::LegSummary {
+            rtr_routing::LegSummary {
+                trip_idx,
+                line_name: label.into(),
+                service_class: cat.into(),
+                is_long_distance: cat == "IC",
+                from_stop: from.into(),
+                to_stop: to.into(),
+                from_name: from.into(),
+                to_name: to.into(),
+                board_stop_idx: b_idx,
+                alight_stop_idx: a_idx,
+                board_seq: 1,
+                alight_seq: 2,
+                sched_dep: SchedEpoch::from_utc(anchor + dep_m * 60),
+                sched_arr: SchedEpoch::from_utc(anchor + arr_m * 60),
+                rt_dep: dep_delay_m.map(|d| RtEpoch::from_utc(anchor + (dep_m + d) * 60)),
+                rt_arr: dep_delay_m.map(|d| RtEpoch::from_utc(anchor + (arr_m + d) * 60)),
+                dep_delay_sec: dep_delay_m.map(|d| (d * 60) as i32),
+                arr_delay_sec: dep_delay_m.map(|d| (d * 60) as i32),
+                rt_state: match dep_delay_m {
+                    Some(d) if d > 0 => RealtimeState::Delayed((d * 60) as i32),
+                    _ => RealtimeState::Scheduled,
+                },
+                track_changed: false,
+                is_stay_seated_from_prev: false,
+                transfer_walk_before_sec: 0,
+                base_transfer_walk_before_sec: 0,
+                is_user_override: false,
+                default_transfer_walk_before_sec: 0,
+                has_forecast: true,
+                p_cancel: Some(0.01),
+                p_delay_gt5: Some(0.1),
+                p_delay_gt15: Some(0.05),
+                expected_delay_min: Some(2.0),
+            }
+        };
+        let mk_it = |id: &str, legs: Vec<rtr_routing::LegSummary>| -> ResilientItinerary {
+            let first = legs.first().unwrap();
+            let last = legs.last().unwrap();
+            let dep_sched = first.sched_dep;
+            let arr_sched = last.sched_arr;
+            let dep_rt = first.rt_dep;
+            let arr_rt = last.rt_arr;
+            let exp_dur = ((arr_rt.map_or(arr_sched.get(), RtEpoch::get)
+                - dep_rt.map_or(dep_sched.get(), RtEpoch::get))
+                / 60)
+                .max(0) as f64;
+            ResilientItinerary {
+                id: id.into(),
+                dep_sched,
+                arr_sched,
+                dep_rt,
+                arr_rt,
+                dep_min: (dep_sched.get() - anchor) / 60,
+                arr_min: (arr_sched.get() - anchor) / 60,
+                scheduled_duration_min: ((arr_sched.get() - dep_sched.get()) / 60) as f64,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: legs.len().saturating_sub(1) as u8,
+                transit_keys: Vec::new(),
+                legs,
+                from_static_pass: false,
+                metrics: ItineraryMetrics {
+                    has_forecast: true,
+                    expected_duration_min: Some(exp_dur),
+                    prob_no_missed_transfer: Some(0.8),
+                    prob_origin_cancel: Some(0.01),
+                    transfer_catch_probs: vec![0.8; 1],
+                    ..ItineraryMetrics::default()
+                },
+                risk_upper_bound: 0,
+            }
+        };
+
+        let plan = mk_it(
+            "plan",
+            vec![
+                mk_leg(0, "IC 1", "IC", "MA", "ST", 0, 1, 700, 740, None),
+                mk_leg(1, "RE14a", "RE", "ST", "BO", 1, 2, 749, 809, None),
+            ],
+        );
+        // Only the +3h RE14a/RE14b duplicate pair is in route.itineraries!
+        let dup_a = mk_it(
+            "dup_a",
+            vec![mk_leg(4, "RE14a", "RE", "ST", "BO", 1, 2, 929, 989, None)],
+        );
+        let dup_b = mk_it(
+            "dup_b",
+            vec![mk_leg(5, "RE14b", "RE", "ST", "BO", 1, 2, 929, 989, None)],
+        );
+        let route = RouteResponse {
+            origin: "Mannheim Hbf".into(),
+            destination: "Bondorf".into(),
+            mode: TicketMode::Flex,
+            risk_profile: RiskProfile::Balanced,
+            walk_pace: WalkPace::Normal,
+            theta: 0.05,
+            forecast_availability: ForecastAvailability::Available,
+            rng_record: RngSeedRecord::new(1, 1000),
+            itineraries: vec![plan, dup_a, dup_b],
+            best_mean_id: None,
+            best_cvar90_id: None,
+            best_p90_id: None,
+            best_reliable_id: None,
+            best_tradeoff_id: None,
+        };
+
+        // (b) RE14a vs RE14b at same (dep=929, arr=989) deduplicates to 1 slot WITHOUT hub supplement.
+        let boarding_empty = HashMap::new();
+        let views_no_hub = build_itinerary_views(
+            &tt,
+            &RtOverlay::empty(),
+            &rtr_routing::NoForecastSource,
+            None,
+            &route,
+            &boarding_empty,
+            None,
+            anchor,
+            None,
+            None,
+            ForecastCtx {
+                now_sec: anchor + 600 * 60,
+                horizon_sec: 3600,
+                model_available: true,
+                forecast_warming: false,
+            },
+        );
+        let plan_no_hub = views_no_hub.iter().find(|v| v.id == "plan").unwrap();
+        let fbs_no_hub = &plan_no_hub.transfer_nodes.first().unwrap().fallbacks;
+        assert_eq!(fbs_no_hub.len(), 1);
+        assert_eq!(fbs_no_hub.first().unwrap().next_route_short, "RE14a");
+        assert_eq!(fbs_no_hub.first().unwrap().next_dep_min, 929);
+
+        // Origin-cancel fallback dedup also collapses RE14a vs RE14b at (929, 989).
+        let oc_fbs =
+            build_origin_cancel_fallbacks(&tt, &route, route.itineraries.first().unwrap(), anchor);
+        let oc_re14: Vec<&str> = oc_fbs
+            .iter()
+            .filter(|f| f.next_dep_min == 929)
+            .map(|f| f.next_route_short.as_str())
+            .collect();
+        assert_eq!(oc_re14, vec!["RE14a"]);
+
+        // (a) Timetable-backed hub fallback recovers hourly 13:29 & 14:29 MEX14 trains!
+        let overlay = RtOverlay::empty();
+        let view = TimetableRtView::new(&tt, &overlay);
+        let req = QueryRequest {
+            origin: tt
+                .cluster(tt.cluster_of(rtr_timetable::StopIdx(0)).unwrap())
+                .unwrap()
+                .id
+                .clone(),
+            destination: bo_cl_id,
+            min_dep: SchedEpoch::from_utc(anchor + 690 * 60),
+            max_dep: SchedEpoch::from_utc(anchor + 960 * 60),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            max_transfers: 2,
+            risk: RiskProfile::Balanced,
+            theta: 0.05,
+            include_alternatives: true,
+            miss_penalty_min: None,
+            deadline_min: None,
+            limit: None,
+            sim: Vec::new(),
+        };
+        let hub_fbs = collect_timetable_hub_fallbacks(
+            &tt,
+            &view,
+            &rtr_routing::NoForecastSource,
+            &req,
+            &rtr_routing::RaptorConfig::default(),
+            None,
+            &route,
+            None,
+        );
+        assert!(hub_fbs.contains_key(&st_cl_idx));
+        let views_with_hub = build_itinerary_views_with_hub_fallbacks(
+            &tt,
+            &overlay,
+            &rtr_routing::NoForecastSource,
+            None,
+            &route,
+            &boarding_empty,
+            Some(&hub_fbs),
+            None,
+            anchor,
+            None,
+            None,
+            ForecastCtx {
+                now_sec: anchor + 600 * 60,
+                horizon_sec: 3600,
+                model_available: true,
+                forecast_warming: false,
+            },
+        );
+        let plan_with_hub = views_with_hub.iter().find(|v| v.id == "plan").unwrap();
+        let fb_deps: Vec<(i64, &str)> = plan_with_hub
+            .transfer_nodes
+            .first()
+            .unwrap()
+            .fallbacks
+            .iter()
+            .map(|f| (f.next_dep_min, f.next_route_short.as_str()))
+            .collect();
+        // Hourly 13:29 (809) & 14:29 (869) MEX14 recovered + deduplicated 15:29 (929) RE14a!
+        assert_eq!(
+            fb_deps,
+            vec![(809, "MEX14"), (869, "MEX14"), (929, "RE14a")]
+        );
+        // Synthesized fallbacks have source_it_id == None so topological pass won't collide.
+        assert!(
+            plan_with_hub
+                .transfer_nodes
+                .first()
+                .unwrap()
+                .fallbacks
+                .first()
+                .unwrap()
+                .source_it_id
+                .is_none()
+        );
+
+        // (c) Dominance pruning still holds on merged candidates (earlier slower train dropped).
+        assert_eq!(
+            prune_dominated_fallback_indices(&[(809, 900, true), (820, 869, true)]),
+            vec![1]
+        );
+
+        // (e) candidate_to_fallback_itinerary anchors expected_duration_min to dep_sched so
+        // it_expected_final_arr_min returns last_sched_arr + last_fc.expected_delay_min
+        // even when leg 0 is delayed live (+10m).
+        let delayed_leg = rtr_routing::CandidateTransitLeg {
+            trip_idx: 2,
+            line_name: "MEX14".into(),
+            service_class: "MEX".into(),
+            is_long_distance: false,
+            board_stop_idx: 1,
+            alight_stop_idx: 2,
+            board_stop: StopId::new("ST").unwrap(),
+            alight_stop: StopId::new("BO").unwrap(),
+            board_stop_name: "Stuttgart Hbf".into(),
+            alight_stop_name: "Bondorf".into(),
+            board_seq: 1,
+            alight_seq: 2,
+            sched_dep: SchedEpoch::from_utc(anchor + 809 * 60),
+            sched_arr: SchedEpoch::from_utc(anchor + 869 * 60),
+            rt_dep: Some(RtEpoch::from_utc(anchor + 819 * 60)),
+            rt_arr: Some(RtEpoch::from_utc(anchor + 879 * 60)),
+            dep_delay_sec: Some(600),
+            arr_delay_sec: Some(600),
+            rt_state: RealtimeState::Delayed(600),
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            transfer_is_same_platform: false,
+            transfer_is_same_island: false,
+            transfer_distance_m: None,
+            run_key: rtr_core::TransitRunKey::try_new(
+                rtr_core::LegKind::Transit,
+                rtr_core::OperatorUid::parse("rv:DB").unwrap(),
+                JourneyUidV2::parse("jv2_0000000000000001").unwrap(),
+                StopId::new("ST").unwrap(),
+                StopId::new("BO").unwrap(),
+                SchedEpoch::from_utc(anchor + 809 * 60),
+            )
+            .unwrap(),
+        };
+        let delayed_cand = rtr_routing::CandidateItinerary {
+            dep_sched: delayed_leg.sched_dep,
+            arr_sched: delayed_leg.sched_arr,
+            dep_rt: delayed_leg.rt_dep,
+            arr_rt: delayed_leg.rt_arr,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 0,
+            transit_keys: vec![delayed_leg.run_key.clone()],
+            legs: vec![delayed_leg],
+            from_static_pass: false,
+            risk_upper_bound: 0,
+            k_sweep_scale_bps: 10_000,
+        };
+        struct OneFc(JourneyUidV2, StopEventForecast);
+        impl ForecastSource for OneFc {
+            fn meta(&self) -> rtr_routing::ForecastSnapshotMeta {
+                rtr_routing::ForecastSnapshotMeta {
+                    availability: ForecastAvailability::Available,
+                    generated_at: None,
+                    bundle_sha256: None,
+                    copula_nu: rtr_core::StudentNu::GAUSSIAN_SENTINEL,
+                }
+            }
+            fn event_forecast(&self, juid: &JourneyUidV2, seq: u32) -> Option<&StopEventForecast> {
+                (juid == &self.0 && seq == 2).then_some(&self.1)
+            }
+        }
+        let juid = JourneyUidV2::parse("jv2_0000000000000001").unwrap();
+        let fc = StopEventForecast {
+            p_cancel: 0.02,
+            p_gt5: 0.8,
+            p_gt15: 0.1,
+            expected_delay_min: 12.5,
+            p50_delay_min: 12.0,
+            p80_delay_min: 15.0,
+            p90_delay_min: 18.0,
+            p95_delay_min: 20.0,
+            cvar90_delay_min: 21.0,
+            pmf15: [0.0; 15],
+            moln: None,
+            factor_vec: rtr_core::FactorVec::default(),
+            idio_sd: 0.0,
+        };
+        let synth_it =
+            candidate_to_fallback_itinerary(&delayed_cand, &OneFc(juid, fc), st_cl_idx, 0).unwrap();
+        // last_sched_arr (869) + expected_delay_min (12.5) = 881.5!
+        assert!((it_expected_final_arr_min(&synth_it, anchor) - 881.5).abs() < 1e-6);
     }
 }
