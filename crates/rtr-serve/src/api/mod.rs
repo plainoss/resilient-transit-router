@@ -4409,9 +4409,18 @@ struct ApiWinners {
 /// When `has_deadline` is true, all five winners apply the same deadline tier
 /// (`p_dl >= 0.5` -> `0`, `p_dl > 0.0` -> `1`, else `2`) before ranking;
 /// `best_reliable_id` ranks by `prob_on_time_15m` (`>= 0.99` top tier, fastest first),
-/// and `best_tradeoff_id` demotes unviable transfer itineraries
-/// (`transfers > 0 && prob_no_missed_transfer < 0.05`) behind viable ones.
+/// and all five winners demote unviable transfer itineraries
+/// (`transfers > 0 && prob_no_missed_transfer < 0.05`) and (when `pruned_by` is supplied)
+/// pruned itineraries behind visible viable ones.
 fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> ApiWinners {
+    pick_api_winners_with_pruned(itineraries, has_deadline, None)
+}
+
+fn pick_api_winners_with_pruned(
+    itineraries: &[ItineraryApiView],
+    has_deadline: bool,
+    pruned_by: Option<&BTreeMap<String, crate::planner_views::PrunedWitnessView>>,
+) -> ApiWinners {
     let dl_tier_of = |it: &ItineraryApiView| -> u8 {
         if !has_deadline {
             return 0;
@@ -4425,47 +4434,45 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
             2
         }
     };
-    let pick_min = |key: &dyn Fn(&ItineraryApiView) -> Option<f64>| -> Option<String> {
-        itineraries
-            .iter()
-            .filter_map(|it| key(it).map(|v| (it.is_canceled, dl_tier_of(it), v, it.id.as_str())))
-            .min_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.total_cmp(&b.2))
-                    .then_with(|| a.3.cmp(b.3))
-            })
-            .map(|(_, _, _, id)| id.to_string())
-    };
-    let is_unviable_tradeoff = |it: &ItineraryApiView| -> bool {
+    let is_unviable_transfer = |it: &ItineraryApiView| -> bool {
         it.transfers > 0
             && finite_opt(it.metrics.prob_no_missed_transfer).is_some_and(|p| p < 0.05)
     };
-    let best_tradeoff_id = itineraries
-        .iter()
-        .filter_map(|it| {
-            let v = it
-                .metrics
-                .has_forecast
-                .then_some(it.metrics.entropic_score_min)
-                .flatten()
-                .filter(|v| v.is_finite())?;
-            Some((
-                it.is_canceled,
-                dl_tier_of(it),
-                is_unviable_tradeoff(it),
-                v,
-                it.id.as_str(),
-            ))
-        })
-        .min_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.total_cmp(&b.3))
-                .then_with(|| a.4.cmp(b.4))
-        })
-        .map(|(_, _, _, _, id)| id.to_string());
+    let is_pruned = |it: &ItineraryApiView| -> bool {
+        pruned_by.is_some_and(|pb| pb.contains_key(it.id.as_str()))
+    };
+    let pick_min = |key: &dyn Fn(&ItineraryApiView) -> Option<f64>| -> Option<String> {
+        itineraries
+            .iter()
+            .filter_map(|it| {
+                key(it).map(|v| {
+                    (
+                        it.is_canceled,
+                        dl_tier_of(it),
+                        is_unviable_transfer(it),
+                        is_pruned(it),
+                        v,
+                        it.id.as_str(),
+                    )
+                })
+            })
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.4.total_cmp(&b.4))
+                    .then_with(|| a.5.cmp(b.5))
+            })
+            .map(|(_, _, _, _, _, id)| id.to_string())
+    };
+    let best_tradeoff_id = pick_min(&|it| {
+        it.metrics
+            .has_forecast
+            .then_some(it.metrics.entropic_score_min)
+            .flatten()
+            .filter(|v| v.is_finite())
+    });
     let best_mean_id = pick_min(&|it| {
         it.metrics
             .has_forecast
@@ -4501,6 +4508,8 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
             Some((
                 it.is_canceled,
                 dl_tier,
+                is_unviable_transfer(it),
+                is_pruned(it),
                 !is_top_tier,
                 is_top_tier,
                 p,
@@ -4512,16 +4521,18 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
                 .then_with(|| {
-                    if a.3 {
-                        a.5.total_cmp(&b.5).then_with(|| b.4.total_cmp(&a.4))
+                    if a.5 {
+                        a.7.total_cmp(&b.7).then_with(|| b.6.total_cmp(&a.6))
                     } else {
-                        b.4.total_cmp(&a.4).then_with(|| a.5.total_cmp(&b.5))
+                        b.6.total_cmp(&a.6).then_with(|| a.7.total_cmp(&b.7))
                     }
                 })
-                .then_with(|| a.6.cmp(b.6))
+                .then_with(|| a.8.cmp(b.8))
         })
-        .map(|(_, _, _, _, _, _, id)| id.to_string());
+        .map(|(_, _, _, _, _, _, _, _, id)| id.to_string());
     ApiWinners {
         tradeoff: best_tradeoff_id,
         reliable: best_reliable_id,
@@ -6252,10 +6263,18 @@ async fn execute_route(
     } else {
         None
     };
-    let winners = pick_api_winners(&itineraries, req.deadline_min.is_some());
-    let reconcile_winner = |recomp: Option<String>, orig: &Option<String>| -> Option<String> {
+    let initial_winners = pick_api_winners(&itineraries, req.deadline_min.is_some());
+    let reconcile_winner = |recomp: Option<String>,
+                            orig: &Option<String>,
+                            pruned: Option<&BTreeMap<String, crate::planner_views::PrunedWitnessView>>|
+     -> Option<String> {
         recomp.or_else(|| match orig {
-            Some(id) if kept_ids.contains(id.as_str()) => Some(id.clone()),
+            Some(id)
+                if kept_ids.contains(id.as_str())
+                    && !pruned.is_some_and(|pb| pb.contains_key(id.as_str())) =>
+            {
+                Some(id.clone())
+            }
             Some(_) => single_kept.clone(),
             None => None,
         })
@@ -6269,12 +6288,38 @@ async fn execute_route(
             None
         }
     } else {
-        reconcile_winner(winners.tradeoff, &route.best_tradeoff_id)
+        reconcile_winner(initial_winners.tradeoff, &route.best_tradeoff_id, None)
     };
-    let best_reliable_id = reconcile_winner(winners.reliable, &route.best_reliable_id);
-    let best_mean_id = reconcile_winner(winners.mean, &route.best_mean_id);
-    let best_cvar90_id = reconcile_winner(winners.cvar90, &route.best_cvar90_id);
-    let best_p90_id = reconcile_winner(winners.p90, &route.best_p90_id);
+    let pruned_by = compute_pruned_by(
+        &itineraries,
+        best_tradeoff_id.as_deref(),
+        req.deadline_min.map(f64::from),
+    );
+    let visible_winners = pick_api_winners_with_pruned(
+        &itineraries,
+        req.deadline_min.is_some(),
+        Some(&pruned_by),
+    );
+    let best_reliable_id = reconcile_winner(
+        visible_winners.reliable,
+        &route.best_reliable_id,
+        Some(&pruned_by),
+    );
+    let best_mean_id = reconcile_winner(
+        visible_winners.mean,
+        &route.best_mean_id,
+        Some(&pruned_by),
+    );
+    let best_cvar90_id = reconcile_winner(
+        visible_winners.cvar90,
+        &route.best_cvar90_id,
+        Some(&pruned_by),
+    );
+    let best_p90_id = reconcile_winner(
+        visible_winners.p90,
+        &route.best_p90_id,
+        Some(&pruned_by),
+    );
 
     let miss_penalty_min = req
         .miss_penalty_min
@@ -6292,11 +6337,6 @@ async fn execute_route(
         .map(|(k, &sec)| (k.clone(), f64::from(sec) / 60.0))
         .collect();
     let query_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let pruned_by = compute_pruned_by(
-        &itineraries,
-        best_tradeoff_id.as_deref(),
-        req.deadline_min.map(f64::from),
-    );
     let body = RouteApiResponse {
         origin: &route.origin,
         destination: &route.destination,
@@ -8454,6 +8494,67 @@ mod tests {
         viable.metrics.entropic_score_min = Some(432.0);
         let vw = pick_api_winners(&[mk_doomed("doomed_0pct", 384.9, 0.0, 403.8), viable], false);
         assert_eq!(vw.tradeoff.as_deref(), Some("viable_89pct"));
+        assert_eq!(vw.mean.as_deref(), Some("viable_89pct"));
+        assert_eq!(vw.cvar90.as_deref(), Some("viable_89pct"));
+        assert_eq!(vw.p90.as_deref(), Some("viable_89pct"));
+        assert_eq!(vw.reliable.as_deref(), Some("viable_89pct"));
+
+        // When a metric winner is pruned, all five winners prefer visible viable rows.
+        let mk_pruned_fast = || {
+            let mut v = mk_view("pruned_fast", 300.0, 0.995, None, false);
+            v.transfers = 1;
+            v.metrics.prob_no_missed_transfer = Some(0.95);
+            v
+        };
+        let mut visible_slower = mk_view("visible_slower", 320.0, 0.985, None, false);
+        visible_slower.transfers = 1;
+        visible_slower.metrics.prob_no_missed_transfer = Some(0.98);
+        let mut pb = BTreeMap::new();
+        pb.insert(
+            "pruned_fast".to_string(),
+            crate::planner_views::PrunedWitnessView {
+                witness_id: "visible_slower".to_string(),
+                reason: crate::planner_views::PruneReason::Overtaken,
+            },
+        );
+        let pw_vis = pick_api_winners_with_pruned(
+            &[mk_pruned_fast(), visible_slower],
+            false,
+            Some(&pb),
+        );
+        assert_eq!(pw_vis.tradeoff.as_deref(), Some("visible_slower"));
+        assert_eq!(pw_vis.mean.as_deref(), Some("visible_slower"));
+        assert_eq!(pw_vis.cvar90.as_deref(), Some("visible_slower"));
+        assert_eq!(pw_vis.p90.as_deref(), Some("visible_slower"));
+        assert_eq!(pw_vis.reliable.as_deref(), Some("visible_slower"));
+
+        // Fallback: if every candidate is pruned, still pick the best among them instead of None.
+        let pw_only_pruned = pick_api_winners_with_pruned(&[mk_pruned_fast()], false, Some(&pb));
+        assert_eq!(pw_only_pruned.reliable.as_deref(), Some("pruned_fast"));
+
+        // Direct (transfers == 0) and unforecasted prob_no_missed_transfer (None) remain viable.
+        let mut direct_low = mk_doomed("direct_low", 350.0, 0.0, 350.0);
+        direct_low.transfers = 0;
+        let mut unfc_prob = mk_doomed("unfc_prob", 360.0, 0.0, 360.0);
+        unfc_prob.metrics.prob_no_missed_transfer = None;
+        let mk_viable_slow = || {
+            let mut v = mk_view("viable_slow", 420.0, 0.90, None, false);
+            v.transfers = 1;
+            v.metrics.prob_no_missed_transfer = Some(0.90);
+            v
+        };
+        assert_eq!(
+            pick_api_winners(&[direct_low, mk_viable_slow()], false)
+                .cvar90
+                .as_deref(),
+            Some("direct_low")
+        );
+        assert_eq!(
+            pick_api_winners(&[unfc_prob, mk_viable_slow()], false)
+                .cvar90
+                .as_deref(),
+            Some("unfc_prob")
+        );
 
         // When only unviable (<5%) multi-transfer options exist, still pick the best among them.
         let ow = pick_api_winners(
