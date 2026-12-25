@@ -322,3 +322,138 @@ fn cached_static_corridor_stays_admissible_with_lower_user_override() {
     );
     assert!(layered.lower_bound_from(m1) < cached_only.lower_bound_from(m1));
 }
+
+#[test]
+fn override_resolves_unique_non_rule_station_names_and_rejects_ambiguous_names() {
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("delfi").unwrap(),
+            OpenLicense::CcBySa4,
+            Some("v1".to_string()),
+            "cd".repeat(32),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let mut add = |id: &str, name: &str, lat: f64, lon: f64| {
+        b.add_stop(RawStop {
+            feed,
+            id: StopId::new(id).unwrap(),
+            name: name.into(),
+            lat,
+            lon,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap()
+    };
+    let s_erf = add("57p", "Erfurt Hbf", 50.972, 11.038);
+    let s_ulm = add("zfr", "Ulm Hauptbahnhof", 48.399, 9.983);
+    let s_neu1 = add("n1", "Neustadt", 49.350, 8.140);
+    let s_neu2 = add("n2", "Neustadt", 52.500, 9.450);
+    let s_neu_hbf = add("nhbf", "Neustadt Hbf", 53.000, 10.000);
+    let line = b
+        .add_line(RawLine {
+            feed,
+            id: RouteId::new("RE").unwrap(),
+            agency: None,
+            agency_name: None,
+            operator_uid: None,
+            short_name: "RE1".into(),
+            long_name: "RE1".into(),
+            route_type: 100,
+            service_class: "RE".into(),
+            is_long_distance: false,
+        })
+        .unwrap();
+    b.add_trip(RawTrip {
+        feed,
+        line_key: line,
+        id: TripId::new("t1").unwrap(),
+        service_date: NaiveDate::from_ymd_opt(2025, 12, 22).unwrap(),
+        short_name: "RE1".into(),
+        headsign: "Ulm".into(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (
+                s_erf,
+                StopTime {
+                    arr: SchedEpoch::from_utc(T0),
+                    dep: SchedEpoch::from_utc(T0),
+                    seq: 1,
+                    pickup: true,
+                    drop_off: true,
+                },
+            ),
+            (
+                s_ulm,
+                StopTime {
+                    arr: SchedEpoch::from_utc(T0 + 3600),
+                    dep: SchedEpoch::from_utc(T0 + 3600),
+                    seq: 2,
+                    pickup: true,
+                    drop_off: true,
+                },
+            ),
+            (
+                s_neu1,
+                StopTime {
+                    arr: SchedEpoch::from_utc(T0 + 7200),
+                    dep: SchedEpoch::from_utc(T0 + 7200),
+                    seq: 3,
+                    pickup: true,
+                    drop_off: true,
+                },
+            ),
+            (
+                s_neu2,
+                StopTime {
+                    arr: SchedEpoch::from_utc(T0 + 10800),
+                    dep: SchedEpoch::from_utc(T0 + 10800),
+                    seq: 4,
+                    pickup: true,
+                    drop_off: true,
+                },
+            ),
+            (
+                s_neu_hbf,
+                StopTime {
+                    arr: SchedEpoch::from_utc(T0 + 14400),
+                    dep: SchedEpoch::from_utc(T0 + 14400),
+                    seq: 5,
+                    pickup: true,
+                    drop_off: true,
+                },
+            ),
+        ],
+    });
+    let tt = b.build().unwrap();
+    // Empty hub transfer rules: neither Erfurt nor Ulm is in transfer_times.json.
+    let hubs = HubTransferRules::new().compile_for(&tt);
+
+    for (query, expected_anchor) in [
+        ("erfurt hbf", "57p"),
+        ("Erfurt", "57p"),
+        ("ulm hauptbahnhof", "zfr"),
+        ("ulm hbf", "zfr"),
+        ("Ulm", "zfr"),
+    ] {
+        let w = UserHubWalks::resolve(&tt, Some(&hubs), &[(query.to_string(), 180)]);
+        assert_eq!(w.applied().get(expected_anchor), Some(&180), "query {query}");
+    }
+    // Ambiguous duplicate name ("Neustadt") must NOT fall through to "Neustadt Hbf",
+    // while explicit "neustadt hbf" resolves cleanly and "nowhere" stays empty.
+    assert!(UserHubWalks::resolve(&tt, Some(&hubs), &[("neustadt".into(), 180)]).is_empty());
+    assert_eq!(
+        UserHubWalks::resolve(&tt, Some(&hubs), &[("neustadt hbf".into(), 180)])
+            .applied()
+            .get("nhbf"),
+        Some(&180)
+    );
+    assert!(UserHubWalks::resolve(&tt, Some(&hubs), &[("nowhere".into(), 180)]).is_empty());
+}

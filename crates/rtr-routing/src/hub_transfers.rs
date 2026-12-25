@@ -329,6 +329,8 @@ impl HubTransferRules {
     pub fn compile_for(&self, tt: &Timetable) -> CompiledHubTransfers {
         let mut by_cluster: HashMap<u32, CompiledClusterRule> = HashMap::new();
         let mut by_key: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_cluster_name: HashMap<String, Option<u32>> =
+            HashMap::with_capacity(tt.clusters().len());
         let mut stop_zone: HashMap<u32, u8> = HashMap::new();
         let mut min_walk_sec: Option<u32> = None;
 
@@ -367,9 +369,16 @@ impl HubTransferRules {
         };
 
         for (ci, cl) in tt.clusters().iter().enumerate() {
-            let matched = self
-                .get(&cl.name)
-                .map(|r| (normalize_hub_name(&cl.name), r))
+            let norm_cl = normalize_hub_name(&cl.name);
+            if !norm_cl.is_empty() {
+                by_cluster_name
+                    .entry(norm_cl.clone())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(ci as u32));
+            }
+            let matched = (!norm_cl.is_empty())
+                .then(|| self.hubs.get(&norm_cl).map(|r| (norm_cl.clone(), r)))
+                .flatten()
                 .or_else(|| {
                     tt.stop(cl.anchor).and_then(|anchor| {
                         self.get(&anchor.name)
@@ -452,6 +461,7 @@ impl HubTransferRules {
         CompiledHubTransfers {
             by_cluster,
             by_key,
+            by_cluster_name,
             stop_zone,
             min_walk_sec,
             default_date,
@@ -476,6 +486,9 @@ pub struct CompiledHubTransfers {
     by_cluster: HashMap<u32, CompiledClusterRule>,
     /// `normalized hub key -> matched ClusterIdx values` (usually 1..2 clusters).
     by_key: HashMap<String, Vec<u32>>,
+    /// `normalized cluster display name -> unique ClusterIdx` (`None` marks collisions
+    /// across multiple cities so `hub_walks` never guesses an ambiguous station name).
+    by_cluster_name: HashMap<String, Option<u32>>,
     stop_zone: HashMap<u32, u8>,
     min_walk_sec: Option<u32>,
     default_date: Option<ServiceDate>,
@@ -641,7 +654,9 @@ impl UserHubWalks {
     ///
     /// Key resolution order: normalized hub key (also tolerating the `" hbf"` suffix being
     /// omitted, e.g. `mannheim`), plain stop id (cluster of that stop), canonical
-    /// `e<epoch>:<anchor>` cluster id. Unresolvable keys are ignored. Seconds are clamped to
+    /// `e<epoch>:<anchor>` cluster id, and unique normalized cluster display name (for
+    /// stations not listed in `transfer_times.json`, e.g. `erfurt hbf` or `ulm hauptbahnhof`;
+    /// ambiguous names shared by multiple clusters are ignored). Seconds are clamped to
     /// `[60 s, 3600 s]`; later duplicates of the same cluster win.
     pub fn resolve(
         tt: &Timetable,
@@ -658,9 +673,9 @@ impl UserHubWalks {
             if key.is_empty() {
                 continue;
             }
+            let norm = normalize_hub_name(key);
             let mut clusters: Vec<u32> = Vec::new();
             if let Some(h) = hubs {
-                let norm = normalize_hub_name(key);
                 let mut found = h.clusters_for_hub_key(&norm);
                 let alias;
                 if found.is_empty() && !norm.is_empty() && !norm.ends_with(" hbf") {
@@ -683,6 +698,22 @@ impl UserHubWalks {
                 && let Some(c) = tt.cluster_idx(&ClusterId::new(ClusterEpoch(epoch), anchor))
             {
                 clusters.push(c.0);
+            }
+            if clusters.is_empty()
+                && let Some(h) = hubs
+                && !norm.is_empty()
+            {
+                let found = match h.by_cluster_name.get(&norm) {
+                    Some(&slot) => slot,
+                    None if !norm.ends_with(" hbf") => {
+                        let alias = format!("{norm} hbf");
+                        h.by_cluster_name.get(&alias).copied().flatten()
+                    }
+                    None => None,
+                };
+                if let Some(c) = found {
+                    clusters.push(c);
+                }
             }
             for c in clusters {
                 let hub_key = hubs

@@ -15,8 +15,10 @@
 
 `override_key` is emitted only for transfers inside one cluster (an override can only apply
 there). The server also resolves, in order: hub key (also without the ` hbf` suffix, e.g.
-`mannheim`), any plain stop id of the cluster (the SPA's `station_id` fallback), and the
-canonical `e<epoch>:<anchor>` cluster id. Unknown keys are ignored. An override applies to
+`mannheim`), any plain stop id of the cluster (the SPA's `station_id` fallback), the
+canonical `e<epoch>:<anchor>` cluster id, and unique normalized cluster display name (e.g.
+`erfurt hbf` or `ulm hauptbahnhof`; ambiguous names shared by multiple clusters are ignored).
+Unknown keys are ignored. An override applies to
 every same-cluster transfer of that cluster/hub (all zone pairs).
 
 ## Parsing (`crates/rtr-serve/src/query.rs::parse_hub_walks`)
