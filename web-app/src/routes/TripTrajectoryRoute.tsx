@@ -290,9 +290,9 @@ export function TripTrajectoryRoute() {
     };
 
     const fmtCmpLine = (ev: StopEvent) => {
-      const expDelayMin = Math.max(0, Math.round(ev.expDelayRaw));
+      const expDelayMin = Math.round(ev.expDelayRaw) || 0;
       const estMin = ev.schedMin + expDelayMin;
-      const dbRaw = ev.liveDelay != null ? Math.max(0, Math.round(ev.liveDelay)) : null;
+      const dbRaw = ev.liveDelay != null ? Math.round(ev.liveDelay) || 0 : null;
       return (
         <span key={ev.kind}>
           <strong>{ev.kind === 'arr' ? 'Arr' : 'Dep'}</strong> Sched {fmtTime(ev.schedMin)} ·{' '}

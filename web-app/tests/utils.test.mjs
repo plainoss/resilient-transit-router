@@ -23,6 +23,7 @@ import {
   effectiveLegBoardingSuggestion,
   extractApiErrorMessage,
   fastestFilterLabel,
+  fmtDbStatus,
   fmtTime,
   formatBoardingBucket,
   formatBoardingLabel,
@@ -36,7 +37,14 @@ import {
   isItineraryPast,
   isStayOnBoardFallback,
   itinPlanDur,
+  itinTopDbDivergence,
   ledgerColumnLabels,
+  legDbAgrees,
+  legDbArrDelay,
+  legDbDepDelay,
+  legDbDiffers,
+  legEstArrDelay,
+  legEstDepDelay,
   legPortionWarningText,
   legResidualOverrun,
   legTrackChanged,
@@ -951,6 +959,62 @@ test('detailVerdict avoids crowning single-row refetches and low-reliability Par
   assert.equal(detailVerdict(best, list, false, '')?.text, 'Best trade-off · fastest overall');
   assert.equal(detailVerdict(riskyPareto, list, false, ''), null);
   assert.equal(detailVerdict(safePareto, list, false, '')?.text, 'Top trade-off');
+
+  // Past or already-departed in-progress connections suppress winner badges, while keeping deadline warnings
+  assert.equal(detailVerdict(best, list, false, '', { isInProgress: true }), null);
+  assert.equal(detailVerdict(safePareto, list, false, '', { isPast: true }), null);
+  assert.equal(detailVerdict(best, list, true, '12:00', { isInProgress: true })?.text, 'Cannot arrive by 12:00');
+  assert.equal(detailVerdict(safePareto, list, true, '12:00', { isPast: true })?.text, 'Cannot arrive by 12:00');
+});
+
+test('legDb*/legEst* delays and fmtDbStatus preserve signed early RT offsets and normalize -0', () => {
+  const earlyLeg = makeLeg({
+    live_delay_min: -7.2,
+    live_dep_delay_min: -2.6,
+    expected_arr_delay_min: -7.0,
+    expected_dep_delay_min: null,
+    live_canceled: false,
+    is_telemetry_missing: false,
+  });
+  assert.equal(legDbArrDelay(earlyLeg), -7);
+  assert.equal(legDbDepDelay(earlyLeg), -3);
+  assert.equal(legEstArrDelay(earlyLeg), -7);
+  assert.equal(legEstDepDelay(earlyLeg), -3);
+  assert.equal(legDbAgrees(earlyLeg), true);
+  assert.equal(legDbDiffers(earlyLeg), false);
+  assert.equal(fmtDbStatus(-7), '-7m');
+  assert.equal(fmtDbStatus(0), 'on time');
+  assert.equal(fmtDbStatus(4), '+4m');
+  assert.equal(legDbArrDelay({ ...earlyLeg, live_canceled: true }), null);
+  assert.equal(legDbDepDelay({ ...earlyLeg, is_telemetry_missing: true }), null);
+
+  // -0 rounding normalization
+  const nearZero = makeLeg({
+    live_delay_min: -0.3,
+    live_dep_delay_min: -0.4,
+    expected_arr_delay_min: -0.2,
+    expected_dep_delay_min: -0.1,
+    live_canceled: false,
+    is_telemetry_missing: false,
+  });
+  assert.equal(Object.is(legDbArrDelay(nearZero), 0), true);
+  assert.equal(Object.is(legDbDepDelay(nearZero), 0), true);
+  assert.equal(Object.is(legEstArrDelay(nearZero), 0), true);
+  assert.equal(Object.is(legEstDepDelay(nearZero), 0), true);
+  assert.equal(fmtDbStatus(-0.3), 'on time');
+
+  // Early DB (-7) vs model predicting scheduled (0) truthfully diverges
+  const earlyVsModel = makeLeg({
+    route_short: 'ICE 573',
+    live_delay_min: -7.0,
+    expected_arr_delay_min: 0.0,
+    live_canceled: false,
+    is_telemetry_missing: false,
+  });
+  assert.equal(legDbAgrees(earlyVsModel), false);
+  assert.equal(legDbDiffers(earlyVsModel), true);
+  const div = itinTopDbDivergence(makeItinerary({ legs: [earlyVsModel] }));
+  assert.deepEqual(div, { route: 'ICE 573', dbArrD: -7, estArrD: 0 });
 });
 
 test('buildCascadeScenarios aligns direct single-leg Plan A expArrMin with hero expected_arr_min', () => {

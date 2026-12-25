@@ -600,12 +600,12 @@ export function delayTone(delayMin: number): DelayTone {
 
 export function legEstDepDelay(lg: LegInfo): number {
   if (lg.live_canceled) return 0;
-  return Math.max(0, Math.round(lg.expected_dep_delay_min ?? lg.live_dep_delay_min ?? lg.live_delay_min ?? 0));
+  return Math.round(lg.expected_dep_delay_min ?? lg.live_dep_delay_min ?? lg.live_delay_min ?? 0) || 0;
 }
 
 export function legEstArrDelay(lg: LegInfo): number {
   if (lg.live_canceled) return 0;
-  return Math.max(0, Math.round(lg.expected_arr_delay_min || 0));
+  return Math.round(lg.expected_arr_delay_min || 0) || 0;
 }
 
 export function simulatedLegDelayMin(
@@ -659,12 +659,12 @@ export function legEstArrMin(lg: LegInfo): number {
 
 export function legDbArrDelay(lg: LegInfo): number | null {
   if (lg.live_canceled || lg.is_telemetry_missing || lg.live_delay_min == null) return null;
-  return Math.max(0, Math.round(lg.live_delay_min));
+  return Math.round(lg.live_delay_min) || 0;
 }
 
 export function legDbDepDelay(lg: LegInfo): number | null {
   if (lg.live_canceled || lg.is_telemetry_missing || lg.live_dep_delay_min == null) return null;
-  return Math.max(0, Math.round(lg.live_dep_delay_min));
+  return Math.round(lg.live_dep_delay_min) || 0;
 }
 
 export function legDbDiffers(lg: LegInfo): boolean {
@@ -678,8 +678,10 @@ export function legDbAgrees(lg: LegInfo): boolean {
 }
 
 export function fmtDbStatus(delayMin: number): string {
-  const m = Math.max(0, Math.round(delayMin));
-  return m <= 0 ? 'on time' : `+${m}m`;
+  const m = Math.round(delayMin);
+  if (m < 0) return `${m}m`;
+  if (m === 0) return 'on time';
+  return `+${m}m`;
 }
 
 export function isFeedStale(
@@ -783,12 +785,14 @@ export function detailVerdict(
   it: ResilientItinerary | null,
   routeData: Pick<RouteApiResponse, 'itineraries' | 'best_tradeoff_id'> | null,
   dlImpossible: boolean,
-  dlStr: string
+  dlStr: string,
+  opts?: { isPast?: boolean; isInProgress?: boolean }
 ): DetailVerdict | null {
   if (!it || !routeData || isItineraryCanceled(it)) return null;
   if (dlImpossible) {
     return { cls: 'badge-mid', kind: 'warn', text: `Cannot arrive by ${dlStr}` };
   }
+  if (opts?.isPast || opts?.isInProgress) return null;
   // Never crown a single re-fetched row against itself.
   if ((routeData.itineraries || []).length <= 1) return null;
   if (it.id === routeData.best_tradeoff_id) {

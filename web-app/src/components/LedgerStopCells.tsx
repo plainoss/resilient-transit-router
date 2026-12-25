@@ -44,8 +44,8 @@ export function LedgerTimeCells({
     );
   }
 
-  const dbD = dbDelayRaw != null ? Math.max(0, Math.round(dbDelayRaw)) : null;
-  const estD = Math.max(0, Math.round(estDelayRaw));
+  const dbD = dbDelayRaw != null ? Math.round(dbDelayRaw) || 0 : null;
+  const estD = Math.round(estDelayRaw) || 0;
   const estT = delayTone(estD);
   const agrees = dbD != null && Math.abs(estD - dbD) < 2;
 
@@ -77,7 +77,7 @@ export function LedgerTimeCells({
               ~{fmtTime(schedMin + estD)}
             </strong>
             <span className={`ledger-est-delta is-${estT}`}>
-              {estD === 0 ? '0m' : `+${estD}m`}
+              {estD === 0 ? '0m' : estD < 0 ? `${estD}m` : `+${estD}m`}
             </span>
           </>
         )}

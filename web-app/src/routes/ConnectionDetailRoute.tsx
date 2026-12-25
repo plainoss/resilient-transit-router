@@ -27,6 +27,7 @@ import { sliceTripStopsBySegment, tripCacheKey } from '../tripStops';
 import type { LegInfo, ResilientItinerary } from '../types';
 import {
   applyOptimisticSimCancel,
+  berlinCurrentMin,
   boardingTierLabel,
   buildCascadeScenarios,
   canceledTimeFlags,
@@ -45,6 +46,8 @@ import {
   formatBoardingLabel,
   formatBoardingSavings,
   formatTrainLabel,
+  isItineraryInProgress,
+  isItineraryPast,
   itinEstArrMin,
   itinEstDepMin,
   itinPlanDur,
@@ -117,14 +120,17 @@ export function ConnectionDetailRoute() {
   if (foundIt) {
     lastItinRef.current = { key: itinKey, it: foundIt };
   }
-  const isInfeasibleCustomWalk = Boolean(
-    !foundIt && !loading && hasCustomWalks && lastItinRef.current?.key === itinKey
-  );
-  const isDepartedFromLive = Boolean(
-    !foundIt && !loading && !hasCustomWalks && lastItinRef.current?.key === itinKey
-  );
   const rawIt =
     foundIt || (lastItinRef.current?.key === itinKey ? lastItinRef.current.it : null);
+  const hasSimCancel = Boolean(
+    rawIt?.legs.some((lg) => simOverrides[lg.trip_id]?.canceled)
+  );
+  const isInfeasibleCustomWalk = Boolean(
+    !foundIt && !loading && hasCustomWalks && !hasSimCancel && lastItinRef.current?.key === itinKey
+  );
+  const isDepartedFromLive = Boolean(
+    !foundIt && !loading && !hasCustomWalks && !hasSimCancel && lastItinRef.current?.key === itinKey
+  );
   const it = useMemo(
     () => (rawIt ? applyOptimisticSimCancel(rawIt, simOverrides) : null),
     [rawIt, simOverrides]
@@ -500,7 +506,16 @@ export function ConnectionDetailRoute() {
   const fcLabel = forecastLabel(it ?? {});
   const cancelFlags = it ? canceledTimeFlags(it) : { strikeDep: false, strikeArr: false };
 
-  const verdict = isInfeasibleCustomWalk ? null : detailVerdict(it, routeData, dlImpossible, dlStr);
+  const nowMin = berlinCurrentMin(nowMs);
+  const activeDataDate = routeData?.date || tripDate;
+  const isDetailPast = it ? isItineraryPast(it, activeDataDate, berlinDate, nowMin) : false;
+  const isDetailInProgress = it ? isItineraryInProgress(it, activeDataDate, berlinDate, nowMin) : false;
+  const verdict = isInfeasibleCustomWalk
+    ? null
+    : detailVerdict(it, routeData, dlImpossible, dlStr, {
+        isPast: isDetailPast,
+        isInProgress: isDetailInProgress,
+      });
   const ledgerLabels = ledgerColumnLabels(hasRealLiveLeg, hasSimulatedLeg);
 
   const detailSimKey = useMemo(() => {
