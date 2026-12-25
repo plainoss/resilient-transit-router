@@ -237,6 +237,21 @@ pub fn resolve_live_anchor_step(
     Some((d_obs, run_min))
 }
 
+/// Picks the canonical live delay for a trip stop at index `pos`.
+/// At the trip origin (`pos == 0`), prefer departure delay so spurious upstream
+/// arrival delays on the first stop do not poison `live_delay_min` or anchoring.
+pub(crate) fn stop_live_delay_min(
+    pos: usize,
+    live_arr_delay_min: Option<f64>,
+    live_dep_delay_min: Option<f64>,
+) -> Option<f64> {
+    if pos == 0 {
+        live_dep_delay_min.or(live_arr_delay_min)
+    } else {
+        live_arr_delay_min.or(live_dep_delay_min)
+    }
+}
+
 /// Computes `(live_delay_min, anchor_run_min)` causally at `target_pos` on the
 /// served overlay, resetting upstream state across skipped/canceled stops.
 pub(crate) fn compute_live_anchor_run_min(
@@ -258,19 +273,25 @@ pub(crate) fn compute_live_anchor_run_min(
             last_live_pos = None;
             continue;
         }
-        let d = overlay
-            .arr_delay_sec(tidx, pos)
-            .or_else(|| overlay.dep_delay_sec(tidx, pos))
-            .map(|s| f64::from(s) / 60.0);
+        let d = stop_live_delay_min(
+            pos,
+            overlay.arr_delay_sec(tidx, pos).map(|s| f64::from(s) / 60.0),
+            overlay.dep_delay_sec(tidx, pos).map(|s| f64::from(s) / 60.0),
+        );
         if let Some(dm) = d {
             last_live_delay = Some(dm);
             last_live_pos = Some(pos);
         }
     }
-    let direct_d = overlay
-        .arr_delay_sec(tidx, target_pos)
-        .or_else(|| overlay.dep_delay_sec(tidx, target_pos))
-        .map(|s| f64::from(s) / 60.0);
+    let direct_d = stop_live_delay_min(
+        target_pos,
+        overlay
+            .arr_delay_sec(tidx, target_pos)
+            .map(|s| f64::from(s) / 60.0),
+        overlay
+            .dep_delay_sec(tidx, target_pos)
+            .map(|s| f64::from(s) / 60.0),
+    );
     resolve_live_anchor_step(
         stop_times,
         target_st.arr.get(),
@@ -597,6 +618,27 @@ mod tests {
         assert_eq!(
             compute_live_anchor_run_min(&tt, &ov, tidx, 2),
             Some((10.0, 15.0))
+        );
+        // Spurious arrival delay at trip origin (pos == 0) must not override dep_delay.
+        ov.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Delayed(0),
+                stop_events: vec![
+                    StopEventRt::from_delays(Some(1260), Some(0)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                ..TripRt::NO_DATA
+            },
+        );
+        assert_eq!(
+            compute_live_anchor_run_min(&tt, &ov, tidx, 0),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            compute_live_anchor_run_min(&tt, &ov, tidx, 1),
+            Some((0.0, 15.0))
         );
     }
 }

@@ -43,7 +43,7 @@ use crate::audit::AuditEvent;
 use crate::error::ApiError;
 use crate::forecast::{
     AnchoredForecastSource, anchor_forecast_to_live_delay, build_anchored_forecast,
-    resolve_live_anchor_step,
+    resolve_live_anchor_step, stop_live_delay_min,
 };
 use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request, parse_hub_walks};
@@ -797,7 +797,7 @@ pub async fn trip(
         let dep_delay_sec = snapshot.overlay.dep_delay_sec(trip_idx, pos);
         let live_arr_delay_min = arr_delay_sec.map(|s| f64::from(s) / 60.0);
         let live_dep_delay_min = dep_delay_sec.map(|s| f64::from(s) / 60.0);
-        let live_delay_min = live_arr_delay_min.or(live_dep_delay_min);
+        let live_delay_min = stop_live_delay_min(pos, live_arr_delay_min, live_dep_delay_min);
         let stop_canceled = snapshot.overlay.is_unavailable(trip_idx, pos);
         if stop_canceled {
             last_live_delay = None;
@@ -11734,6 +11734,130 @@ mod tests {
     }
 
     #[test]
+    fn stop_live_delay_min_prefers_departure_at_trip_origin() {
+        assert_eq!(stop_live_delay_min(0, Some(-0.2), Some(0.0)), Some(0.0));
+        assert_eq!(stop_live_delay_min(0, Some(21.0), Some(0.0)), Some(0.0));
+        assert_eq!(stop_live_delay_min(0, Some(21.0), None), Some(21.0));
+        assert_eq!(stop_live_delay_min(1, Some(-0.2), Some(3.0)), Some(-0.2));
+        assert_eq!(stop_live_delay_min(1, None, Some(3.0)), Some(3.0));
+        assert_eq!(stop_live_delay_min(0, None, None), None);
+    }
+
+    #[test]
+    fn reconcile_metrics_lifts_zugbindung_20m_from_mid_delay_fallback_without_fgr60() {
+        let mut m = MetricsApiView {
+            has_forecast: true,
+            expected_arr_min: Some(100.0),
+            expected_duration_min: Some(100.0),
+            p10_duration_min: Some(100.0),
+            p50_duration_min: Some(100.0),
+            p80_duration_min: Some(100.0),
+            p90_duration_min: Some(100.0),
+            p95_duration_min: Some(100.0),
+            cvar90_duration_min: Some(100.0),
+            entropic_score_min: Some(100.0),
+            prob_no_missed_transfer: Some(0.4),
+            prob_origin_cancel: Some(0.0),
+            prob_on_time_10m: Some(0.4),
+            prob_on_time_15m: Some(0.4),
+            prob_zugbindung_lifted_20m: Some(0.05),
+            prob_fahrgastrechte_60m: Some(0.02),
+            p90_arr_min: Some(100.0),
+            cvar90_arr_min: Some(100.0),
+            delta_vs_fastest_min: None,
+            prob_within_fastest_20m: None,
+            prob_arrive_by_deadline: None,
+            is_pareto_optimal: false,
+            is_fsd_dominated: false,
+            fsd_dominated_by: None,
+            arrival_peaks: Vec::new(),
+        };
+        let mk_fb = |id: &str, jp: f64, expected_arr: f64, synth_dist: Option<FallbackArrDist>| {
+            FallbackOptionApiView {
+                trigger_label: "If >=5m late".into(),
+                next_trip_id: id.into(),
+                next_route_short: "RE 1".into(),
+                next_dep_min: 60,
+                next_live_dep_delay_min: None,
+                next_eff_dep_min: 60.0,
+                wait_added_min: 35.0,
+                scheduled_final_arr_min: 135,
+                expected_final_arr_min: expected_arr,
+                expected_added_delay_min: expected_arr - 100.0,
+                later_than_plan_min: 35,
+                trigger_prob: jp,
+                joint_prob: jp,
+                min_trigger_delay_min: 5,
+                max_trigger_delay_min: 999,
+                catch_prob: 1.0,
+                expected_trigger_arr_min: 30.0,
+                missed_route_short: "ICE 11".into(),
+                missed_dep_min: 25,
+                walk_min: 5,
+                fallback_legs: Vec::new(),
+                is_delayed_earlier_catch: false,
+                fallback_kind: "transfer",
+                is_synthesized: false,
+                source_it_id: None,
+                synth_dist,
+            }
+        };
+        let atom_dist = FallbackArrDist {
+            arr_sched_min: 135.0,
+            expected_arr_min: 135.0,
+            prob_fahrgastrechte_60m: 0.0,
+            prob_arrive_by_deadline: None,
+            arr_atoms: vec![(135.0, 1.0)],
+        };
+        let mut nodes = vec![TransferNodeApiView {
+            station_id: "hub".into(),
+            station_name: "Hub".into(),
+            from_station_id: "hub".into(),
+            from_station_name: "Hub".into(),
+            to_station_id: "hub".into(),
+            to_station_name: "Hub".into(),
+            scheduled_buffer_min: 5,
+            effective_buffer_min: Some(5),
+            credited_buffer_min: None,
+            min_transfer_min: 5,
+            default_walk_min: 5,
+            floor_walk_min: None,
+            max_catch_delay_min: 0,
+            catch_prob: Some(0.4),
+            is_user_override: false,
+            override_key: None,
+            boarding_suggestion: None,
+            guided_catch_prob: None,
+            is_delayed_earlier_catch: false,
+            fallbacks: vec![
+                mk_fb("fb_atoms", 0.30, 135.0, Some(atom_dist)),
+                mk_fb("fb_scalar", 0.25, 135.0, None),
+            ],
+        }];
+        reconcile_metrics_with_fallbacks(
+            &mut m,
+            &mut nodes,
+            &mut [],
+            0.0,
+            100.0,
+            None,
+            0.05,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(
+            (m.prob_zugbindung_lifted_20m.unwrap() - 0.55).abs() < 1e-6,
+            "20..59m fallbacks must lift zugb20 to 0.55 (0.30 atom + 0.25 scalar), got {:?}",
+            m.prob_zugbindung_lifted_20m
+        );
+        assert!(
+            (m.prob_fahrgastrechte_60m.unwrap() - 0.02).abs() < 1e-6,
+            "20..59m fallbacks must NOT lift fgr60 above 0.02, got {:?}",
+            m.prob_fahrgastrechte_60m
+        );
+    }
+
+    #[test]
     fn fallback_max_internal_wait_detects_overnight_layover_without_alloc() {
         let mk = |dep: i64, arr: i64| rtr_routing::LegSummary {
             trip_idx: 1,
@@ -12938,6 +13062,14 @@ mod tests {
         assert!(fallback_reboards_incoming_trip(&reboard, 0, t_re50));
         assert!(!fallback_reboards_incoming_trip(&reboard, 0, t_ice672));
         assert!(!fallback_reboards_incoming_trip(&normal, 0, t_re50));
+        let reboard_mid = mk_it(vec![
+            mk_leg(t_norm0, ful, fsd, 0, 1),
+            mk_leg(t_ice672, fsd, kas, 0, 1),
+            mk_leg(t_re50, kas, haj, 0, 1),
+        ]);
+        assert!(fallback_reboards_incoming_trip(&reboard_mid, 1, t_re50));
+        assert!(!fallback_reboards_incoming_trip(&reboard_mid, 2, t_re50));
+        assert!(!fallback_reboards_incoming_trip(&reboard_mid, 5, t_re50));
 
         // 5) Broken negative live inter-leg transfer (e.g. ICE 691 +61m -> RE14b = -43m)
         //    is rejected while scheduled-valid and positive-live transfers remain allowed.
