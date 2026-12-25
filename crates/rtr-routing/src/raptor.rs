@@ -638,6 +638,14 @@ impl DestFrontier {
         }
         best
     }
+
+    #[inline]
+    fn max_dep_for_direct(&self) -> Option<i64> {
+        self.by_transfers
+            .first()
+            .and_then(|sky| sky.last())
+            .map(|&(d, _)| d)
+    }
 }
 
 /// Allocates a label slot in `nodes`, reusing a dead slot evicted earlier in
@@ -2026,11 +2034,14 @@ fn seed_dest_frontier<T: TimetableView>(
                     let Some(board_st) = sts.get(board_pos as usize) else {
                         return true;
                     };
-                    if best_dest_arr < unreachable
-                        && let Some(ep) = early_pad
-                        && board_st.sched_dep.get().saturating_sub(ep) > best_dest_arr
-                    {
-                        return false;
+                    if let Some(ep) = early_pad {
+                        let sched_lb = board_st.sched_dep.get().saturating_sub(ep);
+                        if (best_dest_arr < unreachable && sched_lb > best_dest_arr)
+                            || max_transfer_wait_sec
+                                .is_some_and(|mw| sched_lb > ready_sec.saturating_add(mw.max(0)))
+                        {
+                            return false;
+                        }
                     }
                     if !board_st.pickup {
                         return true;
@@ -2738,15 +2749,30 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
 
                 // Admissible FIFO upper `break`: once `sched_dep - early_pad + min_adj_lb > global_max_limit`,
                 // no later trip on this FIFO-ordered route can beat any arrival's destination limit.
-                let fifo_break: Option<(i64, i64, i64)> = if is_fifo_static
-                    && use_valid_apos
-                    && let Some(_corr) = corridor
-                    && let Some(early_pad) = if use_rt {
+                let fifo_early_pad: Option<i64> = if is_fifo_static {
+                    if use_rt {
                         view.route_max_neg_delay_sec(route)
                             .map(|d| i64::from(d.max(0)))
                     } else {
                         Some(0)
-                    } {
+                    }
+                } else {
+                    None
+                };
+                // Independent of `dest_frontier`: once `sched_dep - early_pad > max_ready + max_transfer_wait_sec`,
+                // no arrival in `board_bags[board_stop]` can satisfy `eff_dep - ready_sec <= max_wait`.
+                let max_wait_break: Option<(i64, i64)> = if let Some(early_pad) = fifo_early_pad
+                    && let Some(max_wait) = config.max_transfer_wait_sec
+                    && let Some(last_arr) = scratch.board_bags[board_stop as usize].last()
+                {
+                    Some((early_pad, last_arr.ready_sec.saturating_add(max_wait.max(0))))
+                } else {
+                    None
+                };
+                let fifo_break: Option<(i64, i64, i64)> = if use_valid_apos
+                    && let Some(_corr) = corridor
+                    && let Some(early_pad) = fifo_early_pad
+                {
                     let retain_flag = config.retain_direct_and_one_transfer;
                     let arrivals_ref = &scratch.board_bags[board_stop as usize];
                     let mut global_max_limit = i64::MIN;
@@ -2793,6 +2819,11 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                             .saturating_sub(early_pad)
                             .saturating_add(min_lb)
                             > global_max_limit
+                    {
+                        return false;
+                    }
+                    if let Some((early_pad, max_dep_limit)) = max_wait_break
+                        && board_st.sched_dep.get().saturating_sub(early_pad) > max_dep_limit
                     {
                         return false;
                     }
@@ -5121,8 +5152,16 @@ pub fn discover_candidates_with_corridor<T: TimetableView, F: ForecastSource>(
     if req.max_transfers >= 2
         && let Some(corr) = corridor
     {
-        let need_rt = r1_rt.dest_labels.is_empty();
-        let need_st = r1_st.as_ref().is_some_and(|st| st.dest_labels.is_empty());
+        let req_max_dep_sec = req.max_dep.get();
+        let need_rt = r1_rt
+            .dest_frontier
+            .max_dep_for_direct()
+            .is_none_or(|d| d < req_max_dep_sec);
+        let need_st = r1_st.as_ref().is_some_and(|st| {
+            st.dest_frontier
+                .max_dep_for_direct()
+                .is_none_or(|d| d < req_max_dep_sec)
+        });
         let rt_seed_scale = rt_scales.iter().copied().fold(0.5_f64, f64::max);
         let st_seed_scale = static_scales.iter().copied().fold(0.5_f64, f64::max);
         let (rt_seeds, st_seeds) = if need_rt
