@@ -1440,8 +1440,37 @@ export function pruneSlowerConnections(
 
   const activeItins = allItins.filter((x) => !x.is_canceled);
   const canceledItins = allItins.filter((x) => x.is_canceled);
+
+  // Collapse dead duplicate itineraries sharing the exact same canceled first leg
+  // (dep_min, leg0.trip_id). Keep the single best representative per canceled departure;
+  // rows whose first leg still runs (downstream cancellation) are never collapsed.
+  const cancByOrigin = new Map<string, ResilientItinerary[]>();
+  for (const it of canceledItins) {
+    const l0 = it.legs?.[0];
+    if (l0?.live_canceled && l0.trip_id) {
+      const key = `${it.dep_min}|${l0.trip_id}`;
+      const grp = cancByOrigin.get(key);
+      if (grp) grp.push(it);
+      else cancByOrigin.set(key, [it]);
+    }
+  }
+  for (const grp of cancByOrigin.values()) {
+    if (grp.length < 2) continue;
+    grp.sort(
+      (a, b) =>
+        Number(b.id === opts.bestTradeoffId) - Number(a.id === opts.bestTradeoffId) ||
+        a.transfers - b.transfers ||
+        a.scheduled_arr_min - b.scheduled_arr_min ||
+        String(a.id || '').localeCompare(String(b.id || ''))
+    );
+    const winner = grp[0];
+    for (let i = 1; i < grp.length; i++) {
+      hiddenBy.set(grp[i].id, { witness: winner, reason: 'overtaken' });
+    }
+  }
+  const keptCanceled = canceledItins.filter((x) => !hiddenBy.has(x.id));
   if (!activeItins.length) {
-    return { kept: [...canceledItins], hiddenBy };
+    return { kept: keptCanceled, hiddenBy };
   }
 
   const dlActive =
@@ -1618,7 +1647,7 @@ export function pruneSlowerConnections(
     }
   }
 
-  const kept = [...keptDesc.reverse(), ...canceledItins].sort(
+  const kept = [...keptDesc.reverse(), ...keptCanceled].sort(
     (a, b) =>
       a.dep_min - b.dep_min ||
       Number(Boolean(a.is_canceled)) - Number(Boolean(b.is_canceled)) ||

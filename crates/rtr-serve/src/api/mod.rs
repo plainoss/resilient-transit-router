@@ -5378,6 +5378,7 @@ fn compute_pruned_by(
                     .legs
                     .iter()
                     .map(|l| crate::planner_views::PruneLegInput {
+                        trip_id: l.trip_id.clone(),
                         live_canceled: l.live_canceled,
                         p_cancel: l.p_cancel,
                         live_delay_min: l.live_delay_min,

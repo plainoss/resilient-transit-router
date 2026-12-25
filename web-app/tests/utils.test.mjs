@@ -1994,6 +1994,31 @@ test('pruneSlowerConnections keeps normal train when same-minute sibling is a de
   const unfcPruned = pruneSlowerConnections([fc1tx, unfcDirect]);
   assert.equal(unfcPruned.hiddenBy.has('it_fc_1tx'), false);
   assert.equal(unfcPruned.hiddenBy.has('it_unfc_direct'), false);
+
+  // Duplicate canceled origin-leg itineraries (e.g. Bondorf 16:11 RE14a) collapse to 1
+  // representative (lowest transfers, earliest scheduled arrival); downstream cancels stay.
+  const mkCanc = (id, dep, arr, tx, l0Id, l0Canc) =>
+    makeItinerary({
+      id,
+      dep_min: dep,
+      scheduled_arr_min: arr,
+      effective_arr_min: arr,
+      transfers: tx,
+      is_canceled: true,
+      legs: [makeLeg({ trip_id: l0Id, live_canceled: l0Canc })],
+    });
+  const c1 = mkCanc('it_c1', 971, 1154, 3, 'kmq9', true);
+  const c2 = mkCanc('it_c2', 971, 1126, 3, 'kmq9', true);
+  const c3 = mkCanc('it_c3', 971, 1163, 3, 'kmq9', true);
+  const cDown1 = mkCanc('it_d1', 971, 1140, 2, 'live_l0', false);
+  const cDown2 = mkCanc('it_d2', 971, 1160, 2, 'live_l0', false);
+  const cancPruned = pruneSlowerConnections([c1, c2, c3, cDown1, cDown2]);
+  assert.equal(cancPruned.hiddenBy.has('it_c2'), false);
+  assert.equal(cancPruned.hiddenBy.get('it_c1')?.witness.id, 'it_c2');
+  assert.equal(cancPruned.hiddenBy.get('it_c3')?.witness.id, 'it_c2');
+  assert.equal(cancPruned.hiddenBy.has('it_d1'), false);
+  assert.equal(cancPruned.hiddenBy.has('it_d2'), false);
+  assert.equal(cancPruned.kept.length, 3);
 });
 
 test('resetSearchToNow clears date/time/window fields while preserving corridor and preferences', () => {

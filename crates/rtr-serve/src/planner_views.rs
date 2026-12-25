@@ -33,6 +33,7 @@ pub struct PruneTransferInput {
 /// Compact leg view used by [`prune_slower_connections`].
 #[derive(Debug, Clone)]
 pub struct PruneLegInput {
+    pub trip_id: String,
     pub live_canceled: bool,
     pub p_cancel: Option<f64>,
     pub live_delay_min: Option<f64>,
@@ -69,6 +70,51 @@ pub fn prune_slower_connections(
     deadline_min: Option<f64>,
 ) -> BTreeMap<String, PrunedWitnessView> {
     let mut hidden_by: BTreeMap<String, PrunedWitnessView> = BTreeMap::new();
+
+    // Collapse dead duplicate itineraries that share the exact same canceled first leg
+    // (dep_min, leg0.trip_id). Keep the single best representative per canceled departure;
+    // rows whose first leg still runs (downstream cancellation) are never collapsed.
+    let mut canc_by_origin: BTreeMap<(i64, &str), Vec<&PruneCandidateInput>> = BTreeMap::new();
+    for it in items {
+        if !it.is_canceled {
+            continue;
+        }
+        if let Some(l0) = it.legs.first()
+            && l0.live_canceled
+            && !l0.trip_id.is_empty()
+        {
+            canc_by_origin
+                .entry((it.dep_min, l0.trip_id.as_str()))
+                .or_default()
+                .push(it);
+        }
+    }
+    for mut grp in canc_by_origin.into_values() {
+        if grp.len() < 2 {
+            continue;
+        }
+        grp.sort_by(|a, b| {
+            let a_best = best_tradeoff_id == Some(a.id.as_str());
+            let b_best = best_tradeoff_id == Some(b.id.as_str());
+            b_best
+                .cmp(&a_best)
+                .then_with(|| a.transfers.cmp(&b.transfers))
+                .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some((winner, dups)) = grp.split_first() {
+            for dup in dups {
+                hidden_by.insert(
+                    dup.id.clone(),
+                    PrunedWitnessView {
+                        witness_id: winner.id.clone(),
+                        reason: PruneReason::Overtaken,
+                    },
+                );
+            }
+        }
+    }
+
     let active: Vec<&PruneCandidateInput> = items.iter().filter(|x| !x.is_canceled).collect();
     if active.is_empty() {
         return hidden_by;
@@ -1084,6 +1130,39 @@ mod tests {
         let unfc_pruned = prune_slower_connections(&[fc_1tx, unfc_direct], None, None);
         assert!(!unfc_pruned.contains_key("it_fc_1tx"));
         assert!(!unfc_pruned.contains_key("it_unfc_direct"));
+
+        // Duplicate canceled origin-leg itineraries (e.g. Bondorf 16:11 RE14a) collapse to 1
+        // representative (lowest transfers, earliest scheduled arrival); downstream cancels stay.
+        let mk_canc = |id: &str, dep: i64, arr: i64, tx: u8, l0_id: &str, l0_canc: bool| {
+            let mut it = mk_prune_item(id, dep, arr, false, 0.0);
+            it.is_canceled = true;
+            it.transfers = tx;
+            it.legs = vec![PruneLegInput {
+                trip_id: l0_id.into(),
+                live_canceled: l0_canc,
+                p_cancel: None,
+                live_delay_min: None,
+                expected_arr_delay_min: None,
+            }];
+            it
+        };
+        let c1 = mk_canc("it_c1", 971, 1154, 3, "kmq9", true);
+        let c2 = mk_canc("it_c2", 971, 1126, 3, "kmq9", true); // earliest arr -> winner
+        let c3 = mk_canc("it_c3", 971, 1163, 3, "kmq9", true);
+        let c_down1 = mk_canc("it_d1", 971, 1140, 2, "live_l0", false);
+        let c_down2 = mk_canc("it_d2", 971, 1160, 2, "live_l0", false);
+        let canc_pruned = prune_slower_connections(&[c1, c2, c3, c_down1, c_down2], None, None);
+        assert!(!canc_pruned.contains_key("it_c2"));
+        assert_eq!(
+            canc_pruned.get("it_c1").map(|w| w.witness_id.as_str()),
+            Some("it_c2")
+        );
+        assert_eq!(
+            canc_pruned.get("it_c3").map(|w| w.witness_id.as_str()),
+            Some("it_c2")
+        );
+        assert!(!canc_pruned.contains_key("it_d1"));
+        assert!(!canc_pruned.contains_key("it_d2"));
     }
 
     #[test]
