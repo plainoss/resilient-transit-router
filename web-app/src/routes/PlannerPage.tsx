@@ -342,9 +342,17 @@ export function PlannerPage() {
   const globalBestInPast = Boolean(
     globalBest && (isDataPastDate || (isDataToday && globalBest.dep_min < nowMin))
   );
+  const globalBestViable = Boolean(
+    globalBest &&
+      !hiddenBy.has(globalBest.id) &&
+      (globalBest.transfers === 0 ||
+        globalBest.metrics?.prob_no_missed_transfer == null ||
+        globalBest.metrics.prob_no_missed_transfer >= 0.05)
+  );
   const winBest = bestInWinId ? ordered.find((x) => x.id === bestInWinId) || null : null;
   const showOutOfWindowNudge =
     globalBest &&
+    globalBestViable &&
     !globalBestInPast &&
     winBest &&
     !ordered.some((x) => x.id === globalBest.id) &&

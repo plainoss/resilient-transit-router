@@ -4435,13 +4435,35 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
             })
             .map(|(_, _, _, id)| id.to_string())
     };
-    let best_tradeoff_id = pick_min(&|it| {
-        it.metrics
-            .has_forecast
-            .then_some(it.metrics.entropic_score_min)
-            .flatten()
-            .filter(|v| v.is_finite())
-    });
+    let is_unviable_tradeoff = |it: &ItineraryApiView| -> bool {
+        it.transfers > 0
+            && finite_opt(it.metrics.prob_no_missed_transfer).is_some_and(|p| p < 0.05)
+    };
+    let best_tradeoff_id = itineraries
+        .iter()
+        .filter_map(|it| {
+            let v = it
+                .metrics
+                .has_forecast
+                .then_some(it.metrics.entropic_score_min)
+                .flatten()
+                .filter(|v| v.is_finite())?;
+            Some((
+                it.is_canceled,
+                dl_tier_of(it),
+                is_unviable_tradeoff(it),
+                v,
+                it.id.as_str(),
+            ))
+        })
+        .min_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.total_cmp(&b.3))
+                .then_with(|| a.4.cmp(b.4))
+        })
+        .map(|(_, _, _, _, id)| id.to_string());
     let best_mean_id = pick_min(&|it| {
         it.metrics
             .has_forecast
@@ -8414,6 +8436,32 @@ mod tests {
         assert_eq!(pw.mean.as_deref(), Some("arr_maybe"));
         assert_eq!(pw.p90.as_deref(), Some("arr_maybe"));
         assert_eq!(pw.cvar90.as_deref(), Some("arr_maybe"));
+
+        // A 0% guaranteed-miss multi-transfer itinerary whose entropic score looks fast
+        // via fallback must not beat a viable >=5% option for best_tradeoff_id.
+        let mk_doomed = |id: &str, dur: f64, p_ok: f64, ent: f64| {
+            let mut v = mk_view(id, dur, 0.90, None, false);
+            v.transfers = 2;
+            v.metrics.prob_no_missed_transfer = Some(p_ok);
+            v.metrics.entropic_score_min = Some(ent);
+            v
+        };
+        let mut viable = mk_view("viable_89pct", 414.7, 0.89, None, false);
+        viable.transfers = 2;
+        viable.metrics.prob_no_missed_transfer = Some(0.89);
+        viable.metrics.entropic_score_min = Some(432.0);
+        let vw = pick_api_winners(&[mk_doomed("doomed_0pct", 384.9, 0.0, 403.8), viable], false);
+        assert_eq!(vw.tradeoff.as_deref(), Some("viable_89pct"));
+
+        // When only unviable (<5%) multi-transfer options exist, still pick the best among them.
+        let ow = pick_api_winners(
+            &[
+                mk_doomed("doomed_0pct", 384.9, 0.0, 403.8),
+                mk_doomed("doomed_2pct", 420.0, 0.02, 440.0),
+            ],
+            false,
+        );
+        assert_eq!(ow.tradeoff.as_deref(), Some("doomed_0pct"));
     }
 
     #[test]
