@@ -111,6 +111,12 @@ pub fn prune_slower_connections(
     let mut kept_desc: Vec<&PruneCandidateInput> = Vec::with_capacity(desc.len());
 
     for a in desc {
+        // Never prune the global best trade-off (including Check 1 same_min_dup /
+        // stoch_overtake), so `best_tradeoff_id` always points to a visible itinerary.
+        if best_tradeoff_id == Some(a.id.as_str()) {
+            kept_desc.push(a);
+            continue;
+        }
         let p_ok_a = ok_prob(a);
         let p_dl_a = a.prob_arrive_by_deadline.unwrap_or(0.0);
         let a_catchable = p_ok_a >= 0.05
@@ -188,21 +194,24 @@ pub fn prune_slower_connections(
                 break;
             }
 
-            // Protect global best trade-off from heuristic cutoffs.
-            if best_tradeoff_id == Some(a.id.as_str()) {
-                continue;
-            }
-
             let max_backup_lead = (0.25 * exp_dur_of(b)).clamp(30.0, 45.0);
+            let max_massive_lead = (0.5 * exp_dur_of(b)).clamp(60.0, 120.0);
             let is_direct_advantage = a.transfers == 0 && b.transfers >= 1 && dep_diff <= 20.0;
-            let is_resilient_backup = dep_diff <= max_backup_lead
-                && (ok_gain >= 0.15
-                    || arr_cvar_diff >= 15.0
-                    || arr_exp_diff >= 10.0
-                    || is_direct_advantage
-                    || b_is_late_catch_over_normal
-                    || (ok_gain >= 0.05 && arr_exp_diff >= 3.0)
-                    || (b.has_delayed_earlier_catch && (ok_gain >= 0.05 || arr_exp_diff >= 5.0)));
+            let massive_stochastic_advantage = !is_unviable(a)
+                && dep_diff <= max_massive_lead
+                && (arr_cvar_diff >= 30.0
+                    || arr_exp_diff >= 20.0
+                    || (ok_gain >= 0.15 && (arr_exp_diff >= 5.0 || arr_cvar_diff >= 15.0)));
+            let is_resilient_backup = massive_stochastic_advantage
+                || (dep_diff <= max_backup_lead
+                    && (ok_gain >= 0.15
+                        || arr_cvar_diff >= 15.0
+                        || arr_exp_diff >= 10.0
+                        || is_direct_advantage
+                        || b_is_late_catch_over_normal
+                        || (ok_gain >= 0.05 && arr_exp_diff >= 3.0)
+                        || (b.has_delayed_earlier_catch
+                            && (ok_gain >= 0.05 || arr_exp_diff >= 5.0))));
 
             // Check 2: Scheduled arrival-wave overtake
             let near_arr_tol = if dep_diff >= 15.0 { 5.0 } else { 0.0 };
@@ -901,6 +910,80 @@ mod tests {
         unfc_705.cvar90_arr_min = None;
         let r_unfc = prune_slower_connections(&[unfc_705, fast_705], None, None);
         assert!(!r_unfc.contains_key("it_unfc_705"));
+
+        // HAN-ZUR Pass 83 repro: `best_tradeoff_id` must never be pruned even when Check 1
+        // same_min_dup fires (it_f6813e029875 vs it_84ad8ac4d24d with rare overnight tail).
+        let mut best_f68 = mk_prune_item("it_f6813e029875", 713, 1200, false, 0.0);
+        best_f68.transfers = 1;
+        best_f68.prob_no_missed_transfer = Some(0.995);
+        best_f68.expected_arr_min = Some(1206.95);
+        best_f68.cvar90_arr_min = Some(1240.34);
+        best_f68.expected_duration_min = Some(493.95);
+        let mut faster_84 = mk_prune_item("it_84ad8ac4d24d", 713, 1140, false, 0.0);
+        faster_84.transfers = 1;
+        faster_84.prob_no_missed_transfer = Some(0.978);
+        faster_84.expected_arr_min = Some(1153.02);
+        faster_84.cvar90_arr_min = Some(1205.80);
+        faster_84.expected_duration_min = Some(440.02);
+        let r_best = prune_slower_connections(
+            &[best_f68.clone(), faster_84.clone()],
+            Some("it_f6813e029875"),
+            None,
+        );
+        assert!(!r_best.contains_key("it_f6813e029875"));
+
+        // Check 2 guard: a later-departing fragile train with +151m worse expected arrival /
+        // +812m CVaR90 / -17.8pp reliability must not prune the earlier reliable train even
+        // when dep_diff (60m) exceeds max_backup_lead (45m).
+        let mut fragile_a9 = mk_prune_item("it_a9a948578d1c", 773, 1200, false, 0.0);
+        fragile_a9.transfers = 2;
+        fragile_a9.prob_no_missed_transfer = Some(0.817);
+        fragile_a9.expected_arr_min = Some(1358.52);
+        fragile_a9.cvar90_arr_min = Some(2052.26);
+        fragile_a9.expected_duration_min = Some(585.52);
+        let r_chk2 = prune_slower_connections(&[best_f68.clone(), fragile_a9.clone()], None, None);
+        assert!(!r_chk2.contains_key("it_f6813e029875"));
+
+        // Combined 3-item set is order-independent and preserves best_tradeoff_id.
+        for triple in [
+            [best_f68.clone(), faster_84.clone(), fragile_a9.clone()],
+            [fragile_a9.clone(), best_f68.clone(), faster_84.clone()],
+        ] {
+            let r3 = prune_slower_connections(&triple, Some("it_f6813e029875"), None);
+            assert!(!r3.contains_key("it_f6813e029875"));
+        }
+
+        // Check 3 monotonicity: earlier arrival (arr_sched_diff=6m) with massive advantage stays kept.
+        let mut earlier_chk3 = mk_prune_item("it_earlier_chk3", 713, 1194, false, 0.0);
+        earlier_chk3.transfers = 1;
+        earlier_chk3.prob_no_missed_transfer = Some(0.98);
+        earlier_chk3.expected_arr_min = Some(1210.0);
+        earlier_chk3.cvar90_arr_min = Some(1250.0);
+        earlier_chk3.expected_duration_min = Some(497.0);
+        let mut witness_chk3 = mk_prune_item("it_witness_chk3", 773, 1200, false, 0.0);
+        witness_chk3.transfers = 2;
+        witness_chk3.prob_no_missed_transfer = Some(0.80);
+        witness_chk3.expected_arr_min = Some(1225.0);
+        witness_chk3.cvar90_arr_min = Some(1300.0);
+        witness_chk3.expected_duration_min = Some(452.0);
+        assert!(!prune_slower_connections(&[earlier_chk3, witness_chk3.clone()], None, None)
+            .contains_key("it_earlier_chk3"));
+
+        // Negative guards: dep_diff > max_massive_lead (120m) and low-impact ok_gain >= 0.15 still prune.
+        let mut too_early = best_f68.clone();
+        too_early.id = "it_too_early".into();
+        too_early.dep_min = 593; // dep_diff = 180m > 120m
+        assert!(prune_slower_connections(&[too_early, fragile_a9], None, None)
+            .contains_key("it_too_early"));
+
+        let mut low_impact = mk_prune_item("it_low_impact", 713, 1200, false, 0.0);
+        low_impact.transfers = 1;
+        low_impact.prob_no_missed_transfer = Some(0.96); // ok_gain = 0.16
+        low_impact.expected_arr_min = Some(1223.0); // arr_exp_diff = 2m
+        low_impact.cvar90_arr_min = Some(1290.0); // arr_cvar_diff = 10m
+        low_impact.expected_duration_min = Some(510.0);
+        assert!(prune_slower_connections(&[low_impact, witness_chk3], None, None)
+            .contains_key("it_low_impact"));
     }
 
     #[test]

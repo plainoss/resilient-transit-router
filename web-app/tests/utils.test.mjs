@@ -1641,6 +1641,128 @@ test('pruneSlowerConnections keeps normal train when same-minute sibling is a de
     },
   };
   assert.equal(pruneSlowerConnections([unfc705, fast705]).kept.length, 2);
+
+  // HAN-ZUR Pass 83 repro: bestTradeoffId must survive Check 1 sameMinDup, and Check 2/3 must
+  // not let a fragile later-departing train (dep_diff=60m > 45m) hide a far more reliable option.
+  const bestF68 = makeItinerary({
+    id: 'it_f6813e029875',
+    dep_min: 713,
+    scheduled_arr_min: 1200,
+    scheduled_duration_min: 487,
+    transfers: 1,
+    metrics: {
+      has_forecast: true,
+      expected_arr_min: 1206.95,
+      cvar90_arr_min: 1240.34,
+      expected_duration_min: 493.95,
+      cvar90_duration_min: 527.34,
+      prob_no_missed_transfer: 0.995,
+    },
+  });
+  const faster84 = makeItinerary({
+    id: 'it_84ad8ac4d24d',
+    dep_min: 713,
+    scheduled_arr_min: 1140,
+    scheduled_duration_min: 427,
+    transfers: 1,
+    metrics: {
+      has_forecast: true,
+      expected_arr_min: 1153.02,
+      cvar90_arr_min: 1205.8,
+      expected_duration_min: 440.02,
+      cvar90_duration_min: 492.8,
+      prob_no_missed_transfer: 0.978,
+    },
+  });
+  assert.equal(
+    pruneSlowerConnections([bestF68, faster84], { bestTradeoffId: 'it_f6813e029875' }).hiddenBy.has('it_f6813e029875'),
+    false
+  );
+  const fragileA9 = makeItinerary({
+    id: 'it_a9a948578d1c',
+    dep_min: 773,
+    scheduled_arr_min: 1200,
+    scheduled_duration_min: 427,
+    transfers: 2,
+    metrics: {
+      has_forecast: true,
+      expected_arr_min: 1358.52,
+      cvar90_arr_min: 2052.26,
+      expected_duration_min: 585.52,
+      cvar90_duration_min: 1279.26,
+      prob_no_missed_transfer: 0.817,
+    },
+  });
+  assert.equal(
+    pruneSlowerConnections([bestF68, fragileA9]).hiddenBy.has('it_f6813e029875'),
+    false
+  );
+  for (const triple of [
+    [bestF68, faster84, fragileA9],
+    [fragileA9, bestF68, faster84],
+  ]) {
+    assert.equal(
+      pruneSlowerConnections(triple, { bestTradeoffId: 'it_f6813e029875' }).hiddenBy.has('it_f6813e029875'),
+      false
+    );
+  }
+  const earlierChk3 = makeItinerary({
+    id: 'it_earlier_chk3',
+    dep_min: 713,
+    scheduled_arr_min: 1194,
+    scheduled_duration_min: 481,
+    transfers: 1,
+    metrics: {
+      has_forecast: true,
+      expected_arr_min: 1210,
+      cvar90_arr_min: 1250,
+      expected_duration_min: 497,
+      cvar90_duration_min: 537,
+      prob_no_missed_transfer: 0.98,
+    },
+  });
+  const witnessChk3 = makeItinerary({
+    id: 'it_witness_chk3',
+    dep_min: 773,
+    scheduled_arr_min: 1200,
+    scheduled_duration_min: 427,
+    transfers: 2,
+    metrics: {
+      has_forecast: true,
+      expected_arr_min: 1225,
+      cvar90_arr_min: 1300,
+      expected_duration_min: 452,
+      cvar90_duration_min: 527,
+      prob_no_missed_transfer: 0.8,
+    },
+  });
+  assert.equal(
+    pruneSlowerConnections([earlierChk3, witnessChk3]).hiddenBy.has('it_earlier_chk3'),
+    false
+  );
+  assert.equal(
+    pruneSlowerConnections([{ ...bestF68, id: 'it_too_early', dep_min: 593 }, fragileA9]).hiddenBy.has('it_too_early'),
+    true
+  );
+  const lowImpact = makeItinerary({
+    id: 'it_low_impact',
+    dep_min: 713,
+    scheduled_arr_min: 1200,
+    scheduled_duration_min: 487,
+    transfers: 1,
+    metrics: {
+      has_forecast: true,
+      expected_arr_min: 1223,
+      cvar90_arr_min: 1290,
+      expected_duration_min: 510,
+      cvar90_duration_min: 577,
+      prob_no_missed_transfer: 0.96,
+    },
+  });
+  assert.equal(
+    pruneSlowerConnections([lowImpact, witnessChk3]).hiddenBy.has('it_low_impact'),
+    true
+  );
 });
 
 test('resetSearchToNow clears date/time/window fields while preserving corridor and preferences', () => {

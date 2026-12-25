@@ -1430,6 +1430,12 @@ export function pruneSlowerConnections(
   const keptDesc: ResilientItinerary[] = [];
 
   for (const a of desc) {
+    // Never prune the global best trade-off (including Check 1 sameMinDup /
+    // stochOvertake), so `best_tradeoff_id` always points to a visible itinerary.
+    if (a.id === opts.bestTradeoffId) {
+      keptDesc.push(a);
+      continue;
+    }
     let pruned: PruneWitness | null = null;
     const pOkA = okProb(a);
     const pDlA = a.metrics?.prob_arrive_by_deadline ?? 0;
@@ -1497,20 +1503,25 @@ export function pruneSlowerConnections(
         break;
       }
 
-      // Protect global best trade-off from heuristic cutoffs
-      if (a.id === opts.bestTradeoffId) continue;
-
       const maxBackupLead = Math.min(45, Math.max(30, 0.25 * expDurOf(b)));
+      const maxMassiveLead = Math.min(120, Math.max(60, 0.5 * expDurOf(b)));
       const isDirectAdvantage = a.transfers === 0 && b.transfers >= 1 && depDiff <= 20;
+      const massiveStochasticAdvantage =
+        !isUnviableMultiTransfer(a) &&
+        depDiff <= maxMassiveLead &&
+        (arrCvarDiff >= 30 ||
+          arrExpDiff >= 20 ||
+          (okGain >= 0.15 && (arrExpDiff >= 5 || arrCvarDiff >= 15)));
       const isResilientBackup =
-        depDiff <= maxBackupLead &&
-        (okGain >= 0.15 ||
-          arrCvarDiff >= 15 ||
-          arrExpDiff >= 10 ||
-          isDirectAdvantage ||
-          bIsLateCatchOverNormal ||
-          (okGain >= 0.05 && arrExpDiff >= 3) ||
-          (b.has_delayed_earlier_catch && (okGain >= 0.05 || arrExpDiff >= 5)));
+        massiveStochasticAdvantage ||
+        (depDiff <= maxBackupLead &&
+          (okGain >= 0.15 ||
+            arrCvarDiff >= 15 ||
+            arrExpDiff >= 10 ||
+            isDirectAdvantage ||
+            bIsLateCatchOverNormal ||
+            (okGain >= 0.05 && arrExpDiff >= 3) ||
+            (b.has_delayed_earlier_catch && (okGain >= 0.05 || arrExpDiff >= 5))));
 
       // Check 2: Scheduled arrival-wave overtake
       const nearArrTol = depDiff >= 15 ? 5 : 0;
