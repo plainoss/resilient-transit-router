@@ -3960,7 +3960,9 @@ td {
   }
 
   .db-time-field input[type="time"] {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
+    width: auto;
   }
 
   .db-timemode-seg {
@@ -4108,6 +4110,10 @@ td {
 }
 
 @media (max-width: 480px) {
+  .db-when-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .brand-text {
     display: none;
   }

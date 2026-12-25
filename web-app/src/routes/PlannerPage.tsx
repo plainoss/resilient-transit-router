@@ -731,7 +731,7 @@ export function PlannerPage() {
 
         <div className="list-toolbar">
           <div className="list-summary">
-            <span id="table-count" className="list-meta-line">
+            <span id="table-count" className="list-meta-line" aria-live="polite" aria-atomic="true">
               {loading && (!ordered.length || isStaleCorridor) ? (
                 'Searching…'
               ) : loading ? (
