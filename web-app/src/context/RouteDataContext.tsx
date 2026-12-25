@@ -723,13 +723,16 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         let itineraries = deduplicateItineraries(first.data.itineraries || []);
         let through = pageCoveredThrough(first.data, first.rawCount, firstEndMin, minDepMin);
         let didPaginate = false;
+        let didMerge = false;
         if (coverTarget != null) {
           for (let page = 0; page < MAX_COVERAGE_PAGES && through < coverTarget && through < SERVICE_DAY_END_MIN; page++) {
             didPaginate = true;
             const more = await requestRoutePage(pageParams(through, SERVICE_DAY_END_MIN), controller.signal);
             if (more.aborted || reqId !== reqSeqRef.current) return;
             if (!more.data || more.data.date !== first.data.date) break;
-            itineraries = mergeItineraries(itineraries, more.data.itineraries || []).list;
+            const merged = mergeItineraries(itineraries, more.data.itineraries || []);
+            if (merged.added > 0) didMerge = true;
+            itineraries = merged.list;
             through = pageCoveredThrough(more.data, more.rawCount, SERVICE_DAY_END_MIN, through);
           }
         }
@@ -740,7 +743,9 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
           const stale = routeDataRef.current.itineraries.filter(
             (it) => !(isToday && it.dep_min < berlinCurrentMin() - 30)
           );
-          itineraries = mergeItineraries(itineraries, stale).list;
+          const merged = mergeItineraries(itineraries, stale);
+          if (merged.added > 0) didMerge = true;
+          itineraries = merged.list;
         }
         const prevRouteData = routeDataRef.current;
         const prevItins = prevRouteData?.itineraries;
@@ -748,7 +753,11 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
           !fresh && dataSearchKeyRef.current === dataKey && prevRouteData
             ? shareUnchangedItineraries(prevItins, itineraries)
             : itineraries;
-        const dedupedData: RouteApiResponse = { ...first.data, itineraries: sharedItins };
+        const dedupedData: RouteApiResponse = {
+          ...first.data,
+          itineraries: sharedItins,
+          pruned_by: didMerge ? undefined : first.data.pruned_by,
+        };
         if (first.etag && Object.keys(activeSims).length === 0 && isSinglePage && !didPaginate) {
           lastRouteEtagRef.current = {
             queryKey: `${dataKey}|${minDepMin}|${firstEndMin}|${serializeHubWalksParam(activeWalks)}`,
@@ -989,7 +998,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     const exhausted = through >= SERVICE_DAY_END_MIN;
     setLaterExhausted(exhausted);
     if (merged.added > 0) {
-      const next = { ...current, itineraries: merged.list };
+      const next = { ...current, itineraries: merged.list, pruned_by: undefined };
       routeDataRef.current = next;
       setRouteData(next);
     }
@@ -1053,7 +1062,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     setLoadedMinDepMin(target);
     minDepOverrideRef.current = target;
     if (added > 0) {
-      const next = { ...current, itineraries: itins };
+      const next = { ...current, itineraries: itins, pruned_by: undefined };
       routeDataRef.current = next;
       setRouteData(next);
     }
