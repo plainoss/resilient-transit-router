@@ -360,6 +360,134 @@ fn match_score_for_name_dual(
     }
 }
 
+const MAX_FUZZY_QUERY_CHARS: usize = 64;
+const MAX_FUZZY_TOKENS: usize = 6;
+const MAX_FUZZY_TOKEN_CHARS: usize = 32;
+
+/// Returns `true` when the normalized query is small enough for typo-tolerant
+/// fallback without risking multi-token/long-token amplification.
+fn fuzzy_query_allowed(q_norm: &str, q_core_tokens: &[&str]) -> bool {
+    q_norm.chars().count() <= MAX_FUZZY_QUERY_CHARS
+        && !q_core_tokens.is_empty()
+        && q_core_tokens.len() <= MAX_FUZZY_TOKENS
+        && q_core_tokens.iter().any(|t| t.chars().count() >= 4)
+        && q_core_tokens
+            .iter()
+            .all(|t| t.chars().count() <= MAX_FUZZY_TOKEN_CHARS)
+}
+
+/// Zero-allocation bounded Optimal String Alignment (Damerau-Levenshtein) distance
+/// returning `Some(d)` when `d <= max_d`, else `None`. Handles insertions, deletions,
+/// substitutions, and adjacent transpositions (e.g. `"frankfrut"` <-> `"frankfurt"`).
+fn osa_distance_bounded(a: &str, b: &str, max_d: usize) -> Option<usize> {
+    let m = a.chars().count();
+    let n = b.chars().count();
+    if m > MAX_FUZZY_TOKEN_CHARS || n > MAX_FUZZY_TOKEN_CHARS || m.abs_diff(n) > max_d {
+        return None;
+    }
+    if m == 0 {
+        return (n <= max_d).then_some(n);
+    }
+    if n == 0 {
+        return (m <= max_d).then_some(m);
+    }
+    let mut ac = ['\0'; MAX_FUZZY_TOKEN_CHARS];
+    for (dst, ch) in ac.iter_mut().zip(a.chars()) {
+        *dst = ch;
+    }
+    let mut bc = ['\0'; MAX_FUZZY_TOKEN_CHARS];
+    for (dst, ch) in bc.iter_mut().zip(b.chars()) {
+        *dst = ch;
+    }
+    let mut prev2 = [0usize; MAX_FUZZY_TOKEN_CHARS + 1];
+    let mut prev1 = [0usize; MAX_FUZZY_TOKEN_CHARS + 1];
+    let mut curr = [0usize; MAX_FUZZY_TOKEN_CHARS + 1];
+    for (j, slot) in prev1.iter_mut().take(n + 1).enumerate() {
+        *slot = j;
+    }
+    for i in 1..=m {
+        curr[0] = i;
+        let mut row_min = i;
+        for j in 1..=n {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let mut v = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                v = v.min(prev2[j - 2] + 1);
+            }
+            curr[j] = v;
+            row_min = row_min.min(v);
+        }
+        if row_min > max_d {
+            return None;
+        }
+        prev2 = prev1;
+        prev1 = curr;
+    }
+    let d = prev1[n];
+    (d <= max_d).then_some(d)
+}
+
+fn fuzzy_score_for_name_single(
+    q_norm: &str,
+    q_core_tokens: &[&str],
+    hay_norm: &str,
+) -> Option<i32> {
+    if q_core_tokens.is_empty() {
+        return None;
+    }
+    let hay_core = strip_su_prefix(hay_norm);
+    let hay_tokens: Vec<&str> = hay_core.split_whitespace().collect();
+    if hay_tokens.is_empty() {
+        return None;
+    }
+    let mut total_dist = 0usize;
+    let mut saw_fuzzy = false;
+    for &qt in q_core_tokens {
+        let qt_len = qt.chars().count();
+        if hay_tokens.iter().any(|ht| ht.contains(qt)) {
+            continue;
+        }
+        if qt_len < 4 {
+            return None;
+        }
+        let max_d = if qt_len >= 8 { 2 } else { 1 };
+        let best_d = hay_tokens
+            .iter()
+            .filter_map(|ht| osa_distance_bounded(qt, ht, max_d))
+            .min()?;
+        total_dist = total_dist.saturating_add(best_d);
+        saw_fuzzy = true;
+    }
+    if !saw_fuzzy {
+        return None;
+    }
+    let hbf_bonus = if has_token(hay_norm, "hbf") { 90 } else { 0 };
+    let penalty = sub_hub_penalty(q_norm, hay_norm);
+    // Keep fuzzy scores strictly below exact/prefix/substring/token scores and
+    // separate edit-distance-1 from edit-distance-2 strongly (600 pts after *10).
+    let match_score = 60 - (total_dist.min(4) as i32) * 60;
+    Some(match_score + hbf_bonus - penalty)
+}
+
+fn fuzzy_score_for_name_dual(
+    q_norm: &str,
+    q_core_tokens: &[&str],
+    hay_norm: &str,
+    hay_ascii: &str,
+) -> Option<i32> {
+    let primary = fuzzy_score_for_name_single(q_norm, q_core_tokens, hay_norm);
+    if hay_ascii == hay_norm {
+        return primary;
+    }
+    let ascii_fallback = fuzzy_score_for_name_single(q_norm, q_core_tokens, hay_ascii).map(|s| s - 5);
+    match (primary, ascii_fallback) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 fn cluster_departure_count(tt: &Timetable, c: ClusterIdx) -> (u32, usize) {
     let Some(cl) = tt.cluster(c) else {
         return (0, 0);
@@ -517,6 +645,26 @@ impl StationSearchIndex {
         {
             return self.search(&stripped, limit);
         }
+        if scored.is_empty() && fuzzy_query_allowed(&q_norm, &q_core_tokens) {
+            for (idx, e) in self.entries.iter().enumerate() {
+                let mut best_score: Option<i32> = None;
+                for (name_norm, name_ascii) in &e.names_norm {
+                    if let Some(s) =
+                        fuzzy_score_for_name_dual(&q_norm, &q_core_tokens, name_norm, name_ascii)
+                    {
+                        best_score = Some(best_score.map_or(s, |prev| prev.max(s)));
+                    }
+                }
+                if let Some(name_score) = best_score {
+                    scored.push((name_score * 10 + e.dep_bonus, e.departure_count, idx));
+                }
+            }
+            scored.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| self.entries[a.2].cluster.cmp(&self.entries[b.2].cluster))
+            });
+        }
         scored
             .into_iter()
             .take(limit)
@@ -628,6 +776,55 @@ pub fn search_hubs(tt: &Timetable, query: &str, limit: usize) -> Vec<StationSugg
         && let Some(stripped) = strip_parenthetical_qualifiers(query)
     {
         return search_hubs(tt, &stripped, limit);
+    }
+    if scored.is_empty() && fuzzy_query_allowed(&q_norm, &q_core_tokens) {
+        for (i, cl) in tt.clusters().iter().enumerate() {
+            let Some(cidx) = ClusterIdx::from_usize(i) else {
+                continue;
+            };
+            seen_raw.clear();
+            seen_norms.clear();
+            let cl_norm = norm_station(&cl.name);
+            let cl_ascii = norm_station_ascii(&cl.name);
+            let mut best_score =
+                fuzzy_score_for_name_dual(&q_norm, &q_core_tokens, &cl_norm, &cl_ascii);
+            seen_raw.push(cl.name.as_str());
+            seen_norms.push(cl_norm);
+            for &sidx in &cl.members {
+                let Some(st) = tt.stop(sidx) else {
+                    continue;
+                };
+                if seen_raw.contains(&st.name.as_str()) {
+                    continue;
+                }
+                seen_raw.push(st.name.as_str());
+                let m_norm = norm_station(&st.name);
+                if seen_norms.iter().any(|n| n == &m_norm) {
+                    continue;
+                }
+                let m_ascii = norm_station_ascii(&st.name);
+                if let Some(s) =
+                    fuzzy_score_for_name_dual(&q_norm, &q_core_tokens, &m_norm, &m_ascii)
+                {
+                    best_score = Some(best_score.map_or(s, |prev| prev.max(s)));
+                }
+                seen_norms.push(m_norm);
+            }
+            let Some(name_score) = best_score else {
+                continue;
+            };
+            let (deps, served) = cluster_departure_count(tt, cidx);
+            if deps == 0 {
+                continue;
+            }
+            let dep_bonus = ((f64::from(deps) + 1.0).log10() * 700.0).round() as i32;
+            scored.push((name_score * 10 + dep_bonus, deps, served, cidx));
+        }
+        scored.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.3.cmp(&b.3))
+        });
     }
     scored
         .into_iter()
@@ -1946,6 +2143,16 @@ mod tests {
             ("Frankfurt", "Frankfurt (Main) Hbf"),
             ("Leipzig", "Leipzig Hbf"),
             ("Frankfurt Hbf (tief)", "Frankfurt (Main) Hauptbahnhof tief"),
+            ("Frankfrut", "Frankfurt (Main) Hbf"),
+            ("Frankfrut Hbf", "Frankfurt (Main) Hbf"),
+            ("Frankfrut (Main)", "Frankfurt (Main) Hbf"),
+            ("Hambrg", "Hamburg Hbf"),
+            ("Düseldorf", "Düsseldorf Hbf"),
+            ("Dusseldrof", "Düsseldorf Hbf"),
+            ("Klon", "Köln Hbf"),
+            ("Muncen", "München Hbf"),
+            ("Brelin", "Berlin Hbf"),
+            ("Fraknfrut", "Frankfurt (Main) Hbf"),
         ] {
             let hits_fn = search_hubs(&tt, q, 1);
             let hits_idx = idx.search(q, 1);
@@ -1960,5 +2167,18 @@ mod tests {
                 "StationSearchIndex::search({q:?}) mismatch"
             );
         }
+        // Unrelated garbage, short (<4 char) non-matching tokens, and oversized DoS queries return empty.
+        let huge = format!("{}frankfrut", "hbf ".repeat(50));
+        for bad in ["xyz", "qqqqqq", huge.as_str()] {
+            assert!(idx.search(bad, 5).is_empty(), "idx.search({bad:?})");
+            assert!(search_hubs(&tt, bad, 5).is_empty(), "search_hubs({bad:?})");
+        }
+        // Direct OSA unit assertions.
+        assert_eq!(osa_distance_bounded("", "", 0), Some(0));
+        assert_eq!(osa_distance_bounded("", "a", 1), Some(1));
+        assert_eq!(osa_distance_bounded("abc", "acb", 1), Some(1));
+        assert_eq!(osa_distance_bounded("abc", "acb", 0), None);
+        assert_eq!(osa_distance_bounded("ca", "abc", 2), None); // OSA != full DL
+        assert_eq!(osa_distance_bounded("frankfrut", "frankfurt", 1), Some(1));
     }
 }
