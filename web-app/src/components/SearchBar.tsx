@@ -249,6 +249,9 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
 
   // Collapsed mobile M3 Search Bar once results are loaded
   if (compact && hasResults && !mobileExpanded) {
+    const fromShort = shortHubName(fromVal);
+    const toShort = shortHubName(toVal);
+    const fromIsShorter = fromShort.length <= toShort.length;
     return (
       <section className="search-summary-card md-search-bar" aria-label="Active trip query">
         <button
@@ -259,7 +262,18 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
           <IconSearch size={20} className="md-search-leading" />
           <div className="search-summary-text">
             <strong className="search-summary-route">
-              {shortHubName(fromVal)} → {shortHubName(toVal)}
+              <span
+                className={`search-summary-stop${fromIsShorter ? ' search-summary-stop-short' : ''}`}
+              >
+                {fromShort}
+              </span>
+              <span className="sr-only"> to </span>
+              <span className="search-summary-arrow" aria-hidden="true">→</span>
+              <span
+                className={`search-summary-stop${!fromIsShorter ? ' search-summary-stop-short' : ''}`}
+              >
+                {toShort}
+              </span>
             </strong>
             <span className="muted">
               {[whenSummary, modeSummary, ...(transfersSummary ? [transfersSummary] : []), fastestOnly ? 'Fastest' : 'All trains'].join(' · ')}
