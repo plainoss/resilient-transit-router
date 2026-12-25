@@ -2936,6 +2936,17 @@ fn fallback_revisits_origin_or_transfer_cluster(
     false
 }
 
+#[inline]
+fn credited_dep_min_for_leg(al: &rtr_routing::LegSummary, day_anchor: i64) -> f64 {
+    match al.dep_delay_sec {
+        Some(s) => {
+            (al.sched_dep.get() - day_anchor) as f64 / 60.0
+                + rtr_routing::credited_live_dep_delay_min((f64::from(s) / 60.0).round() as i32)
+        }
+        None => (al.rt_dep.map_or(al.sched_dep.get(), RtEpoch::get) - day_anchor) as f64 / 60.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_transfer_fallbacks(
     tt: &Timetable,
@@ -3072,6 +3083,24 @@ fn build_transfer_fallbacks(
     // inter-leg transfer (e.g. static-pass `ICE 691 (+61m) -> RE14b` = `-43m`)
     // *before* dedup so they never evict a viable sibling or receive probability mass.
     raw_cands.retain(|c| !fallback_has_broken_live_transfer(c.alt, c.li));
+    let prev_eff_arr_min =
+        (prev.rt_arr.map_or(prev.sched_arr.get(), RtEpoch::get) - day_anchor).div_euclid(60);
+    let first_miss_cursor = (max_catch_delay_min + 1).max(0);
+    // Drop delayed fallback legs whose credited departure (same haircut as primary
+    // Monte Carlo in `meat.rs`) is already unreachable once the primary transfer is
+    // missed, in the same `prev_eff_arr_min` frame as `max_catch_delay_min`.
+    raw_cands.retain(|c| {
+        let Some(al) = c.alt.legs.get(c.li) else {
+            return false;
+        };
+        if al.dep_delay_sec.is_none_or(|s| s <= 0) {
+            return true;
+        }
+        let reach = (credited_dep_min_for_leg(al, day_anchor).floor() as i64)
+            - min_transfer_min
+            - prev_eff_arr_min;
+        reach >= first_miss_cursor
+    });
     let mut deduped = dedup_fallback_cands(raw_cands);
     let origin_cluster = it
         .legs
@@ -3113,6 +3142,19 @@ fn build_transfer_fallbacks(
         .filter_map(|i| deduped.get(i).map(|c| (c.li, c.alt, c.is_synth)))
         .collect();
     cands.truncate(3);
+    // Keep trigger windows monotonic in credited departure order even when a delayed
+    // train's raw `rt_dep` sits after an on-time train in `[credited_dep, rt_dep)`.
+    cands.sort_by(|&(li_a, alt_a, _), &(li_b, alt_b, _)| {
+        let ca = alt_a
+            .legs
+            .get(li_a)
+            .map_or(f64::INFINITY, |al| credited_dep_min_for_leg(al, day_anchor));
+        let cb = alt_b
+            .legs
+            .get(li_b)
+            .map_or(f64::INFINITY, |al| credited_dep_min_for_leg(al, day_anchor));
+        ca.total_cmp(&cb)
+    });
 
     let prev_sched_arr_min = (prev.sched_arr.get() - day_anchor).div_euclid(60);
     let next_sched_dep_min = (next.sched_dep.get() - day_anchor).div_euclid(60);
@@ -3125,7 +3167,7 @@ fn build_transfer_fallbacks(
     };
 
     let mut out = Vec::with_capacity(cands.len());
-    let mut cursor_min = (max_catch_delay_min + 1).max(0);
+    let mut cursor_min = first_miss_cursor;
     for (fi, (li, alt, is_synth)) in cands.iter().enumerate() {
         let Some(al) = alt.legs.get(*li) else {
             continue;
@@ -3134,10 +3176,12 @@ fn build_transfer_fallbacks(
         let al_dep_min = (al.sched_dep.get() - day_anchor).div_euclid(60);
         let al_eff_dep_min =
             (al.rt_dep.map_or(al.sched_dep.get(), RtEpoch::get) - day_anchor) as f64 / 60.0;
+        let al_credited_dep_min = credited_dep_min_for_leg(al, day_anchor);
         let max_trigger_delay_min = if is_last {
             999.max(cursor_min)
         } else {
-            let reach = (al_eff_dep_min.floor() as i64) - min_transfer_min - prev_sched_arr_min;
+            let reach =
+                (al_credited_dep_min.floor() as i64) - min_transfer_min - prev_eff_arr_min;
             reach.max(cursor_min)
         };
         let trigger_prob = if prev_has_fc {
@@ -9434,6 +9478,172 @@ mod tests {
             .filter_map(|f| f.source_it_id.as_deref())
             .collect();
         assert_eq!(tx_ids, vec!["ice47", "ice42"]);
+
+        // Delayed-earlier-catch fallback whose *credited* departure (same 1m + 15% haircut as
+        // `meat.rs`) is already unreachable once the primary transfer is missed must be dropped
+        // instead of claiming phantom earlier arrivals (e.g. S1 10:35 -> ICE 1173 10:00 +43m).
+        let mut dc_prev = plan_prev.clone();
+        dc_prev.sched_arr = SchedEpoch::from_utc(anchor + 635 * 60);
+        dc_prev.rt_arr = Some(RtEpoch::from_utc(anchor + 635 * 60));
+        let mut dc_next = plan_next.clone();
+        dc_next.sched_dep = SchedEpoch::from_utc(anchor + 637 * 60);
+        dc_next.rt_dep = Some(RtEpoch::from_utc(anchor + 637 * 60));
+        let mut dc_plan = plan.clone();
+        dc_plan.legs = vec![dc_prev.clone(), dc_next.clone()];
+        let mut ice1173 = mk_alt("ice1173_ghost", 310, "ICE 1173", 600, 730, 0.0, None);
+        if let Some(lg) = ice1173.legs.first_mut() {
+            lg.sched_dep = SchedEpoch::from_utc(anchor + 600 * 60);
+            lg.rt_dep = Some(RtEpoch::from_utc(anchor + 643 * 60));
+            lg.dep_delay_sec = Some(43 * 60);
+            lg.rt_state = RealtimeState::Delayed(43 * 60);
+        }
+        let ice915 = mk_alt("ice915_real", 311, "ICE 915", 656, 790, 0.0, None);
+        let mut dc_route = route.clone();
+        dc_route.itineraries = vec![dc_plan.clone(), ice1173, ice915];
+        let mut dc_cidx: ClusterLegIndex = HashMap::new();
+        for (ai, alt) in dc_route.itineraries.iter().enumerate() {
+            for (li, lg) in alt.legs.iter().enumerate() {
+                if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
+                    let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
+                    dc_cidx.entry(cl).or_default().push((eff, lg.trip_idx, ai, li));
+                }
+            }
+        }
+        for list in dc_cidx.values_mut() {
+            list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
+        }
+        let dc_fbs = build_transfer_fallbacks(
+            &tt,
+            None,
+            &dc_route,
+            &dc_cidx,
+            None,
+            &dc_plan,
+            &dc_prev,
+            &dc_next,
+            &pmf,
+            true,
+            2,
+            0,
+            anchor,
+            Some(0.15),
+            1.0,
+        );
+        let dc_ids: Vec<&str> = dc_fbs
+            .iter()
+            .filter_map(|f| f.source_it_id.as_deref())
+            .collect();
+        assert_eq!(dc_ids, vec!["ice915_real"]);
+
+        // Non-delayed-earlier-catch delayed leg (10:36 +2m -> credited 10:36.85, reach=-1 < 1)
+        // must also be dropped, and surviving interleaved trains sort by credited dep monotonically.
+        let mut short_delayed = mk_alt("short_delayed", 312, "IC 901", 636, 760, 0.0, None);
+        if let Some(lg) = short_delayed.legs.first_mut() {
+            lg.sched_dep = SchedEpoch::from_utc(anchor + 636 * 60);
+            lg.rt_dep = Some(RtEpoch::from_utc(anchor + 638 * 60));
+            lg.dep_delay_sec = Some(2 * 60);
+            lg.rt_state = RealtimeState::Delayed(2 * 60);
+        }
+        let mut inter_a = mk_alt("delay_a", 313, "ICE 701", 635, 775, 0.0, None);
+        if let Some(lg) = inter_a.legs.first_mut() {
+            lg.sched_dep = SchedEpoch::from_utc(anchor + 635 * 60);
+            lg.rt_dep = Some(RtEpoch::from_utc(anchor + 650 * 60));
+            lg.dep_delay_sec = Some(15 * 60);
+            lg.rt_state = RealtimeState::Delayed(15 * 60);
+        }
+        let inter_b = mk_alt("ontime_b", 314, "ICE 702", 649, 770, 0.0, None);
+        let inter_c = mk_alt("ontime_c", 315, "ICE 703", 660, 780, 0.0, None);
+        dc_route.itineraries = vec![dc_plan.clone(), short_delayed, inter_b, inter_a, inter_c];
+        dc_cidx.clear();
+        for (ai, alt) in dc_route.itineraries.iter().enumerate() {
+            for (li, lg) in alt.legs.iter().enumerate() {
+                if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
+                    let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
+                    dc_cidx.entry(cl).or_default().push((eff, lg.trip_idx, ai, li));
+                }
+            }
+        }
+        for list in dc_cidx.values_mut() {
+            list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
+        }
+        let inter_fbs = build_transfer_fallbacks(
+            &tt,
+            None,
+            &dc_route,
+            &dc_cidx,
+            None,
+            &dc_plan,
+            &dc_prev,
+            &dc_next,
+            &pmf,
+            true,
+            2,
+            0,
+            anchor,
+            Some(0.15),
+            1.0,
+        );
+        let inter_ids: Vec<&str> = inter_fbs
+            .iter()
+            .filter_map(|f| f.source_it_id.as_deref())
+            .collect();
+        assert_eq!(inter_ids, vec!["delay_a", "ontime_b", "ontime_c"]);
+        assert_eq!(inter_fbs.first().map(|f| f.max_trigger_delay_min), Some(9));
+        assert_eq!(inter_fbs.get(1).map(|f| f.min_trigger_delay_min), Some(10));
+        assert_eq!(inter_fbs.get(1).map(|f| f.max_trigger_delay_min), Some(12));
+
+        // Live-delayed incoming leg uses `prev_eff_arr_min` (10:45), not `prev_sched_arr_min` (10:35).
+        let mut late_prev = dc_prev.clone();
+        late_prev.sched_arr = SchedEpoch::from_utc(anchor + 635 * 60);
+        late_prev.rt_arr = Some(RtEpoch::from_utc(anchor + 645 * 60));
+        let mut late_next = dc_next.clone();
+        late_next.sched_dep = SchedEpoch::from_utc(anchor + 650 * 60);
+        late_next.rt_dep = Some(RtEpoch::from_utc(anchor + 650 * 60));
+        let mut late_plan = dc_plan.clone();
+        late_plan.legs = vec![late_prev.clone(), late_next.clone()];
+        let mut ghost_late = mk_alt("ghost_late", 316, "ICE 801", 620, 760, 0.0, None);
+        if let Some(lg) = ghost_late.legs.first_mut() {
+            lg.sched_dep = SchedEpoch::from_utc(anchor + 620 * 60);
+            lg.rt_dep = Some(RtEpoch::from_utc(anchor + 652 * 60));
+            lg.dep_delay_sec = Some(32 * 60);
+            lg.rt_state = RealtimeState::Delayed(32 * 60);
+        }
+        let real_late = mk_alt("real_late", 317, "ICE 802", 670, 795, 0.0, None);
+        dc_route.itineraries = vec![late_plan.clone(), ghost_late, real_late];
+        dc_cidx.clear();
+        for (ai, alt) in dc_route.itineraries.iter().enumerate() {
+            for (li, lg) in alt.legs.iter().enumerate() {
+                if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
+                    let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
+                    dc_cidx.entry(cl).or_default().push((eff, lg.trip_idx, ai, li));
+                }
+            }
+        }
+        for list in dc_cidx.values_mut() {
+            list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
+        }
+        let late_fbs = build_transfer_fallbacks(
+            &tt,
+            None,
+            &dc_route,
+            &dc_cidx,
+            None,
+            &late_plan,
+            &late_prev,
+            &late_next,
+            &pmf,
+            true,
+            2,
+            3,
+            anchor,
+            Some(0.5),
+            1.0,
+        );
+        let late_ids: Vec<&str> = late_fbs
+            .iter()
+            .filter_map(|f| f.source_it_id.as_deref())
+            .collect();
+        assert_eq!(late_ids, vec!["real_late"]);
 
         // Origin-cancel backups: same pruning + high-cancel later option does not prune ICE 43.
         let mut oc_route = route.clone();
