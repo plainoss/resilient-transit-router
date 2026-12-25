@@ -377,6 +377,61 @@ test('isItineraryPast & computeWindowRanking never crown finished trips as Windo
   assert.equal(rank.bestInWinId, 'it_future');
 });
 
+test('computeWindowRanking never lets unviable multi-transfer options beat or dominate viable ones', () => {
+  // Rostock -> Hannover 2026-12-26 09:00 regression: 0% multi-transfer option (3h 48m)
+  // must not beat viable 88% sibling (3h 49m) for Window best.
+  const doomed = makeItinerary({
+    id: 'it_hro_0pct',
+    dep_min: 544,
+    scheduled_arr_min: 743,
+    transfers: 1,
+    metrics: {
+      has_forecast: true,
+      expected_duration_min: 228,
+      cvar90_duration_min: 245,
+      expected_arr_min: 772,
+      cvar90_arr_min: 789,
+      prob_no_missed_transfer: 0.0,
+    },
+  });
+  const viable = makeItinerary({
+    id: 'it_hro_88pct',
+    dep_min: 544,
+    scheduled_arr_min: 758,
+    transfers: 1,
+    metrics: {
+      has_forecast: true,
+      expected_duration_min: 229,
+      cvar90_duration_min: 246,
+      expected_arr_min: 773,
+      cvar90_arr_min: 790,
+      prob_no_missed_transfer: 0.88,
+    },
+  });
+  assert.equal(computeWindowRanking([doomed, viable], true).bestInWinId, 'it_hro_88pct');
+  assert.equal(computeWindowRanking([doomed], true).bestInWinId, 'it_hro_0pct');
+
+  // Earlier unviable decoy must not mark a later viable row as arrival-dominated.
+  const earlierDoomed = makeItinerary({ ...doomed, id: 'it_earlier_doomed', dep_min: 543 });
+  const domRank = computeWindowRanking([earlierDoomed, viable], true);
+  assert.equal(domRank.arrivalDominatedBy.has('it_hro_88pct'), false);
+  assert.equal(domRank.bestInWinId, 'it_hro_88pct');
+
+  // Boundary (0.049 unviable vs 0.05 viable), direct (transfers === 0), and null/NaN stay eligible.
+  const borderLow = makeItinerary({ ...doomed, id: 'it_0049', metrics: { ...doomed.metrics, prob_no_missed_transfer: 0.049 } });
+  const borderOk = makeItinerary({ ...viable, id: 'it_0050', metrics: { ...viable.metrics, prob_no_missed_transfer: 0.05 } });
+  assert.equal(computeWindowRanking([borderLow, borderOk], true).bestInWinId, 'it_0050');
+
+  const directLow = makeItinerary({ ...doomed, id: 'it_direct', transfers: 0 });
+  assert.equal(computeWindowRanking([directLow, viable], true).bestInWinId, 'it_direct');
+
+  const nullProb = makeItinerary({ ...doomed, id: 'it_null', metrics: { ...doomed.metrics, prob_no_missed_transfer: null } });
+  assert.equal(computeWindowRanking([nullProb, viable], true).bestInWinId, 'it_null');
+
+  const nanProb = makeItinerary({ ...doomed, id: 'it_nan', metrics: { ...doomed.metrics, prob_no_missed_transfer: Number.NaN } });
+  assert.equal(computeWindowRanking([nanProb, viable], true).bestInWinId, 'it_nan');
+});
+
 test('buildCascadeScenarios fixes catch copy and hides fake 0% fallback odds when beyond_horizon', () => {
   const tn = makeTransfer({
     catch_prob: null,

@@ -967,6 +967,10 @@ export function okToneClass(color: string): 'tone-bad' | 'tone-mid' | 'tone-good
     : 'tone-good';
 }
 
+function isUnviableMultiTransfer(x: ResilientItinerary): boolean {
+  return x.transfers > 0 && x.metrics?.prob_no_missed_transfer != null && x.metrics.prob_no_missed_transfer < 0.05;
+}
+
 export function computeWindowRanking(
   shown: ResilientItinerary[],
   wActive: boolean,
@@ -996,6 +1000,7 @@ export function computeWindowRanking(
     for (const r of active) {
       let bestDom: ResilientItinerary | null = null;
       for (const a of active) {
+        if (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(r)) continue;
         if (
           a.dep_min < r.dep_min &&
           expArrOf(a) <= expArrOf(r) &&
@@ -1010,7 +1015,13 @@ export function computeWindowRanking(
   }
   const nonDom = active.filter((r) => !arrivalDominatedBy.has(r.id));
   const pool = nonDom.length ? nonDom : active;
-  const bestInWinId = [...pool].sort((a, b) => winScore(a) - winScore(b) || a.dep_min - b.dep_min)[0]?.id || null;
+  const bestInWinId =
+    [...pool].sort(
+      (a, b) =>
+        Number(isUnviableMultiTransfer(a)) - Number(isUnviableMultiTransfer(b)) ||
+        winScore(a) - winScore(b) ||
+        a.dep_min - b.dep_min
+    )[0]?.id || null;
   return { winScore, arrivalDominatedBy, bestInWinId };
 }
 
@@ -1396,14 +1407,11 @@ export function pruneSlowerConnections(
   const cvarArrOf = (x: ResilientItinerary) => x.metrics?.cvar90_arr_min ?? expArrOf(x);
   const expDurOf = (x: ResilientItinerary) => x.metrics?.expected_duration_min ?? itinEffDur(x);
 
-  const isUnviable = (x: ResilientItinerary) =>
-    x.transfers > 0 && x.metrics?.prob_no_missed_transfer != null && x.metrics.prob_no_missed_transfer < 0.05;
-
   // Reverse chronological order guarantees every pruned candidate has an already-kept witness departing at or after it
   const desc = [...activeItins].sort(
     (a, b) =>
       b.dep_min - a.dep_min ||
-      Number(isUnviable(a)) - Number(isUnviable(b)) ||
+      Number(isUnviableMultiTransfer(a)) - Number(isUnviableMultiTransfer(b)) ||
       a.scheduled_arr_min - b.scheduled_arr_min ||
       a.transfers - b.transfers ||
       expArrOf(a) - expArrOf(b) ||
@@ -1459,7 +1467,7 @@ export function pruneSlowerConnections(
         arrExpDiff <= 2 &&
         arrCvarDiff <= 5 &&
         okGain < 0.1;
-      const expDomTol = isUnviable(a) ? 5 : 0;
+      const expDomTol = isUnviableMultiTransfer(a) ? 5 : 0;
       const sameMinStrictDom =
         depDiff === 0 &&
         !bIsLateCatchOverNormal &&
