@@ -20,7 +20,6 @@ import {
   legDbDepDelay,
   legEstArrDelay,
   legEstDepDelay,
-  legTrackChanged,
   okToneClass,
   pct,
   shortHubName,
@@ -133,8 +132,6 @@ export const ItineraryRow = memo(function ItineraryRow({
   const durExcess = !isCanceled && hasExpDur ? expDur - planDur : 0;
   const showDualDur = !isCanceled && hasExpDur && Math.abs(durExcess) >= 1;
   const durTone = durExcess >= 30 ? 'is-bad' : durExcess >= 4 ? 'is-mid' : '';
-  const depTrack = !cancelFlags.strikeDep ? firstLeg?.dep_track : null;
-  const depTrackChanged = Boolean(depTrack && legTrackChanged(firstLeg).dep);
 
   const rowSimKey = useMemo(() => {
     const parts: string[] = [];
@@ -161,7 +158,6 @@ export const ItineraryRow = memo(function ItineraryRow({
       estArr: isCanceled ? 'X' : `${Math.round(estArrD)}`,
       durEst: isCanceled ? `X|${planDur}` : `${showDualDur ? expDur : planDur}`,
       okPill: okPillVal,
-      depTrack: `${depTrack || ''}|${depTrackChanged ? 1 : 0}`,
       upstream: upstreamLeg?.live_upstream_delay_min != null ? `${Math.round(upstreamLeg.live_upstream_delay_min)}` : '',
     };
     (r.transfer_nodes || []).forEach((tn, idx) => {
@@ -181,8 +177,6 @@ export const ItineraryRow = memo(function ItineraryRow({
     expDur,
     planDur,
     okPillVal,
-    depTrack,
-    depTrackChanged,
     upstreamLeg?.live_upstream_delay_min,
     r.transfer_nodes,
   ]);
@@ -414,20 +408,6 @@ export const ItineraryRow = memo(function ItineraryRow({
                   title="Catches an earlier-scheduled train currently running late"
                 >
                   Late catch
-                </span>
-              )}
-              {depTrack && (
-                <span
-                  className={`u4b-track${depTrackChanged ? ' is-changed' : ''}${fCls('depTrack')}`}
-                  title={depTrackChanged ? 'Platform changed' : 'Departure platform'}
-                  aria-label={
-                    depTrackChanged
-                      ? `Platform changed to track ${depTrack}`
-                      : `Departure track ${depTrack}`
-                  }
-                >
-                  Gl. {depTrack}
-                  {depTrackChanged && <span aria-hidden="true"> ⇄</span>}
                 </span>
               )}
               {!depHasDb && !arrHasDb && upstreamLeg && upstreamLeg.live_upstream_delay_min != null && (
