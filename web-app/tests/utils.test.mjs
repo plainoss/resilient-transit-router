@@ -1539,6 +1539,12 @@ test('formatFallbackTitle shows effective departure when delayed and shortHubNam
   assert.equal(shortHubName('Schifferstadt, Bahnhof'), 'Schifferstadt');
   assert.equal(shortHubName('Konstanz Bahnhof'), 'Konstanz');
   assert.equal(shortHubName('Frankfurt(Main)Hbf'), 'Frankfurt');
+  assert.equal(shortHubName('Freiburg (Breisgau) Hbf'), 'Freiburg');
+  assert.equal(shortHubName('Freiburg(Breisgau)Hbf'), 'Freiburg');
+  assert.equal(shortHubName('Freiburg (Breisgau)-Wiehre'), 'Freiburg-Wiehre');
+  assert.equal(shortHubName('Freiburg (Breisgau), Süd'), 'Freiburg, Süd');
+  assert.equal(shortHubName('Frankfurt (Main) Hbf, '), 'Frankfurt');
+  assert.equal(shortHubName('Bondorf (b Herrenberg)'), 'Bondorf');
 });
 
 test('formatOverviewFallbackLabel uses scheduled fbLaterMin and labels diverging expected arrival', () => {
