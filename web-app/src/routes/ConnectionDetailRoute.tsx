@@ -922,25 +922,34 @@ export function ConnectionDetailRoute() {
                             }`}
                       </div>
                     </div>
-                    {!verdict && !it.is_canceled && (
-                      <div className="hero-eyebrow">
-                        {!isInfeasibleCustomWalk && it.has_delayed_earlier_catch && (
-                          <span className="badge badge-mid">Late catch</span>
-                        )}
-                        <span
-                          id="detail-modal-ok"
-                          className={`hero-ok-pill ${isInfeasibleCustomWalk ? 'tone-bad' : okTone}${rtFlashClass(detailFlashMap['hero:ok'])}`}
-                        >
-                          {isInfeasibleCustomWalk
-                            ? 'Infeasible with custom walk'
-                            : it.transfers === 0
-                            ? 'Direct train'
-                            : it.metrics?.prob_no_missed_transfer != null
-                            ? `${pct(it.metrics.prob_no_missed_transfer)} on plan`
-                            : fcLabel.short}
-                        </span>
-                      </div>
-                    )}
+                    {!verdict && !it.is_canceled && (() => {
+                      const okPillText = isInfeasibleCustomWalk
+                        ? 'Infeasible with custom walk'
+                        : it.transfers === 0
+                        ? 'Direct train'
+                        : it.metrics?.prob_no_missed_transfer != null
+                        ? `${pct(it.metrics.prob_no_missed_transfer)} on plan`
+                        : fcLabel.short;
+                      return (
+                        <div className="hero-eyebrow">
+                          {!isInfeasibleCustomWalk && isDetailPast && okPillText !== 'Already ran' && (
+                            <span className="badge badge-neutral">Already ran</span>
+                          )}
+                          {!isInfeasibleCustomWalk && !isDetailPast && isDetailInProgress && (
+                            <span className="badge badge-neutral">In progress</span>
+                          )}
+                          {!isInfeasibleCustomWalk && it.has_delayed_earlier_catch && (
+                            <span className="badge badge-mid">Late catch</span>
+                          )}
+                          <span
+                            id="detail-modal-ok"
+                            className={`hero-ok-pill ${isInfeasibleCustomWalk ? 'tone-bad' : okTone}${rtFlashClass(detailFlashMap['hero:ok'])}`}
+                          >
+                            {okPillText}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {!it.is_canceled && !fcLabel.hasMetrics && !it.metrics?.has_forecast && it.transfers > 0 && (

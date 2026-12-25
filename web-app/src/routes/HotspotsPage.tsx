@@ -1,3 +1,4 @@
+import { Link } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { IconClose, IconExpandMore, IconSearch } from '../components/Icons';
 import { useLiveSync } from '../context/LiveSyncContext';
@@ -295,7 +296,14 @@ export function HotspotsPage() {
                 <article key={r.station_key} className="hotspot-card-row">
                   <div className="hotspot-card-top">
                     <span className="hotspot-rank">#{idx + 1}</span>
-                    <strong className="hotspot-name">{r.name}</strong>
+                    <Link
+                      to="/"
+                      search={{ from: r.name }}
+                      className="hotspot-name hotspot-station-link"
+                      aria-label={`Plan a trip from ${r.name}`}
+                    >
+                      {r.name}
+                    </Link>
                     <span className="badge badge-mid">+{r.avg_added_delay.toFixed(2)}m</span>
                   </div>
                   <div className="hotspot-stats-grid">
@@ -367,7 +375,14 @@ export function HotspotsPage() {
                     <tr key={r.station_key}>
                       <td className="num-col muted">{idx + 1}</td>
                       <td>
-                        <strong>{r.name}</strong>
+                        <Link
+                          to="/"
+                          search={{ from: r.name }}
+                          className="hotspot-station-link"
+                          aria-label={`Plan a trip from ${r.name}`}
+                        >
+                          <strong>{r.name}</strong>
+                        </Link>
                       </td>
                       <td className="num-col">
                         <div className="added-cell">

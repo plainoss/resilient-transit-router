@@ -3727,6 +3727,20 @@ dialog.detail-dialog::backdrop {
   font-weight: 600;
 }
 
+.hotspot-station-link {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  border-radius: 4px;
+}
+
+.hotspot-station-link:hover,
+.hotspot-station-link:focus-visible {
+  color: var(--brand-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .hotspot-stats-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
