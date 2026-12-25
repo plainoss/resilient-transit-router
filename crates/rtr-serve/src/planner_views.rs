@@ -101,10 +101,11 @@ pub fn prune_slower_connections(
         b.dep_min
             .cmp(&a.dep_min)
             .then_with(|| is_unviable(a).cmp(&is_unviable(b)))
-            .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
             .then_with(|| a.transfers.cmp(&b.transfers))
             .then_with(|| exp_arr_of(a).total_cmp(&exp_arr_of(b)))
             .then_with(|| cvar_arr_of(a).total_cmp(&cvar_arr_of(b)))
+            .then_with(|| ok_prob(b).total_cmp(&ok_prob(a)))
+            .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
             .then_with(|| a.id.cmp(&b.id))
     });
 
@@ -179,6 +180,33 @@ pub fn prune_slower_connections(
                 && ok_gain <= 0.0
                 && a.transfers >= b.transfers
                 && (p_ok_a < 0.05 || arr_cvar_diff <= 15.0);
+            // Same-minute stochastic dominance including fallbacks: a sibling `b`
+            // departing at the same minute with a later *scheduled* arrival still
+            // dominates `a` if its full recourse distribution (expected arrival,
+            // CVaR90 tail, reliability, and transfer count) is at least as good.
+            let a_has_fc = a.expected_arr_min.is_some()
+                || (a.transfers > 0 && a.prob_no_missed_transfer.is_some());
+            let b_has_fc = b.expected_arr_min.is_some()
+                && (b.cvar90_arr_min.is_some() || a.cvar90_arr_min.is_none())
+                && (b.transfers == 0 || b.prob_no_missed_transfer.is_some());
+            let unviable_ghost_tol = if is_unviable(a) && !is_unviable(b) {
+                3.0
+            } else {
+                0.5
+            };
+            let same_min_stoch_dom = dep_diff == 0.0
+                && !b_is_late_catch_over_normal
+                && !is_unviable(b)
+                && (!a_has_fc || b_has_fc)
+                && a.transfers >= b.transfers
+                && arr_exp_diff <= unviable_ghost_tol
+                && arr_cvar_diff <= 0.5
+                && ok_gain <= 0.0
+                && (arr_exp_diff < -0.5
+                    || arr_cvar_diff < -0.5
+                    || ok_gain < -0.05
+                    || a.transfers > b.transfers
+                    || (is_unviable(a) && !is_unviable(b)));
             let block_stoch_overtake =
                 (arr_sched_diff >= 15.0 && a_catchable) || b_is_late_catch_over_normal;
             let stoch_overtake = !block_stoch_overtake
@@ -186,7 +214,7 @@ pub fn prune_slower_connections(
                 && arr_exp_diff <= 2.0
                 && arr_cvar_diff <= 5.0
                 && ok_gain <= 0.03;
-            if same_min_dup || same_min_strict_dom || stoch_overtake {
+            if same_min_dup || same_min_strict_dom || same_min_stoch_dom || stoch_overtake {
                 pruned = Some(PrunedWitnessView {
                     witness_id: b.id.clone(),
                     reason: PruneReason::Overtaken,
@@ -984,6 +1012,78 @@ mod tests {
         low_impact.expected_duration_min = Some(510.0);
         assert!(prune_slower_connections(&[low_impact, witness_chk3], None, None)
             .contains_key("it_low_impact"));
+
+        // Bondorf -> Schifferstadt 14:47 regression: later-scheduled safe 2-tx S2 sibling
+        // stochastically dominates earlier-scheduled fragile 3-tx S6->RE4 and 0% S3 ghost
+        // when fallback-blended expected arrival & CVaR90 are at least as good.
+        let mut s2_safe = mk_prune_item("it_s2_safe", 887, 1035, false, 0.0);
+        s2_safe.transfers = 2;
+        s2_safe.prob_no_missed_transfer = Some(0.993);
+        s2_safe.expected_arr_min = Some(1035.6); // ~17:16
+        s2_safe.cvar90_arr_min = Some(1039.1); // ~17:19
+        s2_safe.expected_duration_min = Some(148.6);
+
+        let mut s6_re4_tx3 = mk_prune_item("it_s6_re4_tx3", 887, 1024, false, 0.0);
+        s6_re4_tx3.transfers = 3;
+        s6_re4_tx3.prob_no_missed_transfer = Some(0.421);
+        s6_re4_tx3.expected_arr_min = Some(1037.0); // ~17:17
+        s6_re4_tx3.cvar90_arr_min = Some(1055.9); // ~17:36
+        s6_re4_tx3.expected_duration_min = Some(150.0);
+
+        let mut s3_ghost = mk_prune_item("it_s3_ghost", 887, 1006, false, 0.0);
+        s3_ghost.transfers = 2;
+        s3_ghost.prob_no_missed_transfer = Some(0.0);
+        s3_ghost.expected_arr_min = Some(1033.6); // ~17:14 (2m faster avg, +17m worse tail)
+        s3_ghost.cvar90_arr_min = Some(1055.6); // ~17:36
+        s3_ghost.expected_duration_min = Some(146.6);
+
+        let bon_pruned = prune_slower_connections(
+            &[s3_ghost, s6_re4_tx3, s2_safe],
+            Some("it_s2_safe"),
+            None,
+        );
+        assert!(bon_pruned.contains_key("it_s6_re4_tx3"));
+        assert!(bon_pruned.contains_key("it_s3_ghost"));
+        assert!(!bon_pruned.contains_key("it_s2_safe"));
+
+        // Genuine trade-off (18:17): faster 83.3% option (exp 20:51) MUST survive beside safer 95.9% (exp 21:17).
+        let mut fast_1817 = mk_prune_item("it_fast_1817", 1097, 1241, false, 0.0);
+        fast_1817.transfers = 2;
+        fast_1817.prob_no_missed_transfer = Some(0.833);
+        fast_1817.expected_arr_min = Some(1250.6);
+        fast_1817.cvar90_arr_min = Some(1283.5);
+        fast_1817.expected_duration_min = Some(153.6);
+
+        let mut safe_1817 = mk_prune_item("it_safe_1817", 1097, 1274, false, 0.0);
+        safe_1817.transfers = 2;
+        safe_1817.prob_no_missed_transfer = Some(0.959);
+        safe_1817.expected_arr_min = Some(1277.5);
+        safe_1817.cvar90_arr_min = Some(1294.0);
+        safe_1817.expected_duration_min = Some(180.5);
+
+        let trade_pruned = prune_slower_connections(&[fast_1817, safe_1817], None, None);
+        assert!(!trade_pruned.contains_key("it_fast_1817"));
+        assert!(!trade_pruned.contains_key("it_safe_1817"));
+
+        // Unforecasted direct train (no delay/tail model) MUST NOT falsely prune a forecasted 1-tx sibling
+        // via `same_min_stoch_dom` (even though its fallback cvar90 equals eff_arr_min and ok_prob = 1.0).
+        let mut fc_1tx = mk_prune_item("it_fc_1tx", 600, 660, false, 0.0);
+        fc_1tx.transfers = 1;
+        fc_1tx.prob_no_missed_transfer = Some(0.95);
+        fc_1tx.expected_arr_min = Some(663.0);
+        fc_1tx.cvar90_arr_min = Some(670.0);
+        fc_1tx.expected_duration_min = Some(63.0);
+
+        let mut unfc_direct = mk_prune_item("it_unfc_direct", 600, 663, false, 0.0);
+        unfc_direct.transfers = 0;
+        unfc_direct.prob_no_missed_transfer = None;
+        unfc_direct.expected_arr_min = None;
+        unfc_direct.cvar90_arr_min = None;
+        unfc_direct.expected_duration_min = None;
+
+        let unfc_pruned = prune_slower_connections(&[fc_1tx, unfc_direct], None, None);
+        assert!(!unfc_pruned.contains_key("it_fc_1tx"));
+        assert!(!unfc_pruned.contains_key("it_unfc_direct"));
     }
 
     #[test]

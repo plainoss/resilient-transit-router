@@ -1452,10 +1452,11 @@ export function pruneSlowerConnections(
     (a, b) =>
       b.dep_min - a.dep_min ||
       Number(isUnviableMultiTransfer(a)) - Number(isUnviableMultiTransfer(b)) ||
-      a.scheduled_arr_min - b.scheduled_arr_min ||
       a.transfers - b.transfers ||
       expArrOf(a) - expArrOf(b) ||
       cvarArrOf(a) - cvarArrOf(b) ||
+      okProb(b) - okProb(a) ||
+      a.scheduled_arr_min - b.scheduled_arr_min ||
       String(a.id || '').localeCompare(String(b.id || ''))
   );
 
@@ -1522,6 +1523,33 @@ export function pruneSlowerConnections(
         okGain <= 0 &&
         a.transfers >= b.transfers &&
         (pOkA < 0.05 || arrCvarDiff <= 15);
+      // Same-minute stochastic dominance including fallbacks: a sibling `b` departing
+      // at the same minute with a later *scheduled* arrival still dominates `a` if its
+      // full recourse distribution (expected arrival, CVaR90 tail, reliability, and
+      // transfer count) is at least as good.
+      const aHasFc =
+        a.metrics?.expected_arr_min != null ||
+        (a.transfers > 0 && a.metrics?.prob_no_missed_transfer != null);
+      const bHasFc =
+        b.metrics?.expected_arr_min != null &&
+        (b.metrics?.cvar90_arr_min != null || a.metrics?.cvar90_arr_min == null) &&
+        (b.transfers === 0 || b.metrics?.prob_no_missed_transfer != null);
+      const unviableGhostTol =
+        isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(b) ? 3 : 0.5;
+      const sameMinStochDom =
+        depDiff === 0 &&
+        !bIsLateCatchOverNormal &&
+        !isUnviableMultiTransfer(b) &&
+        (!aHasFc || bHasFc) &&
+        a.transfers >= b.transfers &&
+        arrExpDiff <= unviableGhostTol &&
+        arrCvarDiff <= 0.5 &&
+        okGain <= 0 &&
+        (arrExpDiff < -0.5 ||
+          arrCvarDiff < -0.5 ||
+          okGain < -0.05 ||
+          a.transfers > b.transfers ||
+          (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(b)));
       const blockStochOvertake =
         (arrSchedDiff >= 15 && aCatchable) || bIsLateCatchOverNormal;
       const stochOvertake =
@@ -1530,7 +1558,7 @@ export function pruneSlowerConnections(
         arrExpDiff <= 2 &&
         arrCvarDiff <= 5 &&
         okGain <= 0.03;
-      if (sameMinDup || sameMinStrictDom || stochOvertake) {
+      if (sameMinDup || sameMinStrictDom || sameMinStochDom || stochOvertake) {
         pruned = { witness: b, reason: 'overtaken' };
         break;
       }

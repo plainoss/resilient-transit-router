@@ -1550,7 +1550,7 @@ test('pruneSlowerConnections keeps normal train when same-minute sibling is a de
       expected_duration_min: 80,
       cvar90_arr_min: 590,
       cvar90_duration_min: 90,
-      prob_no_missed_transfer: 0.85,
+      prob_no_missed_transfer: 0.92,
     },
   });
 
@@ -1854,6 +1854,138 @@ test('pruneSlowerConnections keeps normal train when same-minute sibling is a de
     pruneSlowerConnections([lowImpact, witnessChk3]).hiddenBy.has('it_low_impact'),
     true
   );
+
+  // Bondorf -> Schifferstadt 14:47 regression: later-scheduled safe 2-tx S2 sibling
+  // stochastically dominates earlier-scheduled fragile 3-tx S6->RE4 and 0% S3 ghost
+  // when fallback-blended expected arrival & CVaR90 are at least as good.
+  const s2Safe = makeItinerary({
+    id: 'it_s2_safe',
+    dep_min: 887,
+    scheduled_arr_min: 1035,
+    effective_arr_min: 1035,
+    transfers: 2,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 1035.6,
+      cvar90_arr_min: 1039.1,
+      expected_duration_min: 148.6,
+      cvar90_duration_min: 152.1,
+      prob_no_missed_transfer: 0.993,
+    },
+  });
+  const s6Re4Tx3 = makeItinerary({
+    id: 'it_s6_re4_tx3',
+    dep_min: 887,
+    scheduled_arr_min: 1024,
+    effective_arr_min: 1024,
+    transfers: 3,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 1037.0,
+      cvar90_arr_min: 1055.9,
+      expected_duration_min: 150.0,
+      cvar90_duration_min: 168.9,
+      prob_no_missed_transfer: 0.421,
+    },
+  });
+  const s3Ghost = makeItinerary({
+    id: 'it_s3_ghost',
+    dep_min: 887,
+    scheduled_arr_min: 1006,
+    effective_arr_min: 1006,
+    transfers: 2,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 1033.6,
+      cvar90_arr_min: 1055.6,
+      expected_duration_min: 146.6,
+      cvar90_duration_min: 168.6,
+      prob_no_missed_transfer: 0.0,
+    },
+  });
+  const bonPruned = pruneSlowerConnections([s3Ghost, s6Re4Tx3, s2Safe], {
+    bestTradeoffId: 'it_s2_safe',
+  });
+  assert.equal(bonPruned.hiddenBy.has('it_s6_re4_tx3'), true);
+  assert.equal(bonPruned.hiddenBy.has('it_s3_ghost'), true);
+  assert.equal(bonPruned.hiddenBy.has('it_s2_safe'), false);
+
+  // Genuine trade-off (18:17): faster 83.3% option survives beside safer 95.9%.
+  const fast1817 = makeItinerary({
+    id: 'it_fast_1817',
+    dep_min: 1097,
+    scheduled_arr_min: 1241,
+    effective_arr_min: 1241,
+    transfers: 2,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 1250.6,
+      cvar90_arr_min: 1283.5,
+      expected_duration_min: 153.6,
+      cvar90_duration_min: 186.5,
+      prob_no_missed_transfer: 0.833,
+    },
+  });
+  const safe1817 = makeItinerary({
+    id: 'it_safe_1817',
+    dep_min: 1097,
+    scheduled_arr_min: 1274,
+    effective_arr_min: 1274,
+    transfers: 2,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 1277.5,
+      cvar90_arr_min: 1294.0,
+      expected_duration_min: 180.5,
+      cvar90_duration_min: 197.0,
+      prob_no_missed_transfer: 0.959,
+    },
+  });
+  const tradePruned = pruneSlowerConnections([fast1817, safe1817]);
+  assert.equal(tradePruned.kept.length, 2);
+
+  // Unforecasted direct train (no delay/tail model) MUST NOT falsely prune a forecasted 1-tx sibling
+  // via `sameMinStochDom` (even though its fallback cvar90 equals eff_arr_min and okProb = 1.0).
+  const fc1tx = makeItinerary({
+    id: 'it_fc_1tx',
+    dep_min: 600,
+    scheduled_arr_min: 660,
+    effective_arr_min: 660,
+    transfers: 1,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      expected_arr_min: 663.0,
+      cvar90_arr_min: 670.0,
+      expected_duration_min: 63.0,
+      cvar90_duration_min: 70.0,
+      prob_no_missed_transfer: 0.95,
+    },
+  });
+  const unfcDirect = makeItinerary({
+    id: 'it_unfc_direct',
+    dep_min: 600,
+    scheduled_arr_min: 663,
+    effective_arr_min: 663,
+    transfers: 0,
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: false,
+      expected_arr_min: null,
+      cvar90_arr_min: null,
+      expected_duration_min: null,
+      cvar90_duration_min: null,
+      prob_no_missed_transfer: null,
+    },
+  });
+  const unfcPruned = pruneSlowerConnections([fc1tx, unfcDirect]);
+  assert.equal(unfcPruned.hiddenBy.has('it_fc_1tx'), false);
+  assert.equal(unfcPruned.hiddenBy.has('it_unfc_direct'), false);
 });
 
 test('resetSearchToNow clears date/time/window fields while preserving corridor and preferences', () => {
