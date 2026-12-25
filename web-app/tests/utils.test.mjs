@@ -1166,6 +1166,14 @@ test('truncationBannerText reconciles displayed count vs loaded count', () => {
     truncationBannerText(40, 40, 75),
     'Showing 40 of 75 connections — narrow the time window or click '
   );
+  assert.equal(
+    truncationBannerText(43, 106, 102),
+    'Showing 43 connections (106 loaded) — narrow the time window or click '
+  );
+  assert.equal(
+    truncationBannerText(106, 106, 102),
+    'Showing 106 connections — narrow the time window or click '
+  );
 });
 
 test('itinPlanDur preserves scheduled duration on live-delayed departure and uses live plan for delayed earlier catch', () => {

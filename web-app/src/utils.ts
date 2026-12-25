@@ -301,9 +301,14 @@ export function truncationBannerText(
 ): string {
   if (displayed < loaded) {
     const noun = displayed === 1 ? 'connection' : 'connections';
-    return `Showing ${displayed} ${noun} (${loaded} of ${totalCandidates} loaded) — narrow the time window or click `;
+    const loadedPart =
+      totalCandidates > loaded ? `${loaded} of ${totalCandidates} loaded` : `${loaded} loaded`;
+    return `Showing ${displayed} ${noun} (${loadedPart}) — narrow the time window or click `;
   }
-  return `Showing ${loaded} of ${totalCandidates} connections — narrow the time window or click `;
+  if (totalCandidates > loaded) {
+    return `Showing ${loaded} of ${totalCandidates} connections — narrow the time window or click `;
+  }
+  return `Showing ${loaded} connections — narrow the time window or click `;
 }
 
 const KNOWN_BRAND_PREFIX_RE = /^(ICE|IC|EC|ECE|TGV|THA|RJX|RJ|NJ|EN|WB|FLX|EST|MEX|IRE|RE|RB|RS|TER|SN|IR|CNL|S|D)(\s|\d|$)/i;

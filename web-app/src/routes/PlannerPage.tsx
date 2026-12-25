@@ -246,7 +246,8 @@ export function PlannerPage() {
   const shownBase = fastestOnly ? fastestInWin : allInWin;
 
   // Monotonic append: everything that was visible for this list stays visible when pages are merged
-  // in, the window moves, the Fastest ranking changes or a live refresh lands. The pinned set is reset
+  // in, the window moves, or a live refresh lands — except rows newly dominated under Fastest mode.
+  // The pinned set is reset
   // only when the loaded list itself is replaced by a different search (the context's `dataKey`, which
   // changes together with the data — not when the URL changes while the old list is still on screen)
   // or when Fastest is toggled.
@@ -258,7 +259,11 @@ export function PlannerPage() {
   // window start simply dropped out of it, exactly like the unpinned list.
   const followsClock = search.winStart == null;
   const pinnedExtra = allItins.filter(
-    (r) => pinnedIds.has(r.id) && !baseIds.has(r.id) && !(followsClock && r.dep_min < baseStart)
+    (r) =>
+      pinnedIds.has(r.id) &&
+      !baseIds.has(r.id) &&
+      !(fastestOnly && hiddenBy.has(r.id)) &&
+      !(followsClock && r.dep_min < baseStart)
   );
   const shown = pinnedExtra.length ? [...shownBase, ...pinnedExtra] : shownBase;
   const shownIdSet = new Set(shown.map((r) => r.id));
