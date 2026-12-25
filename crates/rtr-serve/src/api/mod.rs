@@ -3156,7 +3156,6 @@ fn build_transfer_fallbacks(
         ca.total_cmp(&cb)
     });
 
-    let prev_sched_arr_min = (prev.sched_arr.get() - day_anchor).div_euclid(60);
     let next_sched_dep_min = (next.sched_dep.get() - day_anchor).div_euclid(60);
     let next_eff_dep_min = (next_eff_dep_sec - day_anchor) as f64 / 60.0;
     let plan_arr_min = plan_arrival_min(it, day_anchor);
@@ -3221,7 +3220,7 @@ fn build_transfer_fallbacks(
             min_trigger_delay_min: cursor_min,
             max_trigger_delay_min,
             catch_prob,
-            expected_trigger_arr_min: (prev_sched_arr_min + cursor_min) as f64,
+            expected_trigger_arr_min: (prev_eff_arr_min + cursor_min) as f64,
             missed_route_short: missed_route_short.clone(),
             missed_dep_min: next_sched_dep_min,
             walk_min: min_transfer_min,
@@ -4874,9 +4873,11 @@ fn build_itinerary_views_with_hub_fallbacks(
                     let arr_eff = prev.rt_arr.map_or(prev.sched_arr.get(), RtEpoch::get);
                     let gap_sec =
                         next.sched_dep.get() as f64 + credited_dep_min * 60.0 - arr_eff as f64;
-                    let credited = (gap_sec / 60.0).round() as i64;
-                    (credited != effective_buffer_min.unwrap_or(scheduled_buffer_min))
-                        .then_some(credited)
+                    let eff_buf = effective_buffer_min.unwrap_or(scheduled_buffer_min);
+                    // Never let `credited_live_dep_delay_min` clamping an early outgoing train
+                    // from `-1m` to `0m` report a credited buffer larger than `effective_buffer_min`.
+                    let credited = ((gap_sec / 60.0).round() as i64).min(eff_buf);
+                    (credited != eff_buf).then_some(credited)
                 });
                 // Slack the model grants before a missed transfer: uses the credited (not the
                 // announced) departure delay so it agrees with `catch_prob`.
@@ -9644,6 +9645,10 @@ mod tests {
             .filter_map(|f| f.source_it_id.as_deref())
             .collect();
         assert_eq!(late_ids, vec!["real_late"]);
+        assert_eq!(
+            late_fbs.first().map(|f| f.expected_trigger_arr_min),
+            Some(649.0)
+        );
 
         // Origin-cancel backups: same pruning + high-cancel later option does not prune ICE 43.
         let mut oc_route = route.clone();
