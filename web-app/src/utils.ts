@@ -1396,14 +1396,18 @@ export function pruneSlowerConnections(
   const cvarArrOf = (x: ResilientItinerary) => x.metrics?.cvar90_arr_min ?? expArrOf(x);
   const expDurOf = (x: ResilientItinerary) => x.metrics?.expected_duration_min ?? itinEffDur(x);
 
+  const isUnviable = (x: ResilientItinerary) =>
+    x.transfers > 0 && x.metrics?.prob_no_missed_transfer != null && x.metrics.prob_no_missed_transfer < 0.05;
+
   // Reverse chronological order guarantees every pruned candidate has an already-kept witness departing at or after it
   const desc = [...activeItins].sort(
     (a, b) =>
       b.dep_min - a.dep_min ||
-      expArrOf(a) - expArrOf(b) ||
+      Number(isUnviable(a)) - Number(isUnviable(b)) ||
       a.scheduled_arr_min - b.scheduled_arr_min ||
-      cvarArrOf(a) - cvarArrOf(b) ||
       a.transfers - b.transfers ||
+      expArrOf(a) - expArrOf(b) ||
+      cvarArrOf(a) - cvarArrOf(b) ||
       String(a.id || '').localeCompare(String(b.id || ''))
   );
 
@@ -1455,11 +1459,12 @@ export function pruneSlowerConnections(
         arrExpDiff <= 2 &&
         arrCvarDiff <= 5 &&
         okGain < 0.1;
+      const expDomTol = isUnviable(a) ? 5 : 0;
       const sameMinStrictDom =
         depDiff === 0 &&
         !bIsLateCatchOverNormal &&
         arrSchedDiff <= 0 &&
-        arrExpDiff <= 0 &&
+        arrExpDiff <= expDomTol &&
         okGain <= 0 &&
         a.transfers >= b.transfers &&
         (pOkA < 0.05 || arrCvarDiff <= 15);

@@ -1452,6 +1452,112 @@ test('pruneSlowerConnections keeps normal train when same-minute sibling is a de
   };
   const resHedge = pruneSlowerConnections([tailHedge, fast1611]);
   assert.equal(resHedge.kept.length, 2);
+
+  // Regression: SCH-BON dep=705 — 0% 3-transfer detour (arr=886, fallback jitter exp=853.11)
+  // must be pruned behind 96.1% 2-transfer sibling (arr=850, exp=853.89) in BOTH orders.
+  const fast705 = {
+    ...fast1611,
+    id: 'it_52694219febe',
+    dep_min: 705,
+    scheduled_arr_min: 850,
+    scheduled_duration_min: 145,
+    effective_arr_min: 850,
+    effective_duration_min: 145,
+    transfers: 2,
+    metrics: {
+      ...fast1611.metrics,
+      expected_arr_min: 853.89,
+      expected_duration_min: 148.89,
+      cvar90_arr_min: 872.57,
+      cvar90_duration_min: 167.57,
+      prob_no_missed_transfer: 0.961,
+    },
+  };
+  const doomed705 = {
+    ...fast705,
+    id: 'it_7515139c88a3',
+    scheduled_arr_min: 886,
+    scheduled_duration_min: 181,
+    effective_arr_min: 886,
+    effective_duration_min: 181,
+    transfers: 3,
+    metrics: {
+      ...fast705.metrics,
+      expected_arr_min: 853.11,
+      expected_duration_min: 148.11,
+      cvar90_arr_min: 873.95,
+      cvar90_duration_min: 168.95,
+      prob_no_missed_transfer: 0,
+    },
+  };
+  for (const pair of [[doomed705, fast705], [fast705, doomed705]]) {
+    const r = pruneSlowerConnections(pair);
+    assert.deepEqual(r.kept.map((x) => x.id), ['it_52694219febe']);
+    assert.equal(r.hiddenBy.get('it_7515139c88a3')?.witness.id, 'it_52694219febe');
+  }
+
+  // Regression: SCH-BON 08:11 — 0% IC 2083->Horb->MEX14 (arr=646, tx=3) behind
+  // 0% MEX14 direct (arr=610, tx=2) must be pruned despite <=5m fallback jitter.
+  const fast491 = {
+    ...fast705,
+    id: 'it_646008acd490',
+    dep_min: 491,
+    scheduled_arr_min: 610,
+    scheduled_duration_min: 119,
+    effective_arr_min: 610,
+    effective_duration_min: 119,
+    metrics: {
+      ...fast705.metrics,
+      expected_arr_min: 656,
+      expected_duration_min: 165,
+      cvar90_arr_min: 670,
+      cvar90_duration_min: 179,
+      prob_no_missed_transfer: 0,
+    },
+  };
+  const ic2083 = {
+    ...fast491,
+    id: 'it_1d3f9486135f',
+    scheduled_arr_min: 646,
+    scheduled_duration_min: 155,
+    effective_arr_min: 646,
+    effective_duration_min: 155,
+    transfers: 3,
+    metrics: {
+      ...fast491.metrics,
+      expected_arr_min: 655,
+      expected_duration_min: 164,
+      cvar90_arr_min: 672,
+      cvar90_duration_min: 181,
+    },
+  };
+  for (const pair of [[ic2083, fast491], [fast491, ic2083]]) {
+    const r491 = pruneSlowerConnections(pair);
+    assert.deepEqual(r491.kept.map((x) => x.id), ['it_646008acd490']);
+  }
+
+  // Guard: 0% sibling genuinely >5m faster in expected arrival via fallback stays visible.
+  const genuinelyFaster = {
+    ...doomed705,
+    metrics: { ...doomed705.metrics, expected_arr_min: 845, expected_duration_min: 140 },
+  };
+  assert.equal(pruneSlowerConnections([genuinelyFaster, fast705]).kept.length, 2);
+
+  // Guard: unforecasted (null) multi-transfer sibling must NOT receive the 5m jitter tolerance.
+  const unfc705 = {
+    ...fast705,
+    id: 'it_unfc_705',
+    transfers: 3,
+    metrics: {
+      has_forecast: false,
+      expected_arr_min: null,
+      expected_duration_min: null,
+      cvar90_arr_min: null,
+      cvar90_duration_min: null,
+      prob_no_missed_transfer: null,
+    },
+  };
+  assert.equal(pruneSlowerConnections([unfc705, fast705]).kept.length, 2);
 });
 
 test('resetSearchToNow clears date/time/window fields while preserving corridor and preferences', () => {

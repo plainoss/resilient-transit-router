@@ -93,14 +93,18 @@ pub fn prune_slower_connections(
     let exp_dur_of =
         |x: &PruneCandidateInput| -> f64 { x.expected_duration_min.unwrap_or(x.eff_dur_min) };
 
+    let is_unviable = |x: &PruneCandidateInput| -> bool {
+        x.transfers > 0 && x.prob_no_missed_transfer.is_some_and(|p| p < 0.05)
+    };
     let mut desc = active;
     desc.sort_by(|a, b| {
         b.dep_min
             .cmp(&a.dep_min)
-            .then_with(|| exp_arr_of(a).total_cmp(&exp_arr_of(b)))
+            .then_with(|| is_unviable(a).cmp(&is_unviable(b)))
             .then_with(|| a.scheduled_arr_min.cmp(&b.scheduled_arr_min))
-            .then_with(|| cvar_arr_of(a).total_cmp(&cvar_arr_of(b)))
             .then_with(|| a.transfers.cmp(&b.transfers))
+            .then_with(|| exp_arr_of(a).total_cmp(&exp_arr_of(b)))
+            .then_with(|| cvar_arr_of(a).total_cmp(&cvar_arr_of(b)))
             .then_with(|| a.id.cmp(&b.id))
     });
 
@@ -161,10 +165,11 @@ pub fn prune_slower_connections(
             // their CVaR90 look >5m lower (e.g. a 0% 3-transfer detour whose
             // fallback lands on the faster sibling's own train). Keep genuine
             // viable tail hedges (`p_ok_a >= 0.05 && arr_cvar_diff > 15m`).
+            let exp_dom_tol = if is_unviable(a) { 5.0 } else { 0.0 };
             let same_min_strict_dom = dep_diff == 0.0
                 && !b_is_late_catch_over_normal
                 && arr_sched_diff <= 0.0
-                && arr_exp_diff <= 0.0
+                && arr_exp_diff <= exp_dom_tol
                 && ok_gain <= 0.0
                 && a.transfers >= b.transfers
                 && (p_ok_a < 0.05 || arr_cvar_diff <= 15.0);
@@ -387,7 +392,7 @@ fn fmt_later(slip: i64) -> String {
     } else if slip > 0 {
         format!("+{slip}m later")
     } else {
-        format!("{slip}m earlier")
+        format!("{}m earlier", slip.unsigned_abs())
     }
 }
 
@@ -844,6 +849,67 @@ mod tests {
         tail_hedge.cvar90_arr_min = Some(1130.0);
         let res_hedge = prune_slower_connections(&[tail_hedge, fast_1611], None, None);
         assert!(res_hedge.is_empty());
+
+        // Regression: SCH-BON dep=705 — 0% 3-transfer detour (S1->ICE 595->IC 87 0%->Horb->MEX14,
+        // arr=886) steals a slightly lower unconditional fallback mean (853.11 vs 853.89) from
+        // its own 2-transfer 96.1% sibling (S1->ICE 595->MEX14, arr=850). Must prune in BOTH orders.
+        let mut fast_705 = mk_prune_item("it_52694219febe", 705, 850, false, 0.961);
+        fast_705.transfers = 2;
+        fast_705.expected_arr_min = Some(853.89);
+        fast_705.cvar90_arr_min = Some(872.57);
+        let mut doomed_705 = mk_prune_item("it_7515139c88a3", 705, 886, false, 0.0);
+        doomed_705.transfers = 3;
+        doomed_705.expected_arr_min = Some(853.11);
+        doomed_705.cvar90_arr_min = Some(873.95);
+        let r1 = prune_slower_connections(&[doomed_705.clone(), fast_705.clone()], None, None);
+        let r2 = prune_slower_connections(&[fast_705.clone(), doomed_705.clone()], None, None);
+        assert_eq!(r1, r2, "order independence must hold");
+        assert_eq!(
+            r1.get("it_7515139c88a3").map(|w| w.witness_id.as_str()),
+            Some("it_52694219febe")
+        );
+
+        // Regression: SCH-BON 08:11 — 0% IC 2083->Horb->MEX14 (arr=646, tx=3) behind
+        // 0% MEX14 direct (arr=610, tx=2) must also be pruned despite <=5m fallback jitter.
+        let mut fast_491 = mk_prune_item("it_646008acd490", 491, 610, false, 0.0);
+        fast_491.transfers = 2;
+        fast_491.expected_arr_min = Some(656.0);
+        fast_491.cvar90_arr_min = Some(670.0);
+        let mut ic2083_491 = mk_prune_item("it_1d3f9486135f", 491, 646, false, 0.0);
+        ic2083_491.transfers = 3;
+        ic2083_491.expected_arr_min = Some(655.0);
+        ic2083_491.cvar90_arr_min = Some(672.0);
+        let r_491_a = prune_slower_connections(&[ic2083_491.clone(), fast_491.clone()], None, None);
+        let r_491_b = prune_slower_connections(&[fast_491, ic2083_491], None, None);
+        assert_eq!(r_491_a, r_491_b, "order independence must hold");
+        assert_eq!(
+            r_491_a.get("it_1d3f9486135f").map(|w| w.witness_id.as_str()),
+            Some("it_646008acd490")
+        );
+
+        // Guard: if a 0% sibling genuinely arrives >5m earlier in expectation via a faster fallback,
+        // keep it visible rather than hiding a real upside option.
+        doomed_705.expected_arr_min = Some(845.0);
+        let r_keep = prune_slower_connections(&[doomed_705, fast_705.clone()], None, None);
+        assert!(!r_keep.contains_key("it_7515139c88a3"));
+
+        // Guard: unforecasted (None) multi-transfer sibling must NOT receive the 5m jitter tolerance.
+        let mut unfc_705 = mk_prune_item("it_unfc_705", 705, 850, false, 0.0);
+        unfc_705.transfers = 3;
+        unfc_705.prob_no_missed_transfer = None;
+        unfc_705.expected_arr_min = None;
+        unfc_705.cvar90_arr_min = None;
+        let r_unfc = prune_slower_connections(&[unfc_705, fast_705], None, None);
+        assert!(!r_unfc.contains_key("it_unfc_705"));
+    }
+
+    #[test]
+    fn fmt_later_never_emits_double_negative_earlier() {
+        assert_eq!(fmt_later(-36), "36m earlier");
+        assert_eq!(fmt_later(-1), "1m earlier");
+        assert_eq!(fmt_later(0), "Same time");
+        assert_eq!(fmt_later(24), "+24m later");
+        assert_eq!(fmt_later(i64::MIN), format!("{}m earlier", (i64::MIN).unsigned_abs()));
     }
 
     #[test]
