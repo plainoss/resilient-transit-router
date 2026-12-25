@@ -493,6 +493,57 @@ test('computeWindowRanking never lets unviable multi-transfer options beat or do
     mixedSorted.map((x) => x.id),
     ['it_hro_88pct', 'it_viable_dom', 'it_hro_0pct']
   );
+
+  // Pass 101 SCH->BON regression: 16% trip (exp 172.2m, cvar 192.0m) must NOT arrival-dominate
+  // or beat reliable 98.4% (exp 174.2m, cvar 186.3m) or 88.8% (exp 164.6m, cvar 215.5m).
+  const low16 = makeItinerary({
+    id: 'it_low_16',
+    dep_min: 1031,
+    scheduled_arr_min: 1150,
+    transfers: 2,
+    metrics: {
+      has_forecast: true,
+      expected_duration_min: 172.2,
+      cvar90_duration_min: 192.0,
+      expected_arr_min: 1203.2,
+      cvar90_arr_min: 1223.0,
+      prob_no_missed_transfer: 0.161,
+    },
+  });
+  const safe98 = makeItinerary({
+    id: 'it_safe_98',
+    dep_min: 1038,
+    scheduled_arr_min: 1210,
+    transfers: 2,
+    metrics: {
+      has_forecast: true,
+      expected_duration_min: 174.2,
+      cvar90_duration_min: 186.3,
+      expected_arr_min: 1212.2,
+      cvar90_arr_min: 1224.3,
+      prob_no_missed_transfer: 0.984,
+    },
+  });
+  const fast89 = makeItinerary({
+    id: 'it_fast_89',
+    dep_min: 1055,
+    scheduled_arr_min: 1210,
+    transfers: 2,
+    metrics: {
+      has_forecast: true,
+      expected_duration_min: 164.6,
+      cvar90_duration_min: 215.5,
+      expected_arr_min: 1219.6,
+      cvar90_arr_min: 1270.5,
+      prob_no_missed_transfer: 0.888,
+    },
+  });
+  const sbPair = computeWindowRanking([low16, safe98], true);
+  assert.equal(sbPair.arrivalDominatedBy.has('it_safe_98'), false);
+  assert.equal(sbPair.bestInWinId, 'it_safe_98');
+  const sbAll = computeWindowRanking([low16, safe98, fast89], true);
+  assert.equal(sbAll.arrivalDominatedBy.get('it_fast_89')?.id, 'it_safe_98');
+  assert.equal(sbAll.bestInWinId, 'it_safe_98');
 });
 
 test('buildCascadeScenarios fixes catch copy and hides fake 0% fallback odds when beyond_horizon', () => {

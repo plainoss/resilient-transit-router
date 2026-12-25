@@ -1029,21 +1029,32 @@ export function computeWindowRanking(
   const expArrOf = (x: ResilientItinerary) => x.metrics?.expected_arr_min ?? itinEffArr(x);
   const cvarArrOf = (x: ResilientItinerary) => x.metrics?.cvar90_arr_min ?? expArrOf(x);
   const winMinExp = Math.min(...active.map((x) => expDurOf(x)));
+  const reliableOkOf = (x: ResilientItinerary): number | null => {
+    if (x.transfers === 0) return 1;
+    const p = x.metrics?.prob_no_missed_transfer;
+    return p != null && Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : null;
+  };
   const winScore = (r: ResilientItinerary) => {
     const exp = expDurOf(r);
     const cvar = cvarDurOf(r);
     const speedExcess = Math.max(0, exp - (winMinExp + 18));
-    return exp + 0.16 * (cvar - exp) + 0.8 * speedExcess;
+    const ok = reliableOkOf(r);
+    // Real-world friction of missing Plan A and scrambling onto a fallback (~4m at 0% on-plan).
+    const missPenalty = r.transfers > 0 && ok != null ? 4 * (1 - ok) : 0;
+    return exp + 0.16 * (cvar - exp) + 0.8 * speedExcess + missPenalty;
   };
   const arrivalDominatedBy = new Map<string, ResilientItinerary>();
   if (wActive) {
     for (const r of active) {
       const rIp = Boolean(isInProgressFn && isInProgressFn(r));
+      const rOk = reliableOkOf(r);
       let bestDom: ResilientItinerary | null = null;
       for (const a of active) {
         const aIp = Boolean(isInProgressFn && isInProgressFn(a));
         if (aIp && !rIp) continue;
         if (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(r)) continue;
+        const aOk = reliableOkOf(a);
+        if (aOk != null && rOk != null && aOk < 0.5 && rOk >= 0.5) continue;
         if (
           a.dep_min < r.dep_min &&
           expArrOf(a) <= expArrOf(r) &&
