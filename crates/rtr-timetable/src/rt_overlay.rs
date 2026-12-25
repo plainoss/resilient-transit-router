@@ -1754,7 +1754,10 @@ pub fn sanitize_trip_rt(tt: &Timetable, tidx: TripIdx, tr: &mut TripRt) -> u64 {
 
 /// Drops negative (`< 0s`) stop arrival delays that violate physical causality
 /// against the preceding observed stop's effective departure (e.g. `RE1 11sak`
-/// arriving Köln Hbf at `-9.28m`, 6 minutes before departing Köln Messe/Deutz).
+/// arriving Köln Hbf at `-9.28m`, 6 minutes before departing Köln Messe/Deutz),
+/// as well as bogus default `0s` final-terminus arr-only arrivals that lag
+/// behind the preceding observed departure by at least
+/// [`INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC`] (`8 min`, e.g. `RE90 4gj8`).
 /// Zero-allocation single pass; resets at `Cancelled`/`Skipped` boundaries.
 pub fn suppress_non_causal_early_arrivals(
     stop_events: &mut [StopEventRt],
@@ -1766,16 +1769,26 @@ pub fn suppress_non_causal_early_arrivals(
     }
     let mut prev_dep_pair: Option<(i64, i64)> = None; // (sched_dep, eff_dep)
     let mut repaired = 0u64;
-    for (ev, st) in stop_events.iter_mut().zip(sched_stops.iter()) {
+    for (i, (ev, st)) in stop_events.iter_mut().zip(sched_stops.iter()).enumerate() {
         if ev.is_unavailable() {
             prev_dep_pair = None;
             continue;
         }
-        if let (Some((prev_sched_dep, prev_eff_dep)), Some(ad)) = (prev_dep_pair, ev.arr_delay_sec)
-            && ad < 0
-            && prev_sched_dep <= st.arr.get()
-            && st.arr.get().saturating_add(i64::from(ad)) < prev_eff_dep
-        {
+        let non_causal_neg = matches!(ev.arr_delay_sec, Some(ad) if ad < 0)
+            && prev_dep_pair.is_some_and(|(prev_sched_dep, prev_eff_dep)| {
+                let ad = ev.arr_delay_sec.unwrap_or(0);
+                prev_sched_dep <= st.arr.get()
+                    && st.arr.get().saturating_add(i64::from(ad)) < prev_eff_dep
+            });
+        let non_causal_terminus_zero = i + 1 == n
+            && ev.arr_delay_sec == Some(0)
+            && ev.dep_delay_sec.is_none()
+            && prev_dep_pair.is_some_and(|(prev_sched_dep, prev_eff_dep)| {
+                prev_sched_dep <= st.arr.get()
+                    && prev_eff_dep.saturating_sub(st.arr.get())
+                        >= i64::from(INTERIOR_DIP_ZERO_HALF_MIN_REF_DELAY_SEC)
+            });
+        if non_causal_neg || non_causal_terminus_zero {
             let prev_state = ev.state;
             let tc = ev.track_changed;
             let unc = ev.uncertainty_sec;
@@ -4301,6 +4314,81 @@ mod tests {
             suppress_non_causal_early_arrivals(&mut evs_inv, &sched_inv),
             0
         );
+
+        // RE90 4gj8 repro: bogus default 0.0m terminal arr-only arrival >= 8m behind
+        // prev_eff_dep violates causality and must be cleared.
+        let sched_re90 = vec![mk_st(960, 961, 1), mk_st(970, 970, 2)];
+        let mut evs_re90 = vec![
+            StopEventRt::from_delays(Some(4500), Some(4500)),
+            StopEventRt::from_delays(Some(0), None),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_re90, &sched_re90),
+            1
+        );
+        assert_eq!(evs_re90[1].arr_delay_sec, None);
+        assert_eq!(evs_re90[1].state, RealtimeState::NoData);
+
+        // Zero-runtime hop (st.arr == prev_sched_dep) with small +30s upstream jitter preserves 0s arrival.
+        let sched_same_min = vec![mk_st(960, 961, 1), mk_st(961, 961, 2)];
+        let mut evs_jitter = vec![
+            StopEventRt::from_delays(Some(30), Some(30)),
+            StopEventRt::from_delays(Some(0), None),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_jitter, &sched_same_min),
+            0
+        );
+        assert_eq!(evs_jitter[1].arr_delay_sec, Some(0));
+
+        // Interior arr-only 0s stops do not cascade-wipe after an upstream spike; only terminus qualifies.
+        let sched_cascade = vec![mk_st(960, 961, 1), mk_st(970, 971, 2), mk_st(975, 975, 3)];
+        let mut evs_cascade = vec![
+            StopEventRt::from_delays(Some(4500), Some(4500)),
+            StopEventRt::from_delays(Some(0), None),
+            StopEventRt::from_delays(Some(0), None),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_cascade, &sched_cascade),
+            1
+        );
+        assert_eq!(evs_cascade[1].arr_delay_sec, Some(0));
+        assert_eq!(evs_cascade[2].arr_delay_sec, None);
+
+        // Mid-route arr=0/dep=0 is preserved (clearing only arr would leave rt_arr falling back to dep=0).
+        let mut evs_mid_zero = vec![
+            StopEventRt::from_delays(Some(4500), Some(4500)),
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt::from_delays(Some(0), None),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_mid_zero, &sched_cascade),
+            0
+        );
+        assert_eq!(evs_mid_zero[1].arr_delay_sec, Some(0));
+        assert_eq!(evs_mid_zero[2].arr_delay_sec, Some(0));
+
+        // Positive arrival delay below prev_eff_dep (could reflect an upstream spike) is preserved.
+        let mut evs_pos = vec![
+            StopEventRt::from_delays(Some(4500), Some(4500)),
+            StopEventRt::from_delays(Some(60), None),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_pos, &sched_re90),
+            0
+        );
+        assert_eq!(evs_pos[1].arr_delay_sec, Some(60));
+
+        // Legitimate 0m arrival when previous stop also departed on time is preserved.
+        let mut evs_zero_ok = vec![
+            StopEventRt::from_delays(Some(0), Some(0)),
+            StopEventRt::from_delays(Some(0), None),
+        ];
+        assert_eq!(
+            suppress_non_causal_early_arrivals(&mut evs_zero_ok, &sched_re90),
+            0
+        );
+        assert_eq!(evs_zero_ok[1].arr_delay_sec, Some(0));
 
         // sanitize_trip_rt clears stale trip_delay_sec when repairing a stop.
         use crate::{LocationKind, RawLine, RawStop, RawTrip, TimetableBuilder, TransferPolicy};

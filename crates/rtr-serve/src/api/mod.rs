@@ -4408,7 +4408,9 @@ struct ApiWinners {
 /// `is_pareto_optimal` (excluding canceled itineraries whenever any viable exists).
 /// When `has_deadline` is true, all five winners apply the same deadline tier
 /// (`p_dl >= 0.5` -> `0`, `p_dl > 0.0` -> `1`, else `2`) before ranking;
-/// `best_reliable_id` ranks by `prob_on_time_15m` (`>= 0.99` top tier, fastest first).
+/// `best_reliable_id` ranks by `prob_on_time_15m` (`>= 0.99` top tier, fastest first),
+/// and `best_tradeoff_id` demotes unviable transfer itineraries
+/// (`transfers > 0 && prob_no_missed_transfer < 0.05`) behind viable ones.
 fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> ApiWinners {
     let dl_tier_of = |it: &ItineraryApiView| -> u8 {
         if !has_deadline {
