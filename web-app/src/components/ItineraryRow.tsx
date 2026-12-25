@@ -31,6 +31,7 @@ export interface ItineraryRowProps {
   r: ResilientItinerary;
   loading: boolean;
   isPast: boolean;
+  isInProgress?: boolean;
   afterDeadline: boolean;
   showDeadlineDivider: boolean;
   dlCutoffMin: number | null;
@@ -54,6 +55,7 @@ export const ItineraryRow = memo(function ItineraryRow({
   r,
   loading,
   isPast,
+  isInProgress = false,
   afterDeadline,
   showDeadlineDivider,
   dlCutoffMin,
@@ -80,6 +82,8 @@ export const ItineraryRow = memo(function ItineraryRow({
     <span className="badge badge-neutral">Already ran</span>
   ) : afterDeadline && dlCutoffMin != null ? (
     <span className="badge badge-mid">After {fmtTime(dlCutoffMin)} deadline</span>
+  ) : isInProgress ? (
+    <span className="badge badge-neutral">In progress</span>
   ) : isGlobalBest ? (
     <span className="badge badge-brand">
       <IconSparkle size={12} />

@@ -32,6 +32,7 @@ import {
   formatTrainLabel,
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
+  isItineraryInProgress,
   isItineraryPast,
   isStayOnBoardFallback,
   itinPlanDur,
@@ -375,6 +376,32 @@ test('isItineraryPast & computeWindowRanking never crown finished trips as Windo
   assert.equal(isItineraryPast(futureIt, '2026-12-23', '2026-12-23', 1000), false);
   const rank = computeWindowRanking([pastIt, futureIt], true, (x) => isItineraryPast(x, '2026-12-23', '2026-12-23', 1000));
   assert.equal(rank.bestInWinId, 'it_future');
+
+  // Already-departed in-progress train (06:18-11:58 at 10:31) must not beat or dominate upcoming train.
+  const runningIt = makeItinerary({ id: 'it_running', dep_min: 378, scheduled_arr_min: 718 });
+  const leavingNow = makeItinerary({ id: 'it_now', dep_min: 630, scheduled_arr_min: 970 });
+  const upcomingIt = makeItinerary({ id: 'it_upcoming', dep_min: 650, scheduled_arr_min: 990 });
+  assert.equal(isItineraryInProgress(pastIt, '2026-12-25', '2026-12-25', 631), false);
+  assert.equal(isItineraryInProgress(runningIt, '2026-12-25', '2026-12-25', 631), true);
+  assert.equal(isItineraryInProgress(leavingNow, '2026-12-25', '2026-12-25', 631), false);
+  assert.equal(isItineraryInProgress(runningIt, '2026-12-26', '2026-12-25', 631), false);
+  const ipFn = (x) => isItineraryInProgress(x, '2026-12-25', '2026-12-25', 631);
+  const pFn = (x) => isItineraryPast(x, '2026-12-25', '2026-12-25', 631);
+  const ipRank = computeWindowRanking([runningIt, upcomingIt], true, pFn, ipFn);
+  assert.equal(ipRank.arrivalDominatedBy.has('it_upcoming'), false);
+  assert.equal(ipRank.bestInWinId, 'it_upcoming');
+  const sortedIp = [runningIt, upcomingIt].sort((a, b) =>
+    compareItinerariesByBest(a, b, {
+      isPast: pFn,
+      isInProgress: ipFn,
+      arrivalDominatedBy: ipRank.arrivalDominatedBy,
+      winScore: ipRank.winScore,
+    })
+  );
+  assert.deepEqual(
+    sortedIp.map((x) => x.id),
+    ['it_upcoming', 'it_running']
+  );
 });
 
 test('computeWindowRanking never lets unviable multi-transfer options beat or dominate viable ones', () => {

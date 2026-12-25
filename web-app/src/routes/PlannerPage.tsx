@@ -33,6 +33,7 @@ import {
   fmtShortTime,
   fmtTime,
   isItineraryCanceled,
+  isItineraryInProgress,
   isItineraryPast,
   itinEffArr,
   itinEffDep,
@@ -265,9 +266,11 @@ export function PlannerPage() {
 
   const sortMode: SortMode = search.sort || 'time';
   const isPastRow = (it: (typeof shown)[number]) => isItineraryPast(it, activeDataDate, todayISO, nowMin);
+  const isInProgressRow = (it: (typeof shown)[number]) =>
+    isItineraryInProgress(it, activeDataDate, todayISO, nowMin);
   const wActive = shown.length > 0;
   const { winScore, arrivalDominatedBy, bestInWinId } = shown.length
-    ? computeWindowRanking(shown, true, isPastRow)
+    ? computeWindowRanking(shown, true, isPastRow, isInProgressRow)
     : { winScore: () => 0, arrivalDominatedBy: new Map(), bestInWinId: null };
 
   const dlCutoffMin = dlState.cutoffMin;
@@ -287,6 +290,7 @@ export function PlannerPage() {
     }
     return compareItinerariesByBest(a, b, {
       isPast: isPastRow,
+      isInProgress: isInProgressRow,
       isLate: dlCutoffMin != null ? isPastDeadline : undefined,
       arrivalDominatedBy,
       winScore,
@@ -935,13 +939,14 @@ export function PlannerPage() {
           {ordered.map((r, rowIdx) => {
             const isCanceled = isItineraryCanceled(r);
             const isPast = isPastRow(r);
+            const isInProgress = isInProgressRow(r);
             const afterDeadline = isPastDeadline(r);
             const showDeadlineDivider =
               dlCutoffMin != null &&
               afterDeadline &&
               (rowIdx === 0 || !isPastDeadline(ordered[rowIdx - 1]));
-            const isGlobalBest = !isCanceled && !isPast && !afterDeadline && r.id === routeData?.best_tradeoff_id;
-            const isWinBest = !isCanceled && !isPast && !afterDeadline && !isGlobalBest && wActive && r.id === bestInWinId;
+            const isGlobalBest = !isCanceled && !isPast && !isInProgress && !afterDeadline && r.id === routeData?.best_tradeoff_id;
+            const isWinBest = !isCanceled && !isPast && !isInProgress && !afterDeadline && !isGlobalBest && wActive && r.id === bestInWinId;
             const prunedInfo = hiddenBy.get(r.id);
             const prunedWitnessLabel = prunedInfo
               ? `Hidden by default: ${fmtTime(prunedInfo.witness.dep_min)} → ${fmtTime(
@@ -956,6 +961,7 @@ export function PlannerPage() {
                 r={r}
                 loading={loading}
                 isPast={isPast}
+                isInProgress={isInProgress}
                 afterDeadline={afterDeadline}
                 showDeadlineDivider={showDeadlineDivider}
                 dlCutoffMin={dlCutoffMin}

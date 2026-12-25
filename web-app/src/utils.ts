@@ -204,6 +204,22 @@ export function isItineraryPast(
   return false;
 }
 
+/** True when a connection has already departed (>1 min ago) but has not finished arriving yet. */
+export function isItineraryInProgress(
+  it: Pick<
+    ResilientItinerary,
+    'forecast_status' | 'dep_min' | 'effective_dep_min' | 'scheduled_arr_min' | 'effective_arr_min'
+  >,
+  dataDate: string,
+  todayISO: string,
+  nowMin: number
+): boolean {
+  if (isItineraryPast(it, dataDate, todayISO, nowMin)) return false;
+  if (dataDate !== todayISO) return false;
+  const dep = it.effective_dep_min ?? it.dep_min;
+  return Number.isFinite(dep) && dep < nowMin - 1;
+}
+
 export function pct(x: number | null | undefined): string {
   if (x == null || !Number.isFinite(x)) return '—';
   return `${(x * 100).toFixed(0)}%`;
@@ -413,6 +429,7 @@ export function compareItinerariesByBest<
   b: T,
   opts: {
     isPast: (it: T) => boolean;
+    isInProgress?: (it: T) => boolean;
     isLate?: (it: T) => boolean;
     arrivalDominatedBy: { has(id: string): boolean };
     winScore: (it: T) => number;
@@ -430,6 +447,11 @@ export function compareItinerariesByBest<
   const aPast = opts.isPast(a) ? 1 : 0;
   const bPast = opts.isPast(b) ? 1 : 0;
   if (aPast !== bPast) return aPast - bPast;
+  if (opts.isInProgress) {
+    const aIp = opts.isInProgress(a) ? 1 : 0;
+    const bIp = opts.isInProgress(b) ? 1 : 0;
+    if (aIp !== bIp) return aIp - bIp;
+  }
   const unviableDiff =
     (isUnviableMultiTransfer(a) ? 1 : 0) - (isUnviableMultiTransfer(b) ? 1 : 0);
   if (unviableDiff !== 0) return unviableDiff;
@@ -982,7 +1004,8 @@ function isUnviableMultiTransfer(x: {
 export function computeWindowRanking(
   shown: ResilientItinerary[],
   wActive: boolean,
-  isPastFn?: (it: ResilientItinerary) => boolean
+  isPastFn?: (it: ResilientItinerary) => boolean,
+  isInProgressFn?: (it: ResilientItinerary) => boolean
 ) {
   const active = shown.filter((x) => !isItineraryCanceled(x) && !(isPastFn && isPastFn(x)));
   if (!active.length) {
@@ -1006,8 +1029,11 @@ export function computeWindowRanking(
   const arrivalDominatedBy = new Map<string, ResilientItinerary>();
   if (wActive) {
     for (const r of active) {
+      const rIp = Boolean(isInProgressFn && isInProgressFn(r));
       let bestDom: ResilientItinerary | null = null;
       for (const a of active) {
+        const aIp = Boolean(isInProgressFn && isInProgressFn(a));
+        if (aIp && !rIp) continue;
         if (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(r)) continue;
         if (
           a.dep_min < r.dep_min &&
@@ -1026,6 +1052,8 @@ export function computeWindowRanking(
   const bestInWinId =
     [...pool].sort(
       (a, b) =>
+        Number(Boolean(isInProgressFn && isInProgressFn(a))) -
+          Number(Boolean(isInProgressFn && isInProgressFn(b))) ||
         Number(isUnviableMultiTransfer(a)) - Number(isUnviableMultiTransfer(b)) ||
         winScore(a) - winScore(b) ||
         a.dep_min - b.dep_min
