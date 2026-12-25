@@ -404,7 +404,9 @@ export function compareItinerariesByTime(
 
 export function compareItinerariesByBest<
   T extends Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'> & {
+    transfers?: number;
     legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
+    metrics?: { prob_no_missed_transfer?: number | null } | null;
   }
 >(
   a: T,
@@ -428,6 +430,9 @@ export function compareItinerariesByBest<
   const aPast = opts.isPast(a) ? 1 : 0;
   const bPast = opts.isPast(b) ? 1 : 0;
   if (aPast !== bPast) return aPast - bPast;
+  const unviableDiff =
+    (isUnviableMultiTransfer(a) ? 1 : 0) - (isUnviableMultiTransfer(b) ? 1 : 0);
+  if (unviableDiff !== 0) return unviableDiff;
   const domDiff = (opts.arrivalDominatedBy.has(a.id) ? 1 : 0) - (opts.arrivalDominatedBy.has(b.id) ? 1 : 0);
   if (domDiff !== 0) return domDiff;
   const scoreDiff = opts.winScore(a) - opts.winScore(b);
@@ -967,8 +972,11 @@ export function okToneClass(color: string): 'tone-bad' | 'tone-mid' | 'tone-good
     : 'tone-good';
 }
 
-function isUnviableMultiTransfer(x: ResilientItinerary): boolean {
-  return x.transfers > 0 && x.metrics?.prob_no_missed_transfer != null && x.metrics.prob_no_missed_transfer < 0.05;
+function isUnviableMultiTransfer(x: {
+  transfers?: number;
+  metrics?: { prob_no_missed_transfer?: number | null } | null;
+}): boolean {
+  return (x.transfers ?? 0) > 0 && x.metrics?.prob_no_missed_transfer != null && x.metrics.prob_no_missed_transfer < 0.05;
 }
 
 export function computeWindowRanking(

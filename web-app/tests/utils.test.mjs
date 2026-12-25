@@ -430,6 +430,34 @@ test('computeWindowRanking never lets unviable multi-transfer options beat or do
 
   const nanProb = makeItinerary({ ...doomed, id: 'it_nan', metrics: { ...doomed.metrics, prob_no_missed_transfer: Number.NaN } });
   assert.equal(computeWindowRanking([nanProb, viable], true).bestInWinId, 'it_nan');
+
+  // Sort: Best places viable Window best ahead of unviable multi-transfer rows with slightly lower winScore.
+  const sorted = [doomed, viable].sort((a, b) =>
+    compareItinerariesByBest(a, b, {
+      isPast: () => false,
+      arrivalDominatedBy: computeWindowRanking([doomed, viable], true).arrivalDominatedBy,
+      winScore: computeWindowRanking([doomed, viable], true).winScore,
+    })
+  );
+  assert.deepEqual(
+    sorted.map((x) => x.id),
+    ['it_hro_88pct', 'it_hro_0pct']
+  );
+
+  // Even a dominated viable row stays ahead of an unviable multi-transfer row in Sort: Best.
+  const domViable = makeItinerary({ ...viable, id: 'it_viable_dom', dep_min: 550 });
+  const mixedRank = computeWindowRanking([doomed, viable, domViable], true);
+  const mixedSorted = [doomed, domViable, viable].sort((a, b) =>
+    compareItinerariesByBest(a, b, {
+      isPast: () => false,
+      arrivalDominatedBy: mixedRank.arrivalDominatedBy,
+      winScore: mixedRank.winScore,
+    })
+  );
+  assert.deepEqual(
+    mixedSorted.map((x) => x.id),
+    ['it_hro_88pct', 'it_viable_dom', 'it_hro_0pct']
+  );
 });
 
 test('buildCascadeScenarios fixes catch copy and hides fake 0% fallback odds when beyond_horizon', () => {
