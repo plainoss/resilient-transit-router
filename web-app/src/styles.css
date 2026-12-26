@@ -4599,8 +4599,6 @@ td {
     font-size: 12px;
   }
 
-  .itin-walk-bar.itin-walk-ledger,
-  .itin-transfer-row,
   .itin-ledger-head,
   .itin-ledger-ev,
   .itin-ledger-mid,
@@ -4608,6 +4606,34 @@ td {
   .itin-istop-row {
     grid-template-columns: 78px 70px 10px minmax(0, 1fr);
     gap: 0 6px;
+  }
+
+  .itin-transfer-row {
+    grid-template-columns: 42px 10px minmax(0, 1fr);
+    gap: 0 8px;
+  }
+
+  .itin-transfer-row .ledger-span2-muted {
+    grid-column: 1;
+  }
+
+  .itin-walk-bar.itin-walk-ledger {
+    display: block;
+    padding: 0 11px 8px;
+  }
+
+  .itin-walk-bar.itin-walk-ledger .ledger-span2-muted,
+  .itin-walk-bar.itin-walk-ledger .itin-spine-col {
+    display: none;
+  }
+
+  .itin-catch-group {
+    margin-left: 0;
+    justify-content: flex-start;
+  }
+
+  .itin-guided-catch-hint {
+    max-width: 100%;
   }
 
   .itin-ledger-sub {
