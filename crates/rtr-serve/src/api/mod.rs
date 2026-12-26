@@ -3106,20 +3106,25 @@ fn build_transfer_fallbacks(
     let prev_eff_arr_min =
         (prev.rt_arr.map_or(prev.sched_arr.get(), RtEpoch::get) - day_anchor).div_euclid(60);
     let first_miss_cursor = (max_catch_delay_min + 1).max(0);
-    // Drop delayed fallback legs whose credited departure (same haircut as primary
-    // Monte Carlo in `meat.rs`) is already unreachable once the primary transfer is
-    // missed, in the same `prev_eff_arr_min` frame as `max_catch_delay_min`.
+    // Drop fallback legs whose credited departure (same haircut as primary
+    // Monte Carlo in `meat.rs`) is already unreachable once the primary leg
+    // arrives live: delayed legs must satisfy `reach >= first_miss_cursor`,
+    // while on-time/early legs must still be reachable at
+    // `prev_eff_arr_min + min_transfer_min` (`reach >= 0`) so already-missed
+    // live transfers (e.g. ICE 9591 +31m at Südkreuz) never dump 100% miss
+    // mass onto earlier-departing RE/FEX trains.
     raw_cands.retain(|c| {
         let Some(al) = c.alt.legs.get(c.li) else {
             return false;
         };
-        if al.dep_delay_sec.is_none_or(|s| s <= 0) {
-            return true;
-        }
         let reach = (credited_dep_min_for_leg(al, day_anchor).floor() as i64)
             - min_transfer_min
             - prev_eff_arr_min;
-        reach >= first_miss_cursor
+        if al.dep_delay_sec.is_some_and(|s| s > 0) {
+            reach >= first_miss_cursor
+        } else {
+            reach >= 0
+        }
     });
     let mut deduped = dedup_fallback_cands(raw_cands);
     let origin_cluster = it
@@ -9679,6 +9684,62 @@ mod tests {
             late_fbs.first().map(|f| f.expected_trigger_arr_min),
             Some(649.0)
         );
+
+        // Already-missed live transfer (e.g. ICE 9591 +31m arriving 1158 vs S41 1130, walk 5m):
+        // on-time trains departing before `prev_eff_arr_min + min_transfer_min` (1163) must be
+        // dropped so miss mass never lands on time-traveling fallbacks (RE20 1132 / FEX 1140 / RE8 1146).
+        let mut tt_prev = dc_prev.clone();
+        tt_prev.sched_arr = SchedEpoch::from_utc(anchor + 1127 * 60);
+        tt_prev.rt_arr = Some(RtEpoch::from_utc(anchor + 1158 * 60));
+        let mut tt_next = dc_next.clone();
+        tt_next.sched_dep = SchedEpoch::from_utc(anchor + 1130 * 60);
+        tt_next.rt_dep = None;
+        let mut tt_plan = dc_plan.clone();
+        tt_plan.legs = vec![tt_prev.clone(), tt_next.clone()];
+        let re20_past = mk_alt("re20_past", 320, "RE20", 1132, 1139, 0.0, None);
+        let fex_past = mk_alt("fex_past", 321, "FEX", 1140, 1148, 0.0, None);
+        let re8_past = mk_alt("re8_past", 322, "RE8", 1146, 1153, 0.0, None);
+        let re3_reach = mk_alt("re3_reach", 323, "RE3", 1164, 1171, 0.0, None);
+        let mut tt_route = dc_route.clone();
+        tt_route.itineraries = vec![tt_plan.clone(), re20_past, fex_past, re8_past, re3_reach];
+        let mut tt_cidx = dc_cidx.clone();
+        tt_cidx.clear();
+        for (ai, alt) in tt_route.itineraries.iter().enumerate() {
+            for (li, lg) in alt.legs.iter().enumerate() {
+                if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
+                    let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
+                    tt_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
+                }
+            }
+        }
+        for list in tt_cidx.values_mut() {
+            list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
+        }
+        let tt_fbs = build_transfer_fallbacks(
+            &tt,
+            None,
+            &tt_route,
+            &tt_cidx,
+            None,
+            &tt_plan,
+            &tt_prev,
+            &tt_next,
+            &pmf,
+            true,
+            5,
+            0,
+            anchor,
+            Some(0.0),
+            1.0,
+        );
+        let tt_ids: Vec<&str> = tt_fbs
+            .iter()
+            .filter_map(|f| f.source_it_id.as_deref())
+            .collect();
+        assert_eq!(tt_ids, vec!["re3_reach"]);
 
         // Origin-cancel backups: same pruning + high-cancel later option does not prune ICE 43.
         let mut oc_route = route.clone();
