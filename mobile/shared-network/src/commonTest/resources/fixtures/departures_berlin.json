@@ -1,0 +1,31 @@
+{
+  "station_id": "e1:4030",
+  "station_name": "Berlin Hbf",
+  "lat": 52.525589,
+  "lon": 13.369548,
+  "from_ts": 1798191000,
+  "window_min": 90,
+  "generations": { "timetable": 1, "overlay": 26, "forecast": 5 },
+  "departures": [
+    {
+      "trip_id": "10sf2",
+      "route_short": "ICE 1007",
+      "train_cat": "ICE",
+      "terminus_name": "München Hbf",
+      "stop_id": "5600",
+      "stop_name": "Berlin Hbf",
+      "stop_seq": 1,
+      "dep_sched": 1798191360,
+      "dep_rt": null,
+      "dep_delay_min": null,
+      "track": "4",
+      "track_changed": false,
+      "live_canceled": false,
+      "next_stop_id": "3o5r",
+      "next_stop_name": "Berlin Südkreuz",
+      "next_stop_lat": 52.4750,
+      "next_stop_lon": 13.3653,
+      "next_arr_sched": 1798191600
+    }
+  ]
+}

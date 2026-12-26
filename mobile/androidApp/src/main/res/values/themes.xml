@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Rtr" parent="@android:style/Theme.Material.Light.NoActionBar" />
+
+    <style name="Theme.Rtr.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/rtr_brand_cobalt</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.Rtr</item>
+    </style>
+</resources>

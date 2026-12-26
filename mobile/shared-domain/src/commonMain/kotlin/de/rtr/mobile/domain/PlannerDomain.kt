@@ -1,0 +1,1712 @@
+package de.rtr.mobile.domain
+
+import de.rtr.mobile.domain.BerlinClock.FIRST_PAGE_END_MIN
+import de.rtr.mobile.domain.BerlinClock.SERVICE_DAY_END_MIN
+import de.rtr.mobile.domain.ForecastDomain.fbLaterMin
+import de.rtr.mobile.domain.ForecastDomain.fmtLater
+import de.rtr.mobile.domain.StationUtils.shortHubName
+import de.rtr.mobile.domain.TransitProductHelper.formatTrainLabel
+import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+enum class RiskLevel {
+    GOOD,
+    MID,
+    BAD,
+    NONE,
+}
+
+data class TransferRiskAssessment(
+    val level: RiskLevel,
+    val reason: String,
+)
+
+enum class DelayTone {
+    GOOD,
+    MID,
+    BAD,
+}
+
+enum class LiveBadgeKind {
+    SIM,
+    STALE,
+    LIVE,
+    FORECAST_ONLY,
+    SCHEDULED,
+    OFFLINE,
+}
+
+data class LiveBadgeState(
+    val kind: LiveBadgeKind,
+    val fullLabel: String,
+    val shortLabel: String,
+    val popoverSummary: String,
+    val isStale: Boolean,
+)
+
+enum class DeadlineBannerKind {
+    NONE,
+    OK,
+    NO_FORECAST,
+    IMPOSSIBLE,
+}
+
+data class DeadlineBannerState(
+    val kind: DeadlineBannerKind,
+    val cutoffMin: Int?,
+)
+
+enum class DetailVerdictKind {
+    BEST,
+    GOOD,
+    WARN,
+}
+
+data class DetailVerdict(
+    val kind: DetailVerdictKind,
+    val text: String,
+)
+
+data class TopFallback(
+    val option: FallbackOption,
+    val splitArr: Double,
+    val incTripId: String?,
+)
+
+data class LedgerColumnLabels(
+    val leftCol: String,
+    val keyHint: String,
+)
+
+data class TrackChangedFlags(
+    val dep: Boolean,
+    val arr: Boolean,
+)
+
+data class CanceledTimeFlags(
+    val strikeDep: Boolean,
+    val strikeArr: Boolean,
+)
+
+data class CanceledReasonCopy(
+    val label: String,
+    val title: String,
+)
+
+data class WindowRankingResult(
+    val winScore: (ResilientItinerary) -> Double,
+    val arrivalDominatedBy: Map<String, ResilientItinerary>,
+    val bestInWinId: String?,
+)
+
+enum class PruneReason {
+    OVERTAKEN,
+    SLOWER,
+}
+
+data class PruneWitness(
+    val witness: ResilientItinerary,
+    val reason: PruneReason,
+)
+
+data class PruneResult(
+    val kept: List<ResilientItinerary>,
+    val hiddenBy: Map<String, PruneWitness>,
+)
+
+data class CascadeSeg(
+    val a: Double,
+    val b: Double,
+    val l: Int,
+    val t: String,
+    val dim: Boolean = false,
+    val overrun: Int = 0,
+)
+
+data class CascadeWait(
+    val a: Double,
+    val b: Double,
+    val txt: String,
+    val err: Boolean = false,
+    val dim: Boolean = false,
+)
+
+data class CascadeDelayExt(
+    val a: Double,
+    val b: Double,
+    val minDelay: Int,
+    val missedCuts: List<Double>,
+)
+
+data class CascadeScenario(
+    val id: String,
+    val title: String,
+    val sub: String,
+    val probVal: Double,
+    val prob: String,
+    val arrMin: Int,
+    val expArrMin: Int? = null,
+    val totalDurMin: Int,
+    val delta: String,
+    val isRare: Boolean,
+    val impact: String,
+    val branchMin: Double? = null,
+    val keepPrefix: Int? = null,
+    val segs: List<CascadeSeg>,
+    val waits: List<CascadeWait>,
+    val delayExt: CascadeDelayExt? = null,
+)
+
+data class EffectiveStyleParams(
+    val style: StylePreset,
+    val theta: Double,
+    val miss: Int,
+)
+
+data class RouteQueryParams(
+    val from: String,
+    val to: String,
+    val date: String,
+    val mode: TicketMode,
+    val risk: String,
+    val theta: Double,
+    val missPenalty: Int,
+    val walkPace: WalkPace,
+    val minDep: String,
+    val maxDep: String,
+    val maxTransfers: Int? = null,
+    val hubWalks: String? = null,
+    val sim: String? = null,
+    val deadline: String? = null,
+)
+
+object PlannerDomain {
+    const val DEFAULT_WIN_SPAN = 180
+    const val REVEAL_ROWS = 8
+    const val API_ITINERARY_CAP = 40
+
+    fun formatGroupedInt(n: Int): String {
+        val sign = if (n < 0) "-" else ""
+        val digits = kotlin.math.abs(n).toString()
+        if (digits.length <= 3) return "$sign$digits"
+        val sb = StringBuilder(digits.length + digits.length / 3 + 1)
+        sb.append(sign)
+        for (i in digits.indices) {
+            if (i > 0 && (digits.length - i) % 3 == 0) {
+                sb.append(',')
+            }
+            sb.append(digits[i])
+        }
+        return sb.toString()
+    }
+
+    fun pct(x: Double?): String {
+        if (x == null || !x.isFinite()) return "—"
+        return "${(x * 100.0).roundToInt()}%"
+    }
+
+    fun pct1(x: Double?): String {
+        if (x == null || !x.isFinite()) return "—"
+        val tenths = (x * 1000.0).roundToInt()
+        return "${tenths / 10}.${abs(tenths % 10)}%"
+    }
+
+    fun targetProb(it: ResilientItinerary, data: RouteApiResponse?): Double {
+        if (data?.deadlineMin != null && it.metrics.probArriveByDeadline != null) {
+            return it.metrics.probArriveByDeadline
+        }
+        return it.metrics.probWithinFastest20m ?: 0.0
+    }
+
+    fun targetTone(p: Double): SemanticTone {
+        val r = (p * 100.0).roundToInt()
+        return when {
+            r >= 75 -> SemanticTone.GOOD
+            r >= 50 -> SemanticTone.MID
+            else -> SemanticTone.BAD
+        }
+    }
+
+    fun isTopTier(it: ResilientItinerary): Boolean =
+        it.metrics.isParetoOptimal && !it.metrics.isFsdDominated
+
+    fun isItineraryPast(
+        it: ResilientItinerary,
+        dataDate: String,
+        todayISO: String,
+        nowMin: Int,
+    ): Boolean {
+        if (it.forecastStatus == ForecastStatus.COMPLETED) return true
+        if (dataDate < todayISO) return true
+        if (dataDate == todayISO) {
+            val arr = it.effectiveArrMin ?: it.scheduledArrMin.toDouble()
+            if (arr.isFinite() && arr < nowMin) return true
+        }
+        return false
+    }
+
+    fun isItineraryInProgress(
+        it: ResilientItinerary,
+        dataDate: String,
+        todayISO: String,
+        nowMin: Int,
+    ): Boolean {
+        if (isItineraryPast(it, dataDate, todayISO, nowMin)) return false
+        if (dataDate != todayISO) return false
+        val dep = it.effectiveDepMin ?: it.depMin.toDouble()
+        return dep.isFinite() && dep < nowMin - 1
+    }
+
+    fun legEffDep(lg: LegInfo): Double {
+        val shift = lg.liveDepDelayMin ?: lg.liveDelayMin ?: 0.0
+        return if (shift > 0.0) lg.depMin + shift else lg.depMin.toDouble()
+    }
+
+    fun legEffArr(lg: LegInfo): Double {
+        val shift = lg.liveDelayMin
+            ?: if (lg.isDelayedEarlierCatch == true) (lg.liveDepDelayMin ?: 0.0) else 0.0
+        return if (shift > 0.0) lg.arrMin + shift else lg.arrMin.toDouble()
+    }
+
+    fun itinEffDep(it: ResilientItinerary): Double =
+        it.effectiveDepMin ?: it.depMin.toDouble()
+
+    fun itinEffArr(it: ResilientItinerary): Double =
+        it.effectiveArrMin ?: it.scheduledArrMin.toDouble()
+
+    fun itinEffDur(it: ResilientItinerary): Double =
+        it.effectiveDurationMin ?: it.scheduledDurationMin
+
+    fun itinPlanDur(it: ResilientItinerary): Double {
+        if (it.hasDelayedEarlierCatch == true) {
+            return it.effectiveDurationMin ?: it.scheduledDurationMin
+        }
+        if (it.scheduledDurationMin.isFinite() && it.scheduledDurationMin > 0.0) {
+            return it.scheduledDurationMin
+        }
+        val schedDep = it.scheduledDepMin ?: it.depMin
+        if (it.scheduledArrMin > schedDep) {
+            return (it.scheduledArrMin - schedDep).toDouble()
+        }
+        return it.effectiveDurationMin ?: it.scheduledDurationMin
+    }
+
+    fun truncationBannerText(displayed: Int, loaded: Int, totalCandidates: Int): String {
+        if (displayed < loaded) {
+            val noun = if (displayed == 1) "connection" else "connections"
+            return "Showing $displayed $noun ($loaded of $totalCandidates loaded) — narrow the time window or click "
+        }
+        return "Showing $loaded of $totalCandidates connections — narrow the time window or click "
+    }
+
+    fun fastestFilterLabel(fastestOnly: Boolean, hiddenInWin: Int, isTruncated: Boolean): String {
+        if (fastestOnly) {
+            return if (hiddenInWin > 0) "Fastest ($hiddenInWin hidden)" else "Fastest"
+        }
+        val extra = if (hiddenInWin > 0) " (+$hiddenInWin)" else ""
+        return if (isTruncated) "All in window$extra" else "Showing all$extra"
+    }
+
+    fun customWalkInfeasibleSummary(it: ResilientItinerary, hubWalks: Map<String, HubWalkOverride>): String {
+        val offenders = ArrayList<String>()
+        for (tn in it.transferNodes) {
+            val ovKey = tn.overrideKey ?: tn.stationId
+            val ov = hubWalks[ovKey] ?: continue
+            val effBuf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+            if (ov.walkMin > effBuf) {
+                offenders.add("${shortHubName(tn.hubName ?: tn.stationName)} ${ov.walkMin}m > ${effBuf}m")
+            }
+        }
+        if (offenders.isNotEmpty()) return offenders.joinToString(" · ")
+        return hubWalks.values.joinToString(" · ") { "${it.label} ${it.walkMin}m" }
+    }
+
+    fun legTrackChanged(lg: LegInfo?): TrackChangedFlags {
+        if (lg == null) return TrackChangedFlags(dep = false, arr = false)
+        val tc = lg.trackChanged == true
+        val dep = lg.depTrackChanged ?: (tc && lg.arrTrackChanged != true)
+        val arr = lg.arrTrackChanged ?: (tc && lg.depTrackChanged != true)
+        return TrackChangedFlags(dep = dep, arr = arr)
+    }
+
+    fun isItineraryCanceled(it: ResilientItinerary): Boolean {
+        if (it.isCanceled == true) return true
+        return it.legs.any { it.liveCanceled || it.isCanceled }
+    }
+
+    fun canceledTimeFlags(it: ResilientItinerary): CanceledTimeFlags {
+        if (!isItineraryCanceled(it)) return CanceledTimeFlags(strikeDep = false, strikeArr = false)
+        val firstLeg = it.legs.firstOrNull()
+        val strikeDep = it.legs.isEmpty() || (firstLeg != null && (firstLeg.liveCanceled || firstLeg.isCanceled))
+        return CanceledTimeFlags(strikeDep = strikeDep, strikeArr = true)
+    }
+
+    val compareItinerariesByTime: Comparator<ResilientItinerary> = Comparator { a, b ->
+        val depCmp = a.depMin.compareTo(b.depMin)
+        if (depCmp != 0) return@Comparator depCmp
+        val cCmp = (if (isItineraryCanceled(a)) 1 else 0) - (if (isItineraryCanceled(b)) 1 else 0)
+        if (cCmp != 0) return@Comparator cCmp
+        val arrCmp = a.scheduledArrMin.compareTo(b.scheduledArrMin)
+        if (arrCmp != 0) return@Comparator arrCmp
+        a.id.compareTo(b.id)
+    }
+
+    fun isUnviableMultiTransfer(it: ResilientItinerary): Boolean {
+        val p = it.metrics.probNoMissedTransfer
+        return it.transfers > 0 && p != null && !p.isNaN() && p < 0.05
+    }
+
+    fun compareItinerariesByBest(
+        a: ResilientItinerary,
+        b: ResilientItinerary,
+        isPast: (ResilientItinerary) -> Boolean,
+        isLate: ((ResilientItinerary) -> Boolean)? = null,
+        arrivalDominatedBy: Set<String>,
+        winScore: (ResilientItinerary) -> Double,
+        isInProgress: ((ResilientItinerary) -> Boolean)? = null,
+    ): Int {
+        val aCancel = if (isItineraryCanceled(a)) 1 else 0
+        val bCancel = if (isItineraryCanceled(b)) 1 else 0
+        if (aCancel != bCancel) return aCancel - bCancel
+        if (isLate != null) {
+            val aLate = if (isLate(a)) 1 else 0
+            val bLate = if (isLate(b)) 1 else 0
+            if (aLate != bLate) return aLate - bLate
+        }
+        val aPast = if (isPast(a)) 1 else 0
+        val bPast = if (isPast(b)) 1 else 0
+        if (aPast != bPast) return aPast - bPast
+        if (isInProgress != null) {
+            val aIp = if (isInProgress(a)) 1 else 0
+            val bIp = if (isInProgress(b)) 1 else 0
+            if (aIp != bIp) return aIp - bIp
+        }
+        val unviableDiff = (if (isUnviableMultiTransfer(a)) 1 else 0) - (if (isUnviableMultiTransfer(b)) 1 else 0)
+        if (unviableDiff != 0) return unviableDiff
+        val domDiff = (if (a.id in arrivalDominatedBy) 1 else 0) - (if (b.id in arrivalDominatedBy) 1 else 0)
+        if (domDiff != 0) return domDiff
+        val scoreDiff = winScore(a).compareTo(winScore(b))
+        if (scoreDiff != 0) return scoreDiff
+        val depDiff = a.depMin.compareTo(b.depMin)
+        if (depDiff != 0) return depDiff
+        val arrDiff = a.scheduledArrMin.compareTo(b.scheduledArrMin)
+        if (arrDiff != 0) return arrDiff
+        return a.id.compareTo(b.id)
+    }
+
+    fun deadlineBannerState(deadlineMin: Int?, itins: List<ResilientItinerary>): DeadlineBannerState {
+        if (deadlineMin == null) return DeadlineBannerState(DeadlineBannerKind.NONE, null)
+        if (itins.isEmpty()) return DeadlineBannerState(DeadlineBannerKind.OK, deadlineMin)
+        val withProb = itins.filter { it.metrics.probArriveByDeadline != null }
+        if (withProb.isEmpty()) {
+            return DeadlineBannerState(DeadlineBannerKind.NO_FORECAST, deadlineMin)
+        }
+        if (withProb.all { (it.metrics.probArriveByDeadline ?: 0.0) < 0.05 }) {
+            val hasUnforecastedOnTime = itins.any {
+                it.metrics.probArriveByDeadline == null &&
+                    !isItineraryCanceled(it) &&
+                    (it.effectiveArrMin ?: it.scheduledArrMin.toDouble()) <= deadlineMin
+            }
+            if (hasUnforecastedOnTime) {
+                return DeadlineBannerState(DeadlineBannerKind.NO_FORECAST, deadlineMin)
+            }
+            return DeadlineBannerState(DeadlineBannerKind.IMPOSSIBLE, null)
+        }
+        return DeadlineBannerState(DeadlineBannerKind.OK, deadlineMin)
+    }
+
+    fun isFeedStale(
+        feedTimestamp: Long?,
+        nowMs: Long = BerlinClock.nowMs(),
+        maxAgeSec: Long = 120L,
+    ): Boolean {
+        if (feedTimestamp == null || feedTimestamp < 1_000_000_000L) return false
+        val ageSec = max(0L, ((nowMs / 1000.0) - feedTimestamp).roundToInt().toLong())
+        return ageSec > maxAgeSec
+    }
+
+    fun fmtFeedFreshness(
+        feedTimestamp: Long?,
+        nowMs: Long = BerlinClock.nowMs(),
+    ): String? {
+        if (feedTimestamp == null || feedTimestamp < 1_000_000_000L) return null
+        val ageSec = max(0L, ((nowMs / 1000.0) - feedTimestamp).roundToInt().toLong())
+        val prefix = if (ageSec > 120L) "Stale" else "Live"
+        if (ageSec < 45L) return "$prefix · just now"
+        val ageMin = max(1L, (ageSec / 60.0).roundToInt().toLong())
+        if (ageMin < 60L) return "$prefix · ${ageMin}m ago"
+        return "$prefix · ${ageMin / 60L}h ago"
+    }
+
+    fun liveBadgeState(
+        live: LiveOverlay?,
+        routeDate: String? = null,
+        searchDate: String? = null,
+        hasForecast: Boolean = false,
+        sims: Int = 0,
+        nowMs: Long = BerlinClock.nowMs(),
+        todayISO: String = BerlinClock.berlinTodayISO(nowMs),
+        ageTxt: String = "",
+        sourceLabel: String = "",
+    ): LiveBadgeState {
+        val viewDate = searchDate ?: routeDate
+        val targetDate = viewDate ?: live?.dateStr ?: todayISO
+        val liveMatchesView = viewDate == null || live?.dateStr == null || live.dateStr == viewDate
+        val matched = if (liveMatchesView) live?.matchedTrips ?: 0 else 0
+        val delayed = if (liveMatchesView) live?.delayedTrips ?: 0 else 0
+        val effAgeTxt = if (liveMatchesView) ageTxt else ""
+        val effSourceLabel = if (liveMatchesView) sourceLabel else ""
+        val stale = matched > 0 && sims == 0 && isFeedStale(live?.feedTimestamp, nowMs, 120L)
+        val isNonTodayDate = targetDate.isNotEmpty() && targetDate != todayISO
+        val isPastDate = targetDate.isNotEmpty() && targetDate < todayISO
+        val isNoneSource = !liveMatchesView || live?.lastRefreshSource.isNullOrEmpty() || live.lastRefreshSource == "none"
+
+        val ageSuffix = if (effAgeTxt.isNotEmpty()) " · $effAgeTxt" else ""
+        val srcSuffix = if (effSourceLabel.isNotEmpty()) " · $effSourceLabel" else ""
+        val matchedFmt = formatGroupedInt(matched)
+        val delayedFmt = formatGroupedInt(delayed)
+
+        if (sims > 0) {
+            return LiveBadgeState(
+                kind = LiveBadgeKind.SIM,
+                fullLabel = "Sim ($sims)",
+                shortLabel = "Sim $sims",
+                popoverSummary = "$matchedFmt trips · $delayedFmt delayed$ageSuffix$srcSuffix",
+                isStale = false,
+            )
+        }
+        if (stale) {
+            val staleAgeSuffix = if (ageTxt.isNotEmpty()) " · $ageTxt" else ""
+            val staleSrcSuffix = if (sourceLabel.isNotEmpty()) " · $sourceLabel" else ""
+            return LiveBadgeState(
+                kind = LiveBadgeKind.STALE,
+                fullLabel = "Stale · ${ageTxt.ifEmpty { "check feed" }}",
+                shortLabel = "Stale",
+                popoverSummary = "Stale feed · $matchedFmt trips · $delayedFmt delayed$staleAgeSuffix$staleSrcSuffix",
+                isStale = true,
+            )
+        }
+        if (matched > 0) {
+            val liveAgeSuffix = if (ageTxt.isNotEmpty()) " · $ageTxt" else ""
+            val liveSrcSuffix = if (sourceLabel.isNotEmpty()) " · $sourceLabel" else ""
+            return LiveBadgeState(
+                kind = LiveBadgeKind.LIVE,
+                fullLabel = "$delayedFmt delayed",
+                shortLabel = "Live",
+                popoverSummary = "$matchedFmt trips · $delayedFmt delayed$liveAgeSuffix$liveSrcSuffix",
+                isStale = false,
+            )
+        }
+        if (isNonTodayDate && isNoneSource) {
+            if (hasForecast) {
+                return LiveBadgeState(
+                    kind = LiveBadgeKind.FORECAST_ONLY,
+                    fullLabel = "Forecast only",
+                    shortLabel = "Forecast",
+                    popoverSummary = "Forecasts available for $targetDate · live DB feeds only cover today.",
+                    isStale = false,
+                )
+            }
+            return LiveBadgeState(
+                kind = LiveBadgeKind.SCHEDULED,
+                fullLabel = "Scheduled",
+                shortLabel = "Scheduled",
+                popoverSummary = if (isPastDate) {
+                    "Past schedule for $targetDate · live DB feeds only cover today."
+                } else {
+                    "Scheduled timetable for $targetDate · live DB feeds only cover today."
+                },
+                isStale = false,
+            )
+        }
+        val offAgeSuffix = if (ageTxt.isNotEmpty()) " · $ageTxt" else ""
+        val offSrcSuffix = if (sourceLabel.isNotEmpty()) " · $sourceLabel" else ""
+        return LiveBadgeState(
+            kind = LiveBadgeKind.OFFLINE,
+            fullLabel = "Offline",
+            shortLabel = "Offline",
+            popoverSummary = "$matchedFmt trips · $delayedFmt delayed$offAgeSuffix$offSrcSuffix",
+            isStale = false,
+        )
+    }
+
+    fun delayTone(delayMin: Double): DelayTone {
+        val m = max(0, delayMin.roundToInt())
+        return when {
+            m >= 10 -> DelayTone.BAD
+            m >= 1 -> DelayTone.MID
+            else -> DelayTone.GOOD
+        }
+    }
+
+    fun legEstDepDelay(lg: LegInfo): Int {
+        if (lg.liveCanceled) return 0
+        return (lg.expectedDepDelayMin ?: lg.liveDepDelayMin ?: lg.liveDelayMin ?: 0.0).roundToInt()
+    }
+
+    fun legEstArrDelay(lg: LegInfo): Int {
+        if (lg.liveCanceled) return 0
+        return (lg.expectedArrDelayMin ?: 0.0).roundToInt()
+    }
+
+    fun simulatedLegDelayMin(
+        lg: LegInfo,
+        simOverrides: Map<String, SimOverride> = emptyMap(),
+        simulatedTripIds: List<String> = emptyList(),
+    ): Int? {
+        if (lg.liveCanceled) return null
+        val ov = simOverrides[lg.tripId]
+        if (ov != null) {
+            return if (ov.canceled) null else ov.delayMin
+        }
+        if (lg.tripId in simulatedTripIds) {
+            val dbArr = lg.liveArrDelayMin ?: lg.liveDelayMin
+            return if (dbArr != null && dbArr.isFinite()) dbArr.roundToInt() else null
+        }
+        return null
+    }
+
+    fun displayLegEstArrDelay(
+        lg: LegInfo,
+        simDelayMin: Int? = null,
+        isSingleDirectNoDb: Boolean = false,
+        heroExpectedArrMin: Double? = null,
+    ): Int {
+        if (lg.liveCanceled) return 0
+        val base = if (isSingleDirectNoDb && heroExpectedArrMin != null) {
+            max(0, (heroExpectedArrMin - lg.arrMin).roundToInt())
+        } else {
+            legEstArrDelay(lg)
+        }
+        if (simDelayMin != null && simDelayMin > 0) {
+            return max(base, simDelayMin)
+        }
+        return base
+    }
+
+    fun legEstDepMin(lg: LegInfo): Int = lg.depMin + legEstDepDelay(lg)
+
+    fun legEstArrMin(lg: LegInfo): Int = lg.arrMin + legEstArrDelay(lg)
+
+    fun legDbArrDelay(lg: LegInfo): Int? {
+        if (lg.liveCanceled || lg.isTelemetryMissing == true || lg.liveDelayMin == null) return null
+        return lg.liveDelayMin.roundToInt()
+    }
+
+    fun legDbDepDelay(lg: LegInfo): Int? {
+        if (lg.liveCanceled || lg.isTelemetryMissing == true || lg.liveDepDelayMin == null) return null
+        return lg.liveDepDelayMin.roundToInt()
+    }
+
+    fun legDbDiffers(lg: LegInfo): Boolean {
+        val db = legDbArrDelay(lg)
+        return db != null && abs(legEstArrDelay(lg) - db) >= 2
+    }
+
+    fun legDbAgrees(lg: LegInfo): Boolean {
+        val db = legDbArrDelay(lg)
+        return db != null && abs(legEstArrDelay(lg) - db) < 2
+    }
+
+    fun fmtDbStatus(delayMin: Int): String = when {
+        delayMin < 0 -> "${delayMin}m"
+        delayMin == 0 -> "on time"
+        else -> "+${delayMin}m"
+    }
+
+    fun fmtDbStatus(delayMin: Double): String = fmtDbStatus(delayMin.roundToInt())
+
+    fun itinEstDepMin(it: ResilientItinerary): Double =
+        it.legs.firstOrNull()?.let { legEstDepMin(it).toDouble() } ?: itinEffDep(it)
+
+    fun itinEstArrMin(it: ResilientItinerary): Double =
+        it.legs.lastOrNull()?.let { legEstArrMin(it).toDouble() } ?: itinEffArr(it)
+
+    data class TopDbDivergence(val route: String, val dbArrD: Int, val estArrD: Int)
+
+    fun itinTopDbDivergence(it: ResilientItinerary): TopDbDivergence? {
+        var bestRoute = ""
+        var bestDb = 0
+        var bestEst = 0
+        var bestGap = -1
+        for (lg in it.legs) {
+            val dbArrD = legDbArrDelay(lg) ?: continue
+            val estArrD = legEstArrDelay(lg)
+            val gap = abs(estArrD - dbArrD)
+            if (gap < 2) continue
+            if (gap > bestGap || (gap == bestGap && estArrD > bestEst)) {
+                bestGap = gap
+                bestRoute = formatTrainLabel(lg.routeShort, lg.trainCat)
+                bestDb = dbArrD
+                bestEst = estArrD
+            }
+        }
+        return if (bestGap >= 0) TopDbDivergence(bestRoute, bestDb, bestEst) else null
+    }
+
+    fun topFallbackOf(it: ResilientItinerary): TopFallback? {
+        var best: TopFallback? = null
+        var bestMass = 0.03
+        it.transferNodes.forEachIndexed { idx, tn ->
+            val leg = it.legs.getOrNull(idx) ?: return@forEachIndexed
+            for (fb in tn.fallbacks) {
+                val mass = fb.jointProb ?: fb.triggerProb ?: 0.0
+                if (mass > bestMass) {
+                    bestMass = mass
+                    best = TopFallback(option = fb, splitArr = legEffArr(leg), incTripId = leg.tripId)
+                }
+            }
+        }
+        return best
+    }
+
+    fun ledgerColumnLabels(hasAnyLive: Boolean, hasSimulated: Boolean = false): LedgerColumnLabels = when {
+        !hasAnyLive && hasSimulated -> LedgerColumnLabels("Sim", "What-if · Est if ≠")
+        hasAnyLive && hasSimulated -> LedgerColumnLabels("DB/Sim", "DB/Sim left · Est if ≠")
+        hasAnyLive -> LedgerColumnLabels("DB", "DB left · Est if ≠")
+        else -> LedgerColumnLabels("Sched", "Sched left · Est if ≠")
+    }
+
+    fun detailVerdict(
+        it: ResilientItinerary?,
+        routeData: RouteApiResponse?,
+        dlImpossible: Boolean,
+        dlStr: String,
+        isPast: Boolean = false,
+        isInProgress: Boolean = false,
+    ): DetailVerdict? {
+        if (it == null || routeData == null || isItineraryCanceled(it)) return null
+        if (dlImpossible) {
+            return DetailVerdict(DetailVerdictKind.WARN, "Cannot arrive by $dlStr")
+        }
+        if (isPast || isInProgress) return null
+        if (routeData.itineraries.size <= 1) return null
+        if (it.id == routeData.bestTradeoffId) {
+            val deltaTxt = BerlinClock.fmtDelta(it.metrics.deltaVsFastestMin)
+            val suffix = if (deltaTxt == "Fastest") "fastest overall" else "$deltaTxt vs fastest"
+            return DetailVerdict(DetailVerdictKind.BEST, "Best trade-off · $suffix")
+        }
+        val reliableEnough = it.transfers == 0 || (it.metrics.probNoMissedTransfer ?: 0.0) >= 0.75
+        if (it.metrics.isParetoOptimal && !it.metrics.isFsdDominated && reliableEnough) {
+            return DetailVerdict(DetailVerdictKind.GOOD, "Top trade-off")
+        }
+        return null
+    }
+
+    fun legExpectedOverrun(lg: LegInfo): Int {
+        val exp = lg.expectedArrDelayMin ?: 0.0
+        val raw = if (lg.liveDelayMin != null) max(lg.liveDelayMin, exp) else exp
+        return max(0, raw.roundToInt())
+    }
+
+    fun legResidualOverrun(lg: LegInfo): Int {
+        val full = legExpectedOverrun(lg)
+        val liveShift = max(
+            0.0,
+            lg.liveDelayMin ?: if (lg.isDelayedEarlierCatch == true) (lg.liveDepDelayMin ?: 0.0) else 0.0
+        )
+        return max(0, full - liveShift.roundToInt())
+    }
+
+    fun legShadowOverrun(lg: LegInfo): Int {
+        val full = legExpectedOverrun(lg)
+        val shownShift = max(0.0, legEffArr(lg) - lg.arrMin)
+        return max(0, full - shownShift.roundToInt())
+    }
+
+    fun hasUnabsorbedChronicTrain(it: ResilientItinerary): Boolean {
+        val tns = it.transferNodes
+        return it.legs.withIndex().any { (i, lg) ->
+            if (i >= tns.size) return@any false
+            val tn = tns[i]
+            if (tn.isDelayedEarlierCatch == true) return@any false
+            if (tn.catchProb != null && tn.catchProb >= 0.8) return@any false
+            val expDelay = legResidualOverrun(lg)
+            val buf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+            val puf = buf - tn.minTransferMin
+            expDelay >= 12 && expDelay > puf - 1
+        }
+    }
+
+    private fun fmtIntOrDecimal(v: Double): String {
+        val rounded = v.roundToInt()
+        return if (abs(v - rounded) < 1e-6) rounded.toString() else v.toString()
+    }
+
+    fun transferRiskAssessment(
+        it: ResilientItinerary,
+        tn: TransferNode,
+        idx: Int,
+        simulatedTripIds: List<String> = emptyList(),
+    ): TransferRiskAssessment {
+        val leg = it.legs.getOrNull(idx)
+        val nextLeg = it.legs.getOrNull(idx + 1)
+        if (nextLeg?.liveCanceled == true) {
+            return TransferRiskAssessment(RiskLevel.BAD, "Canceled onward train")
+        }
+        if (leg?.liveCanceled == true) {
+            return TransferRiskAssessment(RiskLevel.BAD, "Canceled incoming train")
+        }
+        val cp = tn.catchProb
+        val fb0 = tn.fallbacks.firstOrNull()
+        val planSchedArr = if (it.hasDelayedEarlierCatch == true) itinEffArr(it).roundToInt() else it.scheduledArrMin
+        val fbLater = fb0?.let { fbLaterMin(it, planSchedArr) }
+        val fbPenalty = fbLater?.let { max(0, it) }
+        fun withFallback(base: String): String =
+            if (fbPenalty != null && fbPenalty >= 20) "$base · fallback ${fmtLater(fbPenalty)}" else base
+
+        if (tn.isDelayedEarlierCatch == true) {
+            val recMiss = tn.recoveryMissProb ?: 0.0
+            val nextTrain = formatTrainLabel(nextLeg?.routeShort, nextLeg?.trainCat).ifEmpty { "train" }
+            if (recMiss >= 0.15) {
+                return TransferRiskAssessment(
+                    level = if (cp != null && cp < 0.7) RiskLevel.BAD else RiskLevel.MID,
+                    reason = "${pct(recMiss)} miss risk if $nextTrain recovers early",
+                )
+            }
+            if (cp != null && cp < 0.35) return TransferRiskAssessment(RiskLevel.BAD, withFallback("likely miss"))
+            if (cp != null && cp < 0.5) return TransferRiskAssessment(RiskLevel.BAD, withFallback("high miss risk"))
+            if (cp != null && cp < 0.72) return TransferRiskAssessment(RiskLevel.MID, "delayed earlier catch")
+            return TransferRiskAssessment(RiskLevel.GOOD, "catches delayed $nextTrain")
+        }
+
+        val buf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+        val puf = buf - tn.minTransferMin
+        val schedBuf = tn.scheduledBufferMin
+        val schedPuf = schedBuf - tn.minTransferMin
+        val liveArrDelay = leg?.liveDelayMin?.takeIf { it > 0.0 } ?: 0.0
+        val nextLiveDep = nextLeg?.liveDepDelayMin?.takeIf { it > 0.0 } ?: 0.0
+        val netLiveOverrun = liveArrDelay - nextLiveDep
+        val expDelay = leg?.let { legResidualOverrun(it) } ?: 0
+        val telemMissing = leg?.isTelemetryMissing == true
+        val isLiveDriven = leg != null && !telemMissing && leg.liveDelayMin != null &&
+            leg.liveDelayMin >= 12.0 && expDelay <= liveArrDelay + 1.0
+        val hasTelemetry = leg != null && !telemMissing && (
+            leg.isMlForecast == true ||
+                leg.liveDelayMin != null ||
+                leg.liveDepDelayMin != null ||
+                leg.liveUpstreamDelayMin != null
+            )
+        val isIncomingSim = leg != null && leg.tripId in simulatedTripIds
+        val srcTag = if (isIncomingSim) "sim" else "live"
+        val delayTag = when {
+            isIncomingSim -> "sim"
+            telemMissing -> "no live feed · hist. avg"
+            isLiveDriven -> "live"
+            hasTelemetry -> "est."
+            else -> "hist. avg"
+        }
+        val incTrain = formatTrainLabel(leg?.routeShort, leg?.trainCat).ifEmpty { "train" }
+        val allowHeuristicBad = cp == null || cp < 0.72
+        if (allowHeuristicBad && liveArrDelay > 0.0 && netLiveOverrun > schedPuf) {
+            return TransferRiskAssessment(
+                RiskLevel.BAD,
+                "Likely miss · $incTrain $srcTag +${fmtIntOrDecimal(liveArrDelay)}m breaks ${schedBuf}m gap",
+            )
+        }
+        if (allowHeuristicBad && expDelay >= 12 && expDelay > puf - 1) {
+            return TransferRiskAssessment(
+                RiskLevel.BAD,
+                "$incTrain $delayTag +${expDelay}m breaks ${buf}m gap",
+            )
+        }
+        if (cp == null) {
+            return TransferRiskAssessment(RiskLevel.NONE, "")
+        }
+        if (cp < 0.35) return TransferRiskAssessment(RiskLevel.BAD, withFallback("likely miss"))
+        if (cp < 0.5) return TransferRiskAssessment(RiskLevel.BAD, withFallback("high miss risk"))
+        if (cp < 0.72 && (fbPenalty == null || fbPenalty >= 45)) {
+            return TransferRiskAssessment(
+                RiskLevel.BAD,
+                if (fbPenalty != null) "tight · fallback ${fmtLater(fbPenalty)}" else "tight · no fallback",
+            )
+        }
+        if (cp < 0.72) {
+            return TransferRiskAssessment(
+                RiskLevel.MID,
+                if (fbPenalty != null && fbPenalty > 0) "fallback ${fmtLater(fbPenalty)}" else "tight transfer",
+            )
+        }
+        if (cp < 0.85) {
+            return TransferRiskAssessment(
+                RiskLevel.MID,
+                if (fbPenalty != null && fbPenalty >= 45) "fallback ${fmtLater(fbPenalty)}" else "moderate risk",
+            )
+        }
+        if (expDelay >= 12 && expDelay <= puf) {
+            val tag = when {
+                isIncomingSim -> "sim"
+                telemMissing -> "hist. avg"
+                isLiveDriven -> "live"
+                hasTelemetry -> "est."
+                else -> "avg"
+            }
+            return TransferRiskAssessment(RiskLevel.GOOD, "${buf}m gap absorbs $incTrain $tag +${expDelay}m")
+        }
+        return TransferRiskAssessment(RiskLevel.GOOD, "")
+    }
+
+    fun connectionOkTone(it: ResilientItinerary): SemanticTone {
+        val ok = if (it.transfers == 0) 1.0 else it.metrics.probNoMissedTransfer
+        if (ok == null) {
+            val worstRisk = it.transferNodes.withIndex().any { (i, tn) ->
+                transferRiskAssessment(it, tn, i).level == RiskLevel.BAD
+            }
+            return if (worstRisk) SemanticTone.BAD else SemanticTone.MUTED
+        }
+        if (ok >= 0.8) return SemanticTone.GOOD
+        val worstRisk = it.transferNodes.withIndex().any { (i, tn) ->
+            transferRiskAssessment(it, tn, i).level == RiskLevel.BAD
+        }
+        return if (worstRisk || ok < 0.5) SemanticTone.BAD else SemanticTone.MID
+    }
+
+    fun computeWindowRanking(
+        shown: List<ResilientItinerary>,
+        wActive: Boolean,
+        isPastFn: ((ResilientItinerary) -> Boolean)? = null,
+        isInProgressFn: ((ResilientItinerary) -> Boolean)? = null,
+    ): WindowRankingResult {
+        val active = shown.filter { !isItineraryCanceled(it) && !(isPastFn != null && isPastFn(it)) }
+        if (active.isEmpty()) {
+            return WindowRankingResult(
+                winScore = { 0.0 },
+                arrivalDominatedBy = emptyMap(),
+                bestInWinId = null,
+            )
+        }
+        fun expDurOf(x: ResilientItinerary): Double = x.metrics.expectedDurationMin ?: itinEffDur(x)
+        fun cvarDurOf(x: ResilientItinerary): Double = x.metrics.cvar90DurationMin ?: expDurOf(x)
+        fun expArrOf(x: ResilientItinerary): Double = x.metrics.expectedArrMin ?: itinEffArr(x)
+        fun cvarArrOf(x: ResilientItinerary): Double = x.metrics.cvar90ArrMin ?: expArrOf(x)
+
+        val winMinExp = active.minOf { expDurOf(it) }
+        val winScore: (ResilientItinerary) -> Double = { r ->
+            val exp = expDurOf(r)
+            val cvar = cvarDurOf(r)
+            val speedExcess = max(0.0, exp - (winMinExp + 18.0))
+            exp + 0.16 * (cvar - exp) + 0.8 * speedExcess
+        }
+
+        val arrivalDominatedBy = LinkedHashMap<String, ResilientItinerary>()
+        if (wActive) {
+            for (r in active) {
+                val rIp = isInProgressFn != null && isInProgressFn(r)
+                var bestDom: ResilientItinerary? = null
+                for (a in active) {
+                    if (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(r)) continue
+                    val aIp = isInProgressFn != null && isInProgressFn(a)
+                    if (aIp && !rIp) continue
+                    if (
+                        a.depMin < r.depMin &&
+                        expArrOf(a) <= expArrOf(r) &&
+                        cvarArrOf(a) <= cvarArrOf(r) + 5.0 &&
+                        expDurOf(a) <= expDurOf(r) + 30.0
+                    ) {
+                        if (bestDom == null || a.depMin < bestDom.depMin) {
+                            bestDom = a
+                        }
+                    }
+                }
+                if (bestDom != null) {
+                    arrivalDominatedBy[r.id] = bestDom
+                }
+            }
+        }
+
+        val nonDom = active.filter { it.id !in arrivalDominatedBy }
+        val pool = nonDom.ifEmpty { active }
+        val bestInWinId = pool.sortedWith { a, b ->
+            val ipDiff = (if (isInProgressFn != null && isInProgressFn(a)) 1 else 0) -
+                (if (isInProgressFn != null && isInProgressFn(b)) 1 else 0)
+            if (ipDiff != 0) return@sortedWith ipDiff
+            val uDiff = (if (isUnviableMultiTransfer(a)) 1 else 0) - (if (isUnviableMultiTransfer(b)) 1 else 0)
+            if (uDiff != 0) return@sortedWith uDiff
+            val sDiff = winScore(a).compareTo(winScore(b))
+            if (sDiff != 0) return@sortedWith sDiff
+            a.depMin.compareTo(b.depMin)
+        }.firstOrNull()?.id
+
+        return WindowRankingResult(
+            winScore = winScore,
+            arrivalDominatedBy = arrivalDominatedBy,
+            bestInWinId = bestInWinId,
+        )
+    }
+
+    fun effectiveStyleParams(s: PlannerSearch): EffectiveStyleParams {
+        val style = s.style ?: StylePreset.BALANCED
+        val theta = s.theta?.takeIf { it.isFinite() } ?: style.theta
+        val miss = s.miss ?: style.missPenalty
+        return EffectiveStyleParams(style = style, theta = theta, miss = miss)
+    }
+
+    fun isStayOnBoardFallback(incLeg: LegInfo?, fb: FallbackOption?): Boolean {
+        val incId = incLeg?.tripId
+        if (incId.isNullOrEmpty() || fb == null) return false
+        val firstFbTid = fb.fallbackLegs.firstOrNull()?.tripId?.takeIf { it.isNotEmpty() } ?: fb.nextTripId
+        return firstFbTid == incId
+    }
+
+    fun formatFallbackTitle(
+        fb: FallbackOption,
+        includeSched: Boolean = false,
+        stayOnBoard: Boolean = false,
+    ): String {
+        val train = formatTrainLabel(fb.nextRouteShort)
+        val fbEffDep = fb.nextEffDepMin ?: fb.nextDepMin.toDouble()
+        val shifted = fb.isDelayedEarlierCatch == true || fbEffDep.roundToInt() != fb.nextDepMin
+        val body = when {
+            !shifted -> "$train ${BerlinClock.fmtTime(fb.nextDepMin)}"
+            includeSched -> "$train ~${BerlinClock.fmtTime(fbEffDep)} (sched. ${BerlinClock.fmtTime(fb.nextDepMin)})"
+            else -> "$train ~${BerlinClock.fmtTime(fbEffDep)}"
+        }
+        return if (stayOnBoard) "Stay on board $body" else body
+    }
+
+    fun formatOverviewFallbackLabel(
+        it: ResilientItinerary,
+        effArr: Double,
+        effDep: Double,
+        fb: FallbackOption,
+        jp: Double,
+        prefixFallback: Boolean = false,
+        stayOnBoard: Boolean = false,
+    ): String {
+        val planSchedArr = if (it.hasDelayedEarlierCatch == true) effArr.roundToInt() else it.scheduledArrMin
+        val fbSchedArr = fb.scheduledFinalArrMin ?: fb.expectedFinalArrMin.roundToInt()
+        val fbExpArr = fb.expectedFinalArrMin.roundToInt()
+        val fbDur = max(1, (fbSchedArr - effDep).roundToInt())
+        val slip = fbLaterMin(fb, planSchedArr)
+        val slipNote = if (slip != null && slip != 0) ", ${fmtLater(slip)}" else ""
+        val hasExpDiff = fb.scheduledFinalArrMin != null && abs(fbExpArr - fbSchedArr) >= 2
+        val expNote = if (hasExpDiff) " · exp. ~${BerlinClock.fmtTime(fbExpArr)}" else ""
+        val lead = if (prefixFallback) "Fallback: " else ""
+        val rawTrain = formatTrainLabel(fb.nextRouteShort)
+        val train = if (stayOnBoard) "stay on board $rawTrain" else rawTrain
+        return "$lead${pct(jp)} → ${BerlinClock.fmtDur(fbDur)} (${BerlinClock.fmtTime(fbSchedArr)}, $train$slipNote)$expNote"
+    }
+
+    fun buildCascadeScenarios(it: ResilientItinerary): List<CascadeScenario> {
+        val legs = it.legs
+        val tns = it.transferNodes
+        val planEffDep = itinEffDep(it)
+        val planEffArr = itinEffArr(it)
+        val planSchedArr = if (it.hasDelayedEarlierCatch == true) planEffArr.roundToInt() else it.scheduledArrMin
+        val isSingleDirectNoDb = it.transfers == 0 && legs.size == 1 &&
+            !legs[0].liveCanceled && legDbArrDelay(legs[0]) == null
+        val planExpArr = if (isSingleDirectNoDb && it.metrics.expectedArrMin != null) {
+            it.metrics.expectedArrMin.roundToInt()
+        } else {
+            itinEstArrMin(it).roundToInt()
+        }
+        val planEffDur = itinEffDur(it).roundToInt()
+        val hasItinForecast = it.metrics.hasForecast == true || it.metrics.probNoMissedTransfer != null
+        val hasCancelForecast = it.metrics.hasForecast == true ||
+            (legs.firstOrNull()?.pCancel != null &&
+                it.forecastStatus != ForecastStatus.BEYOND_HORIZON &&
+                it.forecastStatus != ForecastStatus.COMPLETED)
+        val probNoMiss: Double? = when {
+            !hasItinForecast -> null
+            it.transfers == 0 -> it.metrics.probNoMissedTransfer ?: 1.0
+            else -> it.metrics.probNoMissedTransfer
+        }
+        fun fmtScenarioProb(jp: Double, known: Boolean): String = when {
+            !known -> "—"
+            jp > 0.0 && jp < 0.005 -> "<1%"
+            else -> pct(jp)
+        }
+
+        val scens = ArrayList<CascadeScenario>()
+        scens.add(
+            CascadeScenario(
+                id = "A",
+                title = "Plan A",
+                sub = if (it.hasDelayedEarlierCatch == true) "Live catch" else "On schedule",
+                probVal = probNoMiss ?: 0.0,
+                prob = if (probNoMiss != null) pct(probNoMiss) else "—",
+                arrMin = planSchedArr,
+                expArrMin = if (abs(planExpArr - planSchedArr) >= 2) planExpArr else null,
+                totalDurMin = max(1, planEffDur),
+                delta = if (it.hasDelayedEarlierCatch == true) "Live plan" else "On plan",
+                isRare = false,
+                impact = if (it.transfers > 0) {
+                    val hubs = tns.map { shortHubName(it.stationName) }
+                    val joined = when (hubs.size) {
+                        0 -> ""
+                        1 -> hubs[0]
+                        2 -> "${hubs[0]} and ${hubs[1]}"
+                        else -> "${hubs.dropLast(1).joinToString(", ")}, and ${hubs.last()}"
+                    }
+                    "Holds if you catch $joined"
+                } else {
+                    "Direct train to destination"
+                },
+                keepPrefix = legs.size,
+                segs = legs.mapIndexed { i, lg ->
+                    CascadeSeg(
+                        a = legEffDep(lg),
+                        b = legEffArr(lg),
+                        l = i,
+                        t = formatTrainLabel(lg.routeShort, lg.trainCat),
+                        overrun = legShadowOverrun(lg),
+                    )
+                },
+                waits = tns.mapIndexedNotNull { i, tn ->
+                    val l0 = legs.getOrNull(i)
+                    val l1 = legs.getOrNull(i + 1)
+                    if (l0 == null || l1 == null) null else {
+                        val risk = transferRiskAssessment(it, tn, i)
+                        val buf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+                        CascadeWait(
+                            a = legEffArr(l0),
+                            b = legEffDep(l1),
+                            txt = "${buf}m",
+                            err = risk.level == RiskLevel.BAD,
+                        )
+                    }
+                },
+            )
+        )
+
+        val ocf = it.originCancelFallbacks.firstOrNull()
+        if (ocf != null) {
+            val jp = ocf.jointProb ?: ocf.triggerProb ?: 0.0
+            val fSegs = ocf.fallbackLegs.mapIndexed { k, fl ->
+                CascadeSeg(
+                    a = fl.depMin.toDouble(),
+                    b = fl.arrMin.toDouble(),
+                    l = min(3, k),
+                    t = formatTrainLabel(fl.routeShort),
+                )
+            }
+            if (fSegs.isNotEmpty()) {
+                val schedArrM = ocf.scheduledFinalArrMin ?: fSegs.last().b.roundToInt()
+                val expArrM = ocf.expectedFinalArrMin.roundToInt()
+                val slip = fbLaterMin(ocf, planSchedArr) ?: (schedArrM - planSchedArr)
+                val slipTxt = fmtLater(slip)
+                val fWaits = ArrayList<CascadeWait>()
+                fWaits.add(
+                    CascadeWait(
+                        a = planEffDep,
+                        b = fSegs[0].a,
+                        txt = "${max(0, (fSegs[0].a - planEffDep).roundToInt())}m wait",
+                        err = true,
+                    )
+                )
+                for (j in 0 until fSegs.size - 1) {
+                    fWaits.add(
+                        CascadeWait(
+                            a = fSegs[j].b,
+                            b = fSegs[j + 1].a,
+                            txt = "${max(0, (fSegs[j + 1].a - fSegs[j].b).roundToInt())}m",
+                        )
+                    )
+                }
+                scens.add(
+                    CascadeScenario(
+                        id = "C0",
+                        title = "${formatTrainLabel(ocf.nextRouteShort)} ${BerlinClock.fmtTime(ocf.nextDepMin)}",
+                        sub = "If cancelled",
+                        probVal = jp,
+                        prob = fmtScenarioProb(jp, hasCancelForecast && (ocf.jointProb != null || ocf.triggerProb != null)),
+                        arrMin = schedArrM,
+                        expArrMin = if (abs(expArrM - schedArrM) >= 2) expArrM else null,
+                        totalDurMin = max(1, (schedArrM - planEffDep).roundToInt()),
+                        delta = slipTxt,
+                        isRare = hasCancelForecast && jp < 0.05,
+                        impact = ocf.triggerLabel,
+                        branchMin = planEffDep,
+                        keepPrefix = 0,
+                        segs = fSegs,
+                        waits = fWaits,
+                    )
+                )
+            }
+        }
+
+        tns.forEachIndexed { ti, tn ->
+            val incLeg = legs.getOrNull(ti) ?: return@forEachIndexed
+            val missedLeg = legs.getOrNull(ti + 1)
+            val sortedFbs = tn.fallbacks
+                .mapIndexed { origFi, fb -> origFi to fb }
+                .sortedBy { (_, fb) -> fb.nextEffDepMin ?: fb.nextDepMin.toDouble() }
+            val firstMissedDep = sortedFbs.firstOrNull()?.second?.missedDepMin
+                ?: missedLeg?.let { legEffDep(it).roundToInt() }
+                ?: 0
+
+            sortedFbs.forEachIndexed { fi, (origFi, fb) ->
+                if (fb.fallbackLegs.isEmpty()) return@forEachIndexed
+                val condP = fb.triggerProb ?: 0.0
+                val jp = fb.jointProb ?: condP
+                val fbEffDep = fb.nextEffDepMin ?: fb.nextDepMin.toDouble()
+                val prevArr = legEffArr(incLeg)
+                val maxCatchTn = tn.maxCatchDelayMin ?: max(0, tn.scheduledBufferMin - tn.minTransferMin)
+                val isCancelFb = fb.isRecoveryFallback != true &&
+                    fb.isDelayedEarlierCatch == true &&
+                    fb.maxTriggerDelayMin != null &&
+                    fb.maxTriggerDelayMin <= maxCatchTn
+                val minD = fb.minTriggerDelayMin
+                    ?: max(1, (firstMissedDep - prevArr.roundToInt() - tn.minTransferMin) + 1)
+                val prefixSegs = legs.subList(0, ti + 1).mapIndexed { k, lg ->
+                    CascadeSeg(
+                        a = legEffDep(lg),
+                        b = legEffArr(lg),
+                        l = k,
+                        t = formatTrainLabel(lg.routeShort, lg.trainCat),
+                        dim = true,
+                    )
+                }
+                var prevTailB = prevArr
+                val tailSegs = fb.fallbackLegs.mapIndexed { k, fl ->
+                    val isLiveLaterStep = k > 0 && (fl.liveDepDelayMin ?: 0.0) > 0.0 && fl.depMin < prevTailB
+                    val shiftLive = (k == 0 && fb.isDelayedEarlierCatch == true) || isLiveLaterStep
+                    val shiftDep = if (shiftLive) max(0.0, fl.liveDepDelayMin ?: 0.0) else 0.0
+                    val shiftArr = if (shiftLive) max(0.0, fl.liveArrDelayMin ?: fl.liveDepDelayMin ?: 0.0) else 0.0
+                    val segA = if (k == 0 && fb.isDelayedEarlierCatch == true) fbEffDep else fl.depMin + shiftDep
+                    val segB = fl.arrMin + shiftArr
+                    prevTailB = segB
+                    CascadeSeg(
+                        a = segA,
+                        b = segB,
+                        l = min(3, ti + 1 + k),
+                        t = formatTrainLabel(fl.routeShort),
+                    )
+                }
+
+                val waits = ArrayList<CascadeWait>()
+                for (k in 0 until ti) {
+                    val bufK = tns[k].effectiveBufferMin ?: tns[k].scheduledBufferMin
+                    waits.add(
+                        CascadeWait(
+                            a = legEffArr(legs[k]),
+                            b = legEffDep(legs[k + 1]),
+                            txt = "${bufK}m",
+                            dim = true,
+                        )
+                    )
+                }
+                val trigArr = if (fb.isRecoveryFallback == true || isCancelFb) {
+                    prevArr
+                } else {
+                    max(prevArr + minD, fb.expectedTriggerArrMin ?: (prevArr + minD))
+                }
+                val minTr = if (tn.minTransferMin > 0) tn.minTransferMin else 6
+                val waitFromTrigger = max(0, (tailSegs[0].a - trigArr).roundToInt())
+                waits.add(
+                    CascadeWait(
+                        a = trigArr,
+                        b = tailSegs[0].a,
+                        txt = if (waitFromTrigger >= 8) "${waitFromTrigger}m wait" else "",
+                    )
+                )
+                val missedCuts = ArrayList<Double>()
+                missedCuts.add(max(prevArr, (firstMissedDep - minTr + 1).toDouble()))
+                for (pk in 0 until fi) {
+                    val pkDep = sortedFbs[pk].second.nextEffDepMin ?: sortedFbs[pk].second.nextDepMin.toDouble()
+                    missedCuts.add(max(prevArr, pkDep - minTr + 1.0))
+                }
+                for (j in 0 until tailSegs.size - 1) {
+                    val w = max(0, (tailSegs[j + 1].a - tailSegs[j].b).roundToInt())
+                    waits.add(
+                        CascadeWait(
+                            a = tailSegs[j].b,
+                            b = tailSegs[j + 1].a,
+                            txt = if (w >= 25) "${w}m wait" else "${w}m",
+                        )
+                    )
+                }
+
+                val schedArrM = fb.scheduledFinalArrMin ?: tailSegs.last().b.roundToInt()
+                val expArrM = fb.expectedFinalArrMin.roundToInt()
+                val slip = fbLaterMin(fb, planSchedArr) ?: (schedArrM - planSchedArr)
+                val slipTxt = fmtLater(slip)
+                val headway = max(0, (fbEffDep - firstMissedDep).roundToInt())
+                val missedTrainName = formatTrainLabel(fb.missedRouteShort).ifEmpty { "the missed train" }
+                val baseSub = when {
+                    fb.isRecoveryFallback == true -> "If ${BerlinClock.fmtTime(fb.missedDepMin ?: firstMissedDep)} recovers"
+                    isCancelFb -> "If plan canceled"
+                    minD >= 10 -> "If ≥+${minD}m late"
+                    else -> "departs ${headway}m after $missedTrainName"
+                }
+                val subTxt = if (fb.isCrowdedFallback == true) "$baseSub · Crowded fallback risk" else baseSub
+                val stayOnBoard = isStayOnBoardFallback(incLeg, fb)
+                val expNote = if (abs(expArrM - schedArrM) >= 2) ", ~${BerlinClock.fmtTime(expArrM)} exp." else ""
+                val tailSummary = tailSegs.joinToString(" → ") { "${it.t} ${BerlinClock.fmtTime(it.a)}" }
+                val actionTxt = if (stayOnBoard) "stay on board $tailSummary" else "→ $tailSummary"
+                val missedShort = formatTrainLabel(fb.missedRouteShort).ifEmpty { "plan" }
+                val incShort = formatTrainLabel(incLeg.routeShort, incLeg.trainCat)
+                val leadImpact = if (hasItinForecast) {
+                    "${pct(jp)} overall (${pct(condP)} if aboard $incShort): "
+                } else {
+                    "If missed (forecast unavailable): "
+                }
+                val triggerDesc = when {
+                    fb.isRecoveryFallback == true -> "if $missedShort ${BerlinClock.fmtTime(fb.missedDepMin ?: firstMissedDep)} recovers"
+                    isCancelFb -> "if $missedShort ${BerlinClock.fmtTime(fb.missedDepMin ?: firstMissedDep)} canceled"
+                    else -> "miss $missedShort ${BerlinClock.fmtTime(fb.missedDepMin ?: firstMissedDep)}"
+                }
+                scens.add(
+                    CascadeScenario(
+                        id = "T${ti}F$origFi",
+                        title = formatFallbackTitle(fb, includeSched = false, stayOnBoard = stayOnBoard),
+                        sub = subTxt,
+                        probVal = jp,
+                        prob = fmtScenarioProb(jp, hasItinForecast && (tn.catchProb != null || jp > 0.0)),
+                        arrMin = schedArrM,
+                        expArrMin = if (abs(expArrM - schedArrM) >= 2) expArrM else null,
+                        totalDurMin = max(1, (schedArrM - planEffDep).roundToInt()),
+                        delta = slipTxt,
+                        isRare = hasItinForecast && jp < 0.05,
+                        branchMin = prevArr,
+                        keepPrefix = ti + 1,
+                        impact = "$leadImpact$triggerDesc at ${shortHubName(tn.stationName)} $actionTxt (${BerlinClock.fmtTime(schedArrM)}$expNote)",
+                        segs = prefixSegs + tailSegs,
+                        waits = waits,
+                        delayExt = if (fb.isRecoveryFallback == true || isCancelFb) null else CascadeDelayExt(
+                            a = prevArr,
+                            b = trigArr,
+                            minDelay = minD,
+                            missedCuts = missedCuts,
+                        ),
+                    )
+                )
+            }
+        }
+        return scens
+    }
+
+    fun deduplicateItineraries(itins: List<ResilientItinerary>): List<ResilientItinerary> {
+        if (itins.size <= 1) return itins
+        val activeIds = HashSet<String>()
+        for (it in itins) {
+            if (it.isCanceled != true) activeIds.add(it.id)
+        }
+        val seenActive = HashSet<String>()
+        val seenCanceled = HashSet<String>()
+        val out = ArrayList<ResilientItinerary>(itins.size)
+        for (it in itins) {
+            if (it.isCanceled != true) {
+                if (seenActive.add(it.id)) out.add(it)
+            } else if (it.id !in activeIds && seenCanceled.add(it.id)) {
+                out.add(it)
+            }
+        }
+        return out
+    }
+
+    fun pruneSlowerConnections(
+        allItins: List<ResilientItinerary>,
+        bestTradeoffId: String? = null,
+        deadlineMin: Int? = null,
+    ): PruneResult {
+        val hiddenBy = LinkedHashMap<String, PruneWitness>()
+        if (allItins.isEmpty()) return PruneResult(emptyList(), hiddenBy)
+
+        val activeItins = allItins.filter { it.isCanceled != true }
+        val canceledItins = allItins.filter { it.isCanceled == true }
+        if (activeItins.isEmpty()) {
+            return PruneResult(canceledItins, hiddenBy)
+        }
+
+        val dlActive = deadlineMin != null && activeItins.any { (it.metrics.probArriveByDeadline ?: 0.0) >= 0.05 }
+        fun okProb(x: ResilientItinerary): Double = if (x.transfers == 0) 1.0 else (x.metrics.probNoMissedTransfer ?: 0.0)
+        fun expArrOf(x: ResilientItinerary): Double = x.metrics.expectedArrMin ?: itinEffArr(x)
+        fun cvarArrOf(x: ResilientItinerary): Double = x.metrics.cvar90ArrMin ?: expArrOf(x)
+        fun expDurOf(x: ResilientItinerary): Double = x.metrics.expectedDurationMin ?: itinEffDur(x)
+
+        val desc = activeItins.sortedWith { a, b ->
+            val depCmp = b.depMin.compareTo(a.depMin)
+            if (depCmp != 0) return@sortedWith depCmp
+            val uCmp = (if (isUnviableMultiTransfer(a)) 1 else 0) - (if (isUnviableMultiTransfer(b)) 1 else 0)
+            if (uCmp != 0) return@sortedWith uCmp
+            val saCmp = a.scheduledArrMin.compareTo(b.scheduledArrMin)
+            if (saCmp != 0) return@sortedWith saCmp
+            val tCmp = a.transfers.compareTo(b.transfers)
+            if (tCmp != 0) return@sortedWith tCmp
+            val eaCmp = expArrOf(a).compareTo(expArrOf(b))
+            if (eaCmp != 0) return@sortedWith eaCmp
+            val caCmp = cvarArrOf(a).compareTo(cvarArrOf(b))
+            if (caCmp != 0) return@sortedWith caCmp
+            a.id.compareTo(b.id)
+        }
+
+        val keptDesc = ArrayList<ResilientItinerary>()
+        for (a in desc) {
+            if (a.id == bestTradeoffId) {
+                keptDesc.add(a)
+                continue
+            }
+            var pruned: PruneWitness? = null
+            val pOkA = okProb(a)
+            val pDlA = a.metrics.probArriveByDeadline ?: 0.0
+            val aTns = a.transferNodes
+            val aLegs = a.legs
+            val aCatchable = pOkA >= 0.05 || (
+                aTns.isNotEmpty() &&
+                    !aLegs.any { it.liveCanceled || (it.pCancel ?: 0.0) >= 0.95 } &&
+                    aTns.withIndex().all { (idx, tn) ->
+                        val leg = aLegs.getOrNull(idx)
+                        val effBuf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+                        val floorWalk = tn.floorWalkMin ?: tn.minTransferMin
+                        val liveD = max(0.0, leg?.liveDelayMin ?: 0.0)
+                        val extraShift = max(0.0, (leg?.expectedArrDelayMin ?: 0.0) - liveD)
+                        effBuf >= floorWalk && effBuf - extraShift >= -3.0
+                    }
+                )
+
+            for (b in keptDesc) {
+                val depDiff = b.depMin - a.depMin
+                if (depDiff < 0) continue
+
+                val arrSchedDiff = itinEffArr(b) - itinEffArr(a)
+                val arrExpDiff = expArrOf(b) - expArrOf(a)
+                val arrCvarDiff = cvarArrOf(b) - cvarArrOf(a)
+                val pOkB = okProb(b)
+                val okGain = pOkA - pOkB
+                val durSchedExtra = itinEffDur(a) - itinEffDur(b)
+
+                if (dlActive && pDlA >= 0.1 && pDlA - (b.metrics.probArriveByDeadline ?: 0.0) >= 0.05) {
+                    continue
+                }
+
+                val bIsLateCatchOverNormal = b.hasDelayedEarlierCatch == true && a.hasDelayedEarlierCatch != true
+                val sameMinDup = depDiff == 0 && !bIsLateCatchOverNormal &&
+                    arrSchedDiff <= 2.0 && arrExpDiff <= 2.0 && arrCvarDiff <= 5.0 && okGain < 0.1
+                val expDomTol = if (isUnviableMultiTransfer(a)) 5.0 else 0.0
+                val sameMinStrictDom = depDiff == 0 && !bIsLateCatchOverNormal &&
+                    arrSchedDiff <= 0.0 && arrExpDiff <= expDomTol && okGain <= 0.0 &&
+                    a.transfers >= b.transfers && (pOkA < 0.05 || arrCvarDiff <= 15.0)
+                val blockStochOvertake = (arrSchedDiff >= 15.0 && aCatchable) || bIsLateCatchOverNormal
+                val stochOvertake = !blockStochOvertake && depDiff > 0 &&
+                    arrExpDiff <= 2.0 && arrCvarDiff <= 5.0 && okGain <= 0.03
+                if (sameMinDup || sameMinStrictDom || stochOvertake) {
+                    pruned = PruneWitness(b, PruneReason.OVERTAKEN)
+                    break
+                }
+
+                val maxBackupLead = min(45.0, max(30.0, 0.25 * expDurOf(b)))
+                val maxMassiveLead = min(120.0, max(60.0, 0.5 * expDurOf(b)))
+                val isDirectAdvantage = a.transfers == 0 && b.transfers >= 1 && depDiff <= 20
+                val massiveStochasticAdvantage = !isUnviableMultiTransfer(a) &&
+                    depDiff <= maxMassiveLead &&
+                    (arrCvarDiff >= 30.0 || arrExpDiff >= 20.0 ||
+                        (okGain >= 0.15 && (arrExpDiff >= 5.0 || arrCvarDiff >= 15.0)))
+                val isResilientBackup = massiveStochasticAdvantage || (
+                    depDiff <= maxBackupLead && (
+                        okGain >= 0.15 || arrCvarDiff >= 15.0 || arrExpDiff >= 10.0 ||
+                            isDirectAdvantage || bIsLateCatchOverNormal ||
+                            (okGain >= 0.05 && arrExpDiff >= 3.0) ||
+                            (b.hasDelayedEarlierCatch == true && (okGain >= 0.05 || arrExpDiff >= 5.0))
+                        )
+                    )
+
+                val nearArrTol = if (depDiff >= 15) 5.0 else 0.0
+                if (depDiff > 0 && arrSchedDiff <= nearArrTol && !isResilientBackup) {
+                    pruned = PruneWitness(b, PruneReason.OVERTAKEN)
+                    break
+                }
+
+                val minSlowExtra = max(25.0, min(45.0, 0.2 * itinEffDur(b)))
+                val maxSmallArrGain = min(30.0, 0.35 * depDiff)
+                if (
+                    depDiff > 0 && arrSchedDiff > nearArrTol &&
+                    durSchedExtra >= minSlowExtra && arrSchedDiff <= maxSmallArrGain &&
+                    arrExpDiff <= maxSmallArrGain && !isResilientBackup
+                ) {
+                    pruned = PruneWitness(b, PruneReason.SLOWER)
+                    break
+                }
+            }
+
+            if (pruned != null) {
+                hiddenBy[a.id] = pruned
+            } else {
+                keptDesc.add(a)
+            }
+        }
+
+        val kept = (keptDesc.asReversed() + canceledItins).sortedWith { a, b ->
+            val depCmp = a.depMin.compareTo(b.depMin)
+            if (depCmp != 0) return@sortedWith depCmp
+            val cCmp = (if (a.isCanceled == true) 1 else 0) - (if (b.isCanceled == true) 1 else 0)
+            if (cCmp != 0) return@sortedWith cCmp
+            a.scheduledArrMin.compareTo(b.scheduledArrMin)
+        }
+        return PruneResult(kept, hiddenBy)
+    }
+
+    fun resetSearchToNow(prev: PlannerSearch): PlannerSearch =
+        prev.copy(
+            date = null,
+            time = null,
+            timeMode = null,
+            winStart = null,
+            winSpan = null,
+        )
+
+    fun formatBoardingBucket(bucket: BoardingBucket): String = when (bucket) {
+        BoardingBucket.FRONT -> "Board front"
+        BoardingBucket.MIDDLE -> "Board middle"
+        BoardingBucket.BACK -> "Board back"
+    }
+
+    fun formatBoardingLabel(suggestion: BoardingPositionSuggestion): String {
+        val parts = ArrayList<String>(3)
+        parts.add(formatBoardingBucket(suggestion.bucket))
+        val sector = suggestion.sectorRange?.trim().orEmpty()
+        val coach = suggestion.coachRange?.trim().orEmpty()
+        if (sector.isNotEmpty()) parts.add("Sectors $sector")
+        if (coach.isNotEmpty()) parts.add("Coaches $coach")
+        return parts.joinToString(" · ")
+    }
+
+    fun formatBoardingSavings(suggestion: BoardingPositionSuggestion): String {
+        val distM = max(0, suggestion.estimatedSavingsM)
+        val sec = max(0, suggestion.estimatedSavingsSec)
+        if (sec >= 60) {
+            val mins = max(1, (sec / 60.0).roundToInt())
+            return "saves ~$distM m (~$mins min)"
+        }
+        return "saves ~$distM m (~$sec s)"
+    }
+
+    fun boardingTierLabel(tier: BoardingTier): String = when (tier) {
+        BoardingTier.TIER_A -> "Live formation"
+        BoardingTier.TIER_B -> "Stopping rule"
+        BoardingTier.TIER_C -> "Layout prior"
+    }
+
+    fun legPortionWarningText(lg: LegInfo, boardingTipsShown: Boolean = true): String? {
+        if (lg.liveCanceled) return null
+        if (boardingTipsShown && lg.boardingSuggestion != null) return null
+        val note = if (!boardingTipsShown) lg.boardingSuggestion?.portionNote?.trim().orEmpty() else ""
+        if (note.isNotEmpty()) return note
+        val text = lg.portionWarning?.trim().orEmpty()
+        return text.ifEmpty { null }
+    }
+
+    fun shouldShowGuidedCatchHint(tn: TransferNode): Boolean {
+        if (tn.isUserOverride == true) return false
+        if (tn.boardingSuggestion == null) return false
+        val g = tn.guidedCatchProb ?: return false
+        val c = tn.catchProb ?: return false
+        if (!g.isFinite() || !c.isFinite()) return false
+        return g > c + 0.01
+    }
+
+    fun applyOptimisticSimCancel(
+        it: ResilientItinerary,
+        simOverrides: Map<String, SimOverride>?,
+    ): ResilientItinerary {
+        if (simOverrides.isNullOrEmpty()) return it
+        val hasUncanceledSimLeg = it.legs.any { (simOverrides[it.tripId]?.canceled == true) && !it.liveCanceled }
+        if (!hasUncanceledSimLeg && !(it.isCanceled == true && it.legs.any { l -> l.boardingSuggestion != null })) {
+            return it
+        }
+        val anyLegCanceled = it.legs.any { it.liveCanceled || simOverrides[it.tripId]?.canceled == true }
+        if (!anyLegCanceled) return it
+        return it.copy(
+            isCanceled = true,
+            canceledReason = if (it.isCanceled == true) it.canceledReason else "Canceled in your what-if simulation.",
+            legs = it.legs.map { lg ->
+                val simCancel = simOverrides[lg.tripId]?.canceled == true
+                when {
+                    simCancel && !lg.liveCanceled -> lg.copy(
+                        liveCanceled = true,
+                        liveDelayMin = null,
+                        liveDepDelayMin = null,
+                        liveArrDelayMin = null,
+                        boardingSuggestion = null,
+                    )
+                    lg.boardingSuggestion != null -> lg.copy(boardingSuggestion = null)
+                    else -> lg
+                }
+            },
+        )
+    }
+
+    fun effectiveLegBoardingSuggestion(
+        legs: List<LegInfo>,
+        legIdx: Int,
+        showBoardingTips: Boolean,
+        simOverrides: Map<String, SimOverride>? = null,
+    ): BoardingPositionSuggestion? {
+        if (!showBoardingTips) return null
+        val lg = legs.getOrNull(legIdx) ?: return null
+        val sug = lg.boardingSuggestion ?: return null
+        if (legs.any { it.liveCanceled || simOverrides?.get(it.tripId)?.canceled == true }) return null
+        return sug
+    }
+
+    fun canceledReasonCopy(
+        it: ResilientItinerary,
+        simOverrides: Map<String, SimOverride>? = null,
+    ): CanceledReasonCopy {
+        val anySimCanceled = simOverrides != null && it.legs.any { simOverrides[it.tripId]?.canceled == true }
+        val anyLiveOnlyCanceled = it.legs.any { it.liveCanceled && simOverrides?.get(it.tripId)?.canceled != true }
+        if (anySimCanceled && !anyLiveOnlyCanceled) {
+            return CanceledReasonCopy(
+                label = "Canceled in what-if simulation",
+                title = "Canceled in what-if simulation",
+            )
+        }
+        return CanceledReasonCopy(
+            label = it.canceledReason ?: "Does not run as scheduled",
+            title = it.canceledReason ?: "Canceled in live feeds",
+        )
+    }
+
+    // ---- Codecs & Paging helpers (parity with RouteDataContext.tsx) ----
+
+    fun parseSimParam(raw: String?): Map<String, SimOverride> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val out = LinkedHashMap<String, SimOverride>()
+        for (part in raw.split(',')) {
+            val token = part.trim()
+            if (token.isEmpty()) continue
+            val colonIdx = token.lastIndexOf(':')
+            if (colonIdx <= 0) continue
+            val tripId = token.substring(0, colonIdx).trim()
+            val action = token.substring(colonIdx + 1).trim().lowercase()
+            if (tripId.isEmpty()) continue
+            if (action == "cancel") {
+                out[tripId] = SimOverride(delayMin = 0, canceled = true)
+            } else {
+                val dm = action.toIntOrNull()
+                if (dm != null && dm in -60..360) {
+                    out[tripId] = SimOverride(delayMin = dm, canceled = false)
+                }
+            }
+        }
+        return out
+    }
+
+    fun serializeSimParam(map: Map<String, SimOverride>): String =
+        map.entries
+            .sortedBy { it.key }
+            .joinToString(",") { (tripId, ov) ->
+                val suffix = if (ov.canceled) "cancel" else ov.delayMin.coerceIn(-60, 360).toString()
+                "$tripId:$suffix"
+            }
+
+    fun serializeHubWalksParam(map: Map<String, HubWalkOverride>): String =
+        map.entries
+            .sortedBy { it.key }
+            .joinToString(",") { (k, v) -> "$k=${v.walkMin.coerceIn(2, 45)}" }
+
+    fun resolveWalkPace(search: PlannerSearch): WalkPace {
+        if (search.pace != null) return search.pace
+        val w = search.walk
+        if (w != null && w < 0) return WalkPace.FAST
+        if (w != null && w >= 5) return WalkPace.RELAXED5
+        if (w != null && w > 0) return WalkPace.RELAXED3
+        return WalkPace.NORMAL
+    }
+
+    fun buildRouteQueryParams(
+        search: PlannerSearch,
+        date: String,
+        minDepMin: Int,
+        maxDepMin: Int,
+        walks: Map<String, HubWalkOverride> = emptyMap(),
+        sims: Map<String, SimOverride> = emptyMap(),
+    ): RouteQueryParams {
+        val from = (search.from ?: DEFAULT_FROM).trim()
+        val to = (search.to ?: DEFAULT_TO).trim()
+        val maxTransfers = search.transfers?.takeIf { it in 0..8 }
+        val style = effectiveStyleParams(search)
+        val hubWalksStr = serializeHubWalksParam(walks).takeIf { it.isNotEmpty() }
+        val simStr = serializeSimParam(sims).takeIf { it.isNotEmpty() }
+        val deadline = if ((search.timeMode ?: TimeMode.DEP) == TimeMode.ARR && !search.time.isNullOrBlank()) {
+            search.time
+        } else {
+            null
+        }
+        // CRITICAL: Always send risk=balanced (never risk=fast or risk=safe, which returns HTTP 400).
+        return RouteQueryParams(
+            from = from,
+            to = to,
+            date = date,
+            mode = search.mode ?: TicketMode.FLEX,
+            risk = "balanced",
+            theta = style.theta,
+            missPenalty = style.miss,
+            walkPace = resolveWalkPace(search),
+            minDep = BerlinClock.fmtApiClock(minDepMin),
+            maxDep = BerlinClock.fmtApiClock(maxDepMin),
+            maxTransfers = maxTransfers,
+            hubWalks = hubWalksStr,
+            sim = simStr,
+            deadline = deadline,
+        )
+    }
+
+    fun computeFirstPageBounds(
+        search: PlannerSearch,
+        todayISO: String = BerlinClock.berlinTodayISO(),
+        nowBerlinMin: Int = BerlinClock.berlinCurrentMin(),
+        minDepOverride: Int? = null,
+    ): Pair<Int, Int> {
+        val date = search.date ?: todayISO
+        val isToday = date == todayISO
+        val timeMode = search.timeMode ?: TimeMode.DEP
+        val parsedTime = BerlinClock.parseHHMM(search.time)
+        val minDepMin = when {
+            minDepOverride != null -> max(0, minDepOverride)
+            timeMode == TimeMode.ARR -> if (parsedTime != null && parsedTime < 360) max(0, parsedTime - 180) else 300
+            parsedTime != null -> if (search.winStart != null) max(0, min(parsedTime, search.winStart)) else parsedTime
+            search.winStart != null -> max(0, search.winStart)
+            isToday -> min(23 * 60, nowBerlinMin)
+            else -> 300
+        }
+        val firstEndMin = min(SERVICE_DAY_END_MIN, max(FIRST_PAGE_END_MIN, minDepMin + 90))
+        return minDepMin to firstEndMin
+    }
+
+    fun bestWinnerIds(d: RouteApiResponse): Set<String> =
+        listOfNotNull(
+            d.bestTradeoffId,
+            d.bestReliableId,
+            d.bestMeanId,
+            d.bestCvar90Id,
+            d.bestP90Id,
+        ).toSet()
+
+    fun pageCoveredThrough(
+        data: RouteApiResponse,
+        rawCount: Int,
+        windowEndMin: Int,
+        fromMin: Int,
+    ): Int {
+        if (data.truncated == false || rawCount < API_ITINERARY_CAP) return windowEndMin
+        val winners = bestWinnerIds(data)
+        var m = fromMin
+        for (it in data.itineraries) {
+            if (it.id !in winners && it.depMin > m) {
+                m = it.depMin
+            }
+        }
+        return min(windowEndMin, if (m > fromMin) m else fromMin + 1)
+    }
+
+    fun mergeItineraries(
+        base: List<ResilientItinerary>,
+        extra: List<ResilientItinerary>,
+    ): Pair<List<ResilientItinerary>, Int> {
+        val known = base.map { it.id }.toSet()
+        val fresh = deduplicateItineraries(extra).filter { it.id !in known }
+        if (fresh.isEmpty()) return base to 0
+        val list = (base + fresh).sortedWith { a, b ->
+            val depCmp = a.depMin.compareTo(b.depMin)
+            if (depCmp != 0) return@sortedWith depCmp
+            val arrCmp = a.scheduledArrMin.compareTo(b.scheduledArrMin)
+            if (arrCmp != 0) return@sortedWith arrCmp
+            a.id.compareTo(b.id)
+        }
+        return list to fresh.size
+    }
+}

@@ -1,0 +1,712 @@
+package de.rtr.mobile.ui
+
+import de.rtr.mobile.data.OfflineSnapshotCache
+import de.rtr.mobile.data.PinnedTripMetadata
+import de.rtr.mobile.data.UserPreferencesRepository
+import de.rtr.mobile.domain.BerlinClock
+import de.rtr.mobile.domain.BoardingBucket
+import de.rtr.mobile.domain.BoardingPositionSuggestion
+import de.rtr.mobile.domain.BoardingTier
+import de.rtr.mobile.domain.DepartureItem
+import de.rtr.mobile.domain.DeparturesResponse
+import de.rtr.mobile.domain.FallbackLeg
+import de.rtr.mobile.domain.FallbackOption
+import de.rtr.mobile.domain.ForecastStatus
+import de.rtr.mobile.domain.Generations
+import de.rtr.mobile.domain.HealthResponse
+import de.rtr.mobile.domain.LegInfo
+import de.rtr.mobile.domain.LiveOverlay
+import de.rtr.mobile.domain.McMetrics
+import de.rtr.mobile.domain.NearbyStationItem
+import de.rtr.mobile.domain.ReadyzResponse
+import de.rtr.mobile.domain.RecoverySource
+import de.rtr.mobile.domain.ResilientItinerary
+import de.rtr.mobile.domain.RouteApiResponse
+import de.rtr.mobile.domain.SavedCorridor
+import de.rtr.mobile.domain.SortMode
+import de.rtr.mobile.domain.StationSearchItem
+import de.rtr.mobile.domain.TicketMode
+import de.rtr.mobile.domain.TransferNode
+import de.rtr.mobile.domain.TripStopInfo
+import de.rtr.mobile.domain.TripStopSegment
+import de.rtr.mobile.domain.TripTrajectoryResponse
+import de.rtr.mobile.location.AbstainReason
+import de.rtr.mobile.location.GeoMath
+import de.rtr.mobile.location.GermanRailTraceSimulator
+import de.rtr.mobile.location.LocationFix
+import de.rtr.mobile.location.LocationProvider
+import de.rtr.mobile.location.LocationRequestConfig
+import de.rtr.mobile.location.TrackingState
+import de.rtr.mobile.network.LiveSyncEngine
+import de.rtr.mobile.network.MutableEndpointProvider
+import de.rtr.mobile.network.RedactedDiagnosticLog
+import de.rtr.mobile.network.RtrApiClient
+import de.rtr.mobile.network.RtrJson
+import de.rtr.mobile.network.createRtrHttpClient
+import de.rtr.mobile.ui.state.LocationPermissionStatus
+import de.rtr.mobile.ui.state.PlatformServices
+import de.rtr.mobile.ui.state.RtrAppController
+import de.rtr.mobile.ui.state.RtrRoute
+import de.rtr.mobile.ui.state.RtrTab
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import okio.Path.Companion.toPath
+import okio.fakefilesystem.FakeFileSystem
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+private class FakeLocationProvider : LocationProvider {
+    private val _fixes = MutableSharedFlow<LocationFix>(extraBufferCapacity = 32)
+    var lastKnown: LocationFix? = null
+
+    fun emit(fix: LocationFix) {
+        lastKnown = fix
+        _fixes.tryEmit(fix)
+    }
+
+    override fun observeFixes(config: LocationRequestConfig): Flow<LocationFix> = _fixes.asSharedFlow()
+    override suspend fun getLastKnownFix(allowMock: Boolean): LocationFix? = lastKnown
+}
+
+private class TestPlatformServices(
+    override val isDebug: Boolean = true,
+    var startFgsResult: Boolean = true,
+    var locationPermission: LocationPermissionStatus = LocationPermissionStatus.GRANTED_FINE,
+    var onRequestLocation: (suspend () -> LocationPermissionStatus)? = null,
+) : PlatformServices {
+    var fgsStartedCount = 0
+    var fgsUpdateCount = 0
+    var fgsStoppedCount = 0
+    var locationPermissionRequestCount = 0
+    var notificationPermissionRequestCount = 0
+    var syncedCorridors: List<SavedCorridor> = emptyList()
+    var syncedHasActivePinned: Boolean = false
+    override fun hasLocationPermission(): LocationPermissionStatus = locationPermission
+    override suspend fun requestLocationPermission(requireFine: Boolean): LocationPermissionStatus {
+        locationPermissionRequestCount++
+        return onRequestLocation?.invoke() ?: locationPermission
+    }
+    override suspend fun requestNotificationPermissionIfNeeded(): Boolean {
+        notificationPermissionRequestCount++
+        return true
+    }
+    override fun startTripTrackingService(routeTitle: String, nextStopSummary: String): Boolean {
+        fgsStartedCount++
+        return startFgsResult
+    }
+    override fun updateTripTrackingNotification(routeTitle: String, nextStopSummary: String) {
+        fgsUpdateCount++
+    }
+    override fun stopTripTrackingService() { fgsStoppedCount++ }
+    override fun notifyTransferAlert(alert: de.rtr.mobile.location.TransferRiskAlert) {}
+    override fun triggerHapticClick() {}
+    override fun openExternalUrl(url: String) {}
+    override fun syncDynamicShortcuts(corridors: List<SavedCorridor>, hasActivePinnedTrip: Boolean) {
+        syncedCorridors = corridors
+        syncedHasActivePinned = hasActivePinnedTrip
+    }
+}
+
+class RtrAppControllerTest {
+
+    private companion object {
+        var dsCounter = 0
+    }
+
+    private suspend fun awaitCondition(timeoutMs: Long = 6_000L, check: () -> Boolean) {
+        var elapsed = 0L
+        while (!check() && elapsed < timeoutMs) {
+            delay(20L)
+            elapsed += 20L
+        }
+    }
+
+    private fun sampleRouteResponse(): RouteApiResponse {
+        val it1 = ResilientItinerary(
+            id = "dep-1",
+            depMin = 600,
+            scheduledArrMin = 690,
+            scheduledDurationMin = 90.0,
+            transfers = 1,
+            legs = listOf(
+                LegInfo(
+                    tripId = "t1",
+                    routeShort = "ICE 1007",
+                    trainCat = "ICE",
+                    fromId = "s_ma",
+                    fromName = "Mannheim Hbf",
+                    toId = "s_vai",
+                    toName = "Vaihingen (Enz)",
+                    depMin = 600,
+                    arrMin = 625,
+                    depTrack = "4",
+                    arrTrack = "2",
+                    boardingSuggestion = BoardingPositionSuggestion(
+                        bucket = BoardingBucket.FRONT,
+                        sectorRange = "A–B",
+                        coachRange = "11–12",
+                        estimatedSavingsM = 95,
+                        estimatedSavingsSec = 70,
+                        tier = BoardingTier.TIER_B,
+                        confidence = 0.85,
+                        rationale = "Close to escalator at Vaihingen",
+                    ),
+                ),
+                LegInfo(
+                    tripId = "t2",
+                    routeShort = "RE 1",
+                    trainCat = "RE",
+                    fromId = "s_vai",
+                    fromName = "Vaihingen (Enz)",
+                    toId = "s_st",
+                    toName = "Stuttgart Hbf",
+                    depMin = 635,
+                    arrMin = 690,
+                    depTrack = "3",
+                    arrTrack = "10",
+                ),
+            ),
+            transferNodes = listOf(
+                TransferNode(
+                    stationId = "s_vai",
+                    stationName = "Vaihingen (Enz)",
+                    overrideKey = "vai",
+                    scheduledBufferMin = 10,
+                    effectiveBufferMin = 10,
+                    minTransferMin = 5,
+                    catchProb = 0.88,
+                )
+            ),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 92.0,
+                cvar90DurationMin = 108.0,
+                probNoMissedTransfer = 0.88,
+                probZugbindungLifted20m = 0.14,
+                probFahrgastrechte60m = 0.02,
+                isParetoOptimal = true,
+            ),
+            forecastStatus = ForecastStatus.FULL,
+        )
+        return RouteApiResponse(
+            originName = "Mannheim Hbf",
+            destName = "Stuttgart Hbf",
+            date = BerlinClock.berlinTodayISO(),
+            itineraries = listOf(it1),
+            bestTradeoffId = "dep-1",
+            generations = Generations(1, 10, 5),
+            live = LiveOverlay(matchedTrips = 1200, delayedTrips = 90, lastRefreshSource = "live:realtime.gtfs.de"),
+        )
+    }
+
+    private fun sampleTripResponse(): TripTrajectoryResponse {
+        val stops = GermanRailTraceSimulator.sampleMannheimStuttgartUlmStops(BerlinClock.nowMs() / 1000L)
+        return TripTrajectoryResponse(
+            tripId = "t1",
+            routeShort = "ICE 1007",
+            trainCat = "ICE",
+            originName = "Mannheim Hbf",
+            terminusName = "Stuttgart Hbf",
+            totalStops = stops.size,
+            stops = stops,
+        )
+    }
+
+    private fun createController(
+        isDebug: Boolean = true,
+        locProvider: FakeLocationProvider = FakeLocationProvider(),
+        platform: TestPlatformServices = TestPlatformServices(isDebug),
+    ): Triple<RtrAppController, CoroutineScope, FakeFileSystem> {
+        val (controller, scope, fs, _) = createControllerWithRepo(isDebug, locProvider, platform)
+        return Triple(controller, scope, fs)
+    }
+
+    private data class TestSetup(
+        val controller: RtrAppController,
+        val scope: CoroutineScope,
+        val fs: FakeFileSystem,
+        val prefsRepo: UserPreferencesRepository,
+    )
+
+    private fun createControllerWithRepo(
+        isDebug: Boolean = true,
+        locProvider: FakeLocationProvider = FakeLocationProvider(),
+        platform: TestPlatformServices = TestPlatformServices(isDebug),
+    ): TestSetup {
+        val fs = FakeFileSystem()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val diag = RedactedDiagnosticLog()
+        val endpoint = MutableEndpointProvider(isDebug = isDebug)
+
+        val routeJson = RtrJson.encodeToString(sampleRouteResponse())
+        val tripJson = RtrJson.encodeToString(sampleTripResponse())
+        val stationsJson = RtrJson.encodeToString(
+            listOf(
+                StationSearchItem(id = "e1:4030", name = "Berlin Hbf", dailyDepartures = 5558, lat = 52.525589, lon = 13.369548)
+            )
+        )
+        val nearbyJson = RtrJson.encodeToString(
+            listOf(
+                NearbyStationItem(
+                    id = "e1:4030",
+                    anchorStopId = "4030",
+                    name = "Berlin Hbf",
+                    lat = 52.525589,
+                    lon = 13.369548,
+                    distanceM = 120.0,
+                    departureCount = 5558,
+                )
+            )
+        )
+        val depJson = RtrJson.encodeToString(
+            DeparturesResponse(
+                stationId = "e1:4030",
+                stationName = "Berlin Hbf",
+                lat = 52.525589,
+                lon = 13.369548,
+                fromTs = (BerlinClock.nowMs() / 1000L) - 300L,
+                windowMin = 60,
+                departures = listOf(
+                    DepartureItem(
+                        tripId = "10sf2",
+                        routeShort = "ICE 1007",
+                        trainCat = "ICE",
+                        terminusName = "München Hbf",
+                        stopId = "5600",
+                        stopName = "Berlin Hbf",
+                        stopSeq = 1,
+                        depSched = (BerlinClock.nowMs() / 1000L) - 120L,
+                        depRt = (BerlinClock.nowMs() / 1000L) - 120L,
+                        depDelayMin = 0.0,
+                        track = "4",
+                        nextStopId = "3o5r",
+                        nextStopName = "Berlin Südkreuz",
+                        nextStopLat = 52.4750,
+                        nextStopLon = 13.3653,
+                        nextArrSched = (BerlinClock.nowMs() / 1000L) + 120L,
+                    )
+                ),
+            )
+        )
+        val healthJson = RtrJson.encodeToString(
+            HealthResponse(status = "ok", defaultDate = "2026-12-25", buildSha = "abc123", ready = true)
+        )
+        val readyzJson = RtrJson.encodeToString(ReadyzResponse(ready = true, timetableLoaded = true))
+        val bottlenecksJson = """{"generations":{"timetable":1,"overlay":1,"forecast":1},"min_events_used":100,"rows":[{"station_key":"e1:1ok1","name":"München Hbf","n_events":250,"avg_delay":2.1,"avg_added_delay":0.7,"p_gt5":0.1,"p_gt15":0.03,"cancel_rate":0.01,"rho":0.0}]}"""
+
+        val engine = MockEngine { request ->
+            val path = request.url.encodedPath
+            val jsonHeaders = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            when {
+                path == "/api/route" -> respond(routeJson, HttpStatusCode.OK, jsonHeaders)
+                path == "/api/trip" -> respond(tripJson, HttpStatusCode.OK, jsonHeaders)
+                path == "/api/stations" -> respond(stationsJson, HttpStatusCode.OK, jsonHeaders)
+                path == "/api/stations/nearby" -> respond(nearbyJson, HttpStatusCode.OK, jsonHeaders)
+                path == "/api/departures" -> respond(depJson, HttpStatusCode.OK, jsonHeaders)
+                path == "/api/health" -> respond(healthJson, HttpStatusCode.OK, jsonHeaders)
+                path == "/readyz" -> respond(readyzJson, HttpStatusCode.OK, jsonHeaders)
+                path == "/api/bottlenecks" -> respond(bottlenecksJson, HttpStatusCode.OK, jsonHeaders)
+                else -> respond("{}", HttpStatusCode.NotFound, jsonHeaders)
+            }
+        }
+
+        val apiClient = RtrApiClient(endpoint, createRtrHttpClient(engine), diag)
+        val liveSync = LiveSyncEngine(apiClient, endpoint, scope, diagnosticLog = diag)
+        val id = ++dsCounter
+        val ds = UserPreferencesRepository.createDataStore(
+            fileSystem = fs,
+            scope = scope,
+            producePath = { "/test_prefs_$id.preferences_pb".toPath() },
+        )
+        val prefsRepo = UserPreferencesRepository(ds, isDebug = isDebug)
+        val cache = OfflineSnapshotCache(baseDir = "/test_cache_$id".toPath(), fileSystem = fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = apiClient,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefsRepo,
+            offlineCache = cache,
+            locationProvider = locProvider,
+            diagnosticLog = diag,
+            platformServices = platform,
+        )
+        return TestSetup(controller, scope, fs, prefsRepo)
+    }
+
+    @Test
+    fun plannerSearchNavigationAndWhatIfFlow() = runBlocking {
+        val (controller, scope, _) = createController()
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+            val st = controller.state.value
+            assertNotNull(st.planner.routeData)
+            assertEquals("Mannheim Hbf", st.planner.routeData.originName)
+
+            controller.updateSearch { it.copy(sort = SortMode.BEST, pareto = true) }
+            assertEquals(SortMode.BEST, controller.state.value.planner.search.sort)
+            assertEquals(true, controller.state.value.planner.search.pareto)
+
+            controller.openConnectionDetail("dep-1")
+            assertTrue(controller.state.value.activeRoute is RtrRoute.ConnectionDetail)
+
+            controller.injectDisruption("t1", delayMin = 15, canceled = false)
+            assertEquals(15, controller.state.value.simOverrides["t1"]?.delayMin)
+            controller.clearSim()
+            assertTrue(controller.state.value.simOverrides.isEmpty())
+
+            controller.openTripTrajectory("dep-1", "t1")
+            assertTrue(controller.state.value.activeRoute is RtrRoute.TripTrajectory)
+            assertTrue(controller.navigateBack())
+            assertTrue(controller.state.value.activeRoute is RtrRoute.ConnectionDetail)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun nearestStationAndModeAAndModeBAndSettings() = runBlocking {
+        val loc = FakeLocationProvider()
+        val platform = TestPlatformServices(isDebug = true)
+        val (controller, scope, _) = createController(isDebug = true, locProvider = loc, platform = platform)
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+            loc.emit(LocationFix(lat = 52.5250, lon = 13.3690, accuracyM = 10.0, timestampMs = BerlinClock.nowMs(), isMock = true))
+
+            controller.pickNearestStation("from")
+            awaitCondition { controller.state.value.planner.search.from == "Berlin Hbf" }
+            assertEquals("Berlin Hbf", controller.state.value.planner.search.from)
+
+            // Mode B stationary guard
+            val nowMs = BerlinClock.nowMs()
+            controller.runModeBIdentification(
+                listOf(
+                    LocationFix(52.5255, 13.3695, 10.0, speedMps = 0.2, timestampMs = nowMs - 10_000L, isMock = true),
+                    LocationFix(52.5255, 13.3695, 10.0, speedMps = 0.4, timestampMs = nowMs, isMock = true),
+                )
+            )
+            awaitCondition { controller.state.value.modeB.result != null }
+            assertEquals(AbstainReason.STATIONARY_AT_HUB, controller.state.value.modeB.result?.abstainReason)
+
+            // Mode B moving along Berlin Hbf -> Berlin Südkreuz
+            val bearing = GeoMath.initialBearingDeg(52.525589, 13.369548, 52.4750, 13.3653)
+            controller.runModeBIdentification(
+                listOf(
+                    LocationFix(52.5150, 13.3687, 10.0, speedMps = 26.0, bearingDeg = bearing, timestampMs = nowMs - 10_000L, isMock = true),
+                    LocationFix(52.5000, 13.3674, 10.0, speedMps = 28.0, bearingDeg = bearing, timestampMs = nowMs, isMock = true),
+                )
+            )
+            awaitCondition { controller.state.value.modeB.result?.primaryMatch != null }
+            assertEquals("ICE 1007", controller.state.value.modeB.result?.primaryMatch?.departure?.routeShort)
+
+            // Mode A start/stop tracking
+            val itin = controller.state.value.planner.routeData!!.itineraries.first()
+            controller.startTrackingItinerary(itin)
+            awaitCondition { controller.state.value.tracking != null }
+            assertEquals(1, platform.fgsStartedCount)
+            assertNotNull(controller.state.value.tracking)
+            assertEquals(TrackingState.PRE_BOARDING, controller.state.value.tracking?.progress?.state)
+            controller.stopTracking()
+            assertEquals(1, platform.fgsStoppedCount)
+            assertNull(controller.state.value.tracking)
+
+            // Hotspots tab & Health diagnostics
+            controller.selectTab(RtrTab.HOTSPOTS)
+            awaitCondition { controller.state.value.hotspots.rows.isNotEmpty() }
+            assertFalse(controller.state.value.hotspots.rows.isEmpty())
+            assertEquals("München Hbf", controller.state.value.hotspots.rows.first().name)
+
+            controller.selectTab(RtrTab.SETTINGS)
+            awaitCondition { controller.state.value.healthDiagnostics.readyz != null }
+            assertEquals(true, controller.state.value.healthDiagnostics.readyz?.ready)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun releaseEndpointRejectsHttp() = runBlocking {
+        val (controller, scope, _) = createController(isDebug = false)
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+            controller.saveEndpointUrl("http://100.83.241.12:8084")
+            assertNotNull(controller.state.value.endpointSaveError)
+            assertTrue(controller.state.value.endpointSaveError!!.contains("HTTPS", ignoreCase = true))
+
+            controller.saveEndpointUrl("https://rtr.example.de")
+            awaitCondition { controller.state.value.prefs.endpointUrl == "https://rtr.example.de" }
+            assertNull(controller.state.value.endpointSaveError)
+            assertEquals("https://rtr.example.de", controller.state.value.prefs.endpointUrl)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun s101RecoveryMergeAndRerouteFlow() = runBlocking {
+        val (controller, scope, _) = createController()
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+
+            val fallback = FallbackOption(
+                nextTripId = "10sf2",
+                nextRouteShort = "ICE 1007",
+                nextDepMin = 640,
+                expectedFinalArrMin = 710.0,
+                scheduledFinalArrMin = 700,
+                jointProb = 0.25,
+                isRecoveryFallback = true,
+                fallbackLegs = listOf(
+                    FallbackLeg(
+                        tripId = "10sf2",
+                        fromId = "s_vai",
+                        toId = "s_st",
+                        routeShort = "ICE 1007",
+                        fromName = "Vaihingen (Enz)",
+                        toName = "Stuttgart Hbf",
+                        depMin = 640,
+                        arrMin = 700,
+                    )
+                ),
+            )
+            controller.openRecoverySheet(
+                stationId = "e1:4030",
+                stationName = "Vaihingen (Enz)",
+                scheduledTransferDepMin = 635,
+                fallbacks = listOf(fallback),
+                planScheduledArrMin = 690,
+                destName = "Stuttgart Hbf",
+            )
+            awaitCondition { !controller.state.value.recovery.loading }
+            val rec = controller.state.value.recovery
+            assertTrue(rec.visible)
+            assertTrue(rec.mergedCandidates.any { it.tripId == "10sf2" && it.source == RecoverySource.MATCHED_BOTH })
+
+            controller.inspectRecoveryTrip("10sf2")
+            assertFalse(controller.state.value.recovery.visible)
+            assertTrue(controller.state.value.activeRoute is RtrRoute.TripTrajectory)
+
+            controller.rerouteFromRecoveryHub("Vaihingen (Enz)", "Stuttgart Hbf")
+            assertEquals("Vaihingen (Enz)", controller.state.value.planner.search.from)
+            assertEquals("Stuttgart Hbf", controller.state.value.planner.search.to)
+            assertEquals(RtrTab.PLANNER, controller.state.value.currentTab)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun s201SavedCorridorsShortcutSyncAndReverseFlow() = runBlocking {
+        val platform = TestPlatformServices(isDebug = true)
+        val (controller, scope, _) = createController(platform = platform)
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+            controller.updateSearch { it.copy(from = "Mannheim Hbf", to = "Stuttgart Hbf") }
+
+            controller.saveCurrentCorridor("Home ↔ Uni")
+            awaitCondition { controller.state.value.prefs.savedCorridors.isNotEmpty() }
+            val saved = controller.state.value.prefs.savedCorridors.first()
+            assertEquals("Home ↔ Uni", saved.label)
+            assertEquals("Mannheim Hbf", saved.fromName)
+            assertEquals("Stuttgart Hbf", saved.toName)
+            assertTrue(platform.syncedCorridors.any { it.id == saved.id })
+
+            controller.launchCorridor(saved, reverse = true)
+            assertEquals("Stuttgart Hbf", controller.state.value.planner.search.from)
+            assertEquals("Mannheim Hbf", controller.state.value.planner.search.to)
+
+            controller.openCorridorById(saved.id)
+            assertEquals("Mannheim Hbf", controller.state.value.planner.search.from)
+            assertEquals("Stuttgart Hbf", controller.state.value.planner.search.to)
+
+            controller.deleteCorridor(saved.id)
+            awaitCondition { controller.state.value.prefs.savedCorridors.isEmpty() }
+            assertTrue(platform.syncedCorridors.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun coldStartShortcutResumeStartsTrackingAndFgsGuardSkipsNotificationWhenInactive() = runBlocking {
+        val loc = FakeLocationProvider()
+        val platform = TestPlatformServices(isDebug = true, startFgsResult = true)
+        val (controller, scope, _, prefsRepo) = createControllerWithRepo(locProvider = loc, platform = platform)
+        try {
+            prefsRepo.setPinnedTrip(
+                PinnedTripMetadata(
+                    tripId = "t1",
+                    date = BerlinClock.berlinTodayISO(),
+                    depId = "dep-1",
+                    fromId = "s_ma",
+                    toId = "s_st",
+                    routeTitle = "Mannheim → Stuttgart",
+                )
+            )
+            // Invoke shortcut BEFORE start() (cold start)
+            controller.openCorridorById(RtrAppController.SHORTCUT_RESUME_TRIP_ID)
+            controller.start()
+
+            awaitCondition { controller.state.value.tracking != null }
+            assertEquals(1, platform.fgsStartedCount)
+            assertTrue(controller.state.value.activeRoute is RtrRoute.TripTrajectory)
+
+            // Unknown shortcut after prefs loaded safely does nothing
+            val routeBefore = controller.state.value.activeRoute
+            controller.openCorridorById("nonexistent_corridor_id")
+            assertEquals(routeBefore, controller.state.value.activeRoute)
+            controller.stopTracking()
+        } finally {
+            scope.cancel()
+        }
+
+        // Now verify fgsActive == false suppresses updateTripTrackingNotification
+        val loc2 = FakeLocationProvider()
+        val platformNoFgs = TestPlatformServices(isDebug = true, startFgsResult = false)
+        val (controller2, scope2, _) = createController(locProvider = loc2, platform = platformNoFgs)
+        try {
+            controller2.start()
+            awaitCondition { controller2.state.value.planner.routeData != null }
+            val itin = controller2.state.value.planner.routeData!!.itineraries.first()
+            controller2.startTrackingItinerary(itin)
+            awaitCondition { controller2.state.value.tracking != null }
+            assertFalse(controller2.state.value.tracking!!.fgsActive)
+
+            val stops = GermanRailTraceSimulator.sampleMannheimStuttgartUlmStops(BerlinClock.nowMs() / 1000L)
+            val trace = GermanRailTraceSimulator.generateCorridorTrace(stops, BerlinClock.nowMs() - 10_000L, stepMs = 5_000L)
+            loc2.emit(trace[1])
+            delay(50L)
+            assertEquals(0, platformNoFgs.fgsUpdateCount)
+            controller2.stopTracking()
+        } finally {
+            scope2.cancel()
+        }
+    }
+
+    @Test
+    fun modeBAwaitsPermissionWithoutShowingSpinner() = runBlocking {
+        val loc = FakeLocationProvider()
+        val permDeferred = CompletableDeferred<LocationPermissionStatus>()
+        val platform = TestPlatformServices(
+            isDebug = true,
+            locationPermission = LocationPermissionStatus.DENIED,
+        )
+        platform.onRequestLocation = {
+            val granted = permDeferred.await()
+            platform.locationPermission = granted
+            granted
+        }
+        val (controller, scope, _) = createController(isDebug = true, locProvider = loc, platform = platform)
+        try {
+            controller.openModeBSheet(autoIdentify = true)
+            val awaiting = controller.state.value.modeB
+            assertTrue(awaiting.visible)
+            assertTrue(awaiting.awaitingPermission)
+            assertFalse(awaiting.loading)
+            assertNull(awaiting.error)
+
+            // Deny permission -> exits awaitingPermission and loading, shows error
+            permDeferred.complete(LocationPermissionStatus.DENIED)
+            awaitCondition { !controller.state.value.modeB.awaitingPermission && controller.state.value.modeB.error != null }
+            assertFalse(controller.state.value.modeB.loading)
+            assertNotNull(controller.state.value.modeB.error)
+
+            // Grant permission on retry -> leaves awaitingPermission, enters loading, completes with result
+            val grantDeferred = CompletableDeferred<LocationPermissionStatus>()
+            val nowMs = BerlinClock.nowMs()
+            loc.emit(LocationFix(52.5255, 13.3695, 10.0, speedMps = 0.2, timestampMs = nowMs - 10_000L, isMock = true))
+            platform.onRequestLocation = {
+                val granted = grantDeferred.await()
+                platform.locationPermission = granted
+                granted
+            }
+            controller.runModeBIdentification()
+            awaitCondition { controller.state.value.modeB.awaitingPermission }
+            assertFalse(controller.state.value.modeB.loading)
+
+            grantDeferred.complete(LocationPermissionStatus.GRANTED_FINE)
+            awaitCondition { controller.state.value.modeB.result != null }
+            assertFalse(controller.state.value.modeB.awaitingPermission)
+            assertFalse(controller.state.value.modeB.loading)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun startTrackingSkipsNotificationPermissionWhenLocationDenied() = runBlocking {
+        val locDenied = FakeLocationProvider()
+        val platformDenied = TestPlatformServices(
+            isDebug = true,
+            locationPermission = LocationPermissionStatus.DENIED,
+        )
+        val (controllerDenied, scopeDenied, _) = createController(
+            isDebug = true,
+            locProvider = locDenied,
+            platform = platformDenied,
+        )
+        try {
+            controllerDenied.start()
+            awaitCondition { controllerDenied.state.value.planner.routeData != null }
+            val itin = controllerDenied.state.value.planner.routeData!!.itineraries.first()
+            controllerDenied.startTrackingItinerary(itin)
+            awaitCondition { controllerDenied.state.value.tracking != null }
+            assertEquals(1, platformDenied.locationPermissionRequestCount)
+            assertEquals(0, platformDenied.notificationPermissionRequestCount)
+            assertEquals(0, platformDenied.fgsStartedCount)
+            assertFalse(controllerDenied.state.value.tracking!!.fgsActive)
+            controllerDenied.stopTracking()
+        } finally {
+            scopeDenied.cancel()
+        }
+
+        val locGranted = FakeLocationProvider()
+        val platformGranted = TestPlatformServices(
+            isDebug = true,
+            locationPermission = LocationPermissionStatus.GRANTED_FINE,
+        )
+        val (controllerGranted, scopeGranted, _) = createController(
+            isDebug = true,
+            locProvider = locGranted,
+            platform = platformGranted,
+        )
+        try {
+            controllerGranted.start()
+            awaitCondition { controllerGranted.state.value.planner.routeData != null }
+            val itin = controllerGranted.state.value.planner.routeData!!.itineraries.first()
+            controllerGranted.startTrackingItinerary(itin)
+            awaitCondition { controllerGranted.state.value.tracking != null }
+            assertEquals(0, platformGranted.locationPermissionRequestCount)
+            assertEquals(1, platformGranted.notificationPermissionRequestCount)
+            assertEquals(1, platformGranted.fgsStartedCount)
+            assertTrue(controllerGranted.state.value.tracking!!.fgsActive)
+            controllerGranted.stopTracking()
+        } finally {
+            scopeGranted.cancel()
+        }
+    }
+}
