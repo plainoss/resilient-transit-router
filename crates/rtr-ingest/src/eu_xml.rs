@@ -453,6 +453,11 @@ pub fn decode_siri_et_into_overlay(
                 crate::crosswalk::format_fv_train_number_override(&norm_cat, raw_num, tr_cls)
         {
             trip_rt.train_number_override = Some(value);
+            trip_rt.train_number_provenance = Some(rtr_timetable::OverrideProvenance {
+                source_id: feed_id.to_string(),
+                license_tag: license_tag.to_string(),
+                recorded_at: Some(trip_obs_ts),
+            });
         }
 
         let mut prov_updates: Vec<(usize, StopProvenance)> =
@@ -549,6 +554,20 @@ pub fn decode_siri_et_into_overlay(
                     *existing = live;
                 } else {
                     trip_rt.track_overrides.push((pos_u32, live));
+                }
+                let prov = rtr_timetable::OverrideProvenance {
+                    source_id: feed_id.to_string(),
+                    license_tag: license_tag.to_string(),
+                    recorded_at: Some(call_obs_ts),
+                };
+                if let Some((_, existing_p)) = trip_rt
+                    .track_override_provenance
+                    .iter_mut()
+                    .find(|(p, _)| *p == pos_u32)
+                {
+                    *existing_p = prov;
+                } else {
+                    trip_rt.track_override_provenance.push((pos_u32, prov));
                 }
             }
 
