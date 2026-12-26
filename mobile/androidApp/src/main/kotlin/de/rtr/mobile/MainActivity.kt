@@ -155,6 +155,7 @@ class MainActivity : ComponentActivity(), AndroidPlatformServices.PermissionRequ
     }
 
     override suspend fun requestLocation(requireFine: Boolean): LocationPermissionStatus {
+        pendingLocationDeferred?.cancel()
         val deferred = CompletableDeferred<LocationPermissionStatus>()
         pendingLocationDeferred = deferred
         val perms = if (requireFine) {
@@ -168,6 +169,7 @@ class MainActivity : ComponentActivity(), AndroidPlatformServices.PermissionRequ
 
     override suspend fun requestNotifications(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        pendingNotifDeferred?.cancel()
         val deferred = CompletableDeferred<Boolean>()
         pendingNotifDeferred = deferred
         notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)

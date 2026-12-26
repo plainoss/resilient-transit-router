@@ -390,6 +390,8 @@ object PlannerDomain {
         if (domDiff != 0) return domDiff
         val scoreDiff = winScore(a).compareTo(winScore(b))
         if (scoreDiff != 0) return scoreDiff
+        val transfersDiff = a.transfers.compareTo(b.transfers)
+        if (transfersDiff != 0) return transfersDiff
         val depDiff = a.depMin.compareTo(b.depMin)
         if (depDiff != 0) return depDiff
         val arrDiff = a.scheduledArrMin.compareTo(b.scheduledArrMin)
@@ -883,23 +885,36 @@ object PlannerDomain {
         fun expArrOf(x: ResilientItinerary): Double = x.metrics.expectedArrMin ?: itinEffArr(x)
         fun cvarArrOf(x: ResilientItinerary): Double = x.metrics.cvar90ArrMin ?: expArrOf(x)
 
-        val winMinExp = active.minOf { expDurOf(it) }
+        val forecastedActive = active.filter { it.metrics.hasForecast == true }
+        val winMinExp = (forecastedActive.ifEmpty { active }).minOf { expDurOf(it) }
+        fun reliableOkOf(x: ResilientItinerary): Double? {
+            if (x.transfers == 0) return 1.0
+            val p = x.metrics.probNoMissedTransfer
+            return if (p != null && p.isFinite()) p.coerceIn(0.0, 1.0) else null
+        }
         val winScore: (ResilientItinerary) -> Double = { r ->
             val exp = expDurOf(r)
             val cvar = cvarDurOf(r)
             val speedExcess = max(0.0, exp - (winMinExp + 18.0))
-            exp + 0.16 * (cvar - exp) + 0.8 * speedExcess
+            val ok = reliableOkOf(r)
+            // Real-world friction of missing Plan A and scrambling onto a fallback (~4m at 0% on-plan).
+            val missPenalty = if (r.transfers > 0 && ok != null) 4.0 * (1.0 - ok) else 0.0
+            exp + 0.16 * (cvar - exp) + 0.8 * speedExcess + missPenalty
         }
 
         val arrivalDominatedBy = LinkedHashMap<String, ResilientItinerary>()
         if (wActive) {
             for (r in active) {
                 val rIp = isInProgressFn != null && isInProgressFn(r)
+                val rOk = reliableOkOf(r)
                 var bestDom: ResilientItinerary? = null
                 for (a in active) {
-                    if (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(r)) continue
                     val aIp = isInProgressFn != null && isInProgressFn(a)
                     if (aIp && !rIp) continue
+                    if (a.metrics.hasForecast != true && r.metrics.hasForecast == true) continue
+                    if (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(r)) continue
+                    val aOk = reliableOkOf(a)
+                    if (aOk != null && rOk != null && aOk < 0.5 && rOk >= 0.5) continue
                     if (
                         a.depMin < r.depMin &&
                         expArrOf(a) <= expArrOf(r) &&
@@ -917,8 +932,8 @@ object PlannerDomain {
             }
         }
 
-        val nonDom = active.filter { it.id !in arrivalDominatedBy }
-        val pool = nonDom.ifEmpty { active }
+        val forecastedNonDom = forecastedActive.filter { it.id !in arrivalDominatedBy }
+        val pool = forecastedNonDom.ifEmpty { forecastedActive }
         val bestInWinId = pool.sortedWith { a, b ->
             val ipDiff = (if (isInProgressFn != null && isInProgressFn(a)) 1 else 0) -
                 (if (isInProgressFn != null && isInProgressFn(b)) 1 else 0)
@@ -927,6 +942,8 @@ object PlannerDomain {
             if (uDiff != 0) return@sortedWith uDiff
             val sDiff = winScore(a).compareTo(winScore(b))
             if (sDiff != 0) return@sortedWith sDiff
+            val tDiff = a.transfers.compareTo(b.transfers)
+            if (tDiff != 0) return@sortedWith tDiff
             a.depMin.compareTo(b.depMin)
         }.firstOrNull()?.id
 
@@ -942,6 +959,19 @@ object PlannerDomain {
         val theta = s.theta?.takeIf { it.isFinite() } ?: style.theta
         val miss = s.miss ?: style.missPenalty
         return EffectiveStyleParams(style = style, theta = theta, miss = miss)
+    }
+
+    fun shouldResetHubWalkOnStep(nextWalkMin: Int, defaultWalkMin: Int?): Boolean =
+        defaultWalkMin != null && nextWalkMin == defaultWalkMin
+
+    fun isTransferWalkPending(
+        tn: TransferNode,
+        overrideWalkMin: Int?,
+        isLoading: Boolean,
+    ): Boolean = if (overrideWalkMin != null) {
+        overrideWalkMin != tn.minTransferMin || (tn.isUserOverride != true && isLoading)
+    } else {
+        tn.isUserOverride == true && isLoading
     }
 
     fun isStayOnBoardFallback(incLeg: LegInfo?, fb: FallbackOption?): Boolean {

@@ -234,8 +234,10 @@ fun RecoverySheet(
                                         )
                                     }
                                 }
-                                val depTimeText = BerlinClock.fmtTime(cand.effectiveDepMin)
                                 val delayInt = cand.depDelayMin?.roundToInt() ?: 0
+                                val depTimeText = BerlinClock.fmtTime(
+                                    if (!cand.liveCanceled && delayInt > 0) cand.scheduledDepMin else cand.effectiveDepMin
+                                )
                                 val delaySuffix = if (!cand.liveCanceled && delayInt > 0) " (+${delayInt}m)" else ""
                                 Text(
                                     text = "$depTimeText$delaySuffix",

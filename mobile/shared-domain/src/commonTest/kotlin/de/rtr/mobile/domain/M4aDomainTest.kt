@@ -235,6 +235,61 @@ class M4aDomainTest {
     }
 
     @Test
+    fun hubWalkStepHelpersAndWindowRankingMatchOriginMain() {
+        assertTrue(PlannerDomain.shouldResetHubWalkOnStep(7, 7))
+        assertEquals(false, PlannerDomain.shouldResetHubWalkOnStep(8, 7))
+        val defTn = TransferNode(
+            stationId = "s",
+            stationName = "Hub",
+            scheduledBufferMin = 10,
+            minTransferMin = 7,
+            walkMinBound = 4,
+            walkMaxBound = 15,
+            isUserOverride = false,
+        )
+        val ovTn = defTn.copy(minTransferMin = 9, isUserOverride = true)
+        assertTrue(PlannerDomain.isTransferWalkPending(defTn, 9, isLoading = false))
+        assertEquals(false, PlannerDomain.isTransferWalkPending(ovTn, 9, isLoading = false))
+        assertTrue(PlannerDomain.isTransferWalkPending(ovTn, null, isLoading = true))
+        assertEquals(false, PlannerDomain.isTransferWalkPending(ovTn, null, isLoading = false))
+
+        // Unforecasted faster row must NOT steal Window best from forecasted row (a255729)
+        val unforecasted = ResilientItinerary(
+            id = "u1",
+            depMin = 600,
+            scheduledArrMin = 650,
+            scheduledDurationMin = 50.0,
+            transfers = 0,
+            legs = emptyList(),
+            metrics = McMetrics(hasForecast = false),
+        )
+        val forecasted = ResilientItinerary(
+            id = "f1",
+            depMin = 605,
+            scheduledArrMin = 665,
+            scheduledDurationMin = 60.0,
+            transfers = 1,
+            legs = emptyList(),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 62.0,
+                cvar90DurationMin = 70.0,
+                expectedArrMin = 667.0,
+                cvar90ArrMin = 675.0,
+                probNoMissedTransfer = 0.9,
+            ),
+        )
+        val ranking = PlannerDomain.computeWindowRanking(listOf(unforecasted, forecasted), wActive = true)
+        assertEquals("f1", ranking.bestInWinId)
+        assertEquals(false, "f1" in ranking.arrivalDominatedBy)
+
+        // Direct (0 transfers) beats 1-transfer on equal winScore tie-break
+        val direct = forecasted.copy(id = "d1", transfers = 0, depMin = 610)
+        val tieRank = PlannerDomain.computeWindowRanking(listOf(forecasted, direct), wActive = false)
+        assertEquals("d1", tieRank.bestInWinId)
+    }
+
+    @Test
     fun savedCorridorBuildsFoldedIdAndReversesCleanly() {
         val corr = SavedCorridor(
             id = SavedCorridor.buildId("München Hbf", "Würzburg Hbf"),

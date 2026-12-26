@@ -264,6 +264,7 @@ class RtrAppController(
     private var fromAcJob: Job? = null
     private var toAcJob: Job? = null
     private var hubWalkDebounceJob: Job? = null
+    private var startTrackingJob: Job? = null
     private var trackingJob: Job? = null
     private var trackingTickJob: Job? = null
     private var modeBJob: Job? = null
@@ -1008,6 +1009,8 @@ class RtrAppController(
 
         val currentSearch = dataSearch ?: search
         val date = dataDate ?: activeDataDate
+        val expectedSeq = fetchSeq
+        val expectedSearchKey = dataSearchKey
         scope.launch {
             _state.update { it.copy(planner = it.planner.copy(pagerBusy = "later", pagerError = null)) }
             try {
@@ -1031,6 +1034,7 @@ class RtrAppController(
                     )
                     when (val res = apiClient.getRoute(params)) {
                         is ApiResult.Success -> {
+                            if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                             if (res.data.date != routeData.date) {
                                 through = BerlinClock.SERVICE_DAY_END_MIN
                                 exhausted = true
@@ -1055,12 +1059,14 @@ class RtrAppController(
                             if (exhausted) break
                         }
                         is ApiResult.HttpError -> {
+                            if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                             _state.update {
                                 it.copy(planner = it.planner.copy(pagerBusy = null, pagerError = "Couldn't load later connections: ${res.message}"))
                             }
                             return@launch
                         }
                         is ApiResult.NetworkError -> {
+                            if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                             _state.update {
                                 it.copy(planner = it.planner.copy(pagerBusy = null, pagerError = "Couldn't load later connections: ${res.message}"))
                             }
@@ -1070,6 +1076,7 @@ class RtrAppController(
                     }
                 }
 
+                if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                 loadedThroughMin = through
                 val updatedRoute = routeData.copy(itineraries = currentList)
                 _state.update {
@@ -1093,7 +1100,9 @@ class RtrAppController(
                     }
                 }
             } finally {
-                _state.update { it.copy(planner = it.planner.copy(pagerBusy = null)) }
+                if (fetchSeq == expectedSeq && dataSearchKey == expectedSearchKey) {
+                    _state.update { it.copy(planner = it.planner.copy(pagerBusy = null)) }
+                }
             }
         }
     }
@@ -1120,6 +1129,8 @@ class RtrAppController(
         val currentSearch = dataSearch ?: search
         val date = dataDate ?: routeData.date
         val fastestOnly = search.fastest != false
+        val expectedSeq = fetchSeq
+        val expectedSearchKey = dataSearchKey
 
         scope.launch {
             _state.update { it.copy(planner = it.planner.copy(pagerBusy = "earlier", pagerError = null)) }
@@ -1148,16 +1159,19 @@ class RtrAppController(
                         )
                         when (val res = apiClient.getRoute(params)) {
                             is ApiResult.Success -> {
+                                if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                                 working = PlannerDomain.mergeItineraries(working, res.data.itineraries).first
                                 cursor = PlannerDomain.pageCoveredThrough(res.data, res.data.itineraries.size, upper, cursor)
                             }
                             is ApiResult.HttpError -> {
+                                if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                                 _state.update {
                                     it.copy(planner = it.planner.copy(pagerBusy = null, pagerError = "Couldn't load earlier connections: ${res.message}"))
                                 }
                                 return@launch
                             }
                             is ApiResult.NetworkError -> {
+                                if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                                 _state.update {
                                     it.copy(planner = it.planner.copy(pagerBusy = null, pagerError = "Couldn't load earlier connections: ${res.message}"))
                                 }
@@ -1178,6 +1192,7 @@ class RtrAppController(
                     target = max(0, target - 120)
                 }
 
+                if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                 loadedMinDepMin = target
                 minDepOverride = target
                 val updated = routeData.copy(itineraries = currentList)
@@ -1194,7 +1209,9 @@ class RtrAppController(
                     updateSearch { it.copy(winStart = target, winSpan = baseSpan + max(0, baseStart - target)) }
                 }
             } finally {
-                _state.update { it.copy(planner = it.planner.copy(pagerBusy = null)) }
+                if (fetchSeq == expectedSeq && dataSearchKey == expectedSearchKey) {
+                    _state.update { it.copy(planner = it.planner.copy(pagerBusy = null)) }
+                }
             }
         }
     }
@@ -1509,14 +1526,19 @@ class RtrAppController(
         startTrackingInternal(meta, null, prefetchedTrip = trip)
     }
 
-    fun startTrackingDeparture(dep: DepartureItem, stationName: String) {
-        val date = _state.value.planner.berlinDate
+    fun startTrackingDeparture(
+        dep: DepartureItem,
+        stationName: String,
+        dateOverride: String? = null,
+        toIdOverride: String? = null,
+    ) {
+        val date = dateOverride?.takeIf { it.isNotBlank() } ?: _state.value.planner.berlinDate
         val meta = PinnedTripMetadata(
             tripId = dep.tripId,
             date = date,
             depId = null,
             fromId = dep.stopId,
-            toId = null,
+            toId = toIdOverride?.takeIf { it.isNotBlank() },
             routeTitle = "${dep.routeShort} · ${StationUtils.shortHubName(stationName)} → ${StationUtils.shortHubName(dep.terminusName)}",
         )
         startTrackingInternal(meta, null)
@@ -1538,11 +1560,12 @@ class RtrAppController(
         itinerary: ResilientItinerary?,
         prefetchedTrip: TripTrajectoryResponse? = null,
     ) {
+        startTrackingJob?.cancel()
         trackingJob?.cancel()
         trackingTickJob?.cancel()
         lastNotifiedAlertStop = null
 
-        scope.launch {
+        startTrackingJob = scope.launch {
             prefsRepo.setPinnedTrip(meta)
             prefsRepo.setGpsConsentAcknowledged(true)
 
@@ -1719,6 +1742,8 @@ class RtrAppController(
     }
 
     fun stopTracking() {
+        startTrackingJob?.cancel()
+        startTrackingJob = null
         trackingJob?.cancel()
         trackingTickJob?.cancel()
         trackingJob = null
@@ -1925,6 +1950,7 @@ class RtrAppController(
             endpointProvider.updateBaseUrl(normalized)
             lastRouteEtag = null
             hotspotsEtag = null
+            lastCommittedGen = null
             _state.update {
                 it.copy(
                     endpointSaveError = null,
@@ -2180,7 +2206,12 @@ class RtrAppController(
         val matchedDep = _state.value.recovery.departures.firstOrNull { it.tripId == candidate.tripId }
         closeRecoverySheet()
         if (matchedDep != null) {
-            startTrackingDeparture(matchedDep, stationName)
+            startTrackingDeparture(
+                dep = matchedDep,
+                stationName = stationName,
+                dateOverride = date,
+                toIdOverride = candidate.fallbackLegs.lastOrNull()?.toId,
+            )
             openTripTrajectory(depId = null, tripId = matchedDep.tripId, date = date)
             return
         }

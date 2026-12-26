@@ -248,7 +248,7 @@ fun ConnectionDetailScreen(
         )
         HorizontalDivider(thickness = 1.dp, color = rtr.subtleDivider)
 
-        if (uiState.planner.isRevalidating) {
+        if (uiState.planner.loading || uiState.planner.isRevalidating) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
@@ -1232,8 +1232,19 @@ fun ConnectionDetailScreen(
                                 val ovKey = tn.overrideKey ?: tn.stationId
                                 val defWalk = tn.defaultWalkMin ?: tn.minTransferMin
                                 val floorWalk = tn.floorWalkMin ?: defWalk
-                                val activeWalkMin = hubWalks[ovKey]?.walkMin ?: tn.minTransferMin
-                                val isCustomWalk = ovKey in hubWalks
+                                val ovWalkMin = hubWalks[ovKey]?.walkMin
+                                val isDetailLoading = uiState.planner.loading || uiState.planner.isRevalidating
+                                val isResettingWalk = ovWalkMin == null && tn.isUserOverride == true && isDetailLoading
+                                val isWalkPending = PlannerDomain.isTransferWalkPending(tn, ovWalkMin, isDetailLoading)
+                                val activeWalkMin = ovWalkMin ?: if (isResettingWalk) defWalk else tn.minTransferMin
+                                val isCustomWalk = ovWalkMin != null || (tn.isUserOverride == true && !isDetailLoading)
+                                val stepWalk: (Int) -> Unit = { nextMin ->
+                                    if (PlannerDomain.shouldResetHubWalkOnStep(nextMin, defWalk)) {
+                                        controller.resetHubWalk(ovKey)
+                                    } else {
+                                        controller.setHubWalk(ovKey, nextMin, hubShort)
+                                    }
+                                }
                                 val effBuf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
                                 val isWalkTooLong = activeWalkMin > effBuf
                                 val risk = PlannerDomain.transferRiskAssessment(it, tn, li, simOverrides.keys.toList())
@@ -1361,7 +1372,11 @@ fun ConnectionDetailScreen(
                                                 }
                                             }
                                             Text(
-                                                text = "Walk: ${activeWalkMin}m (default ${defWalk}m · min ~${floorWalk}m)",
+                                                text = if (isWalkPending) {
+                                                    "Walk: ${activeWalkMin}m (updating… · default ${defWalk}m · min ~${floorWalk}m)"
+                                                } else {
+                                                    "Walk: ${activeWalkMin}m (default ${defWalk}m · min ~${floorWalk}m)"
+                                                },
                                                 style = MaterialTheme.typography.bodySmall.tnum(),
                                                 color = cs.onSurfaceVariant,
                                             )
@@ -1424,7 +1439,7 @@ fun ConnectionDetailScreen(
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
                                                 OutlinedButton(
-                                                    onClick = { controller.setHubWalk(ovKey, max(2, activeWalkMin - 1), hubShort) },
+                                                    onClick = { stepWalk(max(2, activeWalkMin - 1)) },
                                                     enabled = activeWalkMin > 2,
                                                     shape = CircleShape,
                                                     contentPadding = PaddingValues(0.dp),
@@ -1440,7 +1455,7 @@ fun ConnectionDetailScreen(
                                                     textAlign = TextAlign.Center,
                                                 )
                                                 OutlinedButton(
-                                                    onClick = { controller.setHubWalk(ovKey, min(45, activeWalkMin + 1), hubShort) },
+                                                    onClick = { stepWalk(min(45, activeWalkMin + 1)) },
                                                     enabled = activeWalkMin < 45,
                                                     shape = CircleShape,
                                                     contentPadding = PaddingValues(0.dp),

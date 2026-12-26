@@ -326,11 +326,7 @@ class LiveSyncEngine(
                     watchdogJob?.cancel()
                     session.cancel()
                 }
-                if (!receivedWorld) {
-                    consecutiveFailures += 1
-                } else {
-                    consecutiveFailures += 1
-                }
+                consecutiveFailures += 1
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SSEClientException) {
