@@ -2164,7 +2164,9 @@ fn decode_openboards_inner(
                 .line(tr.line)
                 .map(|l| l.short_name.as_str())
                 .unwrap_or("");
-            let is_line_alias = tr.short_name.is_empty() || tr.short_name == line_short;
+            let is_line_alias = tr.short_name.is_empty()
+                || crate::crosswalk::normalize_line_name(&tr.short_name)
+                    == crate::crosswalk::normalize_line_name(line_short);
             if !is_line_alias {
                 return false;
             }
@@ -5194,13 +5196,13 @@ mod tests {
             })
             .unwrap();
         // `14obq`: München (11:20 CET) -> Nürnberg (12:28/12:31 CET) -> Hamburg (16:57 CET)
-        // with empty `trip_short_name` aliased to line `"ICE 25"`.
+        // with whitespace-variant line alias `"ICE25"` vs line `"ICE 25"`.
         b.add_trip(RawTrip {
             feed,
             line_key: lk,
             id: TripId::new("14obq").unwrap(),
             service_date: d,
-            short_name: "ICE 25".into(),
+            short_name: "ICE25".into(),
             headsign: "Hamburg Hbf".into(),
             direction_id: None,
             block_id: None,
