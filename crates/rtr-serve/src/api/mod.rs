@@ -4483,6 +4483,35 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
     pick_api_winners_with_pruned(itineraries, has_deadline, None)
 }
 
+/// Recomputes pruning and `best_*` winners on the full pre-truncation pool so
+/// a dominated detour (e.g. a 3-tx +35m trip with slightly higher inflated-schedule
+/// `prob_on_time_15m`) never evicts its faster witness during `limit` truncation.
+fn truncate_with_pruned_winners(
+    kept: &mut Vec<ItineraryApiView>,
+    effective_limit: usize,
+    fallback_best_tradeoff: Option<&str>,
+    deadline_min: Option<i32>,
+    touches_sim: impl Fn(&ItineraryApiView) -> bool,
+) {
+    let has_deadline = deadline_min.is_some();
+    let pre_trunc_init = pick_api_winners(kept, has_deadline);
+    let pre_trunc_tradeoff = pre_trunc_init
+        .tradeoff
+        .as_deref()
+        .or(fallback_best_tradeoff);
+    let pre_trunc_pruned = compute_pruned_by(kept, pre_trunc_tradeoff, deadline_min.map(f64::from));
+    let pre_trunc_winners =
+        pick_api_winners_with_pruned(kept, has_deadline, Some(&pre_trunc_pruned));
+    let is_trunc_winner = |id: &str| {
+        pre_trunc_winners.tradeoff.as_deref() == Some(id)
+            || pre_trunc_winners.reliable.as_deref() == Some(id)
+            || pre_trunc_winners.mean.as_deref() == Some(id)
+            || pre_trunc_winners.cvar90.as_deref() == Some(id)
+            || pre_trunc_winners.p90.as_deref() == Some(id)
+    };
+    truncate_keeping_primary_canceled(kept, effective_limit, is_trunc_winner, touches_sim);
+}
+
 fn pick_api_winners_with_pruned(
     itineraries: &[ItineraryApiView],
     has_deadline: bool,
@@ -6287,7 +6316,13 @@ async fn execute_route(
         detour_dropped = before_detour.saturating_sub(kept.len());
         if kept.len() > effective_limit {
             api_truncated = true;
-            truncate_keeping_primary_canceled(&mut kept, effective_limit, is_winner, touches_sim);
+            truncate_with_pruned_winners(
+                &mut kept,
+                effective_limit,
+                route.best_tradeoff_id.as_deref(),
+                req.deadline_min,
+                touches_sim,
+            );
         }
         itineraries = kept;
     }
@@ -11290,6 +11325,59 @@ mod tests {
         assert_eq!(storm.iter().filter(|it| it.is_canceled).count(), 10);
         assert!(storm.iter().any(|it| it.id == "canc_00"));
         assert!(!storm.iter().any(|it| it.id == "canc_10"));
+
+        // Pass 154 SCH->BON reproducer: when truncation runs at limit=40, a dominated
+        // 3-tx detour with slightly higher inflated-schedule prob_on_time_15m must NOT
+        // win best_reliable_id and evict its faster 2-tx witness.
+        let mut pool: Vec<ItineraryApiView> = (0..39)
+            .map(|i| {
+                let mut it = mk_view(&format!("early_{i:02}"), 600 + i, 720 + i, 2, 120.0, false);
+                it.metrics.has_forecast = true;
+                it.metrics.expected_arr_min = Some((725 + i) as f64);
+                it.metrics.cvar90_arr_min = Some((735 + i) as f64);
+                it.metrics.expected_duration_min = Some(125.0);
+                it.metrics.cvar90_duration_min = Some(135.0);
+                it.metrics.p90_duration_min = Some(132.0);
+                it.metrics.entropic_score_min = Some(128.0);
+                it.metrics.prob_no_missed_transfer = Some(0.80);
+                it.metrics.prob_on_time_15m = Some(0.80);
+                it
+            })
+            .collect();
+        let mut fast_2tx = mk_view("it_dcc5c0e31e80", 911, 1090, 2, 179.0, false);
+        fast_2tx.metrics.has_forecast = true;
+        fast_2tx.metrics.expected_arr_min = Some(1091.7);
+        fast_2tx.metrics.cvar90_arr_min = Some(1098.9);
+        fast_2tx.metrics.expected_duration_min = Some(180.7);
+        fast_2tx.metrics.cvar90_duration_min = Some(187.9);
+        fast_2tx.metrics.p90_duration_min = Some(185.0);
+        fast_2tx.metrics.entropic_score_min = Some(182.0);
+        fast_2tx.metrics.prob_no_missed_transfer = Some(0.962);
+        fast_2tx.metrics.prob_on_time_15m = Some(0.955);
+        pool.push(fast_2tx);
+
+        let mut slow_3tx = mk_view("it_05cfd38e9dc5", 911, 1126, 3, 215.0, false);
+        slow_3tx.metrics.has_forecast = true;
+        slow_3tx.metrics.expected_arr_min = Some(1126.7);
+        slow_3tx.metrics.cvar90_arr_min = Some(1132.3);
+        slow_3tx.metrics.expected_duration_min = Some(215.7);
+        slow_3tx.metrics.cvar90_duration_min = Some(221.3);
+        slow_3tx.metrics.p90_duration_min = Some(217.2);
+        slow_3tx.metrics.entropic_score_min = Some(216.0);
+        slow_3tx.metrics.prob_no_missed_transfer = Some(0.963);
+        slow_3tx.metrics.prob_on_time_15m = Some(0.963);
+        pool.push(slow_3tx);
+
+        truncate_with_pruned_winners(&mut pool, 40, Some("early_00"), None, |_| false);
+        assert_eq!(pool.len(), 40);
+        assert!(
+            pool.iter().any(|it| it.id == "it_dcc5c0e31e80"),
+            "expected faster 2-tx witness to survive limit=40 truncation"
+        );
+        assert!(
+            !pool.iter().any(|it| it.id == "it_05cfd38e9dc5"),
+            "expected pruned 3-tx detour not to evict its faster witness"
+        );
 
         // Tight cap (limit=5): canceled rows must not displace viable options.
         let mut tight: Vec<ItineraryApiView> = (0..5)
