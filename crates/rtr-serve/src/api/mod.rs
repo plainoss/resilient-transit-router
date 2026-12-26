@@ -386,6 +386,10 @@ struct StationResponseItem {
     daily_departures: u32,
     /// Legacy SPA alias (`served_stop_count`).
     sub_hub_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lon: Option<f64>,
 }
 
 /// `GET /api/stations?q=&limit=` — hub autocomplete (`station_search`),
@@ -412,15 +416,10 @@ pub async fn stations(
         })?,
     }
     .clamp(1, 50);
+    let snapshot = snapshot_or_err(&state)?;
     let suggestions = match state.world.station_index() {
         Some(idx) => idx.search(&q, limit),
-        None => {
-            let tt = state
-                .world
-                .timetable()
-                .ok_or_else(|| ApiError::Unavailable("timetable not loaded".to_string()))?;
-            search_hubs(&tt, &q, limit)
-        }
+        None => search_hubs(&snapshot.timetable, &q, limit),
     };
     let hits: Vec<StationResponseItem> = suggestions
         .into_iter()
@@ -429,12 +428,20 @@ pub async fn stations(
             let gtfs_id = s.anchor_stop_id.to_string();
             let daily_departures = s.departure_count;
             let sub_hub_count = s.served_stop_count;
+            let (lat, lon) = snapshot
+                .timetable
+                .cluster_idx(&s.cluster_id)
+                .and_then(|ci| snapshot.timetable.cluster(ci))
+                .filter(|cl| cl.lat.is_finite() && cl.lon.is_finite())
+                .map_or((None, None), |cl| (Some(cl.lat), Some(cl.lon)));
             StationResponseItem {
                 suggestion: s,
                 id,
                 gtfs_id,
                 daily_departures,
                 sub_hub_count,
+                lat,
+                lon,
             }
         })
         .collect();
@@ -511,6 +518,10 @@ struct TripStopInfo {
     seq: u32,
     station_id: String,
     station_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lon: Option<f64>,
     track: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     track_changed: bool,
@@ -549,7 +560,10 @@ struct TripTrajectoryResponse {
 }
 
 mod display_names;
+mod nearby;
 mod truncation;
+
+pub use nearby::{departures, stations_nearby};
 
 use display_names::{
     canonical_route_short_key, clean_platform_label, dedup_exact_doubled_prefix,
@@ -854,6 +868,8 @@ pub async fn trip(
             seq: st.seq,
             station_id: stop.id.to_string(),
             station_name: resolve_display_stop_name(tt, Some(stop_idx), &stop.name),
+            lat: stop.lat.is_finite().then_some(stop.lat),
+            lon: stop.lon.is_finite().then_some(stop.lon),
             track_changed: ev_track_changed && track.is_some(),
             track,
             arr_min,
@@ -5502,7 +5518,7 @@ fn apply_non_today_live_scoping(
     }
 }
 
-fn snapshot_or_err(state: &AppState) -> Result<WorldSnapshot, ApiError> {
+pub(crate) fn snapshot_or_err(state: &AppState) -> Result<WorldSnapshot, ApiError> {
     state.world.snapshot().map_err(|e| match e {
         SnapshotError::Unloaded => ApiError::Unavailable("timetable not loaded".to_string()),
         SnapshotError::Busy => ApiError::Unavailable("timetable swap in progress".to_string()),

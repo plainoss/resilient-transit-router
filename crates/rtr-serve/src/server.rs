@@ -64,6 +64,8 @@ pub fn public_router_with_shutdown(
         .route("/api/health", get(api::health))
         .route("/api/events", get(events::events))
         .route("/api/stations", get(api::stations))
+        .route("/api/stations/nearby", get(api::stations_nearby))
+        .route("/api/departures", get(api::departures))
         .route("/api/route", get(api::route_get).post(api::route_post))
         .route("/api/rt/refresh", post(api::rt_refresh))
         .route("/api/trip", get(api::trip))
