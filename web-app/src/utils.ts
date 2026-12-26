@@ -2302,6 +2302,27 @@ export function applyOptimisticSimCancel(
 }
 
 /**
+ * Classifies why a previously loaded itinerary is missing from the latest `/api/route` response.
+ * Ensures a simulated delay that breaks a transfer invalidates stale pre-simulation KPIs instead
+ * of falling through to the benign "No longer in live schedule" banner.
+ */
+export function detailDroppedItineraryState(opts: {
+  foundIt: boolean;
+  loading: boolean;
+  hasSameKeyCache: boolean;
+  hasCustomWalks: boolean;
+  hasSimCancel: boolean;
+  hasSimDelay: boolean;
+}): 'none' | 'sim_delay_dropped' | 'infeasible_custom_walk' | 'departed_from_live' {
+  if (opts.foundIt || opts.loading || !opts.hasSameKeyCache || opts.hasSimCancel) {
+    return 'none';
+  }
+  if (opts.hasSimDelay) return 'sim_delay_dropped';
+  if (opts.hasCustomWalks) return 'infeasible_custom_walk';
+  return 'departed_from_live';
+}
+
+/**
  * Returns the boarding-position suggestion to display on `legs[legIdx]`, suppressing it when
  * tips are disabled or when any leg in the itinerary is canceled (live or via what-if simulation).
  */

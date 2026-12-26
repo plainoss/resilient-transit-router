@@ -16,6 +16,7 @@ import {
   connectionOkColor,
   customWalkInfeasibleSummary,
   deadlineBannerState,
+  detailDroppedItineraryState,
   detailVerdict,
   displayEndpointName,
   displayLegEstArrDelay,
@@ -2423,4 +2424,100 @@ test('shouldResetHubWalkOnStep and isTransferWalkPending prevent stale default-o
   // Same-minute override explicitly provided (e.g., from legacy localStorage)
   assert.equal(isTransferWalkPending(defTn, 7, true), true);
   assert.equal(isTransferWalkPending(defTn, 7, false), false);
+});
+
+test('detailDroppedItineraryState invalidates stale KPIs when what-if delay drops itinerary', () => {
+  // Found or loading or no cached itinerary -> never flagged as dropped
+  assert.equal(
+    detailDroppedItineraryState({
+      foundIt: true,
+      loading: false,
+      hasSameKeyCache: true,
+      hasCustomWalks: false,
+      hasSimCancel: false,
+      hasSimDelay: true,
+    }),
+    'none'
+  );
+  assert.equal(
+    detailDroppedItineraryState({
+      foundIt: false,
+      loading: true,
+      hasSameKeyCache: true,
+      hasCustomWalks: false,
+      hasSimCancel: false,
+      hasSimDelay: true,
+    }),
+    'none'
+  );
+  assert.equal(
+    detailDroppedItineraryState({
+      foundIt: false,
+      loading: false,
+      hasSameKeyCache: false,
+      hasCustomWalks: false,
+      hasSimCancel: false,
+      hasSimDelay: true,
+    }),
+    'none'
+  );
+  // Simulated cancel is handled by applyOptimisticSimCancel
+  assert.equal(
+    detailDroppedItineraryState({
+      foundIt: false,
+      loading: false,
+      hasSameKeyCache: true,
+      hasCustomWalks: false,
+      hasSimCancel: true,
+      hasSimDelay: true,
+    }),
+    'none'
+  );
+  // Simulated delay breaking a transfer drops itinerary -> sim_delay_dropped (wins over custom walks)
+  assert.equal(
+    detailDroppedItineraryState({
+      foundIt: false,
+      loading: false,
+      hasSameKeyCache: true,
+      hasCustomWalks: false,
+      hasSimCancel: false,
+      hasSimDelay: true,
+    }),
+    'sim_delay_dropped'
+  );
+  assert.equal(
+    detailDroppedItineraryState({
+      foundIt: false,
+      loading: false,
+      hasSameKeyCache: true,
+      hasCustomWalks: true,
+      hasSimCancel: false,
+      hasSimDelay: true,
+    }),
+    'sim_delay_dropped'
+  );
+  // Custom walk only -> infeasible_custom_walk
+  assert.equal(
+    detailDroppedItineraryState({
+      foundIt: false,
+      loading: false,
+      hasSameKeyCache: true,
+      hasCustomWalks: true,
+      hasSimCancel: false,
+      hasSimDelay: false,
+    }),
+    'infeasible_custom_walk'
+  );
+  // No sim, no custom walks -> departed_from_live
+  assert.equal(
+    detailDroppedItineraryState({
+      foundIt: false,
+      loading: false,
+      hasSameKeyCache: true,
+      hasCustomWalks: false,
+      hasSimCancel: false,
+      hasSimDelay: false,
+    }),
+    'departed_from_live'
+  );
 });
