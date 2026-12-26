@@ -23,7 +23,7 @@
 //! - Zero secret leakage (`OpenBoardsApiKey` / `OpenBoardsClientId` redact in
 //!   `Debug`).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2089,6 +2089,8 @@ fn decode_openboards_inner(
     overlay.generation = generation;
     let mut best_event_rank: HashMap<(TripIdx, usize, BoardDirection), u8> = HashMap::new();
     let mut cancel_rank: HashMap<TripIdx, u8> = HashMap::new();
+    let mut dir_skipped_rank: HashMap<(TripIdx, usize, BoardDirection), u8> = HashMap::new();
+    let mut dir_running: HashSet<(TripIdx, usize, BoardDirection)> = HashSet::new();
 
     for ev in &events {
         if ev.downstream_only_cancelled {
@@ -2285,24 +2287,63 @@ fn decode_openboards_inner(
                 cancel_rank.insert(tidx, cur_cr.max(ev_rank));
             } else if ev.stop_cancelled {
                 if wins_rank && let Some(slot) = trip_rt.stop_events.get_mut(pos) {
-                    if slot.state != RealtimeState::Skipped {
-                        stats.stop_skips = stats.stop_skips.saturating_add(1);
-                    }
-                    *slot = StopEventRt {
-                        arr_delay_sec: None,
-                        dep_delay_sec: None,
-                        state: RealtimeState::Skipped,
-                        track_changed: false,
-                        uncertainty_sec: None,
+                    let opp_dir = match ev.direction {
+                        BoardDirection::Departure => BoardDirection::Arrival,
+                        BoardDirection::Arrival => BoardDirection::Departure,
                     };
+                    dir_skipped_rank.insert(rank_key, ev_rank);
+                    dir_running.remove(&rank_key);
+                    let opp_running = dir_running.contains(&(tidx, pos, opp_dir));
+                    if opp_running {
+                        // Preserve the running opposite side at a differingOrigin
+                        // (arrival cancelled, departure running) or differingDestination
+                        // (arrival running, departure cancelled).
+                        let (arr_d, dep_d) = match ev.direction {
+                            BoardDirection::Departure => (slot.arr_delay_sec, None),
+                            BoardDirection::Arrival => (None, slot.dep_delay_sec),
+                        };
+                        let mut next_ev = StopEventRt::from_delays(arr_d, dep_d);
+                        next_ev.track_changed = slot.track_changed;
+                        if next_ev.track_changed && next_ev.state == RealtimeState::NoData {
+                            next_ev.state = RealtimeState::TrackChanged;
+                        }
+                        *slot = next_ev;
+                    } else {
+                        if slot.state != RealtimeState::Skipped {
+                            stats.stop_skips = stats.stop_skips.saturating_add(1);
+                        }
+                        *slot = StopEventRt {
+                            arr_delay_sec: None,
+                            dep_delay_sec: None,
+                            state: RealtimeState::Skipped,
+                            track_changed: false,
+                            uncertainty_sec: None,
+                        };
+                    }
                     best_event_rank.insert(rank_key, ev_rank);
                 }
             } else if wins_rank && let Some(slot) = trip_rt.stop_events.get_mut(pos) {
-                // Keep a stop-level Skipped sticky unless strictly higher-rank REAL supersedes it.
-                let prev_is_skipped = slot.state == RealtimeState::Skipped;
-                let may_override_skip = !prev_is_skipped
-                    || (ev.time_type == TimeType::Real && prev_rank.is_some_and(|pr| ev_rank > pr));
-                if may_override_skip {
+                // Keep a stop-level Skipped sticky only for the *same* direction unless
+                // strictly higher-rank REAL supersedes it. At a differingOrigin (arr
+                // cancelled, dep running) or differingDestination (arr running, dep
+                // cancelled), the running direction must not be blocked by the opposite
+                // direction's cancellation.
+                let same_dir_skip_rank = dir_skipped_rank.get(&rank_key).copied();
+                let may_override_skip = match same_dir_skip_rank {
+                    None => true,
+                    Some(sr) => ev.time_type == TimeType::Real && ev_rank > sr,
+                };
+                let has_running_signal =
+                    delay_sec.is_some() || track_changed || ev.time_type != TimeType::Schedule;
+                if may_override_skip && (has_running_signal || slot.state != RealtimeState::Skipped)
+                {
+                    if has_running_signal {
+                        dir_skipped_rank.remove(&rank_key);
+                        dir_running.insert(rank_key);
+                    }
+                    if slot.state == RealtimeState::Skipped {
+                        stats.stop_skips = stats.stop_skips.saturating_sub(1);
+                    }
                     let (arr_d, dep_d) = match ev.direction {
                         BoardDirection::Departure => {
                             (slot.arr_delay_sec, delay_sec.or(slot.dep_delay_sec))
@@ -3204,6 +3245,230 @@ mod tests {
             RealtimeState::Skipped
         );
         assert_ne!(inner.overlay.trip_state(t_re14), RealtimeState::Cancelled);
+    }
+
+    #[test]
+    fn differing_origin_arrival_cancel_does_not_skip_running_departure() {
+        // Reproduces live ICE 1555 (5kk6) at Frankfurt(Main)Hbf (8000105):
+        // OpenBoards emits Arrival cancelled=true (SCHEDULE) and Departure
+        // cancelled=false (PREVIEW, delay=0) at the same stop (pos=0).
+        // Test BOTH batch orders so order-independence holds, plus symmetric
+        // differingDestination (Arrival running, Departure cancelled) and
+        // full both-direction cancellation (both cancelled -> Skipped).
+        let (tt, t_re60, t_rb10, t_re14) = make_ffm_timetable(false);
+        let mk_transport = |cat: &str, num: i64, line: &str| TransportInfo {
+            category: Some(cat.into()),
+            journey_number: Some(num),
+            line: Some(LineInfo {
+                name: Some(line.into()),
+            }),
+            ..Default::default()
+        };
+        let mk_batch = |direction: BoardDirection, resp: BoardResponse| {
+            GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
+                direction,
+                requested_evas: vec!["8000105".into()],
+                board_config: BoardConfiguration::Direct,
+                response: resp,
+                raw_sha256: "test".into(),
+                truncated_types: Vec::new(),
+                elapsed: Duration::ZERO,
+            })
+        };
+        let arr_cancel_re60 = BoardEntry {
+            arrival_id: Some("A_RE60".into()),
+            eva_number: Some("8000105".into()),
+            journey_id: Some("J_RE60".into()),
+            time_schedule: Some("2026-12-23T20:34:00+01:00".into()),
+            time: Some("2026-12-23T20:34:00+01:00".into()),
+            time_type: Some("SCHEDULE".into()),
+            cancelled: true,
+            transport: Some(mk_transport("RE", 4681, "RE60")),
+            ..Default::default()
+        };
+        let dep_run_re60 = BoardEntry {
+            departure_id: Some("D_RE60".into()),
+            eva_number: Some("8000105".into()),
+            journey_id: Some("J_RE60".into()),
+            time_schedule: Some("2026-12-23T20:34:00+01:00".into()),
+            time: Some("2026-12-23T20:34:00+01:00".into()),
+            time_type: Some("PREVIEW".into()),
+            cancelled: false,
+            platform: Some(PlatformField::Name("8".into())),
+            transport: Some(mk_transport("RE", 4681, "RE60")),
+            ..Default::default()
+        };
+        let arr_run_rb10 = BoardEntry {
+            arrival_id: Some("A_RB10".into()),
+            eva_number: Some("8000105".into()),
+            journey_id: Some("J_RB10".into()),
+            time_schedule: Some("2026-12-23T20:53:00+01:00".into()),
+            time: Some("2026-12-23T20:54:00+01:00".into()),
+            time_type: Some("PREVIEW".into()),
+            cancelled: false,
+            transport: Some(mk_transport("RB", 25032, "RB10")),
+            ..Default::default()
+        };
+        let dep_cancel_rb10 = BoardEntry {
+            departure_id: Some("D_RB10".into()),
+            eva_number: Some("8000105".into()),
+            journey_id: Some("J_RB10".into()),
+            time_schedule: Some("2026-12-23T20:53:00+01:00".into()),
+            time: Some("2026-12-23T20:53:00+01:00".into()),
+            time_type: Some("SCHEDULE".into()),
+            cancelled: true,
+            transport: Some(mk_transport("RB", 25032, "RB10")),
+            ..Default::default()
+        };
+        let arr_cancel_re14 = BoardEntry {
+            arrival_id: Some("A_RE14".into()),
+            eva_number: Some("8000105".into()),
+            journey_id: Some("J_RE14".into()),
+            time_schedule: Some("2026-12-23T20:38:00+01:00".into()),
+            time: Some("2026-12-23T20:38:00+01:00".into()),
+            time_type: Some("SCHEDULE".into()),
+            cancelled: true,
+            transport: Some(mk_transport("RE", 4759, "RE14")),
+            ..Default::default()
+        };
+        let dep_cancel_re14 = BoardEntry {
+            departure_id: Some("D_RE14".into()),
+            eva_number: Some("8000105".into()),
+            journey_id: Some("J_RE14".into()),
+            time_schedule: Some("2026-12-23T20:38:00+01:00".into()),
+            time: Some("2026-12-23T20:38:00+01:00".into()),
+            time_type: Some("SCHEDULE".into()),
+            cancelled: true,
+            transport: Some(mk_transport("RE", 4759, "RE14")),
+            ..Default::default()
+        };
+
+        for arr_first in [true, false] {
+            let mut cw = StationCrosswalk::load_hubs_json_file(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json"),
+            )
+            .unwrap();
+            let resolver = TieredStopResolver::build(&tt, &cw);
+            let matcher = TripMatcher::build(&tt);
+            let mut health = HealthCounters::new(900);
+            let now = EpochSec::new(1_766_518_500);
+            let b_arr = mk_batch(
+                BoardDirection::Arrival,
+                BoardResponse {
+                    arrivals: vec![
+                        arr_cancel_re60.clone(),
+                        arr_run_rb10.clone(),
+                        arr_cancel_re14.clone(),
+                    ],
+                    ..Default::default()
+                },
+            );
+            let b_dep = mk_batch(
+                BoardDirection::Departure,
+                BoardResponse {
+                    departures: vec![
+                        dep_run_re60.clone(),
+                        dep_cancel_rb10.clone(),
+                        dep_cancel_re14.clone(),
+                    ],
+                    ..Default::default()
+                },
+            );
+            let batches = if arr_first {
+                vec![b_arr, b_dep]
+            } else {
+                vec![b_dep, b_arr]
+            };
+            let res = decode_openboards_into_overlay(
+                &batches,
+                FeedId::new("openboards").unwrap(),
+                now,
+                &tt,
+                &mut cw,
+                &resolver,
+                &matcher,
+                &mut health,
+                1,
+            );
+            let ov = &res.inner().overlay;
+            // differingOrigin: Departure stays running (not Skipped), Arrival delay cleared.
+            let ev_re60 = ov.stop_event(t_re60, 0);
+            assert_ne!(ev_re60.state, RealtimeState::Skipped, "arr_first={arr_first}");
+            assert_eq!(ev_re60.dep_delay_sec, Some(0), "arr_first={arr_first}");
+            assert_eq!(ev_re60.arr_delay_sec, None, "arr_first={arr_first}");
+            // differingDestination: Arrival stays running (not Skipped), Departure delay cleared.
+            let ev_rb10 = ov.stop_event(t_rb10, 0);
+            assert_ne!(ev_rb10.state, RealtimeState::Skipped, "arr_first={arr_first}");
+            assert_eq!(ev_rb10.arr_delay_sec, Some(60), "arr_first={arr_first}");
+            assert_eq!(ev_rb10.dep_delay_sec, None, "arr_first={arr_first}");
+            // Both directions cancelled -> Skipped.
+            assert_eq!(
+                ov.stop_event(t_re14, 0).state,
+                RealtimeState::Skipped,
+                "arr_first={arr_first}"
+            );
+            assert_eq!(res.inner().stats.stop_skips, 1, "arr_first={arr_first}");
+        }
+
+        // Bare SCHEDULE (delay_sec=None, track_changed=false) on the opposite side must NOT
+        // wipe out a real stop-level Skipped in either batch order.
+        let dep_bare_sched_re14 = BoardEntry {
+            departure_id: Some("D_RE14_SCHED".into()),
+            eva_number: Some("8000105".into()),
+            journey_id: Some("J_RE14".into()),
+            time_schedule: Some("2026-12-23T20:38:00+01:00".into()),
+            time: Some("2026-12-23T20:38:00+01:00".into()),
+            time_type: Some("SCHEDULE".into()),
+            cancelled: false,
+            transport: Some(mk_transport("RE", 4759, "RE14")),
+            ..Default::default()
+        };
+        for arr_first in [true, false] {
+            let mut cw = StationCrosswalk::load_hubs_json_file(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json"),
+            )
+            .unwrap();
+            let resolver = TieredStopResolver::build(&tt, &cw);
+            let matcher = TripMatcher::build(&tt);
+            let mut health = HealthCounters::new(900);
+            let now = EpochSec::new(1_766_518_500);
+            let b_arr = mk_batch(
+                BoardDirection::Arrival,
+                BoardResponse {
+                    arrivals: vec![arr_cancel_re14.clone()],
+                    ..Default::default()
+                },
+            );
+            let b_dep = mk_batch(
+                BoardDirection::Departure,
+                BoardResponse {
+                    departures: vec![dep_bare_sched_re14.clone()],
+                    ..Default::default()
+                },
+            );
+            let batches = if arr_first {
+                vec![b_arr, b_dep]
+            } else {
+                vec![b_dep, b_arr]
+            };
+            let res = decode_openboards_into_overlay(
+                &batches,
+                FeedId::new("openboards").unwrap(),
+                now,
+                &tt,
+                &mut cw,
+                &resolver,
+                &matcher,
+                &mut health,
+                1,
+            );
+            assert_eq!(
+                res.inner().overlay.stop_event(t_re14, 0).state,
+                RealtimeState::Skipped,
+                "bare SCHEDULE must preserve Skipped, arr_first={arr_first}"
+            );
+            assert_eq!(res.inner().stats.stop_skips, 1, "arr_first={arr_first}");
+        }
     }
 
     #[tokio::test]
