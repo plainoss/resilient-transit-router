@@ -479,7 +479,8 @@ fn fuzzy_score_for_name_dual(
     if hay_ascii == hay_norm {
         return primary;
     }
-    let ascii_fallback = fuzzy_score_for_name_single(q_norm, q_core_tokens, hay_ascii).map(|s| s - 5);
+    let ascii_fallback =
+        fuzzy_score_for_name_single(q_norm, q_core_tokens, hay_ascii).map(|s| s - 5);
     match (primary, ascii_fallback) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (Some(a), None) => Some(a),

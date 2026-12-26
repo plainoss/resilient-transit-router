@@ -3393,12 +3393,20 @@ mod tests {
             let ov = &res.inner().overlay;
             // differingOrigin: Departure stays running (not Skipped), Arrival delay cleared.
             let ev_re60 = ov.stop_event(t_re60, 0);
-            assert_ne!(ev_re60.state, RealtimeState::Skipped, "arr_first={arr_first}");
+            assert_ne!(
+                ev_re60.state,
+                RealtimeState::Skipped,
+                "arr_first={arr_first}"
+            );
             assert_eq!(ev_re60.dep_delay_sec, Some(0), "arr_first={arr_first}");
             assert_eq!(ev_re60.arr_delay_sec, None, "arr_first={arr_first}");
             // differingDestination: Arrival stays running (not Skipped), Departure delay cleared.
             let ev_rb10 = ov.stop_event(t_rb10, 0);
-            assert_ne!(ev_rb10.state, RealtimeState::Skipped, "arr_first={arr_first}");
+            assert_ne!(
+                ev_rb10.state,
+                RealtimeState::Skipped,
+                "arr_first={arr_first}"
+            );
             assert_eq!(ev_rb10.arr_delay_sec, Some(60), "arr_first={arr_first}");
             assert_eq!(ev_rb10.dep_delay_sec, None, "arr_first={arr_first}");
             // Both directions cancelled -> Skipped.

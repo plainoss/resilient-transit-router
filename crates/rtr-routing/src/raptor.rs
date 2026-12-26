@@ -2765,7 +2765,10 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                     && let Some(max_wait) = config.max_transfer_wait_sec
                     && let Some(last_arr) = scratch.board_bags[board_stop as usize].last()
                 {
-                    Some((early_pad, last_arr.ready_sec.saturating_add(max_wait.max(0))))
+                    Some((
+                        early_pad,
+                        last_arr.ready_sec.saturating_add(max_wait.max(0)),
+                    ))
                 } else {
                     None
                 };

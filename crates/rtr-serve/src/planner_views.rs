@@ -966,7 +966,9 @@ mod tests {
         let r_491_b = prune_slower_connections(&[fast_491, ic2083_491], None, None);
         assert_eq!(r_491_a, r_491_b, "order independence must hold");
         assert_eq!(
-            r_491_a.get("it_1d3f9486135f").map(|w| w.witness_id.as_str()),
+            r_491_a
+                .get("it_1d3f9486135f")
+                .map(|w| w.witness_id.as_str()),
             Some("it_646008acd490")
         );
 
@@ -1040,15 +1042,19 @@ mod tests {
         witness_chk3.expected_arr_min = Some(1225.0);
         witness_chk3.cvar90_arr_min = Some(1300.0);
         witness_chk3.expected_duration_min = Some(452.0);
-        assert!(!prune_slower_connections(&[earlier_chk3, witness_chk3.clone()], None, None)
-            .contains_key("it_earlier_chk3"));
+        assert!(
+            !prune_slower_connections(&[earlier_chk3, witness_chk3.clone()], None, None)
+                .contains_key("it_earlier_chk3")
+        );
 
         // Negative guards: dep_diff > max_massive_lead (120m) and low-impact ok_gain >= 0.15 still prune.
         let mut too_early = best_f68.clone();
         too_early.id = "it_too_early".into();
         too_early.dep_min = 593; // dep_diff = 180m > 120m
-        assert!(prune_slower_connections(&[too_early, fragile_a9], None, None)
-            .contains_key("it_too_early"));
+        assert!(
+            prune_slower_connections(&[too_early, fragile_a9], None, None)
+                .contains_key("it_too_early")
+        );
 
         let mut low_impact = mk_prune_item("it_low_impact", 713, 1200, false, 0.0);
         low_impact.transfers = 1;
@@ -1056,8 +1062,10 @@ mod tests {
         low_impact.expected_arr_min = Some(1223.0); // arr_exp_diff = 2m
         low_impact.cvar90_arr_min = Some(1290.0); // arr_cvar_diff = 10m
         low_impact.expected_duration_min = Some(510.0);
-        assert!(prune_slower_connections(&[low_impact, witness_chk3], None, None)
-            .contains_key("it_low_impact"));
+        assert!(
+            prune_slower_connections(&[low_impact, witness_chk3], None, None)
+                .contains_key("it_low_impact")
+        );
 
         // Bondorf -> Schifferstadt 14:47 regression: later-scheduled safe 2-tx S2 sibling
         // stochastically dominates earlier-scheduled fragile 3-tx S6->RE4 and 0% S3 ghost
@@ -1083,11 +1091,8 @@ mod tests {
         s3_ghost.cvar90_arr_min = Some(1055.6); // ~17:36
         s3_ghost.expected_duration_min = Some(146.6);
 
-        let bon_pruned = prune_slower_connections(
-            &[s3_ghost, s6_re4_tx3, s2_safe],
-            Some("it_s2_safe"),
-            None,
-        );
+        let bon_pruned =
+            prune_slower_connections(&[s3_ghost, s6_re4_tx3, s2_safe], Some("it_s2_safe"), None);
         assert!(bon_pruned.contains_key("it_s6_re4_tx3"));
         assert!(bon_pruned.contains_key("it_s3_ghost"));
         assert!(!bon_pruned.contains_key("it_s2_safe"));
@@ -1171,7 +1176,10 @@ mod tests {
         assert_eq!(fmt_later(-1), "1m earlier");
         assert_eq!(fmt_later(0), "Same time");
         assert_eq!(fmt_later(24), "+24m later");
-        assert_eq!(fmt_later(i64::MIN), format!("{}m earlier", (i64::MIN).unsigned_abs()));
+        assert_eq!(
+            fmt_later(i64::MIN),
+            format!("{}m earlier", (i64::MIN).unsigned_abs())
+        );
     }
 
     #[test]

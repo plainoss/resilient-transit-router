@@ -444,7 +444,11 @@ fn override_resolves_unique_non_rule_station_names_and_rejects_ambiguous_names()
         ("Ulm", "zfr"),
     ] {
         let w = UserHubWalks::resolve(&tt, Some(&hubs), &[(query.to_string(), 180)]);
-        assert_eq!(w.applied().get(expected_anchor), Some(&180), "query {query}");
+        assert_eq!(
+            w.applied().get(expected_anchor),
+            Some(&180),
+            "query {query}"
+        );
     }
     // Ambiguous duplicate name ("Neustadt") must NOT fall through to "Neustadt Hbf",
     // while explicit "neustadt hbf" resolves cleanly and "nowhere" stays empty.

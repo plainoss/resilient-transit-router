@@ -2842,7 +2842,11 @@ fn fallback_has_broken_live_transfer(alt: &ResilientItinerary, li: usize) -> boo
 /// leaving `ICE 28` at Berlin Südkreuz for `ICE 12` to Erfurt only to re-board
 /// the exact same `ICE 28`). Direct stay-on-board fallbacks where the first leg
 /// IS `prev_trip_idx` return `false`.
-fn fallback_reboards_incoming_trip(alt: &ResilientItinerary, li: usize, prev_trip_idx: u32) -> bool {
+fn fallback_reboards_incoming_trip(
+    alt: &ResilientItinerary,
+    li: usize,
+    prev_trip_idx: u32,
+) -> bool {
     alt.legs
         .get(li)
         .is_some_and(|first| first.trip_idx != prev_trip_idx)
@@ -3195,8 +3199,7 @@ fn build_transfer_fallbacks(
         let max_trigger_delay_min = if is_last {
             999.max(cursor_min)
         } else {
-            let reach =
-                (al_credited_dep_min.floor() as i64) - min_transfer_min - prev_eff_arr_min;
+            let reach = (al_credited_dep_min.floor() as i64) - min_transfer_min - prev_eff_arr_min;
             reach.max(cursor_min)
         };
         let trigger_prob = if prev_has_fc {
@@ -4494,8 +4497,7 @@ fn pick_api_winners_with_pruned(
         }
     };
     let is_unviable_transfer = |it: &ItineraryApiView| -> bool {
-        it.transfers > 0
-            && finite_opt(it.metrics.prob_no_missed_transfer).is_some_and(|p| p < 0.05)
+        it.transfers > 0 && finite_opt(it.metrics.prob_no_missed_transfer).is_some_and(|p| p < 0.05)
     };
     let is_pruned = |it: &ItineraryApiView| -> bool {
         pruned_by.is_some_and(|pb| pb.contains_key(it.id.as_str()))
@@ -6326,21 +6328,22 @@ async fn execute_route(
         None
     };
     let initial_winners = pick_api_winners(&itineraries, req.deadline_min.is_some());
-    let reconcile_winner = |recomp: Option<String>,
-                            orig: &Option<String>,
-                            pruned: Option<&BTreeMap<String, crate::planner_views::PrunedWitnessView>>|
-     -> Option<String> {
-        recomp.or_else(|| match orig {
-            Some(id)
-                if kept_ids.contains(id.as_str())
-                    && !pruned.is_some_and(|pb| pb.contains_key(id.as_str())) =>
-            {
-                Some(id.clone())
-            }
-            Some(_) => single_kept.clone(),
-            None => None,
-        })
-    };
+    let reconcile_winner =
+        |recomp: Option<String>,
+         orig: &Option<String>,
+         pruned: Option<&BTreeMap<String, crate::planner_views::PrunedWitnessView>>|
+         -> Option<String> {
+            recomp.or_else(|| match orig {
+                Some(id)
+                    if kept_ids.contains(id.as_str())
+                        && !pruned.is_some_and(|pb| pb.contains_key(id.as_str())) =>
+                {
+                    Some(id.clone())
+                }
+                Some(_) => single_kept.clone(),
+                None => None,
+            })
+        };
     let best_tradeoff_id = if let Some(ref k) = single_kept {
         if route.best_tradeoff_id.is_some()
             || itineraries.first().is_some_and(|i| i.metrics.has_forecast)
@@ -6357,31 +6360,21 @@ async fn execute_route(
         best_tradeoff_id.as_deref(),
         req.deadline_min.map(f64::from),
     );
-    let visible_winners = pick_api_winners_with_pruned(
-        &itineraries,
-        req.deadline_min.is_some(),
-        Some(&pruned_by),
-    );
+    let visible_winners =
+        pick_api_winners_with_pruned(&itineraries, req.deadline_min.is_some(), Some(&pruned_by));
     let best_reliable_id = reconcile_winner(
         visible_winners.reliable,
         &route.best_reliable_id,
         Some(&pruned_by),
     );
-    let best_mean_id = reconcile_winner(
-        visible_winners.mean,
-        &route.best_mean_id,
-        Some(&pruned_by),
-    );
+    let best_mean_id =
+        reconcile_winner(visible_winners.mean, &route.best_mean_id, Some(&pruned_by));
     let best_cvar90_id = reconcile_winner(
         visible_winners.cvar90,
         &route.best_cvar90_id,
         Some(&pruned_by),
     );
-    let best_p90_id = reconcile_winner(
-        visible_winners.p90,
-        &route.best_p90_id,
-        Some(&pruned_by),
-    );
+    let best_p90_id = reconcile_winner(visible_winners.p90, &route.best_p90_id, Some(&pruned_by));
 
     let miss_penalty_min = req
         .miss_penalty_min
@@ -8554,7 +8547,10 @@ mod tests {
         viable.transfers = 2;
         viable.metrics.prob_no_missed_transfer = Some(0.89);
         viable.metrics.entropic_score_min = Some(432.0);
-        let vw = pick_api_winners(&[mk_doomed("doomed_0pct", 384.9, 0.0, 403.8), viable], false);
+        let vw = pick_api_winners(
+            &[mk_doomed("doomed_0pct", 384.9, 0.0, 403.8), viable],
+            false,
+        );
         assert_eq!(vw.tradeoff.as_deref(), Some("viable_89pct"));
         assert_eq!(vw.mean.as_deref(), Some("viable_89pct"));
         assert_eq!(vw.cvar90.as_deref(), Some("viable_89pct"));
@@ -8579,11 +8575,8 @@ mod tests {
                 reason: crate::planner_views::PruneReason::Overtaken,
             },
         );
-        let pw_vis = pick_api_winners_with_pruned(
-            &[mk_pruned_fast(), visible_slower],
-            false,
-            Some(&pb),
-        );
+        let pw_vis =
+            pick_api_winners_with_pruned(&[mk_pruned_fast(), visible_slower], false, Some(&pb));
         assert_eq!(pw_vis.tradeoff.as_deref(), Some("visible_slower"));
         assert_eq!(pw_vis.mean.as_deref(), Some("visible_slower"));
         assert_eq!(pw_vis.cvar90.as_deref(), Some("visible_slower"));
@@ -9523,7 +9516,10 @@ mod tests {
             for (li, lg) in alt.legs.iter().enumerate() {
                 if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
                     let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
-                    dc_cidx.entry(cl).or_default().push((eff, lg.trip_idx, ai, li));
+                    dc_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
                 }
             }
         }
@@ -9577,7 +9573,10 @@ mod tests {
             for (li, lg) in alt.legs.iter().enumerate() {
                 if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
                     let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
-                    dc_cidx.entry(cl).or_default().push((eff, lg.trip_idx, ai, li));
+                    dc_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
                 }
             }
         }
@@ -9633,7 +9632,10 @@ mod tests {
             for (li, lg) in alt.legs.iter().enumerate() {
                 if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
                     let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
-                    dc_cidx.entry(cl).or_default().push((eff, lg.trip_idx, ai, li));
+                    dc_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
                 }
             }
         }

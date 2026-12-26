@@ -275,8 +275,12 @@ pub(crate) fn compute_live_anchor_run_min(
         }
         let d = stop_live_delay_min(
             pos,
-            overlay.arr_delay_sec(tidx, pos).map(|s| f64::from(s) / 60.0),
-            overlay.dep_delay_sec(tidx, pos).map(|s| f64::from(s) / 60.0),
+            overlay
+                .arr_delay_sec(tidx, pos)
+                .map(|s| f64::from(s) / 60.0),
+            overlay
+                .dep_delay_sec(tidx, pos)
+                .map(|s| f64::from(s) / 60.0),
         );
         if let Some(dm) = d {
             last_live_delay = Some(dm);
