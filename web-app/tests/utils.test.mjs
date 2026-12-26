@@ -546,6 +546,104 @@ test('computeWindowRanking never lets unviable multi-transfer options beat or do
   assert.equal(sbAll.bestInWinId, 'it_safe_98');
 });
 
+test('computeWindowRanking suppresses Window best on unforecasted/partial rows and protects forecasted rows', () => {
+  // Pass 120 FRA->ZRH 2026-12-27 regression: partial-horizon rows without combined forecast
+  // must not receive a fake Window best badge (matches backend best_tradeoff_id: None).
+  const partial2Tx = makeItinerary({
+    id: 'it_e770f76107f2',
+    dep_min: 710,
+    scheduled_arr_min: 960,
+    transfers: 2,
+    forecast_status: 'partial',
+    metrics: {
+      has_forecast: false,
+      expected_duration_min: null,
+      cvar90_duration_min: null,
+      expected_arr_min: null,
+      cvar90_arr_min: null,
+      prob_no_missed_transfer: null,
+    },
+  });
+  const partial1Tx = makeItinerary({
+    id: 'it_f6352cadfd33',
+    dep_min: 890,
+    scheduled_arr_min: 1140,
+    transfers: 1,
+    forecast_status: 'partial',
+    metrics: {
+      has_forecast: false,
+      expected_duration_min: null,
+      cvar90_duration_min: null,
+      expected_arr_min: null,
+      cvar90_arr_min: null,
+      prob_no_missed_transfer: null,
+    },
+  });
+  assert.equal(computeWindowRanking([partial2Tx, partial1Tx], true).bestInWinId, null);
+
+  // Mixed window: an unforecasted row must neither win Window best nor arrival-dominate a forecasted row.
+  const forecastedLater = makeItinerary({
+    id: 'it_fc_later',
+    dep_min: 720,
+    scheduled_arr_min: 980,
+    transfers: 1,
+    metrics: {
+      has_forecast: true,
+      expected_duration_min: 262,
+      cvar90_duration_min: 278,
+      expected_arr_min: 982,
+      cvar90_arr_min: 998,
+      prob_no_missed_transfer: 0.94,
+    },
+  });
+  const mixed = computeWindowRanking([partial2Tx, forecastedLater], true);
+  assert.equal(mixed.arrivalDominatedBy.has('it_fc_later'), false);
+  assert.equal(mixed.bestInWinId, 'it_fc_later');
+
+  // Equal winScore tie breaks in favor of fewer transfers before earlier departure.
+  const twoTxTie = makeItinerary({
+    id: 'it_tie_2tx',
+    dep_min: 700,
+    scheduled_arr_min: 900,
+    transfers: 2,
+    metrics: {
+      has_forecast: true,
+      expected_duration_min: 200,
+      cvar90_duration_min: 200,
+      expected_arr_min: 900,
+      cvar90_arr_min: 900,
+      prob_no_missed_transfer: 1,
+    },
+  });
+  const oneTxTie = makeItinerary({
+    id: 'it_tie_1tx',
+    dep_min: 760,
+    scheduled_arr_min: 960,
+    transfers: 1,
+    metrics: {
+      has_forecast: true,
+      expected_duration_min: 200,
+      cvar90_duration_min: 200,
+      expected_arr_min: 960,
+      cvar90_arr_min: 960,
+      prob_no_missed_transfer: 1,
+    },
+  });
+  const tieRank = computeWindowRanking([twoTxTie, oneTxTie], false);
+  assert.equal(tieRank.bestInWinId, 'it_tie_1tx');
+  const tieSorted = [twoTxTie, oneTxTie].sort((a, b) =>
+    compareItinerariesByBest(a, b, {
+      isPast: () => false,
+      arrivalDominatedBy: tieRank.arrivalDominatedBy,
+      winScore: tieRank.winScore,
+    })
+  );
+  assert.deepEqual(
+    tieSorted.map((x) => x.id),
+    ['it_tie_1tx', 'it_tie_2tx']
+  );
+});
+
 test('buildCascadeScenarios fixes catch copy and hides fake 0% fallback odds when beyond_horizon', () => {
   const tn = makeTransfer({
     catch_prob: null,

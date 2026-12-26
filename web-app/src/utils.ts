@@ -465,6 +465,7 @@ export function compareItinerariesByBest<
   const scoreDiff = opts.winScore(a) - opts.winScore(b);
   if (scoreDiff !== 0) return scoreDiff;
   return (
+    (a.transfers ?? 0) - (b.transfers ?? 0) ||
     a.dep_min - b.dep_min ||
     a.scheduled_arr_min - b.scheduled_arr_min ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
@@ -1028,7 +1029,10 @@ export function computeWindowRanking(
   const cvarDurOf = (x: ResilientItinerary) => x.metrics?.cvar90_duration_min ?? expDurOf(x);
   const expArrOf = (x: ResilientItinerary) => x.metrics?.expected_arr_min ?? itinEffArr(x);
   const cvarArrOf = (x: ResilientItinerary) => x.metrics?.cvar90_arr_min ?? expArrOf(x);
-  const winMinExp = Math.min(...active.map((x) => expDurOf(x)));
+  const forecastedActive = active.filter((r) => Boolean(r.metrics?.has_forecast));
+  const winMinExp = Math.min(
+    ...(forecastedActive.length ? forecastedActive : active).map((x) => expDurOf(x))
+  );
   const reliableOkOf = (x: ResilientItinerary): number | null => {
     if (x.transfers === 0) return 1;
     const p = x.metrics?.prob_no_missed_transfer;
@@ -1052,6 +1056,7 @@ export function computeWindowRanking(
       for (const a of active) {
         const aIp = Boolean(isInProgressFn && isInProgressFn(a));
         if (aIp && !rIp) continue;
+        if (!a.metrics?.has_forecast && r.metrics?.has_forecast) continue;
         if (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(r)) continue;
         const aOk = reliableOkOf(a);
         if (aOk != null && rOk != null && aOk < 0.5 && rOk >= 0.5) continue;
@@ -1067,8 +1072,8 @@ export function computeWindowRanking(
       if (bestDom) arrivalDominatedBy.set(r.id, bestDom);
     }
   }
-  const nonDom = active.filter((r) => !arrivalDominatedBy.has(r.id));
-  const pool = nonDom.length ? nonDom : active;
+  const forecastedNonDom = forecastedActive.filter((r) => !arrivalDominatedBy.has(r.id));
+  const pool = forecastedNonDom.length ? forecastedNonDom : forecastedActive;
   const bestInWinId =
     [...pool].sort(
       (a, b) =>
@@ -1076,6 +1081,7 @@ export function computeWindowRanking(
           Number(Boolean(isInProgressFn && isInProgressFn(b))) ||
         Number(isUnviableMultiTransfer(a)) - Number(isUnviableMultiTransfer(b)) ||
         winScore(a) - winScore(b) ||
+        (a.transfers ?? 0) - (b.transfers ?? 0) ||
         a.dep_min - b.dep_min
     )[0]?.id || null;
   return { winScore, arrivalDominatedBy, bestInWinId };
