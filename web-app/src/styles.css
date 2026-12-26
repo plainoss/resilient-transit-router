@@ -2185,6 +2185,11 @@ dialog.detail-dialog::backdrop {
   background: var(--md-sys-color-surface-container);
   border-radius: var(--md-sys-shape-corner-medium);
   padding: 10px 4px;
+  transition: opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized);
+}
+
+.hero-kpis.is-updating {
+  opacity: 0.55;
 }
 
 .hero-kpi {

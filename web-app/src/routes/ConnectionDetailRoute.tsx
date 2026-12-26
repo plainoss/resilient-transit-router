@@ -880,9 +880,17 @@ export function ConnectionDetailRoute() {
                           Late catch
                         </span>
                       )}
-                      <span id="detail-modal-ok" className={`hero-ok-pill ${okTone}${rtFlashClass(detailFlashMap['hero:ok'])}`}>
+                      <span
+                        id="detail-modal-ok"
+                        aria-busy={(!it.is_canceled && !isInfeasibleCustomWalk && loading) || undefined}
+                        className={`hero-ok-pill ${
+                          !it.is_canceled && !isInfeasibleCustomWalk && loading ? 'tone-neutral' : okTone
+                        }${rtFlashClass(detailFlashMap['hero:ok'])}`}
+                      >
                         {it.is_canceled
                           ? 'Canceled'
+                          : loading && !isInfeasibleCustomWalk
+                          ? 'Updating…'
                           : it.transfers === 0
                           ? 'Direct train'
                           : it.metrics?.prob_no_missed_transfer != null
@@ -925,8 +933,11 @@ export function ConnectionDetailRoute() {
                       </div>
                     </div>
                     {!verdict && !it.is_canceled && (() => {
+                      const isHeroUpdating = loading && !isInfeasibleCustomWalk;
                       const okPillText = isInfeasibleCustomWalk
                         ? 'Infeasible with custom walk'
+                        : isHeroUpdating
+                        ? 'Updating…'
                         : it.transfers === 0
                         ? 'Direct train'
                         : it.metrics?.prob_no_missed_transfer != null
@@ -945,7 +956,14 @@ export function ConnectionDetailRoute() {
                           )}
                           <span
                             id="detail-modal-ok"
-                            className={`hero-ok-pill ${isInfeasibleCustomWalk ? 'tone-bad' : okTone}${rtFlashClass(detailFlashMap['hero:ok'])}`}
+                            aria-busy={isHeroUpdating || undefined}
+                            className={`hero-ok-pill ${
+                              isInfeasibleCustomWalk
+                                ? 'tone-bad'
+                                : isHeroUpdating
+                                ? 'tone-neutral'
+                                : okTone
+                            }${rtFlashClass(detailFlashMap['hero:ok'])}`}
                           >
                             {okPillText}
                           </span>
@@ -962,7 +980,10 @@ export function ConnectionDetailRoute() {
                   )}
 
                   {!it.is_canceled && !isInfeasibleCustomWalk && (
-                    <div className="hero-kpis">
+                    <div
+                      className={`hero-kpis${loading ? ' is-updating' : ''}`}
+                      aria-busy={loading || undefined}
+                    >
                       <div className="hero-kpi">
                         <span className="hero-kpi-lbl">
                           {it.metrics?.expected_duration_min != null ? 'Expected' : 'Planned'}
