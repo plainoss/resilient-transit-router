@@ -36,6 +36,7 @@ import {
   isItineraryInProgress,
   isItineraryPast,
   isStayOnBoardFallback,
+  isTransferWalkPending,
   itinPlanDur,
   itinTopDbDivergence,
   ledgerColumnLabels,
@@ -55,6 +56,7 @@ import {
   resetSearchToNow,
   shallowSearchEqual,
   shortHubName,
+  shouldResetHubWalkOnStep,
   shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
   topFallbackOf,
@@ -2390,4 +2392,35 @@ test('isStayOnBoardFallback detects same-trip fallbacks and labels clearly', () 
     ),
     'Fallback: 7% → 1h 59m (12:41, stay on board RE96, +9m later)'
   );
+});
+
+test('shouldResetHubWalkOnStep and isTransferWalkPending prevent stale default-override mismatch', () => {
+  // Stepping back onto the hub default clears the override instead of pinning hub_walks=default
+  // (which disables platform-delta and guided boarding odds in copula/MEAT).
+  assert.equal(shouldResetHubWalkOnStep(7, 7), true);
+  assert.equal(shouldResetHubWalkOnStep(6, 7), false);
+  assert.equal(shouldResetHubWalkOnStep(9, 7), false);
+  assert.equal(shouldResetHubWalkOnStep(7, null), false);
+
+  // Default state
+  const defTn = { min_transfer_min: 7, is_user_override: false };
+  assert.equal(isTransferWalkPending(defTn, undefined, false), false);
+  assert.equal(isTransferWalkPending(defTn, undefined, true), false);
+
+  // Stepped 7 -> 9 (immediately pending during 250ms debounce before loading flips true)
+  assert.equal(isTransferWalkPending(defTn, 9, false), true);
+  assert.equal(isTransferWalkPending(defTn, 9, true), true);
+
+  // Server replied for 9m override
+  const ovTn = { min_transfer_min: 9, is_user_override: true };
+  assert.equal(isTransferWalkPending(ovTn, 9, false), false);
+
+  // Reset clicked (ovWalkMin removed, server still has is_user_override=true while loading)
+  assert.equal(isTransferWalkPending(ovTn, undefined, true), true);
+  // Never sticks forever if server still reports override after loading completes
+  assert.equal(isTransferWalkPending(ovTn, undefined, false), false);
+
+  // Same-minute override explicitly provided (e.g., from legacy localStorage)
+  assert.equal(isTransferWalkPending(defTn, 7, true), true);
+  assert.equal(isTransferWalkPending(defTn, 7, false), false);
 });

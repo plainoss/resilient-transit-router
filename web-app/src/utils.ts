@@ -373,6 +373,28 @@ export function customWalkInfeasibleSummary(
   return all.join(' · ');
 }
 
+export function shouldResetHubWalkOnStep(
+  nextWalkMin: number,
+  defaultWalkMin?: number | null
+): boolean {
+  return (
+    defaultWalkMin != null &&
+    Number.isFinite(defaultWalkMin) &&
+    Math.round(nextWalkMin) === Math.round(defaultWalkMin)
+  );
+}
+
+export function isTransferWalkPending(
+  tn: Pick<TransferNode, 'min_transfer_min' | 'is_user_override'>,
+  overrideWalkMin: number | null | undefined,
+  isLoading: boolean
+): boolean {
+  if (overrideWalkMin != null) {
+    return overrideWalkMin !== tn.min_transfer_min || (!tn.is_user_override && isLoading);
+  }
+  return Boolean(tn.is_user_override && isLoading);
+}
+
 export function legTrackChanged(
   lg?: {
     track_changed?: boolean;

@@ -48,6 +48,7 @@ import {
   formatTrainLabel,
   isItineraryInProgress,
   isItineraryPast,
+  isTransferWalkPending,
   itinEstArrMin,
   itinEstDepMin,
   itinPlanDur,
@@ -62,6 +63,7 @@ import {
   pct1,
   productColors,
   shortHubName,
+  shouldResetHubWalkOnStep,
   shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
   targetProb,
@@ -993,7 +995,7 @@ export function ConnectionDetailRoute() {
                         </span>
                       </div>
                       <div className="hero-kpi">
-                        <span className="hero-kpi-lbl">{dlMode ? `By ${dlStr}` : 'On time (≤15m)'}</span>
+                        <span className="hero-kpi-lbl">{dlMode ? `By ${dlStr}` : 'On plan (≤15m)'}</span>
                         <strong className="hero-kpi-val">
                           {dlMode
                             ? pct1(targetProb(it, routeData))
@@ -1530,8 +1532,18 @@ export function ConnectionDetailRoute() {
                               : hubShort;
                             const defWalk = tn.default_walk_min ?? tn.min_transfer_min;
                             const floorWalk = tn.floor_walk_min ?? 2;
-                            const activeWalkMin = hubWalks[ovKey]?.walkMin ?? tn.min_transfer_min;
-                            const isCustomWalk = Boolean(tn.is_user_override || ovKey in hubWalks);
+                            const ovWalkMin = hubWalks[ovKey]?.walkMin;
+                            const isResettingWalk = ovWalkMin == null && Boolean(tn.is_user_override && loading);
+                            const isWalkPending = isTransferWalkPending(tn, ovWalkMin, loading);
+                            const activeWalkMin = ovWalkMin ?? (isResettingWalk ? defWalk : tn.min_transfer_min);
+                            const isCustomWalk = ovWalkMin != null || Boolean(tn.is_user_override && !loading);
+                            const stepWalk = (nextMin: number) => {
+                              if (shouldResetHubWalkOnStep(nextMin, defWalk)) {
+                                resetHubWalk(ovKey);
+                              } else {
+                                setHubWalk(ovKey, nextMin, ovLabel);
+                              }
+                            };
                             const isEditingWalk = editingWalkIdx === li;
                             const isSamePlat =
                               tn.platform_match_kind === 'same_platform' ||
@@ -1639,11 +1651,20 @@ export function ConnectionDetailRoute() {
                                         <div className="itin-catch-group">
                                           <button
                                             type="button"
-                                            className={`itin-catch-pill ${isWalkTooLong ? 'badge-bad' : trTone} itin-catch-btn`}
+                                            className={`itin-catch-pill ${
+                                              isWalkPending && !hasCanceledLeg
+                                                ? 'badge-neutral'
+                                                : isWalkTooLong
+                                                ? 'badge-bad'
+                                                : trTone
+                                            } itin-catch-btn`}
+                                            aria-busy={isWalkPending && !hasCanceledLeg ? true : undefined}
                                             onClick={selectTransfer}
                                             aria-label={`Select ${hubShort} transfer risk (${
                                               hasCanceledLeg
                                                 ? risk?.reason || 'Canceled'
+                                                : isWalkPending
+                                                ? 'Updating transfer odds'
                                                 : isWalkTooLong
                                                 ? 'Infeasible with custom walk'
                                                 : tn.catch_prob != null
@@ -1653,13 +1674,19 @@ export function ConnectionDetailRoute() {
                                           >
                                             {hasCanceledLeg
                                               ? 'Unavailable'
+                                              : isWalkPending
+                                              ? 'Updating…'
                                               : isWalkTooLong
                                               ? 'Too tight'
                                               : tn.catch_prob != null
                                               ? `${pct(tn.catch_prob)} catch`
                                               : fcLabel.short}
                                           </button>
-                                          {!hasCanceledLeg && !isWalkTooLong && showBoardingTips && shouldShowGuidedCatchHint(tn) && (
+                                          {!hasCanceledLeg &&
+                                            !isWalkPending &&
+                                            !isWalkTooLong &&
+                                            showBoardingTips &&
+                                            shouldShowGuidedCatchHint(tn) && (
                                             <span
                                               className="itin-guided-catch-hint"
                                               data-testid="guided-catch-hint"
@@ -1679,6 +1706,8 @@ export function ConnectionDetailRoute() {
                                       aria-label={`Inspect ${hubShort} transfer risk: ${
                                         hasCanceledLeg
                                           ? risk?.reason || 'Canceled'
+                                          : isWalkPending
+                                          ? 'Updating buffer…'
                                           : isWalkTooLong
                                           ? marginLabel
                                           : `${effBuf}m transfer, ${marginLabel}`
@@ -1687,7 +1716,7 @@ export function ConnectionDetailRoute() {
                                     >
                                       <div className="itin-tr-split-bar" aria-hidden="true">
                                         <span className="itin-tr-bar-walk" style={{ width: `${walkPct}%` }} />
-                                        {!hasCanceledLeg && !isWalkTooLong && marginPct > 0 && (
+                                        {!hasCanceledLeg && !isWalkPending && !isWalkTooLong && marginPct > 0 && (
                                           <span
                                             className={`itin-tr-bar-margin is-${
                                               risk?.level === 'bad'
@@ -1705,6 +1734,8 @@ export function ConnectionDetailRoute() {
                                           <span style={{ color: trClr, fontWeight: 600 }}>
                                             {barNote?.text || 'Canceled onward train'}
                                           </span>
+                                        ) : isWalkPending ? (
+                                          <span>Updating buffer…</span>
                                         ) : isWalkTooLong ? (
                                           <span style={{ color: 'var(--bad)', fontWeight: 600 }}>
                                             {marginLabel}
@@ -1744,7 +1775,7 @@ export function ConnectionDetailRoute() {
                                             className="walk-step-btn"
                                             aria-label={`Decrease walk time at ${hubShort}`}
                                             disabled={activeWalkMin <= 2}
-                                            onClick={() => setHubWalk(ovKey, Math.max(2, activeWalkMin - 1), ovLabel)}
+                                            onClick={() => stepWalk(Math.max(2, activeWalkMin - 1))}
                                           >
                                             −
                                           </button>
@@ -1754,7 +1785,7 @@ export function ConnectionDetailRoute() {
                                             className="walk-step-btn"
                                             aria-label={`Increase walk time at ${hubShort}`}
                                             disabled={activeWalkMin >= 45}
-                                            onClick={() => setHubWalk(ovKey, Math.min(45, activeWalkMin + 1), ovLabel)}
+                                            onClick={() => stepWalk(Math.min(45, activeWalkMin + 1))}
                                           >
                                             +
                                           </button>
