@@ -76,6 +76,11 @@ data class RtrStrings(
     val inspectLabel: String = "Inspect",
     val stopShortLabel: String = "Stop",
     val liveTrackingLabel: String = "Live tracking",
+    val wifiOnIceBadge: String = "WIFIonICE",
+    val checkingOnboardWifiLabel: String = "Checking onboard train Wi-Fi (WIFIonICE)…",
+    val connectedToWifiOnIceTitle: String = "Connected to WIFIonICE",
+    val icePortalTitle: String = "Onboard Train Wi-Fi (ICE Portal)",
+    val probeIcePortalCta: String = "Probe ICE Portal",
 )
 
 val LocalRtrStrings = staticCompositionLocalOf { RtrStrings() }

@@ -1,6 +1,7 @@
 package de.rtr.mobile.location
 
 import de.rtr.mobile.domain.ForecastDomain
+import de.rtr.mobile.domain.IcePortalStatusLocationSnapshot
 import de.rtr.mobile.domain.LegInfo
 import de.rtr.mobile.domain.ResilientItinerary
 import de.rtr.mobile.domain.TransferNode
@@ -80,9 +81,15 @@ class PinnedTripTracker(
         const val OFF_ROUTE_CONSECUTIVE_REQUIRED = 3
         const val OFF_ROUTE_SPAN_MS = 20_000L
         const val AT_STATION_LEAVE_CONFIRM_FIXES = 2
+        const val ONBOARD_TELEMETRY_ACTIVE_WINDOW_MS = 25_000L
+        const val ONBOARD_GPS_PRIORITY_WINDOW_MS = 20_000L
+        const val ONBOARD_ROOF_GPS_ACCURACY_M = 25.0
+        const val ONBOARD_ODOMETRY_MAX_DT_SEC = 30.0
+        const val ONBOARD_TRANSIT_SPEED_THRESHOLD_MPS = 5.0
     }
 
     private val gate = LocationQualityGate(policy)
+    private val onboardGate = LocationQualityGate(policy)
     private var state: TrackingState = TrackingState.PRE_BOARDING
     private var activeLegIdx: Int = 0
     private var activeStopIdx: Int = 0
@@ -96,6 +103,9 @@ class PinnedTripTracker(
     private var offRouteFirstMs: Long = 0L
     private var hasUsedMock: Boolean = false
     private var tunnelAnchorRemainingDistM: Double? = null
+    private var lastOnboardTelemetryMs: Long = 0L
+    private var lastOnboardGpsValidMs: Long = 0L
+    private var lastOnboardOdometryMs: Long = 0L
     private var lastProgress: PinnedTripProgress = initialProgress()
 
     private data class GpsFixAnchor(
@@ -186,6 +196,10 @@ class PinnedTripTracker(
             transitBearingStreak = 0
             offRouteStreak = 0
             tunnelAnchorRemainingDistM = null
+            onboardGate.reset()
+            lastOnboardTelemetryMs = 0L
+            lastOnboardGpsValidMs = 0L
+            lastOnboardOdometryMs = 0L
             lastProgress = buildProgress(
                 nowMs = nowMs,
                 remainingDistM = null,
@@ -195,16 +209,127 @@ class PinnedTripTracker(
         return lastProgress
     }
 
+    fun onOnboardTelemetry(
+        snapshot: IcePortalStatusLocationSnapshot,
+        nowMs: Long = snapshot.observedAtMs,
+    ): PinnedTripProgress {
+        val lat = snapshot.lat
+        val lon = snapshot.lon
+        val hasValidCoords = snapshot.gpsValid &&
+            lat != null && lon != null &&
+            lat.isFinite() && lon.isFinite() &&
+            lat in -90.0..90.0 && lon in -180.0..180.0 &&
+            !(lat == 0.0 && lon == 0.0)
+
+        if (hasValidCoords) {
+            val synthesizedFix = LocationFix(
+                lat = lat,
+                lon = lon,
+                accuracyM = ONBOARD_ROOF_GPS_ACCURACY_M,
+                speedMps = snapshot.speedMps?.takeIf { it.isFinite() && it >= 0.0 },
+                timestampMs = nowMs,
+                isMock = false,
+            )
+            val outcome = onboardGate.evaluate(synthesizedFix, nowMs)
+            if (outcome is QualityGateOutcome.Rejected) {
+                return lastProgress
+            }
+            val gated = (outcome as QualityGateOutcome.Accepted).gated
+            lastOnboardTelemetryMs = nowMs
+            lastOnboardGpsValidMs = nowMs
+            lastOnboardOdometryMs = 0L
+            return applyGatedFix(gated, nowMs, badgeOverride = GpsSourceBadge.ONBOARD_WIFI)
+        }
+
+        val rawSpeed = snapshot.speedMps
+        if (rawSpeed != null && rawSpeed.isFinite() && rawSpeed >= 0.0) {
+            lastOnboardTelemetryMs = nowMs
+            val speedMps = rawSpeed.coerceIn(0.0, policy.multipathMaxImpliedSpeedMps)
+            lastSmoothedSpeedMps = speedMps
+            tunnelAnchorRemainingDistM = null
+
+            if (legs.isEmpty()) {
+                lastOnboardOdometryMs = nowMs
+                return lastProgress
+            }
+
+            if ((state == TrackingState.PRE_BOARDING || state == TrackingState.AT_STATION) &&
+                speedMps >= ONBOARD_TRANSIT_SPEED_THRESHOLD_MPS
+            ) {
+                state = TrackingState.IN_TRANSIT
+                leaveStationStreak = 0
+            } else if (state == TrackingState.GPS_LOST_DEGRADED) {
+                state = TrackingState.IN_TRANSIT
+            }
+
+            val stops = currentRiddenStops()
+            val curACoords = stops.getOrNull(activeStopIdx)?.coordsOrNull()
+            val curBCoords = stops.getOrNull(activeStopIdx + 1)?.coordsOrNull()
+            val dtSec = if (lastOnboardOdometryMs > 0L) {
+                ((nowMs - lastOnboardOdometryMs) / 1000.0).coerceIn(0.0, ONBOARD_ODOMETRY_MAX_DT_SEC)
+            } else {
+                0.0
+            }
+            lastOnboardOdometryMs = nowMs
+
+            val newRemDist: Double? = if (curACoords != null && curBCoords != null) {
+                val totalSegLen = GeoMath.haversineM(
+                    curACoords.first,
+                    curACoords.second,
+                    curBCoords.first,
+                    curBCoords.second,
+                )
+                val baseRemDist = if (lastValidFix == null || lastProgress.remainingDistanceM == null) {
+                    totalSegLen * (1.0 - segmentProgress)
+                } else {
+                    lastProgress.remainingDistanceM!!
+                }
+                val travelledM = (speedMps * dtSec) / RAIL_CURVATURE_FACTOR
+                if (totalSegLen > 1.0) {
+                    val rem = max(totalSegLen * 0.02, baseRemDist - travelledM).coerceAtMost(totalSegLen)
+                    segmentProgress = (1.0 - rem / totalSegLen).coerceIn(0.0, 0.98)
+                    rem
+                } else {
+                    0.0
+                }
+            } else {
+                null
+            }
+
+            lastProgress = buildProgress(
+                nowMs = nowMs,
+                remainingDistM = newRemDist,
+                badge = GpsSourceBadge.ONBOARD_WIFI,
+                overrideSpeedMps = speedMps,
+            )
+            return lastProgress
+        }
+
+        return lastProgress
+    }
+
     fun onLocationFix(fix: LocationFix, nowMs: Long = fix.timestampMs): PinnedTripProgress {
+        if (lastOnboardGpsValidMs > 0L && (nowMs - lastOnboardGpsValidMs) <= ONBOARD_GPS_PRIORITY_WINDOW_MS) {
+            return lastProgress
+        }
         val outcome = gate.evaluate(fix, nowMs)
         if (outcome is QualityGateOutcome.Rejected) {
             return tick(nowMs)
         }
         val gated = (outcome as QualityGateOutcome.Accepted).gated
+        return applyGatedFix(gated, nowMs, badgeOverride = null)
+    }
+
+    private fun applyGatedFix(
+        gated: GatedLocationFix,
+        nowMs: Long,
+        badgeOverride: GpsSourceBadge?,
+    ): PinnedTripProgress {
+        val fix = gated.fix
         if (fix.isMock) hasUsedMock = true
 
         val anchor = GpsFixAnchor(
-            fix = gated.fix,
+            fix = fix,
             isDowngraded = gated.isDowngraded,
             smoothedSpeedMps = gated.smoothedSpeedMps,
             bearingDeg = gated.effectiveBearingDeg,
@@ -247,11 +372,11 @@ class PinnedTripTracker(
 
         val stops = currentRiddenStops()
         if (stops.isEmpty()) {
-            lastProgress = buildProgress(nowMs, null, GpsSourceBadge.LIVE_ONLY)
+            lastProgress = buildProgress(nowMs, null, badgeOverride ?: GpsSourceBadge.LIVE_ONLY)
             return lastProgress
         }
 
-        // Check missing coordinates on active segment -> graceful LIVE_ONLY fallback
+        // Check missing coordinates on active segment -> graceful LIVE_ONLY fallback (or ONBOARD_WIFI if onboard)
         val curStop = stops.getOrNull(activeStopIdx)
         val nextStop = stops.getOrNull(activeStopIdx + 1)
         val activeCoordsMissing = curStop?.lat == null || curStop.lon == null ||
@@ -260,7 +385,7 @@ class PinnedTripTracker(
             if (recoveringFromBlackout) {
                 state = TrackingState.IN_TRANSIT
             }
-            lastProgress = buildProgress(nowMs, null, GpsSourceBadge.LIVE_ONLY)
+            lastProgress = buildProgress(nowMs, null, badgeOverride ?: GpsSourceBadge.LIVE_ONLY)
             return lastProgress
         }
 
@@ -280,14 +405,14 @@ class PinnedTripTracker(
             val segACoords = segA.coordsOrNull()
             val distFinal = segACoords?.let { GeoMath.haversineM(fix.lat, fix.lon, it.first, it.second) }
             updateTerminalOrTransferState(distFinal, gated.smoothedSpeedMps)
-            lastProgress = buildProgress(nowMs, distFinal, badgeForFix(fix, nowMs))
+            lastProgress = buildProgress(nowMs, distFinal, badgeOverride ?: badgeForFix(fix, nowMs))
             return lastProgress
         }
 
         val segACoords = segA.coordsOrNull()
         val segBCoords = segB.coordsOrNull()
         if (segACoords == null || segBCoords == null) {
-            lastProgress = buildProgress(nowMs, null, GpsSourceBadge.LIVE_ONLY)
+            lastProgress = buildProgress(nowMs, null, badgeOverride ?: GpsSourceBadge.LIVE_ONLY)
             return lastProgress
         }
 
@@ -318,7 +443,7 @@ class PinnedTripTracker(
                 activeStopIdx = stops.lastIndex
                 segmentProgress = 1.0
                 updateTerminalOrTransferState(finalDist, gated.smoothedSpeedMps)
-                lastProgress = buildProgress(nowMs, finalDist, badgeForFix(fix, nowMs))
+                lastProgress = buildProgress(nowMs, finalDist, badgeOverride ?: badgeForFix(fix, nowMs))
                 return lastProgress
             }
         }
@@ -327,7 +452,7 @@ class PinnedTripTracker(
         val sB = stops.getOrNull(activeStopIdx + 1)
         val sBCoords = sB?.coordsOrNull()
         if (sB == null || sACoords == null || sBCoords == null) {
-            lastProgress = buildProgress(nowMs, null, GpsSourceBadge.LIVE_ONLY)
+            lastProgress = buildProgress(nowMs, null, badgeOverride ?: GpsSourceBadge.LIVE_ONLY)
             return lastProgress
         }
 
@@ -343,7 +468,7 @@ class PinnedTripTracker(
             offRouteStreak += 1
             if (offRouteStreak >= OFF_ROUTE_CONSECUTIVE_REQUIRED && (fix.timestampMs - offRouteFirstMs) >= OFF_ROUTE_SPAN_MS) {
                 state = TrackingState.OFF_ROUTE
-                lastProgress = buildProgress(nowMs, distToNext, badgeForFix(fix, nowMs))
+                lastProgress = buildProgress(nowMs, distToNext, badgeOverride ?: badgeForFix(fix, nowMs))
                 return lastProgress
             }
         } else {
@@ -363,7 +488,7 @@ class PinnedTripTracker(
         }
 
         if (state == TrackingState.TRANSFER_WALK) {
-            lastProgress = buildProgress(nowMs, distToNext, badgeForFix(fix, nowMs))
+            lastProgress = buildProgress(nowMs, distToNext, badgeOverride ?: badgeForFix(fix, nowMs))
             return lastProgress
         }
 
@@ -395,7 +520,7 @@ class PinnedTripTracker(
 
         // Approaching stop transition while IN_TRANSIT
         if (state == TrackingState.IN_TRANSIT || state == TrackingState.APPROACHING_STOP) {
-            val etaSec = computeGpsEtaSec(distToNext, gated.smoothedSpeedMps, sB)
+            val etaSec = computeGpsEtaSec(distToNext, gated.smoothedSpeedMps, sB, nowMs)
             val canTriggerApproach = !gated.isDowngraded &&
                 (distToNext <= APPROACHING_DIST_M || (etaSec != null && etaSec <= APPROACHING_ETA_SEC))
             state = if (canTriggerApproach) TrackingState.APPROACHING_STOP else TrackingState.IN_TRANSIT
@@ -408,7 +533,7 @@ class PinnedTripTracker(
             updateTerminalOrTransferState(distToNext, gated.smoothedSpeedMps)
         }
 
-        lastProgress = buildProgress(nowMs, distToNext, badgeForFix(fix, nowMs))
+        lastProgress = buildProgress(nowMs, distToNext, badgeOverride ?: badgeForFix(fix, nowMs))
         return lastProgress
     }
 
@@ -417,7 +542,29 @@ class PinnedTripTracker(
      */
     fun tick(nowMs: Long): PinnedTripProgress {
         if (legs.isEmpty()) return lastProgress
-        val anchor = lastValidFix ?: return lastProgress
+        if (lastOnboardTelemetryMs > 0L && (nowMs - lastOnboardTelemetryMs) <= ONBOARD_TELEMETRY_ACTIVE_WINDOW_MS) {
+            return lastProgress
+        }
+        val anchor = lastValidFix
+        if (anchor == null) {
+            if (lastOnboardTelemetryMs > 0L &&
+                (nowMs - lastOnboardTelemetryMs) > GPS_LOST_THRESHOLD_MS &&
+                lastProgress.sourceBadge == GpsSourceBadge.ONBOARD_WIFI
+            ) {
+                if (state == TrackingState.IN_TRANSIT || state == TrackingState.APPROACHING_STOP) {
+                    state = TrackingState.GPS_LOST_DEGRADED
+                }
+                val dtOverThresholdSec = max(0.0, ((nowMs - lastOnboardTelemetryMs) - GPS_LOST_THRESHOLD_MS) / 1000.0)
+                val decayedSpeed = lastSmoothedSpeedMps * exp(-dtOverThresholdSec / TUNNEL_DECAY_TAU_SEC)
+                lastProgress = buildProgress(
+                    nowMs = nowMs,
+                    remainingDistM = null,
+                    badge = GpsSourceBadge.LIVE_ONLY,
+                    overrideSpeedMps = decayedSpeed,
+                )
+            }
+            return lastProgress
+        }
         val ageMs = nowMs - lastValidFixMs
         if (ageMs <= GPS_LOST_THRESHOLD_MS) {
             return lastProgress

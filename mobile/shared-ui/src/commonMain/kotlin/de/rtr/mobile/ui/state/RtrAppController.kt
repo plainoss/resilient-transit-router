@@ -16,6 +16,9 @@ import de.rtr.mobile.domain.FallbackOption
 import de.rtr.mobile.domain.Generations
 import de.rtr.mobile.domain.HealthResponse
 import de.rtr.mobile.domain.HubWalkOverride
+import de.rtr.mobile.domain.IcePortalDomain
+import de.rtr.mobile.domain.IcePortalProbeErrorKind
+import de.rtr.mobile.domain.IcePortalProbeResult
 import de.rtr.mobile.domain.LegInfo
 import de.rtr.mobile.domain.LiveOverlay
 import de.rtr.mobile.domain.McMetrics
@@ -45,11 +48,13 @@ import de.rtr.mobile.domain.WalkPace
 import de.rtr.mobile.domain.WorldEventSnapshot
 import de.rtr.mobile.location.ApiModeBTransitLookup
 import de.rtr.mobile.location.GpsSourceBadge
+import de.rtr.mobile.location.IcePortalTrainMatcher
 import de.rtr.mobile.location.LocationFix
 import de.rtr.mobile.location.LocationPriority
 import de.rtr.mobile.location.LocationProvider
 import de.rtr.mobile.location.LocationRequestConfig
 import de.rtr.mobile.location.ModeBMatchResult
+import de.rtr.mobile.location.ModeBMatchSource
 import de.rtr.mobile.location.ModeBTransitLookup
 import de.rtr.mobile.location.PinnedTripProgress
 import de.rtr.mobile.location.PinnedTripTracker
@@ -61,12 +66,15 @@ import de.rtr.mobile.network.ApiResult
 import de.rtr.mobile.network.DiagnosticCategory
 import de.rtr.mobile.network.DiagnosticEntry
 import de.rtr.mobile.network.EndpointDefaults
+import de.rtr.mobile.network.IcePortalClient
 import de.rtr.mobile.network.LiveConnectionState
 import de.rtr.mobile.network.LiveSyncEngine
 import de.rtr.mobile.network.MutableEndpointProvider
+import de.rtr.mobile.network.NoOpIcePortalClient
 import de.rtr.mobile.network.RedactedDiagnosticLog
 import de.rtr.mobile.network.RtrApiClient
 import de.rtr.mobile.network.StreamMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -123,6 +131,12 @@ data class HealthDiagnosticsUi(
 )
 
 @Immutable
+data class IcePortalDiagnosticsUi(
+    val checking: Boolean = false,
+    val result: IcePortalProbeResult? = null,
+)
+
+@Immutable
 data class ActiveTrackingUi(
     val metadata: PinnedTripMetadata,
     val itinerary: ResilientItinerary? = null,
@@ -137,6 +151,7 @@ data class ModeBUiState(
     val visible: Boolean = false,
     val awaitingPermission: Boolean = false,
     val loading: Boolean = false,
+    val checkingOnboardWifi: Boolean = false,
     val result: ModeBMatchResult? = null,
     val error: String? = null,
 )
@@ -227,6 +242,7 @@ data class RtrAppUiState(
     val modeB: ModeBUiState = ModeBUiState(),
     val recovery: RecoveryUiState = RecoveryUiState(),
     val healthDiagnostics: HealthDiagnosticsUi = HealthDiagnosticsUi(),
+    val icePortalDiagnostics: IcePortalDiagnosticsUi = IcePortalDiagnosticsUi(),
     val diagnosticEntries: List<DiagnosticEntry> = emptyList(),
     val cacheClearedBanner: String? = null,
     val endpointSaveError: String? = null,
@@ -246,6 +262,7 @@ class RtrAppController(
     private val diagnosticLog: RedactedDiagnosticLog,
     private val platformServices: PlatformServices = NoOpPlatformServices,
     private val modeBLookup: ModeBTransitLookup = ApiModeBTransitLookup(apiClient),
+    private val icePortalClient: IcePortalClient = NoOpIcePortalClient,
 ) {
     private val _state = MutableStateFlow(
         RtrAppUiState(
@@ -267,6 +284,8 @@ class RtrAppController(
     private var startTrackingJob: Job? = null
     private var trackingJob: Job? = null
     private var trackingTickJob: Job? = null
+    private var onboardTelemetryJob: Job? = null
+    private var probeIcePortalJob: Job? = null
     private var modeBJob: Job? = null
     private var recoveryJob: Job? = null
     private var initialPrefsLoaded: Boolean = false
@@ -1563,6 +1582,8 @@ class RtrAppController(
         startTrackingJob?.cancel()
         trackingJob?.cancel()
         trackingTickJob?.cancel()
+        onboardTelemetryJob?.cancel()
+        onboardTelemetryJob = null
         lastNotifiedAlertStop = null
 
         startTrackingJob = scope.launch {
@@ -1673,6 +1694,74 @@ class RtrAppController(
             if (perm != LocationPermissionStatus.DENIED) {
                 launchLocationCollectionLoop(tracker, meta)
             }
+            launchOnboardTelemetryLoop(
+                tracker = tracker,
+                meta = meta,
+                hasLocationPermission = perm != LocationPermissionStatus.DENIED,
+            )
+        }
+    }
+
+    private fun launchOnboardTelemetryLoop(
+        tracker: PinnedTripTracker,
+        meta: PinnedTripMetadata,
+        hasLocationPermission: Boolean,
+    ) {
+        onboardTelemetryJob?.cancel()
+        onboardTelemetryJob = scope.launch {
+            var lastProbeMs = 0L
+            var lastProbedLegIdx = -1
+            var matchedOnboardTrain = false
+
+            while (isActive) {
+                val nowMs = BerlinClock.nowMs()
+                if (icePortalClient.isWifiCandidateAvailable()) {
+                    val progressNow = tracker.currentProgress()
+                    val activeLegIdx = progressNow.activeLegIndex
+                    val activeLeg = _state.value.tracking?.legs?.getOrNull(activeLegIdx)?.leg
+                    if (activeLeg != null) {
+                        val needsIdentityProbe = activeLegIdx != lastProbedLegIdx ||
+                            lastProbeMs == 0L ||
+                            (nowMs - lastProbeMs) >= 60_000L
+                        if (needsIdentityProbe) {
+                            lastProbedLegIdx = activeLegIdx
+                            val probe = icePortalClient.probe(nowMs)
+                            lastProbeMs = if (probe.connected) nowMs else 0L
+                            val trainLabel = probe.telemetry?.trainLabel.orEmpty()
+                            matchedOnboardTrain = probe.connected &&
+                                trainLabel.isNotBlank() &&
+                                IcePortalDomain.matchesTrain(trainLabel, activeLeg.routeShort, activeLeg.trainCat)
+                            if (matchedOnboardTrain && probe.statusLocation != null) {
+                                val updated = tracker.onOnboardTelemetry(probe.statusLocation!!, nowMs)
+                                applyTrackingProgress(meta, updated)
+                            } else if (!hasLocationPermission) {
+                                val ticked = tracker.tick(nowMs)
+                                applyTrackingProgress(meta, ticked)
+                            }
+                        } else if (matchedOnboardTrain) {
+                            val snapshot = icePortalClient.fetchStatusOnly(nowMs)
+                            if (snapshot != null) {
+                                val updated = tracker.onOnboardTelemetry(snapshot, nowMs)
+                                applyTrackingProgress(meta, updated)
+                            } else if (!hasLocationPermission) {
+                                val ticked = tracker.tick(nowMs)
+                                applyTrackingProgress(meta, ticked)
+                            }
+                        } else if (!hasLocationPermission) {
+                            val ticked = tracker.tick(nowMs)
+                            applyTrackingProgress(meta, ticked)
+                        }
+                    }
+                } else {
+                    matchedOnboardTrain = false
+                    lastProbeMs = 0L
+                    if (!hasLocationPermission) {
+                        val ticked = tracker.tick(nowMs)
+                        applyTrackingProgress(meta, ticked)
+                    }
+                }
+                delay(10_000L)
+            }
         }
     }
 
@@ -1737,7 +1826,18 @@ class RtrAppController(
 
         _state.update { cur ->
             val t = cur.tracking ?: return@update cur
-            cur.copy(tracking = t.copy(progress = progress))
+            val updatedNote = if (
+                progress.sourceBadge == GpsSourceBadge.ONBOARD_WIFI &&
+                (
+                    t.statusNote == "Location permission denied — running in live-only timetable mode." ||
+                        t.statusNote == "Foreground service restricted — live-only tracking active while app is open."
+                    )
+            ) {
+                null
+            } else {
+                t.statusNote
+            }
+            cur.copy(tracking = t.copy(progress = progress, statusNote = updatedNote))
         }
     }
 
@@ -1746,8 +1846,10 @@ class RtrAppController(
         startTrackingJob = null
         trackingJob?.cancel()
         trackingTickJob?.cancel()
+        onboardTelemetryJob?.cancel()
         trackingJob = null
         trackingTickJob = null
+        onboardTelemetryJob = null
         trackerInstance = null
         lastNotifiedAlertStop = null
         platformServices.stopTripTrackingService()
@@ -1761,19 +1863,42 @@ class RtrAppController(
 
     fun openModeBSheet(autoIdentify: Boolean = true) {
         if (autoIdentify) {
-            val hasPerm = platformServices.hasLocationPermission() != LocationPermissionStatus.DENIED
+            if (icePortalClient.isWifiCandidateAvailable()) {
+                _state.update {
+                    it.copy(
+                        modeB = ModeBUiState(
+                            visible = true,
+                            awaitingPermission = false,
+                            loading = true,
+                            checkingOnboardWifi = true,
+                        )
+                    )
+                }
+            } else {
+                val hasPerm = platformServices.hasLocationPermission() != LocationPermissionStatus.DENIED
+                _state.update {
+                    it.copy(
+                        modeB = ModeBUiState(
+                            visible = true,
+                            awaitingPermission = !hasPerm,
+                            loading = hasPerm,
+                            checkingOnboardWifi = false,
+                        )
+                    )
+                }
+            }
+            runModeBIdentification()
+        } else {
             _state.update {
                 it.copy(
                     modeB = ModeBUiState(
                         visible = true,
-                        awaitingPermission = !hasPerm,
-                        loading = hasPerm,
+                        awaitingPermission = false,
+                        loading = false,
+                        checkingOnboardWifi = false,
                     )
                 )
             }
-            runModeBIdentification()
-        } else {
-            _state.update { it.copy(modeB = ModeBUiState(visible = true, awaitingPermission = false, loading = false)) }
         }
     }
 
@@ -1785,16 +1910,68 @@ class RtrAppController(
     fun runModeBIdentification(injectedFixes: List<LocationFix>? = null) {
         modeBJob?.cancel()
         modeBJob = scope.launch {
+            if (injectedFixes == null && icePortalClient.isWifiCandidateAvailable()) {
+                _state.update {
+                    it.copy(
+                        modeB = ModeBUiState(
+                            visible = true,
+                            awaitingPermission = false,
+                            loading = true,
+                            checkingOnboardWifi = true,
+                            error = null,
+                        )
+                    )
+                }
+                val nowMs = BerlinClock.nowMs()
+                val probe = icePortalClient.probe(nowMs)
+                if (probe.connected && probe.telemetry != null) {
+                    val result = IcePortalTrainMatcher(modeBLookup).matchOnboardTrain(probe, nowMs)
+                    val trainLabel = probe.telemetry?.trainLabel?.ifBlank { "unknown" } ?: "unknown"
+                    diagnosticLog.record(
+                        DiagnosticCategory.ONBOARD_WIFI,
+                        "Mode B WIFIonICE identify: train=$trainLabel candidates=${result.candidates.size}",
+                    )
+                    _state.update {
+                        it.copy(
+                            modeB = ModeBUiState(
+                                visible = true,
+                                awaitingPermission = false,
+                                loading = false,
+                                checkingOnboardWifi = false,
+                                result = result,
+                            )
+                        )
+                    }
+                    return@launch
+                }
+            }
+
             val fixes = if (injectedFixes != null) {
                 _state.update {
-                    it.copy(modeB = ModeBUiState(visible = true, awaitingPermission = false, loading = true, error = null))
+                    it.copy(
+                        modeB = ModeBUiState(
+                            visible = true,
+                            awaitingPermission = false,
+                            loading = true,
+                            checkingOnboardWifi = false,
+                            error = null,
+                        )
+                    )
                 }
                 injectedFixes
             } else {
                 var perm = platformServices.hasLocationPermission()
                 if (perm == LocationPermissionStatus.DENIED) {
                     _state.update {
-                        it.copy(modeB = ModeBUiState(visible = true, awaitingPermission = true, loading = false, error = null))
+                        it.copy(
+                            modeB = ModeBUiState(
+                                visible = true,
+                                awaitingPermission = true,
+                                loading = false,
+                                checkingOnboardWifi = false,
+                                error = null,
+                            )
+                        )
                     }
                     perm = platformServices.requestLocationPermission(requireFine = true)
                 }
@@ -1805,6 +1982,7 @@ class RtrAppController(
                                 visible = true,
                                 awaitingPermission = false,
                                 loading = false,
+                                checkingOnboardWifi = false,
                                 error = "Location permission is required to match nearby trains.",
                             )
                         )
@@ -1812,7 +1990,15 @@ class RtrAppController(
                     return@launch
                 }
                 _state.update {
-                    it.copy(modeB = ModeBUiState(visible = true, awaitingPermission = false, loading = true, error = null))
+                    it.copy(
+                        modeB = ModeBUiState(
+                            visible = true,
+                            awaitingPermission = false,
+                            loading = true,
+                            checkingOnboardWifi = false,
+                            error = null,
+                        )
+                    )
                 }
                 val collected = ArrayList<LocationFix>()
                 locationProvider.getLastKnownFix(allowMock = platformServices.isDebug)?.let { collected.add(it) }
@@ -1843,7 +2029,16 @@ class RtrAppController(
                 DiagnosticCategory.LOCATION_STATE,
                 "Mode B identify: candidates=${result.candidates.size} abstain=${result.abstainReason ?: "none"}",
             )
-            _state.update { it.copy(modeB = ModeBUiState(visible = true, loading = false, result = result)) }
+            _state.update {
+                it.copy(
+                    modeB = ModeBUiState(
+                        visible = true,
+                        loading = false,
+                        checkingOnboardWifi = false,
+                        result = result,
+                    )
+                )
+            }
         }
     }
 
@@ -2016,6 +2211,51 @@ class RtrAppController(
                         error = err,
                     )
                 )
+            }
+        }
+    }
+
+    fun probeIcePortal() {
+        var shouldLaunch = false
+        _state.update { cur ->
+            if (cur.icePortalDiagnostics.checking) {
+                cur
+            } else {
+                shouldLaunch = true
+                cur.copy(icePortalDiagnostics = cur.icePortalDiagnostics.copy(checking = true))
+            }
+        }
+        if (!shouldLaunch) return
+        probeIcePortalJob = scope.launch {
+            try {
+                val result = icePortalClient.probe(BerlinClock.nowMs())
+                _state.update {
+                    it.copy(
+                        icePortalDiagnostics = IcePortalDiagnosticsUi(
+                            checking = false,
+                            result = result,
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                _state.update {
+                    it.copy(icePortalDiagnostics = it.icePortalDiagnostics.copy(checking = false))
+                }
+                throw e
+            } catch (_: Throwable) {
+                _state.update {
+                    it.copy(
+                        icePortalDiagnostics = IcePortalDiagnosticsUi(
+                            checking = false,
+                            result = IcePortalProbeResult(
+                                connected = false,
+                                wifiBound = false,
+                                latencyMs = 0L,
+                                errorKind = IcePortalProbeErrorKind.UNKNOWN_ERROR,
+                            ),
+                        )
+                    )
+                }
             }
         }
     }

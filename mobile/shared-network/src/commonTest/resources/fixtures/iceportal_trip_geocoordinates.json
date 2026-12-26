@@ -1,0 +1,108 @@
+{
+  "trip": {
+    "tripDate": "2026-12-26",
+    "trainType": "ICE",
+    "vzn": "881",
+    "actualPosition": 142500.0,
+    "distanceFromLastStop": 32400.0,
+    "totalDistance": 538000.0,
+    "stopInfo": {
+      "scheduledNext": "8000152_00",
+      "actualNext": "8000152_00",
+      "actualLast": "8011160_00",
+      "actualLastStarted": "8011160",
+      "finalStationName": "München Hbf",
+      "finalStationEvaNr": "8000261_00"
+    },
+    "stops": [
+      {
+        "station": {
+          "evaNr": "8011160_00",
+          "name": "Berlin Hbf",
+          "geocoordinates": {
+            "latitude": 52.525592,
+            "longitude": 13.369545
+          }
+        },
+        "timetable": {
+          "scheduledArrivalTime": null,
+          "actualArrivalTime": null,
+          "scheduledDepartureTime": 1766746800000,
+          "actualDepartureTime": 1766746920000,
+          "arrivalDelay": "",
+          "departureDelay": "+2",
+          "scheduledArrivalTrack": "",
+          "actualArrivalTrack": "",
+          "scheduledDepartureTrack": "6",
+          "actualDepartureTrack": "6"
+        },
+        "info": {
+          "status": 0,
+          "passed": true,
+          "positionStatus": "passed",
+          "distance": 0.0,
+          "distanceFromStart": 0.0
+        }
+      },
+      {
+        "station": {
+          "evaNr": "8000152_00",
+          "name": "Hannover Hbf",
+          "geocoordinates": {
+            "latitude": 52.376764,
+            "longitude": 9.741017
+          }
+        },
+        "timetable": {
+          "scheduledArrivalTime": 1766752800000,
+          "actualArrivalTime": 1766753100000,
+          "scheduledDepartureTime": 1766752980000,
+          "actualDepartureTime": 1766753280000,
+          "arrivalDelay": "+5",
+          "departureDelay": "+5",
+          "scheduledArrivalTrack": "7",
+          "actualArrivalTrack": "9",
+          "scheduledDepartureTrack": "7",
+          "actualDepartureTrack": "9"
+        },
+        "info": {
+          "status": 0,
+          "passed": false,
+          "positionStatus": "future",
+          "distance": 254000.0,
+          "distanceFromStart": 254000.0
+        }
+      },
+      {
+        "station": {
+          "evaNr": "8000261_00",
+          "name": "München Hbf",
+          "geocoordinates": {
+            "latitude": 48.140232,
+            "longitude": 11.558335
+          }
+        },
+        "timetable": {
+          "scheduledArrivalTime": 1766768400000,
+          "actualArrivalTime": 1766768700000,
+          "scheduledDepartureTime": null,
+          "actualDepartureTime": null,
+          "scheduledArrivalTrack": "18",
+          "actualArrivalTrack": "18",
+          "scheduledDepartureTrack": "",
+          "actualDepartureTrack": ""
+        },
+        "info": {
+          "status": 0,
+          "passed": false,
+          "positionStatus": "future",
+          "distance": 284000.0,
+          "distanceFromStart": 538000.0
+        }
+      }
+    ]
+  },
+  "connection": {
+    "trainType": null
+  }
+}

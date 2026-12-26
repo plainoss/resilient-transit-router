@@ -49,9 +49,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import de.rtr.mobile.data.ThemePreference
+import de.rtr.mobile.domain.IcePortalProbeErrorKind
 import de.rtr.mobile.domain.PlannerDomain
 import de.rtr.mobile.domain.WalkPace
 import de.rtr.mobile.network.EndpointDefaults
+import kotlin.math.roundToInt
 import de.rtr.mobile.ui.components.BadgeTone
 import de.rtr.mobile.ui.components.TonalBadge
 import de.rtr.mobile.ui.components.formatFeedAge
@@ -75,6 +77,7 @@ fun SettingsPrivacyScreen(
     val strings = LocalRtrStrings.current
     val prefs = uiState.prefs
     val diag = uiState.healthDiagnostics
+    val iceDiag = uiState.icePortalDiagnostics
 
     var urlInput by remember(prefs.endpointUrl) { mutableStateOf(prefs.endpointUrl) }
     val inlineValidationError = EndpointDefaults.validateEndpoint(urlInput, uiState.isDebug)
@@ -240,6 +243,136 @@ fun SettingsPrivacyScreen(
                                 srcs.siri?.let { s ->
                                     Text(feedLine("SIRI-ET", s), style = MaterialTheme.typography.bodySmall.tnum())
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Onboard Train Wi-Fi (ICE Portal) Diagnostics
+        item(key = "ice-portal-card") {
+            val iceRes = iceDiag.result
+            Surface(
+                shape = RoundedCornerShape(RtrTokens.CardRadius),
+                color = rtr.cardSurface,
+                border = BorderStroke(1.dp, rtr.cardBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(RtrTokens.CardPadding),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(RtrIcons.Train, contentDescription = null, tint = cs.primary, modifier = Modifier.size(18.dp))
+                        Text(strings.icePortalTitle, style = MaterialTheme.typography.titleMedium)
+                    }
+                    Text(
+                        text = "Probes https://iceportal.de directly over active Wi-Fi (bypasses VPN/Private DNS). Zero coordinates or raw payloads logged.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                    FilledTonalButton(
+                        onClick = { controller.probeIcePortal() },
+                        enabled = !iceDiag.checking,
+                        contentPadding = RtrTokens.SecondaryButtonPadding,
+                        modifier = Modifier.defaultMinSize(minHeight = RtrTokens.SecondaryButtonMinHeight),
+                    ) {
+                        if (iceDiag.checking) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(strings.probeIcePortalCta, maxLines = 1, softWrap = false)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
+                        color = rtr.cardAltSurface,
+                        border = BorderStroke(1.dp, rtr.cardBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            val statusText = when {
+                                iceDiag.checking -> "Checking…"
+                                iceRes == null -> "Not tested"
+                                iceRes.connected -> "Connected"
+                                iceRes.errorKind == IcePortalProbeErrorKind.NO_WIFI_NETWORK -> "Not on train Wi-Fi"
+                                else -> "Unavailable"
+                            }
+                            val statusColor = when {
+                                iceDiag.checking || iceRes == null -> cs.onSurfaceVariant
+                                iceRes.connected -> rtr.good
+                                iceRes.errorKind == IcePortalProbeErrorKind.NO_WIFI_NETWORK -> rtr.warn
+                                else -> rtr.bad
+                            }
+                            DiagKvRow(
+                                label = "Status",
+                                value = statusText,
+                                valueWeight = FontWeight.SemiBold,
+                                valueColor = statusColor,
+                            )
+                            DiagKvRow(
+                                label = "Wi-Fi binding",
+                                value = when {
+                                    iceRes == null -> "—"
+                                    iceRes.wifiBound -> "Bound to TRANSPORT_WIFI"
+                                    else -> "No Wi-Fi network"
+                                },
+                            )
+                            DiagKvRow(
+                                label = "Latency",
+                                value = iceRes?.let { "${it.latencyMs} ms" } ?: "—",
+                                valueWeight = FontWeight.Bold,
+                            )
+                            iceRes?.errorKind?.let { errKind ->
+                                DiagKvRow(
+                                    label = "Error class",
+                                    value = "${errKind.name}${iceRes.httpStatus?.let { " (HTTP $it)" }.orEmpty()}",
+                                    valueColor = if (errKind == IcePortalProbeErrorKind.NO_WIFI_NETWORK) rtr.warn else rtr.bad,
+                                    isMono = true,
+                                )
+                            }
+                            iceRes?.telemetry?.let { t ->
+                                HorizontalDivider(color = rtr.subtleDivider)
+                                val trainTzn = buildString {
+                                    append(t.trainLabel.ifBlank { "—" })
+                                    t.tzn?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+                                    t.series?.takeIf { it.isNotBlank() }?.let { append(" (BR $it)") }
+                                }
+                                DiagKvRow(
+                                    label = "Train / TZN",
+                                    value = trainTzn,
+                                    valueWeight = FontWeight.SemiBold,
+                                )
+                                DiagKvRow(
+                                    label = "Speed",
+                                    value = t.speedKmh?.let { "${it.roundToInt()} km/h" } ?: "—",
+                                    valueWeight = FontWeight.Bold,
+                                )
+                                val nextStopStr = t.nextStop?.let { ns ->
+                                    buildString {
+                                        append(ns.name)
+                                        ns.delayMin?.let { d ->
+                                            append(if (d <= 0) " (on time)" else " (+${d}m)")
+                                        }
+                                        ns.track?.takeIf { it.isNotBlank() }?.let { tr ->
+                                            append(" · Gl. $tr")
+                                        }
+                                    }
+                                } ?: "—"
+                                DiagKvRow(
+                                    label = "Next stop",
+                                    value = nextStopStr,
+                                )
+                                DiagKvRow(
+                                    label = "Onboard GPS / Wi-Fi",
+                                    value = "GPS ${t.gpsValidity.name} · Net ${t.internetQuality.name}",
+                                )
                             }
                         }
                     }

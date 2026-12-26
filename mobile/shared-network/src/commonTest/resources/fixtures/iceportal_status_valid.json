@@ -1,0 +1,22 @@
+{
+  "connection": true,
+  "serviceLevel": "AVAILABLE_SERVICE",
+  "gpsStatus": "VALID",
+  "internet": "HIGH",
+  "latitude": 52.37675,
+  "longitude": 9.74102,
+  "tileY": 162,
+  "tileX": 270,
+  "series": "412",
+  "serverTime": 1766750000000,
+  "speed": 247.5,
+  "trainType": "ICE",
+  "tzn": "Tz9007",
+  "wagonClass": "SECOND",
+  "connectivity": {
+    "currentState": "HIGH",
+    "nextState": "HIGH",
+    "remainingTimeSeconds": null
+  },
+  "bapInstalled": true
+}

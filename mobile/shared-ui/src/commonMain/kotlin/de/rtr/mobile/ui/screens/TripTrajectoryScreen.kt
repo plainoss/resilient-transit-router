@@ -721,7 +721,7 @@ private fun LiveGpsOverlayPanel(
     val prog: PinnedTripProgress? = tracking.progress
 
     val badgeTone = when (prog?.sourceBadge) {
-        GpsSourceBadge.GPS_LIVE -> BadgeTone.GOOD
+        GpsSourceBadge.GPS_LIVE, GpsSourceBadge.ONBOARD_WIFI -> BadgeTone.GOOD
         GpsSourceBadge.TUNNEL_ESTIMATED -> BadgeTone.MID
         GpsSourceBadge.LIVE_ONLY, null -> BadgeTone.NEUTRAL
     }
@@ -814,7 +814,7 @@ private fun LiveGpsOverlayPanel(
                         modifier = Modifier.padding(end = 8.dp),
                     )
                     Text(
-                        "GPS ETA: $etaStr",
+                        if (prog.sourceBadge == GpsSourceBadge.ONBOARD_WIFI) "Onboard ETA: $etaStr" else "GPS ETA: $etaStr",
                         style = MaterialTheme.typography.bodySmall.tnum(),
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,

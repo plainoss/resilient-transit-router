@@ -77,6 +77,7 @@ import kotlin.math.roundToInt
 
 fun GpsSourceBadge.displayLabel(): String = when (this) {
     GpsSourceBadge.GPS_LIVE -> "GPS + Live"
+    GpsSourceBadge.ONBOARD_WIFI -> "WIFIonICE"
     GpsSourceBadge.TUNNEL_ESTIMATED -> "Tunnel est."
     GpsSourceBadge.LIVE_ONLY -> "Live only"
 }
@@ -964,7 +965,7 @@ fun StickyActiveTripMiniCard(
         null -> "Tracking"
     }
     val badgeTone = when (prog?.sourceBadge) {
-        GpsSourceBadge.GPS_LIVE -> BadgeTone.GOOD
+        GpsSourceBadge.GPS_LIVE, GpsSourceBadge.ONBOARD_WIFI -> BadgeTone.GOOD
         GpsSourceBadge.TUNNEL_ESTIMATED -> BadgeTone.MID
         GpsSourceBadge.LIVE_ONLY, null -> BadgeTone.NEUTRAL
     }

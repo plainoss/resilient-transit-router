@@ -67,6 +67,7 @@ enum class DiagnosticCategory {
     SYNC,
     CACHE,
     LOCATION_STATE,
+    ONBOARD_WIFI,
 }
 
 data class DiagnosticEntry(
@@ -84,9 +85,20 @@ class RedactedDiagnosticLog(private val maxEntries: Int = 200) {
     val snapshot: StateFlow<List<DiagnosticEntry>> = _snapshot.asStateFlow()
 
     private val coordQueryParamRe = Regex("""([?&](?:lat|lon)=)[^&\s]+""", RegexOption.IGNORE_CASE)
+    private val sensitiveFieldKvRe = Regex(
+        """(["']?(?:latitude|longitude|speed|speedMps)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|-?\d+(?:\.\d+)?)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val shortCoordKvRe = Regex(
+        """(\b(?:lat|lon)\b\s*[:=]\s*)-?\d+(?:\.\d+)?""",
+        RegexOption.IGNORE_CASE,
+    )
 
-    fun redact(text: String): String =
-        coordQueryParamRe.replace(text, "$1[REDACTED]")
+    fun redact(text: String): String {
+        val step1 = coordQueryParamRe.replace(text, "$1[REDACTED]")
+        val step2 = sensitiveFieldKvRe.replace(step1, "$1[REDACTED]")
+        return shortCoordKvRe.replace(step2, "$1[REDACTED]")
+    }
 
     fun record(
         category: DiagnosticCategory,

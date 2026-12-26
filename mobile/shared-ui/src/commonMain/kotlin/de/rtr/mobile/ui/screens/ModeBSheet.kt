@@ -26,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,8 +35,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import de.rtr.mobile.domain.OnboardGpsValidity
+import de.rtr.mobile.domain.OnboardInternetQuality
+import de.rtr.mobile.domain.OnboardTrainTelemetry
 import de.rtr.mobile.domain.StationUtils
 import de.rtr.mobile.location.AbstainReason
+import de.rtr.mobile.location.ModeBMatchSource
 import de.rtr.mobile.location.TrainCandidateMatch
 import de.rtr.mobile.ui.components.BadgeTone
 import de.rtr.mobile.ui.components.ProductPill
@@ -61,8 +66,12 @@ fun ModeBSheet(
     val rtr = LocalRtrColors.current
     val cs = MaterialTheme.colorScheme
     val strings = LocalRtrStrings.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -98,7 +107,7 @@ fun ModeBSheet(
             }
 
             Text(
-                text = "Matches your live GPS motion, heading, and nearby departure boards on-device.",
+                text = "Uses onboard train Wi-Fi (WIFIonICE) when connected, or matches your live GPS motion and nearby departure boards on-device.",
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant,
             )
@@ -132,13 +141,23 @@ fun ModeBSheet(
                 }
                 state.loading -> {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 20.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        CircularProgressIndicator()
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
                         Spacer(Modifier.width(12.dp))
-                        Text("Sampling GPS & checking nearby departures…", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = if (state.checkingOnboardWifi) {
+                                strings.checkingOnboardWifiLabel
+                            } else {
+                                "Sampling GPS & checking nearby departures…"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
                     }
                 }
                 state.error != null -> {
@@ -148,33 +167,75 @@ fun ModeBSheet(
                 }
                 state.result != null -> {
                     val res = state.result
-                    if (res.abstainReason != null) {
-                        val reasonText = when (res.abstainReason!!) {
-                            AbstainReason.STATIONARY_AT_HUB -> "You appear to be stationary (< 11 km/h) at or near a station. Board a moving train or pick a connection from the Planner."
-                            AbstainReason.INSUFFICIENT_FIXES -> "Need at least 2 recent GPS fixes to determine speed and direction."
-                            AbstainReason.NO_NEARBY_STATIONS -> "No rail stations found within ${(res.searchedRadiusM / 1000.0).roundToInt()} km."
-                            AbstainReason.NO_DEPARTURES -> "No recent departures matched nearby stations."
-                            AbstainReason.LOW_CONFIDENCE -> "Confidence too low to lock a single train (could be highway/non-rail motion or ambiguous corridor)."
+                    if (res.matchSource == ModeBMatchSource.WIFI_ON_ICE) {
+                        val telemetry = res.onboardTelemetry
+                        if (telemetry != null) {
+                            OnboardTelemetryCard(telemetry = telemetry)
                         }
-                        Surface(
-                            shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
-                            color = rtr.warnContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("Abstained: ${res.abstainReason!!.name}", style = MaterialTheme.typography.labelMedium, color = rtr.onWarnContainer, fontWeight = FontWeight.Bold)
-                                Text(reasonText, style = MaterialTheme.typography.bodySmall.tnum(), color = rtr.onWarnContainer)
+
+                        if (res.primaryMatch != null) {
+                            Text("Best match", style = MaterialTheme.typography.titleSmall, color = rtr.good)
+                            CandidateCard(
+                                candidate = res.primaryMatch!!,
+                                isPrimary = true,
+                                isWifiOnIce = true,
+                                onSelect = { onSelectCandidate(res.primaryMatch!!) },
+                            )
+                        } else {
+                            val detectedLabel = telemetry?.trainLabel?.takeIf { it.isNotBlank() } ?: "onboard train"
+                            Surface(
+                                shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
+                                color = rtr.cardAltSurface,
+                                border = BorderStroke(1.dp, rtr.cardBorder),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = "Detected $detectedLabel via ${strings.wifiOnIceBadge}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "No matching trip returned by routing server yet. Live onboard speed and stop info remain visible above.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = cs.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
-                    }
+                    } else {
+                        if (res.abstainReason != null) {
+                            val reasonText = when (res.abstainReason!!) {
+                                AbstainReason.STATIONARY_AT_HUB -> "You appear to be stationary (< 11 km/h) at or near a station. Board a moving train or pick a connection from the Planner."
+                                AbstainReason.INSUFFICIENT_FIXES -> "Need at least 2 recent GPS fixes to determine speed and direction."
+                                AbstainReason.NO_NEARBY_STATIONS -> "No rail stations found within ${(res.searchedRadiusM / 1000.0).roundToInt()} km."
+                                AbstainReason.NO_DEPARTURES -> "No recent departures matched nearby stations."
+                                AbstainReason.LOW_CONFIDENCE -> "Confidence too low to lock a single train (could be highway/non-rail motion or ambiguous corridor)."
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
+                                color = rtr.warnContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("Abstained: ${res.abstainReason!!.name}", style = MaterialTheme.typography.labelMedium, color = rtr.onWarnContainer, fontWeight = FontWeight.Bold)
+                                    Text(reasonText, style = MaterialTheme.typography.bodySmall.tnum(), color = rtr.onWarnContainer)
+                                }
+                            }
+                        }
 
-                    if (res.primaryMatch != null) {
-                        Text("Best match", style = MaterialTheme.typography.titleSmall, color = rtr.good)
-                        CandidateCard(
-                            candidate = res.primaryMatch!!,
-                            isPrimary = true,
-                            onSelect = { onSelectCandidate(res.primaryMatch!!) },
-                        )
+                        if (res.primaryMatch != null) {
+                            Text("Best match", style = MaterialTheme.typography.titleSmall, color = rtr.good)
+                            CandidateCard(
+                                candidate = res.primaryMatch!!,
+                                isPrimary = true,
+                                isWifiOnIce = false,
+                                onSelect = { onSelectCandidate(res.primaryMatch!!) },
+                            )
+                        }
                     }
 
                     val others = if (res.primaryMatch != null) {
@@ -191,6 +252,7 @@ fun ModeBSheet(
                             CandidateCard(
                                 candidate = cand,
                                 isPrimary = false,
+                                isWifiOnIce = res.matchSource == ModeBMatchSource.WIFI_ON_ICE,
                                 onSelect = { onSelectCandidate(cand) },
                             )
                         }
@@ -216,13 +278,152 @@ fun ModeBSheet(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun OnboardTelemetryCard(
+    telemetry: OnboardTrainTelemetry,
+) {
+    val rtr = LocalRtrColors.current
+    val cs = MaterialTheme.colorScheme
+    val strings = LocalRtrStrings.current
+
+    Surface(
+        shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
+        color = rtr.goodContainer.copy(alpha = if (rtr.isDark) 0.22f else 0.45f),
+        border = BorderStroke(1.dp, rtr.good.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        RtrIcons.Train,
+                        contentDescription = null,
+                        tint = rtr.good,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = strings.connectedToWifiOnIceTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = rtr.good,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                TonalBadge(strings.wifiOnIceBadge, BadgeTone.GOOD)
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (telemetry.trainLabel.isNotBlank()) {
+                    ProductPill(
+                        routeShort = telemetry.trainLabel,
+                        trainCat = telemetry.trainType,
+                    )
+                }
+                telemetry.finalStationName?.takeIf { it.isNotBlank() }?.let { dest ->
+                    Text(
+                        text = "→ ${StationUtils.shortHubName(dest)}",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+                val unitDetails = listOfNotNull(
+                    telemetry.tzn?.takeIf { it.isNotBlank() },
+                    telemetry.series?.takeIf { it.isNotBlank() }?.let { "BR $it" },
+                ).joinToString(" · ")
+                if (unitDetails.isNotEmpty()) {
+                    TonalBadge(unitDetails, BadgeTone.NEUTRAL)
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                telemetry.speedKmh?.let { kmh ->
+                    TonalBadge(
+                        text = "${kmh.roundToInt()} km/h",
+                        tone = BadgeTone.BRAND,
+                    )
+                }
+                val gpsLabel = when (telemetry.gpsValidity) {
+                    OnboardGpsValidity.VALID -> "GPS: Valid"
+                    OnboardGpsValidity.INVALID -> "GPS: Tunnel/Invalid"
+                    OnboardGpsValidity.UNKNOWN -> "GPS: Unknown"
+                }
+                val gpsTone = when (telemetry.gpsValidity) {
+                    OnboardGpsValidity.VALID -> BadgeTone.GOOD
+                    OnboardGpsValidity.INVALID -> BadgeTone.MID
+                    OnboardGpsValidity.UNKNOWN -> BadgeTone.NEUTRAL
+                }
+                TonalBadge(gpsLabel, gpsTone)
+
+                val netLabel = when (telemetry.internetQuality) {
+                    OnboardInternetQuality.HIGH -> "Wi-Fi: High"
+                    OnboardInternetQuality.MEDIUM -> "Wi-Fi: Medium"
+                    OnboardInternetQuality.LOW -> "Wi-Fi: Low"
+                    OnboardInternetQuality.UNAVAILABLE -> "Wi-Fi: Offline"
+                    OnboardInternetQuality.UNKNOWN -> "Wi-Fi: Unknown"
+                }
+                val netTone = when (telemetry.internetQuality) {
+                    OnboardInternetQuality.HIGH, OnboardInternetQuality.MEDIUM -> BadgeTone.GOOD
+                    OnboardInternetQuality.LOW -> BadgeTone.MID
+                    OnboardInternetQuality.UNAVAILABLE -> BadgeTone.BAD
+                    OnboardInternetQuality.UNKNOWN -> BadgeTone.NEUTRAL
+                }
+                TonalBadge(netLabel, netTone)
+            }
+
+            telemetry.nextStop?.let { next ->
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Next stop: ${StationUtils.shortHubName(next.name)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurface,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    next.delayMin?.let { d ->
+                        TonalBadge(
+                            text = if (d <= 0) "on time" else "+${d}m",
+                            tone = if (d >= 10) BadgeTone.BAD else if (d >= 1) BadgeTone.MID else BadgeTone.GOOD,
+                        )
+                    }
+                    next.track?.takeIf { it.isNotBlank() }?.let { tr ->
+                        TrackBadge(tr, next.trackChanged)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun CandidateCard(
     candidate: TrainCandidateMatch,
     isPrimary: Boolean,
+    isWifiOnIce: Boolean,
     onSelect: () -> Unit,
 ) {
     val rtr = LocalRtrColors.current
     val cs = MaterialTheme.colorScheme
+    val strings = LocalRtrStrings.current
     val dep = candidate.departure
     val confPct = (candidate.confidence * 100.0).roundToInt()
 
@@ -236,28 +437,41 @@ private fun CandidateCard(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.padding(end = 8.dp),
                 ) {
                     ProductPill(dep.routeShort, dep.trainCat)
                     Text(
                         text = "→ ${StationUtils.shortHubName(dep.terminusName)}",
                         style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                TonalBadge(
-                    text = "$confPct% match",
-                    tone = if (confPct >= 65) BadgeTone.GOOD else BadgeTone.MID,
-                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (isWifiOnIce) {
+                        TonalBadge(
+                            text = strings.wifiOnIceBadge,
+                            tone = BadgeTone.GOOD,
+                        )
+                    }
+                    TonalBadge(
+                        text = "$confPct% match",
+                        tone = if (confPct >= 65) BadgeTone.GOOD else BadgeTone.MID,
+                    )
+                }
             }
 
             FlowRow(

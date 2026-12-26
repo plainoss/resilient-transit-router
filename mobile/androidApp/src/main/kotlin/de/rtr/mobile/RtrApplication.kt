@@ -22,6 +22,8 @@ import de.rtr.mobile.location.LocationFix
 import de.rtr.mobile.location.LocationPriority
 import de.rtr.mobile.location.LocationRequestConfig
 import de.rtr.mobile.location.TransferRiskAlert
+import de.rtr.mobile.network.AndroidWifiIcePortalTransport
+import de.rtr.mobile.network.DefaultIcePortalClient
 import de.rtr.mobile.network.EndpointDefaults
 import de.rtr.mobile.network.LiveSyncEngine
 import de.rtr.mobile.network.MutableEndpointProvider
@@ -70,6 +72,11 @@ class AndroidAppContainer(
     )
     val locationProvider = AndroidFusedLocationProvider(appContext)
     val platformServices = AndroidPlatformServices(appContext, isDebug, locationProvider)
+    val icePortalTransport = AndroidWifiIcePortalTransport(appContext)
+    val icePortalClient = DefaultIcePortalClient(
+        transport = icePortalTransport,
+        diagnosticLog = diagnosticLog,
+    )
 
     val controller = RtrAppController(
         scope = appScope,
@@ -81,6 +88,7 @@ class AndroidAppContainer(
         locationProvider = locationProvider,
         diagnosticLog = diagnosticLog,
         platformServices = platformServices,
+        icePortalClient = icePortalClient,
     )
 
     init {

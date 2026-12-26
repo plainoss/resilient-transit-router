@@ -3,6 +3,8 @@ package de.rtr.mobile.location
 import de.rtr.mobile.domain.DepartureItem
 import de.rtr.mobile.domain.DeparturesResponse
 import de.rtr.mobile.domain.NearbyStationItem
+import de.rtr.mobile.domain.OnboardTrainTelemetry
+import de.rtr.mobile.domain.StationSearchItem
 import de.rtr.mobile.network.ApiResult
 import de.rtr.mobile.network.RtrApiClient
 import kotlin.math.abs
@@ -16,6 +18,11 @@ enum class AbstainReason {
     NO_NEARBY_STATIONS,
     NO_DEPARTURES,
     LOW_CONFIDENCE,
+}
+
+enum class ModeBMatchSource {
+    GPS,
+    WIFI_ON_ICE,
 }
 
 data class TrainCandidateMatch(
@@ -32,11 +39,14 @@ data class ModeBMatchResult(
     val candidates: List<TrainCandidateMatch>,
     val abstainReason: AbstainReason?,
     val searchedRadiusM: Double,
+    val matchSource: ModeBMatchSource = ModeBMatchSource.GPS,
+    val onboardTelemetry: OnboardTrainTelemetry? = null,
 )
 
 interface ModeBTransitLookup {
     suspend fun getNearbyStations(lat: Double, lon: Double, radiusM: Double, limit: Int): List<NearbyStationItem>
     suspend fun getDepartures(stationId: String, fromTs: Long, windowMin: Int, limit: Int): DeparturesResponse?
+    suspend fun searchStations(query: String, limit: Int): List<StationSearchItem> = emptyList()
 }
 
 class ApiModeBTransitLookup(
@@ -60,6 +70,14 @@ class ApiModeBTransitLookup(
     ): DeparturesResponse? = when (val res = apiClient.getDepartures(stationId, fromTs, windowMin, limit)) {
         is ApiResult.Success -> res.data
         else -> null
+    }
+
+    override suspend fun searchStations(
+        query: String,
+        limit: Int,
+    ): List<StationSearchItem> = when (val res = apiClient.searchStations(query, limit)) {
+        is ApiResult.Success -> res.data
+        else -> emptyList()
     }
 }
 

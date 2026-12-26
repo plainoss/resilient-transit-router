@@ -24,6 +24,7 @@ data class LocationFix(
 
 enum class GpsSourceBadge(val wireLabel: String) {
     GPS_LIVE("gps+live"),
+    ONBOARD_WIFI("onboard_wifi"),
     LIVE_ONLY("live_only"),
     TUNNEL_ESTIMATED("tunnel_estimated"),
 }
