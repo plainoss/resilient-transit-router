@@ -16,6 +16,7 @@ import {
   connectionOkColor,
   customWalkInfeasibleSummary,
   deadlineBannerState,
+  computeRouteCoverTarget,
   detailDroppedItineraryState,
   simulatedTransferGapMin,
   detailVerdict,
@@ -2653,6 +2654,78 @@ test('simulatedTransferGapMin uses signed scheduled gap for Late catch what-if d
       nextDepMin: 577,
       prevSimDelayMin: 0,
       nextSimDelayMin: null,
+    }),
+    null
+  );
+});
+
+test('computeRouteCoverTarget never paginates arrive-by deadline queries on silent refresh', () => {
+  // Reproducer: Pass 142 FRA->HAM Arr 17:00 (timeMode === 'arr')
+  // Silent refresh whose 40-row cap cutoff drops 886 -> 826 must NOT fetch (826, 1799).
+  assert.equal(
+    computeRouteCoverTarget({
+      timeMode: 'arr',
+      winBaseMin: 300,
+      winSpan: 600,
+      serviceDayEndMin: 1799,
+      fresh: false,
+      sameDataKey: true,
+      hasExistingData: true,
+      loadedThroughMin: 886,
+    }),
+    null
+  );
+  // Depart-after mode keeps loadedThrough on refresh and takes max with URL winSpan.
+  assert.equal(
+    computeRouteCoverTarget({
+      timeMode: 'dep',
+      winBaseMin: 600,
+      winSpan: 240,
+      serviceDayEndMin: 1799,
+      fresh: false,
+      sameDataKey: true,
+      hasExistingData: true,
+      loadedThroughMin: 960,
+    }),
+    960
+  );
+  assert.equal(
+    computeRouteCoverTarget({
+      timeMode: 'dep',
+      winBaseMin: 600,
+      winSpan: 480,
+      serviceDayEndMin: 1799,
+      fresh: false,
+      sameDataKey: true,
+      hasExistingData: true,
+      loadedThroughMin: 900,
+    }),
+    1080
+  );
+  // Fresh search or different dataKey ignores stale loadedThrough.
+  assert.equal(
+    computeRouteCoverTarget({
+      timeMode: 'dep',
+      winBaseMin: 600,
+      winSpan: 180,
+      serviceDayEndMin: 1799,
+      fresh: true,
+      sameDataKey: true,
+      hasExistingData: true,
+      loadedThroughMin: 960,
+    }),
+    null
+  );
+  assert.equal(
+    computeRouteCoverTarget({
+      timeMode: 'dep',
+      winBaseMin: 600,
+      winSpan: 180,
+      serviceDayEndMin: 1799,
+      fresh: false,
+      sameDataKey: false,
+      hasExistingData: true,
+      loadedThroughMin: 960,
     }),
     null
   );

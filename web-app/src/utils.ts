@@ -2441,7 +2441,46 @@ export function simulatedTransferGapMin(params: {
   );
   const rawSchedGap =
     prevArrMin != null && nextDepMin != null
-      ? Math.round(nextDepMin - prevArrMin)
+      ? Math.round(nextDepMin - prevArrMin) || 0
       : scheduledBufferMin;
   return rawSchedGap + outDelay - inDelay;
+}
+
+/**
+ * Computes the coverage target (`dep_min`) up to which `executeFetch` should paginate.
+ * Arrive-by deadline queries (`timeMode === 'arr'`) are always single-page capped slices;
+ * paginating on `refreshCoverTarget` when a silent refresh shifts the 40-row cap cutoff
+ * pulls in extra evening departures beyond `total_candidates` and doubles card counts.
+ */
+export function computeRouteCoverTarget(params: {
+  timeMode: 'dep' | 'arr';
+  winBaseMin: number;
+  winSpan?: number | null;
+  serviceDayEndMin: number;
+  fresh: boolean;
+  sameDataKey: boolean;
+  hasExistingData: boolean;
+  loadedThroughMin: number | null;
+}): number | null {
+  const {
+    timeMode,
+    winBaseMin,
+    winSpan,
+    serviceDayEndMin,
+    fresh,
+    sameDataKey,
+    hasExistingData,
+    loadedThroughMin,
+  } = params;
+  if (timeMode === 'arr') return null;
+  const urlCoverTarget =
+    winSpan != null && winSpan > 180
+      ? Math.min(serviceDayEndMin, Math.max(0, winBaseMin) + winSpan)
+      : null;
+  const refreshCoverTarget =
+    !fresh && sameDataKey && hasExistingData ? loadedThroughMin : null;
+  if (refreshCoverTarget != null && urlCoverTarget != null) {
+    return Math.max(refreshCoverTarget, urlCoverTarget);
+  }
+  return refreshCoverTarget ?? urlCoverTarget;
 }
