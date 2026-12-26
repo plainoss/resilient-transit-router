@@ -2140,29 +2140,62 @@ fn decode_openboards_inner(
             event_kind,
             tolerance_sec: DEFAULT_TRIP_MATCH_TOLERANCE_SEC,
         };
-        let matched: Vec<crate::crosswalk::TripMatch> = if let Some(m) =
-            matcher.match_trip(tt, &match_key)
-        {
+        let origin_cluster = ev.origin_eva.as_deref().and_then(|e| {
+            match resolver.resolve(Some(e), None, None, None, crosswalk) {
+                StopResolveOutcome::Resolved { cluster, .. } => Some(cluster),
+                _ => None,
+            }
+        });
+        let dest_cluster = ev.dest_eva.as_deref().and_then(|e| {
+            match resolver.resolve(Some(e), None, None, None, crosswalk) {
+                StopResolveOutcome::Resolved { cluster, .. } => Some(cluster),
+                _ => None,
+            }
+        });
+        // Reject a `match_trip` hit when the static trip only carries a line-name
+        // alias in `short_name` (e.g. `fv_free.zip` `"ICE 25"` with no trip number)
+        // and contradicts a known origin or destination (prevents e.g. `ICE 25`
+        // Dortmund->Nürnberg 12:30 from hijacking `ICE 680` München->Hamburg 12:28).
+        let is_line_alias_contradicting_endpoints = |m: crate::crosswalk::TripMatch| -> bool {
+            let Some(tr) = tt.trip(m.trip_idx) else {
+                return false;
+            };
+            let line_short = tt
+                .line(tr.line)
+                .map(|l| l.short_name.as_str())
+                .unwrap_or("");
+            let is_line_alias = tr.short_name.is_empty() || tr.short_name == line_short;
+            if !is_line_alias {
+                return false;
+            }
+            let stops = tt.stops_of_trip(m.trip_idx);
+            let ok_origin = origin_cluster.is_none_or(|o| {
+                stops
+                    .get(..=m.stop_pos)
+                    .is_some_and(|sl| sl.iter().any(|&s| tt.cluster_of(s) == Some(o)))
+            });
+            let ok_dest = dest_cluster.is_none_or(|d| {
+                stops
+                    .get(m.stop_pos..)
+                    .is_some_and(|sl| sl.iter().any(|&s| tt.cluster_of(s) == Some(d)))
+            });
+            !(ok_origin && ok_dest)
+        };
+        let direct_match = matcher
+            .match_trip(tt, &match_key)
+            .filter(|&m| !is_line_alias_contradicting_endpoints(m));
+        let matched: Vec<crate::crosswalk::TripMatch> = if let Some(m) = direct_match {
             vec![m]
         } else {
             // Fallback for tied cross-feed/cross-agency duplicates (e.g.
             // `fv_free` `IC 87` vs `rv_free` codeshare `IC87`, or `ODEG` vs
             // `Ostdeutsche Eisenbahn` `RE1`) and opaque GTFS feeds lacking
             // `trip_short_name`.
-            let origin_cluster = ev.origin_eva.as_deref().and_then(|e| {
-                match resolver.resolve(Some(e), None, None, None, crosswalk) {
-                    StopResolveOutcome::Resolved { cluster, .. } => Some(cluster),
-                    _ => None,
-                }
-            });
-            let dest_cluster = ev.dest_eva.as_deref().and_then(|e| {
-                match resolver.resolve(Some(e), None, None, None, crosswalk) {
-                    StopResolveOutcome::Resolved { cluster, .. } => Some(cluster),
-                    _ => None,
-                }
-            });
-            let dup_matches =
-                matcher.match_trip_duplicates(tt, &match_key, origin_cluster, dest_cluster);
+            let dup_matches: Vec<crate::crosswalk::TripMatch> = matcher
+                .match_trip_duplicates(tt, &match_key, origin_cluster, dest_cluster)
+                .into_iter()
+                .filter(|&m| !is_line_alias_contradicting_endpoints(m))
+                .collect();
             if !dup_matches.is_empty() {
                 dup_matches
             } else {
@@ -5069,6 +5102,239 @@ mod tests {
             ov.trip_rt(t_wb)
                 .and_then(|t| t.train_number_override.as_deref()),
             Some("WB 965")
+        );
+    }
+
+    #[test]
+    fn ice_25_line_alias_does_not_hijack_ice_680_from_different_origin() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let t_muc = d.and_hms_opt(10, 20, 0).unwrap().and_utc().timestamp();
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let feed = b
+            .add_feed(
+                FeedId::new("fv_free").unwrap(),
+                OpenLicense::CcBySa4,
+                None,
+                "88".repeat(32),
+            )
+            .unwrap();
+        let s_muc = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8000261").unwrap(),
+                name: "München Hbf".into(),
+                lat: 48.1405,
+                lon: 11.5576,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s_nue = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8000284").unwrap(),
+                name: "Nürnberg Hbf".into(),
+                lat: 49.4456,
+                lon: 11.0830,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s_ham = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8002549").unwrap(),
+                name: "Hamburg Hbf".into(),
+                lat: 53.5530,
+                lon: 10.0067,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let _s_dor = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("8000080").unwrap(),
+                name: "Dortmund Hbf".into(),
+                lat: 51.5179,
+                lon: 7.4593,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let lk = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("2x").unwrap(),
+                agency: None,
+                agency_name: Some("DB Fernverkehr".into()),
+                operator_uid: None,
+                short_name: "ICE 25".into(),
+                long_name: String::new(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        // `14obq`: München (11:20 CET) -> Nürnberg (12:28/12:31 CET) -> Hamburg (16:57 CET)
+        // with empty `trip_short_name` aliased to line `"ICE 25"`.
+        b.add_trip(RawTrip {
+            feed,
+            line_key: lk,
+            id: TripId::new("14obq").unwrap(),
+            service_date: d,
+            short_name: "ICE 25".into(),
+            headsign: "Hamburg Hbf".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (
+                    s_muc,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(t_muc),
+                        dep: SchedEpoch::from_utc(t_muc),
+                        seq: 0,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s_nue,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(t_muc + 68 * 60),
+                        dep: SchedEpoch::from_utc(t_muc + 71 * 60),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+                (
+                    s_ham,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(t_muc + 337 * 60),
+                        dep: SchedEpoch::from_utc(t_muc + 337 * 60),
+                        seq: 2,
+                        pickup: true,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = b.build().unwrap();
+        let mut cw = StationCrosswalk::load_hubs_json_file(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/openboards_hubs.json"),
+        )
+        .unwrap();
+        let resolver = TieredStopResolver::build(&tt, &cw);
+        let matcher = TripMatcher::build(&tt);
+        let mut health = HealthCounters::with_defaults();
+        let resp = BoardResponse {
+            arrivals: vec![
+                BoardEntry {
+                    eva_number: Some("8000284".into()),
+                    journey_id: Some("j_ice680".into()),
+                    time_schedule: Some("2026-12-26T12:28:00+01:00".into()),
+                    time: Some("2026-12-26T12:28:00+01:00".into()),
+                    time_type: Some("SCHEDULE".into()),
+                    platform: Some(PlatformField::Object {
+                        name: Some("7".into()),
+                        ifopt: None,
+                    }),
+                    journey_info: Some(JourneyInfo {
+                        origin: Some(StopPlaceRef {
+                            eva_number: Some("8000261".into()),
+                            ..Default::default()
+                        }),
+                        destination: Some(StopPlaceRef {
+                            eva_number: Some("8002549".into()),
+                            ..Default::default()
+                        }),
+                        header_journey_number: Some(680),
+                        ..Default::default()
+                    }),
+                    transport: Some(TransportInfo {
+                        category: Some("ICE".into()),
+                        journey_number: Some(680),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                BoardEntry {
+                    eva_number: Some("8000284".into()),
+                    journey_id: Some("j_ice25".into()),
+                    time_schedule: Some("2026-12-26T12:30:00+01:00".into()),
+                    time: Some("2026-12-26T12:30:00+01:00".into()),
+                    time_type: Some("PREVIEW".into()),
+                    platform: Some(PlatformField::Object {
+                        name: Some("9".into()),
+                        ifopt: None,
+                    }),
+                    journey_info: Some(JourneyInfo {
+                        origin: Some(StopPlaceRef {
+                            eva_number: Some("8000080".into()),
+                            ..Default::default()
+                        }),
+                        destination: Some(StopPlaceRef {
+                            eva_number: Some("8000284".into()),
+                            ..Default::default()
+                        }),
+                        header_journey_number: Some(25),
+                        ..Default::default()
+                    }),
+                    transport: Some(TransportInfo {
+                        category: Some("ICE".into()),
+                        journey_number: Some(25),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let batches = vec![GatedPayload::new_commercial_gated(OpenBoardsFetchResult {
+            direction: BoardDirection::Arrival,
+            requested_evas: vec!["8000284".into()],
+            board_config: BoardConfiguration::Direct,
+            response: resp,
+            raw_sha256: "ee".repeat(32),
+            truncated_types: vec![],
+            elapsed: Duration::from_millis(1),
+        })];
+        let out = decode_openboards_into_overlay(
+            &batches,
+            FeedId::new("openboards").unwrap(),
+            EpochSec::new(t_muc),
+            &tt,
+            &mut cw,
+            &resolver,
+            &matcher,
+            &mut health,
+            1,
+        );
+        let ov = &out.inner().overlay;
+        let t_14obq = tt.trip_idx(&TripId::new("14obq").unwrap(), d).unwrap();
+        assert_eq!(ov.live_track_at(t_14obq, 1), Some("7"));
+        assert_eq!(
+            ov.trip_rt(t_14obq)
+                .and_then(|t| t.train_number_override.as_deref()),
+            Some("680")
         );
     }
 
