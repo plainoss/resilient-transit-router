@@ -1,0 +1,20 @@
+[
+  {
+    "id": "e1:4030",
+    "anchor_stop_id": "4030",
+    "name": "Berlin Hbf",
+    "lat": 52.525589,
+    "lon": 13.369548,
+    "distance_m": 142.4,
+    "departure_count": 5558
+  },
+  {
+    "id": "e1:xwp",
+    "anchor_stop_id": "xwp",
+    "name": "Berlin Ostkreuz",
+    "lat": 52.503042,
+    "lon": 13.469083,
+    "distance_m": 6780.1,
+    "departure_count": 5422
+  }
+]
