@@ -2521,3 +2521,69 @@ test('detailDroppedItineraryState invalidates stale KPIs when what-if delay drop
     'departed_from_live'
   );
 });
+
+test('pruneSlowerConnections prunes 0% same-minute detour whose top fallback is viable sibling onward leg', () => {
+  const viable = {
+    id: 'it_viable',
+    dep_min: 731,
+    scheduled_arr_min: 850,
+    effective_arr_min: 850,
+    scheduled_duration_min: 119,
+    transfers: 2,
+    legs: [
+      { trip_id: 's3_731', dep_min: 731, arr_min: 746 },
+      { trip_id: 'ice_595', dep_min: 753, arr_min: 791 },
+      { trip_id: 'mex14_809', dep_min: 809, arr_min: 850 },
+    ],
+    transfer_nodes: [
+      { catch_prob: 0.99, effective_buffer_min: 7, scheduled_buffer_min: 7, min_transfer_min: 5, fallbacks: [] },
+      { catch_prob: 0.91, effective_buffer_min: 18, scheduled_buffer_min: 18, min_transfer_min: 7, fallbacks: [] },
+    ],
+    metrics: { expected_arr_min: 877.11, cvar90_arr_min: 920, prob_no_missed_transfer: 0.9 },
+  };
+  const decoy = {
+    id: 'it_decoy',
+    dep_min: 731,
+    scheduled_arr_min: 886,
+    effective_arr_min: 886,
+    scheduled_duration_min: 155,
+    transfers: 3,
+    legs: [
+      { trip_id: 's3_731', dep_min: 731, arr_min: 746 },
+      { trip_id: 'ice_595', dep_min: 753, arr_min: 791 },
+      { trip_id: 'ic_2087', dep_min: 796, arr_min: 843 },
+      { trip_id: 'mex14_871', dep_min: 871, arr_min: 886 },
+    ],
+    transfer_nodes: [
+      { catch_prob: 0.99, effective_buffer_min: 7, scheduled_buffer_min: 7, min_transfer_min: 5, fallbacks: [] },
+      {
+        catch_prob: 0.0,
+        effective_buffer_min: 5,
+        scheduled_buffer_min: 5,
+        min_transfer_min: 7,
+        fallbacks: [{ next_trip_id: 'mex14_809', joint_prob: 0.95, trigger_prob: 0.96 }],
+      },
+      { catch_prob: 0.98, effective_buffer_min: 28, scheduled_buffer_min: 28, min_transfer_min: 7, fallbacks: [] },
+    ],
+    // Optimistic deterministic fallback scoring makes expected_arr_min look faster than viable.
+    metrics: { expected_arr_min: 871.87, cvar90_arr_min: 915, prob_no_missed_transfer: 0.0 },
+  };
+  const res = pruneSlowerConnections([decoy, viable]);
+  assert.deepEqual(
+    res.kept.map((x) => x.id),
+    ['it_viable']
+  );
+  assert.equal(res.hiddenBy.get('it_decoy')?.witness.id, 'it_viable');
+  assert.equal(res.hiddenBy.get('it_decoy')?.reason, 'overtaken');
+
+  // Guard: if top fallback does NOT match viable sibling's onward leg, do not trigger sameMinFbDom.
+  const otherFbDecoy = {
+    ...decoy,
+    id: 'it_other_fb',
+    transfer_nodes: decoy.transfer_nodes.map((tn, idx) =>
+      idx === 1 ? { ...tn, fallbacks: [{ next_trip_id: 'other_leg', joint_prob: 0.95, trigger_prob: 0.96 }] } : tn
+    ),
+  };
+  const resOther = pruneSlowerConnections([otherFbDecoy, viable]);
+  assert.equal(resOther.kept.length, 2);
+});

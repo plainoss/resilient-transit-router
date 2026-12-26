@@ -1623,6 +1623,42 @@ export function pruneSlowerConnections(
           okGain < -0.05 ||
           a.transfers > b.transfers ||
           (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(b)));
+      // Exact structural fallback dominance (mirrors Rust `planner_views::prune_slower_connections`):
+      // if `a` shares `dep_min` and identical leg prefix `0..=k` with viable sibling `b`
+      // (`b.transfers <= a.transfers`, `b.eff_arr_min <= a.eff_arr_min`), and `a` has 0% catch
+      // at transfer `k` whose highest-probability fallback IS `b.legs[k + 1]`, then `a` is
+      // strictly dominated by `b` regardless of deterministic fallback vs MC estimator gap.
+      const bLegs = b.legs || [];
+      const sameMinFbDom =
+        depDiff === 0 &&
+        !bIsLateCatchOverNormal &&
+        !isUnviableMultiTransfer(b) &&
+        arrSchedDiff <= 0 &&
+        okGain <= 0 &&
+        a.transfers >= b.transfers &&
+        aTns.some((tn, k) => {
+          if (tn.catch_prob == null || tn.catch_prob > 0) return false;
+          let topFb: { next_trip_id: string; joint_prob: number; trigger_prob: number } | null = null;
+          for (const fb of tn.fallbacks || []) {
+            if (!((fb.joint_prob ?? 0) > 0 || (fb.trigger_prob ?? 0) > 0)) continue;
+            if (
+              !topFb ||
+              (fb.joint_prob ?? 0) > (topFb.joint_prob ?? 0) ||
+              ((fb.joint_prob ?? 0) === (topFb.joint_prob ?? 0) &&
+                (fb.trigger_prob ?? 0) > (topFb.trigger_prob ?? 0))
+            ) {
+              topFb = fb;
+            }
+          }
+          const fbTid = topFb?.next_trip_id;
+          if (!fbTid || aLegs.length <= k + 1 || bLegs.length <= k + 1) return false;
+          for (let j = 0; j <= k; j++) {
+            const la = aLegs[j];
+            const lb = bLegs[j];
+            if (!la?.trip_id || la.trip_id !== lb?.trip_id) return false;
+          }
+          return bLegs[k + 1]?.trip_id === fbTid;
+        });
       const blockStochOvertake =
         (arrSchedDiff >= 15 && aCatchable) || bIsLateCatchOverNormal;
       const stochOvertake =
@@ -1631,7 +1667,7 @@ export function pruneSlowerConnections(
         arrExpDiff <= 2 &&
         arrCvarDiff <= 5 &&
         okGain <= 0.03;
-      if (sameMinDup || sameMinStrictDom || sameMinStochDom || stochOvertake) {
+      if (sameMinDup || sameMinStrictDom || sameMinStochDom || sameMinFbDom || stochOvertake) {
         pruned = { witness: b, reason: 'overtaken' };
         break;
       }

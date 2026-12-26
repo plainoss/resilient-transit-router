@@ -4414,6 +4414,14 @@ td {
   background: var(--md-sys-color-surface-container-low);
 }
 
+.walk-stepper-actions {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
 .walk-stepper-lbl,
 .walk-floor-hint {
   font-size: 0.75rem;

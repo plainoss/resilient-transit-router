@@ -914,7 +914,7 @@ export function ConnectionDetailRoute() {
                         )}
                         <span>{verdict.text}</span>
                       </span>
-                      {!it.is_canceled && it.has_delayed_earlier_catch && (
+                      {!isMetricsStale && !it.is_canceled && it.has_delayed_earlier_catch && (
                         <span className="badge badge-mid" title="Catches an earlier-scheduled train currently running late">
                           Late catch
                         </span>
@@ -1921,25 +1921,27 @@ export function ConnectionDetailRoute() {
                                         <span className="muted walk-floor-hint">
                                           default {defWalk}m · min ~{floorWalk}m
                                         </span>
-                                        {isCustomWalk && (
+                                        <span className="walk-stepper-actions">
+                                          {isCustomWalk && (
+                                            <button
+                                              type="button"
+                                              className="btn btn-outlined btn-sm walk-reset-btn"
+                                              onClick={() => {
+                                                resetHubWalk(ovKey);
+                                                setEditingWalkIdx(null);
+                                              }}
+                                            >
+                                              Reset to default
+                                            </button>
+                                          )}
                                           <button
                                             type="button"
-                                            className="btn btn-outlined btn-sm walk-reset-btn"
-                                            onClick={() => {
-                                              resetHubWalk(ovKey);
-                                              setEditingWalkIdx(null);
-                                            }}
+                                            className="btn btn-tonal btn-sm walk-done-btn"
+                                            onClick={() => setEditingWalkIdx(null)}
                                           >
-                                            Reset to default
+                                            Done
                                           </button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          className="btn btn-tonal btn-sm walk-done-btn"
-                                          onClick={() => setEditingWalkIdx(null)}
-                                        >
-                                          Done
-                                        </button>
+                                        </span>
                                       </div>
                                     </div>
                                   </div>
