@@ -67,6 +67,7 @@ import {
   shouldResetHubWalkOnStep,
   shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
+  simulatedTransferGapMin,
   targetProb,
   todayLocalISO,
   transferRiskAssessment,
@@ -1644,27 +1645,16 @@ export function ConnectionDetailRoute() {
                               ? simulatedLegDelayMin(nextLg, simOverrides, live?.simulated_trip_ids)
                               : null;
                             const nextDbDepD = nextLg ? legDbDepDelay(nextLg) : null;
-                            const hasTransferLegSim =
-                              (simDelayMin != null && simDelayMin !== 0) ||
-                              (nextSimDelayMin != null && nextSimDelayMin !== 0);
-                            const simInDelay = isSimDelayDropped && hasTransferLegSim
-                              ? Math.round(
-                                  simDelayMin != null && simDelayMin > 0
-                                    ? Math.max(dbArrD ?? 0, simDelayMin)
-                                    : dbArrD ?? 0
-                                )
-                              : null;
-                            const simOutDelay = isSimDelayDropped && hasTransferLegSim
-                              ? Math.round(
-                                  nextSimDelayMin != null && nextSimDelayMin > 0
-                                    ? Math.max(nextDbDepD ?? 0, nextSimDelayMin)
-                                    : nextDbDepD ?? 0
-                                )
-                              : null;
-                            const simGapMin =
-                              simInDelay != null && simOutDelay != null
-                                ? tn.scheduled_buffer_min + simOutDelay - simInDelay
-                                : null;
+                            const simGapMin = simulatedTransferGapMin({
+                              isSimDelayDropped,
+                              scheduledBufferMin: tn.scheduled_buffer_min,
+                              prevArrMin: lg.arr_min,
+                              nextDepMin: nextLg?.dep_min ?? null,
+                              prevDbArrDelayMin: dbArrD,
+                              nextDbDepDelayMin: nextDbDepD,
+                              prevSimDelayMin: simDelayMin,
+                              nextSimDelayMin,
+                            });
                             const isSimBrokenTransfer = simGapMin != null && simGapMin < activeWalkMin;
                             const hasCanceledLeg = Boolean(
                               nextLg?.live_canceled ||

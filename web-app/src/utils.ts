@@ -2397,3 +2397,51 @@ export function canceledReasonCopy(
     title: it.canceled_reason || 'Canceled in live feeds',
   };
 }
+
+/**
+ * Computes the effective transfer gap (minutes) under an active what-if delay on a dropped
+ * itinerary, using raw signed `nextDepMin - prevArrMin` so "Late catch" transfers (where the
+ * server clamps `scheduled_buffer_min` to `0`) report the true negative gap instead of adding
+ * the outgoing train's live delay onto `0`.
+ */
+export function simulatedTransferGapMin(params: {
+  isSimDelayDropped: boolean;
+  scheduledBufferMin: number;
+  prevArrMin?: number | null;
+  nextDepMin?: number | null;
+  prevDbArrDelayMin?: number | null;
+  nextDbDepDelayMin?: number | null;
+  prevSimDelayMin?: number | null;
+  nextSimDelayMin?: number | null;
+}): number | null {
+  const {
+    isSimDelayDropped,
+    scheduledBufferMin,
+    prevArrMin,
+    nextDepMin,
+    prevDbArrDelayMin,
+    nextDbDepDelayMin,
+    prevSimDelayMin,
+    nextSimDelayMin,
+  } = params;
+  if (!isSimDelayDropped) return null;
+  const hasSim =
+    (prevSimDelayMin != null && prevSimDelayMin !== 0) ||
+    (nextSimDelayMin != null && nextSimDelayMin !== 0);
+  if (!hasSim) return null;
+  const inDelay = Math.round(
+    prevSimDelayMin != null && prevSimDelayMin > 0
+      ? Math.max(prevDbArrDelayMin ?? 0, prevSimDelayMin)
+      : prevDbArrDelayMin ?? 0
+  );
+  const outDelay = Math.round(
+    nextSimDelayMin != null && nextSimDelayMin > 0
+      ? Math.max(nextDbDepDelayMin ?? 0, nextSimDelayMin)
+      : nextDbDepDelayMin ?? 0
+  );
+  const rawSchedGap =
+    prevArrMin != null && nextDepMin != null
+      ? Math.round(nextDepMin - prevArrMin)
+      : scheduledBufferMin;
+  return rawSchedGap + outDelay - inDelay;
+}

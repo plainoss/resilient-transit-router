@@ -17,6 +17,7 @@ import {
   customWalkInfeasibleSummary,
   deadlineBannerState,
   detailDroppedItineraryState,
+  simulatedTransferGapMin,
   detailVerdict,
   displayEndpointName,
   displayLegEstArrDelay,
@@ -2586,4 +2587,73 @@ test('pruneSlowerConnections prunes 0% same-minute detour whose top fallback is 
   };
   const resOther = pruneSlowerConnections([otherFbDecoy, viable]);
   assert.equal(resOther.kept.length, 2);
+});
+
+test('simulatedTransferGapMin uses signed scheduled gap for Late catch what-if delays', () => {
+  // Reproducer: FRA->BER it_486ad979477d (S6 10yfr arr 747, no live) -> (FLX 1240 dep 718, live +43m)
+  // Server clamps scheduled_buffer_min to 0; raw signed gap is 718 - 747 = -29.
+  // Adding +30m what-if delay on S6 must yield -29 + 43 - 30 = -16m, not 0 + 43 - 30 = +13m.
+  assert.equal(
+    simulatedTransferGapMin({
+      isSimDelayDropped: true,
+      scheduledBufferMin: 0,
+      prevArrMin: 747,
+      nextDepMin: 718,
+      prevDbArrDelayMin: null,
+      nextDbDepDelayMin: 43,
+      prevSimDelayMin: 30,
+      nextSimDelayMin: null,
+    }),
+    -16
+  );
+  // Normal positive scheduled gap
+  assert.equal(
+    simulatedTransferGapMin({
+      isSimDelayDropped: true,
+      scheduledBufferMin: 28,
+      prevArrMin: 570,
+      nextDepMin: 598,
+      prevDbArrDelayMin: 0,
+      nextDbDepDelayMin: 0,
+      prevSimDelayMin: 30,
+      nextSimDelayMin: null,
+    }),
+    -2
+  );
+  // Fallback to scheduledBufferMin when leg timestamps are unavailable
+  assert.equal(
+    simulatedTransferGapMin({
+      isSimDelayDropped: true,
+      scheduledBufferMin: 7,
+      prevArrMin: null,
+      nextDepMin: null,
+      prevDbArrDelayMin: 0,
+      nextDbDepDelayMin: 2,
+      prevSimDelayMin: 15,
+      nextSimDelayMin: null,
+    }),
+    -6
+  );
+  // Guards: not dropped or no sim active -> null
+  assert.equal(
+    simulatedTransferGapMin({
+      isSimDelayDropped: false,
+      scheduledBufferMin: 7,
+      prevArrMin: 570,
+      nextDepMin: 577,
+      prevSimDelayMin: 15,
+    }),
+    null
+  );
+  assert.equal(
+    simulatedTransferGapMin({
+      isSimDelayDropped: true,
+      scheduledBufferMin: 7,
+      prevArrMin: 570,
+      nextDepMin: 577,
+      prevSimDelayMin: 0,
+      nextSimDelayMin: null,
+    }),
+    null
+  );
 });
