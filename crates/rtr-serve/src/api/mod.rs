@@ -5411,6 +5411,17 @@ fn compute_pruned_by(
                         scheduled_buffer_min: tn.scheduled_buffer_min,
                         floor_walk_min: tn.floor_walk_min,
                         min_transfer_min: tn.min_transfer_min,
+                        catch_prob: tn.catch_prob,
+                        top_fallback_trip_id: tn
+                            .fallbacks
+                            .iter()
+                            .filter(|fb| fb.joint_prob > 0.0 || fb.trigger_prob > 0.0)
+                            .max_by(|x, y| {
+                                x.joint_prob
+                                    .total_cmp(&y.joint_prob)
+                                    .then_with(|| x.trigger_prob.total_cmp(&y.trigger_prob))
+                            })
+                            .map(|fb| fb.next_trip_id.clone()),
                     })
                     .collect(),
             }

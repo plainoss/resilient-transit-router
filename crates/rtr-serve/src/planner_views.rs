@@ -28,6 +28,8 @@ pub struct PruneTransferInput {
     pub scheduled_buffer_min: i64,
     pub floor_walk_min: Option<i64>,
     pub min_transfer_min: i64,
+    pub catch_prob: Option<f64>,
+    pub top_fallback_trip_id: Option<String>,
 }
 
 /// Compact leg view used by [`prune_slower_connections`].
@@ -253,6 +255,32 @@ pub fn prune_slower_connections(
                     || ok_gain < -0.05
                     || a.transfers > b.transfers
                     || (is_unviable(a) && !is_unviable(b)));
+            // Exact structural fallback dominance: if `a` shares `dep_min` and
+            // identical leg prefix `0..=k` with viable sibling `b` (`b.transfers <= a.transfers`,
+            // `b.eff_arr_min <= a.eff_arr_min`), and `a` has 0% catch at transfer `k`
+            // whose highest-probability fallback IS `b.legs[k + 1]`, then `a` is
+            // strictly dominated by `b` regardless of deterministic fallback vs MC
+            // estimator discrepancy (e.g. SCH->BON dep=731 IC 2087 0% -> MEX14).
+            let same_min_fb_dom = dep_diff == 0.0
+                && !b_is_late_catch_over_normal
+                && !is_unviable(b)
+                && arr_sched_diff <= 0.0
+                && ok_gain <= 0.0
+                && a.transfers >= b.transfers
+                && a.transfer_nodes.iter().enumerate().any(|(k, tn)| {
+                    tn.catch_prob.is_some_and(|cp| cp <= 0.0)
+                        && tn.top_fallback_trip_id.as_deref().is_some_and(|fb_tid| {
+                            !fb_tid.is_empty()
+                                && a.legs.len() > k + 1
+                                && b.legs.len() > k + 1
+                                && (0..=k).all(|j| {
+                                    a.legs.get(j).zip(b.legs.get(j)).is_some_and(|(la, lb)| {
+                                        !la.trip_id.is_empty() && la.trip_id == lb.trip_id
+                                    })
+                                })
+                                && b.legs.get(k + 1).is_some_and(|lb| lb.trip_id == fb_tid)
+                        })
+                });
             let block_stoch_overtake =
                 (arr_sched_diff >= 15.0 && a_catchable) || b_is_late_catch_over_normal;
             let stoch_overtake = !block_stoch_overtake
@@ -260,7 +288,12 @@ pub fn prune_slower_connections(
                 && arr_exp_diff <= 2.0
                 && arr_cvar_diff <= 5.0
                 && ok_gain <= 0.03;
-            if same_min_dup || same_min_strict_dom || same_min_stoch_dom || stoch_overtake {
+            if same_min_dup
+                || same_min_strict_dom
+                || same_min_stoch_dom
+                || same_min_fb_dom
+                || stoch_overtake
+            {
                 pruned = Some(PrunedWitnessView {
                     witness_id: b.id.clone(),
                     reason: PruneReason::Overtaken,
@@ -986,6 +1019,69 @@ mod tests {
         unfc_705.cvar90_arr_min = None;
         let r_unfc = prune_slower_connections(&[unfc_705, fast_705], None, None);
         assert!(!r_unfc.contains_key("it_unfc_705"));
+
+        // Regression: SCH-BON dep=731 — 0% 3-transfer detour (S3->ICE 595->IC 2087 0%->Horb->MEX14,
+        // arr=886) has deterministic-fallback expected_arr 871.87 (-5.24m below sibling's MC 877.11)
+        // because its top fallback at Stuttgart IS the sibling's own MEX14 leg. Structural dominance
+        // prunes it in BOTH input orders without bumping the 5m jitter threshold.
+        let mk_leg_p = |tid: &str| PruneLegInput {
+            trip_id: tid.into(),
+            live_canceled: false,
+            p_cancel: Some(0.0),
+            live_delay_min: None,
+            expected_arr_delay_min: Some(0.0),
+        };
+        let mut direct_mex_731 = mk_prune_item("it_d980ffa31db9", 731, 850, false, 0.639);
+        direct_mex_731.transfers = 2;
+        direct_mex_731.expected_arr_min = Some(877.11);
+        direct_mex_731.cvar90_arr_min = Some(918.13);
+        direct_mex_731.legs = vec![mk_leg_p("bi1q"), mk_leg_p("vx0x"), mk_leg_p("mex809")];
+        let mut decoy_ic_731 = mk_prune_item("it_8a96d66a2eb7", 731, 886, false, 0.0);
+        decoy_ic_731.transfers = 3;
+        decoy_ic_731.expected_arr_min = Some(871.87);
+        decoy_ic_731.cvar90_arr_min = Some(917.83);
+        decoy_ic_731.legs = vec![
+            mk_leg_p("bi1q"),
+            mk_leg_p("vx0x"),
+            mk_leg_p("fotq"),
+            mk_leg_p("howf"),
+        ];
+        decoy_ic_731.transfer_nodes = vec![
+            PruneTransferInput {
+                effective_buffer_min: Some(9),
+                scheduled_buffer_min: 7,
+                floor_walk_min: Some(4),
+                min_transfer_min: 7,
+                catch_prob: Some(0.706),
+                top_fallback_trip_id: Some("ice225".into()),
+            },
+            PruneTransferInput {
+                effective_buffer_min: Some(5),
+                scheduled_buffer_min: 5,
+                floor_walk_min: Some(4),
+                min_transfer_min: 7,
+                catch_prob: Some(0.0),
+                top_fallback_trip_id: Some("mex809".into()),
+            },
+            PruneTransferInput {
+                effective_buffer_min: None,
+                scheduled_buffer_min: 28,
+                floor_walk_min: None,
+                min_transfer_min: 5,
+                catch_prob: Some(0.908),
+                top_fallback_trip_id: None,
+            },
+        ];
+        let r_731_a =
+            prune_slower_connections(&[decoy_ic_731.clone(), direct_mex_731.clone()], None, None);
+        let r_731_b = prune_slower_connections(&[direct_mex_731, decoy_ic_731], None, None);
+        assert_eq!(r_731_a, r_731_b, "order independence must hold");
+        assert_eq!(
+            r_731_a
+                .get("it_8a96d66a2eb7")
+                .map(|w| w.witness_id.as_str()),
+            Some("it_d980ffa31db9")
+        );
 
         // HAN-ZUR Pass 83 repro: `best_tradeoff_id` must never be pruned even when Check 1
         // same_min_dup fires (it_f6813e029875 vs it_84ad8ac4d24d with rare overnight tail).
