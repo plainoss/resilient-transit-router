@@ -131,6 +131,9 @@ export interface HealthResponse {
   build_sha?: string;
   default_date: string;
   berlin_date?: string;
+  loaded_service_dates?: string[];
+  service_date_min?: string | null;
+  service_date_max?: string | null;
   stations: number;
   trips: number;
   connections: number;

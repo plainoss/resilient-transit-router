@@ -300,6 +300,7 @@ class RtrAppController(
     private var lastFetchedQueryKey: String = ""
     private var minDepOverride: Int? = null
     private var lastRouteEtag: Pair<String, String>? = null
+    private var healthReqSeq: Long = 0L
     private var lastCommittedGen: Triple<String, Generations, Long>? = null
     private var hotspotsEtag: String? = null
     private var initialBerlinDate: String = BerlinClock.berlinTodayISO()
@@ -434,6 +435,9 @@ class RtrAppController(
                     lastCommittedGen = null
                     hotspotsEtag = null
                 }
+                if (meta.bootChanged || meta.ttChanged) {
+                    fetchInitialHealth()
+                }
                 val cur = _state.value
                 val activeDate = cur.planner.search.date ?: cur.planner.berlinDate
                 val isFutureDate = activeDate > (meta.snap.berlinDate.ifBlank { cur.planner.berlinDate })
@@ -495,9 +499,11 @@ class RtrAppController(
     }
 
     private fun fetchInitialHealth() {
+        val seq = ++healthReqSeq
         scope.launch {
             when (val res = apiClient.getHealth()) {
                 is ApiResult.Success -> {
+                    if (seq != healthReqSeq) return@launch
                     _state.update { cur ->
                         val viewDate = cur.planner.search.date
                         val live = if (viewDate == null || res.data.live.dateStr == null || viewDate == res.data.live.dateStr) {

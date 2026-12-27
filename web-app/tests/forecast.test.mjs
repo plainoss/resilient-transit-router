@@ -12,11 +12,15 @@ import {
   uncoveredMass,
 } from '../src/forecast.ts';
 
-test('fmtOpensIn formats minutes, hours and clamps negatives', () => {
+test('fmtOpensIn formats minutes, hours, days (>=48h) and clamps negatives', () => {
   assert.equal(fmtOpensIn(0), '0m');
   assert.equal(fmtOpensIn(35), '35m');
   assert.equal(fmtOpensIn(60), '1h');
   assert.equal(fmtOpensIn(892), '14h 52m');
+  assert.equal(fmtOpensIn(1465), '24h 25m');
+  assert.equal(fmtOpensIn(2880), '2d');
+  assert.equal(fmtOpensIn(3000), '2d 2h');
+  assert.equal(fmtOpensIn(7320), '5d 2h');
   assert.equal(fmtOpensIn(-5), '0m');
 });
 

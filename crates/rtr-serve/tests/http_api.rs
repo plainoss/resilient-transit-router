@@ -1876,6 +1876,15 @@ async fn spa_api_contract_fields_present_with_and_without_forecast() {
     let hj = h.get("/api/health").await.json();
     assert!(hj["status"].is_string());
     assert!(hj["default_date"].is_string());
+    let loaded_dates = hj["loaded_service_dates"].as_array().unwrap();
+    assert!(
+        loaded_dates
+            .iter()
+            .any(|v| v.as_str() == Some("2026-12-22")),
+        "expected loaded_service_dates to include 2026-12-22, got {loaded_dates:?}"
+    );
+    assert_eq!(hj["service_date_min"].as_str(), Some("2026-12-22"));
+    assert_eq!(hj["service_date_max"].as_str(), Some("2026-12-22"));
     assert!(hj["stations"].as_u64().unwrap() >= 1);
     assert!(hj["trips"].as_u64().unwrap() >= 1);
     assert!(hj["connections"].is_number());

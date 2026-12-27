@@ -367,6 +367,12 @@ data class HealthResponse(
     val defaultDate: String,
     @SerialName("berlin_date")
     val berlinDate: String? = null,
+    @SerialName("loaded_service_dates")
+    val loadedServiceDates: List<String> = emptyList(),
+    @SerialName("service_date_min")
+    val serviceDateMin: String? = null,
+    @SerialName("service_date_max")
+    val serviceDateMax: String? = null,
     val stations: Int = 0,
     val trips: Int = 0,
     val connections: Int = 0,

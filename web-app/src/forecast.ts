@@ -3,10 +3,15 @@
 // (see `web-app/tests/forecast.test.mjs`).
 import type { FallbackOption, ForecastStatus, LegInfo, ResilientItinerary } from './types';
 
-/** `14h 52m` / `35m` for a minute count (never negative). */
+/** `5d 2h` / `14h 52m` / `35m` for a minute count (never negative). */
 export function fmtOpensIn(min: number): string {
   const m = Math.max(0, Math.round(min));
   if (m < 60) return `${m}m`;
+  if (m >= 2880) {
+    const d = Math.floor(m / 1440);
+    const h = Math.floor((m % 1440) / 60);
+    return h === 0 ? `${d}d` : `${d}d ${h}h`;
+  }
   const h = Math.floor(m / 60);
   const r = m % 60;
   return r === 0 ? `${h}h` : `${h}h ${r}m`;

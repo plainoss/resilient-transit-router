@@ -916,4 +916,17 @@ class DomainParityTest {
         )
         assertEquals(false, PlannerDomain.shouldShowBoardingBadgeOnLeg(noForecastLoose, 0, sug))
     }
+
+    @Test
+    fun fmtOpensInFormatsMinutesHoursDaysAndClampsNegatives() {
+        assertEquals("0m", ForecastDomain.fmtOpensIn(0))
+        assertEquals("35m", ForecastDomain.fmtOpensIn(35))
+        assertEquals("1h", ForecastDomain.fmtOpensIn(60))
+        assertEquals("14h 52m", ForecastDomain.fmtOpensIn(892))
+        assertEquals("24h 25m", ForecastDomain.fmtOpensIn(1465))
+        assertEquals("2d", ForecastDomain.fmtOpensIn(2880))
+        assertEquals("2d 2h", ForecastDomain.fmtOpensIn(3000))
+        assertEquals("5d 2h", ForecastDomain.fmtOpensIn(7320))
+        assertEquals("0m", ForecastDomain.fmtOpensIn(-5))
+    }
 }

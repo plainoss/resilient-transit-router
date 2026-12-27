@@ -15,10 +15,15 @@ data class ForecastLabel(
 )
 
 object ForecastDomain {
-    /** `14h 52m` / `35m` for a minute count (never negative). */
+    /** `5d 2h` / `14h 52m` / `35m` for a minute count (never negative). */
     fun fmtOpensIn(min: Double): String {
         val m = max(0, min.roundToInt())
         if (m < 60) return "${m}m"
+        if (m >= 2880) {
+            val d = m / 1440
+            val h = (m % 1440) / 60
+            return if (h == 0) "${d}d" else "${d}d ${h}h"
+        }
         val h = m / 60
         val r = m % 60
         return if (r == 0) "${h}h" else "${h}h ${r}m"

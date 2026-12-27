@@ -508,6 +508,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     return { from: DEFAULT_FROM, to: DEFAULT_TO };
   });
   const reqSeqRef = useRef(0);
+  const healthSeqRef = useRef(0);
   const activeFetchAbortRef = useRef<AbortController | null>(null);
   const hubWalkDebounceRef = useRef<number | null>(null);
   const activeSearchRef = useRef<PlannerSearch>(activeSearch);
@@ -544,11 +545,12 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
     simOverridesRef.current = simOverrides;
   }, [simOverrides]);
 
-  useEffect(() => {
+  const refreshHealth = useCallback(() => {
+    const seq = ++healthSeqRef.current;
     fetch('/api/health', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((h: HealthResponse | null) => {
-        if (h) {
+        if (h && seq === healthSeqRef.current) {
           setHealth(h);
           if (!routeDataRef.current) {
             const viewDate = activeSearchRef.current?.date;
@@ -560,6 +562,10 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    refreshHealth();
+  }, [refreshHealth]);
 
   const executeFetch = useCallback(
     async (
@@ -1140,6 +1146,9 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
         lastRouteEtagRef.current = null;
         lastCommittedGenRef.current = null;
       }
+      if (meta.bootChanged || meta.ttChanged) {
+        refreshHealth();
+      }
       const curSearch = activeSearchRef.current;
       const activeDate = curSearch.date || berlinDateRef.current || berlinTodayISO();
       const isFutureDate = activeDate > (meta.snap.berlin_date || berlinTodayISO());
@@ -1166,7 +1175,7 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       setHasDeferredLiveUpdate(false);
       void executeFetch(curSearch, minDepOverrideRef.current, undefined, undefined, true, false, true);
     });
-  }, [subscribeWorld, executeFetch]);
+  }, [subscribeWorld, executeFetch, refreshHealth]);
 
   // Catch up cleanly when returning to a previously hidden tab.
   useEffect(() => {

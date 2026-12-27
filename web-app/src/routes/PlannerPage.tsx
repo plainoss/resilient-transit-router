@@ -54,6 +54,7 @@ export function PlannerPage() {
   const search = routeApi.useSearch();
   const navigate = useNavigate({ from: '/' });
   const {
+    health,
     routeData,
     loading,
     hasDeferredLiveUpdate,
@@ -655,7 +656,11 @@ export function PlannerPage() {
     minOpensInMin: minOpensIn,
     maxOpensInMin: maxOpensIn,
   });
-  const horizonEndISO = addDaysISO(todayISO, 2);
+  const maxLoadedDate = (health?.loaded_service_dates ?? [])
+    .map((d) => d.trim())
+    .filter(Boolean)
+    .reduce<string>((acc, d) => (d > acc ? d : acc), '');
+  const horizonEndISO = health?.service_date_max?.trim() || maxLoadedDate || addDaysISO(todayISO, 2);
   const isLikelyBeyondTimetable = allItins.length === 0 && !loading && !error && activeDataDate > horizonEndISO;
 
   return (
@@ -949,7 +954,7 @@ export function PlannerPage() {
             <div className="empty-state">
               <p className="muted">
                 {isLikelyBeyondTimetable
-                  ? `No timetable is loaded for ${dayLabel} yet — schedules typically run through ${fmtDayLabel(horizonEndISO)}.`
+                  ? `No timetable is loaded for ${dayLabel} yet — schedules currently run through ${fmtDayLabel(horizonEndISO)}.`
                   : search.timeMode !== 'arr' && isToday && !search.time
                   ? `No remaining departures after ${fmtShortTime(baseStart)} today.`
                   : 'No departures match this time window.'}

@@ -287,6 +287,11 @@ struct HealthBody {
     /// Legacy SPA fields (`HealthResponse`).
     status: &'static str,
     default_date: String,
+    loaded_service_dates: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_date_min: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_date_max: Option<String>,
     stations: usize,
     trips: usize,
     connections: usize,
@@ -326,6 +331,30 @@ pub async fn health(State(state): Shared) -> Response {
             feeds: Vec::new(),
         },
     };
+    let (loaded_service_dates, service_date_min, service_date_max) = {
+        let dates = state.world.loaded_service_dates();
+        let (min_d, max_d) = state.world.static_gtfs_date_bounds();
+        if !dates.is_empty() || min_d.is_some() || max_d.is_some() {
+            (dates, min_d, max_d)
+        } else if let Some(tt) = state.world.timetable() {
+            let src = if !tt.primary_service_dates().is_empty() {
+                tt.primary_service_dates()
+            } else {
+                tt.service_dates()
+            };
+            let mut formatted: Vec<String> = src
+                .iter()
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .collect();
+            formatted.sort();
+            formatted.dedup();
+            let min_f = formatted.first().cloned();
+            let max_f = formatted.last().cloned();
+            (formatted, min_f, max_f)
+        } else {
+            (Vec::new(), None, None)
+        }
+    };
     let status = if a.ready { "ok" } else { "degraded" };
     let stations = timetable.clusters;
     let trips = timetable.trips;
@@ -364,6 +393,9 @@ pub async fn health(State(state): Shared) -> Response {
             timetable,
             status,
             default_date,
+            loaded_service_dates,
+            service_date_min,
+            service_date_max,
             stations,
             trips,
             connections: 0,

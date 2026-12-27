@@ -310,7 +310,10 @@ fun PlannerScreen(
         minOpensInMin = minOpensIn,
         maxOpensInMin = maxOpensIn,
     )
-    val horizonEndISO = BerlinClock.addDaysISO(todayISO, 2)
+    val health = uiState.healthDiagnostics.health
+    val horizonEndISO = health?.serviceDateMax?.takeIf { it.isNotBlank() }
+        ?: health?.loadedServiceDates?.maxOrNull()?.takeIf { it.isNotBlank() }
+        ?: BerlinClock.addDaysISO(todayISO, 2)
     val isLikelyBeyondTimetable = allItins.isEmpty() && !planner.loading && planner.error == null && activeDataDate > horizonEndISO
     val isDefaultNowView = isToday && search.time == null && (search.timeMode ?: TimeMode.DEP) == TimeMode.DEP &&
         search.winStart == null && search.winSpan == null
@@ -757,7 +760,7 @@ fun PlannerScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             val msg = when {
-                                isLikelyBeyondTimetable -> "No timetable is loaded for $dayLabel yet — schedules typically run through ${BerlinClock.fmtDayLabel(horizonEndISO)}."
+                                isLikelyBeyondTimetable -> "No timetable is loaded for $dayLabel yet — schedules currently run through ${BerlinClock.fmtDayLabel(horizonEndISO)}."
                                 search.timeMode != TimeMode.ARR && isToday && search.time == null -> "No remaining departures after ${BerlinClock.fmtShortTime(baseStart)} today."
                                 else -> "No departures match this time window."
                             }
