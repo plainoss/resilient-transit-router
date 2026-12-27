@@ -1451,6 +1451,49 @@ struct FallbackOptionApiView {
     synth_dist: Option<FallbackArrDist>,
 }
 
+/// Computes the transfer gap (in minutes) the Monte Carlo actually plans with when either:
+/// - the outgoing train has an announced live departure delay (door-closing haircut + 15%
+///   recovery discount via `credited_live_dep_delay_min`), or
+/// - the incoming train has an early live arrival (`rt_arr < sched_arr`) paired with a
+///   non-negative forecast (`prev_has_non_neg_forecast`), where MC samples
+///   `delay_min >= 0` relative to `sched_arr`.
+///
+/// Returns `None` when neither adjustment applies or the rounded value matches `eff_buf`.
+fn compute_credited_buffer_min(
+    prev_sched_arr: i64,
+    prev_rt_arr: Option<i64>,
+    prev_has_non_neg_forecast: bool,
+    next_sched_dep: i64,
+    next_rt_dep: Option<i64>,
+    next_dep_delay_sec: Option<i32>,
+    eff_buf: i64,
+) -> Option<i64> {
+    let early_arr_clamped =
+        prev_has_non_neg_forecast && prev_rt_arr.is_some_and(|r| r < prev_sched_arr);
+    if next_dep_delay_sec.is_none() && !early_arr_clamped {
+        return None;
+    }
+    let arr_eff_model = if prev_has_non_neg_forecast {
+        prev_rt_arr.map_or(prev_sched_arr, |r| r.max(prev_sched_arr))
+    } else {
+        prev_rt_arr.unwrap_or(prev_sched_arr)
+    };
+    let dep_eff_model = match next_dep_delay_sec {
+        Some(dep_delay_sec) => {
+            let credited_dep_min = rtr_routing::credited_live_dep_delay_min(
+                (f64::from(dep_delay_sec) / 60.0).round() as i32,
+            );
+            next_sched_dep as f64 + credited_dep_min * 60.0
+        }
+        None => next_rt_dep.unwrap_or(next_sched_dep) as f64,
+    };
+    let gap_sec = dep_eff_model - arr_eff_model as f64;
+    // Never let clamping an early outgoing train from `-1m` to `0m` report a credited buffer
+    // larger than `effective_buffer_min`.
+    let credited = ((gap_sec / 60.0).round() as i64).min(eff_buf);
+    (credited != eff_buf).then_some(credited)
+}
+
 #[derive(Serialize)]
 struct TransferNodeApiView {
     station_id: String,
@@ -1461,10 +1504,14 @@ struct TransferNodeApiView {
     to_station_name: String,
     scheduled_buffer_min: i64,
     effective_buffer_min: Option<i64>,
-    /// Gap the Monte Carlo actually plans with when the outgoing train has an announced live
-    /// departure delay: the delay is only partly credited (1-minute door-closing haircut plus a
-    /// 15% recovery discount), so this can be a couple of minutes below `effective_buffer_min`.
-    /// Omitted when it rounds to the announced gap (or there is no live departure delay).
+    /// Gap the Monte Carlo actually plans with when either:
+    /// - the outgoing train has an announced live departure delay (only partly credited:
+    ///   1-minute door-closing haircut plus a 15% recovery discount), or
+    /// - the incoming train has an early live arrival (`rt_arr < sched_arr`) paired with a
+    ///   non-negative forecast (`pmf15` without an early-shifted MoLN head), where the model
+    ///   clamps arrival delay at `0` (`sched_arr`).
+    ///
+    /// Omitted when it rounds to `effective_buffer_min` (or neither adjustment applies).
     #[serde(skip_serializing_if = "Option::is_none")]
     credited_buffer_min: Option<i64>,
     min_transfer_min: i64,
@@ -4802,21 +4849,22 @@ fn build_itinerary_views_with_hub_fallbacks(
                     (None, None, None)
                 };
 
-            let leg_pmfs: Vec<Vec<f32>> = it
-                .legs
-                .iter()
-                .enumerate()
-                .map(|(li, l)| {
-                    if !l.has_forecast {
-                        return Vec::new();
-                    }
-                    it.transit_keys
-                        .get(li)
-                        .and_then(|k| forecast.event_forecast(k.journey_uid(), l.alight_seq))
-                        .map(|fc| fc.pmf15.to_vec())
-                        .unwrap_or_default()
-                })
-                .collect();
+            let mut leg_pmfs: Vec<Vec<f32>> = Vec::with_capacity(it.legs.len());
+            let mut leg_has_non_neg_forecast: Vec<bool> = Vec::with_capacity(it.legs.len());
+            for (li, l) in it.legs.iter().enumerate() {
+                if !l.has_forecast {
+                    leg_pmfs.push(Vec::new());
+                    leg_has_non_neg_forecast.push(false);
+                    continue;
+                }
+                let fc = it
+                    .transit_keys
+                    .get(li)
+                    .and_then(|k| forecast.event_forecast(k.journey_uid(), l.alight_seq));
+                leg_pmfs.push(fc.map(|f| f.pmf15.to_vec()).unwrap_or_default());
+                leg_has_non_neg_forecast
+                    .push(fc.is_some_and(|f| f.moln.is_none_or(|m| m.shift_min >= 0.0)));
+            }
 
             let advices = boarding_by_itin
                 .get(&it.id)
@@ -4918,19 +4966,17 @@ fn build_itinerary_views_with_hub_fallbacks(
                         _ => None,
                     }
                 };
-                let credited_buffer_min = next.dep_delay_sec.and_then(|dep_delay_sec| {
-                    let credited_dep_min = rtr_routing::credited_live_dep_delay_min(
-                        (f64::from(dep_delay_sec) / 60.0).round() as i32,
-                    );
-                    let arr_eff = prev.rt_arr.map_or(prev.sched_arr.get(), RtEpoch::get);
-                    let gap_sec =
-                        next.sched_dep.get() as f64 + credited_dep_min * 60.0 - arr_eff as f64;
-                    let eff_buf = effective_buffer_min.unwrap_or(scheduled_buffer_min);
-                    // Never let `credited_live_dep_delay_min` clamping an early outgoing train
-                    // from `-1m` to `0m` report a credited buffer larger than `effective_buffer_min`.
-                    let credited = ((gap_sec / 60.0).round() as i64).min(eff_buf);
-                    (credited != eff_buf).then_some(credited)
-                });
+                let prev_has_non_neg_forecast =
+                    leg_has_non_neg_forecast.get(ti).copied().unwrap_or(false);
+                let credited_buffer_min = compute_credited_buffer_min(
+                    prev.sched_arr.get(),
+                    prev.rt_arr.map(RtEpoch::get),
+                    prev_has_non_neg_forecast,
+                    next.sched_dep.get(),
+                    next.rt_dep.map(RtEpoch::get),
+                    next.dep_delay_sec,
+                    effective_buffer_min.unwrap_or(scheduled_buffer_min),
+                );
                 // Slack the model grants before a missed transfer: uses the credited (not the
                 // announced) departure delay so it agrees with `catch_prob`.
                 let max_catch_delay_min = (credited_buffer_min
@@ -13629,5 +13675,70 @@ mod tests {
         next_leg1.rt_dep = Some(RtEpoch::from_utc(anchor + 1800 + 65 * 60));
         let feasible_live = mk_it(vec![broken_leg0, next_leg1]);
         assert!(!fallback_has_broken_live_transfer(&feasible_live, 0));
+    }
+
+    #[test]
+    fn credited_buffer_clamps_early_incoming_arrival_for_non_negative_forecasts() {
+        let base = 1_798_352_160_i64; // NJ 420 sched_arr 07:16
+        let next_dep = base + 6 * 60; // ICE 527 sched_dep 07:22 (sched_buf=6m, walk=8m)
+        let nj_rt_arr = base - 13 * 60; // 07:03 (-13m early => eff_buf=19m)
+
+        // 1) NJ 420 -13m early with non-negative pmf15 forecast: MC uses sched_arr (6m gap, -2m buffer).
+        assert_eq!(
+            compute_credited_buffer_min(
+                base,
+                Some(nj_rt_arr),
+                true,
+                next_dep,
+                Some(next_dep),
+                Some(0),
+                19,
+            ),
+            Some(6)
+        );
+        // Same when next_dep_delay_sec is absent.
+        assert_eq!(
+            compute_credited_buffer_min(base, Some(nj_rt_arr), true, next_dep, None, None, 19),
+            Some(6)
+        );
+        // 2) Early-capable MoLN forecast (`shift_min < 0`) or missing forecast keeps raw early rt_arr.
+        assert_eq!(
+            compute_credited_buffer_min(
+                base,
+                Some(nj_rt_arr),
+                false,
+                next_dep,
+                Some(next_dep),
+                Some(0),
+                19,
+            ),
+            None
+        );
+        // 3) Late outgoing train still applies door-closing haircut + 15% discount.
+        assert_eq!(
+            compute_credited_buffer_min(
+                base,
+                Some(base),
+                true,
+                next_dep,
+                Some(next_dep + 10 * 60),
+                Some(600),
+                16,
+            ),
+            Some(14)
+        );
+        // 4) Early -1m outgoing train never reports credited buffer larger than eff_buf.
+        assert_eq!(
+            compute_credited_buffer_min(
+                base,
+                Some(base),
+                true,
+                next_dep,
+                Some(next_dep - 60),
+                Some(-60),
+                5,
+            ),
+            None
+        );
     }
 }
