@@ -5,6 +5,7 @@ import {
   buildDelayPdfCurve,
   fmtDur,
   fmtTime,
+  fmtTransferSpan,
   formatFallbackTitle,
   formatTrainLabel,
   isStayOnBoardFallback,
@@ -518,7 +519,7 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                 {tn.walk_min_bound != null && tn.walk_max_bound != null
                   ? `walk ${tn.walk_min_bound.toFixed(0)}–${tn.walk_max_bound.toFixed(0)}m · `
                   : ''}
-                max +{maxCatch}m buffer
+                max +{fmtTransferSpan(maxCatch)} buffer
               </span>
             </div>
 
@@ -551,7 +552,8 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
 
               const pufCut = maxCatch <= 0 ? 0.5 : maxCatch;
               const pufX = xOf(pufCut);
-              const pufLblX = Math.min(W - pad.x - 32, Math.max(pad.x + 32, pufX));
+              const pufPad = maxCatch >= 120 ? 52 : 32;
+              const pufLblX = Math.min(W - pad.x - pufPad, Math.max(pad.x + pufPad, pufX));
 
               // Walk-spread uncertainty band around Puf +Xm from asymmetric Triangular(w_min, w_mode, w_max)
               const hasWalkBounds = tn.walk_min_bound != null && tn.walk_max_bound != null;
@@ -575,7 +577,8 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
               const showLivePin = liveObs != null && liveObs <= delayCurve.maxX;
               const liveX = showLivePin ? xOf(liveObs!) : 0;
               const liveLblX = Math.max(pad.x + 28, Math.min(W - pad.x - 28, liveX));
-              const liveLblOk = showLivePin && Math.abs(liveLblX - pufLblX) >= 62;
+              const liveLblOk =
+                showLivePin && Math.abs(liveLblX - pufLblX) >= (maxCatch >= 120 ? 82 : 62);
 
               return (
                 <svg
@@ -646,7 +649,7 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                         aria-pressed={lit}
                         aria-label={
                           z.outcomeIdx === 0
-                            ? `Catch plan A if delay ≤+${maxCatch}m`
+                            ? `Catch plan A if delay ≤+${fmtTransferSpan(maxCatch)}`
                             : `Fallback scenario ${z.outcomeIdx}`
                         }
                         style={{ cursor: 'pointer' }}
@@ -732,7 +735,7 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                     fontWeight="700"
                     fill="var(--text)"
                   >
-                    Buffer +{maxCatch}m
+                    Buffer +{fmtTransferSpan(maxCatch)}
                   </text>
 
                   {/* Fallback cutoff dividers */}
@@ -855,7 +858,7 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                     !tn.fallbacks[0].is_recovery_fallback &&
                     (tn.catch_prob == null || tn.catch_prob < 0.01)
                       ? 'Plan A · missed even at +0m'
-                      : `Plan A · if ≤+${maxCatch}m`}
+                      : `Plan A · if ≤+${fmtTransferSpan(maxCatch)}`}
                   </span>
                 </div>
                 <div className="outcome-right">

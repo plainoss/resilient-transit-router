@@ -12,6 +12,7 @@ import {
   delayTone,
   fmtDur,
   fmtTime,
+  fmtTransferSpan,
   formatCondensedAlternativesSummary,
   formatTrainLabel,
   isItineraryCanceled,
@@ -473,7 +474,7 @@ export const ItineraryRow = memo(function ItineraryRow({
                       style={color ? { color, fontWeight: 600 } : undefined}
                     >
                       {shortHubName(tn.station_name)}{' '}
-                      {tn.is_delayed_earlier_catch ? `~${buf}m*` : `${buf}m`}
+                      {tn.is_delayed_earlier_catch ? `~${fmtTransferSpan(buf)}*` : fmtTransferSpan(buf)}
                       {tn.catch_prob != null ? ` (${pct(tn.catch_prob)})` : ''}
                     </span>
                   );
@@ -585,7 +586,7 @@ export const ItineraryRow = memo(function ItineraryRow({
                             <span key={tn.station_id + idx}>
                               {idx > 0 ? ' · ' : ''}
                               {shortHubName(tn.station_name)}{' '}
-                              {tn.is_delayed_earlier_catch ? `~${buf}m*` : `${buf}m`}
+                              {tn.is_delayed_earlier_catch ? `~${fmtTransferSpan(buf)}*` : fmtTransferSpan(buf)}
                               {tn.catch_prob != null ? ` (${pct(tn.catch_prob)})` : ''}
                             </span>
                           );
