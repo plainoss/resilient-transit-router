@@ -992,7 +992,7 @@ data class RouteApiResponse(
     @SerialName("walk_pace")
     val walkPace: WalkPace? = null,
     @SerialName("active_hub_walks")
-    val activeHubWalks: Map<String, Int>? = null,
+    val activeHubWalks: Map<String, Double>? = null,
     @SerialName("deadline_min")
     val deadlineMin: Int? = null,
     @SerialName("fastest_expected_duration_min")

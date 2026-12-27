@@ -186,4 +186,22 @@ class RtrApiContractTest {
         assertFalse(prodProvider.updateBaseUrl("http://100.83.241.12:8084"))
         assertEquals("https://rtr.example.com", prodProvider.baseUrl)
     }
+
+    @Test
+    fun routeResponseParsesFloatActiveHubWalks() {
+        val raw = """
+            {
+              "origin": "e1:c7b",
+              "destination": "e1:bmf0",
+              "origin_name": "Bondorf (b Herrenberg)",
+              "dest_name": "Schifferstadt",
+              "date": "2026-12-27",
+              "active_hub_walks": {"mannheim hbf": 3.0, "stuttgart hbf": 5},
+              "itineraries": []
+            }
+        """.trimIndent()
+        val decoded = RtrJson.decodeFromString(de.rtr.mobile.domain.RouteApiResponse.serializer(), raw)
+        assertEquals(3.0, decoded.activeHubWalks?.get("mannheim hbf"))
+        assertEquals(5.0, decoded.activeHubWalks?.get("stuttgart hbf"))
+    }
 }
