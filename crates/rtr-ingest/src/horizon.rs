@@ -990,8 +990,21 @@ fn parse_calendar_bitsets(
                     parse_yyyymmdd(col(&rec, &hmap, "end_date")),
                 ) && e >= s
                 {
-                    bump(s);
-                    bump(e);
+                    let has_any_dow = [
+                        "monday",
+                        "tuesday",
+                        "wednesday",
+                        "thursday",
+                        "friday",
+                        "saturday",
+                        "sunday",
+                    ]
+                    .iter()
+                    .any(|&d| col(&rec, &hmap, d) == "1");
+                    if has_any_dow {
+                        bump(s);
+                        bump(e);
+                    }
                 }
             }
         }
@@ -1024,9 +1037,19 @@ fn parse_calendar_bitsets(
     if span_i64 <= 0 {
         return Ok((None, HashMap::new(), bad));
     }
-    let num_days = u32::try_from(span_i64)
-        .unwrap_or(max_span_days)
-        .min(max_span_days.max(1));
+    let max_allowed = max_span_days.max(1);
+    let num_days = u32::try_from(span_i64).map_err(|_| IngestError::InvalidDate {
+        value: format!(
+            "calendar span {origin_date}..{end_date} ({span_i64} days) exceeds limit {max_allowed}"
+        ),
+    })?;
+    if num_days > max_allowed {
+        return Err(IngestError::InvalidDate {
+            value: format!(
+                "calendar span {origin_date}..{end_date} ({num_days} days) exceeds max_span_days={max_allowed}"
+            ),
+        });
+    }
     let words_per_mask = usize::try_from(num_days).unwrap_or(1).div_ceil(64);
     let mut table = ServiceMaskTable {
         origin_date,
@@ -1705,5 +1728,93 @@ mod tests {
         let tt11 = h.materialize_dates(&[d11], None).unwrap();
         assert_eq!(tt11.n_trips(), 1);
         assert!(tt11.trip_idx(&TripId::new("t_rv").unwrap(), d11).is_some());
+    }
+
+    #[test]
+    fn template_horizon_skips_zero_dow_rows_and_rejects_excessive_span() {
+        let z_zero_dow = zip_bytes(&[
+            (
+                "agency.txt",
+                "agency_id,agency_name,agency_url,agency_timezone\n80,DB,https://bahn.de,Europe/Berlin\n",
+            ),
+            (
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\ns1,A,50.0,8.0\ns2,B,51.0,9.0\n",
+            ),
+            (
+                "routes.txt",
+                "route_id,agency_id,route_short_name,route_type\nr1,80,ICE 1,2\n",
+            ),
+            // Stray 2015..2030 zero-DOW placeholder row (as seen in DELFI for exception-only services)
+            // must NOT widen calendar span past max_span_days!
+            (
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+                 dummy,0,0,0,0,0,0,0,20150101,20301231\n\
+                 daily,1,1,1,1,1,1,1,20270101,20270110\n",
+            ),
+            (
+                "calendar_dates.txt",
+                "service_id,date,exception_type\ndummy,20270112,1\n",
+            ),
+            (
+                "trips.txt",
+                "route_id,service_id,trip_id\nr1,daily,t1\nr1,dummy,t2\n",
+            ),
+            (
+                "stop_times.txt",
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+                 t1,10:00:00,10:00:00,s1,1\nt1,11:00:00,11:00:00,s2,2\n\
+                 t2,12:00:00,12:00:00,s1,1\nt2,13:00:00,13:00:00,s2,2\n",
+            ),
+        ]);
+        let feed = FeedInput::from_zip_bytes(
+            FeedId::new("delfi").unwrap(),
+            OpenLicense::CcBy4,
+            z_zero_dow,
+        );
+        let (h, _) = TemplateHorizon::from_gtfs_feeds(&[feed], &HorizonOptions::default()).unwrap();
+        assert_eq!(
+            h.date_bounds(),
+            Some((
+                NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2027, 1, 12).unwrap(),
+            ))
+        );
+        assert!(h.covers_date(NaiveDate::from_ymd_opt(2027, 1, 12).unwrap()));
+
+        // Active span exceeding max_span_days must return an error rather than silently truncating.
+        let z_wide = zip_bytes(&[
+            (
+                "agency.txt",
+                "agency_id,agency_name,agency_url,agency_timezone\n80,DB,https://bahn.de,Europe/Berlin\n",
+            ),
+            (
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\ns1,A,50.0,8.0\ns2,B,51.0,9.0\n",
+            ),
+            (
+                "routes.txt",
+                "route_id,agency_id,route_short_name,route_type\nr1,80,ICE 1,2\n",
+            ),
+            (
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+                 wide,1,1,1,1,1,1,1,20260101,20271231\n",
+            ),
+            ("trips.txt", "route_id,service_id,trip_id\nr1,wide,t1\n"),
+            (
+                "stop_times.txt",
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+                 t1,10:00:00,10:00:00,s1,1\nt1,11:00:00,11:00:00,s2,2\n",
+            ),
+        ]);
+        let wide_feed =
+            FeedInput::from_zip_bytes(FeedId::new("wide").unwrap(), OpenLicense::CcBy4, z_wide);
+        let opts = HorizonOptions {
+            max_span_days: 30,
+            ..HorizonOptions::default()
+        };
+        assert!(TemplateHorizon::from_gtfs_feeds(&[wide_feed], &opts).is_err());
     }
 }

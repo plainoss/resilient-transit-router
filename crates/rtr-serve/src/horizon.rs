@@ -15,6 +15,7 @@
 //!   matching 100% intact.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::NaiveDate;
@@ -70,14 +71,21 @@ pub struct CachedHorizonDay {
     pub corridor_cache: Arc<CorridorCache>,
 }
 
+#[derive(Default)]
+struct HorizonCacheState {
+    epoch: u64,
+    entries: VecDeque<(HorizonCacheKey, Arc<CachedHorizonDay>)>,
+    inflight: HashMap<HorizonCacheKey, Arc<Mutex<()>>>,
+}
+
 /// Thread-safe bounded LRU store over a compact [`TemplateHorizon`].
 pub struct HorizonStore {
     horizon: Arc<TemplateHorizon>,
     source_label: String,
     same_namespace: bool,
-    generation: u64,
+    generation: AtomicU64,
     max_cached_days: usize,
-    cache: Mutex<VecDeque<(HorizonCacheKey, Arc<CachedHorizonDay>)>>,
+    cache: Mutex<HorizonCacheState>,
 }
 
 impl std::fmt::Debug for HorizonStore {
@@ -85,7 +93,7 @@ impl std::fmt::Debug for HorizonStore {
         f.debug_struct("HorizonStore")
             .field("source_label", &self.source_label)
             .field("same_namespace", &self.same_namespace)
-            .field("generation", &self.generation)
+            .field("generation", &self.generation())
             .field("template_trips", &self.horizon.template_trip_count())
             .finish_non_exhaustive()
     }
@@ -103,14 +111,24 @@ impl HorizonStore {
             horizon,
             source_label,
             same_namespace,
-            generation,
+            generation: AtomicU64::new(generation),
             max_cached_days: max_cached_days.max(1),
-            cache: Mutex::new(VecDeque::new()),
+            cache: Mutex::new(HorizonCacheState::default()),
         }
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Drops all materialized cached days and bumps generation (e.g. after
+    /// `transfer_times.json` or `platform_layouts.json` changes without
+    /// replacing the underlying DELFI zip).
+    pub fn invalidate_cache(&self) -> u64 {
+        let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.epoch = guard.epoch.saturating_add(1);
+        guard.entries.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn source_label(&self) -> &str {
@@ -153,11 +171,43 @@ impl HorizonStore {
         self.cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .entries
             .len()
+    }
+
+    fn lookup_cached_locked(
+        entries: &mut VecDeque<(HorizonCacheKey, Arc<CachedHorizonDay>)>,
+        key: HorizonCacheKey,
+        want_next: bool,
+    ) -> Option<Arc<CachedHorizonDay>> {
+        if let Some(pos) = entries.iter().position(|(k, _)| *k == key)
+            && let Some(entry) = entries.remove(pos)
+        {
+            let out = Arc::clone(&entry.1);
+            entries.push_back(entry);
+            return Some(out);
+        }
+        // If we already cached `(date, include_next_day: true)`, reuse it for single-day reads.
+        if !want_next {
+            let sup_key = HorizonCacheKey {
+                date: key.date,
+                include_next_day: true,
+            };
+            if let Some(pos) = entries.iter().position(|(k, _)| *k == sup_key)
+                && let Some(entry) = entries.remove(pos)
+            {
+                let out = Arc::clone(&entry.1);
+                entries.push_back(entry);
+                return Some(out);
+            }
+        }
+        None
     }
 
     /// Fetches a cached day or materializes it synchronously (call on
     /// `spawn_blocking`, never on the Tokio async runtime thread).
+    /// Uses per-key single-flight serialization so concurrent cold misses for
+    /// the same date materialize once instead of spiking RSS.
     pub fn get_or_materialize(
         &self,
         date: NaiveDate,
@@ -173,75 +223,83 @@ impl HorizonStore {
             date,
             include_next_day: want_next,
         };
-        {
+        let key_lock = {
             let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key)
-                && let Some(entry) = guard.remove(pos)
-            {
-                let out = Arc::clone(&entry.1);
-                guard.push_back(entry);
-                return Ok(out);
+            if let Some(hit) = Self::lookup_cached_locked(&mut guard.entries, key, want_next) {
+                return Ok(hit);
             }
-            // If we already cached `(date, include_next_day: true)`, reuse it for single-day reads.
-            if !want_next {
-                let sup_key = HorizonCacheKey {
-                    date,
-                    include_next_day: true,
-                };
-                if let Some(pos) = guard.iter().position(|(k, _)| *k == sup_key)
-                    && let Some(entry) = guard.remove(pos)
-                {
-                    let out = Arc::clone(&entry.1);
-                    guard.push_back(entry);
-                    return Ok(out);
-                }
+            Arc::clone(
+                guard
+                    .inflight
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+
+        let _flight = key_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let start_epoch = {
+            let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(hit) = Self::lookup_cached_locked(&mut guard.entries, key, want_next) {
+                return Ok(hit);
             }
-        }
+            guard.epoch
+        };
 
         let mut dates = vec![date];
         if want_next && let Some(next_d) = date.succ_opt() {
             dates.push(next_d);
         }
         let carryover = date.pred_opt();
-        let tt = Arc::new(
-            self.horizon
-                .materialize_dates(&dates, carryover)
-                .map_err(|e| ApiError::Internal(format!("horizon materialization failed: {e}")))?,
-        );
-        let compiled_hubs =
-            transfer_times.map(|cfg| Arc::new(cfg.to_hub_transfer_rules().compile_for(&tt)));
-        let couplings = Arc::new(TimetableCouplingIndex::build(&tt));
-        let static_corridors = Arc::new(StaticCorridorPair::build(
-            &tt,
-            compiled_hubs.as_deref(),
-            &couplings,
-        ));
-        let (trip_juids, trips_by_juid) = build_trip_juids_and_map(&tt);
-        let day = Arc::new(CachedHorizonDay {
-            date,
-            include_next_day: want_next,
-            timetable: tt,
-            overlay: Arc::new(RtOverlay::empty()),
-            extra_routes: Arc::new(OverlayExtraRoutes::default()),
-            route_max_pos_delay: Arc::new(Vec::new()),
-            route_max_neg_delay: Arc::new(Vec::new()),
-            coupling_index: couplings,
-            static_corridors,
-            hub_transfers: compiled_hubs,
-            platform_layouts: platform_layouts.cloned(),
-            trip_juids: Arc::new(trip_juids),
-            trips_by_juid: Arc::new(trips_by_juid),
-            corridor_cache: Arc::new(CorridorCache::default()),
-        });
+        let build_res =
+            (|| -> Result<Arc<CachedHorizonDay>, ApiError> {
+                let tt = Arc::new(self.horizon.materialize_dates(&dates, carryover).map_err(
+                    |e| ApiError::Internal(format!("horizon materialization failed: {e}")),
+                )?);
+                let compiled_hubs = transfer_times
+                    .map(|cfg| Arc::new(cfg.to_hub_transfer_rules().compile_for(&tt)));
+                let couplings = Arc::new(TimetableCouplingIndex::build(&tt));
+                let static_corridors = Arc::new(StaticCorridorPair::build(
+                    &tt,
+                    compiled_hubs.as_deref(),
+                    &couplings,
+                ));
+                let (trip_juids, trips_by_juid) = build_trip_juids_and_map(&tt);
+                Ok(Arc::new(CachedHorizonDay {
+                    date,
+                    include_next_day: want_next,
+                    timetable: tt,
+                    overlay: Arc::new(RtOverlay::empty()),
+                    extra_routes: Arc::new(OverlayExtraRoutes::default()),
+                    route_max_pos_delay: Arc::new(Vec::new()),
+                    route_max_neg_delay: Arc::new(Vec::new()),
+                    coupling_index: couplings,
+                    static_corridors,
+                    hub_transfers: compiled_hubs,
+                    platform_layouts: platform_layouts.cloned(),
+                    trip_juids: Arc::new(trip_juids),
+                    trips_by_juid: Arc::new(trips_by_juid),
+                    corridor_cache: Arc::new(CorridorCache::default()),
+                }))
+            })();
 
         let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            guard.remove(pos);
+        if guard
+            .inflight
+            .get(&key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &key_lock))
+        {
+            guard.inflight.remove(&key);
         }
-        while guard.len() >= self.max_cached_days {
-            guard.pop_front();
+        let day = build_res?;
+        if guard.epoch == start_epoch {
+            if let Some(pos) = guard.entries.iter().position(|(k, _)| *k == key) {
+                guard.entries.remove(pos);
+            }
+            while guard.entries.len() >= self.max_cached_days {
+                guard.entries.pop_front();
+            }
+            guard.entries.push_back((key, Arc::clone(&day)));
         }
-        guard.push_back((key, Arc::clone(&day)));
         Ok(day)
     }
 
@@ -273,6 +331,7 @@ impl HorizonStore {
             }
             None => Arc::new(ForecastSnapshot::none(0, now)),
         };
+        let fc_gen = forecast.generation;
         WorldSnapshot {
             timetable: Arc::clone(&day.timetable),
             overlay: Arc::clone(&day.overlay),
@@ -289,9 +348,9 @@ impl HorizonStore {
             corridor_cache: Arc::clone(&day.corridor_cache),
             cancelled_trips: 0,
             generations: Generations {
-                timetable: self.generation,
+                timetable: self.generation(),
                 overlay: 0,
-                forecast: 0,
+                forecast: fc_gen,
             },
         }
     }
@@ -303,9 +362,11 @@ impl HorizonStore {
         juid_raw: Option<&str>,
         date: Option<NaiveDate>,
         now: EpochSec,
+        base_forecast: Option<&ForecastSnapshot>,
     ) -> Option<(WorldSnapshot, TripIdx, Option<JourneyUidV2>)> {
         let guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         let candidates: Vec<Arc<CachedHorizonDay>> = guard
+            .entries
             .iter()
             .rev()
             .filter(|(k, _)| {
@@ -326,7 +387,7 @@ impl HorizonStore {
                 juid_raw,
                 date,
             ) {
-                return Some((self.snapshot_for_day(&day, now, None), tidx, juid));
+                return Some((self.snapshot_for_day(&day, now, base_forecast), tidx, juid));
             }
         }
         None
@@ -406,16 +467,38 @@ fn cluster_ifopt_prefixes(tt: &Timetable, cidx: ClusterIdx) -> HashSet<String> {
     out
 }
 
+fn is_generic_station_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "hbf"
+            | "bf"
+            | "s"
+            | "u"
+            | "su"
+            | "bahn"
+            | "nord"
+            | "sued"
+            | "ost"
+            | "west"
+            | "mitte"
+            | "tief"
+            | "ober"
+            | "unter"
+    )
+}
+
 fn token_overlap_score(a_tokens: &HashSet<&str>, b_norm: &str) -> (usize, usize) {
     let mut shared = 0usize;
-    let mut b_count = 0usize;
+    let mut non_generic = 0usize;
     for tok in b_norm.split_whitespace() {
-        b_count = b_count.saturating_add(1);
         if a_tokens.contains(tok) {
             shared = shared.saturating_add(1);
+            if !is_generic_station_token(tok) {
+                non_generic = non_generic.saturating_add(1);
+            }
         }
     }
-    (shared, b_count)
+    (shared, non_generic)
 }
 
 /// Maps a `ClusterId` from the primary live [`Timetable`] onto the equivalent
@@ -513,8 +596,8 @@ pub fn resolve_cluster_on_horizon(
         }
 
         if dist <= TOKEN_OVERLAP_MAX_M && !p_tokens.is_empty() && !h_norm.is_empty() {
-            let (shared, _) = token_overlap_score(&p_tokens, &h_norm);
-            if shared > 0 {
+            let (shared, non_generic) = token_overlap_score(&p_tokens, &h_norm);
+            if shared >= 2 || non_generic >= 1 {
                 let replace = best_token.is_none_or(|(bs, bsh, bd, bcnt, _)| {
                     if has_served != bs {
                         has_served
@@ -643,5 +726,18 @@ mod tests {
             .cluster_id_of(primary.stop_idx_str("gtfsde_muc").unwrap())
             .unwrap();
         assert!(resolve_cluster_on_horizon(&primary, p_muc, &horizon).is_none());
+    }
+
+    #[test]
+    fn token_overlap_rejects_single_generic_token_match() {
+        let primary = make_tt(&[("p_a", "Süd Hbf", 50.0, 8.0, None)]);
+        let horizon = make_tt(&[("h_b", "Nord Hbf", 50.001, 8.001, None)]);
+        let p_a = primary
+            .cluster_id_of(primary.stop_idx_str("p_a").unwrap())
+            .unwrap();
+        assert!(
+            resolve_cluster_on_horizon(&primary, p_a, &horizon).is_none(),
+            "single generic token 'hbf' must not match unrelated stops"
+        );
     }
 }

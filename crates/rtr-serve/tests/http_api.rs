@@ -4188,7 +4188,7 @@ async fn horizon_store_serves_cross_namespace_future_dates_dst_and_trip_detail()
     pb.add_trip(RawTrip {
         feed: pf,
         line_key: pl,
-        id: TripId::new("p_trip_1").unwrap(),
+        id: TripId::new("3528678097").unwrap(),
         service_date: today,
         short_name: "ICE 100".to_string(),
         headsign: "Köln".to_string(),
@@ -4288,7 +4288,20 @@ async fn horizon_store_serves_cross_namespace_future_dates_dst_and_trip_detail()
     })
     .await;
     h.state.world.install_timetable(Arc::new(primary_tt));
+    let store_ref = Arc::clone(&store);
     h.state.world.set_horizon(store);
+
+    // 0. Before model loads, horizon ETag reflects missing forecast.
+    let r_pre = h
+        .get("/api/route?from=e1:3mnt&to=e1:4xyz&date=2027-01-01&min_dep=09:00&max_dep=12:00")
+        .await;
+    assert_eq!(r_pre.status, 200, "{}", r_pre.body);
+    let etag_pre = r_pre.headers.get("etag").unwrap().clone();
+    assert_eq!(
+        r_pre.json()["itineraries"][0]["forecast_status"].as_str(),
+        Some("model_unavailable")
+    );
+
     install_forecast(
         &h.state,
         InMemoryForecastSource::new(ForecastSnapshotMeta {
@@ -4298,6 +4311,23 @@ async fn horizon_store_serves_cross_namespace_future_dates_dst_and_trip_detail()
             copula_nu: StudentNu::new(4.5).unwrap(),
         }),
     );
+
+    // After model loads, sending pre-model ETag must return 200 (not stale 304) with beyond_horizon!
+    let r_post = http(
+        h.public,
+        "GET",
+        "/api/route?from=e1:3mnt&to=e1:4xyz&date=2027-01-01&min_dep=09:00&max_dep=12:00",
+        None,
+        &[("If-None-Match", &etag_pre)],
+    )
+    .await;
+    assert_eq!(r_post.status, 200, "forecast warmup must bust horizon ETag");
+    assert_eq!(
+        r_post.json()["itineraries"][0]["forecast_status"].as_str(),
+        Some("beyond_horizon")
+    );
+    let etag_post = r_post.headers.get("etag").unwrap().clone();
+    assert_ne!(etag_pre, etag_post);
 
     // 1. /api/health advertises the full DELFI horizon end date.
     let hj = h.get("/api/health").await.json();
@@ -4336,10 +4366,16 @@ async fn horizon_store_serves_cross_namespace_future_dates_dst_and_trip_detail()
         its_jan1[0]
     );
 
-    // 3. /api/trip resolves the future DELFI trip on 2027-01-01.
+    // 3. /api/trip resolves the future DELFI trip on 2027-01-01 (even when primary shares the same trip_id on today!).
     let r_trip = h.get("/api/trip?trip_id=3528678097&date=2027-01-01").await;
     assert_eq!(r_trip.status, 200, "{}", r_trip.body);
-    assert_eq!(r_trip.json()["stops"].as_array().unwrap().len(), 2);
+    let j_trip = r_trip.json();
+    assert_eq!(j_trip["stops"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        j_trip["service_date"].as_str(),
+        Some("2027-01-01"),
+        "colliding primary trip_id must not shadow future DELFI trip: {j_trip}"
+    );
 
     // 4. DST spring-forward date 2027-03-28 (CEST +02:00): 10:00 local = 08:00 UTC.
     // Querying with explicit UTC epochs [07:45 UTC, 08:15 UTC] must match the 10:00 CEST train
@@ -4373,6 +4409,13 @@ async fn horizon_store_serves_cross_namespace_future_dates_dst_and_trip_detail()
         .await;
     assert_eq!(r_off.status, 200, "{}", r_off.body);
     assert!(r_off.json()["itineraries"].as_array().unwrap().is_empty());
+
+    // 6. invalidate_cache() drops materialized days and bumps generation (busts ETag).
+    assert!(store_ref.cached_day_count() >= 1);
+    let gen_before = store_ref.generation();
+    let gen_after = store_ref.invalidate_cache();
+    assert_eq!(store_ref.cached_day_count(), 0);
+    assert_eq!(gen_after, gen_before + 1);
 
     h.stop().await;
 }

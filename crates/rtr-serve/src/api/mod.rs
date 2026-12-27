@@ -809,19 +809,49 @@ pub async fn trip(
     };
     let mut snapshot = snapshot_or_err(&state)?;
     let now = state.now();
-    let found = if let Some(hit) = find_trip(
-        &snapshot.timetable,
-        &snapshot.trip_juids,
-        &snapshot.trips_by_juid,
-        trip_id_raw,
-        juid_raw,
-        parsed_date,
-    ) {
+    let horizon_opt = state.world.horizon();
+    let date_in_horizon_only = parsed_date.is_some_and(|d| {
+        let p_dates = snapshot.timetable.primary_service_dates();
+        !p_dates.is_empty()
+            && !p_dates.contains(&d)
+            && horizon_opt.as_ref().is_some_and(|h| h.covers_date(d))
+    });
+    let primary_hit = if date_in_horizon_only {
+        // Avoid primary's nearest-date fallback shadowing a future DELFI trip on
+        // colliding numeric trip_ids; only accept an exact primary service_date hit.
+        let d = parsed_date;
+        trip_id_raw
+            .and_then(|raw| TripId::new(raw).ok())
+            .and_then(|tid| d.and_then(|dv| snapshot.timetable.trip_idx(&tid, dv)))
+            .map(|tidx| {
+                let juid = snapshot
+                    .trip_juids
+                    .get(tidx.idx())
+                    .cloned()
+                    .flatten()
+                    .or_else(|| compute_trip_juid(&snapshot.timetable, tidx));
+                (tidx, juid)
+            })
+    } else {
+        find_trip(
+            &snapshot.timetable,
+            &snapshot.trip_juids,
+            &snapshot.trips_by_juid,
+            trip_id_raw,
+            juid_raw,
+            parsed_date,
+        )
+    };
+    let found = if let Some(hit) = primary_hit {
         Some(hit)
-    } else if let Some(horizon) = state.world.horizon() {
-        if let Some((h_snap, tidx, juid)) =
-            horizon.find_trip_in_cached(trip_id_raw, juid_raw, parsed_date, now)
-        {
+    } else if let Some(horizon) = horizon_opt {
+        if let Some((h_snap, tidx, juid)) = horizon.find_trip_in_cached(
+            trip_id_raw,
+            juid_raw,
+            parsed_date,
+            now,
+            Some(&snapshot.forecast),
+        ) {
             snapshot = h_snap;
             Some((tidx, juid))
         } else if let Some(d) = parsed_date.filter(|&d| horizon.covers_date(d)) {
@@ -6050,7 +6080,17 @@ async fn execute_route(
     let route_etag = if allow_etag && req.sim.is_empty() {
         let qh = route_query_hash(&req, &requested_hub_walks, &date);
         let etag = if let Some((ref h, _)) = horizon_candidate {
-            format!("W/\"{}-h{}-{qh}\"", state.world.boot_id(), h.generation(),)
+            use rtr_routing::ForecastSource;
+            let fc_avail = u8::from(
+                snapshot.forecast.meta().availability
+                    == rtr_routing::ForecastAvailability::Available,
+            );
+            format!(
+                "W/\"{}-h{}-f{}-{fc_avail}-{qh}\"",
+                state.world.boot_id(),
+                h.generation(),
+                snapshot.generations.forecast,
+            )
         } else {
             format!(
                 "W/\"{}-{}-{}-{}-{}-{}-{qh}\"",

@@ -4,16 +4,22 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from email.message import Message
+import hashlib
 import http.client
 import io
+import json
 import os
 import shutil
 import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import unittest
 from unittest import mock
 import urllib.error
 import urllib.request
+import zipfile
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -258,6 +264,184 @@ class UpdateGtfsSecurityTests(unittest.TestCase):
             update_gtfs._check_disk_space(Path("."), 400)
             with self.assertRaises(RuntimeError):
                 update_gtfs._check_disk_space(Path("."), 1500)
+
+
+class UpdateGtfsHybridEndToEndTests(unittest.TestCase):
+    @staticmethod
+    def _make_gtfs_zip(min_d: str, max_d: str, trips: int, tag: str) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\ns1,A,50,8\ns2,B,51,9\n")
+            zf.writestr("routes.txt", f"route_id,route_short_name,route_type\nr1,ICE {tag},2\n")
+            zf.writestr(
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                f"d1,1,1,1,1,1,1,1,{min_d},{max_d}\n",
+            )
+            trows = ["route_id,service_id,trip_id"] + [f"r1,d1,{tag}_{i}" for i in range(trips)]
+            zf.writestr("trips.txt", "\n".join(trows) + "\n")
+            zf.writestr(
+                "stop_times.txt",
+                f"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                f"{tag}_0,10:00:00,10:00:00,s1,1\n{tag}_0,11:00:00,11:00:00,s2,2\n",
+            )
+        return buf.getvalue()
+
+    def _run_with_server(self, responses: dict[str, tuple[int, bytes, str]], reload_status: int, argv_extra: list[str], raw_dir: Path, delfi_dir: Path) -> tuple[int, list[str]]:
+        reloads: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                entry = responses.get(self.path)
+                if entry is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                code, body, etag = entry
+                self.send_response(code)
+                if etag:
+                    self.send_header("ETag", etag)
+                self.end_headers()
+                if code == 200:
+                    self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                reloads.append(self.path)
+                self.send_response(reload_status)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}' if 200 <= reload_status < 300 else b'{"err":"boom"}')
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            fake_feeds = {
+                "fv_free.zip": (f"http://127.0.0.1:{port}/fv.zip", 100),
+                "rv_free.zip": (f"http://127.0.0.1:{port}/rv.zip", 1000),
+            }
+            argv = [
+                "update_gtfs.py",
+                "--raw-dir",
+                str(raw_dir),
+                "--delfi-url",
+                f"http://127.0.0.1:{port}/delfi.zip",
+                "--delfi-dir",
+                str(delfi_dir),
+                "--reload-url",
+                f"http://127.0.0.1:{port}/admin/reload",
+                "--min-free-mb",
+                "0",
+                *argv_extra,
+            ]
+            with (
+                mock.patch.object(update_gtfs, "DEFAULT_FEEDS", fake_feeds),
+                mock.patch.object(sys, "argv", argv),
+            ):
+                rc = update_gtfs.main()
+            return rc, reloads
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_hybrid_no_updates_skips_reload_and_returns_zero(self) -> None:
+        today = update_gtfs.berlin_today().isoformat()
+        with tempfile.TemporaryDirectory() as td:
+            raw, delfi = Path(td) / "raw", Path(td) / "delfi"
+            raw.mkdir()
+            delfi.mkdir()
+            (raw / "fv_free.zip").write_bytes(self._make_gtfs_zip("20261220", "20270118", 120, "fv"))
+            (raw / "rv_free.zip").write_bytes(self._make_gtfs_zip("20261220", "20270118", 1020, "rv"))
+            (delfi / "delfi_static.zip").write_bytes(self._make_gtfs_zip("20261205", "20270331", 1020, "d1"))
+            (raw / ".gtfs_update_meta.json").write_text(
+                json.dumps({"_reload_state": {"last_reload_date_berlin": today}}), encoding="utf-8"
+            )
+            rc, reloads = self._run_with_server(
+                {"/fv.zip": (304, b"", ""), "/rv.zip": (304, b"", ""), "/delfi.zip": (304, b"", "")},
+                200,
+                [],
+                raw,
+                delfi,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(reloads, [])
+
+    def test_hybrid_delfi_only_update_swaps_reloads_and_persists_meta(self) -> None:
+        today = update_gtfs.berlin_today().isoformat()
+        z_delfi = self._make_gtfs_zip("20261205", "20270331", 1020, "d2")
+        with tempfile.TemporaryDirectory() as td:
+            raw, delfi = Path(td) / "raw", Path(td) / "delfi"
+            raw.mkdir()
+            delfi.mkdir()
+            (raw / "fv_free.zip").write_bytes(self._make_gtfs_zip("20261220", "20270118", 120, "fv"))
+            (raw / "rv_free.zip").write_bytes(self._make_gtfs_zip("20261220", "20270118", 1020, "rv"))
+            (raw / ".gtfs_update_meta.json").write_text(
+                json.dumps({"_reload_state": {"last_reload_date_berlin": today}}), encoding="utf-8"
+            )
+            rc, reloads = self._run_with_server(
+                {
+                    "/fv.zip": (304, b"", ""),
+                    "/rv.zip": (304, b"", ""),
+                    "/delfi.zip": (200, z_delfi, '"etag-d2"'),
+                },
+                200,
+                [],
+                raw,
+                delfi,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(reloads, ["/admin/reload"])
+            self.assertEqual((delfi / "delfi_static.zip").read_bytes(), z_delfi)
+            meta = json.loads((delfi / ".gtfs_update_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["delfi_static.zip"]["sha256"], hashlib.sha256(z_delfi).hexdigest())
+            self.assertEqual(meta["delfi_static.zip"]["max_date"], "2027-03-31")
+
+    def test_hybrid_reload_failure_rolls_back_both_and_skips_meta(self) -> None:
+        z_fv_old = self._make_gtfs_zip("20261220", "20270118", 120, "fvold")
+        z_fv_new = self._make_gtfs_zip("20261220", "20270125", 120, "fvnew")
+        z_delfi_old = self._make_gtfs_zip("20261205", "20270331", 1020, "dold")
+        z_delfi_new = self._make_gtfs_zip("20261205", "20270415", 1020, "dnew")
+        with tempfile.TemporaryDirectory() as td:
+            raw, delfi = Path(td) / "raw", Path(td) / "delfi"
+            raw.mkdir()
+            delfi.mkdir()
+            (raw / "fv_free.zip").write_bytes(z_fv_old)
+            (raw / "rv_free.zip").write_bytes(self._make_gtfs_zip("20261220", "20270118", 1020, "rv"))
+            (delfi / "delfi_static.zip").write_bytes(z_delfi_old)
+            rc, reloads = self._run_with_server(
+                {
+                    "/fv.zip": (200, z_fv_new, '"fv-new"'),
+                    "/rv.zip": (304, b"", ""),
+                    "/delfi.zip": (200, z_delfi_new, '"d-new"'),
+                },
+                500,
+                [],
+                raw,
+                delfi,
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(reloads, ["/admin/reload"])
+            self.assertEqual((raw / "fv_free.zip").read_bytes(), z_fv_old)
+            self.assertEqual((delfi / "delfi_static.zip").read_bytes(), z_delfi_old)
+            self.assertFalse((delfi / ".gtfs_update_meta.json").exists())
+
+    def test_hybrid_invalid_single_name_rejected_before_download(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            raw, delfi = Path(td) / "raw", Path(td) / "delfi"
+            raw.mkdir()
+            delfi.mkdir()
+            rc, reloads = self._run_with_server(
+                {"/fv.zip": (500, b"", ""), "/rv.zip": (500, b"", ""), "/delfi.zip": (500, b"", "")},
+                200,
+                ["--single-name", "../evil.zip"],
+                raw,
+                delfi,
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(reloads, [])
 
 
 if __name__ == "__main__":

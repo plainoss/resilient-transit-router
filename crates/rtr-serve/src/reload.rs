@@ -293,11 +293,16 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
     };
     let (loaded_dates, min_date, max_date, days_remaining) =
         summarize_service_dates(effective_dates, today);
+    let horizon_config_changed =
+        pending_transfer_times.is_some() || pending_platform_layouts.is_some();
     if let Some(cfg) = pending_transfer_times {
         state.world.set_transfer_times(cfg);
     }
     if let Some((cfg, extras)) = pending_platform_layouts {
         state.world.set_platform_layouts_with_extras(cfg, extras);
+    }
+    if horizon_config_changed && let Some(h) = state.world.horizon() {
+        h.invalidate_cache();
     }
     let transfer_times_hubs = state.world.transfer_times_hubs();
     let tt = Arc::new(tt);
@@ -340,19 +345,19 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
     })
 }
 
-fn path_stamp(path: &Path) -> Option<(std::path::PathBuf, u64, u64)> {
+fn path_stamp(path: &Path) -> Option<(std::path::PathBuf, u64, u64, u32)> {
     let meta = std::fs::metadata(path).ok()?;
-    let mtime_secs = meta
+    let (mtime_secs, mtime_nanos) = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
     let len = if meta.is_file() {
         meta.len()
     } else {
         // For directories, sum sizes & max mtime of immediate zip/file entries.
         let mut total = 0u64;
-        let mut max_mt = mtime_secs;
+        let mut max_mt = (mtime_secs, mtime_nanos);
         if let Ok(rd) = std::fs::read_dir(path) {
             for entry in rd.filter_map(Result::ok) {
                 if let Ok(m) = entry.metadata()
@@ -362,14 +367,17 @@ fn path_stamp(path: &Path) -> Option<(std::path::PathBuf, u64, u64)> {
                     if let Ok(mt) = m.modified()
                         && let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH)
                     {
-                        max_mt = max_mt.max(d.as_secs());
+                        let cand = (d.as_secs(), d.subsec_nanos());
+                        if cand > max_mt {
+                            max_mt = cand;
+                        }
                     }
                 }
             }
         }
-        return Some((path.to_path_buf(), total, max_mt));
+        return Some((path.to_path_buf(), total, max_mt.0, max_mt.1));
     };
-    Some((path.to_path_buf(), len, mtime_secs))
+    Some((path.to_path_buf(), len, mtime_secs, mtime_nanos))
 }
 
 /// Loads the compact [`TemplateHorizon`] in a background `spawn_blocking` task
@@ -402,9 +410,11 @@ pub fn spawn_horizon_load(state: Arc<AppState>) {
         return;
     }
     if !state.world.try_begin_horizon_load() {
-        tracing::debug!(path = %path.display(), "template horizon load already in flight");
+        state.world.request_horizon_reload_pending();
+        tracing::debug!(path = %path.display(), "template horizon load already in flight; marked pending");
         return;
     }
+    let _ = state.world.take_horizon_reload_pending();
     let max_cached_days = state.config.horizon_cache_days;
     let db_rail_only = state.config.db_rail_only;
     // Always keep the compact template horizon rail-only unless explicitly disabled
@@ -413,13 +423,21 @@ pub fn spawn_horizon_load(state: Arc<AppState>) {
     let single_feed = state.config.single_gtfs_feed || !same_namespace;
 
     tokio::spawn(async move {
-        struct Guard(Arc<AppState>);
+        struct Guard {
+            state: Arc<AppState>,
+            active: bool,
+        }
         impl Drop for Guard {
             fn drop(&mut self) {
-                self.0.world.finish_horizon_load();
+                if self.active {
+                    self.state.world.finish_horizon_load();
+                }
             }
         }
-        let _guard = Guard(Arc::clone(&state));
+        let mut guard = Guard {
+            state: Arc::clone(&state),
+            active: true,
+        };
         let started = std::time::Instant::now();
         let label_log = source_label.clone();
         let path_log = path.clone();
@@ -478,6 +496,11 @@ pub fn spawn_horizon_load(state: Arc<AppState>) {
                     "template horizon loader task panicked"
                 );
             }
+        }
+        guard.active = false;
+        state.world.finish_horizon_load();
+        if state.world.take_horizon_reload_pending() {
+            spawn_horizon_load(state);
         }
     });
 }

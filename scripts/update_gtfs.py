@@ -461,6 +461,9 @@ def main() -> int:
     if args.min_interval_hours < 0:
         log.error("--min-interval-hours must be >= 0")
         return 1
+    if args.min_free_mb is not None and args.min_free_mb < 0:
+        log.error("--min-free-mb must be >= 0")
+        return 1
     try:
         cert_url = single_url or delfi_url or ""
         resolved_cert, resolved_key = _resolve_client_identity(cert_url, args.client_cert, args.client_key)
@@ -471,6 +474,8 @@ def main() -> int:
                 single_name: (single_url, DEFAULT_SINGLE_MIN_TRIPS)
             }
         else:
+            if delfi_url is not None:
+                _validate_single_name(args.single_name)
             feeds = DEFAULT_FEEDS
     except ValueError as exc:
         log.error("Invalid arguments: %s", exc)
@@ -701,7 +706,12 @@ def main() -> int:
             if prev_meta.get("sha256") == info["sha256"] and dest.exists() and not args.force:
                 log.info("[skip] %s content identical to active file (sha256 match)", fname)
                 part.unlink(missing_ok=True)
-                meta[fname] = {**prev_meta, **new_meta, "max_date": str(info["max_date"])}
+                meta[fname] = {
+                    **prev_meta,
+                    **new_meta,
+                    "min_date": str(info["min_date"]),
+                    "max_date": str(info["max_date"]),
+                }
                 continue
             if args.dry_run:
                 part.unlink(missing_ok=True)
@@ -736,8 +746,6 @@ def main() -> int:
                 log.info("[reloaded] %s HTTP %s: %s", args.reload_url, status, body)
             if not args.dry_run:
                 _save_meta(meta_path, meta)
-        if delfi_pending_meta is not None:
-            _save_meta(delfi_pending_meta[0], delfi_pending_meta[1])
             log.info("No GTFS feed updates to apply.")
             _emit_summary(reloaded=reloaded, reload_reason=reload_reason)
             return 0
@@ -784,7 +792,7 @@ def main() -> int:
         if archive_r2 and not args.dry_run:
             sys.path.insert(0, str(REPO_ROOT / "scripts"))
             try:
-                from sync_bronze_r2 import _load_dotenv_if_present, sync_static_dir_to_r2
+                from sync_bronze_r2 import sync_static_dir_to_r2
 
                 _load_dotenv_if_present(REPO_ROOT / ".env")
             except Exception as exc:
@@ -812,6 +820,9 @@ def main() -> int:
         for pattern in (f".*.part.{os.getpid()}", f".*.prev.tmp.{os.getpid()}"):
             for p in raw_dir.glob(pattern):
                 p.unlink(missing_ok=True)
+            if delfi_url is not None and args.delfi_dir.is_dir():
+                for p in args.delfi_dir.glob(pattern):
+                    p.unlink(missing_ok=True)
         return 1
 
 

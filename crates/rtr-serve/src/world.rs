@@ -966,7 +966,8 @@ pub struct World {
     static_corridors: ArcSwap<StaticCorridorPair>,
     horizon: ArcSwapOption<crate::horizon::HorizonStore>,
     horizon_loading: AtomicBool,
-    horizon_stamp: RwLock<Option<(std::path::PathBuf, u64, u64)>>,
+    horizon_reload_pending: AtomicBool,
+    horizon_stamp: RwLock<Option<(std::path::PathBuf, u64, u64, u32)>>,
     trip_juids: ArcSwap<Vec<Option<JourneyUidV2>>>,
     trips_by_juid: ArcSwap<HashMap<JourneyUidV2, Vec<TripIdx>>>,
     health: ArcSwap<HealthCounters>,
@@ -1030,6 +1031,7 @@ impl World {
             static_corridors: ArcSwap::from_pointee(StaticCorridorPair::default()),
             horizon: ArcSwapOption::from(None),
             horizon_loading: AtomicBool::new(false),
+            horizon_reload_pending: AtomicBool::new(false),
             horizon_stamp: RwLock::new(None),
             trip_juids: ArcSwap::from_pointee(Vec::new()),
             trips_by_juid: ArcSwap::from_pointee(HashMap::new()),
@@ -1098,14 +1100,22 @@ impl World {
         self.horizon_loading.store(false, Ordering::Release);
     }
 
-    pub fn horizon_stamp(&self) -> Option<(std::path::PathBuf, u64, u64)> {
+    pub fn request_horizon_reload_pending(&self) {
+        self.horizon_reload_pending.store(true, Ordering::Release);
+    }
+
+    pub fn take_horizon_reload_pending(&self) -> bool {
+        self.horizon_reload_pending.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn horizon_stamp(&self) -> Option<(std::path::PathBuf, u64, u64, u32)> {
         self.horizon_stamp
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
-    pub fn set_horizon_stamp(&self, stamp: Option<(std::path::PathBuf, u64, u64)>) {
+    pub fn set_horizon_stamp(&self, stamp: Option<(std::path::PathBuf, u64, u64, u32)>) {
         *self
             .horizon_stamp
             .write()
