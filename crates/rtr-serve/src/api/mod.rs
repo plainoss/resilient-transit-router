@@ -561,6 +561,8 @@ struct TripTrajectoryResponse {
 
 mod display_names;
 mod nearby;
+#[cfg(test)]
+mod proptests;
 mod truncation;
 
 pub use nearby::{departures, stations_nearby};

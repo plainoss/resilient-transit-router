@@ -87,6 +87,8 @@ def summarize_response(payload: dict[str, Any]) -> dict[str, Any]:
 def evaluate_pair_violations(
     row: dict[str, Any],
     max_arr_regress_min: float = 0.0,
+    min_candidate_recall: float = 0.75,
+    min_cancel_recall: float = 1.0,
 ) -> list[str]:
     violations: list[str] = []
     if row.get("baseline_err"):
@@ -102,8 +104,29 @@ def evaluate_pair_violations(
     shad_canc = {tuple(p) for p in shad.get("canceled_pairs", [])}
     missing_canc = sorted(base_canc - shad_canc)
     row["canceled_pairs_missing"] = [[d, a] for d, a in missing_canc]
-    if missing_canc:
-        violations.append(f"missing_canceled_pairs={missing_canc}")
+    if base_canc:
+        cancel_recall = len(base_canc & shad_canc) / len(base_canc)
+        row["cancel_recall"] = round(cancel_recall, 4)
+        if cancel_recall < min_cancel_recall - 1e-9 or missing_canc:
+            violations.append(
+                f"cancel_recall={cancel_recall:.2%}<{min_cancel_recall:.0%} "
+                f"missing_canceled_pairs={missing_canc}"
+            )
+    else:
+        row["cancel_recall"] = None
+
+    base_count = int(base.get("count") or 0)
+    shad_count = int(shad.get("count") or 0)
+    if base_count > 0:
+        cand_recall = shad_count / base_count
+        row["candidate_recall"] = round(cand_recall, 4)
+        if base_count >= 4 and cand_recall < min_candidate_recall - 1e-9:
+            violations.append(
+                f"candidate_recall_regressed={cand_recall:.2%}<{min_candidate_recall:.0%} "
+                f"(base={base_count}, shadow={shad_count})"
+            )
+    else:
+        row["candidate_recall"] = None
 
     ba = base.get("viable_earliest_arr_min")
     sa = shad.get("viable_earliest_arr_min")
@@ -136,6 +159,18 @@ def main() -> int:
         default=0.0,
         help="Maximum allowed regression in earliest viable arrival minutes (default: 0)",
     )
+    parser.add_argument(
+        "--min-candidate-recall",
+        type=float,
+        default=0.75,
+        help="Minimum allowed shadow/baseline candidate count ratio when baseline >= 4 (default: 0.75)",
+    )
+    parser.add_argument(
+        "--min-cancel-recall",
+        type=float,
+        default=1.0,
+        help="Minimum allowed shadow recall of baseline canceled pairs (default: 1.0)",
+    )
     args = parser.parse_args()
 
     results: list[dict[str, Any]] = []
@@ -161,7 +196,12 @@ def main() -> int:
             row["count_delta"] = row["shadow"]["count"] - row["baseline"]["count"]
             ba, sa = row["baseline"]["earliest_arr_min"], row["shadow"]["earliest_arr_min"]
             row["earliest_arr_delta_min"] = (sa - ba) if (ba is not None and sa is not None) else None
-        violations = evaluate_pair_violations(row, args.max_arr_regress_min)
+        violations = evaluate_pair_violations(
+            row,
+            max_arr_regress_min=args.max_arr_regress_min,
+            min_candidate_recall=args.min_candidate_recall,
+            min_cancel_recall=args.min_cancel_recall,
+        )
         row["violations"] = violations
         total_violations += len(violations)
         results.append(row)
