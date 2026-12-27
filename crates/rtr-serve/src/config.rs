@@ -437,6 +437,14 @@ pub struct ServeConfig {
     pub rt_siri_url: Option<String>,
     /// Explicit host-scoped HTTP allowlist entry for SIRI (never a global TLS bypass).
     pub rt_siri_allow_http_host: Option<String>,
+    /// Optional path to a full-span static GTFS zip or directory (e.g.
+    /// `data/raw_delfi/delfi_static.zip`) backing lazy future-date routing.
+    pub future_gtfs_path: Option<PathBuf>,
+    /// Maximum number of materialized horizon days kept in LRU memory.
+    pub horizon_cache_days: usize,
+    /// Automatically build a compact `TemplateHorizon` from `--gtfs-dir` when
+    /// `future_gtfs_path` is unset.
+    pub enable_template_horizon: bool,
     /// Polling cadence for SIRI-ET in seconds.
     pub rt_siri_poll_secs: u64,
 }
@@ -480,6 +488,9 @@ impl Default for ServeConfig {
             rt_openboards_feed_id: DEFAULT_RT_OPENBOARDS_FEED_ID.to_string(),
             rt_siri_url: None,
             rt_siri_allow_http_host: None,
+            future_gtfs_path: None,
+            horizon_cache_days: crate::horizon::DEFAULT_HORIZON_CACHE_DAYS,
+            enable_template_horizon: false,
             rt_siri_poll_secs: DEFAULT_RT_SIRI_POLL_SECS,
         }
     }

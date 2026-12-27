@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from email.message import Message
 import http.client
 import io
+import os
+import shutil
 import sys
 from pathlib import Path
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -196,6 +200,64 @@ class UpdateGtfsSecurityTests(unittest.TestCase):
             "https://[::1/foo",
         ):
             self.assertEqual(update_gtfs._redact_url(bad), "<invalid-url>", f"bad={bad!r}")
+
+    def test_mobilithek_url_and_client_identity_fallback(self) -> None:
+        self.assertTrue(update_gtfs._is_mobilithek_url("https://mobilithek.info/api/v1/feed.zip"))
+        self.assertTrue(update_gtfs._is_mobilithek_url("https://data.mobilithek.info/delfi.zip"))
+        self.assertFalse(update_gtfs._is_mobilithek_url("https://download.gtfs.de/latest.zip"))
+        self.assertFalse(update_gtfs._is_mobilithek_url("https://evil-mobilithek.info/feed.zip"))
+
+        with mock.patch.dict(
+            os.environ,
+            {"MOBILITHEK_CERT_PATH": "/tmp/m.crt", "MOBILITHEK_KEY_PATH": "/tmp/m.key"},
+            clear=False,
+        ):
+            c, k = update_gtfs._resolve_client_identity(
+                "https://mobilithek.info/api/delfi.zip", None, None
+            )
+            self.assertEqual(c, Path("/tmp/m.crt"))
+            self.assertEqual(k, Path("/tmp/m.key"))
+            c2, k2 = update_gtfs._resolve_client_identity(
+                "https://download.gtfs.de/latest.zip", None, None
+            )
+            self.assertIsNone(c2)
+            self.assertIsNone(k2)
+            c3, k3 = update_gtfs._resolve_client_identity(
+                "https://mobilithek.info/api/delfi.zip", Path("/tmp/e.crt"), Path("/tmp/e.key")
+            )
+            self.assertEqual(c3, Path("/tmp/e.crt"))
+            self.assertEqual(k3, Path("/tmp/e.key"))
+
+    def test_within_quota_interval(self) -> None:
+        now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+        skip, elapsed = update_gtfs._within_quota_interval(
+            {"fetched_at_utc": "2026-12-26T12:00:00+00:00"}, 48.0, now_utc=now
+        )
+        self.assertTrue(skip)
+        self.assertAlmostEqual(elapsed, 24.0, places=2)
+
+        skip2, elapsed2 = update_gtfs._within_quota_interval(
+            {"fetched_at_utc": "2026-12-25T11:00:00+00:00"}, 48.0, now_utc=now
+        )
+        self.assertFalse(skip2)
+        self.assertAlmostEqual(elapsed2, 49.0, places=2)
+
+        skip3, _ = update_gtfs._within_quota_interval(
+            {"fetched_at_utc": "2026-12-27T11:59:00Z"}, 0.0, now_utc=now
+        )
+        self.assertFalse(skip3)
+
+        skip4, _ = update_gtfs._within_quota_interval(
+            {"fetched_at_utc": "not-a-timestamp"}, 48.0, now_utc=now
+        )
+        self.assertFalse(skip4)
+
+    def test_check_disk_space(self) -> None:
+        fake_usage = shutil._ntuple_diskusage(total=10**10, used=9 * 10**9, free=500 * 1024 * 1024)
+        with mock.patch("shutil.disk_usage", return_value=fake_usage):
+            update_gtfs._check_disk_space(Path("."), 400)
+            with self.assertRaises(RuntimeError):
+                update_gtfs._check_disk_space(Path("."), 1500)
 
 
 if __name__ == "__main__":

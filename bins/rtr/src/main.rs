@@ -141,6 +141,19 @@ struct Args {
     #[arg(long, env = "RTR_SERVICE_DAYS_AHEAD", default_value_t = 2)]
     service_days_ahead: u32,
 
+    /// Optional full-span static GTFS zip or directory (e.g. `data/raw_delfi/delfi_static.zip`)
+    /// powering lazy on-demand future-date routing across the entire calendar span.
+    #[arg(long, env = "RTR_FUTURE_GTFS_PATH")]
+    future_gtfs_path: Option<PathBuf>,
+
+    /// Max materialized future-horizon days retained in LRU memory.
+    #[arg(long, env = "RTR_HORIZON_CACHE_DAYS", default_value_t = rtr_serve::DEFAULT_HORIZON_CACHE_DAYS)]
+    horizon_cache_days: usize,
+
+    /// Disable automatic compact `TemplateHorizon` loading from `--gtfs-dir`.
+    #[arg(long, env = "RTR_NO_TEMPLATE_HORIZON", default_value_t = false)]
+    no_template_horizon: bool,
+
     /// Optional path to curated `transfer_times.json` (defaults to `<data-dir>/transfer_times.json`).
     #[arg(long, env = "RTR_TRANSFER_TIMES")]
     transfer_times: Option<PathBuf>,
@@ -665,6 +678,9 @@ async fn run(args: Args) -> Result<(), String> {
         rt_siri_url: rt_siri_url.clone(),
         rt_siri_allow_http_host,
         rt_siri_poll_secs,
+        future_gtfs_path: args.future_gtfs_path.clone(),
+        horizon_cache_days: args.horizon_cache_days,
+        enable_template_horizon: !args.no_template_horizon,
         ..ServeConfig::default()
     };
     #[cfg(feature = "control")]

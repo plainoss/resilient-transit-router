@@ -4113,3 +4113,266 @@ async fn hub_matching_resolves_unprefixed_stuttgart_and_plus_berlin_with_transfe
     assert_eq!(tn_ovr["default_walk_min"], 12);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn horizon_store_serves_cross_namespace_future_dates_dst_and_trip_detail() {
+    use chrono::NaiveDate;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, FeedId, LevelTag, OpenLicense, OperatorUid, RouteId, SchedEpoch,
+        StopId, TripId, TzId,
+    };
+    use rtr_serve::rtr_ingest::{FeedInput, HorizonOptions, TemplateHorizon};
+    use rtr_serve::rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+
+    // Build a primary timetable using gtfs.de-style IDs loaded ONLY for 2026-12-22.
+    let mut pb = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let pf_id = FeedId::new("gtfs_de").unwrap();
+    let pf = pb
+        .add_feed(
+            pf_id.clone(),
+            OpenLicense::CcBy4,
+            None,
+            "primary-sha".to_string(),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let s1 = pb
+        .add_stop(RawStop {
+            feed: pf,
+            id: StopId::new("3mnt").unwrap(),
+            name: "Stuttgart Hbf".to_string(),
+            lat: 48.7840,
+            lon: 9.1816,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap();
+    let s2 = pb
+        .add_stop(RawStop {
+            feed: pf,
+            id: StopId::new("4xyz").unwrap(),
+            name: "Köln Messe/Deutz".to_string(),
+            lat: 50.9409,
+            lon: 6.9750,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: None,
+        })
+        .unwrap();
+    let pl = pb
+        .add_line(RawLine {
+            feed: pf,
+            id: RouteId::new("r_p").unwrap(),
+            agency: None,
+            agency_name: None,
+            operator_uid: Some(
+                OperatorUid::from_parts(&pf_id, &AgencyId::new("80").unwrap()).unwrap(),
+            ),
+            short_name: "ICE 100".to_string(),
+            long_name: String::new(),
+            route_type: 2,
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+        })
+        .unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    pb.add_trip(RawTrip {
+        feed: pf,
+        line_key: pl,
+        id: TripId::new("p_trip_1").unwrap(),
+        service_date: today,
+        short_name: "ICE 100".to_string(),
+        headsign: "Köln".to_string(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (
+                s1,
+                StopTime {
+                    arr: SchedEpoch::from_utc(at(10, 0)),
+                    dep: SchedEpoch::from_utc(at(10, 0)),
+                    seq: 1,
+                    pickup: true,
+                    drop_off: false,
+                },
+            ),
+            (
+                s2,
+                StopTime {
+                    arr: SchedEpoch::from_utc(at(12, 30)),
+                    dep: SchedEpoch::from_utc(at(12, 30)),
+                    seq: 2,
+                    pickup: false,
+                    drop_off: true,
+                },
+            ),
+        ],
+    });
+    pb.set_primary_service_dates(vec![today]);
+    let primary_tt = pb.build().unwrap();
+
+    // Build a DELFI-style horizon directory spanning 2026-12-05..2027-03-31 with 0% stop_id overlap.
+    let tmp_dir = std::env::temp_dir().join(format!("rtr_horizon_api_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (
+            "agency.txt",
+            "agency_id,agency_name,agency_url,agency_timezone\n\
+             80,DB Fernverkehr AG,https://bahn.de,Europe/Berlin\n",
+        ),
+        (
+            "stops.txt",
+            "stop_id,stop_name,stop_lat,stop_lon,location_type\n\
+             de:08111:1:1:1,Stuttgart Hbf,48.7841,9.1817,0\n\
+             de:05315:2:1:1,Köln Messe/Deutz Bf,50.9410,6.9751,0\n",
+        ),
+        (
+            "routes.txt",
+            "route_id,agency_id,route_short_name,route_long_name,route_type\n\
+             r_delfi,80,ICE 610,,101\n",
+        ),
+        (
+            "calendar.txt",
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+             all,1,1,1,1,1,1,1,20261205,20270331\n",
+        ),
+        (
+            "calendar_dates.txt",
+            "service_id,date,exception_type\n\
+             all,20270102,2\n",
+        ),
+        (
+            "trips.txt",
+            "route_id,service_id,trip_id,trip_short_name,trip_headsign\n\
+             r_delfi,all,3528678097,610,Köln\n",
+        ),
+        (
+            "stop_times.txt",
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+             3528678097,10:00:00,10:00:00,de:08111:1:1:1,1\n\
+             3528678097,12:15:00,12:15:00,de:05315:2:1:1,2\n",
+        ),
+    ];
+    for (name, body) in files {
+        std::fs::write(tmp_dir.join(name), body.as_bytes()).unwrap();
+    }
+    let feed = FeedInput::from_dir(
+        FeedId::new("delfi_static").unwrap(),
+        OpenLicense::CcBy4,
+        &tmp_dir,
+    );
+    let (template, _) =
+        TemplateHorizon::from_gtfs_feeds(&[feed], &HorizonOptions::default()).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let store = Arc::new(rtr_serve::HorizonStore::new(
+        Arc::new(template),
+        "delfi_static.zip".to_string(),
+        false,
+        1,
+        4,
+    ));
+
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        ..HarnessOpts::default()
+    })
+    .await;
+    h.state.world.install_timetable(Arc::new(primary_tt));
+    h.state.world.set_horizon(store);
+    install_forecast(
+        &h.state,
+        InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(h.state.now()),
+            bundle_sha256: Some("horizon-fc-test".to_string()),
+            copula_nu: StudentNu::new(4.5).unwrap(),
+        }),
+    );
+
+    // 1. /api/health advertises the full DELFI horizon end date.
+    let hj = h.get("/api/health").await.json();
+    assert_eq!(hj["service_date_max"].as_str(), Some("2027-03-31"));
+    assert_eq!(hj["horizon_source"].as_str(), Some("delfi_static.zip"));
+    assert_eq!(hj["horizon_template_trips"].as_u64(), Some(1));
+    assert_eq!(hj["horizon_date_min"].as_str(), Some("2026-12-05"));
+    assert_eq!(hj["horizon_date_max"].as_str(), Some("2027-03-31"));
+
+    // 2. Query Fri 1 Jan 2027 using gtfs.de cluster IDs -> crosswalked seamlessly to DELFI!
+    let r_jan1 = h
+        .get("/api/route?from=e1:3mnt&to=e1:4xyz&date=2027-01-01&min_dep=09:00&max_dep=12:00")
+        .await;
+    assert_eq!(r_jan1.status, 200, "{}", r_jan1.body);
+    let j_jan1 = r_jan1.json();
+    let its_jan1 = j_jan1["itineraries"].as_array().unwrap();
+    assert_eq!(
+        its_jan1.len(),
+        1,
+        "expected DELFI trip on 2027-01-01: {j_jan1}"
+    );
+    let leg0 = &its_jan1[0]["legs"][0];
+    assert_eq!(leg0["trip_id"].as_str(), Some("3528678097"));
+    assert_eq!(leg0["dep_min"].as_i64(), Some(600));
+    assert_eq!(leg0["arr_min"].as_i64(), Some(735));
+    assert_eq!(j_jan1["date"].as_str(), Some("2027-01-01"));
+    assert_eq!(
+        its_jan1[0]["forecast_status"].as_str(),
+        Some("beyond_horizon"),
+        "healthy live model + future horizon day must report beyond_horizon: {}",
+        its_jan1[0]
+    );
+    assert!(
+        its_jan1[0]["forecast_opens_in_min"].as_f64().unwrap_or(0.0) > 2880.0,
+        "expected forecast_opens_in_min > 48h for 2027-01-01: {}",
+        its_jan1[0]
+    );
+
+    // 3. /api/trip resolves the future DELFI trip on 2027-01-01.
+    let r_trip = h.get("/api/trip?trip_id=3528678097&date=2027-01-01").await;
+    assert_eq!(r_trip.status, 200, "{}", r_trip.body);
+    assert_eq!(r_trip.json()["stops"].as_array().unwrap().len(), 2);
+
+    // 4. DST spring-forward date 2027-03-28 (CEST +02:00): 10:00 local = 08:00 UTC.
+    // Querying with explicit UTC epochs [07:45 UTC, 08:15 UTC] must match the 10:00 CEST train
+    // (NOT 09:00 UTC as CET would!).
+    let dst_dep_utc = NaiveDate::from_ymd_opt(2027, 3, 28)
+        .unwrap()
+        .and_hms_opt(8, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let r_dst = h
+        .get(&format!(
+            "/api/route?from=e1:3mnt&to=e1:4xyz&date=2027-03-28&min_dep={}&max_dep={}",
+            dst_dep_utc - 900,
+            dst_dep_utc + 900
+        ))
+        .await;
+    assert_eq!(r_dst.status, 200, "{}", r_dst.body);
+    let j_dst = r_dst.json();
+    let its_dst = j_dst["itineraries"].as_array().unwrap();
+    assert_eq!(
+        its_dst.len(),
+        1,
+        "expected 10:00 CEST trip at 08:00 UTC: {j_dst}"
+    );
+    assert_eq!(its_dst[0]["legs"][0]["dep_min"].as_i64(), Some(600));
+
+    // 5. Excluded date (2027-01-02 via exception_type=2) returns 0 itineraries cleanly.
+    let r_off = h
+        .get("/api/route?from=e1:3mnt&to=e1:4xyz&date=2027-01-02&min_dep=09:00&max_dep=12:00")
+        .await;
+    assert_eq!(r_off.status, 200, "{}", r_off.body);
+    assert!(r_off.json()["itineraries"].as_array().unwrap().is_empty());
+
+    h.stop().await;
+}

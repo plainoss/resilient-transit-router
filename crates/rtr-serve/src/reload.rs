@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Days, NaiveDate};
 use chrono_tz::Europe::Berlin;
 use rtr_core::EpochSec;
-use rtr_ingest::{IngestOptions, ingest_gtfs_pair_from_dir};
+use rtr_ingest::{HorizonOptions, IngestOptions, TemplateHorizon, ingest_gtfs_pair_from_dir};
 use rtr_routing::{PlatformLayoutIndex, PlatformLayoutsConfig};
 use serde::Serialize;
 
@@ -331,10 +331,155 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
     });
     state.refresh.trigger();
     state.notify_world_updated();
+    if state.config.future_gtfs_path.is_some() || state.config.enable_template_horizon {
+        spawn_horizon_load(Arc::clone(state));
+    }
     Ok(ReloadReport {
         timetable_generation: generation,
         ..out
     })
+}
+
+fn path_stamp(path: &Path) -> Option<(std::path::PathBuf, u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let len = if meta.is_file() {
+        meta.len()
+    } else {
+        // For directories, sum sizes & max mtime of immediate zip/file entries.
+        let mut total = 0u64;
+        let mut max_mt = mtime_secs;
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.filter_map(Result::ok) {
+                if let Ok(m) = entry.metadata()
+                    && m.is_file()
+                {
+                    total = total.saturating_add(m.len());
+                    if let Ok(mt) = m.modified()
+                        && let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH)
+                    {
+                        max_mt = max_mt.max(d.as_secs());
+                    }
+                }
+            }
+        }
+        return Some((path.to_path_buf(), total, max_mt));
+    };
+    Some((path.to_path_buf(), len, mtime_secs))
+}
+
+/// Loads the compact [`TemplateHorizon`] in a background `spawn_blocking` task
+/// and installs it atomically into `state.world` without blocking `/readyz`.
+pub fn spawn_horizon_load(state: Arc<AppState>) {
+    let future_path = state.config.future_gtfs_path.clone();
+    let (path, same_namespace, source_label) = match future_path {
+        Some(p) => {
+            let label = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("future_gtfs")
+                .to_string();
+            let same_ns = state
+                .reload_source
+                .as_ref()
+                .is_some_and(|s| s.gtfs_dir == p);
+            (p, same_ns, label)
+        }
+        None => {
+            let Some(ref src) = state.reload_source else {
+                return;
+            };
+            (src.gtfs_dir.clone(), true, "primary".to_string())
+        }
+    };
+    let stamp = path_stamp(&path);
+    if stamp.is_some() && state.world.horizon().is_some() && state.world.horizon_stamp() == stamp {
+        tracing::debug!(path = %path.display(), "template horizon unchanged; skipping reload");
+        return;
+    }
+    if !state.world.try_begin_horizon_load() {
+        tracing::debug!(path = %path.display(), "template horizon load already in flight");
+        return;
+    }
+    let max_cached_days = state.config.horizon_cache_days;
+    let db_rail_only = state.config.db_rail_only;
+    // Always keep the compact template horizon rail-only unless explicitly disabled
+    // on non-unified feeds; rail is ~5% of DELFI and keeps RSS well under 6 GB.
+    let rail_only = state.config.rail_only || !same_namespace;
+    let single_feed = state.config.single_gtfs_feed || !same_namespace;
+
+    tokio::spawn(async move {
+        struct Guard(Arc<AppState>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.world.finish_horizon_load();
+            }
+        }
+        let _guard = Guard(Arc::clone(&state));
+        let started = std::time::Instant::now();
+        let label_log = source_label.clone();
+        let path_log = path.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let hopts = HorizonOptions {
+                allow_single_feed_override: single_feed,
+                db_rail_only,
+                rail_only,
+                ..HorizonOptions::default()
+            };
+            TemplateHorizon::from_path(&path, &hopts)
+        })
+        .await;
+        match res {
+            Ok(Ok((horizon, _rep))) => {
+                let bounds = horizon.date_bounds();
+                let trip_templates = horizon.template_trip_count();
+                let stop_times = horizon.template_stop_time_count();
+                let stops = horizon.stop_count();
+                let h_gen = state.world.next_horizon_generation();
+                let store = Arc::new(crate::horizon::HorizonStore::new(
+                    Arc::new(horizon),
+                    source_label,
+                    same_namespace,
+                    h_gen,
+                    max_cached_days,
+                ));
+                state.world.set_horizon_stamp(stamp);
+                state.world.set_horizon(store);
+                state.notify_world_updated();
+                tracing::info!(
+                    source = %label_log,
+                    path = %path_log.display(),
+                    same_namespace,
+                    template_trips = trip_templates,
+                    template_stop_times = stop_times,
+                    stops,
+                    date_min = ?bounds.map(|(a, _)| a.format("%Y-%m-%d").to_string()),
+                    date_max = ?bounds.map(|(_, b)| b.format("%Y-%m-%d").to_string()),
+                    elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "template horizon loaded"
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::error!(
+                    source = %label_log,
+                    path = %path_log.display(),
+                    %err,
+                    "failed to load template horizon; future dates remain unavailable"
+                );
+            }
+            Err(join_err) => {
+                tracing::error!(
+                    source = %label_log,
+                    error = %join_err,
+                    "template horizon loader task panicked"
+                );
+            }
+        }
+    });
 }
 
 #[cfg(test)]

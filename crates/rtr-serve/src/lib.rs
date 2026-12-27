@@ -24,6 +24,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod forecast;
+pub mod horizon;
 pub mod manifest;
 pub mod planner_views;
 pub mod query;
@@ -53,6 +54,9 @@ pub use config::{
 };
 pub use error::{ApiError, ServeError};
 pub use forecast::{ForecastSnapshot, resolve_live_anchor_step};
+pub use horizon::{
+    CachedHorizonDay, DEFAULT_HORIZON_CACHE_DAYS, HorizonStore, resolve_cluster_on_horizon,
+};
 pub use manifest::{REPLAY_MANIFEST_HEADER, StampedManifest};
 pub use readiness::{Assessment, assess, assess_for_snapshot};
 pub use refresh::{
@@ -63,7 +67,7 @@ pub use refresh::{
 pub use reload::{
     ReloadReport, berlin_date, load_platform_layouts_for_state, needs_midnight_rollover,
     needs_midnight_rollover_with_horizon, reload_timetable, rolling_service_dates,
-    summarize_service_dates,
+    spawn_horizon_load, summarize_service_dates,
 };
 pub use server::{ServerHandle, admin_router, public_router, spawn_servers};
 pub use shadow::{ShadowForecastSlots, ShadowJob, ShadowOutcome, ShadowStats, compare_responses};

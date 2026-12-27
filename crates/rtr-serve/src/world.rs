@@ -79,8 +79,27 @@ pub struct StaticCorridorPair {
     flex: Option<Arc<StaticCorridorGraph>>,
 }
 
+pub(crate) fn build_trip_juids_and_map(
+    tt: &Timetable,
+) -> (
+    Vec<Option<JourneyUidV2>>,
+    HashMap<JourneyUidV2, Vec<TripIdx>>,
+) {
+    let juids = TimetableRtView::precompute_trip_juids(tt);
+    let mut by_juid: HashMap<JourneyUidV2, Vec<TripIdx>> = HashMap::new();
+    for (i, slot) in juids.iter().enumerate() {
+        if let Some(uid) = slot {
+            by_juid
+                .entry(uid.clone())
+                .or_default()
+                .push(TripIdx(i as u32));
+        }
+    }
+    (juids, by_juid)
+}
+
 impl StaticCorridorPair {
-    fn build(
+    pub(crate) fn build(
         tt: &Timetable,
         hub_transfers: Option<&CompiledHubTransfers>,
         couplings: &TimetableCouplingIndex,
@@ -861,7 +880,7 @@ pub struct PlatformLayoutsExtras {
     pub kopfbahnhof_keys: Option<HashSet<String>>,
 }
 
-fn compile_platform_layouts(
+pub(crate) fn compile_platform_layouts(
     config: &PlatformLayoutsConfig,
     extras: &PlatformLayoutsExtras,
 ) -> PlatformLayoutIndex {
@@ -945,6 +964,9 @@ pub struct World {
     coupling_index: ArcSwap<TimetableCouplingIndex>,
     station_index: ArcSwapOption<StationSearchIndex>,
     static_corridors: ArcSwap<StaticCorridorPair>,
+    horizon: ArcSwapOption<crate::horizon::HorizonStore>,
+    horizon_loading: AtomicBool,
+    horizon_stamp: RwLock<Option<(std::path::PathBuf, u64, u64)>>,
     trip_juids: ArcSwap<Vec<Option<JourneyUidV2>>>,
     trips_by_juid: ArcSwap<HashMap<JourneyUidV2, Vec<TripIdx>>>,
     health: ArcSwap<HealthCounters>,
@@ -958,6 +980,7 @@ pub struct World {
     swap_epoch: AtomicU64,
     swap_lock: Mutex<()>,
     tt_generation: AtomicU64,
+    horizon_generation: AtomicU64,
     overlay_generation: AtomicU64,
     forecast_generation: AtomicU64,
     calib_wal_offset: AtomicU64,
@@ -1005,6 +1028,9 @@ impl World {
             coupling_index: ArcSwap::from_pointee(TimetableCouplingIndex::default()),
             station_index: ArcSwapOption::from(None),
             static_corridors: ArcSwap::from_pointee(StaticCorridorPair::default()),
+            horizon: ArcSwapOption::from(None),
+            horizon_loading: AtomicBool::new(false),
+            horizon_stamp: RwLock::new(None),
             trip_juids: ArcSwap::from_pointee(Vec::new()),
             trips_by_juid: ArcSwap::from_pointee(HashMap::new()),
             health: ArcSwap::from_pointee(HealthCounters::new(rt_freeze_threshold_sec)),
@@ -1018,6 +1044,7 @@ impl World {
             swap_epoch: AtomicU64::new(0),
             swap_lock: Mutex::new(()),
             tt_generation: AtomicU64::new(0),
+            horizon_generation: AtomicU64::new(0),
             overlay_generation: AtomicU64::new(0),
             forecast_generation: AtomicU64::new(0),
             calib_wal_offset: AtomicU64::new(0),
@@ -1051,6 +1078,50 @@ impl World {
 
     pub fn rt_changed_ts(&self) -> i64 {
         self.rt_changed_ts.load(Ordering::Acquire)
+    }
+
+    pub fn horizon(&self) -> Option<Arc<crate::horizon::HorizonStore>> {
+        self.horizon.load_full()
+    }
+
+    pub fn next_horizon_generation(&self) -> u64 {
+        self.horizon_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn try_begin_horizon_load(&self) -> bool {
+        self.horizon_loading
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn finish_horizon_load(&self) {
+        self.horizon_loading.store(false, Ordering::Release);
+    }
+
+    pub fn horizon_stamp(&self) -> Option<(std::path::PathBuf, u64, u64)> {
+        self.horizon_stamp
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_horizon_stamp(&self, stamp: Option<(std::path::PathBuf, u64, u64)>) {
+        *self
+            .horizon_stamp
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = stamp;
+    }
+
+    pub fn set_horizon(&self, store: Arc<crate::horizon::HorizonStore>) {
+        self.horizon.store(Some(store));
+        self.health_rev.fetch_add(1, Ordering::AcqRel);
+        self.notify_event();
+    }
+
+    pub fn clear_horizon(&self) {
+        self.horizon.store(None);
+        self.health_rev.fetch_add(1, Ordering::AcqRel);
+        self.notify_event();
     }
 
     pub fn current_tt_generation(&self) -> u64 {
@@ -1748,16 +1819,7 @@ impl World {
             compiled_hubs.as_deref(),
             &couplings,
         ));
-        let juids = TimetableRtView::precompute_trip_juids(&tt);
-        let mut by_juid: HashMap<JourneyUidV2, Vec<TripIdx>> = HashMap::new();
-        for (i, slot) in juids.iter().enumerate() {
-            if let Some(uid) = slot {
-                by_juid
-                    .entry(uid.clone())
-                    .or_default()
-                    .push(TripIdx(i as u32));
-            }
-        }
+        let (juids, by_juid) = build_trip_juids_and_map(&tt);
         self.hub_transfers.store(compiled_hubs);
         if compiled_layouts.is_some() {
             self.platform_layouts.store(compiled_layouts);

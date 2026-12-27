@@ -292,6 +292,13 @@ struct HealthBody {
     service_date_min: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_date_max: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    horizon_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    horizon_date_min: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    horizon_date_max: Option<String>,
+    horizon_template_trips: usize,
     stations: usize,
     trips: usize,
     connections: usize,
@@ -331,7 +338,7 @@ pub async fn health(State(state): Shared) -> Response {
             feeds: Vec::new(),
         },
     };
-    let (loaded_service_dates, service_date_min, service_date_max) = {
+    let (loaded_service_dates, mut service_date_min, mut service_date_max) = {
         let dates = state.world.loaded_service_dates();
         let (min_d, max_d) = state.world.static_gtfs_date_bounds();
         if !dates.is_empty() || min_d.is_some() || max_d.is_some() {
@@ -355,6 +362,31 @@ pub async fn health(State(state): Shared) -> Response {
             (Vec::new(), None, None)
         }
     };
+    let (horizon_source, horizon_date_min, horizon_date_max, horizon_template_trips) =
+        match state.world.horizon() {
+            Some(h) => {
+                let (h_min, h_max) = h.date_bounds_iso();
+                if let Some(ref hm) = h_min {
+                    service_date_min = Some(match service_date_min {
+                        Some(cur) if cur.as_str() <= hm.as_str() => cur,
+                        _ => hm.clone(),
+                    });
+                }
+                if let Some(ref hx) = h_max {
+                    service_date_max = Some(match service_date_max {
+                        Some(cur) if cur.as_str() >= hx.as_str() => cur,
+                        _ => hx.clone(),
+                    });
+                }
+                (
+                    Some(h.source_label().to_string()),
+                    h_min,
+                    h_max,
+                    h.template_trip_count(),
+                )
+            }
+            None => (None, None, None, 0),
+        };
     let status = if a.ready { "ok" } else { "degraded" };
     let stations = timetable.clusters;
     let trips = timetable.trips;
@@ -396,6 +428,10 @@ pub async fn health(State(state): Shared) -> Response {
             loaded_service_dates,
             service_date_min,
             service_date_max,
+            horizon_source,
+            horizon_date_min,
+            horizon_date_max,
+            horizon_template_trips,
             stations,
             trips,
             connections: 0,
@@ -771,17 +807,55 @@ pub async fn trip(
             ApiError::BadRequest(format!("invalid date {raw:?}: expected YYYY-MM-DD"))
         })?),
     };
-    let snapshot = snapshot_or_err(&state)?;
-    let tt = &snapshot.timetable;
-    let (trip_idx, juid) = find_trip(
-        tt,
+    let mut snapshot = snapshot_or_err(&state)?;
+    let now = state.now();
+    let found = if let Some(hit) = find_trip(
+        &snapshot.timetable,
         &snapshot.trip_juids,
         &snapshot.trips_by_juid,
         trip_id_raw,
         juid_raw,
         parsed_date,
-    )
-    .ok_or_else(|| {
+    ) {
+        Some(hit)
+    } else if let Some(horizon) = state.world.horizon() {
+        if let Some((h_snap, tidx, juid)) =
+            horizon.find_trip_in_cached(trip_id_raw, juid_raw, parsed_date, now)
+        {
+            snapshot = h_snap;
+            Some((tidx, juid))
+        } else if let Some(d) = parsed_date.filter(|&d| horizon.covers_date(d)) {
+            let tt_cfg = state.world.transfer_times();
+            let pl = state.world.platform_layouts();
+            let tid_owned = trip_id_raw.map(str::to_string);
+            let juid_owned = juid_raw.map(str::to_string);
+            let h_clone = Arc::clone(&horizon);
+            let loaded = tokio::task::spawn_blocking(move || {
+                h_clone.get_or_materialize(d, false, tt_cfg.as_deref(), pl.as_ref())
+            })
+            .await
+            .map_err(|e| ApiError::Internal(format!("horizon trip task failed: {e}")))??;
+            let h_snap = horizon.snapshot_for_day(&loaded, now, Some(&snapshot.forecast));
+            let hit = find_trip(
+                &h_snap.timetable,
+                &h_snap.trip_juids,
+                &h_snap.trips_by_juid,
+                tid_owned.as_deref(),
+                juid_owned.as_deref(),
+                Some(d),
+            );
+            if hit.is_some() {
+                snapshot = h_snap;
+            }
+            hit
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let tt = &snapshot.timetable;
+    let (trip_idx, juid) = found.ok_or_else(|| {
         ApiError::NotFound(format!(
             "unknown trip {:?}",
             trip_id_raw.or(juid_raw).unwrap_or("")
@@ -5947,24 +6021,47 @@ async fn execute_route(
             req.destination
         )));
     }
-    let (date, day_anchor) = origin_date_and_anchor(
+    let (mut date, mut day_anchor) = origin_date_and_anchor(
         &snapshot.timetable,
         &req.origin,
         req.min_dep.get(),
         requested_date,
     )?;
-    let forecast_warming = !state.world.far_tier_ready();
+    let target_date = requested_date.or_else(|| NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok());
+    let primary_dates = snapshot.timetable.primary_service_dates();
+    let in_primary =
+        primary_dates.is_empty() || target_date.is_some_and(|d| primary_dates.contains(&d));
+    let horizon_candidate = if !in_primary {
+        target_date.and_then(|d| {
+            state
+                .world
+                .horizon()
+                .filter(|h| h.covers_date(d))
+                .map(|h| (h, d))
+        })
+    } else {
+        None
+    };
+    let forecast_warming = if horizon_candidate.is_some() {
+        false
+    } else {
+        !state.world.far_tier_ready()
+    };
     let route_etag = if allow_etag && req.sim.is_empty() {
         let qh = route_query_hash(&req, &requested_hub_walks, &date);
-        let etag = format!(
-            "W/\"{}-{}-{}-{}-{}-{}-{qh}\"",
-            state.world.boot_id(),
-            snapshot.generations.timetable,
-            snapshot.generations.overlay,
-            snapshot.generations.forecast,
-            state.world.calib_wal_offset(),
-            u8::from(forecast_warming),
-        );
+        let etag = if let Some((ref h, _)) = horizon_candidate {
+            format!("W/\"{}-h{}-{qh}\"", state.world.boot_id(), h.generation(),)
+        } else {
+            format!(
+                "W/\"{}-{}-{}-{}-{}-{}-{qh}\"",
+                state.world.boot_id(),
+                snapshot.generations.timetable,
+                snapshot.generations.overlay,
+                snapshot.generations.forecast,
+                state.world.calib_wal_offset(),
+                u8::from(forecast_warming),
+            )
+        };
         if if_none_match_matches(req_headers, &etag) {
             return Ok(not_modified_response(&etag));
         }
@@ -5979,6 +6076,67 @@ async fn execute_route(
         .map_err(|_| ApiError::Overloaded)?;
     let now = state.now();
     let started = Instant::now();
+
+    let (snapshot, req, permit) = if let Some((horizon, h_date)) = horizon_candidate {
+        let include_next_day = req.max_dep.get() >= day_anchor.saturating_add(86_400);
+        let tt_cfg = state.world.transfer_times();
+        let pl = state.world.platform_layouts();
+        let primary_tt = Arc::clone(&snapshot.timetable);
+        let base_fc = Arc::clone(&snapshot.forecast);
+        let orig_req = req;
+        let h_clone = Arc::clone(&horizon);
+        let (h_snap, h_req, permit) = tokio::task::spawn_blocking(move || {
+            let day = h_clone.get_or_materialize(
+                h_date,
+                include_next_day,
+                tt_cfg.as_deref(),
+                pl.as_ref(),
+            )?;
+            let h_origin = crate::horizon::resolve_cluster_on_horizon(
+                &primary_tt,
+                &orig_req.origin,
+                &day.timetable,
+            )
+            .ok_or_else(|| {
+                ApiError::NotFound(format!(
+                    "origin cluster {} not found in future timetable for {}",
+                    orig_req.origin, h_date
+                ))
+            })?;
+            let h_dest = crate::horizon::resolve_cluster_on_horizon(
+                &primary_tt,
+                &orig_req.destination,
+                &day.timetable,
+            )
+            .ok_or_else(|| {
+                ApiError::NotFound(format!(
+                    "destination cluster {} not found in future timetable for {}",
+                    orig_req.destination, h_date
+                ))
+            })?;
+            let mut mapped_req = orig_req;
+            mapped_req.origin = h_origin;
+            mapped_req.destination = h_dest;
+            Ok::<_, ApiError>((
+                h_clone.snapshot_for_day(&day, now, Some(&base_fc)),
+                mapped_req,
+                permit,
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("horizon task failed: {e}")))??;
+        let (hd, ha) = origin_date_and_anchor(
+            &h_snap.timetable,
+            &h_req.origin,
+            h_req.min_dep.get(),
+            requested_date,
+        )?;
+        date = hd;
+        day_anchor = ha;
+        (h_snap, h_req, permit)
+    } else {
+        (snapshot, req, permit)
+    };
 
     // Per-request overlay of user transfer-walk overrides (`hub_walks`) resolved onto
     // clusters; empty for the common case. Never stored on shared state.

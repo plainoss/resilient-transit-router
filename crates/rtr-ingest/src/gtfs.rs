@@ -46,7 +46,7 @@ const MAX_ZIP_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Streaming buffer capacity for disk/zip sequential reads (256 KiB).
 const STREAM_BUF_BYTES: usize = 256 * 1024;
 /// Internal CSV parser buffer capacity for large streamed tables (64 KiB).
-const CSV_BUF_BYTES: usize = 64 * 1024;
+pub(crate) const CSV_BUF_BYTES: usize = 64 * 1024;
 
 static EPOCH_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -484,7 +484,7 @@ pub fn ingest_gtfs_pair_from_dir(
     ingest_gtfs_feeds(&inputs, opts)
 }
 
-fn discover_single_unified_zip(dir: &Path) -> Result<PathBuf, IngestError> {
+pub(crate) fn discover_single_unified_zip(dir: &Path) -> Result<PathBuf, IngestError> {
     for candidate in ["delfi_static.zip", "gtfs_delfi.zip"] {
         let p = dir.join(candidate);
         if p.is_file() {
@@ -982,14 +982,14 @@ enum FeedBackend {
     Zip(ZipReadSource),
 }
 
-struct FeedReader {
-    feed_id: String,
+pub(crate) struct FeedReader {
+    pub(crate) feed_id: String,
     backend: FeedBackend,
-    content_sha256: String,
+    pub(crate) content_sha256: String,
 }
 
 impl FeedReader {
-    fn open(id: &FeedId, source: &FeedSource) -> Result<Self, IngestError> {
+    pub(crate) fn open(id: &FeedId, source: &FeedSource) -> Result<Self, IngestError> {
         match source {
             FeedSource::Directory(path) => {
                 let mut hasher = Sha256::new();
@@ -1064,14 +1064,22 @@ impl FeedReader {
         })
     }
 
-    fn with_entry_reader<T, F>(&mut self, file: &str, f: F) -> Result<Option<T>, IngestError>
+    pub(crate) fn with_entry_reader<T, F>(
+        &mut self,
+        file: &str,
+        f: F,
+    ) -> Result<Option<T>, IngestError>
     where
         F: FnOnce(&mut dyn Read) -> Result<T, IngestError>,
     {
         self.with_entry_reader_with_limit(file, MAX_STREAM_ENTRY_BYTES, f)
     }
 
-    fn with_required_entry_reader<T, F>(&mut self, file: &str, f: F) -> Result<T, IngestError>
+    pub(crate) fn with_required_entry_reader<T, F>(
+        &mut self,
+        file: &str,
+        f: F,
+    ) -> Result<T, IngestError>
     where
         F: FnOnce(&mut dyn Read) -> Result<T, IngestError>,
     {
@@ -1153,7 +1161,7 @@ impl FeedReader {
         inner_res.map(Some)
     }
 
-    fn read_optional(&mut self, file: &str) -> Result<Option<Vec<u8>>, IngestError> {
+    pub(crate) fn read_optional(&mut self, file: &str) -> Result<Option<Vec<u8>>, IngestError> {
         self.read_optional_with_limit(file, MAX_ENTRY_BYTES)
     }
 
@@ -1174,7 +1182,7 @@ impl FeedReader {
         })
     }
 
-    fn read_required(&mut self, file: &str) -> Result<Vec<u8>, IngestError> {
+    pub(crate) fn read_required(&mut self, file: &str) -> Result<Vec<u8>, IngestError> {
         self.read_optional(file)?
             .ok_or_else(|| IngestError::MissingFile {
                 feed: self.feed_id.clone(),
@@ -1185,7 +1193,7 @@ impl FeedReader {
 
 // ---- CSV helpers (zero indexing/slicing) ---------------------------------
 
-fn header_index(headers: &StringRecord) -> HashMap<String, usize> {
+pub(crate) fn header_index(headers: &StringRecord) -> HashMap<String, usize> {
     headers
         .iter()
         .enumerate()
@@ -1193,7 +1201,7 @@ fn header_index(headers: &StringRecord) -> HashMap<String, usize> {
         .collect()
 }
 
-fn header_index_bytes(headers: &ByteRecord) -> HashMap<String, usize> {
+pub(crate) fn header_index_bytes(headers: &ByteRecord) -> HashMap<String, usize> {
     headers
         .iter()
         .enumerate()
@@ -1204,18 +1212,18 @@ fn header_index_bytes(headers: &ByteRecord) -> HashMap<String, usize> {
         .collect()
 }
 
-fn col<'a>(rec: &'a StringRecord, hmap: &HashMap<String, usize>, name: &str) -> &'a str {
+pub(crate) fn col<'a>(rec: &'a StringRecord, hmap: &HashMap<String, usize>, name: &str) -> &'a str {
     hmap.get(name)
         .and_then(|&i| rec.get(i))
         .unwrap_or("")
         .trim()
 }
 
-fn col_bytes(rec: &ByteRecord, idx: Option<usize>) -> &[u8] {
+pub(crate) fn col_bytes(rec: &ByteRecord, idx: Option<usize>) -> &[u8] {
     idx.and_then(|i| rec.get(i)).unwrap_or(b"")
 }
 
-fn trim_gtfs_bytes(raw: &[u8]) -> &[u8] {
+pub(crate) fn trim_gtfs_bytes(raw: &[u8]) -> &[u8] {
     if raw.is_ascii() {
         raw.trim_ascii()
     } else {
@@ -1225,13 +1233,13 @@ fn trim_gtfs_bytes(raw: &[u8]) -> &[u8] {
     }
 }
 
-fn col_bytes_str(rec: &ByteRecord, idx: Option<usize>) -> Option<&str> {
+pub(crate) fn col_bytes_str(rec: &ByteRecord, idx: Option<usize>) -> Option<&str> {
     let raw = col_bytes(rec, idx);
     std::str::from_utf8(raw).ok().map(str::trim)
 }
 
 #[allow(clippy::type_complexity)]
-fn parse_agencies(
+pub(crate) fn parse_agencies(
     reader: &mut FeedReader,
     feed_id: &FeedId,
 ) -> Result<(HashMap<String, TzId>, HashMap<String, String>, TzId), IngestError> {
@@ -1402,10 +1410,10 @@ fn parse_calendars(
     Ok((out, bad))
 }
 
-struct RouteMeta {
-    line_key: u32,
-    tz: TzId,
-    short_name: String,
+pub(crate) struct RouteMeta {
+    pub(crate) line_key: u32,
+    pub(crate) tz: TzId,
+    pub(crate) short_name: String,
 }
 
 /// Shared short-name classifier used by both static GTFS ingestion and
@@ -1447,7 +1455,7 @@ pub(crate) fn classify_service_class_from_short_name(route_short: &str) -> Optio
     None
 }
 
-fn classify_service_class(
+pub(crate) fn classify_service_class(
     feed_kind: FeedKind,
     route_short: &str,
     route_type: u16,
@@ -1564,7 +1572,7 @@ fn parse_routes(
     Ok((out, filtered_routes, bad))
 }
 
-fn parse_levels_txt(
+pub(crate) fn parse_levels_txt(
     reader: &mut FeedReader,
     feed_id: &FeedId,
 ) -> Result<(HashMap<String, i16>, u64), IngestError> {
@@ -1610,7 +1618,7 @@ fn parse_levels_txt(
 }
 
 #[allow(clippy::type_complexity)]
-fn read_stops(
+pub(crate) fn read_stops(
     reader: &mut FeedReader,
     feed_id: &FeedId,
     feed_idx: rtr_timetable::FeedIdx,
@@ -1743,15 +1751,15 @@ struct PathwayEdge {
     pathway_mode: u8,
 }
 
-struct ContractedPathway {
-    from_id: StopId,
-    from_level: LevelTag,
-    to_id: StopId,
-    to_level: LevelTag,
-    walk_sec: u32,
-    step_free: bool,
-    length_m: Option<f32>,
-    is_inter_level: bool,
+pub(crate) struct ContractedPathway {
+    pub(crate) from_id: StopId,
+    pub(crate) from_level: LevelTag,
+    pub(crate) to_id: StopId,
+    pub(crate) to_level: LevelTag,
+    pub(crate) walk_sec: u32,
+    pub(crate) step_free: bool,
+    pub(crate) length_m: Option<f32>,
+    pub(crate) is_inter_level: bool,
 }
 
 fn combine_pathway_length(acc: Option<f32>, edge_len: Option<f32>, mode: u8) -> Option<f32> {
@@ -1766,7 +1774,7 @@ fn combine_pathway_length(acc: Option<f32>, edge_len: Option<f32>, mode: u8) -> 
     }
 }
 
-fn parse_and_contract_pathways(
+pub(crate) fn parse_and_contract_pathways(
     reader: &mut FeedReader,
     feed_id: &FeedId,
     staged_stops: &[(RawStop, Option<TzId>)],
@@ -2155,17 +2163,19 @@ fn parse_and_contract_pathways(
     Ok((contracted, bad))
 }
 
-type RawStopTimeRow = (u32, Option<i64>, Option<i64>, u32, bool, bool);
-type RawStopTimeMap = HashMap<usize, Vec<RawStopTimeRow>>;
+pub(crate) type RawStopTimeRow = (u32, Option<i64>, Option<i64>, u32, bool, bool);
+pub(crate) type RawStopTimeMap = HashMap<usize, Vec<RawStopTimeRow>>;
 
-fn trip_has_overnight_stop(rows: &[RawStopTimeRow]) -> bool {
+pub(crate) fn trip_has_overnight_stop(rows: &[RawStopTimeRow]) -> bool {
     rows.iter().any(|(_, arr_off, dep_off, ..)| {
         arr_off.is_some_and(|s| s >= 86_400) || dep_off.is_some_and(|s| s >= 86_400)
     })
 }
-type RawTransferRow = (StopId, StopId, u32);
+pub(crate) type RawTransferRow = (StopId, StopId, u32);
 
-fn parse_transfers(reader: &mut FeedReader) -> Result<(Vec<RawTransferRow>, u64), IngestError> {
+pub(crate) fn parse_transfers(
+    reader: &mut FeedReader,
+) -> Result<(Vec<RawTransferRow>, u64), IngestError> {
     let feed_id = reader.feed_id.clone();
     let res = reader.with_entry_reader("transfers.txt", |r| {
         let mut rdr = ReaderBuilder::new()
@@ -2225,14 +2235,14 @@ fn parse_transfers(reader: &mut FeedReader) -> Result<(Vec<RawTransferRow>, u64)
     Ok(res.unwrap_or_else(|| (Vec::new(), 0)))
 }
 
-struct ActiveTrip {
-    trip_id: TripId,
-    route_id: String,
-    service_id: String,
-    short_name: String,
-    headsign: String,
-    direction_id: Option<u8>,
-    block_id: Option<String>,
+pub(crate) struct ActiveTrip {
+    pub(crate) trip_id: TripId,
+    pub(crate) route_id: String,
+    pub(crate) service_id: String,
+    pub(crate) short_name: String,
+    pub(crate) headsign: String,
+    pub(crate) direction_id: Option<u8>,
+    pub(crate) block_id: Option<String>,
 }
 
 fn parse_trips(
@@ -2318,7 +2328,7 @@ fn parse_trips(
     })
 }
 
-fn parse_stop_times(
+pub(crate) fn parse_stop_times(
     reader: &mut FeedReader,
     feed_id: &FeedId,
     active_trips: &[ActiveTrip],

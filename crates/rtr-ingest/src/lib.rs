@@ -20,6 +20,8 @@ pub mod time;
 pub mod gtfs;
 #[cfg(feature = "gtfs")]
 pub mod gtfs_rt;
+#[cfg(feature = "gtfs")]
+pub mod horizon;
 
 #[cfg(feature = "http")]
 pub mod http;
@@ -61,6 +63,8 @@ pub use gtfs_rt::{
     decode_gtfs_rt_into_overlay, decode_gtfs_rt_into_overlay_with_license,
     decode_gtfs_rt_into_overlay_with_stats, sanitize_delay,
 };
+#[cfg(feature = "gtfs")]
+pub use horizon::{DEFAULT_MAX_HORIZON_SPAN_DAYS, HorizonOptions, TemplateHorizon};
 #[cfg(feature = "http")]
 pub use http::{
     DEFAULT_BASE_BACKOFF, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_BYTES, DEFAULT_MAX_RETRIES,
