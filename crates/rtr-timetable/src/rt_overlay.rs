@@ -410,6 +410,13 @@ pub struct TripRt {
     pub update_ts: Option<EpochSec>,
     /// Live track overrides keyed by stop position (`pos`).
     pub track_overrides: Vec<(u32, String)>,
+    /// Directional departure track overrides keyed by stop position (`pos`),
+    /// preventing Arrival events at shunting hubs from clobbering post-shunt Departure tracks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dep_track_overrides: Vec<(u32, String)>,
+    /// Directional arrival track overrides keyed by stop position (`pos`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arr_track_overrides: Vec<(u32, String)>,
     /// Live quay IFOPT IDs keyed by stop position (`pos`), kept strictly
     /// separate from `track_overrides` so UI `Gl.` labels never leak raw IFOPTs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -451,6 +458,8 @@ impl TripRt {
         stop_events: Vec::new(),
         update_ts: None,
         track_overrides: Vec::new(),
+        dep_track_overrides: Vec::new(),
+        arr_track_overrides: Vec::new(),
         platform_ifopt_overrides: Vec::new(),
         coupling_hints: Vec::new(),
         vehicle_sequence_available: None,
@@ -942,6 +951,38 @@ impl RtOverlay {
             .iter()
             .find(|(p, _)| *p == pos)
             .map(|(_, s)| s.as_str())
+    }
+
+    /// Looks up a trip's directional departure live track override at `pos`,
+    /// falling back to the directionless `track_overrides` slot.
+    pub fn live_dep_track_at(&self, trip: TripIdx, pos: u32) -> Option<&str> {
+        let tr = self.trips.get(&trip)?;
+        tr.dep_track_overrides
+            .iter()
+            .find(|(p, _)| *p == pos)
+            .map(|(_, s)| s.as_str())
+            .or_else(|| {
+                tr.track_overrides
+                    .iter()
+                    .find(|(p, _)| *p == pos)
+                    .map(|(_, s)| s.as_str())
+            })
+    }
+
+    /// Looks up a trip's directional arrival live track override at `pos`,
+    /// falling back to the directionless `track_overrides` slot.
+    pub fn live_arr_track_at(&self, trip: TripIdx, pos: u32) -> Option<&str> {
+        let tr = self.trips.get(&trip)?;
+        tr.arr_track_overrides
+            .iter()
+            .find(|(p, _)| *p == pos)
+            .map(|(_, s)| s.as_str())
+            .or_else(|| {
+                tr.track_overrides
+                    .iter()
+                    .find(|(p, _)| *p == pos)
+                    .map(|(_, s)| s.as_str())
+            })
     }
 
     /// Looks up a trip's live quay IFOPT override at stop position `pos`.
@@ -1506,6 +1547,36 @@ fn merge_trip_rt(
         },
         primary_default,
     );
+    let (dep_track_overrides, _) = merge_track_overrides_with_provenance(
+        TrackOverrideLane {
+            overrides: &base_rt.dep_track_overrides,
+            override_provs: &base_rt.track_override_provenance,
+            update_ts: base_rt.update_ts,
+            stop_provs: base_provs,
+        },
+        TrackOverrideLane {
+            overrides: &primary_rt.dep_track_overrides,
+            override_provs: &primary_rt.track_override_provenance,
+            update_ts: primary_rt.update_ts,
+            stop_provs: primary_provs,
+        },
+        primary_default,
+    );
+    let (arr_track_overrides, _) = merge_track_overrides_with_provenance(
+        TrackOverrideLane {
+            overrides: &base_rt.arr_track_overrides,
+            override_provs: &base_rt.track_override_provenance,
+            update_ts: base_rt.update_ts,
+            stop_provs: base_provs,
+        },
+        TrackOverrideLane {
+            overrides: &primary_rt.arr_track_overrides,
+            override_provs: &primary_rt.track_override_provenance,
+            update_ts: primary_rt.update_ts,
+            stop_provs: primary_provs,
+        },
+        primary_default,
+    );
     let (platform_ifopt_overrides, _) = merge_track_overrides_with_provenance(
         TrackOverrideLane {
             overrides: &base_rt.platform_ifopt_overrides,
@@ -1621,6 +1692,8 @@ fn merge_trip_rt(
                 stop_events: Vec::new(),
                 update_ts,
                 track_overrides,
+                dep_track_overrides,
+                arr_track_overrides,
                 platform_ifopt_overrides,
                 coupling_hints,
                 vehicle_sequence_available,
@@ -1794,6 +1867,8 @@ fn merge_trip_rt(
         stop_events: merged_events,
         update_ts,
         track_overrides,
+        dep_track_overrides,
+        arr_track_overrides,
         platform_ifopt_overrides,
         coupling_hints,
         vehicle_sequence_available,
@@ -3699,6 +3774,8 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: vec![(1, "8".to_string())],
+                dep_track_overrides: Vec::new(),
+                arr_track_overrides: Vec::new(),
                 platform_ifopt_overrides: vec![
                     (0, "de:06412:10:15:1".to_string()),
                     (1, "de:06412:10:15:2".to_string()),
@@ -3740,6 +3817,8 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1100)),
                 track_overrides: vec![(1, "9".to_string())],
+                dep_track_overrides: Vec::new(),
+                arr_track_overrides: Vec::new(),
                 platform_ifopt_overrides: vec![
                     (1, "de:06412:10:15:9".to_string()),
                     (2, "de:08222:2417:1:2".to_string()),

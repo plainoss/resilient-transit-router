@@ -1,0 +1,21 @@
+{
+  "scenario": "S10",
+  "timestamp_iso": "2026-12-27T08:45:00+01:00",
+  "trip_updates": [
+    {
+      "trip_id": "T_CANC_LD_01",
+      "start_date": "20261227",
+      "schedule_relationship": "CANCELED"
+    },
+    {
+      "trip_id": "T_CANC_LD_02",
+      "start_date": "20261227",
+      "stops": [
+        {
+          "stop_sequence": 2,
+          "schedule_relationship": "SKIPPED"
+        }
+      ]
+    }
+  ]
+}

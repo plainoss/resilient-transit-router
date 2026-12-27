@@ -2469,7 +2469,22 @@ fn decode_openboards_inner(
                 }
             }
 
-            // Populate track_overrides for display whenever live platform is known
+            // Always record directional departure/arrival platform overrides when live platform
+            // is known so a shunted departure track never leaks into arrival lookups (or vice versa).
+            if let Some(live) = live_platform
+                && wins_rank
+                && let Ok(pos_u32) = u32::try_from(pos)
+            {
+                match ev.direction {
+                    BoardDirection::Departure => {
+                        upsert_pos_override(&mut trip_rt.dep_track_overrides, pos_u32, live);
+                    }
+                    BoardDirection::Arrival => {
+                        upsert_pos_override(&mut trip_rt.arr_track_overrides, pos_u32, live);
+                    }
+                }
+            }
+            // Populate legacy track_overrides for display whenever live platform is known
             // and either swapped or static platform_code is missing (#10 finding #5).
             if let Some(live) = live_platform
                 && (track_changed || static_platform.is_none())

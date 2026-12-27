@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "default_min_transfer_sec": 300,
+  "hubs": [
+    {
+      "hub_key": "fra",
+      "name": "Frankfurt(Main)Hbf",
+      "eva_numbers": [
+        "8000105"
+      ],
+      "default_walk_sec": 480,
+      "floor_walk_sec": 360
+    },
+    {
+      "hub_key": "nun",
+      "name": "N\u00fcrnberg Hbf",
+      "eva_numbers": [
+        "8000284"
+      ],
+      "default_walk_sec": 420,
+      "floor_walk_sec": 300
+    },
+    {
+      "hub_key": "man",
+      "name": "Mannheim Hbf",
+      "eva_numbers": [
+        "8000244"
+      ],
+      "default_walk_sec": 420,
+      "floor_walk_sec": 240
+    },
+    {
+      "hub_key": "stu",
+      "name": "Stuttgart Hbf",
+      "eva_numbers": [
+        "8000096"
+      ],
+      "default_walk_sec": 420,
+      "floor_walk_sec": 300
+    },
+    {
+      "hub_key": "sdk",
+      "name": "Berlin S\u00fcdkreuz",
+      "eva_numbers": [
+        "8011113"
+      ],
+      "default_walk_sec": 300,
+      "floor_walk_sec": 240
+    },
+    {
+      "hub_key": "erf",
+      "name": "Erfurt Hbf",
+      "eva_numbers": [
+        "8010101"
+      ],
+      "default_walk_sec": 360,
+      "floor_walk_sec": 240
+    }
+  ]
+}

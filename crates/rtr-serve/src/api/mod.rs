@@ -1712,7 +1712,7 @@ fn lookup_leg_tracks_and_upstream(
             alight_pos = Some(pos);
         }
     }
-    let track_at = |pos_opt: Option<usize>| -> (Option<String>, bool) {
+    let track_at = |pos_opt: Option<usize>, is_dep: bool| -> (Option<String>, bool) {
         let Some(pos) = pos_opt else {
             return (None, false);
         };
@@ -1726,7 +1726,12 @@ fn lookup_leg_tracks_and_upstream(
             return (None, false);
         };
         let ev_track_changed = overlay.stop_event(trip_idx, pos).track_changed;
-        let track = clean_platform_label(overlay.live_track_at(trip_idx, pos_u32)).or_else(|| {
+        let live_tr = if is_dep {
+            overlay.live_dep_track_at(trip_idx, pos_u32)
+        } else {
+            overlay.live_arr_track_at(trip_idx, pos_u32)
+        };
+        let track = clean_platform_label(live_tr).or_else(|| {
             (!ev_track_changed)
                 .then(|| clean_platform_label(stop.platform_code.as_deref()))
                 .flatten()
@@ -1734,8 +1739,8 @@ fn lookup_leg_tracks_and_upstream(
         let changed = ev_track_changed && track.is_some();
         (track, changed)
     };
-    let (dep_track, dep_track_changed) = track_at(board_pos);
-    let (arr_track, arr_track_changed) = track_at(alight_pos);
+    let (dep_track, dep_track_changed) = track_at(board_pos, true);
+    let (arr_track, arr_track_changed) = track_at(alight_pos, false);
     let (upstream_delay_min, upstream_station) = if need_upstream {
         let limit = board_pos.unwrap_or(0);
         let mut found = (None, None);

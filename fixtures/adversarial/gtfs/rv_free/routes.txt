@@ -1,0 +1,9 @@
+route_id,agency_id,route_short_name,route_long_name,route_type
+R_RE1,DB_REG,RE 1,Schifferstadt - Mannheim - Stuttgart,106
+R_MEX14,DB_REG,MEX 14,Stuttgart - Bondorf,106
+R_S41,DB_REG,S 41,Südkreuz - Berlin Hbf,109
+R_FEX,DB_REG,FEX,Südkreuz - Berlin Hbf,106
+R_RE3,DB_REG,RE 3,Südkreuz - Berlin Hbf,106
+R_RE5,DB_REG,RE 5,Südkreuz - Berlin Hbf,106
+R_REG75,SBB_REG,REG 75,Hannover - Zürich,106
+R_CANC_RV,DB_REG,RE 50,Cancellation Benchmark RV,106

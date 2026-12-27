@@ -366,7 +366,7 @@ pub async fn departures(
 
         let ev_track_changed = overlay.stop_event(trip_idx, sel.pos).track_changed;
         let track =
-            clean_platform_label(overlay.live_track_at(trip_idx, sel.pos_u32)).or_else(|| {
+            clean_platform_label(overlay.live_dep_track_at(trip_idx, sel.pos_u32)).or_else(|| {
                 (!ev_track_changed)
                     .then(|| clean_platform_label(stop.platform_code.as_deref()))
                     .flatten()

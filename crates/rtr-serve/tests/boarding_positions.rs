@@ -1093,6 +1093,8 @@ async fn openboards_gated_payload_drives_boarding_suggestion_without_leaking_to_
             state: RealtimeState::Scheduled,
             update_ts: Some(EpochSec::new(at(8, 20))),
             track_overrides: vec![(1, "15".to_string())],
+            dep_track_overrides: Vec::new(),
+            arr_track_overrides: Vec::new(),
             platform_ifopt_overrides: vec![(1, "de:08111:6115:0:15".to_string())],
             coupling_hints: vec![RtCouplingHint {
                 kind: RtCouplingKind::TravelsWith,

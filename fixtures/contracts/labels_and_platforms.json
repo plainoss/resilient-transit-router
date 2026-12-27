@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "description": "Shared Rust <-> TS train label normalization, shortHubName, and platform IFOPT stripping contract.",
+  "train_labels": [
+    {
+      "route_short": "ICE ICE 11",
+      "train_cat": "ICE",
+      "expected": "ICE 11"
+    },
+    {
+      "route_short": "EC ECM 1",
+      "train_cat": "EC",
+      "expected": "ECM 1"
+    },
+    {
+      "route_short": "TGV 9552",
+      "train_cat": "FV",
+      "expected": "TGV 9552"
+    },
+    {
+      "route_short": "FLX 10",
+      "train_cat": "FLX",
+      "expected": "FLX 10"
+    },
+    {
+      "route_short": "THA 9411",
+      "train_cat": "THA",
+      "expected": "THA 9411"
+    },
+    {
+      "route_short": "THY 9411",
+      "train_cat": "FV",
+      "expected": "THY 9411"
+    },
+    {
+      "route_short": "REG 75",
+      "train_cat": "REG",
+      "expected": "REG 75"
+    },
+    {
+      "route_short": "593",
+      "train_cat": "ICE",
+      "expected": "ICE 593"
+    }
+  ],
+  "short_hub_names": [
+    {
+      "input": "Frankfurt(Main)Hbf",
+      "expected": "Frankfurt"
+    },
+    {
+      "input": "Halle(Saale)Hbf",
+      "expected": "Halle(Saale)Hbf"
+    },
+    {
+      "input": "Bondorf (b Herrenberg)",
+      "expected": "Bondorf"
+    },
+    {
+      "input": "Freiburg (Breisgau) Hbf",
+      "expected": "Freiburg"
+    },
+    {
+      "input": "M\u00fcnchen Hbf",
+      "expected": "M\u00fcnchen"
+    },
+    {
+      "input": "Berlin S\u00fcdkreuz",
+      "expected": "Berlin S\u00fcdkreuz"
+    },
+    {
+      "input": "Hannover Hauptbahnhof",
+      "expected": "Hannover"
+    }
+  ],
+  "platform_labels": [
+    {
+      "raw": "de:07334:35001:4:2",
+      "expected": null
+    },
+    {
+      "raw": "ch:1:sloid:90:0:1",
+      "expected": null
+    },
+    {
+      "raw": "7 A",
+      "expected": "7 A"
+    },
+    {
+      "raw": "12 D-F",
+      "expected": "12 D-F"
+    },
+    {
+      "raw": "   ",
+      "expected": null
+    }
+  ]
+}

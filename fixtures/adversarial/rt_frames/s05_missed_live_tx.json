@@ -1,0 +1,27 @@
+{
+  "scenario": "S07",
+  "timestamp_iso": "2026-12-27T11:20:00+01:00",
+  "trip_updates": [
+    {
+      "trip_id": "T_S07_ICE9591",
+      "start_date": "20261227",
+      "stops": [
+        {
+          "stop_sequence": 2,
+          "arr_delay_sec": 1860,
+          "dep_delay_sec": 1860
+        }
+      ]
+    },
+    {
+      "trip_id": "T_S07_RE3",
+      "start_date": "20261227",
+      "stops": [
+        {
+          "stop_sequence": 1,
+          "dep_delay_sec": 600
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "scenario": "S02",
+  "timestamp_iso": "2026-12-27T00:05:00+01:00",
+  "trip_updates": [
+    {
+      "trip_id": "T_S02_NJ490",
+      "start_date": "20261226",
+      "stops": [
+        {
+          "stop_sequence": 2,
+          "arr_delay_sec": 540,
+          "dep_delay_sec": 1320
+        }
+      ]
+    },
+    {
+      "trip_id": "T_S02_ADDED_NO_DATE",
+      "start_date": null,
+      "schedule_relationship": "ADDED",
+      "route_id": "R_ICE49",
+      "stops": [
+        {
+          "stop_id": "8000105_p7",
+          "dep_time": "2026-12-27T00:30:00+01:00"
+        }
+      ]
+    }
+  ]
+}

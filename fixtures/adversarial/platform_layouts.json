@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "stations": [
+    {
+      "station_key": "man",
+      "name": "Mannheim Hbf",
+      "eva": "8000244",
+      "tracks": [
+        {
+          "track": "2",
+          "island": "A",
+          "length_m": 400.0,
+          "portals": [
+            {
+              "kind": "underpass",
+              "s_m": 180.0
+            }
+          ]
+        },
+        {
+          "track": "3",
+          "island": "A",
+          "length_m": 400.0,
+          "portals": [
+            {
+              "kind": "underpass",
+              "s_m": 180.0
+            }
+          ]
+        },
+        {
+          "track": "5",
+          "island": "B",
+          "length_m": 400.0,
+          "portals": [
+            {
+              "kind": "underpass",
+              "s_m": 180.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "station_key": "fra",
+      "name": "Frankfurt(Main)Hbf",
+      "eva": "8000105",
+      "tracks": [
+        {
+          "track": "7",
+          "island": "C",
+          "length_m": 420.0,
+          "portals": [
+            {
+              "kind": "concourse",
+              "s_m": 0.0
+            }
+          ]
+        },
+        {
+          "track": "8",
+          "island": "C",
+          "length_m": 420.0,
+          "portals": [
+            {
+              "kind": "concourse",
+              "s_m": 0.0
+            }
+          ]
+        },
+        {
+          "track": "11",
+          "island": "D",
+          "length_m": 420.0,
+          "portals": [
+            {
+              "kind": "concourse",
+              "s_m": 0.0
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

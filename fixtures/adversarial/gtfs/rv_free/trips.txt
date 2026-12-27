@@ -1,0 +1,16 @@
+route_id,service_id,trip_id,trip_short_name,trip_headsign
+R_RE1,DAILY,T_S06_RE1,RE 1,Stuttgart Hbf
+R_RE1,DAILY,T_S12_RE1_MAN,RE 1,Mannheim Hbf
+R_MEX14,DAILY,T_S06_MEX14,MEX 14,Bondorf (b Herrenberg)
+R_MEX14,DAILY,T_S12_MEX14_MAN,MEX 14,Bondorf (b Herrenberg)
+R_S41,DAILY,T_S07_S41,S 41,Berlin Hbf
+R_FEX,DAILY,T_S07_FEX,FEX,Berlin Hbf
+R_RE3,DAILY,T_S07_RE3,RE 3,Berlin Hbf
+R_RE5,DAILY,T_S07_RE5,RE 5,Berlin Hbf
+R_REG75,DAILY,T_S09_REG75,75,Zürich HB
+R_CANC_RV,DAILY,T_CANC_RV_01,4101,Frankfurt(Main)Hbf
+R_CANC_RV,DAILY,T_CANC_RV_02,4102,Frankfurt(Main)Hbf
+R_CANC_RV,DAILY,T_CANC_RV_03,4103,Frankfurt(Main)Hbf
+R_CANC_RV,DAILY,T_CANC_RV_04,4104,Frankfurt(Main)Hbf
+R_CANC_RV,DAILY,T_CANC_RV_05,4105,Frankfurt(Main)Hbf
+R_CANC_RV,DAILY,T_CANC_RV_06,4106,Frankfurt(Main)Hbf

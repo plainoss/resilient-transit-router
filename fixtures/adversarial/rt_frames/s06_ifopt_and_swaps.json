@@ -1,0 +1,26 @@
+{
+  "scenario": "S08",
+  "timestamp_iso": "2026-12-27T08:50:00+01:00",
+  "trip_updates": [
+    {
+      "trip_id": "T_S08_ICE701",
+      "start_date": "20261227",
+      "stops": [
+        {
+          "stop_sequence": 1,
+          "arr_delay_sec": 1080,
+          "dep_delay_sec": 120,
+          "platform_ifopt": "de:07334:35001:4:2",
+          "track": "7 A"
+        },
+        {
+          "stop_sequence": 2,
+          "arr_delay_sec": 1500,
+          "dep_delay_sec": 300,
+          "track": "11",
+          "track_changed": true
+        }
+      ]
+    }
+  ]
+}

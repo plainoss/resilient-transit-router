@@ -1,0 +1,76 @@
+{
+  "arrivals": [
+    {
+      "evaNumber": "8000284",
+      "journeyId": "synthetic-20261226-nj490",
+      "timeSchedule": "2026-12-27T00:57:00+01:00",
+      "time": "2026-12-27T01:06:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "5"
+      },
+      "platform": {
+        "name": "5"
+      },
+      "transport": {
+        "category": "NJ",
+        "journeyNumber": 490,
+        "journeyDescription": "NJ 490",
+        "type": "INTERCITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8002549",
+              "name": "Hamburg Hbf"
+            }
+          ]
+        }
+      },
+      "journeyInfo": {
+        "scheduledStartTime": "2026-12-26T22:10:00+01:00",
+        "destination": {
+          "evaNumber": "8002549",
+          "name": "Hamburg Hbf"
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000284",
+      "journeyId": "synthetic-20261226-nj40420",
+      "timeSchedule": "2026-12-27T00:41:00+01:00",
+      "time": "2026-12-27T01:26:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "4"
+      },
+      "platform": {
+        "name": "4"
+      },
+      "transport": {
+        "category": "NJ",
+        "journeyNumber": 40420,
+        "journeyDescription": "NJ 40420",
+        "type": "INTERCITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8002549",
+              "name": "Hamburg Hbf"
+            }
+          ]
+        }
+      },
+      "journeyInfo": {
+        "scheduledStartTime": "2026-12-26T22:20:00+01:00",
+        "destination": {
+          "evaNumber": "8002549",
+          "name": "Hamburg Hbf"
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    }
+  ]
+}

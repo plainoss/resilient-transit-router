@@ -1,0 +1,1604 @@
+{
+  "departures": [
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-00",
+      "timeSchedule": "2026-12-27T08:00:00+01:00",
+      "time": "2026-12-27T08:00:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35100,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-01",
+      "timeSchedule": "2026-12-27T08:01:00+01:00",
+      "time": "2026-12-27T08:01:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35101,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-02",
+      "timeSchedule": "2026-12-27T08:02:00+01:00",
+      "time": "2026-12-27T08:02:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35102,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-03",
+      "timeSchedule": "2026-12-27T08:03:00+01:00",
+      "time": "2026-12-27T08:03:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35103,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-04",
+      "timeSchedule": "2026-12-27T08:04:00+01:00",
+      "time": "2026-12-27T08:04:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35104,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-05",
+      "timeSchedule": "2026-12-27T08:05:00+01:00",
+      "time": "2026-12-27T08:05:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35105,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-06",
+      "timeSchedule": "2026-12-27T08:06:00+01:00",
+      "time": "2026-12-27T08:06:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35106,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-07",
+      "timeSchedule": "2026-12-27T08:07:00+01:00",
+      "time": "2026-12-27T08:07:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35107,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-08",
+      "timeSchedule": "2026-12-27T08:08:00+01:00",
+      "time": "2026-12-27T08:08:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35108,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-09",
+      "timeSchedule": "2026-12-27T08:09:00+01:00",
+      "time": "2026-12-27T08:09:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35109,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-10",
+      "timeSchedule": "2026-12-27T08:10:00+01:00",
+      "time": "2026-12-27T08:10:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35110,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-11",
+      "timeSchedule": "2026-12-27T08:11:00+01:00",
+      "time": "2026-12-27T08:11:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35111,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-12",
+      "timeSchedule": "2026-12-27T08:12:00+01:00",
+      "time": "2026-12-27T08:12:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35112,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-13",
+      "timeSchedule": "2026-12-27T08:13:00+01:00",
+      "time": "2026-12-27T08:13:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35113,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-14",
+      "timeSchedule": "2026-12-27T08:14:00+01:00",
+      "time": "2026-12-27T08:14:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35114,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-15",
+      "timeSchedule": "2026-12-27T08:15:00+01:00",
+      "time": "2026-12-27T08:15:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35115,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-16",
+      "timeSchedule": "2026-12-27T08:16:00+01:00",
+      "time": "2026-12-27T08:16:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35116,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-17",
+      "timeSchedule": "2026-12-27T08:17:00+01:00",
+      "time": "2026-12-27T08:17:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35117,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-18",
+      "timeSchedule": "2026-12-27T08:18:00+01:00",
+      "time": "2026-12-27T08:18:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35118,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-19",
+      "timeSchedule": "2026-12-27T08:19:00+01:00",
+      "time": "2026-12-27T08:19:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35119,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-20",
+      "timeSchedule": "2026-12-27T08:20:00+01:00",
+      "time": "2026-12-27T08:20:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35120,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-21",
+      "timeSchedule": "2026-12-27T08:21:00+01:00",
+      "time": "2026-12-27T08:21:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35121,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-22",
+      "timeSchedule": "2026-12-27T08:22:00+01:00",
+      "time": "2026-12-27T08:22:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35122,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-23",
+      "timeSchedule": "2026-12-27T08:23:00+01:00",
+      "time": "2026-12-27T08:23:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35123,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-24",
+      "timeSchedule": "2026-12-27T08:24:00+01:00",
+      "time": "2026-12-27T08:24:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35124,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-25",
+      "timeSchedule": "2026-12-27T08:25:00+01:00",
+      "time": "2026-12-27T08:25:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35125,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-26",
+      "timeSchedule": "2026-12-27T08:26:00+01:00",
+      "time": "2026-12-27T08:26:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35126,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-27",
+      "timeSchedule": "2026-12-27T08:27:00+01:00",
+      "time": "2026-12-27T08:27:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35127,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-28",
+      "timeSchedule": "2026-12-27T08:28:00+01:00",
+      "time": "2026-12-27T08:28:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35128,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-29",
+      "timeSchedule": "2026-12-27T08:29:00+01:00",
+      "time": "2026-12-27T08:29:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35129,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-30",
+      "timeSchedule": "2026-12-27T08:30:00+01:00",
+      "time": "2026-12-27T08:30:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35130,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-31",
+      "timeSchedule": "2026-12-27T08:31:00+01:00",
+      "time": "2026-12-27T08:31:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35131,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-32",
+      "timeSchedule": "2026-12-27T08:32:00+01:00",
+      "time": "2026-12-27T08:32:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35132,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-33",
+      "timeSchedule": "2026-12-27T08:33:00+01:00",
+      "time": "2026-12-27T08:33:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35133,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-34",
+      "timeSchedule": "2026-12-27T08:34:00+01:00",
+      "time": "2026-12-27T08:34:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35134,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-35",
+      "timeSchedule": "2026-12-27T08:35:00+01:00",
+      "time": "2026-12-27T08:35:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35135,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-36",
+      "timeSchedule": "2026-12-27T08:36:00+01:00",
+      "time": "2026-12-27T08:36:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35136,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-37",
+      "timeSchedule": "2026-12-27T08:37:00+01:00",
+      "time": "2026-12-27T08:37:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35137,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-38",
+      "timeSchedule": "2026-12-27T08:38:00+01:00",
+      "time": "2026-12-27T08:38:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35138,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-39",
+      "timeSchedule": "2026-12-27T08:39:00+01:00",
+      "time": "2026-12-27T08:39:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35139,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-40",
+      "timeSchedule": "2026-12-27T08:40:00+01:00",
+      "time": "2026-12-27T08:40:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35140,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-41",
+      "timeSchedule": "2026-12-27T08:41:00+01:00",
+      "time": "2026-12-27T08:41:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35141,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-42",
+      "timeSchedule": "2026-12-27T08:42:00+01:00",
+      "time": "2026-12-27T08:42:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35142,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-43",
+      "timeSchedule": "2026-12-27T08:43:00+01:00",
+      "time": "2026-12-27T08:43:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35143,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-44",
+      "timeSchedule": "2026-12-27T08:44:00+01:00",
+      "time": "2026-12-27T08:44:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35144,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-45",
+      "timeSchedule": "2026-12-27T08:45:00+01:00",
+      "time": "2026-12-27T08:45:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35145,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-46",
+      "timeSchedule": "2026-12-27T08:46:00+01:00",
+      "time": "2026-12-27T08:46:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35146,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-47",
+      "timeSchedule": "2026-12-27T08:47:00+01:00",
+      "time": "2026-12-27T08:47:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35147,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-48",
+      "timeSchedule": "2026-12-27T08:48:00+01:00",
+      "time": "2026-12-27T08:48:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35148,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-trunc-s-49",
+      "timeSchedule": "2026-12-27T08:49:00+01:00",
+      "time": "2026-12-27T08:49:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "101"
+      },
+      "platform": {
+        "name": "101"
+      },
+      "transport": {
+        "category": "S",
+        "line": {
+          "name": "S1"
+        },
+        "journeyNumber": 35149,
+        "journeyDescription": "S 1",
+        "type": "CITY_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000244",
+              "name": "Mannheim Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyCancelled": false
+    }
+  ]
+}

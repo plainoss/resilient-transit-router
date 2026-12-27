@@ -1,0 +1,11 @@
+stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,platform_code
+rv_sch,Schifferstadt,49.392911,8.364948,0,,1
+rv_man,Mannheim Hbf,49.479296,8.469531,0,,3
+rv_stu,Stuttgart Hbf,48.784084,9.181635,0,,6
+rv_bon,Bondorf (b Herrenberg),48.523555,8.827658,0,,2
+rv_sdk,Berlin Südkreuz,52.475047,13.365319,0,,4
+rv_ber,Berlin Hbf,52.525589,13.369548,0,,2
+rv_han,Hannover Hbf,52.376763,9.741016,0,,9
+rv_zur,Zürich HB,47.377847,8.540194,0,,7
+rv_fra,Frankfurt(Main)Hbf,50.107145,8.663789,0,,10
+rv_muc,München Hbf,48.140232,11.558335,0,,22

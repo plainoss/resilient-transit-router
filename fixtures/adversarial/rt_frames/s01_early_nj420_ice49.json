@@ -1,0 +1,30 @@
+{
+  "scenario": "S01",
+  "timestamp_iso": "2026-12-27T07:30:00+01:00",
+  "trip_updates": [
+    {
+      "trip_id": "T_S01_NJ420",
+      "start_date": "20261227",
+      "stops": [
+        {
+          "stop_sequence": 2,
+          "arr_delay_sec": -780
+        }
+      ]
+    },
+    {
+      "trip_id": "T_S01_ICE49",
+      "start_date": "20261227",
+      "stops": [
+        {
+          "stop_sequence": 1,
+          "dep_delay_sec": 0
+        },
+        {
+          "stop_sequence": 2,
+          "arr_delay_sec": -180
+        }
+      ]
+    }
+  ]
+}

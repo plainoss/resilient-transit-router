@@ -1,0 +1,3 @@
+agency_id,agency_name,agency_url,agency_timezone
+DB_REG,DB Regio AG,https://example.invalid/regio,Europe/Berlin
+SBB_REG,SBB Regional,https://example.invalid/sbb-reg,Europe/Berlin
