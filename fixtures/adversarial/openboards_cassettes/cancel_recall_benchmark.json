@@ -1,0 +1,813 @@
+{
+  "departures": [
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-canc-ld-01",
+      "timeSchedule": "2026-12-27T09:10:00+01:00",
+      "time": "2026-12-27T09:10:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 801,
+        "journeyDescription": "ICE 801",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000284",
+      "journeyId": "synthetic-canc-ld-02",
+      "timeSchedule": "2026-12-27T09:20:00+01:00",
+      "time": "2026-12-27T09:20:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 802,
+        "journeyDescription": "ICE 802",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "differingDestination": {
+        "evaNumber": "8000244",
+        "name": "Mannheim Hbf"
+      },
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000096",
+      "journeyId": "synthetic-canc-ld-03",
+      "timeSchedule": "2026-12-27T09:30:00+01:00",
+      "time": "2026-12-27T09:30:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 803,
+        "journeyDescription": "ICE 803",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyInfo": {
+        "journeyCancelled": true
+      }
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-canc-ld-04",
+      "timeSchedule": "2026-12-27T09:40:00+01:00",
+      "time": "2026-12-27T09:40:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 804,
+        "journeyDescription": "ICE 804",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": true
+      }
+    },
+    {
+      "evaNumber": "8000284",
+      "journeyId": "synthetic-canc-ld-05",
+      "timeSchedule": "2026-12-27T09:50:00+01:00",
+      "time": "2026-12-27T09:50:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 805,
+        "journeyDescription": "ICE 805",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000096",
+      "journeyId": "synthetic-canc-ld-06",
+      "timeSchedule": "2026-12-27T10:00:00+01:00",
+      "time": "2026-12-27T10:00:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 806,
+        "journeyDescription": "ICE 806",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "differingDestination": {
+        "evaNumber": "8000244",
+        "name": "Mannheim Hbf"
+      },
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-canc-ld-07",
+      "timeSchedule": "2026-12-27T10:10:00+01:00",
+      "time": "2026-12-27T10:10:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 807,
+        "journeyDescription": "ICE 807",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyInfo": {
+        "journeyCancelled": true
+      }
+    },
+    {
+      "evaNumber": "8000284",
+      "journeyId": "synthetic-canc-ld-08",
+      "timeSchedule": "2026-12-27T10:20:00+01:00",
+      "time": "2026-12-27T10:20:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 808,
+        "journeyDescription": "ICE 808",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": true
+      }
+    },
+    {
+      "evaNumber": "8000096",
+      "journeyId": "synthetic-canc-ld-09",
+      "timeSchedule": "2026-12-27T10:30:00+01:00",
+      "time": "2026-12-27T10:30:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 809,
+        "journeyDescription": "ICE 809",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-canc-ld-10",
+      "timeSchedule": "2026-12-27T10:40:00+01:00",
+      "time": "2026-12-27T10:40:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 810,
+        "journeyDescription": "ICE 810",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "differingDestination": {
+        "evaNumber": "8000244",
+        "name": "Mannheim Hbf"
+      },
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000284",
+      "journeyId": "synthetic-canc-ld-11",
+      "timeSchedule": "2026-12-27T10:50:00+01:00",
+      "time": "2026-12-27T10:50:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 811,
+        "journeyDescription": "ICE 811",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyInfo": {
+        "journeyCancelled": true
+      }
+    },
+    {
+      "evaNumber": "8000096",
+      "journeyId": "synthetic-canc-ld-12",
+      "timeSchedule": "2026-12-27T11:00:00+01:00",
+      "time": "2026-12-27T11:00:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 812,
+        "journeyDescription": "ICE 812",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": true
+      }
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-canc-ld-13",
+      "timeSchedule": "2026-12-27T11:10:00+01:00",
+      "time": "2026-12-27T11:10:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 813,
+        "journeyDescription": "ICE 813",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000284",
+      "journeyId": "synthetic-canc-ld-14",
+      "timeSchedule": "2026-12-27T11:20:00+01:00",
+      "time": "2026-12-27T11:20:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "7"
+      },
+      "platform": {
+        "name": "7"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 814,
+        "journeyDescription": "ICE 814",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "differingDestination": {
+        "evaNumber": "8000244",
+        "name": "Mannheim Hbf"
+      },
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000244",
+      "journeyId": "synthetic-canc-rv-01",
+      "timeSchedule": "2026-12-27T11:10:00+01:00",
+      "time": "2026-12-27T11:10:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "3"
+      },
+      "platform": {
+        "name": "3"
+      },
+      "transport": {
+        "category": "RE",
+        "line": {
+          "name": "RE 50"
+        },
+        "journeyNumber": 4101,
+        "journeyDescription": "RE 50",
+        "type": "REGIONAL_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000105",
+              "name": "Frankfurt(Main)Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000244",
+      "journeyId": "synthetic-canc-rv-02",
+      "timeSchedule": "2026-12-27T11:20:00+01:00",
+      "time": "2026-12-27T11:20:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "3"
+      },
+      "platform": {
+        "name": "3"
+      },
+      "transport": {
+        "category": "RE",
+        "line": {
+          "name": "RE 50"
+        },
+        "journeyNumber": 4102,
+        "journeyDescription": "RE 50",
+        "type": "REGIONAL_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000105",
+              "name": "Frankfurt(Main)Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": true
+      }
+    },
+    {
+      "evaNumber": "8000244",
+      "journeyId": "synthetic-canc-rv-03",
+      "timeSchedule": "2026-12-27T11:30:00+01:00",
+      "time": "2026-12-27T11:30:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "3"
+      },
+      "platform": {
+        "name": "3"
+      },
+      "transport": {
+        "category": "RE",
+        "line": {
+          "name": "RE 50"
+        },
+        "journeyNumber": 4103,
+        "journeyDescription": "RE 50",
+        "type": "REGIONAL_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000105",
+              "name": "Frankfurt(Main)Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000244",
+      "journeyId": "synthetic-canc-rv-04",
+      "timeSchedule": "2026-12-27T11:40:00+01:00",
+      "time": "2026-12-27T11:40:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "3"
+      },
+      "platform": {
+        "name": "3"
+      },
+      "transport": {
+        "category": "RE",
+        "line": {
+          "name": "RE 50"
+        },
+        "journeyNumber": 4104,
+        "journeyDescription": "RE 50",
+        "type": "REGIONAL_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000105",
+              "name": "Frankfurt(Main)Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": true
+      }
+    },
+    {
+      "evaNumber": "8000244",
+      "journeyId": "synthetic-canc-rv-05",
+      "timeSchedule": "2026-12-27T11:50:00+01:00",
+      "time": "2026-12-27T11:50:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "3"
+      },
+      "platform": {
+        "name": "3"
+      },
+      "transport": {
+        "category": "RE",
+        "line": {
+          "name": "RE 50"
+        },
+        "journeyNumber": 4105,
+        "journeyDescription": "RE 50",
+        "type": "REGIONAL_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000105",
+              "name": "Frankfurt(Main)Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000244",
+      "journeyId": "synthetic-canc-rv-06",
+      "timeSchedule": "2026-12-27T12:00:00+01:00",
+      "time": "2026-12-27T12:00:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "3"
+      },
+      "platform": {
+        "name": "3"
+      },
+      "transport": {
+        "category": "RE",
+        "line": {
+          "name": "RE 50"
+        },
+        "journeyNumber": 4106,
+        "journeyDescription": "RE 50",
+        "type": "REGIONAL_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000105",
+              "name": "Frankfurt(Main)Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": true,
+      "journeyInfo": {
+        "journeyCancelled": true
+      }
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-ok-ld-01",
+      "timeSchedule": "2026-12-27T09:15:00+01:00",
+      "time": "2026-12-27T09:17:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "8"
+      },
+      "platform": {
+        "name": "8"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 901,
+        "journeyDescription": "ICE 901",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-ok-ld-02",
+      "timeSchedule": "2026-12-27T09:30:00+01:00",
+      "time": "2026-12-27T09:32:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "8"
+      },
+      "platform": {
+        "name": "8"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 902,
+        "journeyDescription": "ICE 902",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-ok-ld-03",
+      "timeSchedule": "2026-12-27T09:45:00+01:00",
+      "time": "2026-12-27T09:47:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "8"
+      },
+      "platform": {
+        "name": "8"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 903,
+        "journeyDescription": "ICE 903",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-ok-ld-04",
+      "timeSchedule": "2026-12-27T10:00:00+01:00",
+      "time": "2026-12-27T10:02:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "8"
+      },
+      "platform": {
+        "name": "8"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 904,
+        "journeyDescription": "ICE 904",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    },
+    {
+      "evaNumber": "8000105",
+      "journeyId": "synthetic-ok-ld-05",
+      "timeSchedule": "2026-12-27T10:15:00+01:00",
+      "time": "2026-12-27T10:17:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "8"
+      },
+      "platform": {
+        "name": "8"
+      },
+      "transport": {
+        "category": "ICE",
+        "journeyNumber": 905,
+        "journeyDescription": "ICE 905",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000261",
+              "name": "M\u00fcnchen Hbf"
+            }
+          ]
+        }
+      },
+      "cancelled": false,
+      "journeyInfo": {
+        "journeyCancelled": false
+      }
+    }
+  ]
+}

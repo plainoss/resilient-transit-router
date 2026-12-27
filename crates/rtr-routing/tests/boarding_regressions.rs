@@ -774,6 +774,8 @@ fn next_leg_track_uses_boarding_position_not_origin_pos_zero() {
             stop_events: Vec::new(),
             update_ts: None,
             track_overrides: vec![(0, "6".into()), (1, "1".into())],
+            dep_track_overrides: Vec::new(),
+            arr_track_overrides: Vec::new(),
             platform_ifopt_overrides: vec![(1, "de:08000:2:0:1".into())],
             coupling_hints: Vec::new(),
             vehicle_sequence_available: None,

@@ -1,0 +1,457 @@
+{
+  "version": 1,
+  "description": "Shared Rust (rtr_serve::planner_views::prune_slower_connections) <-> TS (web-app/src/utils.ts::pruneSlowerConnections) contract.",
+  "cases": [
+    {
+      "id": "same_min_fb_dom_ic87_mex14_decoy",
+      "best_tradeoff_id": "it_clean",
+      "deadline_min": null,
+      "items": [
+        {
+          "id": "it_decoy",
+          "dep_min": 761,
+          "scheduled_arr_min": 886,
+          "eff_arr_min": 886.0,
+          "eff_dur_min": 125.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.0,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 852.0,
+          "cvar90_arr_min": 860.0,
+          "expected_duration_min": 91.0,
+          "legs": [
+            {
+              "trip_id": "t_re1",
+              "live_canceled": false,
+              "p_cancel": 0.01,
+              "live_delay_min": 0.0,
+              "expected_arr_delay_min": 1.0
+            },
+            {
+              "trip_id": "t_ic87",
+              "live_canceled": false,
+              "p_cancel": 0.01,
+              "live_delay_min": 0.0,
+              "expected_arr_delay_min": 2.0
+            },
+            {
+              "trip_id": "t_mex14_late",
+              "live_canceled": false,
+              "p_cancel": 0.01,
+              "live_delay_min": 0.0,
+              "expected_arr_delay_min": 1.0
+            }
+          ],
+          "transfer_nodes": [
+            {
+              "effective_buffer_min": 2,
+              "scheduled_buffer_min": 2,
+              "floor_walk_min": 6,
+              "min_transfer_min": 7,
+              "catch_prob": 0.0,
+              "top_fallback_trip_id": "t_mex14_direct"
+            },
+            {
+              "effective_buffer_min": 10,
+              "scheduled_buffer_min": 10,
+              "floor_walk_min": 5,
+              "min_transfer_min": 5,
+              "catch_prob": 0.9,
+              "top_fallback_trip_id": null
+            }
+          ]
+        },
+        {
+          "id": "it_clean",
+          "dep_min": 761,
+          "scheduled_arr_min": 851,
+          "eff_arr_min": 851.0,
+          "eff_dur_min": 90.0,
+          "transfers": 1,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.92,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 855.0,
+          "cvar90_arr_min": 870.0,
+          "expected_duration_min": 94.0,
+          "legs": [
+            {
+              "trip_id": "t_re1",
+              "live_canceled": false,
+              "p_cancel": 0.01,
+              "live_delay_min": 0.0,
+              "expected_arr_delay_min": 1.0
+            },
+            {
+              "trip_id": "t_mex14_direct",
+              "live_canceled": false,
+              "p_cancel": 0.01,
+              "live_delay_min": 0.0,
+              "expected_arr_delay_min": 2.0
+            }
+          ],
+          "transfer_nodes": [
+            {
+              "effective_buffer_min": 15,
+              "scheduled_buffer_min": 15,
+              "floor_walk_min": 6,
+              "min_transfer_min": 7,
+              "catch_prob": 0.92,
+              "top_fallback_trip_id": null
+            }
+          ]
+        }
+      ],
+      "expected_pruned_by": {
+        "it_decoy": {
+          "witness_id": "it_clean",
+          "reason": "overtaken"
+        }
+      }
+    },
+    {
+      "id": "same_min_stoch_dom_order_independent",
+      "best_tradeoff_id": "it_fast_2tx",
+      "deadline_min": null,
+      "items": [
+        {
+          "id": "it_detour_3tx",
+          "dep_min": 911,
+          "scheduled_arr_min": 1125,
+          "eff_arr_min": 1125.0,
+          "eff_dur_min": 214.0,
+          "transfers": 3,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.72,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 1135.0,
+          "cvar90_arr_min": 1165.0,
+          "expected_duration_min": 224.0,
+          "legs": [
+            {
+              "trip_id": "t_a",
+              "live_canceled": false,
+              "p_cancel": 0.01,
+              "live_delay_min": 0.0,
+              "expected_arr_delay_min": 2.0
+            }
+          ],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_fast_2tx",
+          "dep_min": 911,
+          "scheduled_arr_min": 1090,
+          "eff_arr_min": 1090.0,
+          "eff_dur_min": 179.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.88,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 1096.0,
+          "cvar90_arr_min": 1120.0,
+          "expected_duration_min": 185.0,
+          "legs": [
+            {
+              "trip_id": "t_b",
+              "live_canceled": false,
+              "p_cancel": 0.01,
+              "live_delay_min": 0.0,
+              "expected_arr_delay_min": 2.0
+            }
+          ],
+          "transfer_nodes": []
+        }
+      ],
+      "expected_pruned_by": {
+        "it_detour_3tx": {
+          "witness_id": "it_fast_2tx",
+          "reason": "overtaken"
+        }
+      }
+    },
+    {
+      "id": "duplicate_canceled_origin_leg_collapse",
+      "best_tradeoff_id": null,
+      "deadline_min": null,
+      "items": [
+        {
+          "id": "it_canc_slow",
+          "dep_min": 600,
+          "scheduled_arr_min": 780,
+          "eff_arr_min": 780.0,
+          "eff_dur_min": 180.0,
+          "transfers": 2,
+          "is_canceled": true,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.0,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": null,
+          "cvar90_arr_min": null,
+          "expected_duration_min": null,
+          "legs": [
+            {
+              "trip_id": "t_canc0",
+              "live_canceled": true,
+              "p_cancel": 1.0,
+              "live_delay_min": null,
+              "expected_arr_delay_min": null
+            }
+          ],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_canc_fast",
+          "dep_min": 600,
+          "scheduled_arr_min": 740,
+          "eff_arr_min": 740.0,
+          "eff_dur_min": 140.0,
+          "transfers": 1,
+          "is_canceled": true,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.0,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": null,
+          "cvar90_arr_min": null,
+          "expected_duration_min": null,
+          "legs": [
+            {
+              "trip_id": "t_canc0",
+              "live_canceled": true,
+              "p_cancel": 1.0,
+              "live_delay_min": null,
+              "expected_arr_delay_min": null
+            }
+          ],
+          "transfer_nodes": []
+        }
+      ],
+      "expected_pruned_by": {
+        "it_canc_slow": {
+          "witness_id": "it_canc_fast",
+          "reason": "overtaken"
+        }
+      }
+    },
+    {
+      "id": "deadline_guard_protects_higher_p_deadline",
+      "best_tradeoff_id": "it_later_fast",
+      "deadline_min": 900.0,
+      "items": [
+        {
+          "id": "it_early_safe_dl",
+          "dep_min": 700,
+          "scheduled_arr_min": 875,
+          "eff_arr_min": 875.0,
+          "eff_dur_min": 175.0,
+          "transfers": 0,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 1.0,
+          "prob_arrive_by_deadline": 0.92,
+          "expected_arr_min": 880.0,
+          "cvar90_arr_min": 895.0,
+          "expected_duration_min": 180.0,
+          "legs": [
+            {
+              "trip_id": "t_dl1",
+              "live_canceled": false,
+              "p_cancel": 0.01,
+              "live_delay_min": 0.0,
+              "expected_arr_delay_min": 3.0
+            }
+          ],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_later_fast",
+          "dep_min": 720,
+          "scheduled_arr_min": 875,
+          "eff_arr_min": 875.0,
+          "eff_dur_min": 155.0,
+          "transfers": 0,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 1.0,
+          "prob_arrive_by_deadline": 0.65,
+          "expected_arr_min": 880.0,
+          "cvar90_arr_min": 895.0,
+          "expected_duration_min": 160.0,
+          "legs": [
+            {
+              "trip_id": "t_dl2",
+              "live_canceled": false,
+              "p_cancel": 0.01,
+              "live_delay_min": 0.0,
+              "expected_arr_delay_min": 3.0
+            }
+          ],
+          "transfer_nodes": []
+        }
+      ],
+      "expected_pruned_by": {}
+    },
+    {
+      "id": "same_min_reliability_inversion_back_prunes_noisy_sibling_and_redirects_witness",
+      "best_tradeoff_id": null,
+      "deadline_min": null,
+      "items": [
+        {
+          "id": "it_a2eecf978efe",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.112,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 982.4,
+          "cvar90_arr_min": 1009.7,
+          "expected_duration_min": 155.4,
+          "legs": [],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_9e2104de73e2",
+          "dep_min": 827,
+          "scheduled_arr_min": 983,
+          "eff_arr_min": 983.0,
+          "eff_dur_min": 156.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.128,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 983.2,
+          "cvar90_arr_min": 1010.8,
+          "expected_duration_min": 156.2,
+          "legs": [],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_c1ebb711f91c",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.865,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 983.3,
+          "cvar90_arr_min": 1008.4,
+          "expected_duration_min": 156.3,
+          "legs": [],
+          "transfer_nodes": []
+        }
+      ],
+      "expected_pruned_by": {
+        "it_a2eecf978efe": {
+          "witness_id": "it_c1ebb711f91c",
+          "reason": "overtaken"
+        },
+        "it_9e2104de73e2": {
+          "witness_id": "it_c1ebb711f91c",
+          "reason": "overtaken"
+        }
+      }
+    },
+    {
+      "id": "same_min_back_prune_normal_dominates_noisy_late_catch_symmetrically",
+      "best_tradeoff_id": null,
+      "deadline_min": null,
+      "items": [
+        {
+          "id": "it_late_noisy",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": true,
+          "prob_no_missed_transfer": 0.112,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 982.4,
+          "cvar90_arr_min": 1009.7,
+          "expected_duration_min": 155.4,
+          "legs": [],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_normal_reliable",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.865,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 983.3,
+          "cvar90_arr_min": 1008.4,
+          "expected_duration_min": 156.3,
+          "legs": [],
+          "transfer_nodes": []
+        }
+      ],
+      "expected_pruned_by": {
+        "it_late_noisy": {
+          "witness_id": "it_normal_reliable",
+          "reason": "overtaken"
+        }
+      }
+    },
+    {
+      "id": "same_min_back_prune_higher_transfer_never_prunes_fewer_transfer_sibling",
+      "best_tradeoff_id": null,
+      "deadline_min": null,
+      "items": [
+        {
+          "id": "it_1tr_fast",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 1,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.8,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 980.0,
+          "cvar90_arr_min": 1005.0,
+          "expected_duration_min": 153.0,
+          "legs": [],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_3tr_slower",
+          "dep_min": 827,
+          "scheduled_arr_min": 978,
+          "eff_arr_min": 978.0,
+          "eff_dur_min": 151.0,
+          "transfers": 3,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.91,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 982.0,
+          "cvar90_arr_min": 1010.0,
+          "expected_duration_min": 155.0,
+          "legs": [],
+          "transfer_nodes": []
+        }
+      ],
+      "expected_pruned_by": {}
+    }
+  ]
+}

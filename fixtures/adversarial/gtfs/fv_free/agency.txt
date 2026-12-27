@@ -1,0 +1,5 @@
+agency_id,agency_name,agency_url,agency_timezone
+DB,DB Fernverkehr AG,https://example.invalid/db,Europe/Berlin
+OEBB,ÖBB-Personenverkehr,https://example.invalid/oebb,Europe/Berlin
+FLX,FlixTrain,https://example.invalid/flx,Europe/Berlin
+SBB,SBB CFF FFS,https://example.invalid/sbb,Europe/Berlin

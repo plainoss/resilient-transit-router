@@ -25,6 +25,7 @@ import {
   computeTimeRangeLabel,
   computeTimelineTicks,
   computeWindowRanking,
+  condenseSameDepartureRows,
   deadlineBannerState,
   deduplicateItineraries,
   fastestFilterLabel,
@@ -84,6 +85,7 @@ export function PlannerPage() {
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [, setSortTick] = useState(0);
   const frozenOrderRef = useRef<{ key: string; ids: string[] }>({ key: '', ids: [] });
+  const stableOrderedRef = useRef<typeof allItins>([]);
   const compact = useCompactView(720);
   const phoneCompact = useCompactView(480);
   /** Row whose on-screen offset is held constant while pages are merged in (scroll anchoring). */
@@ -232,10 +234,9 @@ export function PlannerPage() {
 
   const afterFastStart = fastestPool.filter((r) => r.dep_min >= baseStart);
   if (search.timeMode !== 'arr' && fastestInWin.length < Math.min(6, afterFastStart.length)) {
-    fastestInWin = afterFastStart.slice(0, Math.min(6, afterFastStart.length));
-    if (fastestInWin.length > 0) {
-      winMax = Math.max(winMax, fastestInWin[fastestInWin.length - 1].dep_min);
-    }
+    const expandedEnd = afterFastStart[Math.min(6, afterFastStart.length) - 1].dep_min;
+    winMax = Math.max(winMax, expandedEnd);
+    fastestInWin = afterFastStart.filter((r) => r.dep_min <= winMax);
   }
 
   const allInWin =
@@ -324,6 +325,27 @@ export function PlannerPage() {
   } else {
     frozenOrderRef.current = { key: freezeKey, ids: freshIds };
   }
+
+  if (
+    stableOrderedRef.current.length !== ordered.length ||
+    stableOrderedRef.current.some((item, i) => item !== ordered[i])
+  ) {
+    stableOrderedRef.current = ordered;
+  }
+  const stableOrdered = stableOrderedRef.current;
+
+  const condensedGroups = useMemo(
+    () =>
+      condenseSameDepartureRows(stableOrdered, {
+        enabled: fastestOnly,
+        isPast: (it) => isItineraryPast(it, activeDataDate, todayISO, nowMin),
+        isInProgress: (it) => isItineraryInProgress(it, activeDataDate, todayISO, nowMin),
+        isAfterDeadline: (it) =>
+          dlCutoffMin != null && !isItineraryCanceled(it) && itinEffArr(it) > dlCutoffMin,
+      }),
+    [stableOrdered, fastestOnly, activeDataDate, todayISO, nowMin, dlCutoffMin]
+  );
+  const condensedAltCount = ordered.length - condensedGroups.length;
 
   const vbW = compact ? (phoneCompact ? 344 : 520) : 680;
   const plotW = compact ? (phoneCompact ? 336 : 512) : 510;
@@ -738,14 +760,20 @@ export function PlannerPage() {
                 <>
                   <strong>Searching…</strong> · {rangeLabel}
                 </>
-              ) : fastestOnly && hiddenInWin > 0 ? (
+              ) : fastestOnly && (hiddenInWin > 0 || condensedAltCount > 0) ? (
                 <>
-                  <strong>{ordered.length} fastest</strong> ({hiddenInWin} slower hidden) · {rangeLabel}
+                  <strong>{condensedGroups.length} fastest</strong> (
+                  {condensedAltCount > 0
+                    ? `+${condensedAltCount} alt${condensedAltCount === 1 ? '' : 's'}${
+                        hiddenInWin > 0 ? `, ${hiddenInWin} slower hidden` : ''
+                      }`
+                    : `${hiddenInWin} slower hidden`}
+                  ) · {rangeLabel}
                 </>
               ) : (
                 <>
                   <strong>
-                    {ordered.length} {ordered.length === 1 ? 'connection' : 'connections'}
+                    {condensedGroups.length} {condensedGroups.length === 1 ? 'connection' : 'connections'}
                   </strong>{' '}
                   · {rangeLabel}
                 </>
@@ -941,7 +969,8 @@ export function PlannerPage() {
             </div>
           )}
 
-          {ordered.map((r, rowIdx) => {
+          {condensedGroups.map((group, rowIdx) => {
+            const r = group.primary;
             const isCanceled = isItineraryCanceled(r);
             const isPast = isPastRow(r);
             const isInProgress = isInProgressRow(r);
@@ -949,7 +978,7 @@ export function PlannerPage() {
             const showDeadlineDivider =
               dlCutoffMin != null &&
               afterDeadline &&
-              (rowIdx === 0 || !isPastDeadline(ordered[rowIdx - 1]));
+              (rowIdx === 0 || !isPastDeadline(condensedGroups[rowIdx - 1].primary));
             const isGlobalBest = !isCanceled && !isPast && !isInProgress && !afterDeadline && r.id === routeData?.best_tradeoff_id;
             const isWinBest = !isCanceled && !isPast && !isInProgress && !afterDeadline && !isGlobalBest && wActive && r.id === bestInWinId;
             const prunedInfo = hiddenBy.get(r.id);
@@ -964,6 +993,10 @@ export function PlannerPage() {
               <ItineraryRow
                 key={r.id}
                 r={r}
+                alternatives={group.alternatives}
+                dataKey={dataKey}
+                bestTradeoffId={routeData?.best_tradeoff_id ?? null}
+                bestInWinId={wActive ? bestInWinId : null}
                 loading={loading}
                 isPast={isPast}
                 isInProgress={isInProgress}

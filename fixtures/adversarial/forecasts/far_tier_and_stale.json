@@ -1,0 +1,25 @@
+{
+  "scenario": "S11",
+  "near_tier_horizon_min": 30,
+  "far_tier_horizon_min": 1080,
+  "beyond_horizon_days": 5,
+  "stale_expected_delay_min": 4.0,
+  "direct_live_delay_min": 30.0,
+  "pmf15": [
+    0.55,
+    0.2,
+    0.1,
+    0.06,
+    0.04,
+    0.02,
+    0.01,
+    0.005,
+    0.005,
+    0.003,
+    0.003,
+    0.002,
+    0.001,
+    0.0005,
+    0.0005
+  ]
+}

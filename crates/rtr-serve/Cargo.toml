@@ -31,3 +31,4 @@ tracing = "0.1"
 [dev-dependencies]
 prost = { version = "0.13", default-features = false, features = ["std", "prost-derive"] }
 tokio = { version = "1.54", features = ["full"] }
+proptest.workspace = true

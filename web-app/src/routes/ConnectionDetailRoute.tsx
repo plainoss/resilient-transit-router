@@ -35,6 +35,7 @@ import {
   connectionOkColor,
   customWalkInfeasibleSummary,
   deadlineBannerState,
+  detailDroppedItineraryState,
   detailVerdict,
   displayLegEstArrDelay,
   effectiveLegBoardingSuggestion,
@@ -42,6 +43,7 @@ import {
   fmtDur,
   fmtFeedFreshness,
   fmtTime,
+  fmtTransferSpan,
   formatBoardingBucket,
   formatBoardingLabel,
   formatBoardingSavings,
@@ -66,6 +68,7 @@ import {
   shouldResetHubWalkOnStep,
   shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
+  simulatedTransferGapMin,
   targetProb,
   todayLocalISO,
   transferRiskAssessment,
@@ -127,12 +130,24 @@ export function ConnectionDetailRoute() {
   const hasSimCancel = Boolean(
     rawIt?.legs.some((lg) => simOverrides[lg.trip_id]?.canceled)
   );
-  const isInfeasibleCustomWalk = Boolean(
-    !foundIt && !loading && hasCustomWalks && !hasSimCancel && lastItinRef.current?.key === itinKey
+  const hasSimDelayOnIt = Boolean(
+    rawIt?.legs.some((lg) => {
+      const ov = simOverrides[lg.trip_id];
+      return Boolean(ov && !ov.canceled && ov.delayMin !== 0);
+    })
   );
-  const isDepartedFromLive = Boolean(
-    !foundIt && !loading && !hasCustomWalks && !hasSimCancel && lastItinRef.current?.key === itinKey
-  );
+  const droppedState = detailDroppedItineraryState({
+    foundIt: Boolean(foundIt),
+    loading,
+    hasSameKeyCache: lastItinRef.current?.key === itinKey,
+    hasCustomWalks,
+    hasSimCancel,
+    hasSimDelay: hasSimDelayOnIt,
+  });
+  const isSimDelayDropped = droppedState === 'sim_delay_dropped';
+  const isInfeasibleCustomWalk = droppedState === 'infeasible_custom_walk';
+  const isDepartedFromLive = droppedState === 'departed_from_live';
+  const isMetricsStale = isInfeasibleCustomWalk || isSimDelayDropped;
   const it = useMemo(
     () => (rawIt ? applyOptimisticSimCancel(rawIt, simOverrides) : null),
     [rawIt, simOverrides]
@@ -514,7 +529,7 @@ export function ConnectionDetailRoute() {
   const activeDataDate = routeData?.date || tripDate;
   const isDetailPast = it ? isItineraryPast(it, activeDataDate, berlinDate, nowMin) : false;
   const isDetailInProgress = it ? isItineraryInProgress(it, activeDataDate, berlinDate, nowMin) : false;
-  const verdict = isInfeasibleCustomWalk
+  const verdict = isMetricsStale
     ? null
     : detailVerdict(it, routeData, dlImpossible, dlStr, {
         isPast: isDetailPast,
@@ -534,6 +549,8 @@ export function ConnectionDetailRoute() {
     map['hero:canceled'] = it.is_canceled ? '1' : '0';
     map['hero:ok'] = it.is_canceled
       ? 'X'
+      : isSimDelayDropped
+      ? 'SIMDROP'
       : isInfeasibleCustomWalk
       ? 'INF'
       : it.transfers === 0
@@ -583,7 +600,7 @@ export function ConnectionDetailRoute() {
       }
     });
     return map;
-  }, [it, isInfeasibleCustomWalk, fcLabel.short, simOverrides, live?.simulated_trip_ids, expandedInlineLegs, tripDate, tripCacheTick]);
+  }, [it, isSimDelayDropped, isInfeasibleCustomWalk, fcLabel.short, simOverrides, live?.simulated_trip_ids, expandedInlineLegs, tripDate, tripCacheTick]);
 
   const detailFlashMap = useLiveFlashMap(`${depId}|${tripDate}|${detailSimKey}`, detailFlashValues);
 
@@ -825,6 +842,30 @@ export function ConnectionDetailRoute() {
                       </button>
                     </div>
                   )}
+                  {isSimDelayDropped && (
+                    <div className="status-banner status-banner-bad" role="alert" style={{ marginBottom: '0.5rem' }}>
+                      <IconWarning size={16} />
+                      <span>
+                        <strong>Missed under what-if delay</strong> · The simulated delay breaks this connection or shifts it out of the current window.
+                      </span>
+                      <div style={{ display: 'flex', gap: '0.5rem', marginLeft: 'auto', flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-danger-outline btn-sm"
+                          onClick={() => clearSim()}
+                        >
+                          Reset
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-tonal btn-sm"
+                          onClick={handleViewAlternatives}
+                        >
+                          View alternatives
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {isDepartedFromLive && (
                     <div className="status-banner" style={{ marginBottom: '0.5rem' }}>
                       <IconWarning size={16} />
@@ -877,21 +918,21 @@ export function ConnectionDetailRoute() {
                         )}
                         <span>{verdict.text}</span>
                       </span>
-                      {!it.is_canceled && it.has_delayed_earlier_catch && (
+                      {!isMetricsStale && !it.is_canceled && it.has_delayed_earlier_catch && (
                         <span className="badge badge-mid" title="Catches an earlier-scheduled train currently running late">
                           Late catch
                         </span>
                       )}
                       <span
                         id="detail-modal-ok"
-                        aria-busy={(!it.is_canceled && !isInfeasibleCustomWalk && loading) || undefined}
+                        aria-busy={(!it.is_canceled && !isMetricsStale && loading) || undefined}
                         className={`hero-ok-pill ${
-                          !it.is_canceled && !isInfeasibleCustomWalk && loading ? 'tone-neutral' : okTone
+                          !it.is_canceled && !isMetricsStale && loading ? 'tone-neutral' : okTone
                         }${rtFlashClass(detailFlashMap['hero:ok'])}`}
                       >
                         {it.is_canceled
                           ? 'Canceled'
-                          : loading && !isInfeasibleCustomWalk
+                          : loading && !isMetricsStale
                           ? 'Updating…'
                           : it.transfers === 0
                           ? 'Direct train'
@@ -915,14 +956,27 @@ export function ConnectionDetailRoute() {
                               {fmtTime(it.scheduled_arr_min)}
                             </span>
                           </>
-                        ) : it.metrics?.expected_arr_min != null ? (
+                        ) : !isSimDelayDropped && it.metrics?.expected_arr_min != null ? (
                           `${fmtTime(itinEstDepMin(it))} → ~${fmtTime(it.metrics.expected_arr_min)}`
                         ) : (
-                          `${fmtTime(itinEstDepMin(it))} → ${fmtTime(it.scheduled_arr_min)}`
+                          `${fmtTime(
+                            isSimDelayDropped && it.legs[0]
+                              ? (() => {
+                                  const l0 = it.legs[0];
+                                  const sd = simulatedLegDelayMin(l0, simOverrides, live?.simulated_trip_ids);
+                                  const d0 =
+                                    sd != null && sd > 0
+                                      ? Math.max(legEstDepDelay(l0), Math.round(sd))
+                                      : legEstDepDelay(l0);
+                                  return l0.dep_min + Math.round(d0);
+                                })()
+                              : itinEstDepMin(it)
+                          )} → ${fmtTime(it.scheduled_arr_min)}`
                         )}
                       </strong>
                       <div className="hero-plan-dur">
                         {!it.is_canceled &&
+                        !isSimDelayDropped &&
                         (itinEstDepMin(it) !== it.dep_min ||
                           (it.metrics?.expected_arr_min != null &&
                             Math.round(it.metrics.expected_arr_min) !== it.scheduled_arr_min))
@@ -935,8 +989,10 @@ export function ConnectionDetailRoute() {
                       </div>
                     </div>
                     {!verdict && !it.is_canceled && (() => {
-                      const isHeroUpdating = loading && !isInfeasibleCustomWalk;
-                      const okPillText = isInfeasibleCustomWalk
+                      const isHeroUpdating = loading && !isMetricsStale;
+                      const okPillText = isSimDelayDropped
+                        ? 'Missed under what-if'
+                        : isInfeasibleCustomWalk
                         ? 'Infeasible with custom walk'
                         : isHeroUpdating
                         ? 'Updating…'
@@ -947,20 +1003,20 @@ export function ConnectionDetailRoute() {
                         : fcLabel.short;
                       return (
                         <div className="hero-eyebrow">
-                          {!isInfeasibleCustomWalk && isDetailPast && okPillText !== 'Already ran' && (
+                          {!isMetricsStale && isDetailPast && okPillText !== 'Already ran' && (
                             <span className="badge badge-neutral">Already ran</span>
                           )}
-                          {!isInfeasibleCustomWalk && !isDetailPast && isDetailInProgress && (
+                          {!isMetricsStale && !isDetailPast && isDetailInProgress && (
                             <span className="badge badge-neutral">In progress</span>
                           )}
-                          {!isInfeasibleCustomWalk && it.has_delayed_earlier_catch && (
+                          {!isMetricsStale && it.has_delayed_earlier_catch && (
                             <span className="badge badge-mid">Late catch</span>
                           )}
                           <span
                             id="detail-modal-ok"
                             aria-busy={isHeroUpdating || undefined}
                             className={`hero-ok-pill ${
-                              isInfeasibleCustomWalk
+                              isMetricsStale
                                 ? 'tone-bad'
                                 : isHeroUpdating
                                 ? 'tone-neutral'
@@ -981,7 +1037,7 @@ export function ConnectionDetailRoute() {
                     </div>
                   )}
 
-                  {!it.is_canceled && !isInfeasibleCustomWalk && (
+                  {!it.is_canceled && !isMetricsStale && (
                     <div
                       className={`hero-kpis${loading ? ' is-updating' : ''}`}
                       aria-busy={loading || undefined}
@@ -1055,7 +1111,7 @@ export function ConnectionDetailRoute() {
                   <div className="section-head">
                     <h4>Itinerary &amp; transfers</h4>
                     <span className="muted itin-fresh-key">
-                      {!it.is_canceled && it.transfers > 0
+                      {!it.is_canceled && !isSimDelayDropped && it.transfers > 0
                         ? `If on plan: arr ${fmtTime(itinEstArrMin(it))} (${fmtDur(
                             Math.max(
                               1,
@@ -1608,13 +1664,31 @@ export function ConnectionDetailRoute() {
                               : walkKindLabel
                               ? `${activeWalkMin}m ${walkKindLabel}`
                               : `${activeWalkMin}m walk`;
-                            const fmtMargin = (m: number) => (m >= 0 ? `+${m}m` : `${m}m`);
+                            const fmtMargin = (m: number) => {
+                              const r = Math.round(m) || 0;
+                              return r >= 0 ? `+${fmtTransferSpan(r)}` : fmtTransferSpan(r);
+                            };
                             // The catch % assumes only part of an announced departure delay on the next
                             // train materialises (door-closing haircut + recovery discount); show that
                             // planning margin next to the announced one so both agree with the %.
                             const modelPuf =
                               tn.credited_buffer_min != null ? tn.credited_buffer_min - tn.min_transfer_min : null;
                             const isWalkTooLong = isInfeasibleCustomWalk && isCustomWalk && activeWalkMin > effBuf;
+                            const nextSimDelayMin = nextLg
+                              ? simulatedLegDelayMin(nextLg, simOverrides, live?.simulated_trip_ids)
+                              : null;
+                            const nextDbDepD = nextLg ? legDbDepDelay(nextLg) : null;
+                            const simGapMin = simulatedTransferGapMin({
+                              isSimDelayDropped,
+                              scheduledBufferMin: tn.scheduled_buffer_min,
+                              prevArrMin: lg.arr_min,
+                              nextDepMin: nextLg?.dep_min ?? null,
+                              prevDbArrDelayMin: dbArrD,
+                              nextDbDepDelayMin: nextDbDepD,
+                              prevSimDelayMin: simDelayMin,
+                              nextSimDelayMin,
+                            });
+                            const isSimBrokenTransfer = simGapMin != null && simGapMin < activeWalkMin;
                             const hasCanceledLeg = Boolean(
                               nextLg?.live_canceled ||
                                 lg.live_canceled ||
@@ -1623,8 +1697,12 @@ export function ConnectionDetailRoute() {
                             );
                             const marginLabel = hasCanceledLeg
                               ? ''
+                              : isSimDelayDropped
+                              ? isSimBrokenTransfer
+                                ? `Missed under what-if (${fmtTransferSpan(simGapMin)} gap · needs ${activeWalkMin}m)`
+                                : 'Unavailable under what-if delay'
                               : isWalkTooLong
-                              ? `Needs ${activeWalkMin}m (only ${effBuf}m gap)`
+                              ? `Needs ${activeWalkMin}m (only ${fmtTransferSpan(effBuf)} gap)`
                               : `${fmtMargin(puf)} ${
                                   tn.is_delayed_earlier_catch ? 'live margin' : 'buffer'
                                 }${modelPuf != null && modelPuf < puf ? ` (model plans ${fmtMargin(modelPuf)})` : ''}`;
@@ -1660,7 +1738,13 @@ export function ConnectionDetailRoute() {
                               <div className={`itin-transfer-wrap ${li === selectedTransferIdx ? 'is-selected' : ''}`}>
                                 <div className="itin-transfer-row itin-transfer-ledger">
                                   <div className="ledger-span2-muted">
-                                    {tn.is_delayed_earlier_catch ? `~${effBuf}m` : `${effBuf}m`}
+                                    {isSimDelayDropped
+                                      ? simGapMin != null
+                                        ? fmtTransferSpan(simGapMin)
+                                        : '—'
+                                      : tn.is_delayed_earlier_catch
+                                      ? `~${fmtTransferSpan(effBuf)}`
+                                      : fmtTransferSpan(effBuf)}
                                   </div>
                                   <div className="itin-spine-col" aria-hidden="true">
                                     <span className="itin-track-dashed" />
@@ -1689,7 +1773,7 @@ export function ConnectionDetailRoute() {
                                             Reset ({defWalk}m)
                                           </button>
                                         )}
-                                        {tn.likely_hold_max_min && tn.likely_hold_max_min > 0 ? (
+                                        {!isSimDelayDropped && tn.likely_hold_max_min && tn.likely_hold_max_min > 0 ? (
                                           <span
                                             className="itin-hold-badge"
                                             title={tn.hold_policy_label || 'Data-driven Anschlussaufnahme hold'}
@@ -1702,17 +1786,23 @@ export function ConnectionDetailRoute() {
                                           <button
                                             type="button"
                                             className={`itin-catch-pill ${
-                                              isWalkPending && !hasCanceledLeg
+                                              isWalkPending && !hasCanceledLeg && !isSimDelayDropped
                                                 ? 'badge-neutral'
-                                                : isWalkTooLong
+                                                : isWalkTooLong || isSimBrokenTransfer
                                                 ? 'badge-bad'
+                                                : isSimDelayDropped
+                                                ? 'tone-neutral'
                                                 : trTone
                                             } itin-catch-btn`}
-                                            aria-busy={isWalkPending && !hasCanceledLeg ? true : undefined}
+                                            aria-busy={isWalkPending && !hasCanceledLeg && !isSimDelayDropped ? true : undefined}
                                             onClick={selectTransfer}
                                             aria-label={`Select ${hubShort} transfer risk (${
                                               hasCanceledLeg
                                                 ? risk?.reason || 'Canceled'
+                                                : isSimDelayDropped
+                                                ? isSimBrokenTransfer
+                                                  ? 'Missed under what-if delay'
+                                                  : 'Unavailable under what-if delay'
                                                 : isWalkPending
                                                 ? 'Updating transfer odds'
                                                 : isWalkTooLong
@@ -1724,6 +1814,10 @@ export function ConnectionDetailRoute() {
                                           >
                                             {hasCanceledLeg
                                               ? 'Unavailable'
+                                              : isSimDelayDropped
+                                              ? isSimBrokenTransfer
+                                                ? 'Missed'
+                                                : 'Unavailable'
                                               : isWalkPending
                                               ? 'Updating…'
                                               : isWalkTooLong
@@ -1733,6 +1827,7 @@ export function ConnectionDetailRoute() {
                                               : fcLabel.short}
                                           </button>
                                           {!hasCanceledLeg &&
+                                            !isSimDelayDropped &&
                                             !isWalkPending &&
                                             !isWalkTooLong &&
                                             showBoardingTips &&
@@ -1756,17 +1851,19 @@ export function ConnectionDetailRoute() {
                                       aria-label={`Inspect ${hubShort} transfer risk: ${
                                         hasCanceledLeg
                                           ? risk?.reason || 'Canceled'
+                                          : isSimDelayDropped
+                                          ? marginLabel
                                           : isWalkPending
                                           ? 'Updating buffer…'
                                           : isWalkTooLong
                                           ? marginLabel
-                                          : `${effBuf}m transfer, ${marginLabel}`
+                                          : `${fmtTransferSpan(effBuf)} transfer, ${marginLabel}`
                                       }`}
                                       onClick={selectTransfer}
                                     >
                                       <div className="itin-tr-split-bar" aria-hidden="true">
                                         <span className="itin-tr-bar-walk" style={{ width: `${walkPct}%` }} />
-                                        {!hasCanceledLeg && !isWalkPending && !isWalkTooLong && marginPct > 0 && (
+                                        {!hasCanceledLeg && !isSimDelayDropped && !isWalkPending && !isWalkTooLong && marginPct > 0 && (
                                           <span
                                             className={`itin-tr-bar-margin is-${
                                               risk?.level === 'bad'
@@ -1783,6 +1880,10 @@ export function ConnectionDetailRoute() {
                                         {hasCanceledLeg ? (
                                           <span style={{ color: trClr, fontWeight: 600 }}>
                                             {barNote?.text || 'Canceled onward train'}
+                                          </span>
+                                        ) : isSimDelayDropped ? (
+                                          <span style={isSimBrokenTransfer ? { color: 'var(--bad)', fontWeight: 600 } : undefined}>
+                                            {marginLabel}
                                           </span>
                                         ) : isWalkPending ? (
                                           <span>Updating buffer…</span>
@@ -1843,25 +1944,27 @@ export function ConnectionDetailRoute() {
                                         <span className="muted walk-floor-hint">
                                           default {defWalk}m · min ~{floorWalk}m
                                         </span>
-                                        {isCustomWalk && (
+                                        <span className="walk-stepper-actions">
+                                          {isCustomWalk && (
+                                            <button
+                                              type="button"
+                                              className="btn btn-outlined btn-sm walk-reset-btn"
+                                              onClick={() => {
+                                                resetHubWalk(ovKey);
+                                                setEditingWalkIdx(null);
+                                              }}
+                                            >
+                                              Reset to default
+                                            </button>
+                                          )}
                                           <button
                                             type="button"
-                                            className="btn btn-outlined btn-sm walk-reset-btn"
-                                            onClick={() => {
-                                              resetHubWalk(ovKey);
-                                              setEditingWalkIdx(null);
-                                            }}
+                                            className="btn btn-tonal btn-sm walk-done-btn"
+                                            onClick={() => setEditingWalkIdx(null)}
                                           >
-                                            Reset to default
+                                            Done
                                           </button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          className="btn btn-tonal btn-sm walk-done-btn"
-                                          onClick={() => setEditingWalkIdx(null)}
-                                        >
-                                          Done
-                                        </button>
+                                        </span>
                                       </div>
                                     </div>
                                   </div>
@@ -1876,7 +1979,7 @@ export function ConnectionDetailRoute() {
                 </section>
 
                 {/* ZONE 3: Fallback Cascade Scenarios */}
-                {!it.is_canceled && !isInfeasibleCustomWalk && (
+                {!it.is_canceled && !isMetricsStale && (
                   <CascadeSection
                     it={it}
                     scenarios={scenarios}
@@ -1890,7 +1993,7 @@ export function ConnectionDetailRoute() {
                 )}
 
                 {/* ZONE 4: Unified Bottom Probability Histograms */}
-                {!it.is_canceled && !isInfeasibleCustomWalk && (
+                {!it.is_canceled && !isMetricsStale && (
                   <UnifiedHistograms
                     it={it}
                     data={routeData}

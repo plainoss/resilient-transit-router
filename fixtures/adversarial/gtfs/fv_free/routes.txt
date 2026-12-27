@@ -1,0 +1,18 @@
+route_id,agency_id,route_short_name,route_long_name,route_type
+R_NJ420,OEBB,NJ 420,Nürnberg - Frankfurt,105
+R_NJ490,OEBB,NJ,Freilassing - Hamburg,105
+R_ICE49,DB,ICE 49,Frankfurt - München,101
+R_ICE51,DB,ICE 51,Frankfurt - München,101
+R_ICE906,DB,ICE 906,Frankfurt - Berlin,101
+R_ICE1080,DB,ICE 1080,München - Hamburg,101
+R_ICE9591,DB,ICE 9591,Erfurt - Berlin,101
+R_ICE701,DB,ICE 701,Frankfurt - München,101
+R_IC87,DB,IC 87,Stuttgart - Zürich,102
+R_THY9411,DB,THY 9411,Frankfurt - Basel,102
+R_THA9411,DB,THA 9411,Frankfurt - Basel,101
+R_ECM1,DB,ECM 1,Frankfurt - Zürich,102
+R_FV1020,DB,1020,Frankfurt - Basel,102
+R_FLX10,FLX,FLX 10,Berlin - Stuttgart,102
+R_ICE_PAG,DB,ICE 22,Frankfurt - München,101
+R_CANC_LD,DB,ICE,Cancellation Benchmark LD,101
+R_ALIAS25,DB,ICE 25,München - Hamburg,101

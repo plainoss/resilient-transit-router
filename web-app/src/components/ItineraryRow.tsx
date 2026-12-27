@@ -1,5 +1,5 @@
-import { memo, useCallback, useMemo } from 'react';
-import { IconSparkle } from './Icons';
+import { memo, useCallback, useId, useMemo, useState } from 'react';
+import { IconChevronRight, IconExpandLess, IconExpandMore, IconSparkle } from './Icons';
 import { OverviewTimeline } from './OverviewTimeline';
 import { forecastLabel } from '../forecast';
 import { rtFlashClass, useLiveFlashMap } from '../rtFlash';
@@ -12,8 +12,10 @@ import {
   delayTone,
   fmtDur,
   fmtTime,
+  formatCondensedAlternativesSummary,
   formatTrainLabel,
   isItineraryCanceled,
+  itinEffArr,
   itinEffDep,
   itinPlanDur,
   legDbArrDelay,
@@ -28,6 +30,10 @@ import {
 
 export interface ItineraryRowProps {
   r: ResilientItinerary;
+  alternatives?: readonly ResilientItinerary[];
+  dataKey?: string | null;
+  bestTradeoffId?: string | null;
+  bestInWinId?: string | null;
   loading: boolean;
   isPast: boolean;
   isInProgress?: boolean;
@@ -50,8 +56,14 @@ export interface ItineraryRowProps {
   flashChanged?: boolean;
 }
 
+const EMPTY_ALTS: readonly ResilientItinerary[] = [];
+
 export const ItineraryRow = memo(function ItineraryRow({
   r,
+  alternatives = EMPTY_ALTS,
+  dataKey,
+  bestTradeoffId = null,
+  bestInWinId = null,
   loading,
   isPast,
   isInProgress = false,
@@ -223,8 +235,31 @@ export const ItineraryRow = memo(function ItineraryRow({
     ? 'Our Est matches available live and planned schedule'
     : 'Our Est matches schedule';
 
+  const altsListId = useId();
+  const expandResetKey = `${dataKey ?? ''}|${fastestOnly ? '1' : '0'}`;
+  const [altsExpanded, setAltsExpanded] = useState(false);
+  const [prevExpandResetKey, setPrevExpandResetKey] = useState(expandResetKey);
+  if (prevExpandResetKey !== expandResetKey) {
+    setPrevExpandResetKey(expandResetKey);
+    if (altsExpanded) setAltsExpanded(false);
+  }
+  const allowAltBest = !isPast && !isInProgress && !afterDeadline;
+  const effBestTradeoffId = allowAltBest ? bestTradeoffId : null;
+  const effBestInWinId = allowAltBest ? bestInWinId : null;
+  const primaryEffArrMin = Math.round(itinEffArr(r));
+  const altsSummary = useMemo(
+    () =>
+      alternatives.length > 0
+        ? formatCondensedAlternativesSummary(r, alternatives, {
+            bestTradeoffId: effBestTradeoffId,
+            bestInWinId: effBestInWinId,
+          })
+        : '',
+    [r, alternatives, effBestTradeoffId, effBestInWinId]
+  );
+
   return (
-    <div className="u-item">
+    <div className={`u-item${alternatives.length > 0 ? ' u-item-has-alts' : ''}`}>
       {showDeadlineDivider && dlCutoffMin != null && (
         <div className="deadline-divider" role="separator">
           After {fmtTime(dlCutoffMin)} deadline
@@ -235,6 +270,7 @@ export const ItineraryRow = memo(function ItineraryRow({
         disabled={loading}
         aria-disabled={loading}
         className={`u-rowbtn ${dom ? 'row-dominated' : ''} ${isCanceled ? 'row-canceled' : ''} ${isGlobalBest || isWinBest ? 'u-row-best' : ''}`}
+        data-testid="itinerary-row"
         data-dep-id={r.id}
         onClick={() => {
           if (!loading) onOpen(r.id);
@@ -447,6 +483,122 @@ export const ItineraryRow = memo(function ItineraryRow({
           )}
         </div>
       </button>
+      {alternatives.length > 0 && (
+        <div className="u-alts-wrap">
+          <button
+            type="button"
+            className="u-alts-toggle"
+            data-testid="itinerary-alts-toggle"
+            aria-expanded={altsExpanded}
+            aria-controls={altsExpanded ? altsListId : undefined}
+            onClick={() => setAltsExpanded((v) => !v)}
+          >
+            <span className="u-alts-toggle-label">{altsSummary}</span>
+            {altsExpanded ? <IconExpandLess size={16} /> : <IconExpandMore size={16} />}
+          </button>
+          {altsExpanded && (
+            <div
+              id={altsListId}
+              className="u-alts-list"
+              role="region"
+              aria-label={`Alternative connections departing ${fmtTime(schedDepMin)}`}
+            >
+              {alternatives.map((alt) => {
+                const altPlanDur = Math.round(itinPlanDur(alt));
+                const altHasExp =
+                  alt.metrics?.expected_duration_min != null &&
+                  Number.isFinite(alt.metrics.expected_duration_min);
+                const altExpDur = altHasExp ? Math.round(alt.metrics.expected_duration_min!) : altPlanDur;
+                const altDualDur = altHasExp && Math.abs(altExpDur - altPlanDur) >= 1;
+                const altOkClr = isPast
+                  ? 'var(--muted)'
+                  : alt.transfers === 0
+                  ? 'var(--good)'
+                  : connectionOkColor(alt);
+                const altOkTone = okToneClass(altOkClr);
+                const altEffArrMin = Math.round(itinEffArr(alt));
+                const altArrDelay = altEffArrMin - alt.scheduled_arr_min;
+                const altArrDelta = altEffArrMin - primaryEffArrMin;
+                const altArrDeltaTxt =
+                  altArrDelta > 0 ? `+${altArrDelta}m` : altArrDelta < 0 ? `${altArrDelta}m` : 'same arr';
+                const altIsBest =
+                  allowAltBest &&
+                  (alt.id === bestTradeoffId || alt.id === bestInWinId);
+                const altTrainChain = (alt.legs || [])
+                  .map((lg) => formatTrainLabel(lg.route_short, lg.train_cat))
+                  .filter(Boolean)
+                  .join(' → ');
+                return (
+                  <button
+                    key={alt.id}
+                    type="button"
+                    disabled={loading}
+                    className="u-alt-row"
+                    data-testid="itinerary-alt-row"
+                    data-dep-id={alt.id}
+                    onClick={() => {
+                      if (!loading) onOpen(alt.id);
+                    }}
+                  >
+                    <div className="u-alt-top">
+                      <span className="u-alt-times">
+                        <strong>
+                          {fmtTime(alt.dep_min)} – {fmtTime(altEffArrMin)}
+                        </strong>
+                        {altArrDelay !== 0 && (
+                          <span className={`u-alt-delay is-${delayTone(altArrDelay)}`}>
+                            {altArrDelay > 0 ? `+${altArrDelay}m` : `${altArrDelay}m`}
+                          </span>
+                        )}
+                        <span className="u-alt-delta">({altArrDeltaTxt})</span>
+                      </span>
+                      <span className="u-alt-right">
+                        <span className={`u-ok-pill ${altOkTone}`}>
+                          {alt.transfers === 0
+                            ? 'Direct'
+                            : alt.metrics?.prob_no_missed_transfer != null
+                            ? pct(alt.metrics.prob_no_missed_transfer)
+                            : `${alt.transfers} chg`}
+                        </span>
+                        <IconChevronRight size={16} />
+                      </span>
+                    </div>
+                    <div className="u-alt-meta">
+                      {altIsBest && (
+                        <span className="badge badge-brand">
+                          {alt.id === bestTradeoffId && <IconSparkle size={11} />}
+                          <span>{alt.id === bestTradeoffId ? 'Best' : 'Window best'}</span>
+                        </span>
+                      )}
+                      <span className="u-alt-dur">
+                        {altDualDur ? `${fmtDur(altExpDur)} est` : fmtDur(altPlanDur)}
+                      </span>
+                      {altTrainChain && <span className="u-alt-chain">{altTrainChain}</span>}
+                    </div>
+                    {alt.transfers === 0 ? (
+                      <span className="u-alt-trs">Direct · no changes</span>
+                    ) : (
+                      <span className="u-alt-trs">
+                        {(alt.transfer_nodes || []).map((tn, idx) => {
+                          const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
+                          return (
+                            <span key={tn.station_id + idx}>
+                              {idx > 0 ? ' · ' : ''}
+                              {shortHubName(tn.station_name)}{' '}
+                              {tn.is_delayed_earlier_catch ? `~${buf}m*` : `${buf}m`}
+                              {tn.catch_prob != null ? ` (${pct(tn.catch_prob)})` : ''}
+                            </span>
+                          );
+                        })}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 });

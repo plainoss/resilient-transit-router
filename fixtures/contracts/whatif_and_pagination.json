@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "description": "Shared contract for what-if Late catch signed gap, optimistic sim-cancel, dropped-itinerary state, and arrive-by pagination guard.",
+  "sim_transfer_gap_cases": [
+    {
+      "id": "late_catch_signed_negative_gap",
+      "input": {
+        "isSimDelayDropped": true,
+        "scheduledBufferMin": 0,
+        "prevArrMin": 610,
+        "nextDepMin": 605,
+        "prevDbArrDelayMin": 0,
+        "nextDbDepDelayMin": 12,
+        "prevSimDelayMin": 15,
+        "nextSimDelayMin": 0
+      },
+      "expected": -8
+    },
+    {
+      "id": "not_dropped_returns_null",
+      "input": {
+        "isSimDelayDropped": false,
+        "scheduledBufferMin": 10,
+        "prevArrMin": 600,
+        "nextDepMin": 610,
+        "prevDbArrDelayMin": 0,
+        "nextDbDepDelayMin": 0,
+        "prevSimDelayMin": 15,
+        "nextSimDelayMin": 0
+      },
+      "expected": null
+    }
+  ],
+  "cover_target_cases": [
+    {
+      "id": "arrive_by_skips_silent_refresh_pagination",
+      "input": {
+        "timeMode": "arr",
+        "winBaseMin": 480,
+        "winSpan": 360,
+        "serviceDayEndMin": 1440,
+        "fresh": false,
+        "sameDataKey": true,
+        "hasExistingData": true,
+        "loadedThroughMin": 960
+      },
+      "expected": null
+    },
+    {
+      "id": "depart_after_preserves_loaded_through_on_refresh",
+      "input": {
+        "timeMode": "dep",
+        "winBaseMin": 480,
+        "winSpan": 180,
+        "serviceDayEndMin": 1440,
+        "fresh": false,
+        "sameDataKey": true,
+        "hasExistingData": true,
+        "loadedThroughMin": 960
+      },
+      "expected": 960
+    }
+  ],
+  "dropped_state_cases": [
+    {
+      "id": "sim_delay_dropped_invalidates_kpis",
+      "input": {
+        "foundIt": false,
+        "loading": false,
+        "hasSameKeyCache": true,
+        "hasCustomWalks": false,
+        "hasSimCancel": false,
+        "hasSimDelay": true
+      },
+      "expected": "sim_delay_dropped"
+    },
+    {
+      "id": "custom_walk_infeasible",
+      "input": {
+        "foundIt": false,
+        "loading": false,
+        "hasSameKeyCache": true,
+        "hasCustomWalks": true,
+        "hasSimCancel": false,
+        "hasSimDelay": false
+      },
+      "expected": "infeasible_custom_walk"
+    },
+    {
+      "id": "departed_from_live",
+      "input": {
+        "foundIt": false,
+        "loading": false,
+        "hasSameKeyCache": true,
+        "hasCustomWalks": false,
+        "hasSimCancel": false,
+        "hasSimDelay": false
+      },
+      "expected": "departed_from_live"
+    }
+  ]
+}

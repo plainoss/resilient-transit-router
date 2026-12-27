@@ -850,7 +850,13 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                             ? `~${fmtTime(legEffDep(nextLeg))} (sched. ${fmtTime(nextLeg.dep_min)})`
                             : fmtTime(nextLeg?.dep_min || 0)}
                         </strong>
-                  <span className="muted">Plan A · if ≤+{maxCatch}m</span>
+                  <span className="muted">
+                    {tn.fallbacks?.[0]?.min_trigger_delay_min === 0 &&
+                    !tn.fallbacks[0].is_recovery_fallback &&
+                    (tn.catch_prob == null || tn.catch_prob < 0.01)
+                      ? 'Plan A · missed even at +0m'
+                      : `Plan A · if ≤+${maxCatch}m`}
+                  </span>
                 </div>
                 <div className="outcome-right">
                   <strong style={{ color: 'var(--good)' }}>{tn.catch_prob != null ? pct(tn.catch_prob) : '—'}</strong>

@@ -66,6 +66,37 @@ pub fn needs_midnight_rollover(loaded_dates: &[String], today_berlin: &str) -> b
     first.as_str() != today_berlin || !loaded_dates.iter().any(|d| d == today_berlin)
 }
 
+/// Horizon-aware midnight rollover check supporting optional previous-day
+/// overnight carry-over trips (`today - 1 day`).
+///
+/// Returns `false` when `loaded_dates` is empty. Otherwise requires:
+/// - `loaded_dates` contains `today_berlin`,
+/// - `loaded_dates.first()` is `today_berlin` or `today_berlin - 1 day`, and
+/// - `loaded_dates.last()` reaches at least `today_berlin + days_ahead`.
+pub fn needs_midnight_rollover_with_horizon(
+    loaded_dates: &[String],
+    today_berlin: &str,
+    days_ahead: u32,
+) -> bool {
+    let Some(first) = loaded_dates.first() else {
+        return false;
+    };
+    let Ok(today) = NaiveDate::parse_from_str(today_berlin, "%Y-%m-%d") else {
+        return needs_midnight_rollover(loaded_dates, today_berlin);
+    };
+    let yesterday_str = today.pred_opt().map(|d| d.format("%Y-%m-%d").to_string());
+    let expected_max_str = today
+        .checked_add_days(Days::new(u64::from(days_ahead)))
+        .map(|d| d.format("%Y-%m-%d").to_string());
+    let first_ok =
+        first.as_str() == today_berlin || yesterday_str.as_deref() == Some(first.as_str());
+    let has_today = loaded_dates.iter().any(|d| d == today_berlin);
+    let has_horizon = expected_max_str
+        .as_deref()
+        .is_none_or(|exp| loaded_dates.last().is_some_and(|l| l.as_str() >= exp));
+    !(first_ok && has_today && has_horizon)
+}
+
 /// Computes `(formatted_dates, min_date, max_date, days_remaining)` from the
 /// loaded timetable service dates relative to `today`.
 pub fn summarize_service_dates(
@@ -205,11 +236,17 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
     let now = state.now();
     let today =
         berlin_date(now).ok_or_else(|| ApiError::Internal("clock out of range".to_string()))?;
-    let dates = if source.service_dates.is_empty() {
+    let is_rolling = source.service_dates.is_empty();
+    let dates = if is_rolling {
         rolling_service_dates(now, state.config.service_days_ahead)
             .ok_or_else(|| ApiError::Internal("clock out of range".to_string()))?
     } else {
         source.service_dates.clone()
+    };
+    let overnight_carryover_date = if is_rolling {
+        dates.first().and_then(|d| d.pred_opt())
+    } else {
+        None
     };
 
     // Parse & validate sidecar configs up front so a bad explicit file rejects
@@ -232,6 +269,7 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
             .with_rail_only(rail_only);
         opts.allow_single_feed_override = single_gtfs_feed;
         opts.service_dates = dates;
+        opts.overnight_carryover_date = overnight_carryover_date;
         ingest_gtfs_pair_from_dir(&dir, &opts)
     })
     .await
@@ -335,6 +373,58 @@ mod tests {
         assert!(needs_midnight_rollover(&window, "2026-12-23"));
         assert!(needs_midnight_rollover(&window, "2026-12-21"));
         assert!(needs_midnight_rollover(&window, "2026-12-25"));
+    }
+
+    #[test]
+    fn needs_midnight_rollover_with_horizon_handles_overnight_carryover() {
+        assert!(!needs_midnight_rollover_with_horizon(&[], "2026-12-22", 2));
+        let with_carry = vec![
+            "2026-12-21".to_string(),
+            "2026-12-22".to_string(),
+            "2026-12-23".to_string(),
+            "2026-12-24".to_string(),
+        ];
+        // Fresh window including previous-day overnight carryover trips.
+        assert!(!needs_midnight_rollover_with_horizon(
+            &with_carry,
+            "2026-12-22",
+            2
+        ));
+        // Next midnight: horizon no longer covers today+2 (2026-12-25) and first is 2 days old.
+        assert!(needs_midnight_rollover_with_horizon(
+            &with_carry,
+            "2026-12-23",
+            2
+        ));
+        // Without carryover trips (no overnight trains), Dec 22->23 still rolls over.
+        let no_carry = vec![
+            "2026-12-22".to_string(),
+            "2026-12-23".to_string(),
+            "2026-12-24".to_string(),
+        ];
+        assert!(!needs_midnight_rollover_with_horizon(
+            &no_carry,
+            "2026-12-22",
+            2
+        ));
+        assert!(needs_midnight_rollover_with_horizon(
+            &no_carry,
+            "2026-12-23",
+            2
+        ));
+        // Two-day-old carryover trips must trigger rollover even if horizon is met.
+        let stale_first = vec![
+            "2026-12-21".to_string(),
+            "2026-12-22".to_string(),
+            "2026-12-23".to_string(),
+            "2026-12-24".to_string(),
+            "2026-12-25".to_string(),
+        ];
+        assert!(needs_midnight_rollover_with_horizon(
+            &stale_first,
+            "2026-12-23",
+            2
+        ));
     }
 
     #[test]

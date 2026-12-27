@@ -29,6 +29,7 @@ export {
   fmtDur,
   fmtShortTime,
   fmtTime,
+  fmtTransferSpan,
   parseHHMM,
   todayLocalISO,
 } from './utils/time.ts';
@@ -1535,10 +1536,140 @@ export function pruneSlowerConnections(
 
   const keptDesc: ResilientItinerary[] = [];
 
+  const sameMinDominatedBy = (a: ResilientItinerary, b: ResilientItinerary): boolean => {
+    if (a.dep_min !== b.dep_min) return false;
+    const pDlA = a.metrics?.prob_arrive_by_deadline ?? 0;
+    if (dlActive && pDlA >= 0.1 && pDlA - (b.metrics?.prob_arrive_by_deadline ?? 0) >= 0.05) {
+      return false;
+    }
+    const bIsLateCatchOverNormal = Boolean(
+      b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch
+    );
+    if (bIsLateCatchOverNormal) return false;
+    const arrSchedDiff = itinEffArr(b) - itinEffArr(a);
+    const arrExpDiff = expArrOf(b) - expArrOf(a);
+    const arrCvarDiff = cvarArrOf(b) - cvarArrOf(a);
+    const pOkA = okProb(a);
+    const pOkB = okProb(b);
+    const okGain = pOkA - pOkB;
+
+    const sameMinDup =
+      (isUnviableMultiTransfer(a) || a.transfers >= b.transfers) &&
+      arrSchedDiff <= 2 &&
+      arrExpDiff <= 2 &&
+      arrCvarDiff <= 5 &&
+      okGain < 0.1;
+    const expDomTol = isUnviableMultiTransfer(a) ? 5 : 0;
+    const sameMinStrictDom =
+      arrSchedDiff <= 0 &&
+      arrExpDiff <= expDomTol &&
+      okGain <= 0 &&
+      a.transfers >= b.transfers &&
+      (pOkA < 0.05 || arrCvarDiff <= 15);
+    // Same-minute stochastic dominance including fallbacks: a sibling `b` departing
+    // at the same minute with a later *scheduled* arrival still dominates `a` if its
+    // full recourse distribution (expected arrival, CVaR90 tail, reliability, and
+    // transfer count) is at least as good.
+    const aHasFc =
+      a.metrics?.expected_arr_min != null ||
+      (a.transfers > 0 && a.metrics?.prob_no_missed_transfer != null);
+    const bHasFc =
+      b.metrics?.expected_arr_min != null &&
+      (b.metrics?.cvar90_arr_min != null || a.metrics?.cvar90_arr_min == null) &&
+      (b.transfers === 0 || b.metrics?.prob_no_missed_transfer != null);
+    const unviableGhostTol =
+      isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(b) ? 3 : 0.5;
+    const sameMinStochDom =
+      !isUnviableMultiTransfer(b) &&
+      (!aHasFc || bHasFc) &&
+      a.transfers >= b.transfers &&
+      arrExpDiff <= unviableGhostTol &&
+      arrCvarDiff <= 0.5 &&
+      okGain <= 0 &&
+      (arrExpDiff < -0.5 ||
+        arrCvarDiff < -0.5 ||
+        okGain < -0.05 ||
+        a.transfers > b.transfers ||
+        (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(b)));
+    // Exact structural fallback dominance (mirrors Rust `planner_views::prune_slower_connections`):
+    // if `a` shares `dep_min` and identical leg prefix `0..=k` with viable sibling `b`
+    // (`b.transfers <= a.transfers`, `b.eff_arr_min <= a.eff_arr_min`), and `a` has 0% catch
+    // at transfer `k` whose highest-probability fallback IS `b.legs[k + 1]`, then `a` is
+    // strictly dominated by `b` regardless of deterministic fallback vs MC estimator gap.
+    const aTns = a.transfer_nodes || [];
+    const aLegs = a.legs || [];
+    const bLegs = b.legs || [];
+    const sameMinFbDom =
+      !isUnviableMultiTransfer(b) &&
+      arrSchedDiff <= 0 &&
+      okGain <= 0 &&
+      a.transfers >= b.transfers &&
+      aTns.some((tn, k) => {
+        if (tn.catch_prob == null || tn.catch_prob > 0) return false;
+        let topFb: { next_trip_id: string; joint_prob: number; trigger_prob: number } | null = null;
+        for (const fb of tn.fallbacks || []) {
+          if (!((fb.joint_prob ?? 0) > 0 || (fb.trigger_prob ?? 0) > 0)) continue;
+          if (
+            !topFb ||
+            (fb.joint_prob ?? 0) > (topFb.joint_prob ?? 0) ||
+            ((fb.joint_prob ?? 0) === (topFb.joint_prob ?? 0) &&
+              (fb.trigger_prob ?? 0) > (topFb.trigger_prob ?? 0))
+          ) {
+            topFb = fb;
+          }
+        }
+        const fbTid = topFb?.next_trip_id;
+        if (!fbTid || aLegs.length <= k + 1 || bLegs.length <= k + 1) return false;
+        for (let j = 0; j <= k; j++) {
+          const la = aLegs[j];
+          const lb = bLegs[j];
+          if (!la?.trip_id || la.trip_id !== lb?.trip_id) return false;
+        }
+        return bLegs[k + 1]?.trip_id === fbTid;
+      });
+
+    return sameMinDup || sameMinStrictDom || sameMinStochDom || sameMinFbDom;
+  };
+
+  // When a strictly more reliable same-minute sibling (`okProb(winner) - okProb(prev) >= 0.10`)
+  // is evaluated later because of minor MC expected-arrival jitter (<=2m), retroactively prune
+  // any earlier-kept noisy sibling it dominates and redirect dangling witness links to `winner`.
+  const backPruneSameMin = (winner: ResilientItinerary): void => {
+    const pOkW = okProb(winner);
+    const evictedIds = new Set<string>();
+    let writeIdx = 0;
+    for (let i = 0; i < keptDesc.length; i++) {
+      const prev = keptDesc[i];
+      if (
+        prev.dep_min === winner.dep_min &&
+        prev.transfers >= winner.transfers &&
+        prev.id !== opts.bestTradeoffId &&
+        pOkW - okProb(prev) >= 0.1 &&
+        sameMinDominatedBy(prev, winner)
+      ) {
+        evictedIds.add(prev.id);
+      } else {
+        keptDesc[writeIdx++] = prev;
+      }
+    }
+    keptDesc.length = writeIdx;
+    if (evictedIds.size > 0) {
+      for (const evId of evictedIds) {
+        hiddenBy.set(evId, { witness: winner, reason: 'overtaken' });
+      }
+      for (const [k, w] of hiddenBy.entries()) {
+        if (evictedIds.has(w.witness.id)) {
+          hiddenBy.set(k, { witness: winner, reason: w.reason });
+        }
+      }
+    }
+  };
+
   for (const a of desc) {
     // Never prune the global best trade-off (including Check 1 sameMinDup /
     // stochOvertake), so `best_tradeoff_id` always points to a visible itinerary.
     if (a.id === opts.bestTradeoffId) {
+      backPruneSameMin(a);
       keptDesc.push(a);
       continue;
     }
@@ -1580,49 +1711,6 @@ export function pruneSlowerConnections(
       const bIsLateCatchOverNormal = Boolean(
         b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch
       );
-      const sameMinDup =
-        depDiff === 0 &&
-        !bIsLateCatchOverNormal &&
-        arrSchedDiff <= 2 &&
-        arrExpDiff <= 2 &&
-        arrCvarDiff <= 5 &&
-        okGain < 0.1;
-      const expDomTol = isUnviableMultiTransfer(a) ? 5 : 0;
-      const sameMinStrictDom =
-        depDiff === 0 &&
-        !bIsLateCatchOverNormal &&
-        arrSchedDiff <= 0 &&
-        arrExpDiff <= expDomTol &&
-        okGain <= 0 &&
-        a.transfers >= b.transfers &&
-        (pOkA < 0.05 || arrCvarDiff <= 15);
-      // Same-minute stochastic dominance including fallbacks: a sibling `b` departing
-      // at the same minute with a later *scheduled* arrival still dominates `a` if its
-      // full recourse distribution (expected arrival, CVaR90 tail, reliability, and
-      // transfer count) is at least as good.
-      const aHasFc =
-        a.metrics?.expected_arr_min != null ||
-        (a.transfers > 0 && a.metrics?.prob_no_missed_transfer != null);
-      const bHasFc =
-        b.metrics?.expected_arr_min != null &&
-        (b.metrics?.cvar90_arr_min != null || a.metrics?.cvar90_arr_min == null) &&
-        (b.transfers === 0 || b.metrics?.prob_no_missed_transfer != null);
-      const unviableGhostTol =
-        isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(b) ? 3 : 0.5;
-      const sameMinStochDom =
-        depDiff === 0 &&
-        !bIsLateCatchOverNormal &&
-        !isUnviableMultiTransfer(b) &&
-        (!aHasFc || bHasFc) &&
-        a.transfers >= b.transfers &&
-        arrExpDiff <= unviableGhostTol &&
-        arrCvarDiff <= 0.5 &&
-        okGain <= 0 &&
-        (arrExpDiff < -0.5 ||
-          arrCvarDiff < -0.5 ||
-          okGain < -0.05 ||
-          a.transfers > b.transfers ||
-          (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(b)));
       const blockStochOvertake =
         (arrSchedDiff >= 15 && aCatchable) || bIsLateCatchOverNormal;
       const stochOvertake =
@@ -1631,7 +1719,7 @@ export function pruneSlowerConnections(
         arrExpDiff <= 2 &&
         arrCvarDiff <= 5 &&
         okGain <= 0.03;
-      if (sameMinDup || sameMinStrictDom || sameMinStochDom || stochOvertake) {
+      if (sameMinDominatedBy(a, b) || stochOvertake) {
         pruned = { witness: b, reason: 'overtaken' };
         break;
       }
@@ -1682,6 +1770,7 @@ export function pruneSlowerConnections(
     if (pruned) {
       hiddenBy.set(a.id, pruned);
     } else {
+      backPruneSameMin(a);
       keptDesc.push(a);
     }
   }
@@ -1693,6 +1782,108 @@ export function pruneSlowerConnections(
       a.scheduled_arr_min - b.scheduled_arr_min
   );
   return { kept, hiddenBy };
+}
+
+export interface CondensedRowGroup {
+  primary: ResilientItinerary;
+  alternatives: readonly ResilientItinerary[];
+}
+
+const EMPTY_CONDENSED_ALTS: readonly ResilientItinerary[] = Object.freeze([]);
+
+/**
+ * Condenses surviving same-departure alternatives into the first/primary card for that
+ * departure slot (when `enabled` is true, i.e. "Show only fastest" mode), preserving
+ * canceled rows, deadline boundaries, and past/in-progress states as separate entries.
+ */
+export function condenseSameDepartureRows(
+  ordered: ResilientItinerary[],
+  opts: {
+    enabled: boolean;
+    isPast: (it: ResilientItinerary) => boolean;
+    isInProgress?: (it: ResilientItinerary) => boolean;
+    isAfterDeadline: (it: ResilientItinerary) => boolean;
+  }
+): CondensedRowGroup[] {
+  if (!opts.enabled || ordered.length <= 1) {
+    return ordered.map((primary) => ({ primary, alternatives: EMPTY_CONDENSED_ALTS }));
+  }
+  const groups: Array<{ primary: ResilientItinerary; alternatives: ResilientItinerary[] | null }> = [];
+  const byKey = new Map<string, { primary: ResilientItinerary; alternatives: ResilientItinerary[] | null }>();
+  for (const it of ordered) {
+    if (isItineraryCanceled(it)) {
+      groups.push({ primary: it, alternatives: null });
+      continue;
+    }
+    const key = `${it.dep_min}|${opts.isAfterDeadline(it) ? 1 : 0}|${opts.isPast(it) ? 1 : 0}|${opts.isInProgress?.(it) ? 1 : 0}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (!existing.alternatives) existing.alternatives = [it];
+      else existing.alternatives.push(it);
+    } else {
+      const grp = { primary: it, alternatives: null };
+      byKey.set(key, grp);
+      groups.push(grp);
+    }
+  }
+  return groups.map((g) => ({
+    primary: g.primary,
+    alternatives: g.alternatives ?? EMPTY_CONDENSED_ALTS,
+  }));
+}
+
+/**
+ * Formats the collapsed disclosure summary for condensed same-departure alternatives
+ * attached to a primary list card (e.g. `1 slower alternative · 16:41 (98%)`).
+ */
+export function formatCondensedAlternativesSummary(
+  primary: ResilientItinerary,
+  alternatives: readonly ResilientItinerary[],
+  opts: { bestTradeoffId?: string | null; bestInWinId?: string | null } = {}
+): string {
+  const n = alternatives.length;
+  if (n === 0) return '';
+  const primaryEffArr = Math.round(itinEffArr(primary));
+  const effArr = (it: ResilientItinerary): number => Math.round(itinEffArr(it));
+  const allSlower = alternatives.every((a) => effArr(a) > primaryEffArr);
+  const allFaster = alternatives.every((a) => effArr(a) < primaryEffArr);
+  const qualifier = allSlower ? 'slower ' : allFaster ? 'faster ' : '';
+  const noun = n === 1 ? 'alternative' : 'alternatives';
+  const hasBest = alternatives.some(
+    (a) => a.id === opts.bestTradeoffId || a.id === opts.bestInWinId
+  );
+  const bestSuffix = hasBest ? ' · Best' : '';
+
+  const okLabel = (it: ResilientItinerary): string => {
+    if (it.transfers === 0) return 'Direct';
+    if (it.metrics?.prob_no_missed_transfer != null) return pct(it.metrics.prob_no_missed_transfer);
+    return `${it.transfers} chg`;
+  };
+
+  if (n === 1) {
+    const alt = alternatives[0];
+    return `1 ${qualifier}${noun} · ${fmtTime(effArr(alt))} (${okLabel(alt)}${bestSuffix})`;
+  }
+
+  let minArr = effArr(alternatives[0]);
+  let maxArr = minArr;
+  let bestOk: number | null = null;
+  let anyDirect = false;
+  for (const a of alternatives) {
+    const aArr = effArr(a);
+    if (aArr < minArr) minArr = aArr;
+    if (aArr > maxArr) maxArr = aArr;
+    if (a.transfers === 0) {
+      anyDirect = true;
+      bestOk = 1.0;
+    } else if (a.metrics?.prob_no_missed_transfer != null) {
+      bestOk = bestOk == null ? a.metrics.prob_no_missed_transfer : Math.max(bestOk, a.metrics.prob_no_missed_transfer);
+    }
+  }
+  const arrRange = minArr === maxArr ? fmtTime(minArr) : `${fmtTime(minArr)}–${fmtTime(maxArr)}`;
+  const relPart = anyDirect ? 'Direct' : bestOk != null ? `up to ${pct(bestOk)}` : '';
+  const paren = relPart ? ` (${relPart}${bestSuffix})` : bestSuffix ? ` (${bestSuffix.slice(3)})` : '';
+  return `${n} ${qualifier}${noun} · ${arrRange}${paren}`;
 }
 
 export interface CurvePoint {
@@ -2302,6 +2493,27 @@ export function applyOptimisticSimCancel(
 }
 
 /**
+ * Classifies why a previously loaded itinerary is missing from the latest `/api/route` response.
+ * Ensures a simulated delay that breaks a transfer invalidates stale pre-simulation KPIs instead
+ * of falling through to the benign "No longer in live schedule" banner.
+ */
+export function detailDroppedItineraryState(opts: {
+  foundIt: boolean;
+  loading: boolean;
+  hasSameKeyCache: boolean;
+  hasCustomWalks: boolean;
+  hasSimCancel: boolean;
+  hasSimDelay: boolean;
+}): 'none' | 'sim_delay_dropped' | 'infeasible_custom_walk' | 'departed_from_live' {
+  if (opts.foundIt || opts.loading || !opts.hasSameKeyCache || opts.hasSimCancel) {
+    return 'none';
+  }
+  if (opts.hasSimDelay) return 'sim_delay_dropped';
+  if (opts.hasCustomWalks) return 'infeasible_custom_walk';
+  return 'departed_from_live';
+}
+
+/**
  * Returns the boarding-position suggestion to display on `legs[legIdx]`, suppressing it when
  * tips are disabled or when any leg in the itinerary is canceled (live or via what-if simulation).
  */
@@ -2339,4 +2551,91 @@ export function canceledReasonCopy(
     label: it.canceled_reason || 'Does not run as scheduled',
     title: it.canceled_reason || 'Canceled in live feeds',
   };
+}
+
+/**
+ * Computes the effective transfer gap (minutes) under an active what-if delay on a dropped
+ * itinerary, using raw signed `nextDepMin - prevArrMin` so "Late catch" transfers (where the
+ * server clamps `scheduled_buffer_min` to `0`) report the true negative gap instead of adding
+ * the outgoing train's live delay onto `0`.
+ */
+export function simulatedTransferGapMin(params: {
+  isSimDelayDropped: boolean;
+  scheduledBufferMin: number;
+  prevArrMin?: number | null;
+  nextDepMin?: number | null;
+  prevDbArrDelayMin?: number | null;
+  nextDbDepDelayMin?: number | null;
+  prevSimDelayMin?: number | null;
+  nextSimDelayMin?: number | null;
+}): number | null {
+  const {
+    isSimDelayDropped,
+    scheduledBufferMin,
+    prevArrMin,
+    nextDepMin,
+    prevDbArrDelayMin,
+    nextDbDepDelayMin,
+    prevSimDelayMin,
+    nextSimDelayMin,
+  } = params;
+  if (!isSimDelayDropped) return null;
+  const hasSim =
+    (prevSimDelayMin != null && prevSimDelayMin !== 0) ||
+    (nextSimDelayMin != null && nextSimDelayMin !== 0);
+  if (!hasSim) return null;
+  const inDelay = Math.round(
+    prevSimDelayMin != null && prevSimDelayMin > 0
+      ? Math.max(prevDbArrDelayMin ?? 0, prevSimDelayMin)
+      : prevDbArrDelayMin ?? 0
+  );
+  const outDelay = Math.round(
+    nextSimDelayMin != null && nextSimDelayMin > 0
+      ? Math.max(nextDbDepDelayMin ?? 0, nextSimDelayMin)
+      : nextDbDepDelayMin ?? 0
+  );
+  const rawSchedGap =
+    prevArrMin != null && nextDepMin != null
+      ? Math.round(nextDepMin - prevArrMin) || 0
+      : scheduledBufferMin;
+  return rawSchedGap + outDelay - inDelay;
+}
+
+/**
+ * Computes the coverage target (`dep_min`) up to which `executeFetch` should paginate.
+ * Arrive-by deadline queries (`timeMode === 'arr'`) are always single-page capped slices;
+ * paginating on `refreshCoverTarget` when a silent refresh shifts the 40-row cap cutoff
+ * pulls in extra evening departures beyond `total_candidates` and doubles card counts.
+ */
+export function computeRouteCoverTarget(params: {
+  timeMode: 'dep' | 'arr';
+  winBaseMin: number;
+  winSpan?: number | null;
+  serviceDayEndMin: number;
+  fresh: boolean;
+  sameDataKey: boolean;
+  hasExistingData: boolean;
+  loadedThroughMin: number | null;
+}): number | null {
+  const {
+    timeMode,
+    winBaseMin,
+    winSpan,
+    serviceDayEndMin,
+    fresh,
+    sameDataKey,
+    hasExistingData,
+    loadedThroughMin,
+  } = params;
+  if (timeMode === 'arr') return null;
+  const urlCoverTarget =
+    winSpan != null && winSpan > 180
+      ? Math.min(serviceDayEndMin, Math.max(0, winBaseMin) + winSpan)
+      : null;
+  const refreshCoverTarget =
+    !fresh && sameDataKey && hasExistingData ? loadedThroughMin : null;
+  if (refreshCoverTarget != null && urlCoverTarget != null) {
+    return Math.max(refreshCoverTarget, urlCoverTarget);
+  }
+  return refreshCoverTarget ?? urlCoverTarget;
 }

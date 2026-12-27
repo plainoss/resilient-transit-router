@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "license": "MIT",
+  "service_dates": [
+    "2026-12-27"
+  ],
+  "overnight_carryover_date": "2026-12-26",
+  "dst_dates": [
+    "2026-03-29",
+    "2026-10-25"
+  ],
+  "frozen_clock_iso": "2026-12-27T07:30:00+01:00",
+  "frozen_clock_epoch": 1798353000,
+  "midnight_pre_epoch": 1798325700,
+  "midnight_post_epoch": 1798326300,
+  "scenarios": [
+    "S01",
+    "S02",
+    "S03",
+    "S04",
+    "S05",
+    "S06",
+    "S07",
+    "S08",
+    "S09",
+    "S10",
+    "S11",
+    "S12"
+  ]
+}

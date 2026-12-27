@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "generated_by": "scripts/slice_replay_pack.py",
+  "corridor_evas": [
+    "8000096",
+    "8000105",
+    "8000261",
+    "8000284"
+  ],
+  "entries": [
+    {
+      "file": "cc_by_4/siri_hasaname/midnight_rollover.xml.zst",
+      "license_tag": "cc_by_4",
+      "open_license": "CcBy4",
+      "upstream_feed": "siri_hasaname",
+      "source_url": "https://www.has-a-name.de / DELFI SIRI-ET open realtime feed",
+      "captured_utc": "2026-12-26T00:02:48+00:00",
+      "entity_count": 60,
+      "compressed_bytes": 12590,
+      "sha256": "5611d9a0abe61d70714e71b01b3a48c34cc4e0e72653fcdd58bf74f11e98e067",
+      "attribution": "Contains open transit realtime data licensed under CC BY 4.0 (siri_hasaname)."
+    },
+    {
+      "file": "cc_by_4/siri_hasaname/peak_morning.xml.zst",
+      "license_tag": "cc_by_4",
+      "open_license": "CcBy4",
+      "upstream_feed": "siri_hasaname",
+      "source_url": "https://www.has-a-name.de / DELFI SIRI-ET open realtime feed",
+      "captured_utc": "2026-12-25T08:11:13+00:00",
+      "entity_count": 60,
+      "compressed_bytes": 11456,
+      "sha256": "340601719fd4752a0e6e30e85400c239bcfa06dd1320db78e982475058bd22b3",
+      "attribution": "Contains open transit realtime data licensed under CC BY 4.0 (siri_hasaname)."
+    },
+    {
+      "file": "cc_by_4/siri_hasaname/peak_evening.xml.zst",
+      "license_tag": "cc_by_4",
+      "open_license": "CcBy4",
+      "upstream_feed": "siri_hasaname",
+      "source_url": "https://www.has-a-name.de / DELFI SIRI-ET open realtime feed",
+      "captured_utc": "2026-12-25T17:10:46+00:00",
+      "entity_count": 60,
+      "compressed_bytes": 12879,
+      "sha256": "49cae0de251f39009e1369b98f8ad0e60c603c98368a168ed333605e3c6202f1",
+      "attribution": "Contains open transit realtime data licensed under CC BY 4.0 (siri_hasaname)."
+    },
+    {
+      "file": "cc_by_sa_4/gtfs_de_rt/midnight_rollover.pb.zst",
+      "license_tag": "cc_by_sa_4",
+      "open_license": "CcBySa4",
+      "upstream_feed": "gtfs_de_rt",
+      "source_url": "https://realtime.gtfs.de/realtime-free.pb",
+      "captured_utc": "2026-12-26T00:02:45+00:00",
+      "entity_count": 80,
+      "compressed_bytes": 14755,
+      "sha256": "57a3c597e63d61cd9b70efb84a7a646fdabb9e94453c93753dc9cec52e4843a3",
+      "attribution": "Contains open GTFS-RT data from gtfs.de licensed under CC BY-SA 4.0."
+    },
+    {
+      "file": "cc_by_sa_4/gtfs_de_rt/peak_morning.pb.zst",
+      "license_tag": "cc_by_sa_4",
+      "open_license": "CcBySa4",
+      "upstream_feed": "gtfs_de_rt",
+      "source_url": "https://realtime.gtfs.de/realtime-free.pb",
+      "captured_utc": "2026-12-25T08:10:40+00:00",
+      "entity_count": 80,
+      "compressed_bytes": 14343,
+      "sha256": "cab629310e94e91bb5587222718df810a42f2a87eeceb83acf58670a319286fc",
+      "attribution": "Contains open GTFS-RT data from gtfs.de licensed under CC BY-SA 4.0."
+    },
+    {
+      "file": "cc_by_sa_4/gtfs_de_rt/peak_evening.pb.zst",
+      "license_tag": "cc_by_sa_4",
+      "open_license": "CcBySa4",
+      "upstream_feed": "gtfs_de_rt",
+      "source_url": "https://realtime.gtfs.de/realtime-free.pb",
+      "captured_utc": "2026-12-25T17:00:15+00:00",
+      "entity_count": 80,
+      "compressed_bytes": 15302,
+      "sha256": "11521a7f8c25cddf62d637ba1c052888ee9dbfe274930172d7555093906fcd33",
+      "attribution": "Contains open GTFS-RT data from gtfs.de licensed under CC BY-SA 4.0."
+    }
+  ]
+}

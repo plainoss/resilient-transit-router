@@ -1,0 +1,14 @@
+id;name;slug;uic;db_id;latitude;longitude;country
+1;Frankfurt(Main)Hbf;frankfurt-main-hbf;8000105;8000105;50.107145;8.663789;DE
+2;Nürnberg Hbf;nuernberg-hbf;8000284;8000284;49.445615;11.082989;DE
+3;München Hbf;muenchen-hbf;8000261;8000261;48.140232;11.558335;DE
+4;Hamburg Hbf;hamburg-hbf;8002549;8002549;53.552736;10.006909;DE
+5;Berlin Hbf;berlin-hbf;8011160;8011160;52.525589;13.369548;DE
+6;Berlin Südkreuz;berlin-suedkreuz;8011113;8011113;52.475047;13.365319;DE
+7;Mannheim Hbf;mannheim-hbf;8000244;8000244;49.479296;8.469531;DE
+8;Stuttgart Hbf;stuttgart-hbf;8000096;8000096;48.784084;9.181635;DE
+9;Erfurt Hbf;erfurt-hbf;8010101;8010101;50.972549;11.038501;DE
+10;Basel SBB;basel-sbb;8500010;8000026;47.547412;7.589577;CH
+11;Zürich HB;zuerich-hb;8503000;8503000;47.377847;8.540194;CH
+12;Freilassing;freilassing;8000109;8000109;47.836900;12.976500;DE
+13;Kufstein;kufstein;8100062;8100062;47.583100;12.166600;AT

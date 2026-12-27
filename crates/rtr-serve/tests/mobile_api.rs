@@ -610,6 +610,20 @@ async fn departures_validation_clamping_filtering_dedup_and_honesty() {
         .collect();
     assert_eq!(ids, vec!["t_ontime", "t_canceled", "t_loop"]);
 
+    // 2b. Querying a non-anchor child platform stop ID (`hub_p2`) must still expand to the full
+    // cluster matching `station_id` (regression for Mannheim `79zt` / Pl. 2 transfer recovery).
+    let child_resp = h.get("/api/departures?station=hub_p2").await;
+    assert_eq!(child_resp.status, 200, "{}", child_resp.body);
+    let cj = child_resp.json();
+    assert_eq!(cj["station_id"], bj["station_id"]);
+    let child_ids: Vec<&str> = cj["departures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["trip_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(child_ids, ids);
+
     // Verify null honesty + static platform + next-stop preview on t_ontime.
     assert!(deps[0]["dep_rt"].is_null(), "{}", deps[0]);
     assert!(deps[0]["dep_delay_min"].is_null(), "{}", deps[0]);

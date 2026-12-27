@@ -17,6 +17,7 @@ import {
   DEFAULT_TO,
   berlinCurrentMin,
   berlinTodayISO,
+  computeRouteCoverTarget,
   deduplicateItineraries,
   effectiveStyleParams,
   extractApiErrorMessage,
@@ -627,18 +628,16 @@ export function RouteDataProvider({ children }: { children: React.ReactNode }) {
       // Pages already loaded via "Later connections" (or encoded in a shared URL's `winSpan`)
       // are fetched up to the covered horizon so they don't vanish on hub-walk / sim edits or reload.
       const winBase = search.winStart ?? minDepMin;
-      const urlCoverTarget =
-        timeMode !== 'arr' && search.winSpan != null && search.winSpan > 180
-          ? Math.min(SERVICE_DAY_END_MIN, Math.max(0, winBase) + search.winSpan)
-          : null;
-      const refreshCoverTarget =
-        !fresh && dataSearchKeyRef.current === dataKey && routeDataRef.current != null
-          ? loadedThroughRef.current
-          : null;
-      const coverTarget =
-        refreshCoverTarget != null && urlCoverTarget != null
-          ? Math.max(refreshCoverTarget, urlCoverTarget)
-          : refreshCoverTarget ?? urlCoverTarget;
+      const coverTarget = computeRouteCoverTarget({
+        timeMode,
+        winBaseMin: winBase,
+        winSpan: search.winSpan,
+        serviceDayEndMin: SERVICE_DAY_END_MIN,
+        fresh,
+        sameDataKey: dataSearchKeyRef.current === dataKey,
+        hasExistingData: routeDataRef.current != null,
+        loadedThroughMin: loadedThroughRef.current,
+      });
 
       const prevLoadedMinDep = loadedMinDepMinRef.current;
       if (!silent) {

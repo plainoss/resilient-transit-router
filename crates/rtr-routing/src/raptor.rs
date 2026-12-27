@@ -2765,7 +2765,10 @@ fn run_rounds_from_r1<T: TimetableView, F: ForecastSource>(
                     && let Some(max_wait) = config.max_transfer_wait_sec
                     && let Some(last_arr) = scratch.board_bags[board_stop as usize].last()
                 {
-                    Some((early_pad, last_arr.ready_sec.saturating_add(max_wait.max(0))))
+                    Some((
+                        early_pad,
+                        last_arr.ready_sec.saturating_add(max_wait.max(0)),
+                    ))
                 } else {
                     None
                 };
@@ -5931,13 +5934,19 @@ mod tests {
             "expected stay-seated 3-leg chain to survive round-budget corridor pruning, got {cands:?}"
         );
         // Repeated query reuses pooled scratch without exceeding cap.
+        // Parallel unit tests may concurrently pop from the shared pool, so
+        // `pooled_len` may momentarily be `0`; only the upper bound is race-free.
         let cands2 = discover_candidates(&tt, &fc_src, &req, &cfg).unwrap();
         assert_eq!(cands, cands2);
+        let max_pooled = rayon::current_num_threads().clamp(1, 8);
         let pooled_len = scratch_pool()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len();
-        assert!(pooled_len >= 1 && pooled_len <= rayon::current_num_threads().clamp(1, 8));
+        assert!(
+            pooled_len <= max_pooled,
+            "pooled_len={pooled_len} exceeded max_pooled={max_pooled}"
+        );
     }
 
     #[test]

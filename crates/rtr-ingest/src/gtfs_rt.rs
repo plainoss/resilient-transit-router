@@ -416,6 +416,10 @@ fn decode_gtfs_rt_inner(
             };
             let first_stu = tu.stop_time_update.first();
             let last_stu = tu.stop_time_update.last();
+            let inferred_date = tu_ts
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts.get(), 0))
+                .map(|dt| dt.with_timezone(&chrono_tz::Europe::Berlin).date_naive())
+                .filter(|d| tt.service_dates().contains(d));
             let (Some(origin_stop), Some(dest_stop), Some(sdate)) = (
                 first_stu
                     .and_then(|s| s.stop_id.as_deref())
@@ -423,7 +427,9 @@ fn decode_gtfs_rt_inner(
                 last_stu
                     .and_then(|s| s.stop_id.as_deref())
                     .and_then(|s| StopId::new(s).ok()),
-                start_date.or_else(|| tt.service_dates().first().copied()),
+                start_date
+                    .or(inferred_date)
+                    .or_else(|| tt.service_dates().first().copied()),
             ) else {
                 unmatched_entities = unmatched_entities.saturating_add(1);
                 continue;
@@ -2344,5 +2350,85 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ov_td.trip_rt(tidx).and_then(|t| t.trip_delay_sec), None);
+    }
+
+    #[test]
+    fn added_trip_without_start_date_uses_berlin_feed_date_not_carryover_date() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/synthetic");
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let yesterday = today.pred_opt().unwrap();
+        let opts = crate::gtfs::IngestOptions::for_date(today)
+            .with_rail_only(true)
+            .with_overnight_carryover_date(Some(yesterday));
+        let (tt, _) = crate::gtfs::ingest_gtfs_pair_from_dir(&dir, &opts).unwrap();
+        assert_eq!(tt.service_dates(), &[yesterday, today]);
+
+        // 2026-12-22T01:30:00Z is 2026-12-22T02:30:00+01:00 in Europe/Berlin.
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-12-22T01:30:00Z")
+            .unwrap()
+            .timestamp();
+        let pb = FeedMessage {
+            header: FeedHeader {
+                gtfs_realtime_version: "2.0".into(),
+                incrementality: Some(0),
+                timestamp: Some(ts as u64),
+            },
+            entity: vec![FeedEntity {
+                id: "add_no_date".into(),
+                is_deleted: None,
+                trip_update: Some(TripUpdate {
+                    trip: TripDescriptor {
+                        trip_id: Some("ADD_NO_DATE".into()),
+                        start_time: None,
+                        start_date: None,
+                        schedule_relationship: Some(TRIP_REL_ADDED),
+                        route_id: Some("S1".into()),
+                    },
+                    stop_time_update: vec![
+                        StopTimeUpdate {
+                            stop_sequence: Some(1),
+                            arrival: None,
+                            departure: Some(StopTimeEvent {
+                                delay: Some(0),
+                                time: Some(ts + 600),
+                                uncertainty: None,
+                            }),
+                            stop_id: Some("1ok1_tief".into()),
+                            schedule_relationship: Some(0),
+                        },
+                        StopTimeUpdate {
+                            stop_sequence: Some(2),
+                            arrival: Some(StopTimeEvent {
+                                delay: None,
+                                time: Some(ts + 1800),
+                                uncertainty: None,
+                            }),
+                            departure: None,
+                            stop_id: Some("stutt_rv".into()),
+                            schedule_relationship: Some(0),
+                        },
+                    ],
+                    timestamp: Some(ts as u64),
+                    delay: None,
+                }),
+            }],
+        }
+        .encode_to_vec();
+        let mut hc = HealthCounters::default();
+        let (ov, _) = decode_gtfs_rt_into_overlay_with_stats(
+            &pb,
+            FeedId::new("gtfs_rt").unwrap(),
+            EpochSec::new(ts),
+            &tt,
+            &mut hc,
+            1,
+            OpenLicense::CcBySa4,
+        )
+        .unwrap();
+        assert_eq!(ov.added_trips.len(), 1);
+        assert_eq!(
+            ov.added_trips.first().unwrap().signature.service_date,
+            today
+        );
     }
 }

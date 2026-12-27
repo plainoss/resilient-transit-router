@@ -1,0 +1,46 @@
+{
+  "departures": [
+    {
+      "evaNumber": "8000284",
+      "journeyId": "synthetic-alias-trap-ice25",
+      "timeSchedule": "2026-12-27T11:10:00+01:00",
+      "time": "2026-12-27T11:35:00+01:00",
+      "timeType": "PREVIEW",
+      "platformSchedule": {
+        "name": "4"
+      },
+      "platform": {
+        "name": "4"
+      },
+      "transport": {
+        "category": "ICE",
+        "line": {
+          "name": "25"
+        },
+        "journeyNumber": 25,
+        "journeyDescription": "ICE 25",
+        "type": "HIGH_SPEED_TRAIN",
+        "direction": {
+          "stopPlaces": [
+            {
+              "evaNumber": "8000284",
+              "name": "N\u00fcrnberg Hbf"
+            }
+          ]
+        }
+      },
+      "journeyInfo": {
+        "origin": {
+          "evaNumber": "8011160",
+          "name": "Berlin Hbf"
+        },
+        "destination": {
+          "evaNumber": "8000284",
+          "name": "N\u00fcrnberg Hbf"
+        },
+        "journeyCancelled": false
+      },
+      "cancelled": false
+    }
+  ]
+}

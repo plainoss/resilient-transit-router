@@ -1,0 +1,211 @@
+{
+  "version": 1,
+  "description": "Shared Rust <-> TS cascade scenario builder and credited_buffer_min contract.",
+  "buffer_cases": [
+    {
+      "id": "nj420_early_13m_non_neg_pmf15",
+      "prev_sched_arr": 1766822400,
+      "prev_rt_arr": 1766821620,
+      "prev_has_non_neg_forecast": true,
+      "next_sched_dep": 1766822760,
+      "next_rt_dep": 1766822760,
+      "next_dep_delay_sec": 0,
+      "effective_buffer_min": 19,
+      "min_transfer_min": 8,
+      "expected_credited_buffer_min": 6,
+      "expected_model_plan_slack_min": -2
+    },
+    {
+      "id": "nj420_early_13m_with_early_moln",
+      "prev_sched_arr": 1766822400,
+      "prev_rt_arr": 1766821620,
+      "prev_has_non_neg_forecast": false,
+      "next_sched_dep": 1766822760,
+      "next_rt_dep": 1766822760,
+      "next_dep_delay_sec": 0,
+      "effective_buffer_min": 19,
+      "min_transfer_min": 8,
+      "expected_credited_buffer_min": null,
+      "expected_model_plan_slack_min": 11
+    },
+    {
+      "id": "delayed_outgoing_10m_haircut",
+      "prev_sched_arr": 1766822400,
+      "prev_rt_arr": 1766822400,
+      "prev_has_non_neg_forecast": true,
+      "next_sched_dep": 1766822760,
+      "next_rt_dep": 1766823360,
+      "next_dep_delay_sec": 600,
+      "effective_buffer_min": 16,
+      "min_transfer_min": 8,
+      "expected_credited_buffer_min": 14,
+      "expected_model_plan_slack_min": 6
+    }
+  ],
+  "cascade_cases": [
+    {
+      "id": "stay_on_board_same_trip_fallback",
+      "input": {
+        "transfers": 1,
+        "scheduled_arr_min": 720,
+        "eff_dep_min": 600.0,
+        "eff_arr_min": 720.0,
+        "eff_dur_min": 120.0,
+        "expected_arr_min": 726.0,
+        "has_delayed_earlier_catch": false,
+        "has_forecast": true,
+        "forecast_status": "full",
+        "prob_no_missed_transfer": 0.8,
+        "legs": [
+          {
+            "trip_id": "t_ice500",
+            "route_short": "ICE 500",
+            "eff_dep_min": 600.0,
+            "eff_arr_min": 660.0,
+            "live_canceled": false,
+            "has_db_arr_delay": false,
+            "p_cancel": 0.01
+          },
+          {
+            "trip_id": "t_re10",
+            "route_short": "RE 10",
+            "eff_dep_min": 668.0,
+            "eff_arr_min": 720.0,
+            "live_canceled": false,
+            "has_db_arr_delay": false,
+            "p_cancel": 0.01
+          }
+        ],
+        "transfer_nodes": [
+          {
+            "station_name": "Mannheim Hbf",
+            "scheduled_buffer_min": 8,
+            "effective_buffer_min": 8,
+            "min_transfer_min": 5,
+            "catch_prob": 0.8,
+            "fallbacks": [
+              {
+                "next_trip_id": "t_ice500",
+                "next_route_short": "ICE 500",
+                "next_dep_min": 662,
+                "next_eff_dep_min": 662.0,
+                "missed_route_short": "RE 10",
+                "missed_dep_min": 668,
+                "scheduled_final_arr_min": 745,
+                "expected_final_arr_min": 747.0,
+                "later_than_plan_min": 25,
+                "trigger_prob": 0.19,
+                "joint_prob": 0.19,
+                "min_trigger_delay_min": 4,
+                "max_trigger_delay_min": 180,
+                "expected_trigger_arr_min": 668.0,
+                "trigger_label": "If >=+4m late",
+                "is_delayed_earlier_catch": false,
+                "fallback_legs": [
+                  {
+                    "trip_id": "t_ice500",
+                    "dep_min": 662,
+                    "arr_min": 745,
+                    "route_short": "ICE 500",
+                    "live_dep_delay_min": 0.0,
+                    "live_arr_delay_min": 0.0
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "origin_cancel_fallbacks": []
+      },
+      "expected": {
+        "scenario_count": 2,
+        "first_id": "A",
+        "second_title_contains": "Stay on board",
+        "second_delta": "+25m later",
+        "second_prob": "19%"
+      }
+    },
+    {
+      "id": "early_rt_zero_catch_non_neg_trigger",
+      "input": {
+        "transfers": 1,
+        "scheduled_arr_min": 480,
+        "eff_dep_min": 360.0,
+        "eff_arr_min": 480.0,
+        "eff_dur_min": 120.0,
+        "expected_arr_min": 510.0,
+        "has_delayed_earlier_catch": false,
+        "has_forecast": true,
+        "forecast_status": "full",
+        "prob_no_missed_transfer": 0.0,
+        "legs": [
+          {
+            "trip_id": "t_nj420",
+            "route_short": "NJ 420",
+            "eff_dep_min": 360.0,
+            "eff_arr_min": 407.0,
+            "live_canceled": false,
+            "has_db_arr_delay": true,
+            "p_cancel": 0.01
+          },
+          {
+            "trip_id": "t_ice49",
+            "route_short": "ICE 49",
+            "eff_dep_min": 426.0,
+            "eff_arr_min": 480.0,
+            "live_canceled": false,
+            "has_db_arr_delay": false,
+            "p_cancel": 0.01
+          }
+        ],
+        "transfer_nodes": [
+          {
+            "station_name": "Frankfurt(Main)Hbf",
+            "scheduled_buffer_min": 6,
+            "effective_buffer_min": 19,
+            "min_transfer_min": 8,
+            "catch_prob": 0.0,
+            "fallbacks": [
+              {
+                "next_trip_id": "t_ice51",
+                "next_route_short": "ICE 51",
+                "next_dep_min": 456,
+                "next_eff_dep_min": 456.0,
+                "missed_route_short": "ICE 49",
+                "missed_dep_min": 426,
+                "scheduled_final_arr_min": 510,
+                "expected_final_arr_min": 512.0,
+                "later_than_plan_min": 30,
+                "trigger_prob": 0.99,
+                "joint_prob": 0.99,
+                "min_trigger_delay_min": 0,
+                "max_trigger_delay_min": 180,
+                "expected_trigger_arr_min": 420.0,
+                "trigger_label": "If >=+0m late",
+                "is_delayed_earlier_catch": false,
+                "fallback_legs": [
+                  {
+                    "trip_id": "t_ice51",
+                    "dep_min": 456,
+                    "arr_min": 510,
+                    "route_short": "ICE 51",
+                    "live_dep_delay_min": 0.0,
+                    "live_arr_delay_min": 0.0
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "origin_cancel_fallbacks": []
+      },
+      "expected": {
+        "scenario_count": 2,
+        "first_id": "A",
+        "second_title_contains": "ICE 51",
+        "second_delta": "+30m later",
+        "second_prob": "99%"
+      }
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+DAILY,1,1,1,1,1,1,1,20260101,20261231
+HOLIDAY_26,0,0,0,0,0,0,0,20261225,20261228
+DAYTIME_REMOVED,1,1,1,1,1,1,1,20261225,20261228

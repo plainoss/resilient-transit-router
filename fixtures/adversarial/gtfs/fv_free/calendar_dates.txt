@@ -1,0 +1,3 @@
+service_id,date,exception_type
+HOLIDAY_26,20261226,1
+DAYTIME_REMOVED,20261227,2

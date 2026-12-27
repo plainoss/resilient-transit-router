@@ -12,7 +12,7 @@
 //!   `TripIdx` (`u32`) for O(1) RAPTOR lookups with zero hash lookups on the
 //!   hot path.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::NaiveDate;
 use rtr_core::{
@@ -410,6 +410,13 @@ pub struct TripRt {
     pub update_ts: Option<EpochSec>,
     /// Live track overrides keyed by stop position (`pos`).
     pub track_overrides: Vec<(u32, String)>,
+    /// Directional departure track overrides keyed by stop position (`pos`),
+    /// preventing Arrival events at shunting hubs from clobbering post-shunt Departure tracks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dep_track_overrides: Vec<(u32, String)>,
+    /// Directional arrival track overrides keyed by stop position (`pos`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arr_track_overrides: Vec<(u32, String)>,
     /// Live quay IFOPT IDs keyed by stop position (`pos`), kept strictly
     /// separate from `track_overrides` so UI `Gl.` labels never leak raw IFOPTs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -451,6 +458,8 @@ impl TripRt {
         stop_events: Vec::new(),
         update_ts: None,
         track_overrides: Vec::new(),
+        dep_track_overrides: Vec::new(),
+        arr_track_overrides: Vec::new(),
         platform_ifopt_overrides: Vec::new(),
         coupling_hints: Vec::new(),
         vehicle_sequence_available: None,
@@ -944,6 +953,38 @@ impl RtOverlay {
             .map(|(_, s)| s.as_str())
     }
 
+    /// Looks up a trip's directional departure live track override at `pos`,
+    /// falling back to the directionless `track_overrides` slot.
+    pub fn live_dep_track_at(&self, trip: TripIdx, pos: u32) -> Option<&str> {
+        let tr = self.trips.get(&trip)?;
+        tr.dep_track_overrides
+            .iter()
+            .find(|(p, _)| *p == pos)
+            .map(|(_, s)| s.as_str())
+            .or_else(|| {
+                tr.track_overrides
+                    .iter()
+                    .find(|(p, _)| *p == pos)
+                    .map(|(_, s)| s.as_str())
+            })
+    }
+
+    /// Looks up a trip's directional arrival live track override at `pos`,
+    /// falling back to the directionless `track_overrides` slot.
+    pub fn live_arr_track_at(&self, trip: TripIdx, pos: u32) -> Option<&str> {
+        let tr = self.trips.get(&trip)?;
+        tr.arr_track_overrides
+            .iter()
+            .find(|(p, _)| *p == pos)
+            .map(|(_, s)| s.as_str())
+            .or_else(|| {
+                tr.track_overrides
+                    .iter()
+                    .find(|(p, _)| *p == pos)
+                    .map(|(_, s)| s.as_str())
+            })
+    }
+
     /// Looks up a trip's live quay IFOPT override at stop position `pos`.
     pub fn live_platform_ifopt_at(&self, trip: TripIdx, pos: u32) -> Option<&str> {
         self.trips
@@ -1252,35 +1293,70 @@ fn derive_trip_state(
 type MergedTrackOverrides = (Vec<(u32, String)>, Vec<(u32, OverrideProvenance)>);
 
 #[allow(clippy::too_many_arguments)]
+fn is_authoritative_override_source(
+    prov: Option<&OverrideProvenance>,
+    default: Option<&(Option<FeedId>, Option<String>)>,
+) -> bool {
+    let source_match = |s: &str| s.starts_with("openboards") || s == "siri_hasaname";
+    if let Some(p) = prov
+        && (!p.source_id.is_empty() || !p.license_tag.is_empty())
+    {
+        return source_match(&p.source_id) || is_commercial_gated_tag(Some(p.license_tag.as_str()));
+    }
+    if let Some((src, tag)) = default {
+        return src.as_ref().is_some_and(|f| source_match(f.as_str()))
+            || is_commercial_gated_tag(tag.as_deref());
+    }
+    false
+}
+
+struct TrackOverrideLane<'a> {
+    overrides: &'a [(u32, String)],
+    override_provs: &'a [(u32, OverrideProvenance)],
+    update_ts: Option<EpochSec>,
+    stop_provs: Option<&'a [StopProvenance]>,
+}
+
+fn override_wins_primary(
+    base_ts: Option<EpochSec>,
+    primary_ts: Option<EpochSec>,
+    primary_is_auth: bool,
+) -> bool {
+    if !is_primary_stale(base_ts, primary_ts) {
+        return true;
+    }
+    if primary_is_auth && let (Some(bt), Some(pt)) = (base_ts, primary_ts) {
+        return bt.get().saturating_sub(pt.get()) <= PRIMARY_DELAY_STICKY_SEC;
+    }
+    false
+}
+
 fn merge_track_overrides_with_provenance(
-    base: &[(u32, String)],
-    base_override_provs: &[(u32, OverrideProvenance)],
-    base_update_ts: Option<EpochSec>,
-    base_provs: Option<&[StopProvenance]>,
-    primary: &[(u32, String)],
-    primary_override_provs: &[(u32, OverrideProvenance)],
-    primary_update_ts: Option<EpochSec>,
-    primary_provs: Option<&[StopProvenance]>,
+    base: TrackOverrideLane<'_>,
+    primary: TrackOverrideLane<'_>,
+    primary_default: Option<&(Option<FeedId>, Option<String>)>,
 ) -> MergedTrackOverrides {
     let mut base_map: BTreeMap<u32, String> = BTreeMap::new();
-    for (pos, track) in base {
+    for (pos, track) in base.overrides {
         let trimmed = track.trim();
         if !trimmed.is_empty() {
             base_map.insert(*pos, trimmed.to_string());
         }
     }
-    let mut base_prov_map: BTreeMap<u32, OverrideProvenance> = base_override_provs
+    let mut base_prov_map: BTreeMap<u32, OverrideProvenance> = base
+        .override_provs
         .iter()
         .map(|(p, pr)| (*p, pr.clone()))
         .collect();
     let mut primary_map: BTreeMap<u32, String> = BTreeMap::new();
-    for (pos, track) in primary {
+    for (pos, track) in primary.overrides {
         let trimmed = track.trim();
         if !trimmed.is_empty() {
             primary_map.insert(*pos, trimmed.to_string());
         }
     }
-    let primary_prov_map: BTreeMap<u32, OverrideProvenance> = primary_override_provs
+    let primary_prov_map: BTreeMap<u32, OverrideProvenance> = primary
+        .override_provs
         .iter()
         .map(|(p, pr)| (*p, pr.clone()))
         .collect();
@@ -1293,17 +1369,29 @@ fn merge_track_overrides_with_provenance(
             continue;
         };
         let p_idx = pos as usize;
-        let base_ts = base_provs
-            .and_then(|v| v.get(p_idx))
-            .and_then(|p| p.obs_ts)
-            .or(base_update_ts);
-        let primary_ts = primary_provs
-            .and_then(|v| v.get(p_idx))
-            .and_then(|p| p.obs_ts)
-            .or(primary_update_ts);
-        if !is_primary_stale(base_ts, primary_ts) {
+        let base_ts = base_prov_map
+            .get(&pos)
+            .and_then(|p| p.recorded_at)
+            .or_else(|| {
+                base.stop_provs
+                    .and_then(|v| v.get(p_idx))
+                    .and_then(|p| p.obs_ts)
+            })
+            .or(base.update_ts);
+        let p_ov_prov = primary_prov_map.get(&pos);
+        let primary_ts = p_ov_prov
+            .and_then(|p| p.recorded_at)
+            .or_else(|| {
+                primary
+                    .stop_provs
+                    .and_then(|v| v.get(p_idx))
+                    .and_then(|p| p.obs_ts)
+            })
+            .or(primary.update_ts);
+        let primary_is_auth = is_authoritative_override_source(p_ov_prov, primary_default);
+        if override_wins_primary(base_ts, primary_ts, primary_is_auth) {
             *existing = p_track;
-            if let Some(pp) = primary_prov_map.get(&pos) {
+            if let Some(pp) = p_ov_prov {
                 base_prov_map.insert(pos, pp.clone());
             } else {
                 base_prov_map.remove(&pos);
@@ -1319,6 +1407,56 @@ fn merge_track_overrides_with_provenance(
         base_map.into_iter().collect(),
         base_prov_map.into_iter().collect(),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_directional_track_overrides(
+    base_dir: &[(u32, String)],
+    base_fallback: &[(u32, String)],
+    base_provs: Option<&[StopProvenance]>,
+    base_rt: &TripRt,
+    primary_dir: &[(u32, String)],
+    primary_fallback: &[(u32, String)],
+    primary_provs: Option<&[StopProvenance]>,
+    primary_rt: &TripRt,
+    primary_default: Option<&(Option<FeedId>, Option<String>)>,
+) -> Vec<(u32, String)> {
+    if base_dir.is_empty() && primary_dir.is_empty() {
+        return Vec::new();
+    }
+    let mut positions: BTreeSet<u32> = BTreeSet::new();
+    for (p, _) in base_dir.iter().chain(primary_dir.iter()) {
+        positions.insert(*p);
+    }
+    let effective = |dir: &[(u32, String)], fallback: &[(u32, String)]| -> Vec<(u32, String)> {
+        let mut out = Vec::with_capacity(positions.len());
+        for &pos in &positions {
+            if let Some((_, trk)) = dir.iter().find(|(p, _)| *p == pos) {
+                out.push((pos, trk.clone()));
+            } else if let Some((_, trk)) = fallback.iter().find(|(p, _)| *p == pos) {
+                out.push((pos, trk.clone()));
+            }
+        }
+        out
+    };
+    let eff_base = effective(base_dir, base_fallback);
+    let eff_primary = effective(primary_dir, primary_fallback);
+    let (merged, _) = merge_track_overrides_with_provenance(
+        TrackOverrideLane {
+            overrides: &eff_base,
+            override_provs: &base_rt.track_override_provenance,
+            update_ts: base_rt.update_ts,
+            stop_provs: base_provs,
+        },
+        TrackOverrideLane {
+            overrides: &eff_primary,
+            override_provs: &primary_rt.track_override_provenance,
+            update_ts: primary_rt.update_ts,
+            stop_provs: primary_provs,
+        },
+        primary_default,
+    );
+    merged
 }
 
 fn merge_feed_meta(base: &[FeedRtMeta], primary: &[FeedRtMeta]) -> Vec<FeedRtMeta> {
@@ -1445,24 +1583,56 @@ fn merge_trip_rt(
 ) -> (TripRt, Option<Vec<StopProvenance>>) {
     let n_stops = sched_stops.len();
     let (track_overrides, track_override_provenance) = merge_track_overrides_with_provenance(
+        TrackOverrideLane {
+            overrides: &base_rt.track_overrides,
+            override_provs: &base_rt.track_override_provenance,
+            update_ts: base_rt.update_ts,
+            stop_provs: base_provs,
+        },
+        TrackOverrideLane {
+            overrides: &primary_rt.track_overrides,
+            override_provs: &primary_rt.track_override_provenance,
+            update_ts: primary_rt.update_ts,
+            stop_provs: primary_provs,
+        },
+        primary_default,
+    );
+    let dep_track_overrides = merge_directional_track_overrides(
+        &base_rt.dep_track_overrides,
         &base_rt.track_overrides,
-        &base_rt.track_override_provenance,
-        base_rt.update_ts,
         base_provs,
+        base_rt,
+        &primary_rt.dep_track_overrides,
         &primary_rt.track_overrides,
-        &primary_rt.track_override_provenance,
-        primary_rt.update_ts,
         primary_provs,
+        primary_rt,
+        primary_default,
+    );
+    let arr_track_overrides = merge_directional_track_overrides(
+        &base_rt.arr_track_overrides,
+        &base_rt.track_overrides,
+        base_provs,
+        base_rt,
+        &primary_rt.arr_track_overrides,
+        &primary_rt.track_overrides,
+        primary_provs,
+        primary_rt,
+        primary_default,
     );
     let (platform_ifopt_overrides, _) = merge_track_overrides_with_provenance(
-        &base_rt.platform_ifopt_overrides,
-        &[],
-        base_rt.update_ts,
-        base_provs,
-        &primary_rt.platform_ifopt_overrides,
-        &[],
-        primary_rt.update_ts,
-        primary_provs,
+        TrackOverrideLane {
+            overrides: &base_rt.platform_ifopt_overrides,
+            override_provs: &[],
+            update_ts: base_rt.update_ts,
+            stop_provs: base_provs,
+        },
+        TrackOverrideLane {
+            overrides: &primary_rt.platform_ifopt_overrides,
+            override_provs: &[],
+            update_ts: primary_rt.update_ts,
+            stop_provs: primary_provs,
+        },
+        primary_default,
     );
     let coupling_hints = merge_coupling_hints(
         &base_rt.coupling_hints,
@@ -1480,7 +1650,22 @@ fn merge_trip_rt(
             .or(base_rt.vehicle_sequence_available)
     };
     let primary_stale = is_primary_stale(base_rt.update_ts, primary_rt.update_ts);
-    let (train_number_override, train_number_provenance) = if primary_stale {
+    let tn_base_ts = base_rt
+        .train_number_provenance
+        .as_ref()
+        .and_then(|p| p.recorded_at)
+        .or(base_rt.update_ts);
+    let tn_primary_ts = primary_rt
+        .train_number_provenance
+        .as_ref()
+        .and_then(|p| p.recorded_at)
+        .or(primary_rt.update_ts);
+    let tn_primary_auth = is_authoritative_override_source(
+        primary_rt.train_number_provenance.as_ref(),
+        primary_default,
+    );
+    let tn_prefer_primary = override_wins_primary(tn_base_ts, tn_primary_ts, tn_primary_auth);
+    let (train_number_override, train_number_provenance) = if !tn_prefer_primary {
         if base_rt.train_number_override.is_some() {
             (
                 base_rt.train_number_override.clone(),
@@ -1549,6 +1734,8 @@ fn merge_trip_rt(
                 stop_events: Vec::new(),
                 update_ts,
                 track_overrides,
+                dep_track_overrides,
+                arr_track_overrides,
                 platform_ifopt_overrides,
                 coupling_hints,
                 vehicle_sequence_available,
@@ -1722,6 +1909,8 @@ fn merge_trip_rt(
         stop_events: merged_events,
         update_ts,
         track_overrides,
+        dep_track_overrides,
+        arr_track_overrides,
         platform_ifopt_overrides,
         coupling_hints,
         vehicle_sequence_available,
@@ -3627,6 +3816,8 @@ mod tests {
                 stop_events: Vec::new(),
                 update_ts: Some(EpochSec::new(1000)),
                 track_overrides: vec![(1, "8".to_string())],
+                dep_track_overrides: Vec::new(),
+                arr_track_overrides: Vec::new(),
                 platform_ifopt_overrides: vec![
                     (0, "de:06412:10:15:1".to_string()),
                     (1, "de:06412:10:15:2".to_string()),
@@ -3668,6 +3859,8 @@ mod tests {
                 ],
                 update_ts: Some(EpochSec::new(1100)),
                 track_overrides: vec![(1, "9".to_string())],
+                dep_track_overrides: Vec::new(),
+                arr_track_overrides: Vec::new(),
                 platform_ifopt_overrides: vec![
                     (1, "de:06412:10:15:9".to_string()),
                     (2, "de:08222:2417:1:2".to_string()),
@@ -3977,6 +4170,94 @@ mod tests {
         assert_eq!(tr.track_override_provenance.len(), 1);
         assert_eq!(tr.track_override_provenance[0].0, 0);
         assert_eq!(tr.track_override_provenance[0].1.source_id, "openboards");
+    }
+
+    #[test]
+    fn merge_overrides_use_recorded_at_and_primary_stickiness_preventing_flap() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+        // Primary (`openboards`) recorded train number & track at t=1000.
+        let mut primary = RtOverlay::empty();
+        primary.snapshot_ts = Some(EpochSec::new(1000));
+        primary.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: vec![(0, "7".to_string())],
+                track_override_provenance: vec![(
+                    0,
+                    OverrideProvenance {
+                        source_id: "openboards".to_string(),
+                        license_tag: COMMERCIAL_GATED_TAG.to_string(),
+                        recorded_at: Some(EpochSec::new(1000)),
+                    },
+                )],
+                train_number_override: Some("680".to_string()),
+                train_number_provenance: Some(OverrideProvenance {
+                    source_id: "openboards".to_string(),
+                    license_tag: COMMERCIAL_GATED_TAG.to_string(),
+                    recorded_at: Some(EpochSec::new(1000)),
+                }),
+                ..TripRt::NO_DATA
+            },
+        );
+        // Base has a bumped trip `update_ts` (1150, e.g. from gtfs_rt with no
+        // track/train overrides), while its stale SIRI overrides were recorded at t=950.
+        let mut base = RtOverlay::empty();
+        base.snapshot_ts = Some(EpochSec::new(1150));
+        base.set_trip(
+            tidx,
+            TripRt {
+                state: RealtimeState::Delayed(60),
+                trip_delay_sec: Some(60),
+                update_ts: Some(EpochSec::new(1150)),
+                track_overrides: vec![(0, "9".to_string())],
+                track_override_provenance: vec![(
+                    0,
+                    OverrideProvenance {
+                        source_id: "siri_hasaname".to_string(),
+                        license_tag: "cc-by-4.0".to_string(),
+                        recorded_at: Some(EpochSec::new(950)),
+                    },
+                )],
+                train_number_override: Some("25".to_string()),
+                train_number_provenance: Some(OverrideProvenance {
+                    source_id: "siri_hasaname".to_string(),
+                    license_tag: "cc-by-4.0".to_string(),
+                    recorded_at: Some(EpochSec::new(950)),
+                }),
+                ..TripRt::NO_DATA
+            },
+        );
+        let merged = merge_rt_overlays(&tt, &base, &primary, 1);
+        let tr = merged.trip_rt(tidx).expect("merged trip");
+        assert_eq!(tr.train_number_override.as_deref(), Some("680"));
+        assert_eq!(merged.live_track_at(tidx, 0), Some("7"));
+
+        // Even if base recorded_at is slightly newer (1120, within 180s sticky window),
+        // authoritative primary (`openboards`) stays sticky.
+        let mut base_sticky = base.clone();
+        if let Some(bt) = base_sticky.trips.get_mut(&tidx) {
+            bt.track_override_provenance[0].1.recorded_at = Some(EpochSec::new(1120));
+            bt.train_number_provenance.as_mut().unwrap().recorded_at = Some(EpochSec::new(1120));
+        }
+        let merged_sticky = merge_rt_overlays(&tt, &base_sticky, &primary, 2);
+        let tr_s = merged_sticky.trip_rt(tidx).expect("merged sticky trip");
+        assert_eq!(tr_s.train_number_override.as_deref(), Some("680"));
+        assert_eq!(merged_sticky.live_track_at(tidx, 0), Some("7"));
+
+        // Once base recorded_at advances strictly past PRIMARY_DELAY_STICKY_SEC (1200 > 1000+180),
+        // base takes over cleanly.
+        let mut base_newer = base;
+        if let Some(bt) = base_newer.trips.get_mut(&tidx) {
+            bt.track_override_provenance[0].1.recorded_at = Some(EpochSec::new(1200));
+            bt.train_number_provenance.as_mut().unwrap().recorded_at = Some(EpochSec::new(1200));
+        }
+        let merged_newer = merge_rt_overlays(&tt, &base_newer, &primary, 3);
+        let tr_n = merged_newer.trip_rt(tidx).expect("merged newer trip");
+        assert_eq!(tr_n.train_number_override.as_deref(), Some("25"));
+        assert_eq!(merged_newer.live_track_at(tidx, 0), Some("9"));
     }
 
     #[test]
@@ -4473,5 +4754,61 @@ mod tests {
         assert_eq!(tr.trip_delay_sec, None);
         assert_eq!(tr.stop_events[1].arr_delay_sec, None);
         assert_eq!(tr.state, RealtimeState::Scheduled);
+    }
+
+    #[test]
+    fn merge_directional_track_overrides_never_shadow_fresher_directionless_feed() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+        // Primary (OpenBoards, stale t=1000) carries directional dep="4" / arr="5".
+        let mut primary = RtOverlay::empty();
+        primary.trips.insert(
+            tidx,
+            TripRt {
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: vec![(1, "5".to_string())],
+                dep_track_overrides: vec![(1, "4".to_string())],
+                arr_track_overrides: vec![(1, "5".to_string())],
+                track_override_provenance: vec![(
+                    1,
+                    OverrideProvenance {
+                        source_id: "openboards".to_string(),
+                        license_tag: COMMERCIAL_GATED_TAG.to_string(),
+                        recorded_at: Some(EpochSec::new(1000)),
+                    },
+                )],
+                ..TripRt::NO_DATA
+            },
+        );
+        // Base (SIRI-ET, much fresher t=1500, beyond sticky window) only populates directionless track_overrides="9".
+        let mut base = RtOverlay::empty();
+        base.trips.insert(
+            tidx,
+            TripRt {
+                update_ts: Some(EpochSec::new(1500)),
+                track_overrides: vec![(1, "9".to_string())],
+                track_override_provenance: vec![(
+                    1,
+                    OverrideProvenance {
+                        source_id: "siri_et".to_string(),
+                        license_tag: "cc-by-4.0".to_string(),
+                        recorded_at: Some(EpochSec::new(1500)),
+                    },
+                )],
+                ..TripRt::NO_DATA
+            },
+        );
+        let merged_base_wins = merge_rt_overlays(&tt, &base, &primary, 1);
+        assert_eq!(merged_base_wins.live_dep_track_at(tidx, 1), Some("9"));
+        assert_eq!(merged_base_wins.live_arr_track_at(tidx, 1), Some("9"));
+
+        // Conversely, when primary directional feed is fresher (t=1600 > 1500), both dep="4" & arr="5" win.
+        if let Some(pt) = primary.trips.get_mut(&tidx) {
+            pt.update_ts = Some(EpochSec::new(1600));
+            pt.track_override_provenance[0].1.recorded_at = Some(EpochSec::new(1600));
+        }
+        let merged_primary_wins = merge_rt_overlays(&tt, &base, &primary, 2);
+        assert_eq!(merged_primary_wins.live_dep_track_at(tidx, 1), Some("4"));
+        assert_eq!(merged_primary_wins.live_arr_track_at(tidx, 1), Some("5"));
     }
 }

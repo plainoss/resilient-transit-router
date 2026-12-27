@@ -561,8 +561,11 @@ struct TripTrajectoryResponse {
 
 mod display_names;
 mod nearby;
+#[cfg(test)]
+mod proptests;
 mod truncation;
 
+pub use display_names::format_train_label;
 pub use nearby::{departures, stations_nearby};
 
 use display_names::{
@@ -570,9 +573,7 @@ use display_names::{
     effective_train_label, resolve_display_stop_name,
 };
 #[cfg(test)]
-use display_names::{
-    dedup_doubled_prefix, format_train_label, resolve_route_short, strip_baked_track_suffix,
-};
+use display_names::{dedup_doubled_prefix, resolve_route_short, strip_baked_track_suffix};
 use truncation::truncate_keeping_primary_canceled;
 
 /// Returns `true` when transferring `prev -> next` is only feasible because `next`
@@ -851,12 +852,16 @@ pub async fn trip(
 
         let pos_u32 = u32::try_from(pos).unwrap_or(u32::MAX);
         let ev_track_changed = snapshot.overlay.stop_event(trip_idx, pos).track_changed;
-        let track = clean_platform_label(snapshot.overlay.live_track_at(trip_idx, pos_u32))
-            .or_else(|| {
-                (!ev_track_changed)
-                    .then(|| clean_platform_label(stop.platform_code.as_deref()))
-                    .flatten()
-            });
+        let live_tr = if pos + 1 < stop_idxs.len() {
+            snapshot.overlay.live_dep_track_at(trip_idx, pos_u32)
+        } else {
+            snapshot.overlay.live_arr_track_at(trip_idx, pos_u32)
+        };
+        let track = clean_platform_label(live_tr).or_else(|| {
+            (!ev_track_changed)
+                .then(|| clean_platform_label(stop.platform_code.as_deref()))
+                .flatten()
+        });
         let segment = if pos < seg_start {
             "upstream"
         } else if pos > seg_end {
@@ -1451,6 +1456,49 @@ struct FallbackOptionApiView {
     synth_dist: Option<FallbackArrDist>,
 }
 
+/// Computes the transfer gap (in minutes) the Monte Carlo actually plans with when either:
+/// - the outgoing train has an announced live departure delay (door-closing haircut + 15%
+///   recovery discount via `credited_live_dep_delay_min`), or
+/// - the incoming train has an early live arrival (`rt_arr < sched_arr`) paired with a
+///   non-negative forecast (`prev_has_non_neg_forecast`), where MC samples
+///   `delay_min >= 0` relative to `sched_arr`.
+///
+/// Returns `None` when neither adjustment applies or the rounded value matches `eff_buf`.
+pub fn compute_credited_buffer_min(
+    prev_sched_arr: i64,
+    prev_rt_arr: Option<i64>,
+    prev_has_non_neg_forecast: bool,
+    next_sched_dep: i64,
+    next_rt_dep: Option<i64>,
+    next_dep_delay_sec: Option<i32>,
+    eff_buf: i64,
+) -> Option<i64> {
+    let early_arr_clamped =
+        prev_has_non_neg_forecast && prev_rt_arr.is_some_and(|r| r < prev_sched_arr);
+    if next_dep_delay_sec.is_none() && !early_arr_clamped {
+        return None;
+    }
+    let arr_eff_model = if prev_has_non_neg_forecast {
+        prev_rt_arr.map_or(prev_sched_arr, |r| r.max(prev_sched_arr))
+    } else {
+        prev_rt_arr.unwrap_or(prev_sched_arr)
+    };
+    let dep_eff_model = match next_dep_delay_sec {
+        Some(dep_delay_sec) => {
+            let credited_dep_min = rtr_routing::credited_live_dep_delay_min(
+                (f64::from(dep_delay_sec) / 60.0).round() as i32,
+            );
+            next_sched_dep as f64 + credited_dep_min * 60.0
+        }
+        None => next_rt_dep.unwrap_or(next_sched_dep) as f64,
+    };
+    let gap_sec = dep_eff_model - arr_eff_model as f64;
+    // Never let clamping an early outgoing train from `-1m` to `0m` report a credited buffer
+    // larger than `effective_buffer_min`.
+    let credited = ((gap_sec / 60.0).round() as i64).min(eff_buf);
+    (credited != eff_buf).then_some(credited)
+}
+
 #[derive(Serialize)]
 struct TransferNodeApiView {
     station_id: String,
@@ -1461,10 +1509,14 @@ struct TransferNodeApiView {
     to_station_name: String,
     scheduled_buffer_min: i64,
     effective_buffer_min: Option<i64>,
-    /// Gap the Monte Carlo actually plans with when the outgoing train has an announced live
-    /// departure delay: the delay is only partly credited (1-minute door-closing haircut plus a
-    /// 15% recovery discount), so this can be a couple of minutes below `effective_buffer_min`.
-    /// Omitted when it rounds to the announced gap (or there is no live departure delay).
+    /// Gap the Monte Carlo actually plans with when either:
+    /// - the outgoing train has an announced live departure delay (only partly credited:
+    ///   1-minute door-closing haircut plus a 15% recovery discount), or
+    /// - the incoming train has an early live arrival (`rt_arr < sched_arr`) paired with a
+    ///   non-negative forecast (`pmf15` without an early-shifted MoLN head), where the model
+    ///   clamps arrival delay at `0` (`sched_arr`).
+    ///
+    /// Omitted when it rounds to `effective_buffer_min` (or neither adjustment applies).
     #[serde(skip_serializing_if = "Option::is_none")]
     credited_buffer_min: Option<i64>,
     min_transfer_min: i64,
@@ -1663,7 +1715,7 @@ fn lookup_leg_tracks_and_upstream(
             alight_pos = Some(pos);
         }
     }
-    let track_at = |pos_opt: Option<usize>| -> (Option<String>, bool) {
+    let track_at = |pos_opt: Option<usize>, is_dep: bool| -> (Option<String>, bool) {
         let Some(pos) = pos_opt else {
             return (None, false);
         };
@@ -1677,7 +1729,12 @@ fn lookup_leg_tracks_and_upstream(
             return (None, false);
         };
         let ev_track_changed = overlay.stop_event(trip_idx, pos).track_changed;
-        let track = clean_platform_label(overlay.live_track_at(trip_idx, pos_u32)).or_else(|| {
+        let live_tr = if is_dep {
+            overlay.live_dep_track_at(trip_idx, pos_u32)
+        } else {
+            overlay.live_arr_track_at(trip_idx, pos_u32)
+        };
+        let track = clean_platform_label(live_tr).or_else(|| {
             (!ev_track_changed)
                 .then(|| clean_platform_label(stop.platform_code.as_deref()))
                 .flatten()
@@ -1685,8 +1742,8 @@ fn lookup_leg_tracks_and_upstream(
         let changed = ev_track_changed && track.is_some();
         (track, changed)
     };
-    let (dep_track, dep_track_changed) = track_at(board_pos);
-    let (arr_track, arr_track_changed) = track_at(alight_pos);
+    let (dep_track, dep_track_changed) = track_at(board_pos, true);
+    let (arr_track, arr_track_changed) = track_at(alight_pos, false);
     let (upstream_delay_min, upstream_station) = if need_upstream {
         let limit = board_pos.unwrap_or(0);
         let mut found = (None, None);
@@ -2842,7 +2899,11 @@ fn fallback_has_broken_live_transfer(alt: &ResilientItinerary, li: usize) -> boo
 /// leaving `ICE 28` at Berlin Südkreuz for `ICE 12` to Erfurt only to re-board
 /// the exact same `ICE 28`). Direct stay-on-board fallbacks where the first leg
 /// IS `prev_trip_idx` return `false`.
-fn fallback_reboards_incoming_trip(alt: &ResilientItinerary, li: usize, prev_trip_idx: u32) -> bool {
+fn fallback_reboards_incoming_trip(
+    alt: &ResilientItinerary,
+    li: usize,
+    prev_trip_idx: u32,
+) -> bool {
     alt.legs
         .get(li)
         .is_some_and(|first| first.trip_idx != prev_trip_idx)
@@ -3102,20 +3163,25 @@ fn build_transfer_fallbacks(
     let prev_eff_arr_min =
         (prev.rt_arr.map_or(prev.sched_arr.get(), RtEpoch::get) - day_anchor).div_euclid(60);
     let first_miss_cursor = (max_catch_delay_min + 1).max(0);
-    // Drop delayed fallback legs whose credited departure (same haircut as primary
-    // Monte Carlo in `meat.rs`) is already unreachable once the primary transfer is
-    // missed, in the same `prev_eff_arr_min` frame as `max_catch_delay_min`.
+    // Drop fallback legs whose credited departure (same haircut as primary
+    // Monte Carlo in `meat.rs`) is already unreachable once the primary leg
+    // arrives live: delayed legs must satisfy `reach >= first_miss_cursor`,
+    // while on-time/early legs must still be reachable at
+    // `prev_eff_arr_min + min_transfer_min` (`reach >= 0`) so already-missed
+    // live transfers (e.g. ICE 9591 +31m at Südkreuz) never dump 100% miss
+    // mass onto earlier-departing RE/FEX trains.
     raw_cands.retain(|c| {
         let Some(al) = c.alt.legs.get(c.li) else {
             return false;
         };
-        if al.dep_delay_sec.is_none_or(|s| s <= 0) {
-            return true;
-        }
         let reach = (credited_dep_min_for_leg(al, day_anchor).floor() as i64)
             - min_transfer_min
             - prev_eff_arr_min;
-        reach >= first_miss_cursor
+        if al.dep_delay_sec.is_some_and(|s| s > 0) {
+            reach >= first_miss_cursor
+        } else {
+            reach >= 0
+        }
     });
     let mut deduped = dedup_fallback_cands(raw_cands);
     let origin_cluster = it
@@ -3195,8 +3261,7 @@ fn build_transfer_fallbacks(
         let max_trigger_delay_min = if is_last {
             999.max(cursor_min)
         } else {
-            let reach =
-                (al_credited_dep_min.floor() as i64) - min_transfer_min - prev_eff_arr_min;
+            let reach = (al_credited_dep_min.floor() as i64) - min_transfer_min - prev_eff_arr_min;
             reach.max(cursor_min)
         };
         let trigger_prob = if prev_has_fc {
@@ -4475,6 +4540,35 @@ fn pick_api_winners(itineraries: &[ItineraryApiView], has_deadline: bool) -> Api
     pick_api_winners_with_pruned(itineraries, has_deadline, None)
 }
 
+/// Recomputes pruning and `best_*` winners on the full pre-truncation pool so
+/// a dominated detour (e.g. a 3-tx +35m trip with slightly higher inflated-schedule
+/// `prob_on_time_15m`) never evicts its faster witness during `limit` truncation.
+fn truncate_with_pruned_winners(
+    kept: &mut Vec<ItineraryApiView>,
+    effective_limit: usize,
+    fallback_best_tradeoff: Option<&str>,
+    deadline_min: Option<i32>,
+    touches_sim: impl Fn(&ItineraryApiView) -> bool,
+) {
+    let has_deadline = deadline_min.is_some();
+    let pre_trunc_init = pick_api_winners(kept, has_deadline);
+    let pre_trunc_tradeoff = pre_trunc_init
+        .tradeoff
+        .as_deref()
+        .or(fallback_best_tradeoff);
+    let pre_trunc_pruned = compute_pruned_by(kept, pre_trunc_tradeoff, deadline_min.map(f64::from));
+    let pre_trunc_winners =
+        pick_api_winners_with_pruned(kept, has_deadline, Some(&pre_trunc_pruned));
+    let is_trunc_winner = |id: &str| {
+        pre_trunc_winners.tradeoff.as_deref() == Some(id)
+            || pre_trunc_winners.reliable.as_deref() == Some(id)
+            || pre_trunc_winners.mean.as_deref() == Some(id)
+            || pre_trunc_winners.cvar90.as_deref() == Some(id)
+            || pre_trunc_winners.p90.as_deref() == Some(id)
+    };
+    truncate_keeping_primary_canceled(kept, effective_limit, is_trunc_winner, touches_sim);
+}
+
 fn pick_api_winners_with_pruned(
     itineraries: &[ItineraryApiView],
     has_deadline: bool,
@@ -4494,8 +4588,7 @@ fn pick_api_winners_with_pruned(
         }
     };
     let is_unviable_transfer = |it: &ItineraryApiView| -> bool {
-        it.transfers > 0
-            && finite_opt(it.metrics.prob_no_missed_transfer).is_some_and(|p| p < 0.05)
+        it.transfers > 0 && finite_opt(it.metrics.prob_no_missed_transfer).is_some_and(|p| p < 0.05)
     };
     let is_pruned = |it: &ItineraryApiView| -> bool {
         pruned_by.is_some_and(|pb| pb.contains_key(it.id.as_str()))
@@ -4766,21 +4859,22 @@ fn build_itinerary_views_with_hub_fallbacks(
                     (None, None, None)
                 };
 
-            let leg_pmfs: Vec<Vec<f32>> = it
-                .legs
-                .iter()
-                .enumerate()
-                .map(|(li, l)| {
-                    if !l.has_forecast {
-                        return Vec::new();
-                    }
-                    it.transit_keys
-                        .get(li)
-                        .and_then(|k| forecast.event_forecast(k.journey_uid(), l.alight_seq))
-                        .map(|fc| fc.pmf15.to_vec())
-                        .unwrap_or_default()
-                })
-                .collect();
+            let mut leg_pmfs: Vec<Vec<f32>> = Vec::with_capacity(it.legs.len());
+            let mut leg_has_non_neg_forecast: Vec<bool> = Vec::with_capacity(it.legs.len());
+            for (li, l) in it.legs.iter().enumerate() {
+                if !l.has_forecast {
+                    leg_pmfs.push(Vec::new());
+                    leg_has_non_neg_forecast.push(false);
+                    continue;
+                }
+                let fc = it
+                    .transit_keys
+                    .get(li)
+                    .and_then(|k| forecast.event_forecast(k.journey_uid(), l.alight_seq));
+                leg_pmfs.push(fc.map(|f| f.pmf15.to_vec()).unwrap_or_default());
+                leg_has_non_neg_forecast
+                    .push(fc.is_some_and(|f| f.moln.is_none_or(|m| m.shift_min >= 0.0)));
+            }
 
             let advices = boarding_by_itin
                 .get(&it.id)
@@ -4882,26 +4976,27 @@ fn build_itinerary_views_with_hub_fallbacks(
                         _ => None,
                     }
                 };
-                let credited_buffer_min = next.dep_delay_sec.and_then(|dep_delay_sec| {
-                    let credited_dep_min = rtr_routing::credited_live_dep_delay_min(
-                        (f64::from(dep_delay_sec) / 60.0).round() as i32,
-                    );
-                    let arr_eff = prev.rt_arr.map_or(prev.sched_arr.get(), RtEpoch::get);
-                    let gap_sec =
-                        next.sched_dep.get() as f64 + credited_dep_min * 60.0 - arr_eff as f64;
-                    let eff_buf = effective_buffer_min.unwrap_or(scheduled_buffer_min);
-                    // Never let `credited_live_dep_delay_min` clamping an early outgoing train
-                    // from `-1m` to `0m` report a credited buffer larger than `effective_buffer_min`.
-                    let credited = ((gap_sec / 60.0).round() as i64).min(eff_buf);
-                    (credited != eff_buf).then_some(credited)
-                });
+                let prev_has_non_neg_forecast =
+                    leg_has_non_neg_forecast.get(ti).copied().unwrap_or(false);
+                let credited_buffer_min = compute_credited_buffer_min(
+                    prev.sched_arr.get(),
+                    prev.rt_arr.map(RtEpoch::get),
+                    prev_has_non_neg_forecast,
+                    next.sched_dep.get(),
+                    next.rt_dep.map(RtEpoch::get),
+                    next.dep_delay_sec,
+                    effective_buffer_min.unwrap_or(scheduled_buffer_min),
+                );
                 // Slack the model grants before a missed transfer: uses the credited (not the
-                // announced) departure delay so it agrees with `catch_prob`.
-                let max_catch_delay_min = (credited_buffer_min
+                // announced) departure delay so it agrees with `catch_prob`. Keep the raw
+                // signed slack for `build_transfer_fallbacks` so already-missed transfers
+                // (`credited_buffer < min_transfer_min`) report `min_trigger_delay_min = 0`
+                // and include the `[0, 1]` PMF bin instead of jumping to `If +1..`.
+                let raw_max_catch_delay_min = credited_buffer_min
                     .or(effective_buffer_min)
                     .unwrap_or(scheduled_buffer_min)
-                    - min_transfer_min)
-                    .max(0);
+                    - min_transfer_min;
+                let max_catch_delay_min = raw_max_catch_delay_min.max(0);
                 let catch_prob = if it.metrics.has_forecast {
                     it.metrics
                         .transfer_catch_probs
@@ -4950,7 +5045,7 @@ fn build_itinerary_views_with_hub_fallbacks(
                     prev_pmf,
                     prev.has_forecast,
                     min_transfer_min,
-                    max_catch_delay_min,
+                    raw_max_catch_delay_min,
                     day_anchor,
                     catch_prob,
                     reach_prob,
@@ -5409,6 +5504,17 @@ fn compute_pruned_by(
                         scheduled_buffer_min: tn.scheduled_buffer_min,
                         floor_walk_min: tn.floor_walk_min,
                         min_transfer_min: tn.min_transfer_min,
+                        catch_prob: tn.catch_prob,
+                        top_fallback_trip_id: tn
+                            .fallbacks
+                            .iter()
+                            .filter(|fb| fb.joint_prob > 0.0 || fb.trigger_prob > 0.0)
+                            .max_by(|x, y| {
+                                x.joint_prob
+                                    .total_cmp(&y.joint_prob)
+                                    .then_with(|| x.trigger_prob.total_cmp(&y.trigger_prob))
+                            })
+                            .map(|fb| fb.next_trip_id.clone()),
                     })
                     .collect(),
             }
@@ -6269,7 +6375,13 @@ async fn execute_route(
         detour_dropped = before_detour.saturating_sub(kept.len());
         if kept.len() > effective_limit {
             api_truncated = true;
-            truncate_keeping_primary_canceled(&mut kept, effective_limit, is_winner, touches_sim);
+            truncate_with_pruned_winners(
+                &mut kept,
+                effective_limit,
+                route.best_tradeoff_id.as_deref(),
+                req.deadline_min,
+                touches_sim,
+            );
         }
         itineraries = kept;
     }
@@ -6326,21 +6438,22 @@ async fn execute_route(
         None
     };
     let initial_winners = pick_api_winners(&itineraries, req.deadline_min.is_some());
-    let reconcile_winner = |recomp: Option<String>,
-                            orig: &Option<String>,
-                            pruned: Option<&BTreeMap<String, crate::planner_views::PrunedWitnessView>>|
-     -> Option<String> {
-        recomp.or_else(|| match orig {
-            Some(id)
-                if kept_ids.contains(id.as_str())
-                    && !pruned.is_some_and(|pb| pb.contains_key(id.as_str())) =>
-            {
-                Some(id.clone())
-            }
-            Some(_) => single_kept.clone(),
-            None => None,
-        })
-    };
+    let reconcile_winner =
+        |recomp: Option<String>,
+         orig: &Option<String>,
+         pruned: Option<&BTreeMap<String, crate::planner_views::PrunedWitnessView>>|
+         -> Option<String> {
+            recomp.or_else(|| match orig {
+                Some(id)
+                    if kept_ids.contains(id.as_str())
+                        && !pruned.is_some_and(|pb| pb.contains_key(id.as_str())) =>
+                {
+                    Some(id.clone())
+                }
+                Some(_) => single_kept.clone(),
+                None => None,
+            })
+        };
     let best_tradeoff_id = if let Some(ref k) = single_kept {
         if route.best_tradeoff_id.is_some()
             || itineraries.first().is_some_and(|i| i.metrics.has_forecast)
@@ -6357,31 +6470,21 @@ async fn execute_route(
         best_tradeoff_id.as_deref(),
         req.deadline_min.map(f64::from),
     );
-    let visible_winners = pick_api_winners_with_pruned(
-        &itineraries,
-        req.deadline_min.is_some(),
-        Some(&pruned_by),
-    );
+    let visible_winners =
+        pick_api_winners_with_pruned(&itineraries, req.deadline_min.is_some(), Some(&pruned_by));
     let best_reliable_id = reconcile_winner(
         visible_winners.reliable,
         &route.best_reliable_id,
         Some(&pruned_by),
     );
-    let best_mean_id = reconcile_winner(
-        visible_winners.mean,
-        &route.best_mean_id,
-        Some(&pruned_by),
-    );
+    let best_mean_id =
+        reconcile_winner(visible_winners.mean, &route.best_mean_id, Some(&pruned_by));
     let best_cvar90_id = reconcile_winner(
         visible_winners.cvar90,
         &route.best_cvar90_id,
         Some(&pruned_by),
     );
-    let best_p90_id = reconcile_winner(
-        visible_winners.p90,
-        &route.best_p90_id,
-        Some(&pruned_by),
-    );
+    let best_p90_id = reconcile_winner(visible_winners.p90, &route.best_p90_id, Some(&pruned_by));
 
     let miss_penalty_min = req
         .miss_penalty_min
@@ -8554,7 +8657,10 @@ mod tests {
         viable.transfers = 2;
         viable.metrics.prob_no_missed_transfer = Some(0.89);
         viable.metrics.entropic_score_min = Some(432.0);
-        let vw = pick_api_winners(&[mk_doomed("doomed_0pct", 384.9, 0.0, 403.8), viable], false);
+        let vw = pick_api_winners(
+            &[mk_doomed("doomed_0pct", 384.9, 0.0, 403.8), viable],
+            false,
+        );
         assert_eq!(vw.tradeoff.as_deref(), Some("viable_89pct"));
         assert_eq!(vw.mean.as_deref(), Some("viable_89pct"));
         assert_eq!(vw.cvar90.as_deref(), Some("viable_89pct"));
@@ -8579,11 +8685,8 @@ mod tests {
                 reason: crate::planner_views::PruneReason::Overtaken,
             },
         );
-        let pw_vis = pick_api_winners_with_pruned(
-            &[mk_pruned_fast(), visible_slower],
-            false,
-            Some(&pb),
-        );
+        let pw_vis =
+            pick_api_winners_with_pruned(&[mk_pruned_fast(), visible_slower], false, Some(&pb));
         assert_eq!(pw_vis.tradeoff.as_deref(), Some("visible_slower"));
         assert_eq!(pw_vis.mean.as_deref(), Some("visible_slower"));
         assert_eq!(pw_vis.cvar90.as_deref(), Some("visible_slower"));
@@ -9523,7 +9626,10 @@ mod tests {
             for (li, lg) in alt.legs.iter().enumerate() {
                 if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
                     let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
-                    dc_cidx.entry(cl).or_default().push((eff, lg.trip_idx, ai, li));
+                    dc_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
                 }
             }
         }
@@ -9577,7 +9683,10 @@ mod tests {
             for (li, lg) in alt.legs.iter().enumerate() {
                 if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
                     let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
-                    dc_cidx.entry(cl).or_default().push((eff, lg.trip_idx, ai, li));
+                    dc_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
                 }
             }
         }
@@ -9633,7 +9742,10 @@ mod tests {
             for (li, lg) in alt.legs.iter().enumerate() {
                 if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
                     let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
-                    dc_cidx.entry(cl).or_default().push((eff, lg.trip_idx, ai, li));
+                    dc_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
                 }
             }
         }
@@ -9666,6 +9778,130 @@ mod tests {
             late_fbs.first().map(|f| f.expected_trigger_arr_min),
             Some(649.0)
         );
+
+        // Already-missed live transfer (e.g. ICE 9591 +31m arriving 1158 vs S41 1130, walk 5m):
+        // on-time trains departing before `prev_eff_arr_min + min_transfer_min` (1163) must be
+        // dropped so miss mass never lands on time-traveling fallbacks (RE20 1132 / FEX 1140 / RE8 1146).
+        let mut tt_prev = dc_prev.clone();
+        tt_prev.sched_arr = SchedEpoch::from_utc(anchor + 1127 * 60);
+        tt_prev.rt_arr = Some(RtEpoch::from_utc(anchor + 1158 * 60));
+        let mut tt_next = dc_next.clone();
+        tt_next.sched_dep = SchedEpoch::from_utc(anchor + 1130 * 60);
+        tt_next.rt_dep = None;
+        let mut tt_plan = dc_plan.clone();
+        tt_plan.legs = vec![tt_prev.clone(), tt_next.clone()];
+        let re20_past = mk_alt("re20_past", 320, "RE20", 1132, 1139, 0.0, None);
+        let fex_past = mk_alt("fex_past", 321, "FEX", 1140, 1148, 0.0, None);
+        let re8_past = mk_alt("re8_past", 322, "RE8", 1146, 1153, 0.0, None);
+        let re3_reach = mk_alt("re3_reach", 323, "RE3", 1164, 1171, 0.0, None);
+        let mut tt_route = dc_route.clone();
+        tt_route.itineraries = vec![tt_plan.clone(), re20_past, fex_past, re8_past, re3_reach];
+        let mut tt_cidx = dc_cidx.clone();
+        tt_cidx.clear();
+        for (ai, alt) in tt_route.itineraries.iter().enumerate() {
+            for (li, lg) in alt.legs.iter().enumerate() {
+                if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
+                    let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
+                    tt_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
+                }
+            }
+        }
+        for list in tt_cidx.values_mut() {
+            list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
+        }
+        // Raw slack is (1130 - 1158) - 5 = -33: already missed even at +0m.
+        let tt_fbs = build_transfer_fallbacks(
+            &tt,
+            None,
+            &tt_route,
+            &tt_cidx,
+            None,
+            &tt_plan,
+            &tt_prev,
+            &tt_next,
+            &pmf,
+            true,
+            5,
+            -33,
+            anchor,
+            Some(0.0),
+            1.0,
+        );
+        let tt_ids: Vec<&str> = tt_fbs
+            .iter()
+            .filter_map(|f| f.source_it_id.as_deref())
+            .collect();
+        assert_eq!(tt_ids, vec!["re3_reach"]);
+        let tt_fb0 = tt_fbs.first().unwrap();
+        assert_eq!(tt_fb0.min_trigger_delay_min, 0);
+        assert_eq!(tt_fb0.trigger_label, "If ≥+0m late");
+
+        // Already-missed transfer with two fallbacks (`raw_max_catch_delay_min = -2`):
+        // the first trigger must start at 0 (`If +0..Xm late`) and retain the `[0, 1]` PMF bin.
+        let mut am_prev = dc_prev.clone();
+        am_prev.sched_arr = SchedEpoch::from_utc(anchor + 1127 * 60);
+        am_prev.rt_arr = Some(RtEpoch::from_utc(anchor + 1130 * 60));
+        let mut am_next = dc_next.clone();
+        am_next.sched_dep = SchedEpoch::from_utc(anchor + 1133 * 60); // eff_buf=3, min_tx=5 => raw=-2
+        am_next.rt_dep = None;
+        let mut am_plan = dc_plan.clone();
+        am_plan.legs = vec![am_prev.clone(), am_next.clone()];
+        let am_fb1 = mk_alt("am_fb1", 324, "RE10", 1140, 1180, 0.0, None); // reach=1140-5-1130=5
+        let am_fb2 = mk_alt("am_fb2", 325, "RE11", 1170, 1210, 0.0, None); // reach=1170-5-1130=35
+        let mut am_route = dc_route.clone();
+        am_route.itineraries = vec![am_plan.clone(), am_fb1, am_fb2];
+        let mut am_cidx = dc_cidx.clone();
+        am_cidx.clear();
+        for (ai, alt) in am_route.itineraries.iter().enumerate() {
+            for (li, lg) in alt.legs.iter().enumerate() {
+                if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
+                    let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
+                    am_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
+                }
+            }
+        }
+        for list in am_cidx.values_mut() {
+            list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
+        }
+        let mut am_pmf = [0.0f32; rtr_routing::NUM_DELAY_BINS];
+        am_pmf[0] = 0.4; // [0, 1) bin — must NOT be dropped
+        am_pmf[8] = 0.6; // [15, 20) bin
+        let am_fbs = build_transfer_fallbacks(
+            &tt,
+            None,
+            &am_route,
+            &am_cidx,
+            None,
+            &am_plan,
+            &am_prev,
+            &am_next,
+            &am_pmf,
+            true,
+            5,
+            -2,
+            anchor,
+            Some(0.0),
+            1.0,
+        );
+        assert_eq!(am_fbs.len(), 2);
+        let am_fb0 = am_fbs.first().unwrap();
+        let am_fb1_res = am_fbs.get(1).unwrap();
+        assert_eq!(am_fb0.min_trigger_delay_min, 0);
+        assert_eq!(am_fb0.max_trigger_delay_min, 5);
+        assert_eq!(am_fb0.trigger_label, "If +0..5m late");
+        assert!(
+            (am_fb0.trigger_prob - 0.4).abs() < 1e-3,
+            "expected [0,1) PMF bin mass 0.4, got {}",
+            am_fb0.trigger_prob
+        );
+        assert_eq!(am_fb1_res.min_trigger_delay_min, 6);
+        assert!((am_fb1_res.trigger_prob - 0.6).abs() < 1e-3);
 
         // Origin-cancel backups: same pruning + high-cancel later option does not prune ICE 43.
         let mut oc_route = route.clone();
@@ -11216,6 +11452,59 @@ mod tests {
         assert_eq!(storm.iter().filter(|it| it.is_canceled).count(), 10);
         assert!(storm.iter().any(|it| it.id == "canc_00"));
         assert!(!storm.iter().any(|it| it.id == "canc_10"));
+
+        // Pass 154 SCH->BON reproducer: when truncation runs at limit=40, a dominated
+        // 3-tx detour with slightly higher inflated-schedule prob_on_time_15m must NOT
+        // win best_reliable_id and evict its faster 2-tx witness.
+        let mut pool: Vec<ItineraryApiView> = (0..39)
+            .map(|i| {
+                let mut it = mk_view(&format!("early_{i:02}"), 600 + i, 720 + i, 2, 120.0, false);
+                it.metrics.has_forecast = true;
+                it.metrics.expected_arr_min = Some((725 + i) as f64);
+                it.metrics.cvar90_arr_min = Some((735 + i) as f64);
+                it.metrics.expected_duration_min = Some(125.0);
+                it.metrics.cvar90_duration_min = Some(135.0);
+                it.metrics.p90_duration_min = Some(132.0);
+                it.metrics.entropic_score_min = Some(128.0);
+                it.metrics.prob_no_missed_transfer = Some(0.80);
+                it.metrics.prob_on_time_15m = Some(0.80);
+                it
+            })
+            .collect();
+        let mut fast_2tx = mk_view("it_dcc5c0e31e80", 911, 1090, 2, 179.0, false);
+        fast_2tx.metrics.has_forecast = true;
+        fast_2tx.metrics.expected_arr_min = Some(1091.7);
+        fast_2tx.metrics.cvar90_arr_min = Some(1098.9);
+        fast_2tx.metrics.expected_duration_min = Some(180.7);
+        fast_2tx.metrics.cvar90_duration_min = Some(187.9);
+        fast_2tx.metrics.p90_duration_min = Some(185.0);
+        fast_2tx.metrics.entropic_score_min = Some(182.0);
+        fast_2tx.metrics.prob_no_missed_transfer = Some(0.962);
+        fast_2tx.metrics.prob_on_time_15m = Some(0.955);
+        pool.push(fast_2tx);
+
+        let mut slow_3tx = mk_view("it_05cfd38e9dc5", 911, 1126, 3, 215.0, false);
+        slow_3tx.metrics.has_forecast = true;
+        slow_3tx.metrics.expected_arr_min = Some(1126.7);
+        slow_3tx.metrics.cvar90_arr_min = Some(1132.3);
+        slow_3tx.metrics.expected_duration_min = Some(215.7);
+        slow_3tx.metrics.cvar90_duration_min = Some(221.3);
+        slow_3tx.metrics.p90_duration_min = Some(217.2);
+        slow_3tx.metrics.entropic_score_min = Some(216.0);
+        slow_3tx.metrics.prob_no_missed_transfer = Some(0.963);
+        slow_3tx.metrics.prob_on_time_15m = Some(0.963);
+        pool.push(slow_3tx);
+
+        truncate_with_pruned_winners(&mut pool, 40, Some("early_00"), None, |_| false);
+        assert_eq!(pool.len(), 40);
+        assert!(
+            pool.iter().any(|it| it.id == "it_dcc5c0e31e80"),
+            "expected faster 2-tx witness to survive limit=40 truncation"
+        );
+        assert!(
+            !pool.iter().any(|it| it.id == "it_05cfd38e9dc5"),
+            "expected pruned 3-tx detour not to evict its faster witness"
+        );
 
         // Tight cap (limit=5): canceled rows must not displace viable options.
         let mut tight: Vec<ItineraryApiView> = (0..5)
@@ -13467,5 +13756,70 @@ mod tests {
         next_leg1.rt_dep = Some(RtEpoch::from_utc(anchor + 1800 + 65 * 60));
         let feasible_live = mk_it(vec![broken_leg0, next_leg1]);
         assert!(!fallback_has_broken_live_transfer(&feasible_live, 0));
+    }
+
+    #[test]
+    fn credited_buffer_clamps_early_incoming_arrival_for_non_negative_forecasts() {
+        let base = 1_798_352_160_i64; // NJ 420 sched_arr 07:16
+        let next_dep = base + 6 * 60; // ICE 527 sched_dep 07:22 (sched_buf=6m, walk=8m)
+        let nj_rt_arr = base - 13 * 60; // 07:03 (-13m early => eff_buf=19m)
+
+        // 1) NJ 420 -13m early with non-negative pmf15 forecast: MC uses sched_arr (6m gap, -2m buffer).
+        assert_eq!(
+            compute_credited_buffer_min(
+                base,
+                Some(nj_rt_arr),
+                true,
+                next_dep,
+                Some(next_dep),
+                Some(0),
+                19,
+            ),
+            Some(6)
+        );
+        // Same when next_dep_delay_sec is absent.
+        assert_eq!(
+            compute_credited_buffer_min(base, Some(nj_rt_arr), true, next_dep, None, None, 19),
+            Some(6)
+        );
+        // 2) Early-capable MoLN forecast (`shift_min < 0`) or missing forecast keeps raw early rt_arr.
+        assert_eq!(
+            compute_credited_buffer_min(
+                base,
+                Some(nj_rt_arr),
+                false,
+                next_dep,
+                Some(next_dep),
+                Some(0),
+                19,
+            ),
+            None
+        );
+        // 3) Late outgoing train still applies door-closing haircut + 15% discount.
+        assert_eq!(
+            compute_credited_buffer_min(
+                base,
+                Some(base),
+                true,
+                next_dep,
+                Some(next_dep + 10 * 60),
+                Some(600),
+                16,
+            ),
+            Some(14)
+        );
+        // 4) Early -1m outgoing train never reports credited buffer larger than eff_buf.
+        assert_eq!(
+            compute_credited_buffer_min(
+                base,
+                Some(base),
+                true,
+                next_dep,
+                Some(next_dep - 60),
+                Some(-60),
+                5,
+            ),
+            None
+        );
     }
 }

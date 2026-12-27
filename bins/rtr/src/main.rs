@@ -909,7 +909,11 @@ async fn run(args: Args) -> Result<(), String> {
                     continue;
                 }
                 let loaded = st.world.loaded_service_dates();
-                if rtr_serve::needs_midnight_rollover(&loaded, &today_str) {
+                if rtr_serve::needs_midnight_rollover_with_horizon(
+                    &loaded,
+                    &today_str,
+                    st.config.service_days_ahead,
+                ) {
                     tracing::info!(
                         today = %today_str,
                         prev_first = ?loaded.first(),
