@@ -17,6 +17,7 @@ class ChallengerDomainProbeTest {
                 DepartureItem("t_0545", "ICE 1", "ICE", "München", "s", "Hbf", 1, depSched = dep0545Epoch),
             ),
             scheduledTransferDepMin = 29 * 60 + 30,
+            includeUnmatchedDepartures = true,
         )
         assertEquals(
             listOf("t_0545", "t_0610"),

@@ -2316,6 +2316,7 @@ class RtrAppController(
                     mergedCandidates = initialMerged,
                     loading = true,
                     error = null,
+                    errorRetryable = true,
                 )
             )
         }
@@ -2355,7 +2356,7 @@ class RtrAppController(
                     null
                 }
             }
-            when (val res = apiClient.getDepartures(resolvedStationId, fromTs = queryFromTs, windowMin = 120)) {
+            when (val res = apiClient.getDepartures(resolvedStationId, fromTs = queryFromTs, windowMin = 120, limit = 100)) {
                 is ApiResult.Success -> {
                     _state.update { cur ->
                         val r = cur.recovery

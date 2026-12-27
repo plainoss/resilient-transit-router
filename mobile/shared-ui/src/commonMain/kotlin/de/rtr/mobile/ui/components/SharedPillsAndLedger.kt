@@ -1,6 +1,11 @@
 package de.rtr.mobile.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,19 +40,25 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.rtr.mobile.data.PinnedTripMetadata
@@ -489,6 +500,8 @@ fun LedgerTimeCells(
 fun BoardingPositionStrip(
     suggestion: BoardingPositionSuggestion,
     modifier: Modifier = Modifier,
+    expanded: Boolean? = null,
+    onToggleExpanded: (() -> Unit)? = null,
 ) {
     val rtr = LocalRtrColors.current
     val cs = MaterialTheme.colorScheme
@@ -496,113 +509,156 @@ fun BoardingPositionStrip(
     val sector = suggestion.sectorRange?.trim().orEmpty()
     val coach = suggestion.coachRange?.trim().orEmpty()
     val portionNote = suggestion.portionNote?.trim().orEmpty()
+    var localExpanded by remember(suggestion.bucket, suggestion.tier) { mutableStateOf(false) }
+    val isExpanded = expanded ?: localExpanded
+    val handleToggle: () -> Unit = onToggleExpanded ?: { localExpanded = !localExpanded }
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .semantics(mergeDescendants = true) {
-                contentDescription = "${PlannerDomain.formatBoardingLabel(suggestion)}, $savingsTxt"
-            },
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(8.dp),
         color = rtr.cardAltSurface,
         border = BorderStroke(1.dp, rtr.cardBorder),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = if (isExpanded) "Collapse boarding tip" else "Expand boarding tip",
+                        onClick = handleToggle,
+                    )
+                    .padding(start = 6.dp, top = 6.dp, end = 4.dp, bottom = 6.dp)
+                    .semantics(mergeDescendants = true) {
+                        stateDescription = if (isExpanded) "Expanded" else "Collapsed"
+                        contentDescription = "${PlannerDomain.formatBoardingLabel(suggestion)}, $savingsTxt"
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Surface(
-                    shape = RoundedCornerShape(RtrTokens.PillRadius),
-                    color = cs.primaryContainer,
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            RtrIcons.Train,
-                            contentDescription = null,
-                            modifier = Modifier.size(13.dp),
-                            tint = cs.onPrimaryContainer,
-                        )
-                        Text(
-                            text = PlannerDomain.formatBoardingBucket(suggestion.bucket),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = cs.onPrimaryContainer,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                }
-                if (sector.isNotEmpty()) {
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = rtr.cardHighestSurface,
+                        shape = RoundedCornerShape(RtrTokens.PillRadius),
+                        color = cs.primaryContainer,
                     ) {
-                        Text(
-                            text = "Sectors $sector",
-                            style = MaterialTheme.typography.labelSmall.tnum(),
-                            color = cs.onSurface,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                RtrIcons.Train,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                                tint = cs.onPrimaryContainer,
+                            )
+                            Text(
+                                text = PlannerDomain.formatBoardingBucket(suggestion.bucket),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onPrimaryContainer,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                }
-                if (coach.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = rtr.cardHighestSurface,
-                    ) {
-                        Text(
-                            text = "Coaches $coach",
-                            style = MaterialTheme.typography.labelSmall.tnum(),
-                            color = cs.onSurface,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-                Text(
-                    text = savingsTxt,
-                    style = MaterialTheme.typography.labelSmall.tnum(),
-                    color = rtr.good,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-                val isTierA = suggestion.tier == BoardingTier.TIER_A
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = if (isTierA) cs.primaryContainer.copy(alpha = 0.45f) else rtr.cardHighestSurface,
-                    border = if (isTierA) BorderStroke(1.dp, cs.primary.copy(alpha = 0.35f)) else null,
-                ) {
                     Text(
-                        text = PlannerDomain.boardingTierLabel(suggestion.tier),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isTierA) cs.onPrimaryContainer else cs.onSurfaceVariant,
+                        text = savingsTxt,
+                        style = MaterialTheme.typography.labelSmall.tnum(),
+                        color = rtr.good,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (portionNote.isNotEmpty()) {
-                    TonalBadge(text = portionNote, tone = BadgeTone.MID)
-                }
-            }
-            if (suggestion.rationale.isNotBlank()) {
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text = suggestion.rationale,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                    color = cs.onSurfaceVariant,
+                Icon(
+                    imageVector = if (isExpanded) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = cs.onSurfaceVariant,
                 )
+            }
+            AnimatedVisibility(
+                visible = isExpanded,
+                enter = expandVertically(animationSpec = rtrTween<IntSize>(180)) + fadeIn(animationSpec = rtrTween(180)),
+                exit = shrinkVertically(animationSpec = rtrTween<IntSize>(160)) + fadeOut(animationSpec = rtrTween(160)),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    HorizontalDivider(color = rtr.subtleDivider)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (sector.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = rtr.cardHighestSurface,
+                            ) {
+                                Text(
+                                    text = "Sectors $sector",
+                                    style = MaterialTheme.typography.labelSmall.tnum(),
+                                    color = cs.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        if (coach.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = rtr.cardHighestSurface,
+                            ) {
+                                Text(
+                                    text = "Coaches $coach",
+                                    style = MaterialTheme.typography.labelSmall.tnum(),
+                                    color = cs.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        val isTierA = suggestion.tier == BoardingTier.TIER_A
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (isTierA) cs.primaryContainer.copy(alpha = 0.45f) else rtr.cardHighestSurface,
+                            border = if (isTierA) BorderStroke(1.dp, cs.primary.copy(alpha = 0.35f)) else null,
+                        ) {
+                            Text(
+                                text = PlannerDomain.boardingTierLabel(suggestion.tier),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isTierA) cs.onPrimaryContainer else cs.onSurfaceVariant,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                        if (portionNote.isNotEmpty()) {
+                            TonalBadge(text = portionNote, tone = BadgeTone.MID)
+                        }
+                    }
+                    if (suggestion.rationale.isNotBlank()) {
+                        Text(
+                            text = suggestion.rationale,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
     }

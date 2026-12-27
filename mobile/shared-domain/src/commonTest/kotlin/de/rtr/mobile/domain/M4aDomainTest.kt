@@ -136,6 +136,7 @@ class M4aDomainTest {
             departures = departures,
             scheduledTransferDepMin = 660,
             planScheduledArrMin = 730,
+            includeUnmatchedDepartures = true,
         )
 
         assertEquals(4, merged.size)

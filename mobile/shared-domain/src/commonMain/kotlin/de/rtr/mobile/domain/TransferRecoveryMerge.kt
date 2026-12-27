@@ -128,6 +128,7 @@ object TransferRecoveryMerge {
         scheduledTransferDepMin: Int? = null,
         planScheduledArrMin: Int? = null,
         serviceDate: String? = null,
+        includeUnmatchedDepartures: Boolean = false,
     ): List<RecoveryCandidate> {
         val fallbacks = buildList {
             if (transferNode != null) addAll(transferNode.fallbacks)
@@ -211,40 +212,42 @@ object TransferRecoveryMerge {
             }
         }
 
-        for (dep in departures) {
-            if (dep.tripId.isBlank() || dep.tripId in merged) continue
-            val anchor = anchorEpochSec ?: continue
-            val schedMin = serviceMinFromEpoch(dep.depSched, anchor)
-            val effEpoch = dep.depRt ?: dep.depSched
-            val effMin = serviceMinFromEpoch(effEpoch, anchor)
-            merged[dep.tripId] = RecoveryCandidate(
-                tripId = dep.tripId,
-                routeShort = dep.routeShort,
-                trainCat = dep.trainCat,
-                displayLabel = formatTrainLabel(dep.routeShort, dep.trainCat),
-                terminusName = dep.terminusName.takeIf { it.isNotBlank() },
-                source = RecoverySource.LIVE_DEPARTURE,
-                scheduledDepMin = schedMin,
-                effectiveDepMin = effMin,
-                depDelayMin = dep.depDelayMin,
-                depSchedEpochSec = dep.depSched,
-                depRtEpochSec = dep.depRt,
-                track = dep.track,
-                trackChanged = dep.trackChanged,
-                liveCanceled = dep.liveCanceled,
-                laterThanPlanMin = null,
-                jointProb = null,
-                triggerProb = null,
-                isRecoveryFallback = false,
-                isCrowdedFallback = false,
-                isDelayedEarlierCatch = false,
-                expectedFinalArrMin = null,
-                scheduledFinalArrMin = null,
-                fallbackLegs = emptyList(),
-                stopId = dep.stopId,
-                stopName = dep.stopName,
-                terminusIsLiveHeadsign = dep.terminusName.isNotBlank(),
-            )
+        if (includeUnmatchedDepartures) {
+            for (dep in departures) {
+                if (dep.tripId.isBlank() || dep.tripId in merged) continue
+                val anchor = anchorEpochSec ?: continue
+                val schedMin = serviceMinFromEpoch(dep.depSched, anchor)
+                val effEpoch = dep.depRt ?: dep.depSched
+                val effMin = serviceMinFromEpoch(effEpoch, anchor)
+                merged[dep.tripId] = RecoveryCandidate(
+                    tripId = dep.tripId,
+                    routeShort = dep.routeShort,
+                    trainCat = dep.trainCat,
+                    displayLabel = formatTrainLabel(dep.routeShort, dep.trainCat),
+                    terminusName = dep.terminusName.takeIf { it.isNotBlank() },
+                    source = RecoverySource.LIVE_DEPARTURE,
+                    scheduledDepMin = schedMin,
+                    effectiveDepMin = effMin,
+                    depDelayMin = dep.depDelayMin,
+                    depSchedEpochSec = dep.depSched,
+                    depRtEpochSec = dep.depRt,
+                    track = dep.track,
+                    trackChanged = dep.trackChanged,
+                    liveCanceled = dep.liveCanceled,
+                    laterThanPlanMin = null,
+                    jointProb = null,
+                    triggerProb = null,
+                    isRecoveryFallback = false,
+                    isCrowdedFallback = false,
+                    isDelayedEarlierCatch = false,
+                    expectedFinalArrMin = null,
+                    scheduledFinalArrMin = null,
+                    fallbackLegs = emptyList(),
+                    stopId = dep.stopId,
+                    stopName = dep.stopName,
+                    terminusIsLiveHeadsign = dep.terminusName.isNotBlank(),
+                )
+            }
         }
 
         return merged.values.sortedWith { a, b ->

@@ -249,7 +249,7 @@ fun TripTrajectoryScreen(
                                 scheduledTransferDepMin = nextLegDep,
                                 fallbacks = tn?.fallbacks.orEmpty(),
                                 planScheduledArrMin = it?.scheduledArrMin,
-                                originCancelFallbacks = it?.originCancelFallbacks.orEmpty(),
+                                originCancelFallbacks = if (tn == null) it?.originCancelFallbacks.orEmpty() else emptyList(),
                                 transferNode = tn,
                                 destName = it?.legs?.lastOrNull()?.toName ?: trajectory?.terminusName,
                                 depId = depId,
@@ -282,20 +282,21 @@ fun TripTrajectoryScreen(
                         if (trajectory != null || it != null) {
                             FilledTonalButton(
                                 onClick = {
-                                    val tn = it?.transferNodes?.firstOrNull()
+                                    val viewedLegIdx = it?.legs?.indexOfFirst { l -> l.tripId == tripId }?.takeIf { idx -> idx >= 0 } ?: 0
+                                    val tn = it?.transferNodes?.getOrNull(viewedLegIdx)
                                     val stId = tn?.stationId
                                         ?: leg?.toId
                                         ?: trajectory?.stops?.lastOrNull { s -> !s.liveCanceled }?.stationId
                                         ?: ""
                                     val stName = tn?.hubName ?: tn?.stationName ?: leg?.toName ?: trajectory?.originName ?: "Station"
-                                    val nextDep = it?.legs?.getOrNull(1)?.depMin ?: leg?.depMin
+                                    val nextDep = it?.legs?.getOrNull(viewedLegIdx + 1)?.depMin ?: leg?.depMin
                                     controller.openRecoverySheet(
                                         stationId = stId,
                                         stationName = stName,
                                         scheduledTransferDepMin = nextDep,
                                         fallbacks = tn?.fallbacks.orEmpty(),
                                         planScheduledArrMin = it?.scheduledArrMin,
-                                        originCancelFallbacks = it?.originCancelFallbacks.orEmpty(),
+                                        originCancelFallbacks = if (tn == null) it?.originCancelFallbacks.orEmpty() else emptyList(),
                                         transferNode = tn,
                                         destName = it?.legs?.lastOrNull()?.toName ?: trajectory?.terminusName,
                                         depId = depId,

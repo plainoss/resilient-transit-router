@@ -59,6 +59,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -142,6 +145,7 @@ fun ConnectionDetailScreen(
     var histTab by remember(depId) { mutableStateOf(HistogramTab.ARRIVAL) }
     var editingWalkIdx by remember(depId) { mutableStateOf<Int?>(null) }
     val expandedInlineLegs = remember(depId) { mutableStateMapOf<Int, Boolean>() }
+    val expandedBoardingLegs = remember(depId) { mutableStateMapOf<Int, Boolean>() }
     val listState = rememberLazyListState()
 
     LaunchedEffect(simOpen) {
@@ -868,7 +872,7 @@ fun ConnectionDetailScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                                    val remainingWidth = maxWidth - (legCardPad * 2) - ledgerMetrics.leftWidth - ledgerMetrics.estWidth - 24.dp
+                                    val remainingWidth = maxWidth - (legCardPad * 2) - ledgerMetrics.leftWidth - ledgerRowGap - ledgerMetrics.estWidth - (ledgerRowGap * 2) - 12.dp - 2.dp
                                     val canSpineAlignBoarding = remainingWidth >= 190.dp && !isCompactFont
 
                                     Column(
@@ -936,34 +940,39 @@ fun ConnectionDetailScreen(
                                         }
 
                                         if (boardingSug != null || portionWarn != null) {
+                                            val isBoardingExpanded = expandedBoardingLegs[li] == true
+                                            val onToggleBoarding: () -> Unit = {
+                                                expandedBoardingLegs[li] = !isBoardingExpanded
+                                            }
                                             if (canSpineAlignBoarding) {
+                                                val spineOffsetX = ledgerMetrics.leftWidth + ledgerRowGap + ledgerMetrics.estWidth + ledgerRowGap + 6.dp
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .height(IntrinsicSize.Min),
+                                                        .drawBehind {
+                                                            val strokeW = 2.5.dp.toPx()
+                                                            val centerX = spineOffsetX.toPx()
+                                                            drawRect(
+                                                                color = prodColor.stroke,
+                                                                topLeft = Offset(centerX - strokeW / 2f, 0f),
+                                                                size = Size(strokeW, size.height),
+                                                            )
+                                                        },
                                                     horizontalArrangement = Arrangement.spacedBy(ledgerRowGap),
                                                 ) {
-                                                    Spacer(Modifier.width(ledgerMetrics.leftWidth + 6.dp + ledgerMetrics.estWidth))
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .width(12.dp)
-                                                            .fillMaxHeight(),
-                                                        contentAlignment = Alignment.Center,
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .width(2.5.dp)
-                                                                .fillMaxHeight()
-                                                                .background(prodColor.stroke),
-                                                        )
-                                                    }
+                                                    Spacer(Modifier.width(ledgerMetrics.leftWidth + ledgerRowGap + ledgerMetrics.estWidth))
+                                                    Spacer(Modifier.width(12.dp))
                                                     Box(
                                                         modifier = Modifier
                                                             .weight(1f)
                                                             .padding(start = 2.dp, bottom = 8.dp),
                                                     ) {
                                                         if (boardingSug != null) {
-                                                            BoardingPositionStrip(suggestion = boardingSug)
+                                                            BoardingPositionStrip(
+                                                                suggestion = boardingSug,
+                                                                expanded = isBoardingExpanded,
+                                                                onToggleExpanded = onToggleBoarding,
+                                                            )
                                                         } else if (portionWarn != null) {
                                                             TonalBadge(text = portionWarn, tone = BadgeTone.MID)
                                                         }
@@ -976,7 +985,11 @@ fun ConnectionDetailScreen(
                                                         .padding(bottom = 8.dp),
                                                 ) {
                                                     if (boardingSug != null) {
-                                                        BoardingPositionStrip(suggestion = boardingSug)
+                                                        BoardingPositionStrip(
+                                                            suggestion = boardingSug,
+                                                            expanded = isBoardingExpanded,
+                                                            onToggleExpanded = onToggleBoarding,
+                                                        )
                                                     } else if (portionWarn != null) {
                                                         TonalBadge(text = portionWarn, tone = BadgeTone.MID)
                                                     }
