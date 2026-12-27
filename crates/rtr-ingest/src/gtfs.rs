@@ -149,6 +149,11 @@ pub struct IngestOptions {
     /// When `true`, retain only agencies matching the conservative
     /// [`is_db_rail_agency`] heuristic (defaults to `false`).
     pub db_rail_only: bool,
+    /// Optional previous service date (`min(service_dates) - 1 day`) from which
+    /// **only** overnight carry-over trips (`arr >= 24:00:00` or `dep >= 24:00:00`)
+    /// are materialized, preserving trains crossing midnight without loading
+    /// yesterday's daytime schedule. Defaults to `None`.
+    pub overnight_carryover_date: Option<NaiveDate>,
     /// When `true`, retain only rail routes matching [`is_rail_route_type`]
     /// (`2` and `100..=117`), dropping non-rail routes, trips, stop_times, and
     /// unreferenced stops cleanly (defaults to `false`).
@@ -167,6 +172,7 @@ impl IngestOptions {
             cluster_overrides: Vec::new(),
             agency_allowlist: None,
             db_rail_only: false,
+            overnight_carryover_date: None,
             rail_only: false,
         }
     }
@@ -183,6 +189,11 @@ impl IngestOptions {
 
     pub fn with_rail_only(mut self, enabled: bool) -> Self {
         self.rail_only = enabled;
+        self
+    }
+
+    pub fn with_overnight_carryover_date(mut self, date: Option<NaiveDate>) -> Self {
+        self.overnight_carryover_date = date;
         self
     }
 
@@ -559,8 +570,19 @@ pub fn ingest_gtfs_feeds(
             parse_agencies(&mut reader, &feed_in.id)?;
 
         // 3. calendar.txt + calendar_dates.txt -> service_id -> Vec<NaiveDate>.
+        let carryover_only = opts
+            .overnight_carryover_date
+            .filter(|d| !opts.service_dates.contains(d));
+        let calendar_dates: Vec<NaiveDate> = if let Some(d) = carryover_only {
+            let mut dates = Vec::with_capacity(opts.service_dates.len().saturating_add(1));
+            dates.push(d);
+            dates.extend_from_slice(&opts.service_dates);
+            dates
+        } else {
+            opts.service_dates.clone()
+        };
         let (active_services, bad_cal) =
-            parse_calendars(&mut reader, &feed_in.id, &opts.service_dates)?;
+            parse_calendars(&mut reader, &feed_in.id, &calendar_dates)?;
         report.bad_calendar_rows = report.bad_calendar_rows.saturating_add(bad_cal);
 
         // 4. routes.txt -> route_id -> (line_key, tz_id, short_name, service_class).
@@ -636,7 +658,19 @@ pub fn ingest_gtfs_feeds(
 
         let used_staged: Option<HashSet<u32>> = if opts.rail_only {
             let mut used: HashSet<u32> = HashSet::new();
-            for rows in trip_stop_times.values() {
+            for (&at_idx, rows) in &trip_stop_times {
+                if let Some(carry_d) = carryover_only {
+                    let Some(at) = active_trips.get(at_idx) else {
+                        continue;
+                    };
+                    let Some(dates) = active_services.get(&at.service_id) else {
+                        continue;
+                    };
+                    let has_primary = dates.iter().any(|&d| d != carry_d);
+                    if !has_primary && !trip_has_overnight_stop(rows) {
+                        continue;
+                    }
+                }
                 for &(staged_idx, ..) in rows {
                     used.insert(staged_idx);
                 }
@@ -741,7 +775,11 @@ pub fn ingest_gtfs_feeds(
             let Some(rm) = route_meta.get(&at.route_id) else {
                 continue;
             };
+            let is_overnight = carryover_only.is_some() && trip_has_overnight_stop(&raw_rows);
             for &service_date in dates {
+                if carryover_only == Some(service_date) && !is_overnight {
+                    continue;
+                }
                 let mut resolved: Vec<(u32, StopTime)> = Vec::with_capacity(raw_rows.len());
                 let mut ok = true;
                 for (skey, arr_off, dep_off, seq, pickup, drop_off) in &raw_rows {
@@ -2118,6 +2156,12 @@ fn parse_and_contract_pathways(
 
 type RawStopTimeRow = (u32, Option<i64>, Option<i64>, u32, bool, bool);
 type RawStopTimeMap = HashMap<usize, Vec<RawStopTimeRow>>;
+
+fn trip_has_overnight_stop(rows: &[RawStopTimeRow]) -> bool {
+    rows.iter().any(|(_, arr_off, dep_off, ..)| {
+        arr_off.is_some_and(|s| s >= 86_400) || dep_off.is_some_and(|s| s >= 86_400)
+    })
+}
 type RawTransferRow = (StopId, StopId, u32);
 
 fn parse_transfers(reader: &mut FeedReader) -> Result<(Vec<RawTransferRow>, u64), IngestError> {
@@ -3054,5 +3098,38 @@ mod tests {
             .expect("missing contracted footpath");
         assert_eq!(fp.walk_sec, 240);
         assert!(fp.step_free);
+    }
+
+    #[test]
+    fn overnight_carryover_keeps_only_post_midnight_trips_from_previous_day() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/synthetic");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let yesterday = today.pred_opt().unwrap();
+        let opts = IngestOptions::for_date(today)
+            .with_rail_only(true)
+            .with_overnight_carryover_date(Some(yesterday));
+        let (tt, _report) = ingest_gtfs_pair_from_dir(&dir, &opts).unwrap();
+
+        let mut prev_day_trips: Vec<&str> = Vec::new();
+        let mut today_trips: Vec<&str> = Vec::new();
+        for idx in 0..tt.n_trips() {
+            let tidx = rtr_timetable::TripIdx(idx as u32);
+            let tr = tt.trip(tidx).unwrap();
+            if tr.service_date == yesterday {
+                prev_day_trips.push(tr.id.as_str());
+            } else if tr.service_date == today {
+                today_trips.push(tr.id.as_str());
+            }
+        }
+        assert_eq!(
+            prev_day_trips,
+            vec!["T_S1_OB"],
+            "expected only the 23:50->24:15 overnight trip from yesterday"
+        );
+        assert!(
+            today_trips.contains(&"T_RE70_1020") && today_trips.contains(&"T_S1_OB"),
+            "expected full primary schedule on today: {today_trips:?}"
+        );
+        assert_eq!(tt.service_dates(), &[yesterday, today]);
     }
 }

@@ -62,7 +62,8 @@ pub use refresh::{
 };
 pub use reload::{
     ReloadReport, berlin_date, load_platform_layouts_for_state, needs_midnight_rollover,
-    reload_timetable, rolling_service_dates, summarize_service_dates,
+    needs_midnight_rollover_with_horizon, reload_timetable, rolling_service_dates,
+    summarize_service_dates,
 };
 pub use server::{ServerHandle, admin_router, public_router, spawn_servers};
 pub use shadow::{ShadowForecastSlots, ShadowJob, ShadowOutcome, ShadowStats, compare_responses};
