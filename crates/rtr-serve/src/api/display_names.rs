@@ -56,7 +56,7 @@ pub(super) fn dedup_doubled_prefix(label: &str) -> String {
     label.to_string()
 }
 
-pub(super) fn format_train_label(raw_short: &str, train_cat: &str) -> String {
+pub fn format_train_label(raw_short: &str, train_cat: &str) -> String {
     let formatted = rtr_routing::format_display_train_label(raw_short, train_cat);
     dedup_doubled_prefix(&formatted)
 }

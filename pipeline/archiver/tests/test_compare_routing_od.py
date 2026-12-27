@@ -64,3 +64,19 @@ def test_clean_pair_passes_zero_violations() -> None:
     assert evaluate_pair_violations(row) == []
     assert row["candidate_recall"] == 1.0
     assert row["cancel_recall"] == 1.0
+
+
+def test_min_cancel_recall_threshold_below_100pct_is_honored() -> None:
+    base_itins = [
+        {"scheduled_dep_min": 500 + i * 5, "scheduled_arr_min": 620 + i * 5, "arr_min": 620 + i * 5, "is_canceled": True, "transfers": 0}
+        for i in range(10)
+    ]
+    shad_itins = base_itins[:9]  # 9/10 = 0.90 recall
+    row = {
+        "baseline": summarize_response({"itineraries": base_itins}),
+        "shadow": summarize_response({"itineraries": shad_itins}),
+    }
+    assert evaluate_pair_violations(row, min_cancel_recall=0.90) == []
+    assert row["cancel_recall"] == 0.9
+    violations_strict = evaluate_pair_violations(row, min_cancel_recall=0.95)
+    assert any("cancel_recall" in v for v in violations_strict)

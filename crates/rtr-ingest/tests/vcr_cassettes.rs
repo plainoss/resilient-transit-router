@@ -20,7 +20,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{get, post};
 use chrono::NaiveDate;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -412,4 +412,216 @@ fn test_adversarial_stations_db_id_vs_uic_and_prefixes() {
     assert_eq!(cols[3], "8500010", "Basel SBB uic");
     assert_eq!(cols[4], "8000026", "Basel SBB db_id");
     assert_ne!(cols[3], cols[4]);
+}
+
+#[cfg(all(feature = "http", feature = "eu-xml"))]
+#[tokio::test]
+async fn test_vcr_replay_siri_and_gtfs_rt_loopback_http_retry_etag_and_decode() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axum::http::HeaderMap;
+    use rtr_core::OpenLicense;
+    use rtr_ingest::eu_xml::decode_siri_et_into_overlay;
+    use rtr_ingest::{
+        HttpConditionalFetcher, HttpFeedConfig, HttpFetchOutcome,
+        decode_gtfs_rt_into_overlay_with_license,
+    };
+
+    let replay_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/replay");
+    let siri_zst =
+        std::fs::read(replay_dir.join("cc_by_4/siri_hasaname/midnight_rollover.xml.zst")).unwrap();
+    let siri_xml = zstd::stream::decode_all(siri_zst.as_slice()).unwrap();
+
+    let gtfs_zst =
+        std::fs::read(replay_dir.join("cc_by_sa_4/gtfs_de_rt/midnight_rollover.pb.zst")).unwrap();
+    let gtfs_pb = zstd::stream::decode_all(gtfs_zst.as_slice()).unwrap();
+
+    #[derive(Clone)]
+    struct ReplaySrvState {
+        siri_xml: Arc<Vec<u8>>,
+        gtfs_pb: Arc<Vec<u8>>,
+        siri_hits: Arc<AtomicUsize>,
+    }
+
+    async fn serve_siri(State(st): State<ReplaySrvState>, headers: HeaderMap) -> Response {
+        let hit = st.siri_hits.fetch_add(1, Ordering::SeqCst);
+        if hit == 0 {
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::from("transient 503"))
+                .unwrap();
+        }
+        if headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            == Some("\"siri-v1\"")
+        {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .body(Body::empty())
+                .unwrap();
+        }
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&st.siri_xml).unwrap();
+        let gz = enc.finish().unwrap();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/xml"),
+            )
+            .header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"))
+            .header(header::ETAG, HeaderValue::from_static("\"siri-v1\""))
+            .body(Body::from(gz))
+            .unwrap()
+    }
+
+    async fn serve_gtfs(State(st): State<ReplaySrvState>, headers: HeaderMap) -> Response {
+        if headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            == Some("\"gtfsrt-v1\"")
+        {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .body(Body::empty())
+                .unwrap();
+        }
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&st.gtfs_pb).unwrap();
+        let gz = enc.finish().unwrap();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-protobuf"),
+            )
+            .header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"))
+            .header(header::ETAG, HeaderValue::from_static("\"gtfsrt-v1\""))
+            .body(Body::from(gz))
+            .unwrap()
+    }
+
+    let state = ReplaySrvState {
+        siri_xml: Arc::new(siri_xml),
+        gtfs_pb: Arc::new(gtfs_pb),
+        siri_hits: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/siri.xml", get(serve_siri))
+        .route("/rt.pb", get(serve_gtfs))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tt = load_adversarial_timetable();
+    let cw = StationCrosswalk::empty();
+    let resolver = TieredStopResolver::build(&tt, &cw);
+    let matcher = TripMatcher::build(&tt);
+
+    // 1. SIRI-ET loopback fetch: recovers from transient 503, gunzips, decodes as CcBy4, then 304 on ETag hit!
+    let mut siri_cfg = HttpFeedConfig::new(format!("http://{addr}/siri.xml"), "rtr-vcr-test/1.0");
+    siri_cfg.max_retries = 2;
+    siri_cfg.base_backoff = Duration::from_millis(5);
+    let mut siri_fetcher = HttpConditionalFetcher::new(siri_cfg).unwrap();
+    let first_siri = siri_fetcher.fetch().await.unwrap();
+    let siri_bytes = match first_siri {
+        HttpFetchOutcome::Body { bytes, .. } => bytes,
+        HttpFetchOutcome::NotModified { .. } => panic!("expected 200 Body on first SIRI fetch"),
+    };
+    assert!(
+        state.siri_hits.load(Ordering::SeqCst) >= 2,
+        "expected retry after transient 503"
+    );
+    let mut health = HealthCounters::with_defaults();
+    let siri_payload = decode_siri_et_into_overlay(
+        &siri_bytes,
+        FeedId::new("siri_hasaname").unwrap(),
+        EpochSec::new(1_766_793_768),
+        &tt,
+        &cw,
+        &resolver,
+        &matcher,
+        &mut health,
+        1,
+    )
+    .unwrap();
+    assert_eq!(siri_payload.license(), OpenLicense::CcBy4);
+    assert_eq!(siri_payload.inner().stats.journey_count, 60);
+    // Second fetch sends If-None-Match and receives 304 Not Modified
+    assert!(matches!(
+        siri_fetcher.fetch().await.unwrap(),
+        HttpFetchOutcome::NotModified { .. }
+    ));
+
+    // Also decode the remaining 2 SIRI replay frames to guarantee parser stability across all slices
+    for slug in ["peak_morning", "peak_evening"] {
+        let z = std::fs::read(replay_dir.join(format!("cc_by_4/siri_hasaname/{slug}.xml.zst")))
+            .unwrap();
+        let xml = zstd::stream::decode_all(z.as_slice()).unwrap();
+        let out = decode_siri_et_into_overlay(
+            &xml,
+            FeedId::new("siri_hasaname").unwrap(),
+            EpochSec::new(1_766_793_768),
+            &tt,
+            &cw,
+            &resolver,
+            &matcher,
+            &mut health,
+            2,
+        )
+        .unwrap();
+        assert_eq!(out.license(), OpenLicense::CcBy4);
+        assert!(out.inner().stats.journey_count > 0);
+    }
+
+    // 2. GTFS-RT loopback fetch: gunzips, decodes 80 entities as CcBySa4, then 304 on ETag hit!
+    let gtfs_cfg = HttpFeedConfig::new(format!("http://{addr}/rt.pb"), "rtr-vcr-test/1.0");
+    let mut gtfs_fetcher = HttpConditionalFetcher::new(gtfs_cfg).unwrap();
+    let first_gtfs = gtfs_fetcher.fetch().await.unwrap();
+    let gtfs_bytes = match first_gtfs {
+        HttpFetchOutcome::Body { bytes, .. } => bytes,
+        HttpFetchOutcome::NotModified { .. } => panic!("expected 200 Body on first GTFS-RT fetch"),
+    };
+    let ov = decode_gtfs_rt_into_overlay_with_license(
+        &gtfs_bytes,
+        FeedId::new("gtfs_de_rt").unwrap(),
+        EpochSec::new(1_766_793_765),
+        &tt,
+        &mut health,
+        1,
+        OpenLicense::CcBySa4,
+    )
+    .unwrap();
+    assert_eq!(ov.feed_meta.len(), 1);
+    assert_eq!(ov.feed_meta[0].entity_count, 80);
+    assert_eq!(ov.feed_meta[0].license_tag.as_deref(), Some("cc_by_sa_4"));
+    assert!(matches!(
+        gtfs_fetcher.fetch().await.unwrap(),
+        HttpFetchOutcome::NotModified { .. }
+    ));
+
+    // Also decode the remaining 2 GTFS-RT replay frames
+    for slug in ["peak_morning", "peak_evening"] {
+        let z =
+            std::fs::read(replay_dir.join(format!("cc_by_sa_4/gtfs_de_rt/{slug}.pb.zst"))).unwrap();
+        let pb = zstd::stream::decode_all(z.as_slice()).unwrap();
+        let ov_s = decode_gtfs_rt_into_overlay_with_license(
+            &pb,
+            FeedId::new("gtfs_de_rt").unwrap(),
+            EpochSec::new(1_766_793_765),
+            &tt,
+            &mut health,
+            2,
+            OpenLicense::CcBySa4,
+        )
+        .unwrap();
+        assert_eq!(ov_s.feed_meta[0].entity_count, 80);
+    }
+
+    srv.abort();
 }

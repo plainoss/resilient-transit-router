@@ -565,6 +565,7 @@ mod nearby;
 mod proptests;
 mod truncation;
 
+pub use display_names::format_train_label;
 pub use nearby::{departures, stations_nearby};
 
 use display_names::{
@@ -572,9 +573,7 @@ use display_names::{
     effective_train_label, resolve_display_stop_name,
 };
 #[cfg(test)]
-use display_names::{
-    dedup_doubled_prefix, format_train_label, resolve_route_short, strip_baked_track_suffix,
-};
+use display_names::{dedup_doubled_prefix, resolve_route_short, strip_baked_track_suffix};
 use truncation::truncate_keeping_primary_canceled;
 
 /// Returns `true` when transferring `prev -> next` is only feasible because `next`
@@ -853,12 +852,16 @@ pub async fn trip(
 
         let pos_u32 = u32::try_from(pos).unwrap_or(u32::MAX);
         let ev_track_changed = snapshot.overlay.stop_event(trip_idx, pos).track_changed;
-        let track = clean_platform_label(snapshot.overlay.live_track_at(trip_idx, pos_u32))
-            .or_else(|| {
-                (!ev_track_changed)
-                    .then(|| clean_platform_label(stop.platform_code.as_deref()))
-                    .flatten()
-            });
+        let live_tr = if pos + 1 < stop_idxs.len() {
+            snapshot.overlay.live_dep_track_at(trip_idx, pos_u32)
+        } else {
+            snapshot.overlay.live_arr_track_at(trip_idx, pos_u32)
+        };
+        let track = clean_platform_label(live_tr).or_else(|| {
+            (!ev_track_changed)
+                .then(|| clean_platform_label(stop.platform_code.as_deref()))
+                .flatten()
+        });
         let segment = if pos < seg_start {
             "upstream"
         } else if pos > seg_end {
@@ -1461,7 +1464,7 @@ struct FallbackOptionApiView {
 ///   `delay_min >= 0` relative to `sched_arr`.
 ///
 /// Returns `None` when neither adjustment applies or the rounded value matches `eff_buf`.
-fn compute_credited_buffer_min(
+pub fn compute_credited_buffer_min(
     prev_sched_arr: i64,
     prev_rt_arr: Option<i64>,
     prev_has_non_neg_forecast: bool,

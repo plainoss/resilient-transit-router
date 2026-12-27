@@ -107,7 +107,7 @@ def evaluate_pair_violations(
     if base_canc:
         cancel_recall = len(base_canc & shad_canc) / len(base_canc)
         row["cancel_recall"] = round(cancel_recall, 4)
-        if cancel_recall < min_cancel_recall - 1e-9 or missing_canc:
+        if cancel_recall < min_cancel_recall - 1e-9:
             violations.append(
                 f"cancel_recall={cancel_recall:.2%}<{min_cancel_recall:.0%} "
                 f"missing_canceled_pairs={missing_canc}"

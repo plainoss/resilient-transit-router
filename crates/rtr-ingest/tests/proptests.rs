@@ -183,7 +183,8 @@ proptest! {
             NaiveDate::from_ymd_opt(2028, 2, 29).unwrap(),  // Leap day
         ];
         let date = dates[date_idx];
-        let tz = parse_tz(&CoreTzId::new("Europe/Berlin").unwrap()).unwrap();
+        let tz_name = if date_idx % 2 == 0 { "Europe/Berlin" } else { "Europe/London" };
+        let tz = parse_tz(&CoreTzId::new(tz_name).unwrap()).unwrap();
         let anchor = service_day_anchor_utc(date, tz).unwrap();
         let sec_b = (sec_a + delta).min(36 * 3600);
 

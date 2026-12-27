@@ -2483,15 +2483,9 @@ fn decode_openboards_inner(
                         upsert_pos_override(&mut trip_rt.arr_track_overrides, pos_u32, live);
                     }
                 }
-            }
-            // Populate legacy track_overrides for display whenever live platform is known
-            // and either swapped or static platform_code is missing (#10 finding #5).
-            if let Some(live) = live_platform
-                && (track_changed || static_platform.is_none())
-                && wins_rank
-                && let Ok(pos_u32) = u32::try_from(pos)
-            {
-                upsert_pos_override(&mut trip_rt.track_overrides, pos_u32, live);
+                if track_changed || static_platform.is_none() {
+                    upsert_pos_override(&mut trip_rt.track_overrides, pos_u32, live);
+                }
                 let prov = rtr_timetable::OverrideProvenance {
                     source_id: feed_id.to_string(),
                     license_tag: rtr_core::COMMERCIAL_GATED_TAG.to_string(),

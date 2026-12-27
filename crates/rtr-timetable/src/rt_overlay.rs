@@ -12,7 +12,7 @@
 //!   `TripIdx` (`u32`) for O(1) RAPTOR lookups with zero hash lookups on the
 //!   hot path.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::NaiveDate;
 use rtr_core::{
@@ -1409,6 +1409,56 @@ fn merge_track_overrides_with_provenance(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn merge_directional_track_overrides(
+    base_dir: &[(u32, String)],
+    base_fallback: &[(u32, String)],
+    base_provs: Option<&[StopProvenance]>,
+    base_rt: &TripRt,
+    primary_dir: &[(u32, String)],
+    primary_fallback: &[(u32, String)],
+    primary_provs: Option<&[StopProvenance]>,
+    primary_rt: &TripRt,
+    primary_default: Option<&(Option<FeedId>, Option<String>)>,
+) -> Vec<(u32, String)> {
+    if base_dir.is_empty() && primary_dir.is_empty() {
+        return Vec::new();
+    }
+    let mut positions: BTreeSet<u32> = BTreeSet::new();
+    for (p, _) in base_dir.iter().chain(primary_dir.iter()) {
+        positions.insert(*p);
+    }
+    let effective = |dir: &[(u32, String)], fallback: &[(u32, String)]| -> Vec<(u32, String)> {
+        let mut out = Vec::with_capacity(positions.len());
+        for &pos in &positions {
+            if let Some((_, trk)) = dir.iter().find(|(p, _)| *p == pos) {
+                out.push((pos, trk.clone()));
+            } else if let Some((_, trk)) = fallback.iter().find(|(p, _)| *p == pos) {
+                out.push((pos, trk.clone()));
+            }
+        }
+        out
+    };
+    let eff_base = effective(base_dir, base_fallback);
+    let eff_primary = effective(primary_dir, primary_fallback);
+    let (merged, _) = merge_track_overrides_with_provenance(
+        TrackOverrideLane {
+            overrides: &eff_base,
+            override_provs: &base_rt.track_override_provenance,
+            update_ts: base_rt.update_ts,
+            stop_provs: base_provs,
+        },
+        TrackOverrideLane {
+            overrides: &eff_primary,
+            override_provs: &primary_rt.track_override_provenance,
+            update_ts: primary_rt.update_ts,
+            stop_provs: primary_provs,
+        },
+        primary_default,
+    );
+    merged
+}
+
 fn merge_feed_meta(base: &[FeedRtMeta], primary: &[FeedRtMeta]) -> Vec<FeedRtMeta> {
     let mut out: Vec<FeedRtMeta> = Vec::with_capacity(base.len() + primary.len());
     let mut index: HashMap<(&str, &str), usize> = HashMap::new();
@@ -1547,34 +1597,26 @@ fn merge_trip_rt(
         },
         primary_default,
     );
-    let (dep_track_overrides, _) = merge_track_overrides_with_provenance(
-        TrackOverrideLane {
-            overrides: &base_rt.dep_track_overrides,
-            override_provs: &base_rt.track_override_provenance,
-            update_ts: base_rt.update_ts,
-            stop_provs: base_provs,
-        },
-        TrackOverrideLane {
-            overrides: &primary_rt.dep_track_overrides,
-            override_provs: &primary_rt.track_override_provenance,
-            update_ts: primary_rt.update_ts,
-            stop_provs: primary_provs,
-        },
+    let dep_track_overrides = merge_directional_track_overrides(
+        &base_rt.dep_track_overrides,
+        &base_rt.track_overrides,
+        base_provs,
+        base_rt,
+        &primary_rt.dep_track_overrides,
+        &primary_rt.track_overrides,
+        primary_provs,
+        primary_rt,
         primary_default,
     );
-    let (arr_track_overrides, _) = merge_track_overrides_with_provenance(
-        TrackOverrideLane {
-            overrides: &base_rt.arr_track_overrides,
-            override_provs: &base_rt.track_override_provenance,
-            update_ts: base_rt.update_ts,
-            stop_provs: base_provs,
-        },
-        TrackOverrideLane {
-            overrides: &primary_rt.arr_track_overrides,
-            override_provs: &primary_rt.track_override_provenance,
-            update_ts: primary_rt.update_ts,
-            stop_provs: primary_provs,
-        },
+    let arr_track_overrides = merge_directional_track_overrides(
+        &base_rt.arr_track_overrides,
+        &base_rt.track_overrides,
+        base_provs,
+        base_rt,
+        &primary_rt.arr_track_overrides,
+        &primary_rt.track_overrides,
+        primary_provs,
+        primary_rt,
         primary_default,
     );
     let (platform_ifopt_overrides, _) = merge_track_overrides_with_provenance(
@@ -4712,5 +4754,61 @@ mod tests {
         assert_eq!(tr.trip_delay_sec, None);
         assert_eq!(tr.stop_events[1].arr_delay_sec, None);
         assert_eq!(tr.state, RealtimeState::Scheduled);
+    }
+
+    #[test]
+    fn merge_directional_track_overrides_never_shadow_fresher_directionless_feed() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+        // Primary (OpenBoards, stale t=1000) carries directional dep="4" / arr="5".
+        let mut primary = RtOverlay::empty();
+        primary.trips.insert(
+            tidx,
+            TripRt {
+                update_ts: Some(EpochSec::new(1000)),
+                track_overrides: vec![(1, "5".to_string())],
+                dep_track_overrides: vec![(1, "4".to_string())],
+                arr_track_overrides: vec![(1, "5".to_string())],
+                track_override_provenance: vec![(
+                    1,
+                    OverrideProvenance {
+                        source_id: "openboards".to_string(),
+                        license_tag: COMMERCIAL_GATED_TAG.to_string(),
+                        recorded_at: Some(EpochSec::new(1000)),
+                    },
+                )],
+                ..TripRt::NO_DATA
+            },
+        );
+        // Base (SIRI-ET, much fresher t=1500, beyond sticky window) only populates directionless track_overrides="9".
+        let mut base = RtOverlay::empty();
+        base.trips.insert(
+            tidx,
+            TripRt {
+                update_ts: Some(EpochSec::new(1500)),
+                track_overrides: vec![(1, "9".to_string())],
+                track_override_provenance: vec![(
+                    1,
+                    OverrideProvenance {
+                        source_id: "siri_et".to_string(),
+                        license_tag: "cc-by-4.0".to_string(),
+                        recorded_at: Some(EpochSec::new(1500)),
+                    },
+                )],
+                ..TripRt::NO_DATA
+            },
+        );
+        let merged_base_wins = merge_rt_overlays(&tt, &base, &primary, 1);
+        assert_eq!(merged_base_wins.live_dep_track_at(tidx, 1), Some("9"));
+        assert_eq!(merged_base_wins.live_arr_track_at(tidx, 1), Some("9"));
+
+        // Conversely, when primary directional feed is fresher (t=1600 > 1500), both dep="4" & arr="5" win.
+        if let Some(pt) = primary.trips.get_mut(&tidx) {
+            pt.update_ts = Some(EpochSec::new(1600));
+            pt.track_override_provenance[0].1.recorded_at = Some(EpochSec::new(1600));
+        }
+        let merged_primary_wins = merge_rt_overlays(&tt, &base, &primary, 2);
+        assert_eq!(merged_primary_wins.live_dep_track_at(tidx, 1), Some("4"));
+        assert_eq!(merged_primary_wins.live_arr_track_at(tidx, 1), Some("5"));
     }
 }

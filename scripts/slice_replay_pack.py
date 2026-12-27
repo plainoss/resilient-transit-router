@@ -264,12 +264,12 @@ def slice_siri_xml(raw_xml: bytes, corridor_evas: set[str], max_journeys: int = 
     for parent, evjs in parents.items():
         scored = [(_score_siri_evj(e, corridor_evas), e) for e in evjs]
         scored.sort(key=lambda item: (-item[0][0], item[0][1]))
-        keep_set = {id(e) for _, e in scored[:max_journeys]}
+        kept_sorted = sorted(scored[:max_journeys], key=lambda item: item[0][1])
         for e in evjs:
-            if id(e) not in keep_set:
-                parent.remove(e)
-            else:
-                kept_total += 1
+            parent.remove(e)
+        for _, e in kept_sorted:
+            parent.append(e)
+            kept_total += 1
     out = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     return out, kept_total
 

@@ -200,13 +200,17 @@ fn merge_non_unavailable(
     }
     let mut merged_dep_tracks = newer.dep_track_overrides.clone();
     for (pos, trk) in &older.dep_track_overrides {
-        if !merged_dep_tracks.iter().any(|(np, _)| np == pos) {
+        if !merged_dep_tracks.iter().any(|(np, _)| np == pos)
+            && !newer.track_overrides.iter().any(|(np, _)| np == pos)
+        {
             merged_dep_tracks.push((*pos, trk.clone()));
         }
     }
     let mut merged_arr_tracks = newer.arr_track_overrides.clone();
     for (pos, trk) in &older.arr_track_overrides {
-        if !merged_arr_tracks.iter().any(|(np, _)| np == pos) {
+        if !merged_arr_tracks.iter().any(|(np, _)| np == pos)
+            && !newer.track_overrides.iter().any(|(np, _)| np == pos)
+        {
             merged_arr_tracks.push((*pos, trk.clone()));
         }
     }
@@ -287,6 +291,8 @@ fn retain_and_backfill_rt(
         if fresh.state == RealtimeState::NoData
             && fresh.stop_events.is_empty()
             && fresh.track_overrides.is_empty()
+            && fresh.dep_track_overrides.is_empty()
+            && fresh.arr_track_overrides.is_empty()
             && fresh.platform_ifopt_overrides.is_empty()
             && fresh.coupling_hints.is_empty()
             && fresh.vehicle_sequence_available.is_none()

@@ -17,7 +17,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use rtr_core::{OpenLicense, sha256_hex};
+use rtr_archive::{ArchiveWriter, BronzeFrameRequest, ZstdNdjsonCodec};
+use rtr_core::{OpenLicense, OpenPayload, sha256_hex};
 use serde_json::Value;
 
 fn fixtures_root() -> PathBuf {
@@ -195,4 +196,60 @@ fn test_zero_commercial_openboards_leakage_under_fixtures() {
             }
         }
     }
+}
+
+#[test]
+fn test_bronze_archiver_accepts_open_replay_frames_and_keeps_commercial_lane_empty() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let writer = ArchiveWriter::new(tmp.path(), ZstdNdjsonCodec::default());
+    let replay_dir = fixtures_root().join("replay");
+
+    let siri_zst =
+        std::fs::read(replay_dir.join("cc_by_4/siri_hasaname/midnight_rollover.xml.zst")).unwrap();
+    let siri_xml = zstd::stream::decode_all(siri_zst.as_slice()).unwrap();
+    let siri_payload = OpenPayload::new(OpenLicense::CcBy4, siri_xml.as_slice());
+    let siri_req = BronzeFrameRequest {
+        feed_id: "siri_hasaname",
+        fmt: "xml",
+        cadence: "siri_60s",
+        captured_ts_sec: 1_766_707_368,
+        etag: Some("\"siri-v1\""),
+        last_modified: None,
+        header_ts_sec: Some(1_766_707_368),
+    };
+    let siri_res = writer
+        .write_bronze_open_with_meta(&siri_payload, &siri_req)
+        .unwrap();
+    assert!(siri_res.path.is_file());
+    assert!(siri_res.path.to_string_lossy().contains("license=cc_by_4"));
+
+    let gtfs_zst =
+        std::fs::read(replay_dir.join("cc_by_sa_4/gtfs_de_rt/midnight_rollover.pb.zst")).unwrap();
+    let gtfs_pb = zstd::stream::decode_all(gtfs_zst.as_slice()).unwrap();
+    let gtfs_payload = OpenPayload::new(OpenLicense::CcBySa4, gtfs_pb.as_slice());
+    let gtfs_req = BronzeFrameRequest {
+        feed_id: "gtfs_de_rt",
+        fmt: "pb",
+        cadence: "gtfsrt_60s",
+        captured_ts_sec: 1_766_707_365,
+        etag: Some("\"gtfsrt-v1\""),
+        last_modified: None,
+        header_ts_sec: Some(1_766_707_365),
+    };
+    let gtfs_res = writer
+        .write_bronze_open_with_meta(&gtfs_payload, &gtfs_req)
+        .unwrap();
+    assert!(gtfs_res.path.is_file());
+    assert!(
+        gtfs_res
+            .path
+            .to_string_lossy()
+            .contains("license=cc_by_sa_4")
+    );
+
+    // Commercial-gated lane MUST receive 0 bytes when only open feeds are observed.
+    assert!(
+        !tmp.path().join("bronze/license=commercial_gated").exists(),
+        "commercial_gated bronze directory must remain absent for open feeds"
+    );
 }

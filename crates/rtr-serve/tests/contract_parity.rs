@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use rtr_ingest::clean_platform_label;
-use rtr_routing::{credited_live_dep_delay_min, format_display_train_label};
+use rtr_serve::api::{compute_credited_buffer_min, format_train_label};
 use rtr_serve::planner_views::{
     CascadeFallbackInput, CascadeFallbackLegInput, CascadeItineraryInput, CascadeLegInput,
     CascadeTransferInput, PruneCandidateInput, PruneLegInput, PruneReason, PruneTransferInput,
@@ -140,25 +140,15 @@ fn contract_cascade_and_buffers_parity() {
         let eff_buf = bc["effective_buffer_min"].as_i64().unwrap();
         let min_tx = bc["min_transfer_min"].as_i64().unwrap();
 
-        let early_clamped = non_neg && prev_rt.is_some_and(|r| r < prev_sched);
-        let credited = if dep_delay_sec.is_none() && !early_clamped {
-            None
-        } else {
-            let arr_eff_model = if non_neg {
-                prev_rt.map_or(prev_sched, |r| r.max(prev_sched))
-            } else {
-                prev_rt.unwrap_or(prev_sched)
-            };
-            let dep_eff_model = match dep_delay_sec {
-                Some(ds) => {
-                    let cd = credited_live_dep_delay_min((f64::from(ds) / 60.0).round() as i32);
-                    next_sched as f64 + cd * 60.0
-                }
-                None => next_rt.unwrap_or(next_sched) as f64,
-            };
-            let c = (((dep_eff_model - arr_eff_model as f64) / 60.0).round() as i64).min(eff_buf);
-            (c != eff_buf).then_some(c)
-        };
+        let credited = compute_credited_buffer_min(
+            prev_sched,
+            prev_rt,
+            non_neg,
+            next_sched,
+            next_rt,
+            dep_delay_sec,
+            eff_buf,
+        );
         assert_eq!(
             credited,
             bc["expected_credited_buffer_min"].as_i64(),
@@ -296,27 +286,7 @@ fn contract_labels_and_platforms_parity() {
         let raw = row["route_short"].as_str().unwrap();
         let cat = row["train_cat"].as_str().unwrap();
         let expected = row["expected"].as_str().unwrap();
-        // Rust `format_display_train_label` + doubled-prefix dedup matches TS `formatTrainLabel`.
-        let mut out = format_display_train_label(raw, cat);
-        if let Some((first, rest)) = out.split_once(' ') {
-            let rest_t = rest.trim_start();
-            let first_up = first.to_ascii_uppercase();
-            let second = rest_t
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            if !first_up.is_empty()
-                && (second == first_up
-                    || (second.starts_with(&first_up)
-                        && second
-                            .as_bytes()
-                            .get(first_up.len())
-                            .is_some_and(u8::is_ascii_alphanumeric)))
-            {
-                out = rest_t.to_string();
-            }
-        }
+        let out = format_train_label(raw, cat);
         assert_eq!(out, expected, "train label mismatch for ({raw:?}, {cat:?})");
     }
 

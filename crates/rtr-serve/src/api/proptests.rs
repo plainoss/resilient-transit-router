@@ -9,17 +9,27 @@
     clippy::indexing_slicing
 )]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
+use chrono::NaiveDate;
 use proptest::prelude::*;
-use rtr_core::{FactorVec, SchedEpoch};
-use rtr_routing::{DELAY_BIN_BOUNDS_MIN, NUM_DELAY_BINS, StopEventForecast};
-use rtr_timetable::StopTime;
+use rtr_core::{
+    ClusterEpoch, FactorVec, FeedId, LevelTag, OpenLicense, RealtimeState, RiskProfile, RtEpoch,
+    SchedEpoch, StopId, TicketMode, TripId, TzId, WalkPace,
+};
+use rtr_routing::{
+    DELAY_BIN_BOUNDS_MIN, ForecastAvailability, ItineraryMetrics, LegSummary, NUM_DELAY_BINS,
+    ResilientItinerary, RngSeedRecord, RouteResponse, StopEventForecast,
+};
+use rtr_timetable::{
+    LocationKind, RawLine, RawStop, RawTrip, StopTime, Timetable, TimetableBuilder, TransferPolicy,
+};
 
 use super::{
-    ItineraryApiView, MetricsApiView, compute_credited_buffer_min, compute_pruned_by,
-    pick_api_winners, pick_api_winners_with_pruned, pmf_prob_in_range,
-    truncate_with_pruned_winners,
+    ItineraryApiView, MetricsApiView, build_cluster_index, build_transfer_fallbacks,
+    compute_credited_buffer_min, compute_pruned_by, credited_dep_min_for_leg,
+    fallback_has_broken_live_transfer, pick_api_winners, pick_api_winners_with_pruned,
+    pmf_prob_in_range, truncate_with_pruned_winners,
 };
 use crate::forecast::{anchor_forecast_to_live_delay, resolve_live_anchor_step};
 use crate::planner_views::{
@@ -358,6 +368,55 @@ proptest! {
         });
         let any_visible = kept.iter().any(|v| !post_pruned.contains_key(&v.id));
 
+        // (5) Witness closure: no kept pruned itinerary may lack its witness after truncation.
+        for (pruned_id, witness) in &post_pruned {
+            prop_assert!(
+                by_id.contains_key(witness.witness_id.as_str()),
+                "pruned {} survived truncation without its witness {}",
+                pruned_id,
+                witness.witness_id
+            );
+            prop_assert!(
+                !post_pruned.contains_key(&witness.witness_id),
+                "post-truncation witness {} of {} is itself pruned",
+                witness.witness_id,
+                pruned_id
+            );
+        }
+
+        let best_visible_dl_tier: Option<u8> = deadline.map(|_| {
+            kept.iter()
+                .filter(|v| !v.is_canceled && !post_pruned.contains_key(&v.id))
+                .map(|v| {
+                    let p = v.metrics.prob_arrive_by_deadline.unwrap_or(0.0);
+                    if p >= 0.50 {
+                        0u8
+                    } else if p > 0.0 {
+                        1u8
+                    } else {
+                        2u8
+                    }
+                })
+                .min()
+                .unwrap_or(2)
+        });
+        let best_overall_dl_tier: Option<u8> = deadline.map(|_| {
+            kept.iter()
+                .filter(|v| !v.is_canceled)
+                .map(|v| {
+                    let p = v.metrics.prob_arrive_by_deadline.unwrap_or(0.0);
+                    if p >= 0.50 {
+                        0u8
+                    } else if p > 0.0 {
+                        1u8
+                    } else {
+                        2u8
+                    }
+                })
+                .min()
+                .unwrap_or(2)
+        });
+
         for wid in [
             post_winners.tradeoff.as_deref(),
             post_winners.reliable.as_deref(),
@@ -370,9 +429,6 @@ proptest! {
         {
             prop_assert!(by_id.contains_key(wid), "winner {} missing after truncation", wid);
             if any_visible {
-                // Only when a visible candidate shares the same deadline/viability tier can it win;
-                // specifically, if there is a visible non-canceled viable itinerary in tier 0 (no deadline),
-                // no winner may be pruned, canceled, or <5% multi-tx.
                 if deadline.is_none() && any_visible_viable {
                     prop_assert!(!post_pruned.contains_key(wid), "winner {} is pruned!", wid);
                     let wv = by_id[wid];
@@ -380,6 +436,15 @@ proptest! {
                     prop_assert!(
                         wv.transfers == 0 || wv.metrics.prob_no_missed_transfer.unwrap_or(1.0) >= 0.05,
                         "winner {} is <5% unviable despite viable visible options",
+                        wid
+                    );
+                } else if deadline.is_some()
+                    && any_visible_viable
+                    && best_visible_dl_tier == best_overall_dl_tier
+                {
+                    prop_assert!(
+                        !post_pruned.contains_key(wid),
+                        "deadline winner {} is pruned despite visible candidate in same deadline tier!",
                         wid
                     );
                 }
@@ -458,39 +523,201 @@ proptest! {
         prop_assert_eq!(upstream, Some((d1, 60.0)));
     }
 
-    /// Invariant #5 (`594f606`, `278f400`, `9a8ad49`): Fallback trigger probability
-    /// partitioning conserves total probability (`catch_prob + sum(trigger_prob) <= 1.0`),
-    /// respects reachability floors, and maintains quantile/compensation monotonicity.
+    /// Invariant #5 (`594f606`, `278f400`, `9a8ad49`): Real `build_transfer_fallbacks`
+    /// enforces delayed/on-time reachability floors, drops multi-leg fallbacks with broken
+    /// live internal transfers, conserves probability (`catch_prob + sum(trigger_prob) <= 1.0`),
+    /// and maintains quantile/compensation monotonicity.
     #[test]
     fn prop_fallback_reachability_and_prob_conservation(
         pmf15 in normalized_pmf15_strategy(),
-        max_catch_delay in -10i64..=30i64,
-        fb_gaps in prop::collection::vec(1i64..=40i64, 1..6),
+        prev_delay_min in -5i64..=35i64,
+        sched_buf_min in 4i64..=20i64,
+        min_tx in 3i64..=10i64,
+        fb_specs in prop::collection::vec((2i64..=55i64, 0i32..=20i32, any::<bool>()), 1..6),
     ) {
+        let day_anchor = 1_766_790_000i64; // 2026-12-27T00:00:00+01:00
+        let t_dep0 = day_anchor + 600 * 60;
+        let t_arr1 = day_anchor + 660 * 60;
+        let t_dep2 = t_arr1 + sched_buf_min * 60;
+        let t_arr2 = t_dep2 + 40 * 60;
+        let prev_rt_arr = t_arr1 + prev_delay_min * 60;
+
+        let tt = build_proptest_hub_timetable(day_anchor, fb_specs.len());
+        let mk_leg = |trip_idx: u32,
+                      line: &str,
+                      from_i: u32,
+                      to_i: u32,
+                      sdep: i64,
+                      sarr: i64,
+                      d_dep_sec: Option<i32>,
+                      d_arr_sec: Option<i32>| LegSummary {
+            trip_idx,
+            line_name: line.to_string(),
+            service_class: "RE".to_string(),
+            is_long_distance: false,
+            from_stop: format!("S{from_i}"),
+            from_name: format!("Stop {from_i}"),
+            to_stop: format!("S{to_i}"),
+            to_name: format!("Stop {to_i}"),
+            sched_dep: SchedEpoch::from_utc(sdep),
+            sched_arr: SchedEpoch::from_utc(sarr),
+            rt_dep: d_dep_sec.map(|d| RtEpoch::from_utc(sdep + i64::from(d))),
+            rt_arr: d_arr_sec.map(|d| RtEpoch::from_utc(sarr + i64::from(d))),
+            dep_delay_sec: d_dep_sec,
+            arr_delay_sec: d_arr_sec,
+            rt_state: if d_dep_sec.unwrap_or(0) > 0 || d_arr_sec.unwrap_or(0) > 0 {
+                RealtimeState::Delayed(d_dep_sec.or(d_arr_sec).unwrap_or(0))
+            } else {
+                RealtimeState::Scheduled
+            },
+            track_changed: false,
+            is_stay_seated_from_prev: false,
+            transfer_walk_before_sec: 0,
+            base_transfer_walk_before_sec: 0,
+            is_user_override: false,
+            default_transfer_walk_before_sec: 0,
+            board_seq: 1,
+            alight_seq: 2,
+            board_stop_idx: from_i,
+            alight_stop_idx: to_i,
+            has_forecast: true,
+            p_cancel: Some(0.01),
+            p_delay_gt5: Some(0.1),
+            p_delay_gt15: Some(0.02),
+            expected_delay_min: Some(2.0),
+        };
+
+        let prev_leg = mk_leg(0, "ICE 10", 0, 1, t_dep0, t_arr1, Some(0), Some((prev_delay_min * 60) as i32));
+        let next_leg = mk_leg(1, "RE 20", 1, 2, t_dep2, t_arr2, Some(0), Some(0));
+        let primary_it = ResilientItinerary {
+            id: "it_primary".to_string(),
+            dep_sched: SchedEpoch::from_utc(t_dep0),
+            arr_sched: SchedEpoch::from_utc(t_arr2),
+            dep_rt: Some(RtEpoch::from_utc(t_dep0)),
+            arr_rt: Some(RtEpoch::from_utc(t_arr2)),
+            dep_min: 600,
+            arr_min: (t_arr2 - day_anchor) / 60,
+            scheduled_duration_min: ((t_arr2 - t_dep0) / 60) as f64,
+            origin_access_sec: 0,
+            dest_access_sec: 0,
+            transfers: 1,
+            from_static_pass: false,
+            transit_keys: Vec::new(),
+            legs: vec![prev_leg.clone(), next_leg.clone()],
+            metrics: ItineraryMetrics::default(),
+            risk_upper_bound: 0,
+        };
+
+        let mut all_its = vec![primary_it.clone()];
+        let mut alt_by_trip: BTreeMap<u32, ResilientItinerary> = BTreeMap::new();
+        for (idx, &(offset_min, dep_delay_min, broken_multi)) in fb_specs.iter().enumerate() {
+            let tidx = 2 + idx as u32;
+            let fb_sdep = t_dep2 + offset_min * 60;
+            let fb_sarr = fb_sdep + 35 * 60;
+            let dd_sec = (dep_delay_min > 0).then_some(dep_delay_min * 60);
+            let legs = if broken_multi {
+                // 2-leg fallback with a physically impossible negative live internal wait (-20m)
+                let l1 = mk_leg(tidx, &format!("RE {}", 30 + idx), 1, 3, fb_sdep, fb_sdep + 15 * 60, dd_sec, Some(25 * 60));
+                let l2 = mk_leg(tidx + 20, &format!("S {}", 10 + idx), 3, 2, fb_sdep + 20 * 60, fb_sarr, Some(0), Some(0));
+                vec![l1, l2]
+            } else {
+                vec![mk_leg(tidx, &format!("RE {}", 30 + idx), 1, 2, fb_sdep, fb_sarr, dd_sec, dd_sec)]
+            };
+            let arr_rt = legs.last().and_then(|l| l.rt_arr);
+            let alt = ResilientItinerary {
+                id: format!("it_fb_{idx}"),
+                dep_sched: SchedEpoch::from_utc(fb_sdep),
+                arr_sched: SchedEpoch::from_utc(fb_sarr),
+                dep_rt: legs[0].rt_dep,
+                arr_rt,
+                dep_min: (fb_sdep - day_anchor) / 60,
+                arr_min: (fb_sarr - day_anchor) / 60,
+                scheduled_duration_min: ((fb_sarr - fb_sdep) / 60) as f64,
+                origin_access_sec: 0,
+                dest_access_sec: 0,
+                transfers: if broken_multi { 1 } else { 0 },
+                from_static_pass: false,
+                transit_keys: Vec::new(),
+                legs,
+                metrics: ItineraryMetrics {
+                    has_forecast: true,
+                    expected_duration_min: Some(37.0),
+                    prob_no_missed_transfer: Some(1.0),
+                    ..ItineraryMetrics::default()
+                },
+                risk_upper_bound: 0,
+            };
+            alt_by_trip.insert(tidx, alt.clone());
+            all_its.push(alt);
+        }
+
+        let route = RouteResponse {
+            origin: "S0".into(),
+            destination: "S2".into(),
+            mode: TicketMode::Flex,
+            walk_pace: WalkPace::Normal,
+            risk_profile: RiskProfile::Balanced,
+            theta: 0.05,
+            forecast_availability: ForecastAvailability::Available,
+            rng_record: RngSeedRecord::new(1, 128),
+            itineraries: all_its,
+            best_tradeoff_id: None,
+            best_reliable_id: None,
+            best_mean_id: None,
+            best_cvar90_id: None,
+            best_p90_id: None,
+        };
+        let cluster_idx = build_cluster_index(&tt, &route);
+        let eff_buf = (t_dep2 - prev_rt_arr).div_euclid(60);
+        let max_catch_delay = eff_buf - min_tx;
         let catch_prob = if max_catch_delay < 0 {
             0.0
         } else {
             pmf_prob_in_range(&pmf15, 0, max_catch_delay)
         };
-        let mut cursor = (max_catch_delay + 1).max(0);
-        let mut seen_cuts = HashSet::new();
+
+        let fbs = build_transfer_fallbacks(
+            &tt,
+            None,
+            &route,
+            &cluster_idx,
+            None,
+            &primary_it,
+            &prev_leg,
+            &next_leg,
+            &pmf15,
+            true,
+            min_tx,
+            max_catch_delay,
+            day_anchor,
+            Some(catch_prob),
+            1.0,
+        );
+
+        let prev_eff_arr_min = (prev_rt_arr - day_anchor).div_euclid(60);
+        let first_miss_cursor = (max_catch_delay + 1).max(0);
         let mut sum_trigger = 0.0f64;
-        for step in fb_gaps {
-            let reach = cursor + step;
-            prop_assert!(reach >= (max_catch_delay + 1).max(0));
-            prop_assert!(seen_cuts.insert(reach));
-            let slice_p = pmf_prob_in_range(&pmf15, cursor, reach);
-            sum_trigger += slice_p;
-            cursor = reach + 1;
-        }
-        // Tail slice after last finite cutoff
-        if cursor <= 180 {
-            sum_trigger += pmf_prob_in_range(&pmf15, cursor, 180);
+        for fb in &fbs {
+            sum_trigger += fb.trigger_prob;
+            // Find source alt to verify reachability & broken-transfer invariants
+            if let Some(alt) = route.itineraries.iter().find(|it| Some(it.id.as_str()) == fb.source_it_id.as_deref()) {
+                prop_assert!(
+                    !fallback_has_broken_live_transfer(alt, 0),
+                    "broken live transfer fallback leaked into output: {}",
+                    alt.id
+                );
+                let al = &alt.legs[0];
+                let reach = (credited_dep_min_for_leg(al, day_anchor).floor() as i64) - min_tx - prev_eff_arr_min;
+                if al.dep_delay_sec.is_some_and(|s| s > 0) {
+                    prop_assert!(reach >= first_miss_cursor, "delayed fallback unreachable: reach={reach} < {first_miss_cursor}");
+                } else {
+                    prop_assert!(reach >= 0, "on-time fallback unreachable: reach={reach} < 0");
+                }
+            }
         }
         prop_assert!(
             catch_prob + sum_trigger <= 1.0 + 1e-4,
-            "probability mass exceeded 1.0: catch={} + triggers={} = {}",
-            catch_prob, sum_trigger, catch_prob + sum_trigger
+            "probability mass exceeded 1.0: catch={catch_prob} + triggers={sum_trigger}"
         );
         let (_p5, _p15, mean, p50, p80, p90, p95, cvar90) = pmf15_stats(&pmf15);
         prop_assert!(p50 <= p80 + 1e-9);
@@ -502,4 +729,79 @@ proptest! {
         let p_fgr60 = pmf_prob_in_range(&pmf15, 60, 180);
         prop_assert!(p_zug20 + 1e-6 >= p_fgr60);
     }
+}
+
+fn build_proptest_hub_timetable(day_anchor: i64, n_fbs: usize) -> Timetable {
+    let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed = b
+        .add_feed(
+            FeedId::new("fv_free").unwrap(),
+            OpenLicense::CcBy4,
+            None,
+            "proptest".into(),
+        )
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let coords = [(50.10, 8.66), (49.45, 11.08), (48.14, 11.55), (48.78, 9.18)];
+    let mut stops = Vec::new();
+    for (i, &(lat, lon)) in coords.iter().enumerate() {
+        let s = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new(format!("S{i}")).unwrap(),
+                name: format!("Stop {i}"),
+                lat,
+                lon,
+                level: LevelTag::Surface,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                global_ref: None,
+                platform_code: None,
+                tz: tz.clone(),
+            })
+            .unwrap();
+        stops.push(s);
+    }
+    let line = b
+        .add_line(RawLine {
+            feed,
+            id: rtr_core::RouteId::new("R_RE").unwrap(),
+            agency: None,
+            agency_name: None,
+            operator_uid: None,
+            short_name: "RE 20".into(),
+            long_name: String::new(),
+            route_type: 109,
+            service_class: "RE".into(),
+            is_long_distance: false,
+        })
+        .unwrap();
+    let d27 = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+    let mk_st = |a: i64, d: i64, seq: u32| StopTime {
+        arr: SchedEpoch::from_utc(a),
+        dep: SchedEpoch::from_utc(d),
+        seq,
+        pickup: true,
+        drop_off: true,
+    };
+    let total_trips = 2 + n_fbs + 25;
+    for t in 0..total_trips {
+        let base = day_anchor + 600 * 60 + (t as i64) * 60;
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new(format!("pt_t_{t}")).unwrap(),
+            service_date: d27,
+            short_name: format!("{}", 10 + t),
+            headsign: "Stop 2".into(),
+            direction_id: None,
+            block_id: None,
+            stop_times: vec![
+                (stops[0], mk_st(base, base, 1)),
+                (stops[1], mk_st(base + 1800, base + 1860, 2)),
+                (stops[2], mk_st(base + 3600, base + 3600, 3)),
+            ],
+        });
+    }
+    b.build().unwrap()
 }

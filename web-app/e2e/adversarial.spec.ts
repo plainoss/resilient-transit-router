@@ -156,9 +156,12 @@ test('3: Early-RT NJ 420 -13m renders (model plans ...) copy with non-contradict
   await expect(njRow).toBeVisible();
   await njRow.click();
 
-  await expect(page.locator('.itin-transfer-row').first()).toBeVisible();
+  const txRow = page.locator('.itin-transfer-row').first();
+  await expect(txRow).toBeVisible();
+  const txText = (await txRow.textContent()) ?? '';
+  expect(txText).toMatch(/(?:^|\D)[0-5]% catch/);
+  expect(txText).toContain('(model plans -2m)');
   const bodyText = (await page.locator('body').textContent()) ?? '';
-  expect(bodyText).toContain('(model plans');
   expect(bodyText).not.toMatch(/If \+1[2-9]\.\./);
   expect(leaked).toEqual([]);
 });
@@ -207,6 +210,23 @@ test('5: Hub walk override 7m -> 9m reduces catch_prob and Reset clears override
     fastest: 'false',
   });
 
+  // Capture baseline 7m catch_prob for the 09:00 SCH -> MAN -> BON itinerary
+  const baseRouteResp = await page.request.get(
+    `${baseUrl}/api/route?${new URLSearchParams({
+      from: 'Schifferstadt',
+      to: 'Bondorf (b Herrenberg)',
+      date: '2026-12-27',
+      min_dep: '08:30',
+      fastest: 'false',
+    }).toString()}`
+  );
+  expect(baseRouteResp.ok()).toBe(true);
+  const baseJson = await baseRouteResp.json();
+  const findManIt = (doc: { itineraries?: Array<{ dep_min?: number; transfer_nodes?: Array<{ catch_prob?: number }> }> }) =>
+    (doc.itineraries || []).find((it) => it.dep_min === 540 && (it.transfer_nodes?.length ?? 0) > 0);
+  const baseCatchProb = findManIt(baseJson)?.transfer_nodes?.[0]?.catch_prob;
+  expect(typeof baseCatchProb).toBe('number');
+
   // Open the 09:00 SCH -> MAN -> BON itinerary (7m default Mannheim walk)
   const manRow = page.locator('[data-testid="itinerary-row"]').filter({ hasText: '09:00' }).first();
   await expect(manRow).toBeVisible();
@@ -220,23 +240,37 @@ test('5: Hub walk override 7m -> 9m reduces catch_prob and Reset clears override
   await expect(valEl).toHaveText('7m');
 
   const incBtn = page.locator('button.walk-step-btn[aria-label^="Increase walk time"]').first();
-  const routeResp1 = page.waitForResponse((r) => r.url().includes('/api/route') && r.url().includes('hub_walks='));
+  const routeResp9 = page.waitForResponse((r) => {
+    const u = r.url();
+    return u.includes('/api/route') && /(?:hub_walks=[^&]*(?:=|%3D)9(?:&|$))/.test(u);
+  });
   await incBtn.click();
   await incBtn.click();
-  const resp9 = await routeResp1;
+  const resp9 = await routeResp9;
   expect(resp9.status()).toBe(200);
   await expect(valEl).toHaveText('9m');
 
-  // Verify active_hub_walks updated via API payload
+  // Verify active_hub_walks updated AND catch_prob decreased monotonically from 7m -> 9m
   const json9 = await resp9.json();
   expect(Object.keys(json9.active_hub_walks || {}).length).toBeGreaterThan(0);
+  const overrideCatchProb = findManIt(json9)?.transfer_nodes?.[0]?.catch_prob;
+  expect(typeof overrideCatchProb).toBe('number');
+  expect(overrideCatchProb!).toBeLessThanOrEqual(baseCatchProb! + 1e-6);
 
-  // Step back to 7m (default) -> override resets cleanly
+  // Step back to 7m (default) -> override resets cleanly (URL param & stored hub_walks cleared)
   const decBtn = page.locator('button.walk-step-btn[aria-label^="Decrease walk time"]').first();
   await decBtn.click();
   await decBtn.click();
   await expect(valEl).toHaveText('7m');
   expect(page.url()).not.toContain('hub_walks=');
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const raw = window.localStorage.getItem('resilient_rail_hub_walks_v1');
+        return raw ? Object.keys(JSON.parse(raw)).length : 0;
+      })
+    )
+    .toBe(0);
   expect(leaked).toEqual([]);
 });
 
@@ -317,6 +351,15 @@ test('7: Midnight rollover 00:05 CET preserves coupled NJ 490 & NJ 40420 with va
 
     const wingResp = await page.request.get(`${baseUrl}/api/trip?trip_id=T_S02_NJ40420&date=2026-12-27`);
     expect(wingResp.status()).toBe(200);
+
+    // Also verify /api/trip for shunted NJ 490 serves post-shunt outgoing Gl. 4 at Nürnberg (not pre-shunt arr Gl. 5)
+    const nj490TripResp = await page.request.get(`${baseUrl}/api/trip?trip_id=T_S02_NJ490&date=2026-12-27`);
+    expect(nj490TripResp.status()).toBe(200);
+    const nj490TripJson = await nj490TripResp.json();
+    const nunStop = (nj490TripJson.stops || []).find((s: { station_name?: string }) =>
+      (s.station_name || '').includes('Nürnberg')
+    );
+    expect(nunStop?.track).toBe('4');
 
     // Open Planner NUN -> HAM at 00:05: physical coupled wings dedup cleanly into NJ 490 + ICE 25
     await openPlanner(page, {
