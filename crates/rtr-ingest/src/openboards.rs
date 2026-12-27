@@ -94,7 +94,10 @@ pub fn adaptive_split_lookahead_min(transport_type: &str, configured_lookahead_m
     let clamped = configured_lookahead_min.clamp(1, MAX_LOOKAHEAD_MIN);
     match transport_type {
         "HIGH_SPEED_TRAIN" | "INTERCITY_TRAIN" => clamped,
-        "REGIONAL_TRAIN" => clamped.min(60),
+        // Regional rail (RE/RB/MEX) fits comfortably inside two 60m halves even
+        // at mega-hubs like Stuttgart Hbf (e.g. 20 + 16 entries vs 50 cap),
+        // catching cancellations/delays 60–120m out without extra split calls.
+        "REGIONAL_TRAIN" => clamped.min(120),
         "CITY_TRAIN" | "SUBURBAN_TRAIN" | "METRO" | "TRAM" | "BUS" => clamped.min(45),
         _ => clamped,
     }
@@ -5423,7 +5426,7 @@ mod tests {
     fn adaptive_split_lookahead_focuses_urban_and_preserves_long_distance() {
         assert_eq!(adaptive_split_lookahead_min("HIGH_SPEED_TRAIN", 180), 180);
         assert_eq!(adaptive_split_lookahead_min("INTERCITY_TRAIN", 180), 180);
-        assert_eq!(adaptive_split_lookahead_min("REGIONAL_TRAIN", 180), 60);
+        assert_eq!(adaptive_split_lookahead_min("REGIONAL_TRAIN", 180), 120);
         assert_eq!(adaptive_split_lookahead_min("CITY_TRAIN", 180), 45);
         assert_eq!(adaptive_split_lookahead_min("SUBURBAN_TRAIN", 180), 45);
         // Never exceeds configured smaller window or MAX_LOOKAHEAD_MIN.
