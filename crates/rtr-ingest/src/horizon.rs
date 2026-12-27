@@ -12,7 +12,7 @@
 //!   per-stop timezone DST resolution (`service_day_anchor_utc`).
 //! - `#![forbid(unsafe_code)]`, `#![deny(clippy::indexing_slicing)]`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{Datelike, Days, NaiveDate, Weekday};
@@ -28,10 +28,10 @@ use rtr_timetable::{
 use crate::error::IngestError;
 use crate::gtfs::{
     CSV_BUF_BYTES, FeedInput, FeedKind, FeedReader, FeedSource, InterLevelCsvRow, ParseReport,
-    classify_service_class, col, col_bytes, col_bytes_str, discover_single_unified_zip,
-    header_index, header_index_bytes, is_db_rail_agency, is_rail_route_type, parse_agencies,
-    parse_and_contract_pathways, parse_levels_csv, parse_levels_txt, parse_transfers, read_stops,
-    trim_gtfs_bytes,
+    classify_service_class, classify_service_class_from_short_name, col, col_bytes, col_bytes_str,
+    discover_single_unified_zip, header_index, header_index_bytes, is_db_rail_agency,
+    is_rail_route_type, parse_agencies, parse_and_contract_pathways, parse_levels_csv,
+    parse_levels_txt, parse_transfers, read_stops, trim_gtfs_bytes,
 };
 use crate::time::{parse_gtfs_time_sec, parse_tz, parse_yyyymmdd};
 
@@ -733,8 +733,11 @@ impl TemplateHorizon {
             }));
         }
 
+        resolve_ld_codeshare_service_classes(&mut lines, &mut line_tz_idx, &mut trips);
+
         stops.shrink_to_fit();
         lines.shrink_to_fit();
+        line_tz_idx.shrink_to_fit();
         trips.shrink_to_fit();
         stop_times.shrink_to_fit();
 
@@ -1205,6 +1208,167 @@ fn parse_calendar_bitsets(
 struct HorizonRouteMeta {
     line_key: u32,
     short_name: String,
+}
+
+fn normalize_train_num(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let stripped = t.trim_start_matches('0');
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped.to_ascii_uppercase())
+}
+
+fn ld_codeshare_rank(prefix: &str) -> u8 {
+    match prefix {
+        "RJX" => 1,
+        "RJ" => 2,
+        "ECE" => 3,
+        "ECM" => 4,
+        "NJ" => 5,
+        "EN" => 6,
+        "TGV" => 7,
+        "EST" => 8,
+        "THA" => 9,
+        "EC" => 10,
+        "ICE" => 11,
+        "IC" => 12,
+        "FLX" => 13,
+        "WB" => 14,
+        _ => 99,
+    }
+}
+
+/// Resolves generic/unprefixed long-distance DELFI route categories (`rt=101`/`102`)
+/// using prefixed codeshare twins sharing the same normalized `trip_short_name`
+/// (e.g. `43N`/`60403` -> `IC`, `91N`/`421` -> `NJ`, `90`/`69` -> `RJX`,
+/// `27`/`172` -> `RJ`, `75`/`390` -> `ECE`) and eliminates generic `"FV"` fallbacks
+/// on `rt=102` (line `95`/`96` or PKP -> `EC`, otherwise `IC`).
+fn resolve_ld_codeshare_service_classes(
+    lines: &mut Vec<RawLine>,
+    line_tz_idx: &mut Vec<TzIdx>,
+    trips: &mut [CompactTrip],
+) {
+    // Pass 1: collect explicit LD category prefixes from prefixed routes by normalized train number.
+    let mut cs_map: HashMap<String, BTreeMap<String, u32>> = HashMap::new();
+    for tr in trips.iter() {
+        let Some(line) = lines.get(tr.line_key as usize) else {
+            continue;
+        };
+        if !matches!(line.route_type, 101..=103) {
+            continue;
+        }
+        let Some((pfx, true)) = classify_service_class_from_short_name(&line.short_name) else {
+            continue;
+        };
+        let Some(num) = normalize_train_num(&tr.short_name) else {
+            continue;
+        };
+        *cs_map.entry(num).or_default().entry(pfx).or_insert(0) += 1;
+    }
+
+    // Pass 2: assign specific LD categories to unprefixed rt=101/102 trips, splitting RawLine per
+    // (orig_line_key, resolved_class) so mixed lines (e.g. rt=102 "90" with RJX/IC/ICE) stay exact.
+    let mut derived_lines: HashMap<(u32, String), u32> = HashMap::new();
+    let mut used_route_ids: HashSet<String> =
+        lines.iter().map(|l| l.id.as_str().to_string()).collect();
+    for tr in trips.iter_mut() {
+        let orig_key = tr.line_key;
+        let (route_type, orig_short, orig_class, orig_agency, orig_id) = {
+            let Some(line) = lines.get(orig_key as usize) else {
+                continue;
+            };
+            if !matches!(line.route_type, 101 | 102) {
+                continue;
+            }
+            if classify_service_class_from_short_name(&line.short_name).is_some() {
+                continue;
+            }
+            (
+                line.route_type,
+                line.short_name.trim().to_ascii_uppercase(),
+                line.service_class.clone(),
+                line.agency_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_uppercase(),
+                line.id.as_str().to_string(),
+            )
+        };
+
+        let tsn_norm = normalize_train_num(&tr.short_name);
+        let cs_winner: Option<&str> = tsn_norm.as_deref().and_then(|num| {
+            let cands = cs_map.get(num)?;
+            cands
+                .iter()
+                .min_by_key(|(pfx, cnt)| {
+                    let count_key = if route_type == 102 {
+                        std::cmp::Reverse(**cnt)
+                    } else {
+                        std::cmp::Reverse(0)
+                    };
+                    (count_key, ld_codeshare_rank(pfx.as_str()), pfx.as_str())
+                })
+                .map(|(pfx, _)| pfx.as_str())
+        });
+
+        let resolved: &str = match route_type {
+            102 => {
+                if let Some(best) = cs_winner {
+                    best
+                } else if matches!(orig_short.as_str(), "95" | "96") || orig_agency.contains("PKP")
+                {
+                    "EC"
+                } else {
+                    "IC"
+                }
+            }
+            101 => match cs_winner {
+                Some(best @ ("RJ" | "RJX" | "TGV" | "ECE" | "ECM" | "THA" | "EST")) => best,
+                _ => continue,
+            },
+            _ => continue,
+        };
+
+        if resolved == orig_class {
+            continue;
+        }
+        let cache_key = (orig_key, resolved.to_string());
+        if let Some(&new_key) = derived_lines.get(&cache_key) {
+            tr.line_key = new_key;
+            continue;
+        }
+        let (Some(orig_line), Some(&tz_idx)) = (
+            lines.get(orig_key as usize).cloned(),
+            line_tz_idx.get(orig_key as usize),
+        ) else {
+            continue;
+        };
+        let mut candidate_id = format!("{orig_id}__{resolved}");
+        let mut suffix = 1u32;
+        while used_route_ids.contains(&candidate_id) {
+            suffix = suffix.saturating_add(1);
+            candidate_id = format!("{orig_id}__{resolved}_{suffix}");
+        }
+        let Ok(new_rid) = RouteId::new(&candidate_id) else {
+            continue;
+        };
+        let Ok(new_key) = u32::try_from(lines.len()) else {
+            continue;
+        };
+        let mut cloned = orig_line;
+        cloned.id = new_rid;
+        cloned.service_class = resolved.to_string();
+        cloned.is_long_distance = true;
+        lines.push(cloned);
+        line_tz_idx.push(tz_idx);
+        used_route_ids.insert(candidate_id);
+        derived_lines.insert(cache_key, new_key);
+        tr.line_key = new_key;
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1819,5 +1983,104 @@ mod tests {
             ..HorizonOptions::default()
         };
         assert!(TemplateHorizon::from_gtfs_feeds(&[wide_feed], &opts).is_err());
+    }
+
+    #[test]
+    fn template_horizon_resolves_delfi_ld_codeshare_and_ic_ec_classes() {
+        let z = zip_bytes(&[
+            (
+                "agency.txt",
+                "agency_id,agency_name,agency_url,agency_timezone\n\
+                 12681,DB Fernverkehr AG,https://bahn.de,Europe/Berlin\n\
+                 13396,Österreichische Bundesbahnen,https://oebb.at,Europe/Vienna\n\
+                 12617,PKP Intercity,https://intercity.pl,Europe/Warsaw\n\
+                 10466,Nederlandse Spoorwegen,https://ns.nl,Europe/Amsterdam\n\
+                 13796,FlixTrain-de,https://flixtrain.de,Europe/Berlin\n",
+            ),
+            (
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\n\
+                 s1,Bonn Hbf,50.732,7.097\n\
+                 s2,Mannheim Hbf,49.479,8.469\n",
+            ),
+            (
+                "routes.txt",
+                "route_id,agency_id,route_short_name,route_type\n\
+                 r_55,12681,55,102\n\
+                 r_95,12681,95,102\n\
+                 r_43n_db,12681,43N,102\n\
+                 r_ic_ns,10466,IC,102\n\
+                 r_91n_obb,13396,91N,102\n\
+                 r_nj_ns,10466,NJ,102\n\
+                 r_90_db,12681,90,102\n\
+                 r_rjx_obb,13396,RJX,102\n\
+                 r_27_db,12681,27,101\n\
+                 r_rj_obb,13396,RJ,101\n\
+                 r_42_db,12681,42,101\n\
+                 r_flx,13796,FLX10,102\n\
+                 r_re1,12681,RE1,106\n",
+            ),
+            (
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+                 daily,1,1,1,1,1,1,1,20270101,20270110\n",
+            ),
+            (
+                "trips.txt",
+                "route_id,service_id,trip_id,trip_short_name\n\
+                 r_55,daily,t_2044,002044\n\
+                 r_95,daily,t_249,000249\n\
+                 r_43n_db,daily,t_60403,060403\n\
+                 r_ic_ns,daily,t_60403_ns,060403\n\
+                 r_91n_obb,daily,t_421,000421\n\
+                 r_nj_ns,daily,t_421_nj,000421\n\
+                 r_90_db,daily,t_69_rjx,000069\n\
+                 r_rjx_obb,daily,t_69_cs,000069\n\
+                 r_90_db,daily,t_999_ic,000999\n\
+                 r_27_db,daily,t_172_db,000172\n\
+                 r_rj_obb,daily,t_172_rj,000172\n\
+                 r_42_db,daily,t_618,000618\n\
+                 r_flx,daily,t_flx,000010\n\
+                 r_re1,daily,t_re,000421\n",
+            ),
+            (
+                "stop_times.txt",
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+                 t_2044,13:14:00,13:14:00,s1,1\nt_2044,15:00:00,15:00:00,s2,2\n\
+                 t_249,10:00:00,10:00:00,s1,1\nt_249,12:00:00,12:00:00,s2,2\n\
+                 t_60403,00:15:00,00:15:00,s1,1\nt_60403,02:00:00,02:00:00,s2,2\n\
+                 t_60403_ns,00:15:00,00:15:00,s1,1\nt_60403_ns,02:00:00,02:00:00,s2,2\n\
+                 t_421,01:00:00,01:00:00,s1,1\nt_421,03:00:00,03:00:00,s2,2\n\
+                 t_421_nj,01:00:00,01:00:00,s1,1\nt_421_nj,03:00:00,03:00:00,s2,2\n\
+                 t_69_rjx,11:00:00,11:00:00,s1,1\nt_69_rjx,13:00:00,13:00:00,s2,2\n\
+                 t_69_cs,11:00:00,11:00:00,s1,1\nt_69_cs,13:00:00,13:00:00,s2,2\n\
+                 t_999_ic,12:00:00,12:00:00,s1,1\nt_999_ic,14:00:00,14:00:00,s2,2\n\
+                 t_172_db,13:00:00,13:00:00,s1,1\nt_172_db,15:00:00,15:00:00,s2,2\n\
+                 t_172_rj,13:00:00,13:00:00,s1,1\nt_172_rj,15:00:00,15:00:00,s2,2\n\
+                 t_618,14:00:00,14:00:00,s1,1\nt_618,16:00:00,16:00:00,s2,2\n\
+                 t_flx,15:00:00,15:00:00,s1,1\nt_flx,17:00:00,17:00:00,s2,2\n\
+                 t_re,16:00:00,16:00:00,s1,1\nt_re,18:00:00,18:00:00,s2,2\n",
+            ),
+        ]);
+        let feed = FeedInput::from_zip_bytes(FeedId::new("delfi").unwrap(), OpenLicense::CcBy4, z);
+        let (h, _) = TemplateHorizon::from_gtfs_feeds(&[feed], &HorizonOptions::default()).unwrap();
+        let day = NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+        let tt = h.materialize_dates(&[day], None).unwrap();
+        let class_of = |tid: &str| {
+            let ti = tt.trip_idx(&TripId::new(tid).unwrap(), day).unwrap();
+            let tr = tt.trip(ti).unwrap();
+            tt.line(tr.line).unwrap().service_class.clone()
+        };
+        assert_eq!(class_of("t_2044"), "IC");
+        assert_eq!(class_of("t_249"), "EC");
+        assert_eq!(class_of("t_60403"), "IC");
+        assert_eq!(class_of("t_421"), "NJ");
+        // Mixed line r_90_db splits cleanly: t_69_rjx -> RJX, t_999_ic -> IC.
+        assert_eq!(class_of("t_69_rjx"), "RJX");
+        assert_eq!(class_of("t_999_ic"), "IC");
+        assert_eq!(class_of("t_172_db"), "RJ");
+        assert_eq!(class_of("t_618"), "ICE");
+        assert_eq!(class_of("t_flx"), "FLX");
+        assert_eq!(class_of("t_re"), "RE");
     }
 }
