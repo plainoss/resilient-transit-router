@@ -35,8 +35,11 @@ import {
   formatBoardingSavings,
   formatCondensedAlternativesSummary,
   formatFallbackTitle,
+  formatFallbackWaitDelta,
   formatOverviewFallbackLabel,
   formatTrainLabel,
+  cumulativeFallbackProb,
+  hasMiniCascadeFor,
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
   isItineraryInProgress,
@@ -58,8 +61,10 @@ import {
   liveBadgeState,
   matchesStationFilter,
   okToneClass,
+  partitionAlternativesForFallback,
   pruneSlowerConnections,
   resetSearchToNow,
+  resolveTopFallbackIndex,
   shallowSearchEqual,
   shortHubName,
   shouldResetHubWalkOnStep,
@@ -2975,4 +2980,220 @@ test('fmtTransferSpan keeps short waits in minutes and formats >=120m layovers i
   assert.equal(fmtTransferSpan(653), '10h 53m');
   assert.equal(fmtTransferSpan(-150), '-2h 30m');
   assert.equal(fmtTransferSpan(Number.NaN), '—');
+});
+
+test('partitionAlternativesForFallback and Mini Cascade helpers match mobile parity', () => {
+  const leg0 = makeLeg({ trip_id: 't_mex14', route_short: 'MEX14', train_cat: 'MEX', dep_min: 827, arr_min: 852 });
+  const leg1 = makeLeg({ trip_id: 't_ice596', route_short: 'ICE 596', train_cat: 'ICE', dep_min: 873, arr_min: 928 });
+  const leg2 = makeLeg({ trip_id: 't_s3', route_short: 'S3', train_cat: 'S', dep_min: 933, arr_min: 946 });
+  const fbS2 = {
+    trigger_label: 'If +2..30m late',
+    next_trip_id: 't_s2',
+    next_route_short: 'S2',
+    next_dep_min: 963,
+    next_eff_dep_min: 963,
+    wait_added_min: 30,
+    scheduled_final_arr_min: 976,
+    expected_final_arr_min: 978,
+    expected_added_delay_min: 32,
+    joint_prob: 0.30,
+    trigger_prob: 0.30,
+    catch_prob: 0.92,
+    min_trigger_delay_min: 2,
+    max_trigger_delay_min: 30,
+    expected_trigger_arr_min: 936,
+    missed_route_short: 'S3',
+    missed_dep_min: 933,
+    fallback_legs: [{ trip_id: 't_s2', route_short: 'S2', dep_min: 963, arr_min: 976 }],
+  };
+  const primary = makeItinerary({
+    id: 'it_plan_a',
+    dep_min: 827,
+    scheduled_arr_min: 946,
+    transfers: 2,
+    legs: [leg0, leg1, leg2],
+    transfer_nodes: [
+      makeTransfer({ station_id: 's_st', station_name: 'Stuttgart Hbf', scheduled_buffer_min: 21, effective_buffer_min: 21, catch_prob: 0.98, fallbacks: [] }),
+      makeTransfer({ station_id: 's_ma', station_name: 'Mannheim Hbf', scheduled_buffer_min: 5, effective_buffer_min: 5, catch_prob: 0.63, fallbacks: [fbS2] }),
+    ],
+    metrics: { prob_no_missed_transfer: 0.61 },
+  });
+
+  const topFb = topFallbackOf(primary);
+  assert.ok(topFb);
+  assert.equal(topFb.transferIdx, 1);
+  assert.equal(resolveTopFallbackIndex(primary, topFb), 1);
+  assert.equal(hasMiniCascadeFor(primary), true);
+  assert.equal(hasMiniCascadeFor({ ...primary, is_canceled: true }), false);
+  assert.equal(hasMiniCascadeFor({ ...primary, transfer_nodes: [] }), false);
+
+  // Stale transferIdx falls back to incTripId
+  assert.equal(resolveTopFallbackIndex(primary, { ...topFb, transferIdx: 0 }), 1);
+  // Missing incTripId falls back to splitArr
+  assert.equal(resolveTopFallbackIndex(primary, { ...topFb, transferIdx: -1, incTripId: undefined }), 1);
+  assert.equal(resolveTopFallbackIndex(primary, { ...topFb, transferIdx: -1, incTripId: 'missing', splitArr: 9999 }), -1);
+
+  const planBAlt = makeItinerary({
+    id: 'it_plan_b',
+    dep_min: 827,
+    scheduled_arr_min: 976,
+    transfers: 2,
+    legs: [leg0, leg1, makeLeg({ trip_id: 't_s2', route_short: 'S2', train_cat: 'S', dep_min: 963, arr_min: 976 })],
+    metrics: { prob_no_missed_transfer: 0.91 },
+  });
+  const extraAlt = makeItinerary({
+    id: 'it_extra_re4',
+    dep_min: 827,
+    scheduled_arr_min: 1005,
+    transfers: 2,
+    legs: [leg0, leg1, makeLeg({ trip_id: 't_re4', route_short: 'RE4', train_cat: 'RE', dep_min: 975, arr_min: 1005 })],
+    metrics: { prob_no_missed_transfer: 0.95 },
+  });
+  const diffPrefixAlt = makeItinerary({
+    id: 'it_diff_prefix',
+    dep_min: 827,
+    scheduled_arr_min: 976,
+    transfers: 2,
+    legs: [
+      leg0,
+      makeLeg({ trip_id: 't_ice_other', route_short: 'ICE 1072', train_cat: 'ICE', dep_min: 875, arr_min: 930 }),
+      makeLeg({ trip_id: 't_s2', route_short: 'S2', train_cat: 'S', dep_min: 963, arr_min: 976 }),
+    ],
+    metrics: { prob_no_missed_transfer: 0.88 },
+  });
+  const dupPlanBAlt = { ...planBAlt, id: 'it_plan_b_dup' };
+  const cancAlt = { ...planBAlt, id: 'it_plan_b_canc', is_canceled: true };
+
+  const p = partitionAlternativesForFallback(
+    primary,
+    [cancAlt, planBAlt, dupPlanBAlt, extraAlt, diffPrefixAlt],
+    topFb
+  );
+  assert.equal(p.matchedFallbackAlt?.id, 'it_plan_b');
+  assert.deepEqual(p.extraAlternatives.map((x) => x.id), ['it_plan_b_canc', 'it_extra_re4', 'it_diff_prefix']);
+
+  // Empty fallback_legs heuristic must NOT silently drop a distinct second itinerary
+  const fbEmptyLegs = { ...fbS2, fallback_legs: [] };
+  const primaryEmpty = {
+    ...primary,
+    transfer_nodes: [primary.transfer_nodes[0], { ...primary.transfer_nodes[1], fallbacks: [fbEmptyLegs] }],
+  };
+  const altEmptyA = {
+    ...planBAlt,
+    id: 'it_empty_a',
+    scheduled_arr_min: 976,
+    legs: [leg0, leg1, makeLeg({ trip_id: 't_s2', route_short: 'S2', dep_min: 963, arr_min: 970 }), makeLeg({ trip_id: 't_bus_a', route_short: 'Bus A', dep_min: 972, arr_min: 976 })],
+  };
+  const altEmptyB = {
+    ...planBAlt,
+    id: 'it_empty_b',
+    scheduled_arr_min: 977,
+    legs: [leg0, leg1, makeLeg({ trip_id: 't_s2', route_short: 'S2', dep_min: 963, arr_min: 970 }), makeLeg({ trip_id: 't_bus_b', route_short: 'Bus B', dep_min: 972, arr_min: 977 })],
+  };
+  const pEmpty = partitionAlternativesForFallback(primaryEmpty, [altEmptyA, altEmptyB], topFallbackOf(primaryEmpty));
+  assert.equal(pEmpty.matchedFallbackAlt?.id, 'it_empty_a');
+  assert.deepEqual(pEmpty.extraAlternatives.map((x) => x.id), ['it_empty_b']);
+
+  // Multi-leg fallback_legs requires exact tail length and trip_id sequence match
+  const fbTwoLeg = {
+    ...fbS2,
+    next_trip_id: 't_re40',
+    next_route_short: 'RE40',
+    scheduled_final_arr_min: 1020,
+    fallback_legs: [
+      { trip_id: 't_re40', route_short: 'RE40', dep_min: 960, arr_min: 990 },
+      { trip_id: 't_re14b', route_short: 'RE14b', dep_min: 998, arr_min: 1020 },
+    ],
+  };
+  const primaryTwoLeg = {
+    ...primary,
+    transfer_nodes: [primary.transfer_nodes[0], { ...primary.transfer_nodes[1], fallbacks: [fbTwoLeg] }],
+  };
+  const partialTailAlt = {
+    ...planBAlt,
+    id: 'it_partial_tail',
+    legs: [leg0, leg1, makeLeg({ trip_id: 't_re40', route_short: 'RE40', dep_min: 960, arr_min: 1015 })],
+  };
+  const fullTwoLegAlt = {
+    ...planBAlt,
+    id: 'it_full_two_leg',
+    scheduled_arr_min: 1020,
+    legs: [
+      leg0,
+      leg1,
+      makeLeg({ trip_id: 't_re40', route_short: 'RE40', dep_min: 960, arr_min: 990 }),
+      makeLeg({ trip_id: 't_re14b', route_short: 'RE14b', dep_min: 998, arr_min: 1020 }),
+    ],
+  };
+  const pTwo = partitionAlternativesForFallback(primaryTwoLeg, [partialTailAlt, fullTwoLegAlt], topFallbackOf(primaryTwoLeg));
+  assert.equal(pTwo.matchedFallbackAlt?.id, 'it_full_two_leg');
+  assert.deepEqual(pTwo.extraAlternatives.map((x) => x.id), ['it_partial_tail']);
+
+  // Stay-on-board fallback matches prefix before splitIdx + incLeg onward
+  const stayFb = {
+    ...fbS2,
+    next_trip_id: 't_ice596',
+    next_route_short: 'ICE 596',
+    next_dep_min: 928,
+    scheduled_final_arr_min: 980,
+    expected_final_arr_min: 980,
+    joint_prob: 0.25,
+    fallback_legs: [{ trip_id: 't_ice596', route_short: 'ICE 596', dep_min: 873, arr_min: 980 }],
+  };
+  const primaryStay = {
+    ...primary,
+    transfer_nodes: [primary.transfer_nodes[0], { ...primary.transfer_nodes[1], fallbacks: [stayFb] }],
+  };
+  const stayAlt = makeItinerary({
+    id: 'it_stay',
+    dep_min: 827,
+    scheduled_arr_min: 980,
+    transfers: 1,
+    legs: [leg0, makeLeg({ trip_id: 't_ice596', route_short: 'ICE 596', dep_min: 873, arr_min: 980 })],
+  });
+  const pStay = partitionAlternativesForFallback(primaryStay, [stayAlt, extraAlt], topFallbackOf(primaryStay));
+  assert.equal(pStay.matchedFallbackAlt?.id, 'it_stay');
+  assert.deepEqual(pStay.extraAlternatives.map((x) => x.id), ['it_extra_re4']);
+
+  // Canceled primary and null topFallback never deduplicate
+  const pNull = partitionAlternativesForFallback(primary, [planBAlt], null);
+  assert.equal(pNull.matchedFallbackAlt, null);
+  assert.deepEqual(pNull.extraAlternatives.map((x) => x.id), ['it_plan_b']);
+  const pCanc = partitionAlternativesForFallback({ ...primary, is_canceled: true }, [planBAlt], topFb);
+  assert.equal(pCanc.matchedFallbackAlt, null);
+  assert.deepEqual(pCanc.extraAlternatives.map((x) => x.id), ['it_plan_b']);
+
+  // Wait delta formatting including >=120m
+  assert.equal(formatFallbackWaitDelta(0), '');
+  assert.equal(formatFallbackWaitDelta(-5), '');
+  assert.equal(formatFallbackWaitDelta(28), '+28m');
+  assert.equal(formatFallbackWaitDelta(119), '+119m');
+  assert.equal(formatFallbackWaitDelta(120), '+2h');
+  assert.equal(formatFallbackWaitDelta(145), '+2h 25m');
+  assert.equal(formatFallbackWaitDelta(Number.NaN), '');
+
+  // Summary wording with otherPrefix
+  assert.equal(
+    formatCondensedAlternativesSummary(primary, [extraAlt], { otherPrefix: true }),
+    '1 other slower alt · 16:45 (95%)'
+  );
+  assert.equal(
+    formatCondensedAlternativesSummary(primary, [diffPrefixAlt, extraAlt], { otherPrefix: true }),
+    '2 other slower alts · 16:16–16:45 (up to 95%)'
+  );
+  assert.equal(
+    formatCondensedAlternativesSummary(primary, [extraAlt], { bestTradeoffId: 'it_extra_re4', otherPrefix: true }),
+    '1 other slower alt · 16:45 (95% · Best)'
+  );
+
+  // Cumulative fallback probability helpers
+  assert.ok(Math.abs(cumulativeFallbackProb(0.46, 0.52) - 0.98) < 1e-9);
+  assert.equal(cumulativeFallbackProb(0.79, 0.25), 1.0);
+  assert.equal(cumulativeFallbackProb(0.0, 0.85), 0.85);
+  assert.equal(cumulativeFallbackProb(-0.1, 0.5), 0.5);
+  assert.equal(cumulativeFallbackProb(0.46, -0.05), 0.46);
+  assert.equal(cumulativeFallbackProb(null, 0.52), null);
+  assert.equal(cumulativeFallbackProb(0.46, null), null);
+  assert.equal(cumulativeFallbackProb(Number.NaN, 0.52), null);
+  assert.equal(cumulativeFallbackProb(0.46, Number.POSITIVE_INFINITY), null);
 });

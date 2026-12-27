@@ -1,9 +1,14 @@
+import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { IconExpandLess, IconExpandMore } from './Icons';
 import type { LegInfo, ResilientItinerary } from '../types';
 import {
   classifyTransitProduct,
-  formatOverviewFallbackLabel,
+  cumulativeFallbackProb,
+  fmtTime,
+  formatFallbackWaitDelta,
   formatTrainLabel,
   hasUnabsorbedChronicTrain,
+  isItineraryCanceled,
   isStayOnBoardFallback,
   itinEffArr,
   itinEffDep,
@@ -12,10 +17,13 @@ import {
   legEffDep,
   legEstArrDelay,
   legShadowOverrun,
+  pct,
   productColors,
+  resolveTopFallbackIndex,
   topFallbackOf,
   transferRiskAssessment,
 } from '../utils';
+import type { TopFallback } from '../utils';
 
 interface OverviewTimelineProps {
   it: ResilientItinerary;
@@ -24,6 +32,11 @@ interface OverviewTimelineProps {
   vbW: number;
   endCap: number;
   compact?: boolean;
+  fbExpanded?: boolean;
+  onToggleFb?: () => void;
+  fbDrawerId?: string;
+  fbTrainCat?: string;
+  fbTrainCats?: readonly string[];
 }
 
 function estTextWidth(text: string, fontSize: number): number {
@@ -160,6 +173,509 @@ function buildCompactTimeMapper(
   return { xFn, isTailWarped };
 }
 
+interface ElbowGeom {
+  w: number;
+  h: number;
+  path: string;
+  fbBtnMarginLeft: number;
+  fbContentOffset: number;
+  visibleFbCount: number;
+  useCompactLabels: boolean;
+}
+
+function MiniCascadeTimeline({
+  it,
+  topFallback,
+  splitIdx,
+  showDelayShadows,
+  fbExpanded,
+  onToggleFb,
+  fbDrawerId,
+  fbTrainCat,
+  fbTrainCats,
+}: {
+  it: ResilientItinerary;
+  topFallback: TopFallback;
+  splitIdx: number;
+  showDelayShadows: boolean;
+  fbExpanded: boolean;
+  onToggleFb?: () => void;
+  fbDrawerId?: string;
+  fbTrainCat?: string;
+  fbTrainCats?: readonly string[];
+}) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const splitPillRef = useRef<HTMLSpanElement>(null);
+  const rowARef = useRef<HTMLDivElement>(null);
+  const fbRowRef = useRef<HTMLElement>(null);
+  const fbContentRef = useRef<HTMLSpanElement>(null);
+  const fbRightRef = useRef<HTMLSpanElement>(null);
+  const fbMeasureRef = useRef<HTMLDivElement>(null);
+
+  const legs = it.legs || [];
+  const tns = it.transfer_nodes || [];
+  const incLeg = legs[splitIdx];
+  const missedLeg = legs[splitIdx + 1];
+  const stayOnBoard = isStayOnBoardFallback(incLeg, topFallback);
+
+  const effArr = itinEffArr(it);
+  const planSchedArr = it.has_delayed_earlier_catch ? Math.round(effArr) : it.scheduled_arr_min;
+  const fbSchedArr = topFallback.scheduled_final_arr_min ?? Math.round(topFallback.expected_final_arr_min);
+  const slip = fbSchedArr - planSchedArr;
+  const fbJointProb = topFallback.joint_prob;
+  const jp = fbJointProb ?? topFallback.trigger_prob ?? 0;
+  const okProb = it.transfers === 0 ? 1.0 : it.metrics?.prob_no_missed_transfer ?? null;
+  const cumulProb = cumulativeFallbackProb(okProb, fbJointProb);
+  const fbDominates =
+    okProb != null && fbJointProb != null && Number.isFinite(fbJointProb) && fbJointProb > okProb;
+  const isHotRisk =
+    fbDominates || (jp >= 0.25 && slip >= 50) || hasUnabsorbedChronicTrain(it);
+
+  const okPctTxt =
+    it.transfers === 0 ? 'Direct' : okProb != null ? pct(okProb) : '—';
+  const fbPctTxt = cumulProb != null ? pct(cumulProb) : '—';
+
+  const fbEffDep = topFallback.next_eff_dep_min ?? topFallback.next_dep_min;
+  const missedDep = topFallback.missed_dep_min ?? (missedLeg ? Math.round(legEffDep(missedLeg)) : null);
+  const addedWaitMin =
+    Number.isFinite(topFallback.wait_added_min) && Math.round(topFallback.wait_added_min) > 0
+      ? Math.round(topFallback.wait_added_min)
+      : missedDep != null
+      ? Math.max(0, Math.round(fbEffDep - missedDep))
+      : 0;
+  const waitText = stayOnBoard
+    ? 'stay'
+    : addedWaitMin > 0
+    ? formatFallbackWaitDelta(addedWaitMin)
+    : '';
+
+  const fbLegItems = useMemo(() => {
+    const fallbackFirstCat = fbTrainCat || (stayOnBoard ? incLeg?.train_cat || '' : '');
+    const fLegs = topFallback.fallback_legs || [];
+    if (fLegs.length > 0) {
+      const paired = fLegs
+        .map((fl, idx) => {
+          const cat = fbTrainCats?.[idx] || (idx === 0 ? fallbackFirstCat : '');
+          const lbl = formatTrainLabel(fl.route_short, cat);
+          return lbl ? { label: lbl, trainCat: cat } : null;
+        })
+        .filter((x): x is { label: string; trainCat: string } => x != null);
+      if (paired.length > 0) return paired;
+    }
+    const lbl = formatTrainLabel(topFallback.next_route_short, fallbackFirstCat);
+    return [{ label: lbl || 'Alt', trainCat: fallbackFirstCat }];
+  }, [topFallback, fbTrainCat, fbTrainCats, stayOnBoard, incLeg?.train_cat]);
+
+  const legOverruns = useMemo(
+    () =>
+      legs.map((lg) =>
+        showDelayShadows && !lg.live_canceled ? legShadowOverrun(lg) : 0
+      ),
+    [legs, showDelayShadows]
+  );
+  const hasAnyOverrun = legOverruns.some((ov) => ov >= 4);
+
+  const isInteractive = Boolean(onToggleFb);
+  const legA11y = useMemo(() => {
+    const chain = legs
+      .map((lg) => {
+        const lbl = formatTrainLabel(lg.route_short, lg.train_cat);
+        const d = legEstArrDelay(lg);
+        return d > 0 ? `${lbl} +${d}m` : lbl;
+      })
+      .join(', ');
+    return `Plan A: ${chain}, ${okPctTxt} on plan.`;
+  }, [legs, okPctTxt]);
+
+  const fbA11y = useMemo(() => {
+    const waitPart = waitText ? `${waitText} wait, ` : '';
+    const chainPart = fbLegItems.map((x) => x.label).join(', ');
+    const probPart =
+      fbJointProb != null && cumulProb != null
+        ? `, ${pct(fbJointProb)} chance, ${pct(cumulProb)} cumulative`
+        : fbJointProb != null
+        ? `, ${pct(fbJointProb)} chance`
+        : topFallback.trigger_prob != null
+        ? `, ${pct(topFallback.trigger_prob)} chance if reached`
+        : '';
+    const actPart = !isInteractive
+      ? ''
+      : fbExpanded
+      ? ' Hide Plan B details.'
+      : ' Show Plan B details.';
+    return `Plan B fallback: ${waitPart}${chainPart}${probPart}, arrives ${fmtTime(fbSchedArr)}.${actPart}`;
+  }, [fbJointProb, cumulProb, topFallback.trigger_prob, waitText, fbLegItems, fbSchedArr, fbExpanded, isInteractive]);
+
+  const [geom, setGeom] = useState<ElbowGeom>({
+    w: 0,
+    h: 0,
+    path: '',
+    fbBtnMarginLeft: 0,
+    fbContentOffset: 0,
+    visibleFbCount: fbLegItems.length,
+    useCompactLabels: legs.length >= 4,
+  });
+
+  const compactChain = legs.length >= 4;
+  const useCompactLabels = compactChain || geom.useCompactLabels;
+  const displayFbLegItems = useMemo(
+    () =>
+      useCompactLabels
+        ? fbLegItems.map((item) => ({ ...item, label: item.label.replace(/\s+/g, '') }))
+        : fbLegItems,
+    [fbLegItems, useCompactLabels]
+  );
+
+  const splitHasOverrun = (legOverruns[splitIdx] ?? 0) >= 4;
+  const legLabelKey = legs.map((lg) => `${lg.route_short}|${lg.train_cat || ''}|${lg.live_canceled ? 1 : 0}`).join(',');
+
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    if (!box) return;
+
+    const recompute = () => {
+      const boxRect = box.getBoundingClientRect();
+      const splitEl = splitPillRef.current;
+      const rowAEl = rowARef.current;
+      const fbRowEl = fbRowRef.current;
+      const fbContentEl = fbContentRef.current;
+      const fbRightEl = fbRightRef.current;
+      const measureEl = fbMeasureRef.current;
+      if (!splitEl || !rowAEl || !fbRowEl || box.clientWidth <= 0) return;
+
+      // Measure everything relative to .mc-box's padding box so .mc-elbow-svg (inset: 0) aligns pixel-for-pixel.
+      const originLeft = boxRect.left + box.clientLeft;
+      const originTop = boxRect.top + box.clientTop;
+      const svgW = box.clientWidth;
+      const svgH = box.clientHeight;
+
+      const nextCompactLabels = legs.length >= 4 || (legs.length >= 3 && svgW < 310);
+
+      const splitRect = splitEl.getBoundingClientRect();
+      const rowARect = rowAEl.getBoundingClientRect();
+      const fbRowRect = fbRowEl.getBoundingClientRect();
+      const rightW = Math.ceil(fbRightEl ? fbRightEl.getBoundingClientRect().width : 40);
+
+      const sidePad = 8;
+      const pctGap = 8;
+      const minElbowGap = 8;
+      const minElbowW = 8;
+      const maxElbowW = 12;
+      const minElbowX = sidePad + 2;
+      const chainRight = Math.max(
+        minElbowX + minElbowW + minElbowGap + 24,
+        svgW - sidePad - rightW - pctGap
+      );
+      const maxFbContentW = Math.max(24, chainRight - minElbowX - minElbowW - minElbowGap);
+
+      // Measure natural widths of wait text + each fallback pill + "+N" badge to compact if tight
+      let visibleCount = displayFbLegItems.length;
+      let fbContentW = 0;
+      if (measureEl) {
+        const waitNode = measureEl.querySelector<HTMLElement>('[data-mc-m="wait"]');
+        const waitW = waitNode ? Math.ceil(waitNode.getBoundingClientRect().width) + 4 : 0;
+        const pillNodes = Array.from(measureEl.querySelectorAll<HTMLElement>('[data-mc-m="pill"]'));
+        const pillWs = pillNodes.map((n) => Math.ceil(n.getBoundingClientRect().width));
+        const dashW = 8; // Exact: .mc-fb-content has gap: 0 and .mc-fb-dash is 8px wide.
+        const badgeGap = 4;
+        const badgeEst = (hidden: number) => 16 + String(hidden).length * 6;
+
+        visibleCount = 1;
+        fbContentW = Math.min(
+          maxFbContentW,
+          waitW +
+            (pillWs[0] ?? 24) +
+            (displayFbLegItems.length > 1 ? badgeGap + badgeEst(displayFbLegItems.length - 1) : 0) +
+            1
+        );
+        for (let cand = displayFbLegItems.length; cand >= 1; cand--) {
+          let needed = waitW;
+          for (let i = 0; i < cand; i++) needed += pillWs[i] ?? 24;
+          needed += Math.max(0, cand - 1) * dashW;
+          if (cand < displayFbLegItems.length) needed += badgeGap + badgeEst(displayFbLegItems.length - cand);
+          needed += 1; // Guard against subpixel clipping inside overflow: hidden
+          if (needed <= maxFbContentW) {
+            visibleCount = cand;
+            fbContentW = needed;
+            break;
+          }
+        }
+      }
+
+      const splitLeft = splitRect.left - originLeft;
+      const splitRight = splitRect.right - originLeft;
+      const idealAnchorX = Math.max(splitLeft + 6, splitRight - 6);
+      const availForElbow = chainRight - fbContentW - idealAnchorX - minElbowGap;
+      const elbowW =
+        availForElbow >= maxElbowW
+          ? maxElbowW
+          : availForElbow >= minElbowW
+          ? availForElbow
+          : minElbowW;
+      const maxElbowX = Math.max(minElbowX, chainRight - elbowW - minElbowGap - fbContentW);
+      const elbowX = Math.min(idealAnchorX, maxElbowX);
+      const fbBtnLeftInBox = Math.max(sidePad, Math.floor(elbowX - 4));
+      const fbBtnMarginLeft = Math.max(0, fbBtnLeftInBox - sidePad);
+      const fbContentAbsX = Math.ceil(elbowX + elbowW + minElbowGap);
+      const fbContentOffset = Math.max(0, fbContentAbsX - fbBtnLeftInBox);
+
+      const eyStart = Math.max(0, splitRect.bottom - originTop + (splitHasOverrun ? 6 : 0));
+      const row1Bottom = rowARect.bottom - originTop;
+      const eyEnd = fbContentEl
+        ? fbContentEl.getBoundingClientRect().top - originTop + fbContentEl.getBoundingClientRect().height / 2
+        : fbRowRect.top - originTop + fbRowRect.height / 2;
+      const targetX = fbContentAbsX - 4.5;
+
+      let path = '';
+      if (idealAnchorX > elbowX + 2) {
+        const yMid = Math.max(
+          eyStart + 2,
+          Math.min(eyEnd - 4, row1Bottom + (hasAnyOverrun ? 7 : 3.5))
+        );
+        const r1 = Math.max(1, Math.min(3, (yMid - eyStart) * 0.5, (idealAnchorX - elbowX) * 0.5));
+        const r2 = Math.max(1, Math.min(4, (eyEnd - yMid) * 0.5, (idealAnchorX - elbowX) * 0.5));
+        const r3 = Math.max(1, Math.min(5, (eyEnd - yMid - r2) * 0.5, (targetX - elbowX) * 0.5));
+        path =
+          `M ${idealAnchorX.toFixed(1)} ${eyStart.toFixed(1)} ` +
+          `L ${idealAnchorX.toFixed(1)} ${(yMid - r1).toFixed(1)} ` +
+          `Q ${idealAnchorX.toFixed(1)} ${yMid.toFixed(1)} ${(idealAnchorX - r1).toFixed(1)} ${yMid.toFixed(1)} ` +
+          `L ${(elbowX + r2).toFixed(1)} ${yMid.toFixed(1)} ` +
+          `Q ${elbowX.toFixed(1)} ${yMid.toFixed(1)} ${elbowX.toFixed(1)} ${(yMid + r2).toFixed(1)} ` +
+          `L ${elbowX.toFixed(1)} ${(eyEnd - r3).toFixed(1)} ` +
+          `Q ${elbowX.toFixed(1)} ${eyEnd.toFixed(1)} ${(elbowX + r3).toFixed(1)} ${eyEnd.toFixed(1)} ` +
+          `L ${targetX.toFixed(1)} ${eyEnd.toFixed(1)}`;
+      } else {
+        const r = Math.max(1, Math.min(5, (eyEnd - eyStart) * 0.5, (targetX - elbowX) * 0.5));
+        path =
+          `M ${elbowX.toFixed(1)} ${eyStart.toFixed(1)} ` +
+          `L ${elbowX.toFixed(1)} ${(eyEnd - r).toFixed(1)} ` +
+          `Q ${elbowX.toFixed(1)} ${eyEnd.toFixed(1)} ${(elbowX + r).toFixed(1)} ${eyEnd.toFixed(1)} ` +
+          `L ${targetX.toFixed(1)} ${eyEnd.toFixed(1)}`;
+      }
+
+      setGeom((prev) =>
+        prev.path === path &&
+        prev.fbBtnMarginLeft === fbBtnMarginLeft &&
+        prev.fbContentOffset === fbContentOffset &&
+        prev.visibleFbCount === visibleCount &&
+        prev.useCompactLabels === nextCompactLabels &&
+        prev.w === svgW &&
+        prev.h === svgH
+          ? prev
+          : {
+              w: svgW,
+              h: svgH,
+              path,
+              fbBtnMarginLeft,
+              fbContentOffset,
+              visibleFbCount: visibleCount,
+              useCompactLabels: nextCompactLabels,
+            }
+      );
+    };
+
+    recompute();
+    let cancelled = false;
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => recompute()) : null;
+    if (ro) {
+      ro.observe(box);
+      if (rowARef.current) ro.observe(rowARef.current);
+      if (splitPillRef.current) ro.observe(splitPillRef.current);
+    }
+    if (typeof document !== 'undefined' && 'fonts' in document) {
+      document.fonts.ready.then(() => {
+        if (!cancelled) recompute();
+      });
+    }
+    return () => {
+      cancelled = true;
+      ro?.disconnect();
+    };
+  }, [displayFbLegItems, hasAnyOverrun, splitHasOverrun, splitIdx, legs.length, legLabelKey, okPctTxt, fbPctTxt, waitText, isInteractive]);
+
+  const visibleFbItems = displayFbLegItems.slice(0, Math.max(1, geom.visibleFbCount));
+  const hiddenFbCount = Math.max(0, displayFbLegItems.length - visibleFbItems.length);
+
+  const fbInner = (
+    <>
+      <span
+        ref={fbContentRef}
+        className="mc-fb-content"
+        style={{ marginLeft: `${geom.fbContentOffset.toFixed(1)}px` }}
+      >
+        {waitText && <span className="mc-wait">{waitText}</span>}
+        {visibleFbItems.map((item, idx) => {
+          const prod = classifyTransitProduct(item.label, item.trainCat);
+          const clr = productColors(prod);
+          return (
+            <span key={`${item.label}-${idx}`} className="mc-fb-leg-seg">
+              {idx > 0 && <span className="mc-fb-dash" aria-hidden="true" />}
+              <span
+                className={`mc-pill${compactChain ? ' is-compact' : ''}`}
+                style={{ background: clr.bg, color: clr.fg }}
+              >
+                {item.label}
+              </span>
+            </span>
+          );
+        })}
+        {hiddenFbCount > 0 && (
+          <span className="mc-more-badge">+{hiddenFbCount}</span>
+        )}
+      </span>
+      <span
+        ref={fbRightRef}
+        className={`mc-fb-right${isHotRisk ? ' is-hot' : ''}`}
+      >
+        <span className="mc-pct">{fbPctTxt}</span>
+        {isInteractive &&
+          (fbExpanded ? (
+            <IconExpandLess size={14} className="mc-chev is-open" />
+          ) : (
+            <IconExpandMore size={14} className="mc-chev" />
+          ))}
+      </span>
+    </>
+  );
+
+  return (
+    <div className="overview-tl-wrap">
+      <div
+        ref={boxRef}
+        className={`mc-box${hasAnyOverrun ? ' has-overrun' : ''}`}
+        data-testid="mini-cascade"
+      >
+        {/* Offscreen natural-width ruler for fallback pill compaction */}
+        <div ref={fbMeasureRef} className="mc-measure" aria-hidden="true">
+          {waitText && (
+            <span data-mc-m="wait" className="mc-wait">
+              {waitText}
+            </span>
+          )}
+          {displayFbLegItems.map((item, idx) => (
+            <span
+              key={`m-${idx}`}
+              data-mc-m="pill"
+              className={`mc-pill${compactChain ? ' is-compact' : ''}`}
+            >
+              {item.label}
+            </span>
+          ))}
+        </div>
+
+        {geom.path && geom.w > 0 && geom.h > 0 && (
+          <svg
+            className="mc-elbow-svg"
+            viewBox={`0 0 ${geom.w.toFixed(1)} ${geom.h.toFixed(1)}`}
+            aria-hidden="true"
+          >
+            <path
+              d={geom.path}
+              fill="none"
+              stroke={isHotRisk ? 'var(--bad)' : 'var(--md-sys-color-outline)'}
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeDasharray="3 2"
+              opacity={isHotRisk ? 0.85 : 1}
+            />
+          </svg>
+        )}
+
+        <div ref={rowARef} className="mc-row-a" aria-label={legA11y}>
+          <div className="mc-chain">
+            {legs.map((lg, i) => {
+              const rawLabel = formatTrainLabel(lg.route_short, lg.train_cat);
+              const label = useCompactLabels ? rawLabel.replace(/\s+/g, '') : rawLabel;
+              const clr = productColors(classifyTransitProduct(rawLabel, lg.train_cat));
+              const ov = legOverruns[i] ?? 0;
+              const tn = tns[i];
+              const risk = i < tns.length && tn ? transferRiskAssessment(it, tn, i) : null;
+              const buf = tn ? tn.effective_buffer_min ?? tn.scheduled_buffer_min : 10;
+              const dashWeight = Math.min(32, Math.max(6, buf));
+              const isSplit = i === splitIdx;
+              const isDashed = Boolean(lg.live_canceled || lg.is_delayed_earlier_catch);
+              const dashBorderClr = lg.live_canceled ? 'var(--bad)' : 'var(--mid)';
+              const ovW = Math.min(24, Math.max(6, Math.round(ov * 0.9)));
+              return (
+                <Fragment key={`leg-${lg.trip_id}-${i}`}>
+                  <span
+                    ref={isSplit ? splitPillRef : undefined}
+                    className="mc-pill-wrap"
+                  >
+                    <span
+                      className={`mc-pill${compactChain ? ' is-compact' : ''}${isDashed ? ' is-dashed' : ''}`}
+                      style={{
+                        background: clr.bg,
+                        color: clr.fg,
+                        opacity: lg.live_canceled ? 0.85 : 1,
+                        borderColor: isDashed ? dashBorderClr : undefined,
+                      }}
+                    >
+                      {label}
+                    </span>
+                    {ov >= 4 && (
+                      <span
+                        className={`mc-overrun${ov >= 12 ? ' is-bad' : ''}`}
+                        style={{ width: `${ovW}px` }}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </span>
+                  {i < legs.length - 1 && (
+                    <span
+                      className={`mc-dash${
+                        risk?.level === 'bad'
+                          ? ' is-bad'
+                          : risk?.level === 'mid'
+                          ? ' is-mid'
+                          : ''
+                      }`}
+                      style={{ flexGrow: dashWeight }}
+                      aria-hidden="true"
+                    />
+                  )}
+                </Fragment>
+              );
+            })}
+          </div>
+          <span className={`mc-pct mc-pct-a${isInteractive ? ' has-chev-pad' : ''}`}>
+            {okPctTxt}
+          </span>
+        </div>
+
+        {isInteractive ? (
+          <button
+            ref={(el) => {
+              fbRowRef.current = el;
+            }}
+            type="button"
+            className={`mc-fb-btn${fbExpanded ? ' is-open' : ''}`}
+            style={{ marginLeft: `${geom.fbBtnMarginLeft.toFixed(1)}px` }}
+            data-testid="itinerary-fb-toggle"
+            aria-expanded={fbExpanded}
+            aria-controls={fbExpanded ? fbDrawerId : undefined}
+            aria-label={fbA11y}
+            onClick={onToggleFb}
+          >
+            {fbInner}
+          </button>
+        ) : (
+          <div
+            ref={(el) => {
+              fbRowRef.current = el;
+            }}
+            className="mc-fb-static"
+            style={{ marginLeft: `${geom.fbBtnMarginLeft.toFixed(1)}px` }}
+            aria-label={fbA11y}
+          >
+            {fbInner}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function OverviewTimeline({
   it,
   xFn,
@@ -167,19 +683,34 @@ export function OverviewTimeline({
   vbW,
   endCap,
   compact: compactProp,
+  fbExpanded = false,
+  onToggleFb,
+  fbDrawerId,
+  fbTrainCat,
+  fbTrainCats,
 }: OverviewTimelineProps) {
+  const isCanceled = isItineraryCanceled(it);
+  const topFb = isCanceled ? null : topFallbackOf(it);
+  const splitIdx = topFb ? resolveTopFallbackIndex(it, topFb) : -1;
+  if (topFb && splitIdx >= 0 && (it.legs || []).length > 0) {
+    return (
+      <MiniCascadeTimeline
+        it={it}
+        topFallback={topFb}
+        splitIdx={splitIdx}
+        showDelayShadows={showDelayShadows}
+        fbExpanded={fbExpanded}
+        onToggleFb={onToggleFb}
+        fbDrawerId={fbDrawerId}
+        fbTrainCat={fbTrainCat}
+        fbTrainCats={fbTrainCats}
+      />
+    );
+  }
+
   const compact = compactProp ?? vbW <= 400;
-  const effDep = itinEffDep(it);
-  const effArr = itinEffArr(it);
-  const fb = it.is_canceled ? null : topFallbackOf(it);
-  const fbStayOnBoard = fb ? isStayOnBoardFallback({ trip_id: fb.incTripId ?? '' }, fb) : false;
-  const whEnd = fb ? Math.round(fb.expected_final_arr_min) : 0;
-  const compactMapper = compact ? buildCompactTimeMapper(it, showDelayShadows, 2, endCap, whEnd) : null;
+  const compactMapper = compact ? buildCompactTimeMapper(it, showDelayShadows, 2, endCap, 0) : null;
   const activeXFn = compactMapper ? compactMapper.xFn : xFn;
-  const slip = fb ? whEnd - effArr : 0;
-  const jp = fb ? fb.joint_prob ?? fb.trigger_prob ?? 0 : 0;
-  const isHotRisk = (jp >= 0.25 && slip >= 50) || hasUnabsorbedChronicTrain(it);
-  const whClr = isHotRisk ? 'var(--bad)' : 'var(--muted)';
 
   // Bold 26px DB product-colored SVG pills; keep all delay badges either inline OR above consistently per row
   const legGeom = (it.legs || []).map((lg, i) => {
@@ -224,25 +755,6 @@ export function OverviewTimeline({
     g.liveInline = Boolean(g.live && !anyBadgeNeedsAbove);
     g.liveAbove = Boolean(g.live && anyBadgeNeedsAbove);
   }
-
-  const fbLegIdx = fb
-    ? it.legs.findIndex((lg, i) => i < (it.transfer_nodes?.length || 0) && legEffArr(lg) === fb.splitArr)
-    : -1;
-  const sx = fb
-    ? compact && fbLegIdx >= 0
-      ? Math.min(endCap, Math.max(activeXFn(fb.splitArr), legGeom[fbLegIdx].x1 + legGeom[fbLegIdx].drawW))
-      : activeXFn(fb.splitArr)
-    : 0;
-  const rawEx = fb ? activeXFn(whEnd) : 0;
-  const maxDesktopWhiskerX = !compact ? Math.min(endCap, Math.max(activeXFn(effArr) + 56, sx + 90)) : endCap;
-  const isWhiskerWarped = Boolean(
-    fb && ((compactMapper && compactMapper.isTailWarped) || (!compact && rawEx > maxDesktopWhiskerX + 4))
-  );
-  const ex = fb
-    ? compact
-      ? Math.min(endCap, Math.max(sx + 6, rawEx))
-      : Math.min(maxDesktopWhiskerX, Math.max(sx + 10, rawEx))
-    : 0;
 
   // Pairwise horizontal de-overlap for ALL above-bar elements (liveAbove badges + tiny unbadged route labels)
   const aboveItems: { idx: number; left: number; w: number; setLeft: (v: number) => void }[] = [];
@@ -350,15 +862,7 @@ export function OverviewTimeline({
   const hasSecondOverrunLane = overrunMeta.some((o) => o.overrun >= 2 && o.lane === 1);
   const barY = anyAboveBadge ? 18 : compact ? 3 : 4;
   const barH = 26;
-  const whiskerY = barY + barH + (compact ? (hasSecondOverrunLane ? 19.5 : 15) : 16);
-  const svgH = fb
-    ? whiskerY + (compact ? 6 : 10)
-    : barY + barH + (compact ? (hasSecondOverrunLane ? 13.5 : hasAnyOverrun ? 9 : 4) : 8);
-  const desktopLabel = !compact && fb
-    ? formatOverviewFallbackLabel(it, effArr, effDep, fb, jp, false, fbStayOnBoard)
-    : '';
-  const desktopEstW = desktopLabel.length * 6.0;
-  const fitsDesktopRight = Boolean(!compact && desktopLabel && ex + 6 + desktopEstW < vbW - 4);
+  const svgH = barY + barH + (compact ? (hasSecondOverrunLane ? 13.5 : hasAnyOverrun ? 9 : 4) : 8);
 
   return (
     <div className="overview-tl-wrap">
@@ -576,53 +1080,7 @@ export function OverviewTimeline({
             </g>
           );
         })}
-
-        {fb ? (
-          <g className="overview-fb-branch">
-            <path
-              d={`M ${sx.toFixed(1)} ${barY + barH} L ${sx.toFixed(1)} ${whiskerY} L ${ex.toFixed(1)} ${whiskerY}`}
-              fill="none"
-              stroke={whClr}
-              strokeWidth="1.5"
-              strokeDasharray="3 2"
-            />
-            {isWhiskerWarped && ex - sx >= 28 && (
-              <g aria-hidden="true">
-                <rect
-                  x={((sx + ex) / 2 - 7).toFixed(1)}
-                  y={whiskerY - 5}
-                  width="14"
-                  height="10"
-                  rx="2"
-                  fill="var(--surface)"
-                />
-                <text
-                  x={((sx + ex) / 2).toFixed(1)}
-                  y={whiskerY + 3.5}
-                  textAnchor="middle"
-                  fontSize="9.5"
-                  fontWeight="700"
-                  fill={whClr}
-                >
-                  //
-                </text>
-              </g>
-            )}
-            <circle cx={ex.toFixed(1)} cy={whiskerY} r="3" fill={whClr} />
-            {fitsDesktopRight && (
-              <text x={(ex + 6).toFixed(1)} y={whiskerY + 4} fontSize="11.5" fill={whClr}>
-                {desktopLabel}
-              </text>
-            )}
-          </g>
-        ) : null}
       </svg>
-
-      {fb && (compact || !fitsDesktopRight) && (
-        <div className="overview-fb-note" style={{ color: whClr }}>
-          {formatOverviewFallbackLabel(it, effArr, effDep, fb, jp, true, fbStayOnBoard)}
-        </div>
-      )}
     </div>
   );
 }

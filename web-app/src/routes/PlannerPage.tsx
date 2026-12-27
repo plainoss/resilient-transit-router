@@ -40,6 +40,7 @@ import {
   itinEffDep,
   itinEffDur,
   isRawStationId,
+  hasMiniCascadeFor,
   matchesStationFilter,
   pct,
   pruneSlowerConnections,
@@ -352,6 +353,10 @@ export function PlannerPage() {
   const plotW = compact ? (phoneCompact ? 336 : 512) : 510;
   const endCap = compact ? (phoneCompact ? 340 : 516) : 514;
 
+  const anyMiniCascade = useMemo(
+    () => ordered.some((r) => hasMiniCascadeFor(r)),
+    [ordered]
+  );
   const relSpans = ordered
     .map((r) => {
       const planDur = itinEffDur(r);
@@ -921,7 +926,7 @@ export function PlannerPage() {
           </div>
         )}
 
-        {!compact && ordered.length > 0 && (
+        {!compact && ordered.length > 0 && !anyMiniCascade && (
           <div id="timeline-axis" className="unified-axis">
             <span className="axis-pad">
               {isFutureNoLiveRt

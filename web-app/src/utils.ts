@@ -14,7 +14,7 @@ import type {
   StylePreset,
   TransferNode,
 } from './types';
-import { fbLaterMin, fmtLater } from './forecast.ts';
+import { fbLaterMin, fmtLater, fmtOpensIn } from './forecast.ts';
 import { fmtDelta, fmtDur, fmtShortTime, fmtTime } from './utils/time.ts';
 import { shortHubName } from './utils/stations.ts';
 export {
@@ -767,7 +767,16 @@ export function itinTopDbDivergence(
   return best ? { route: best.route, dbArrD: best.dbArrD, estArrD: best.estArrD } : null;
 }
 
-export type TopFallback = FallbackOption & { splitArr: number; incTripId?: string };
+export type TopFallback = FallbackOption & {
+  splitArr: number;
+  incTripId?: string;
+  transferIdx?: number;
+};
+
+export interface PartitionedAlternatives {
+  matchedFallbackAlt: ResilientItinerary | null;
+  extraAlternatives: ResilientItinerary[];
+}
 
 export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
   let best: TopFallback | null = null;
@@ -779,11 +788,124 @@ export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
       const mass = fb.joint_prob ?? fb.trigger_prob ?? 0;
       if (mass > bestMass) {
         bestMass = mass;
-        best = { ...fb, splitArr: legEffArr(leg), incTripId: leg.trip_id };
+        best = { ...fb, splitArr: legEffArr(leg), incTripId: leg.trip_id, transferIdx: idx };
       }
     }
   });
   return best;
+}
+
+export function resolveTopFallbackIndex(it: ResilientItinerary, topFallback: TopFallback): number {
+  const legs = it.legs || [];
+  const tns = it.transfer_nodes || [];
+  const incId = topFallback.incTripId;
+  if (
+    topFallback.transferIdx != null &&
+    topFallback.transferIdx >= 0 &&
+    topFallback.transferIdx < legs.length &&
+    topFallback.transferIdx < tns.length
+  ) {
+    const idxLegId = legs[topFallback.transferIdx].trip_id;
+    if (!incId || idxLegId === incId) {
+      return topFallback.transferIdx;
+    }
+  }
+  if (incId) {
+    const idx = legs.findIndex((lg) => lg.trip_id === incId);
+    if (idx >= 0 && idx < tns.length) return idx;
+  }
+  const byArr = legs.findIndex((lg) => legEffArr(lg) === topFallback.splitArr);
+  return byArr >= 0 && byArr < tns.length ? byArr : -1;
+}
+
+export function hasMiniCascadeFor(it: ResilientItinerary): boolean {
+  if (isItineraryCanceled(it) || !(it.legs || []).length) return false;
+  const fb = topFallbackOf(it);
+  return fb != null && resolveTopFallbackIndex(it, fb) >= 0;
+}
+
+export function partitionAlternativesForFallback(
+  primary: ResilientItinerary,
+  alternatives: readonly ResilientItinerary[],
+  topFallback: TopFallback | null
+): PartitionedAlternatives {
+  if (!topFallback || alternatives.length === 0 || isItineraryCanceled(primary)) {
+    return { matchedFallbackAlt: null, extraAlternatives: [...alternatives] };
+  }
+  const splitIdx = resolveTopFallbackIndex(primary, topFallback);
+  if (splitIdx < 0) {
+    return { matchedFallbackAlt: null, extraAlternatives: [...alternatives] };
+  }
+  const primaryLegs = primary.legs || [];
+  const incLeg = primaryLegs[splitIdx];
+  const stayOnBoard = isStayOnBoardFallback(incLeg, topFallback);
+  const fbSchedArr = topFallback.scheduled_final_arr_min ?? Math.round(topFallback.expected_final_arr_min);
+  const fbLegs = topFallback.fallback_legs || [];
+
+  const matchesFallback = (alt: ResilientItinerary): boolean => {
+    if (isItineraryCanceled(alt)) return false;
+    const altLegs = alt.legs || [];
+    const prefixEnd = stayOnBoard ? splitIdx : splitIdx + 1;
+    if (altLegs.length <= prefixEnd) return false;
+    for (let j = 0; j < prefixEnd; j++) {
+      const pTid = primaryLegs[j]?.trip_id;
+      if (!pTid || altLegs[j]?.trip_id !== pTid) return false;
+    }
+    const altTail = altLegs.slice(prefixEnd);
+    if (fbLegs.length > 0) {
+      if (altTail.length !== fbLegs.length) return false;
+      for (let i = 0; i < altTail.length; i++) {
+        const fTid = fbLegs[i]?.trip_id;
+        if (!fTid || altTail[i]?.trip_id !== fTid) return false;
+      }
+      return true;
+    }
+    return (
+      Boolean(topFallback.next_trip_id) &&
+      altTail[0]?.trip_id === topFallback.next_trip_id &&
+      (altTail.length === 1 || Math.abs(alt.scheduled_arr_min - fbSchedArr) <= 2)
+    );
+  };
+
+  let matched: ResilientItinerary | null = null;
+  let matchedTripIds: string[] | null = null;
+  const extras: ResilientItinerary[] = [];
+  for (const alt of alternatives) {
+    if (matchesFallback(alt)) {
+      const altTripIds = (alt.legs || []).map((lg) => lg.trip_id);
+      if (matched == null) {
+        matched = alt;
+        matchedTripIds = altTripIds;
+      } else if (
+        !matchedTripIds ||
+        altTripIds.length !== matchedTripIds.length ||
+        altTripIds.some((tid, i) => tid !== matchedTripIds![i])
+      ) {
+        // Do not silently drop a distinct itinerary matched only via empty-fallback_legs heuristic.
+        extras.push(alt);
+      }
+    } else {
+      extras.push(alt);
+    }
+  }
+  return { matchedFallbackAlt: matched, extraAlternatives: extras };
+}
+
+export function formatFallbackWaitDelta(minutes: number): string {
+  if (!Number.isFinite(minutes) || minutes <= 0) return '';
+  const m = Math.round(minutes);
+  if (m <= 0) return '';
+  return m >= 120 ? `+${fmtOpensIn(m)}` : `+${m}m`;
+}
+
+export function cumulativeFallbackProb(
+  okProb: number | null | undefined,
+  fallbackProb: number | null | undefined
+): number | null {
+  if (okProb == null || !Number.isFinite(okProb) || fallbackProb == null || !Number.isFinite(fallbackProb)) {
+    return null;
+  }
+  return Math.min(1, Math.max(0, Math.max(0, okProb) + Math.max(0, fallbackProb)));
 }
 
 export function ledgerColumnLabels(
@@ -1839,7 +1961,7 @@ export function condenseSameDepartureRows(
 export function formatCondensedAlternativesSummary(
   primary: ResilientItinerary,
   alternatives: readonly ResilientItinerary[],
-  opts: { bestTradeoffId?: string | null; bestInWinId?: string | null } = {}
+  opts: { bestTradeoffId?: string | null; bestInWinId?: string | null; otherPrefix?: boolean } = {}
 ): string {
   const n = alternatives.length;
   if (n === 0) return '';
@@ -1848,7 +1970,15 @@ export function formatCondensedAlternativesSummary(
   const allSlower = alternatives.every((a) => effArr(a) > primaryEffArr);
   const allFaster = alternatives.every((a) => effArr(a) < primaryEffArr);
   const qualifier = allSlower ? 'slower ' : allFaster ? 'faster ' : '';
-  const noun = n === 1 ? 'alternative' : 'alternatives';
+  const otherPrefix = Boolean(opts.otherPrefix);
+  const lead = otherPrefix ? 'other ' : '';
+  const noun = otherPrefix
+    ? n === 1
+      ? 'alt'
+      : 'alts'
+    : n === 1
+    ? 'alternative'
+    : 'alternatives';
   const hasBest = alternatives.some(
     (a) => a.id === opts.bestTradeoffId || a.id === opts.bestInWinId
   );
@@ -1862,7 +1992,7 @@ export function formatCondensedAlternativesSummary(
 
   if (n === 1) {
     const alt = alternatives[0];
-    return `1 ${qualifier}${noun} · ${fmtTime(effArr(alt))} (${okLabel(alt)}${bestSuffix})`;
+    return `1 ${lead}${qualifier}${noun} · ${fmtTime(effArr(alt))} (${okLabel(alt)}${bestSuffix})`;
   }
 
   let minArr = effArr(alternatives[0]);
@@ -1883,7 +2013,7 @@ export function formatCondensedAlternativesSummary(
   const arrRange = minArr === maxArr ? fmtTime(minArr) : `${fmtTime(minArr)}–${fmtTime(maxArr)}`;
   const relPart = anyDirect ? 'Direct' : bestOk != null ? `up to ${pct(bestOk)}` : '';
   const paren = relPart ? ` (${relPart}${bestSuffix})` : bestSuffix ? ` (${bestSuffix.slice(3)})` : '';
-  return `${n} ${qualifier}${noun} · ${arrRange}${paren}`;
+  return `${n} ${lead}${qualifier}${noun} · ${arrRange}${paren}`;
 }
 
 export interface CurvePoint {
