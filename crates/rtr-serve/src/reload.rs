@@ -284,10 +284,12 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
         .saturating_add(report.bad_stop_time_rows)
         .saturating_add(report.bad_transfer_rows)
         .saturating_add(report.bad_level_rows);
-    let effective_dates = if tt.service_dates().is_empty() {
-        requested_dates.as_slice()
-    } else {
+    let effective_dates = if !tt.primary_service_dates().is_empty() {
+        tt.primary_service_dates()
+    } else if !tt.service_dates().is_empty() {
         tt.service_dates()
+    } else {
+        requested_dates.as_slice()
     };
     let (loaded_dates, min_date, max_date, days_remaining) =
         summarize_service_dates(effective_dates, today);

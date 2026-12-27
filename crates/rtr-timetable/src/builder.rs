@@ -148,6 +148,7 @@ pub struct TimetableBuilder {
     pathway_priors: Vec<RawPathwayPrior>,
     couplings: Vec<RawCoupling>,
     cluster_override_anchors: HashMap<StopId, u32>,
+    primary_service_dates: Option<Vec<NaiveDate>>,
     report: BuildReport,
 }
 
@@ -168,8 +169,17 @@ impl TimetableBuilder {
             pathway_priors: Vec::new(),
             couplings: Vec::new(),
             cluster_override_anchors: HashMap::new(),
+            primary_service_dates: None,
             report: BuildReport::default(),
         }
+    }
+
+    /// Sets the fully queryable primary service dates (excluding any
+    /// previous-day overnight carryover date). Sorted and deduplicated.
+    pub fn set_primary_service_dates(&mut self, mut dates: Vec<NaiveDate>) {
+        dates.sort_unstable();
+        dates.dedup();
+        self.primary_service_dates = Some(dates);
     }
 
     pub fn add_feed(
@@ -719,7 +729,16 @@ impl TimetableBuilder {
             })
             .collect();
 
-        let service_dates: Vec<NaiveDate> = service_dates_set.into_iter().collect();
+        let service_dates: Vec<NaiveDate> = service_dates_set.iter().copied().collect();
+        let primary_service_dates = self
+            .primary_service_dates
+            .map(|dates| {
+                dates
+                    .into_iter()
+                    .filter(|d| service_dates_set.contains(d))
+                    .collect()
+            })
+            .unwrap_or_else(|| service_dates.clone());
 
         Ok(Timetable {
             cluster_epoch: self.cluster_epoch,
@@ -743,6 +762,7 @@ impl TimetableBuilder {
             couplings,
             policy: self.policy,
             service_dates,
+            primary_service_dates,
             stop_by_id,
             cluster_by_id,
             line_by_id,
@@ -2647,5 +2667,105 @@ mod tests {
             tt.cluster_of(s_far_a).unwrap(),
             tt.cluster_of(s_far_b).unwrap()
         );
+    }
+
+    #[test]
+    fn primary_service_dates_intersects_materialized_dates_and_excludes_carryover() {
+        let mut b = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("f").unwrap(),
+                OpenLicense::Cc0,
+                None,
+                "abc".into(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s0 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S0").unwrap(),
+                name: "A".into(),
+                lat: 49.0,
+                lon: 8.0,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("S1").unwrap(),
+                name: "B".into(),
+                lat: 49.01,
+                lon: 8.01,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("L1").unwrap(),
+                agency: None,
+                agency_name: Some("DB".into()),
+                operator_uid: None,
+                short_name: "RE1".into(),
+                long_name: String::new(),
+                route_type: 100,
+                service_class: "REG".into(),
+                is_long_distance: false,
+            })
+            .unwrap();
+        let yesterday = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let missing = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        for (idx, d) in [(1, yesterday), (2, today)] {
+            b.add_trip(RawTrip {
+                feed,
+                line_key: line,
+                id: TripId::new(format!("T{idx}")).unwrap(),
+                service_date: d,
+                short_name: String::new(),
+                headsign: String::new(),
+                direction_id: None,
+                block_id: None,
+                stop_times: vec![
+                    (
+                        s0,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(1000 * idx),
+                            dep: SchedEpoch::from_utc(1000 * idx),
+                            seq: 0,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                    (
+                        s1,
+                        StopTime {
+                            arr: SchedEpoch::from_utc(1000 * idx + 600),
+                            dep: SchedEpoch::from_utc(1000 * idx + 600),
+                            seq: 1,
+                            pickup: true,
+                            drop_off: true,
+                        },
+                    ),
+                ],
+            });
+        }
+        // Unsorted + duplicate + unmaterialized future date must normalize & intersect.
+        b.set_primary_service_dates(vec![missing, today, today]);
+        let tt = b.build().unwrap();
+        assert_eq!(tt.service_dates(), &[yesterday, today]);
+        assert_eq!(tt.primary_service_dates(), &[today]);
     }
 }

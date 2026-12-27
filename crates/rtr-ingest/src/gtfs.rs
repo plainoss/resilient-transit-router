@@ -883,6 +883,7 @@ pub fn ingest_gtfs_feeds(
         builder.add_coupling(c.clone());
     }
 
+    builder.set_primary_service_dates(opts.service_dates.clone());
     let tt = builder.build()?;
     report.build = tt.build_report().clone();
     Ok((tt, report))
@@ -3131,5 +3132,6 @@ mod tests {
             "expected full primary schedule on today: {today_trips:?}"
         );
         assert_eq!(tt.service_dates(), &[yesterday, today]);
+        assert_eq!(tt.primary_service_dates(), &[today]);
     }
 }

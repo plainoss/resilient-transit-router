@@ -335,7 +335,7 @@ impl HubTransferRules {
         let mut min_walk_sec: Option<u32> = None;
 
         let default_date = tt
-            .service_dates()
+            .primary_service_dates()
             .first()
             .and_then(ServiceDate::from_display);
 

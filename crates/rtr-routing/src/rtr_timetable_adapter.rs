@@ -1082,7 +1082,7 @@ impl<'a> TimetableView for TimetableRtView<'a> {
     ) -> bool {
         let date = self
             .timetable
-            .service_dates()
+            .primary_service_dates()
             .first()
             .and_then(ServiceDate::from_display);
         if let Some(pl) = self.platform_layouts {

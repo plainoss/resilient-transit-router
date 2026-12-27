@@ -429,7 +429,7 @@ fn decode_gtfs_rt_inner(
                     .and_then(|s| StopId::new(s).ok()),
                 start_date
                     .or(inferred_date)
-                    .or_else(|| tt.service_dates().first().copied()),
+                    .or_else(|| tt.primary_service_dates().first().copied()),
             ) else {
                 unmatched_entities = unmatched_entities.saturating_add(1);
                 continue;
@@ -2362,6 +2362,7 @@ mod tests {
             .with_overnight_carryover_date(Some(yesterday));
         let (tt, _) = crate::gtfs::ingest_gtfs_pair_from_dir(&dir, &opts).unwrap();
         assert_eq!(tt.service_dates(), &[yesterday, today]);
+        assert_eq!(tt.primary_service_dates(), &[today]);
 
         // 2026-12-22T01:30:00Z is 2026-12-22T02:30:00+01:00 in Europe/Berlin.
         let ts = chrono::DateTime::parse_from_rfc3339("2026-12-22T01:30:00Z")

@@ -1795,13 +1795,12 @@ async fn admin_reload_uses_rolling_window_and_loads_transfer_times() {
     let j = r.json();
     assert_eq!(
         j["service_dates"].as_array().unwrap().len(),
-        4,
-        "expected [yesterday(overnight carryover), today, today+1, today+2]: {j}"
+        3,
+        "expected primary dates [today, today+1, today+2] excluding overnight carryover: {j}"
     );
-    assert_eq!(j["service_dates"][0], "2026-12-21");
-    assert_eq!(j["service_dates"][1], "2026-12-22");
-    assert_eq!(j["service_dates"][2], "2026-12-23");
-    assert_eq!(j["service_dates"][3], "2026-12-24");
+    assert_eq!(j["service_dates"][0], "2026-12-22");
+    assert_eq!(j["service_dates"][1], "2026-12-23");
+    assert_eq!(j["service_dates"][2], "2026-12-24");
     assert!(j["transfer_times_hubs"].as_u64().unwrap() >= 10);
 
     let st = h.admin_get("/admin/status").await.json();
@@ -1810,7 +1809,7 @@ async fn admin_reload_uses_rolling_window_and_loads_transfer_times() {
     assert_eq!(st["transfer_times_configured"], true);
     assert_eq!(st["observability"]["static_gtfs_age_sec"], 0);
     assert_eq!(st["observability"]["static_gtfs_days_remaining"], 2);
-    assert_eq!(st["observability"]["static_gtfs_min_date"], "2026-12-21");
+    assert_eq!(st["observability"]["static_gtfs_min_date"], "2026-12-22");
     assert_eq!(st["observability"]["static_gtfs_max_date"], "2026-12-24");
     h.stop().await;
 }

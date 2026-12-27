@@ -78,6 +78,7 @@ pub struct Timetable {
     pub(crate) couplings: Vec<Coupling>,
     pub(crate) policy: TransferPolicy,
     pub(crate) service_dates: Vec<NaiveDate>,
+    pub(crate) primary_service_dates: Vec<NaiveDate>,
     pub(crate) stop_by_id: HashMap<StopId, StopIdx>,
     pub(crate) cluster_by_id: HashMap<ClusterId, ClusterIdx>,
     pub(crate) line_by_id: HashMap<RouteId, LineIdx>,
@@ -122,9 +123,18 @@ impl Timetable {
         &self.policy
     }
 
-    /// Service dates materialized in this timetable (sorted, unique).
+    /// All service dates materialized in this timetable (sorted, unique),
+    /// including any previous-day overnight carryover date.
     pub fn service_dates(&self) -> &[NaiveDate] {
         &self.service_dates
+    }
+
+    /// Fully queryable primary service dates (sorted, unique), excluding any
+    /// previous-day overnight carryover date whose daytime trips are not loaded.
+    ///
+    /// Defaults to [`Self::service_dates`] when not explicitly configured.
+    pub fn primary_service_dates(&self) -> &[NaiveDate] {
+        &self.primary_service_dates
     }
 
     pub fn build_report(&self) -> &BuildReport {
