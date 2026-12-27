@@ -4988,12 +4988,15 @@ fn build_itinerary_views_with_hub_fallbacks(
                     effective_buffer_min.unwrap_or(scheduled_buffer_min),
                 );
                 // Slack the model grants before a missed transfer: uses the credited (not the
-                // announced) departure delay so it agrees with `catch_prob`.
-                let max_catch_delay_min = (credited_buffer_min
+                // announced) departure delay so it agrees with `catch_prob`. Keep the raw
+                // signed slack for `build_transfer_fallbacks` so already-missed transfers
+                // (`credited_buffer < min_transfer_min`) report `min_trigger_delay_min = 0`
+                // and include the `[0, 1]` PMF bin instead of jumping to `If +1..`.
+                let raw_max_catch_delay_min = credited_buffer_min
                     .or(effective_buffer_min)
                     .unwrap_or(scheduled_buffer_min)
-                    - min_transfer_min)
-                    .max(0);
+                    - min_transfer_min;
+                let max_catch_delay_min = raw_max_catch_delay_min.max(0);
                 let catch_prob = if it.metrics.has_forecast {
                     it.metrics
                         .transfer_catch_probs
@@ -5042,7 +5045,7 @@ fn build_itinerary_views_with_hub_fallbacks(
                     prev_pmf,
                     prev.has_forecast,
                     min_transfer_min,
-                    max_catch_delay_min,
+                    raw_max_catch_delay_min,
                     day_anchor,
                     catch_prob,
                     reach_prob,
@@ -9809,6 +9812,7 @@ mod tests {
         for list in tt_cidx.values_mut() {
             list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
         }
+        // Raw slack is (1130 - 1158) - 5 = -33: already missed even at +0m.
         let tt_fbs = build_transfer_fallbacks(
             &tt,
             None,
@@ -9821,7 +9825,7 @@ mod tests {
             &pmf,
             true,
             5,
-            0,
+            -33,
             anchor,
             Some(0.0),
             1.0,
@@ -9831,6 +9835,73 @@ mod tests {
             .filter_map(|f| f.source_it_id.as_deref())
             .collect();
         assert_eq!(tt_ids, vec!["re3_reach"]);
+        let tt_fb0 = tt_fbs.first().unwrap();
+        assert_eq!(tt_fb0.min_trigger_delay_min, 0);
+        assert_eq!(tt_fb0.trigger_label, "If ≥+0m late");
+
+        // Already-missed transfer with two fallbacks (`raw_max_catch_delay_min = -2`):
+        // the first trigger must start at 0 (`If +0..Xm late`) and retain the `[0, 1]` PMF bin.
+        let mut am_prev = dc_prev.clone();
+        am_prev.sched_arr = SchedEpoch::from_utc(anchor + 1127 * 60);
+        am_prev.rt_arr = Some(RtEpoch::from_utc(anchor + 1130 * 60));
+        let mut am_next = dc_next.clone();
+        am_next.sched_dep = SchedEpoch::from_utc(anchor + 1133 * 60); // eff_buf=3, min_tx=5 => raw=-2
+        am_next.rt_dep = None;
+        let mut am_plan = dc_plan.clone();
+        am_plan.legs = vec![am_prev.clone(), am_next.clone()];
+        let am_fb1 = mk_alt("am_fb1", 324, "RE10", 1140, 1180, 0.0, None); // reach=1140-5-1130=5
+        let am_fb2 = mk_alt("am_fb2", 325, "RE11", 1170, 1210, 0.0, None); // reach=1170-5-1130=35
+        let mut am_route = dc_route.clone();
+        am_route.itineraries = vec![am_plan.clone(), am_fb1, am_fb2];
+        let mut am_cidx = dc_cidx.clone();
+        am_cidx.clear();
+        for (ai, alt) in am_route.itineraries.iter().enumerate() {
+            for (li, lg) in alt.legs.iter().enumerate() {
+                if let Some(cl) = tt.cluster_of(rtr_timetable::StopIdx(lg.board_stop_idx)) {
+                    let eff = lg.rt_dep.map_or(lg.sched_dep.get(), RtEpoch::get);
+                    am_cidx
+                        .entry(cl)
+                        .or_default()
+                        .push((eff, lg.trip_idx, ai, li));
+                }
+            }
+        }
+        for list in am_cidx.values_mut() {
+            list.sort_unstable_by_key(|&(dep, _, alt_idx, li)| (dep, alt_idx, li));
+        }
+        let mut am_pmf = [0.0f32; rtr_routing::NUM_DELAY_BINS];
+        am_pmf[0] = 0.4; // [0, 1) bin — must NOT be dropped
+        am_pmf[8] = 0.6; // [15, 20) bin
+        let am_fbs = build_transfer_fallbacks(
+            &tt,
+            None,
+            &am_route,
+            &am_cidx,
+            None,
+            &am_plan,
+            &am_prev,
+            &am_next,
+            &am_pmf,
+            true,
+            5,
+            -2,
+            anchor,
+            Some(0.0),
+            1.0,
+        );
+        assert_eq!(am_fbs.len(), 2);
+        let am_fb0 = am_fbs.first().unwrap();
+        let am_fb1_res = am_fbs.get(1).unwrap();
+        assert_eq!(am_fb0.min_trigger_delay_min, 0);
+        assert_eq!(am_fb0.max_trigger_delay_min, 5);
+        assert_eq!(am_fb0.trigger_label, "If +0..5m late");
+        assert!(
+            (am_fb0.trigger_prob - 0.4).abs() < 1e-3,
+            "expected [0,1) PMF bin mass 0.4, got {}",
+            am_fb0.trigger_prob
+        );
+        assert_eq!(am_fb1_res.min_trigger_delay_min, 6);
+        assert!((am_fb1_res.trigger_prob - 0.6).abs() < 1e-3);
 
         // Origin-cancel backups: same pruning + high-cancel later option does not prune ICE 43.
         let mut oc_route = route.clone();
