@@ -219,7 +219,7 @@ fn to_prune_input(v: &ItineraryApiView) -> PruneCandidateInput {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256), ..ProptestConfig::default() })]
 
     /// Invariant #1 (`7852c99`): Transfer buffer, credited buffer, max catch delay,
     /// and non-negative pmf15 catch probability are mutually consistent across all

@@ -217,7 +217,7 @@ fn two_leg_candidate(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(128), ..ProptestConfig::default() })]
 
     /// Invariant #5/#6/#8: Walk pace (`Fast <= Normal <= Relaxed3 <= Relaxed5`) and
     /// custom hub walk overrides (`walk_a <= walk_b`) are strictly monotone in

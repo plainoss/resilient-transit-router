@@ -10,9 +10,9 @@
     "2026-10-25"
   ],
   "frozen_clock_iso": "2026-12-27T07:30:00+01:00",
-  "frozen_clock_epoch": 1766817000,
-  "midnight_pre_epoch": 1766789700,
-  "midnight_post_epoch": 1766790300,
+  "frozen_clock_epoch": 1798353000,
+  "midnight_pre_epoch": 1798325700,
+  "midnight_post_epoch": 1798326300,
   "scenarios": [
     "S01",
     "S02",

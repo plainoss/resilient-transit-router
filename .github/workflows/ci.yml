@@ -29,7 +29,9 @@ jobs:
       - name: Clippy (strict workspace lints)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace unit & fixture tests
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked
+          cargo test -p rtr-ingest --all-features --locked
       - name: Verify slim edge feature build
         run: cargo check -p rtr --no-default-features --features edge --locked
       - name: Ensure zstd-sys is excluded from edge dependency tree
@@ -72,3 +74,46 @@ jobs:
           uv lock --check
           python3 -m compileall -q . ../scripts
           uv run --frozen pytest -q
+
+  web-e2e:
+    name: Headless Playwright E2E (Zero Network)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: .
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web-app/package-lock.json
+      - name: Build deterministic adversarial fixture server
+        run: cargo build -p rtr-serve --example adversarial_fixture_server --locked
+      - name: Build web-app & cache Playwright Chromium
+        working-directory: web-app
+        run: |
+          npm ci
+          npm run build
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web-app/package-lock.json') }}
+      - name: Install Playwright Chromium
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        working-directory: web-app
+        run: npx playwright install --with-deps chromium
+      - name: Install Playwright OS deps (on browser cache hit)
+        if: steps.pw-cache.outputs.cache-hit == 'true'
+        working-directory: web-app
+        run: npx playwright install-deps chromium
+      - name: Run zero-network Playwright adversarial smoke suite
+        working-directory: web-app
+        run: npm run test:e2e

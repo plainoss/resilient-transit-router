@@ -235,6 +235,7 @@ export const ItineraryRow = memo(function ItineraryRow({
         disabled={loading}
         aria-disabled={loading}
         className={`u-rowbtn ${dom ? 'row-dominated' : ''} ${isCanceled ? 'row-canceled' : ''} ${isGlobalBest || isWinBest ? 'u-row-best' : ''}`}
+        data-testid="itinerary-row"
         data-dep-id={r.id}
         onClick={() => {
           if (!loading) onOpen(r.id);

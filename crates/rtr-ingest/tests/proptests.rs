@@ -163,7 +163,7 @@ fn format_berlin_iso(epoch_sec: i64) -> String {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256), ..ProptestConfig::default() })]
 
     /// Invariant #2 (`71439ba`): GTFS noon-minus-12h anchoring across DST spring-forward,
     /// fall-back, leap-day, and year boundaries is strictly monotone and exact; overnight
@@ -208,7 +208,7 @@ proptest! {
 
 #[cfg(feature = "openboards")]
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(128), ..ProptestConfig::default() })]
 
     /// Invariant #3/#6 (`cf42a19`): OpenBoards Departure and Arrival events in ANY
     /// arrival order preserve directional tracks (`live_dep_track_at` vs `live_arr_track_at`)

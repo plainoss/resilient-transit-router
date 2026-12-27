@@ -16,7 +16,7 @@ use rtr_ml::wal::{CalibRecord, CausalRecalibrator, HourlyWal, MAX_DELAY_OFFSET_M
 use tempfile::TempDir;
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64), ..ProptestConfig::default() })]
 
     /// Invariant #9:
     /// (1) Records whose `event_ts + SETTLE_LAG_SEC > query_ts` NEVER influence calibration at `query_ts`.
