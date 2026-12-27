@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -1051,5 +1052,179 @@ class RtrComposeUiTest {
         }
         composeRule.onNodeWithText("Transfer Recovery").assertIsDisplayed()
         composeRule.onNodeWithText("Server Plan B").assertIsDisplayed()
+    }
+
+    @Test
+    fun walkStepperCrossesBufferAndResetAndPortionWarningDoesNotCrushProductPill() {
+        val fs = FakeFileSystem()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val diag = RedactedDiagnosticLog()
+        val endpoint = MutableEndpointProvider(isDebug = true)
+        val loc = UiTestLocationProvider()
+        val platform = UiTestPlatformServices(isDebug = true)
+        val baseDepMin = BerlinClock.berlinCurrentMin(BerlinClock.nowMs()) + 15
+
+        val itin = ResilientItinerary(
+            id = "dep-walk-portion-1",
+            depMin = baseDepMin,
+            scheduledArrMin = baseDepMin + 80,
+            scheduledDurationMin = 80.0,
+            transfers = 1,
+            legs = listOf(
+                LegInfo(
+                    tripId = "t_ice_walk",
+                    routeShort = "ICE 598",
+                    trainCat = "ICE",
+                    fromId = "s_st",
+                    fromName = "Stuttgart Hbf",
+                    toId = "s_ma",
+                    toName = "Mannheim Hbf",
+                    depMin = baseDepMin,
+                    arrMin = baseDepMin + 35,
+                    depTrack = "10",
+                    arrTrack = "2",
+                    boardingSuggestion = BoardingPositionSuggestion(
+                        bucket = BoardingBucket.FRONT,
+                        estimatedSavingsM = 95,
+                        estimatedSavingsSec = 70,
+                        tier = BoardingTier.TIER_B,
+                        confidence = 0.85,
+                        rationale = "Mannheim Hbf transfer central underpass is centrally positioned along the platform",
+                        portionNote = "Coupled 2-unit train (~100 m each, no cross-unit walk); board the front of your unit",
+                    ),
+                ),
+                LegInfo(
+                    tripId = "t_re_split",
+                    routeShort = "RE 1",
+                    trainCat = "RE",
+                    fromId = "s_ma",
+                    fromName = "Mannheim Hbf",
+                    toId = "s_du",
+                    toName = "Düsseldorf Hbf",
+                    terminusName = "Frankfurt (Main) Flughafen Fernbahnhof",
+                    depMin = baseDepMin + 41,
+                    arrMin = baseDepMin + 80,
+                    depTrack = "1",
+                    arrTrack = "4",
+                    portionWarning = "Train splits at Hamm (Westf) Hbf; board the section signed for Düsseldorf Hbf",
+                ),
+            ),
+            transferNodes = listOf(
+                TransferNode(
+                    stationId = "s_ma",
+                    stationName = "Mannheim Hbf",
+                    overrideKey = "ma",
+                    scheduledBufferMin = 6,
+                    effectiveBufferMin = 6,
+                    minTransferMin = 5,
+                    defaultWalkMin = 5,
+                    floorWalkMin = 3,
+                    catchProb = 0.91,
+                ),
+            ),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 81.0,
+                expectedArrMin = (baseDepMin + 81).toDouble(),
+                cvar90DurationMin = 90.0,
+                cvar90ArrMin = (baseDepMin + 90).toDouble(),
+                probNoMissedTransfer = 0.91,
+                isParetoOptimal = true,
+            ),
+            forecastStatus = ForecastStatus.FULL,
+        )
+        val routeJson = RtrJson.encodeToString(
+            RouteApiResponse(
+                originName = "Stuttgart Hbf",
+                destName = "Düsseldorf Hbf",
+                date = BerlinClock.berlinTodayISO(),
+                itineraries = listOf(itin),
+                bestTradeoffId = "dep-walk-portion-1",
+                fastestExpectedDurationMin = 81.0,
+                generations = Generations(1, 1, 1),
+            ),
+        )
+        val engine = MockEngine { req ->
+            val hdr = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            when (req.url.encodedPath) {
+                "/api/route" -> respond(routeJson, HttpStatusCode.OK, hdr)
+                else -> respond("{}", HttpStatusCode.OK, hdr)
+            }
+        }
+        val apiClient = RtrApiClient(endpoint, createRtrHttpClient(engine), diag)
+        val liveSync = LiveSyncEngine(apiClient, endpoint, scope, diagnosticLog = diag)
+        val dsId = dsCounter.incrementAndGet()
+        val ds = UserPreferencesRepository.createDataStore(fs, scope) { "/ui_walk_$dsId.preferences_pb".toPath() }
+        val prefsRepo = UserPreferencesRepository(ds, isDebug = true)
+        val cache = OfflineSnapshotCache("/ui_walk_cache_$dsId".toPath(), fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = apiClient,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefsRepo,
+            offlineCache = cache,
+            locationProvider = loc,
+            diagnosticLog = diag,
+            platformServices = platform,
+        )
+        controller.start()
+
+        val windowLabel = "${BerlinClock.fmtTime(baseDepMin)} – ${BerlinClock.fmtTime(baseDepMin + 80)}"
+        composeRule.setContent {
+            RtrRootApp(controller = controller, reducedMotion = true)
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText(windowLabel).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText(windowLabel).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("6m at Mannheim · 5m walk").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Initially comfortable (91%): "Board front" pill hidden.
+        composeRule.onAllNodesWithText("Board front").assertCountEquals(0)
+
+        // Long portionWarning wraps cleanly without crushing RE 1 ProductPill.
+        scrollLazyToText("RE 1")
+        val re1Bounds = composeRule.onNodeWithText("RE 1").fetchSemanticsNode().boundsInRoot
+        assertTrue("RE 1 pill must remain visible next to portionWarning (width=${re1Bounds.width})", re1Bounds.width > 30f)
+        scrollLazyToText("Train splits at Hamm", substring = true)
+        composeRule.onNodeWithText("Train splits at Hamm", substring = true).assertIsDisplayed()
+
+        // Expand transfer drawer and step walk from 5m -> 7m (> 6m buffer)
+        scrollLazyToText("6m at Mannheim · 5m walk")
+        composeRule.onNodeWithText("6m at Mannheim · 5m walk").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithContentDescription("Increase walk time at Mannheim").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithContentDescription("Increase walk time at Mannheim").performClick()
+        composeRule.onNodeWithContentDescription("Increase walk time at Mannheim").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText("Too tight · Alt").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Too tight · Alt").assertIsDisplayed()
+        composeRule.onNodeWithText("Walk (7m) exceeds 6m buffer", substring = true).assertIsDisplayed()
+        scrollLazyToText("Board front")
+        composeRule.onNodeWithText("Board front").assertIsDisplayed()
+
+        // Reset restores default 5m walk and hides "Board front" + "Too tight · Alt"
+        scrollLazyToText("Reset to 5m")
+        composeRule.onNodeWithText("Reset to 5m").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText("Board front").fetchSemanticsNodes().isEmpty() &&
+                composeRule.onAllNodesWithText("Too tight · Alt").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onAllNodesWithText("Board front").assertCountEquals(0)
+        composeRule.onNodeWithText("6m at Mannheim · 5m walk").assertIsDisplayed()
+
+        // Expand first leg to confirm long portionNote inside BoardingGuidanceBox wraps cleanly.
+        scrollLazyToText("ICE 598")
+        composeRule.onNodeWithText("ICE 598").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText("Coupled 2-unit train", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        scrollLazyToText("Coupled 2-unit train", substring = true)
+        composeRule.onNodeWithText("Coupled 2-unit train", substring = true).assertIsDisplayed()
     }
 }

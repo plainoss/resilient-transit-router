@@ -783,6 +783,10 @@ class DomainParityTest {
             "exit",
             PlannerDomain.boardingExitLabel("No portal keyword here"),
         )
+        assertEquals(
+            "exit",
+            PlannerDomain.boardingExitLabel("Trampoline park complexity"),
+        )
 
         fun sug(m: Int, sec: Int, rationale: String) = BoardingPositionSuggestion(
             bucket = BoardingBucket.FRONT,
@@ -856,10 +860,45 @@ class DomainParityTest {
         val moderate = comfortable.copy(
             id = "it_mod",
             transferNodes = listOf(
-                makeTransfer(stationId = "s_hub", scheduledBufferMin = 6, effectiveBufferMin = 6, minTransferMin = 4, catchProb = 0.78),
+                makeTransfer(stationId = "s_hub", scheduledBufferMin = 10, effectiveBufferMin = 10, minTransferMin = 4, catchProb = 0.78),
             ),
         )
-        assertEquals(true, PlannerDomain.shouldShowBoardingBadgeOnLeg(moderate, 0, sug))
+        // Moderate transfer (0.78 >= 0.72) stays calm when collapsed; expanded drawer still shows guidance.
+        assertEquals(false, PlannerDomain.shouldShowBoardingBadgeOnLeg(moderate, 0, sug))
+
+        val borderlineTight = comfortable.copy(
+            id = "it_tight_71",
+            transferNodes = listOf(
+                makeTransfer(stationId = "s_hub", scheduledBufferMin = 6, effectiveBufferMin = 6, minTransferMin = 4, catchProb = 0.71),
+            ),
+        )
+        assertEquals(true, PlannerDomain.shouldShowBoardingBadgeOnLeg(borderlineTight, 0, sug))
+
+        val delayedEarlierCatchRisky = comfortable.copy(
+            id = "it_dec_risky",
+            transferNodes = listOf(
+                makeTransfer(
+                    stationId = "s_hub",
+                    scheduledBufferMin = 10,
+                    effectiveBufferMin = 10,
+                    minTransferMin = 4,
+                    catchProb = 0.80,
+                ).copy(isDelayedEarlierCatch = true, recoveryMissProb = 0.20),
+            ),
+        )
+        assertEquals(true, PlannerDomain.shouldShowBoardingBadgeOnLeg(delayedEarlierCatchRisky, 0, sug))
+
+        val noForecastLiveBroken = comfortable.copy(
+            id = "it_nf_live_broken",
+            legs = listOf(
+                makeLeg(tripId = "t1", depMin = 600, arrMin = 640, liveDelayMin = 8.0, boardingSuggestion = sug),
+                makeLeg(tripId = "t2", depMin = 650, arrMin = 700, boardingSuggestion = sug),
+            ),
+            transferNodes = listOf(
+                makeTransfer(stationId = "s_hub", scheduledBufferMin = 10, effectiveBufferMin = 10, minTransferMin = 5, catchProb = null),
+            ),
+        )
+        assertEquals(true, PlannerDomain.shouldShowBoardingBadgeOnLeg(noForecastLiveBroken, 0, sug))
 
         val noForecastTight = comfortable.copy(
             id = "it_nf_tight",

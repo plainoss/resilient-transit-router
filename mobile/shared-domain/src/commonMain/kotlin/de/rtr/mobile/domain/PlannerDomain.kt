@@ -1762,7 +1762,7 @@ object PlannerDomain {
         return "saves ~$distM m (~$sec s)"
     }
 
-    private val BOARDING_EXIT_LABELS = listOf(
+    private val BOARDING_EXIT_PATTERNS = listOf(
         "central underpass",
         "head concourse",
         "underpass",
@@ -1772,11 +1772,11 @@ object PlannerDomain {
         "stairs",
         "ramp",
         "exit",
-    )
+    ).map { it to Regex("""\b${Regex.escape(it)}\b""") }
 
     fun boardingExitLabel(rationale: String): String {
         val lower = rationale.lowercase()
-        return BOARDING_EXIT_LABELS.firstOrNull { lower.contains(it) } ?: "exit"
+        return BOARDING_EXIT_PATTERNS.firstOrNull { (_, pattern) -> pattern.containsMatchIn(lower) }?.first ?: "exit"
     }
 
     fun formatBoardingCloser(suggestion: BoardingPositionSuggestion): String {
@@ -1806,7 +1806,8 @@ object PlannerDomain {
         val cp = tn.catchProb
         if (cp != null && cp < 0.72) return true
         val risk = transferRiskAssessment(it, tn, idx, simulatedTripIds)
-        if (risk.level == RiskLevel.BAD || risk.level == RiskLevel.MID) return true
+        if (risk.level == RiskLevel.BAD) return true
+        if (tn.isDelayedEarlierCatch == true && (tn.recoveryMissProb ?: 0.0) >= 0.15) return true
         if (cp == null && effBuf - walk <= 2) return true
         return false
     }

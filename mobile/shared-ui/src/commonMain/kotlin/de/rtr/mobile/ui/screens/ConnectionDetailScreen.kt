@@ -94,6 +94,7 @@ import de.rtr.mobile.ui.charts.UnifiedHistograms
 import de.rtr.mobile.ui.components.BadgeTone
 import de.rtr.mobile.ui.components.BoardingGuidanceBox
 import de.rtr.mobile.ui.components.BoardingPositionPill
+import de.rtr.mobile.ui.components.PortionWarningNote
 import de.rtr.mobile.ui.components.ProductPill
 import de.rtr.mobile.ui.components.RtrCompactPillButton
 import de.rtr.mobile.ui.components.RtrDeferredUpdatePill
@@ -862,8 +863,8 @@ fun ConnectionDetailScreen(
                                 }
                                 val depTimeColor = when {
                                     lg.liveCanceled -> cs.onSurfaceVariant
-                                    dbDepD != null && dbDepD.roundToInt() >= 10 -> rtr.bad
-                                    dbDepD != null && dbDepD.roundToInt() >= 1 -> rtr.warn
+                                    depDisplayDelay >= 10 -> rtr.bad
+                                    depDisplayDelay >= 1 -> rtr.warn
                                     else -> cs.onSurface
                                 }
                                 val trackChg = PlannerDomain.legTrackChanged(lg)
@@ -878,9 +879,13 @@ fun ConnectionDetailScreen(
                                 } else {
                                     PlannerDomain.legPortionWarningText(lg, boardingSug != null)
                                 }
+                                val isDetailLoading = uiState.planner.loading || uiState.planner.isRevalidating
                                 val ovKeyForLeg = tn?.overrideKey ?: tn?.stationId
-                                val activeWalkForLeg = if (ovKeyForLeg != null) {
-                                    hubWalks[ovKeyForLeg]?.walkMin ?: tn?.minTransferMin
+                                val ovWalkForLeg = ovKeyForLeg?.let { hubWalks[it]?.walkMin }
+                                val defWalkForLeg = tn?.defaultWalkMin ?: tn?.minTransferMin
+                                val isResettingForLeg = tn != null && ovWalkForLeg == null && tn.isUserOverride == true && isDetailLoading
+                                val activeWalkForLeg = if (tn != null) {
+                                    ovWalkForLeg ?: if (isResettingForLeg) defWalkForLeg else tn.minTransferMin
                                 } else {
                                     null
                                 }
@@ -933,7 +938,7 @@ fun ConnectionDetailScreen(
                                             verticalArrangement = Arrangement.SpaceBetween,
                                         ) {
                                             Text(
-                                                text = BerlinClock.fmtTime(lg.depMin + if (dbDepD != null && !lg.liveCanceled) dbDepD.roundToInt() else 0),
+                                                text = BerlinClock.fmtTime(lg.depMin + if (!lg.liveCanceled) depDisplayDelay else 0),
                                                 style = timeStyle,
                                                 color = depTimeColor,
                                                 textDecoration = if (lg.liveCanceled) TextDecoration.LineThrough else null,
@@ -1046,6 +1051,7 @@ fun ConnectionDetailScreen(
                                                             color = cs.onSurfaceVariant,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f, fill = false),
                                                         )
                                                     }
                                                     if (lg.liveCanceled) {
@@ -1054,9 +1060,10 @@ fun ConnectionDetailScreen(
                                                 }
                                                 if (showCollapsedBoardingBadge && boardingSug != null) {
                                                     BoardingPositionPill(suggestion = boardingSug)
-                                                } else if (boardingSug == null && portionWarn != null) {
-                                                    TonalBadge(text = portionWarn, tone = BadgeTone.MID)
                                                 }
+                                            }
+                                            if (boardingSug == null && portionWarn != null) {
+                                                PortionWarningNote(text = portionWarn)
                                             }
 
                                             // To station row + delay delta + chevron
@@ -1124,7 +1131,7 @@ fun ConnectionDetailScreen(
                                                 if (boardingSug != null) {
                                                     BoardingGuidanceBox(suggestion = boardingSug)
                                                 } else if (portionWarn != null) {
-                                                    TonalBadge(text = portionWarn, tone = BadgeTone.MID)
+                                                    PortionWarningNote(text = portionWarn)
                                                 }
 
                                                 if (hasEstDivergence || lg.isTelemetryMissing == true) {
@@ -1276,9 +1283,8 @@ fun ConnectionDetailScreen(
                                     val ovKey = tn.overrideKey ?: tn.stationId
                                     val defWalk = tn.defaultWalkMin ?: tn.minTransferMin
                                     val floorWalk = tn.floorWalkMin ?: defWalk
-                                    val ovWalkMin = hubWalks[ovKey]?.walkMin
-                                    val isDetailLoading = uiState.planner.loading || uiState.planner.isRevalidating
-                                    val isResettingWalk = ovWalkMin == null && tn.isUserOverride == true && isDetailLoading
+                                    val ovWalkMin = ovWalkForLeg
+                                    val isResettingWalk = isResettingForLeg
                                     val isWalkPending = PlannerDomain.isTransferWalkPending(tn, ovWalkMin, isDetailLoading)
                                     val activeWalkMin = ovWalkMin ?: if (isResettingWalk) defWalk else tn.minTransferMin
                                     val isCustomWalk = ovWalkMin != null || (tn.isUserOverride == true && !isDetailLoading)
@@ -1337,6 +1343,7 @@ fun ConnectionDetailScreen(
                                         isWalkTooLong -> "Too tight · Alt"
                                         tn.catchProb != null && isRisky -> "${PlannerDomain.pct(tn.catchProb)} · Alt"
                                         tn.catchProb != null -> PlannerDomain.pct(tn.catchProb)
+                                        isBadRisk -> "At risk · Alt"
                                         isRisky -> "${fcLabel.short} · Alt"
                                         else -> fcLabel.short
                                     }
@@ -1474,7 +1481,7 @@ fun ConnectionDetailScreen(
                                                                 shape = CircleShape,
                                                                 contentPadding = PaddingValues(0.dp),
                                                                 modifier = Modifier
-                                                                    .size(36.dp)
+                                                                    .size(40.dp)
                                                                     .semantics { contentDescription = "Decrease walk time at $hubShort" },
                                                             ) { Text("−", fontSize = 16.sp, maxLines = 1, softWrap = false) }
                                                             Text(
@@ -1490,7 +1497,7 @@ fun ConnectionDetailScreen(
                                                                 shape = CircleShape,
                                                                 contentPadding = PaddingValues(0.dp),
                                                                 modifier = Modifier
-                                                                    .size(36.dp)
+                                                                    .size(40.dp)
                                                                     .semantics { contentDescription = "Increase walk time at $hubShort" },
                                                             ) { Text("+", fontSize = 16.sp, maxLines = 1, softWrap = false) }
                                                         }
@@ -1520,9 +1527,17 @@ fun ConnectionDetailScreen(
                                                         }
                                                     }
 
-                                                    if (risk.reason.isNotBlank()) {
+                                                    val transferReasonTxt = when {
+                                                        isWalkTooLong && !risk.reason.contains("walk", ignoreCase = true) ->
+                                                            listOfNotNull(
+                                                                "Walk (${activeWalkMin}m) exceeds ${effBuf}m buffer",
+                                                                risk.reason.takeIf { it.isNotBlank() },
+                                                            ).joinToString(" · ")
+                                                        else -> risk.reason
+                                                    }
+                                                    if (transferReasonTxt.isNotBlank()) {
                                                         Text(
-                                                            text = risk.reason,
+                                                            text = transferReasonTxt,
                                                             style = MaterialTheme.typography.bodySmall.tnum(),
                                                             color = if (isBadRisk) rtr.bad else cs.onSurfaceVariant,
                                                         )

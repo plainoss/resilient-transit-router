@@ -622,9 +622,41 @@ fun BoardingGuidanceBox(
                     }
                 }
                 if (portionNote.isNotEmpty()) {
-                    TonalBadge(text = portionNote, tone = BadgeTone.MID)
+                    PortionWarningNote(text = portionNote)
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun PortionWarningNote(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    val rtr = LocalRtrColors.current
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        color = rtr.warnContainer,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                RtrIcons.Warning,
+                contentDescription = null,
+                modifier = Modifier.padding(top = 1.dp).size(13.dp),
+                tint = rtr.onWarnContainer,
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp).tnum(),
+                color = rtr.onWarnContainer,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
     }
 }
