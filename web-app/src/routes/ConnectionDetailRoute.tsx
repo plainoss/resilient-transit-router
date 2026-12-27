@@ -173,6 +173,7 @@ export function ConnectionDetailRoute() {
   const [histTab, setHistTab] = useState<'arrival' | 'transfer'>('arrival');
   const [editingWalkIdx, setEditingWalkIdx] = useState<number | null>(null);
   const [expandedInlineLegs, setExpandedInlineLegs] = useState<Record<number, boolean>>({});
+  const [expandedBoardingLegs, setExpandedBoardingLegs] = useState<Record<number, boolean>>({});
   const [tripCacheTick, setTripCacheTick] = useState(0);
 
   // Defer background live updates while the user is actively editing What-if or walk times.
@@ -320,6 +321,7 @@ export function ConnectionDetailRoute() {
     setHistTab('arrival');
     setEditingWalkIdx(null);
     setExpandedInlineLegs({});
+    setExpandedBoardingLegs({});
     transferInitForRef.current = '';
     setSelectedTransferIdx(0);
   }, [depId, tripDate]);
@@ -1197,37 +1199,64 @@ export function ConnectionDetailRoute() {
                                     const coach = boardingSug.coach_range?.trim();
                                     const portionNote = boardingSug.portion_note?.trim();
                                     const savingsTxt = formatBoardingSavings(boardingSug);
+                                    const isBoardingOpen = Boolean(expandedBoardingLegs[li]);
+                                    const boardingDetailsId = `boarding-details-${li}`;
                                     return (
                                       <div
                                         className="itin-boarding-strip"
-                                        role="note"
                                         data-testid="boarding-suggestion"
                                         data-boarding-tier={boardingSug.tier}
-                                        title={boardingSug.rationale || undefined}
-                                        aria-label={`${formatBoardingLabel(boardingSug)}, ${savingsTxt}`}
+                                        data-expanded={isBoardingOpen ? 'true' : 'false'}
                                       >
-                                        <div className="itin-boarding-main">
-                                          <span className="itin-boarding-primary">
-                                            <IconBoarding size={13} />
-                                            <span>{formatBoardingBucket(boardingSug.bucket)}</span>
+                                        <button
+                                          type="button"
+                                          className="itin-boarding-toggle"
+                                          aria-expanded={isBoardingOpen}
+                                          aria-controls={boardingDetailsId}
+                                          title={!isBoardingOpen && boardingSug.rationale ? boardingSug.rationale : undefined}
+                                          onClick={() =>
+                                            setExpandedBoardingLegs((prev) => ({
+                                              ...prev,
+                                              [li]: !prev[li],
+                                            }))
+                                          }
+                                        >
+                                          <span className="itin-boarding-main">
+                                            <span className="itin-boarding-primary">
+                                              <IconBoarding size={13} />
+                                              <span>{formatBoardingBucket(boardingSug.bucket)}</span>
+                                            </span>
+                                            <span className="itin-boarding-savings">{savingsTxt}</span>
                                           </span>
-                                          {sector && (
-                                            <span className="itin-boarding-detail">Sectors {sector}</span>
-                                          )}
-                                          {coach && (
-                                            <span className="itin-boarding-detail">Coaches {coach}</span>
-                                          )}
-                                          <span className="itin-boarding-savings">{savingsTxt}</span>
-                                          <span className={`itin-boarding-tier is-${boardingSug.tier}`}>
-                                            {boardingTierLabel(boardingSug.tier)}
-                                          </span>
-                                          {portionNote && (
-                                            <span className="itin-boarding-portion">{portionNote}</span>
-                                          )}
+                                          <IconExpandMore size={16} className="itin-boarding-chevron" />
+                                        </button>
+                                        <div
+                                          id={boardingDetailsId}
+                                          className={`itin-boarding-collapse${isBoardingOpen ? ' is-open' : ''}`}
+                                          aria-hidden={!isBoardingOpen}
+                                        >
+                                          <div className="itin-boarding-collapse-inner">
+                                            <div className="itin-boarding-details">
+                                              <div className="itin-boarding-meta">
+                                                <span className={`itin-boarding-tier is-${boardingSug.tier}`}>
+                                                  {boardingTierLabel(boardingSug.tier)}
+                                                </span>
+                                                {sector && (
+                                                  <span className="itin-boarding-detail">Sectors {sector}</span>
+                                                )}
+                                                {coach && (
+                                                  <span className="itin-boarding-detail">Coaches {coach}</span>
+                                                )}
+                                                {portionNote && (
+                                                  <span className="itin-boarding-portion">{portionNote}</span>
+                                                )}
+                                              </div>
+                                              {boardingSug.rationale && (
+                                                <div className="itin-boarding-rationale">{boardingSug.rationale}</div>
+                                              )}
+                                            </div>
+                                          </div>
                                         </div>
-                                        {boardingSug.rationale && (
-                                          <div className="itin-boarding-rationale">{boardingSug.rationale}</div>
-                                        )}
                                       </div>
                                     );
                                   })() : portionWarn ? (

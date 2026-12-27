@@ -2476,19 +2476,88 @@ dialog.detail-dialog::backdrop {
 
 .itin-boarding-strip {
   margin-top: 0;
-  padding: 6px 8px;
+  padding: 0;
   border-radius: var(--md-sys-shape-corner-small);
   background: var(--md-sys-color-surface-container-low);
   border: 1px solid var(--md-sys-color-outline-variant);
   display: flex;
   flex-direction: column;
-  gap: 3px;
   width: 100%;
   min-width: 0;
   max-width: 100%;
 }
 
+.itin-boarding-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: calc(var(--md-sys-shape-corner-small) - 1px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized);
+}
+
+.itin-boarding-toggle[aria-expanded='true'] {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.itin-boarding-toggle:hover {
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) var(--md-sys-state-hover), transparent);
+}
+
+.itin-boarding-toggle:active {
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) var(--md-sys-state-pressed), transparent);
+}
+
 .itin-boarding-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.itin-boarding-chevron {
+  color: var(--md-sys-color-on-surface-variant);
+  transition: transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized);
+}
+
+.itin-boarding-toggle[aria-expanded='true'] .itin-boarding-chevron {
+  transform: rotate(180deg);
+}
+
+.itin-boarding-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized);
+}
+
+.itin-boarding-collapse.is-open {
+  grid-template-rows: 1fr;
+}
+
+.itin-boarding-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.itin-boarding-details {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 8px 7px;
+}
+
+.itin-boarding-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
