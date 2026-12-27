@@ -91,6 +91,17 @@ export function fmtDur(mins: number): string {
   return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
 }
 
+/**
+ * Format a transfer wait or margin span: keep short waits as compact minutes (`6m`, `95m`),
+ * and render long/overnight layovers (`>= 120m`) in hours + minutes (`10h 58m`, `-2h 30m`).
+ */
+export function fmtTransferSpan(mins: number): string {
+  if (!Number.isFinite(mins)) return '—';
+  const m = Math.round(mins);
+  if (Math.abs(m) < 120) return `${m}m`;
+  return `${m < 0 ? '-' : ''}${fmtDur(Math.abs(m))}`;
+}
+
 export function fmtDelta(deltaMin: number | null | undefined): string {
   if (deltaMin == null || !Number.isFinite(deltaMin)) return '—';
   const m = Math.round(deltaMin);

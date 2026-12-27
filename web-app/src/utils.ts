@@ -29,6 +29,7 @@ export {
   fmtDur,
   fmtShortTime,
   fmtTime,
+  fmtTransferSpan,
   parseHHMM,
   todayLocalISO,
 } from './utils/time.ts';

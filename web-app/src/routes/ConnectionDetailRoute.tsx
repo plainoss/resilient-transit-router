@@ -43,6 +43,7 @@ import {
   fmtDur,
   fmtFeedFreshness,
   fmtTime,
+  fmtTransferSpan,
   formatBoardingBucket,
   formatBoardingLabel,
   formatBoardingSavings,
@@ -1634,7 +1635,10 @@ export function ConnectionDetailRoute() {
                               : walkKindLabel
                               ? `${activeWalkMin}m ${walkKindLabel}`
                               : `${activeWalkMin}m walk`;
-                            const fmtMargin = (m: number) => (m >= 0 ? `+${m}m` : `${m}m`);
+                            const fmtMargin = (m: number) => {
+                              const r = Math.round(m) || 0;
+                              return r >= 0 ? `+${fmtTransferSpan(r)}` : fmtTransferSpan(r);
+                            };
                             // The catch % assumes only part of an announced departure delay on the next
                             // train materialises (door-closing haircut + recovery discount); show that
                             // planning margin next to the announced one so both agree with the %.
@@ -1666,10 +1670,10 @@ export function ConnectionDetailRoute() {
                               ? ''
                               : isSimDelayDropped
                               ? isSimBrokenTransfer
-                                ? `Missed under what-if (${simGapMin}m gap · needs ${activeWalkMin}m)`
+                                ? `Missed under what-if (${fmtTransferSpan(simGapMin)} gap · needs ${activeWalkMin}m)`
                                 : 'Unavailable under what-if delay'
                               : isWalkTooLong
-                              ? `Needs ${activeWalkMin}m (only ${effBuf}m gap)`
+                              ? `Needs ${activeWalkMin}m (only ${fmtTransferSpan(effBuf)} gap)`
                               : `${fmtMargin(puf)} ${
                                   tn.is_delayed_earlier_catch ? 'live margin' : 'buffer'
                                 }${modelPuf != null && modelPuf < puf ? ` (model plans ${fmtMargin(modelPuf)})` : ''}`;
@@ -1707,11 +1711,11 @@ export function ConnectionDetailRoute() {
                                   <div className="ledger-span2-muted">
                                     {isSimDelayDropped
                                       ? simGapMin != null
-                                        ? `${simGapMin}m`
+                                        ? fmtTransferSpan(simGapMin)
                                         : '—'
                                       : tn.is_delayed_earlier_catch
-                                      ? `~${effBuf}m`
-                                      : `${effBuf}m`}
+                                      ? `~${fmtTransferSpan(effBuf)}`
+                                      : fmtTransferSpan(effBuf)}
                                   </div>
                                   <div className="itin-spine-col" aria-hidden="true">
                                     <span className="itin-track-dashed" />
@@ -1824,7 +1828,7 @@ export function ConnectionDetailRoute() {
                                           ? 'Updating buffer…'
                                           : isWalkTooLong
                                           ? marginLabel
-                                          : `${effBuf}m transfer, ${marginLabel}`
+                                          : `${fmtTransferSpan(effBuf)} transfer, ${marginLabel}`
                                       }`}
                                       onClick={selectTransfer}
                                     >

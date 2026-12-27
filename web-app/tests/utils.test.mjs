@@ -29,6 +29,7 @@ import {
   fastestFilterLabel,
   fmtDbStatus,
   fmtTime,
+  fmtTransferSpan,
   formatBoardingBucket,
   formatBoardingLabel,
   formatBoardingSavings,
@@ -2963,4 +2964,15 @@ test('condenseSameDepartureRows groups same-departure alternatives under first c
 
   // Stable empty alternatives reference preserves React.memo on non-condensed rows.
   assert.strictEqual(grouped[1].alternatives, grouped[2].alternatives);
+});
+
+test('fmtTransferSpan keeps short waits in minutes and formats >=120m layovers in hours', () => {
+  assert.equal(fmtTransferSpan(6), '6m');
+  assert.equal(fmtTransferSpan(-4), '-4m');
+  assert.equal(fmtTransferSpan(119), '119m');
+  assert.equal(fmtTransferSpan(120), '2h 00m');
+  assert.equal(fmtTransferSpan(658), '10h 58m');
+  assert.equal(fmtTransferSpan(653), '10h 53m');
+  assert.equal(fmtTransferSpan(-150), '-2h 30m');
+  assert.equal(fmtTransferSpan(Number.NaN), '—');
 });
