@@ -159,10 +159,144 @@ pub fn prune_slower_connections(
 
     let mut kept_desc: Vec<&PruneCandidateInput> = Vec::with_capacity(desc.len());
 
+    // Evaluates whether same-minute sibling `b` dominates `a` via Check 1
+    // (same_min_dup / same_min_strict_dom / same_min_stoch_dom / same_min_fb_dom).
+    let same_min_dominated_by = |a: &PruneCandidateInput, b: &PruneCandidateInput| -> bool {
+        if a.dep_min != b.dep_min {
+            return false;
+        }
+        let p_dl_a = a.prob_arrive_by_deadline.unwrap_or(0.0);
+        if dl_active && p_dl_a >= 0.1 && p_dl_a - b.prob_arrive_by_deadline.unwrap_or(0.0) >= 0.05 {
+            return false;
+        }
+        let b_is_late_catch_over_normal =
+            b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch;
+        if b_is_late_catch_over_normal {
+            return false;
+        }
+        let arr_sched_diff = b.eff_arr_min - a.eff_arr_min;
+        let arr_exp_diff = exp_arr_of(b) - exp_arr_of(a);
+        let arr_cvar_diff = cvar_arr_of(b) - cvar_arr_of(a);
+        let p_ok_a = ok_prob(a);
+        let p_ok_b = ok_prob(b);
+        let ok_gain = p_ok_a - p_ok_b;
+
+        let same_min_dup = (is_unviable(a) || a.transfers >= b.transfers)
+            && arr_sched_diff <= 2.0
+            && arr_exp_diff <= 2.0
+            && arr_cvar_diff <= 5.0
+            && ok_gain < 0.1;
+        // Same-minute strict Pareto dominance: prune slower, less-reliable,
+        // >= transfer siblings even when a fallback/quantile artifact makes
+        // their CVaR90 look >5m lower (e.g. a 0% 3-transfer detour whose
+        // fallback lands on the faster sibling's own train). Keep genuine
+        // viable tail hedges (`p_ok_a >= 0.05 && arr_cvar_diff > 15m`).
+        let exp_dom_tol = if is_unviable(a) { 5.0 } else { 0.0 };
+        let same_min_strict_dom = arr_sched_diff <= 0.0
+            && arr_exp_diff <= exp_dom_tol
+            && ok_gain <= 0.0
+            && a.transfers >= b.transfers
+            && (p_ok_a < 0.05 || arr_cvar_diff <= 15.0);
+        // Same-minute stochastic dominance including fallbacks: a sibling `b`
+        // departing at the same minute with a later *scheduled* arrival still
+        // dominates `a` if its full recourse distribution (expected arrival,
+        // CVaR90 tail, reliability, and transfer count) is at least as good.
+        let a_has_fc = a.expected_arr_min.is_some()
+            || (a.transfers > 0 && a.prob_no_missed_transfer.is_some());
+        let b_has_fc = b.expected_arr_min.is_some()
+            && (b.cvar90_arr_min.is_some() || a.cvar90_arr_min.is_none())
+            && (b.transfers == 0 || b.prob_no_missed_transfer.is_some());
+        let unviable_ghost_tol = if is_unviable(a) && !is_unviable(b) {
+            3.0
+        } else {
+            0.5
+        };
+        let same_min_stoch_dom = !is_unviable(b)
+            && (!a_has_fc || b_has_fc)
+            && a.transfers >= b.transfers
+            && arr_exp_diff <= unviable_ghost_tol
+            && arr_cvar_diff <= 0.5
+            && ok_gain <= 0.0
+            && (arr_exp_diff < -0.5
+                || arr_cvar_diff < -0.5
+                || ok_gain < -0.05
+                || a.transfers > b.transfers
+                || (is_unviable(a) && !is_unviable(b)));
+        // Exact structural fallback dominance: if `a` shares `dep_min` and
+        // identical leg prefix `0..=k` with viable sibling `b` (`b.transfers <= a.transfers`,
+        // `b.eff_arr_min <= a.eff_arr_min`), and `a` has 0% catch at transfer `k`
+        // whose highest-probability fallback IS `b.legs[k + 1]`, then `a` is
+        // strictly dominated by `b` regardless of deterministic fallback vs MC
+        // estimator discrepancy (e.g. SCH->BON dep=731 IC 2087 0% -> MEX14).
+        let same_min_fb_dom = !is_unviable(b)
+            && arr_sched_diff <= 0.0
+            && ok_gain <= 0.0
+            && a.transfers >= b.transfers
+            && a.transfer_nodes.iter().enumerate().any(|(k, tn)| {
+                tn.catch_prob.is_some_and(|cp| cp <= 0.0)
+                    && tn.top_fallback_trip_id.as_deref().is_some_and(|fb_tid| {
+                        !fb_tid.is_empty()
+                            && a.legs.len() > k + 1
+                            && b.legs.len() > k + 1
+                            && (0..=k).all(|j| {
+                                a.legs.get(j).zip(b.legs.get(j)).is_some_and(|(la, lb)| {
+                                    !la.trip_id.is_empty() && la.trip_id == lb.trip_id
+                                })
+                            })
+                            && b.legs.get(k + 1).is_some_and(|lb| lb.trip_id == fb_tid)
+                    })
+            });
+
+        same_min_dup || same_min_strict_dom || same_min_stoch_dom || same_min_fb_dom
+    };
+
+    // When a strictly more reliable same-minute sibling (`ok_prob(winner) - ok_prob(prev) >= 0.10`)
+    // is evaluated later because of minor MC expected-arrival jitter (<=2m), retroactively prune
+    // any earlier-kept noisy sibling it dominates and redirect dangling witness links to `winner`.
+    let back_prune_same_min =
+        |winner: &PruneCandidateInput,
+         kept: &mut Vec<&PruneCandidateInput>,
+         hidden: &mut BTreeMap<String, PrunedWitnessView>| {
+            let p_ok_w = ok_prob(winner);
+            let mut evicted_ids: Vec<String> = Vec::new();
+            kept.retain(|prev| {
+                if prev.dep_min != winner.dep_min
+                    || prev.transfers < winner.transfers
+                    || best_tradeoff_id == Some(prev.id.as_str())
+                    || p_ok_w - ok_prob(prev) < 0.10
+                {
+                    return true;
+                }
+                if same_min_dominated_by(prev, winner) {
+                    evicted_ids.push(prev.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for ev_id in &evicted_ids {
+                hidden.insert(
+                    ev_id.clone(),
+                    PrunedWitnessView {
+                        witness_id: winner.id.clone(),
+                        reason: PruneReason::Overtaken,
+                    },
+                );
+            }
+            if !evicted_ids.is_empty() {
+                for w in hidden.values_mut() {
+                    if evicted_ids.iter().any(|id| id == &w.witness_id) {
+                        w.witness_id = winner.id.clone();
+                    }
+                }
+            }
+        };
+
     for a in desc {
         // Never prune the global best trade-off (including Check 1 same_min_dup /
         // stoch_overtake), so `best_tradeoff_id` always points to a visible itinerary.
         if best_tradeoff_id == Some(a.id.as_str()) {
+            back_prune_same_min(a, &mut kept_desc, &mut hidden_by);
             kept_desc.push(a);
             continue;
         }
@@ -209,78 +343,6 @@ pub fn prune_slower_connections(
             // Check 1: Strict / Stochastic overtake (no backup exemption)
             let b_is_late_catch_over_normal =
                 b.has_delayed_earlier_catch && !a.has_delayed_earlier_catch;
-            let same_min_dup = dep_diff == 0.0
-                && !b_is_late_catch_over_normal
-                && arr_sched_diff <= 2.0
-                && arr_exp_diff <= 2.0
-                && arr_cvar_diff <= 5.0
-                && ok_gain < 0.1;
-            // Same-minute strict Pareto dominance: prune slower, less-reliable,
-            // >= transfer siblings even when a fallback/quantile artifact makes
-            // their CVaR90 look >5m lower (e.g. a 0% 3-transfer detour whose
-            // fallback lands on the faster sibling's own train). Keep genuine
-            // viable tail hedges (`p_ok_a >= 0.05 && arr_cvar_diff > 15m`).
-            let exp_dom_tol = if is_unviable(a) { 5.0 } else { 0.0 };
-            let same_min_strict_dom = dep_diff == 0.0
-                && !b_is_late_catch_over_normal
-                && arr_sched_diff <= 0.0
-                && arr_exp_diff <= exp_dom_tol
-                && ok_gain <= 0.0
-                && a.transfers >= b.transfers
-                && (p_ok_a < 0.05 || arr_cvar_diff <= 15.0);
-            // Same-minute stochastic dominance including fallbacks: a sibling `b`
-            // departing at the same minute with a later *scheduled* arrival still
-            // dominates `a` if its full recourse distribution (expected arrival,
-            // CVaR90 tail, reliability, and transfer count) is at least as good.
-            let a_has_fc = a.expected_arr_min.is_some()
-                || (a.transfers > 0 && a.prob_no_missed_transfer.is_some());
-            let b_has_fc = b.expected_arr_min.is_some()
-                && (b.cvar90_arr_min.is_some() || a.cvar90_arr_min.is_none())
-                && (b.transfers == 0 || b.prob_no_missed_transfer.is_some());
-            let unviable_ghost_tol = if is_unviable(a) && !is_unviable(b) {
-                3.0
-            } else {
-                0.5
-            };
-            let same_min_stoch_dom = dep_diff == 0.0
-                && !b_is_late_catch_over_normal
-                && !is_unviable(b)
-                && (!a_has_fc || b_has_fc)
-                && a.transfers >= b.transfers
-                && arr_exp_diff <= unviable_ghost_tol
-                && arr_cvar_diff <= 0.5
-                && ok_gain <= 0.0
-                && (arr_exp_diff < -0.5
-                    || arr_cvar_diff < -0.5
-                    || ok_gain < -0.05
-                    || a.transfers > b.transfers
-                    || (is_unviable(a) && !is_unviable(b)));
-            // Exact structural fallback dominance: if `a` shares `dep_min` and
-            // identical leg prefix `0..=k` with viable sibling `b` (`b.transfers <= a.transfers`,
-            // `b.eff_arr_min <= a.eff_arr_min`), and `a` has 0% catch at transfer `k`
-            // whose highest-probability fallback IS `b.legs[k + 1]`, then `a` is
-            // strictly dominated by `b` regardless of deterministic fallback vs MC
-            // estimator discrepancy (e.g. SCH->BON dep=731 IC 2087 0% -> MEX14).
-            let same_min_fb_dom = dep_diff == 0.0
-                && !b_is_late_catch_over_normal
-                && !is_unviable(b)
-                && arr_sched_diff <= 0.0
-                && ok_gain <= 0.0
-                && a.transfers >= b.transfers
-                && a.transfer_nodes.iter().enumerate().any(|(k, tn)| {
-                    tn.catch_prob.is_some_and(|cp| cp <= 0.0)
-                        && tn.top_fallback_trip_id.as_deref().is_some_and(|fb_tid| {
-                            !fb_tid.is_empty()
-                                && a.legs.len() > k + 1
-                                && b.legs.len() > k + 1
-                                && (0..=k).all(|j| {
-                                    a.legs.get(j).zip(b.legs.get(j)).is_some_and(|(la, lb)| {
-                                        !la.trip_id.is_empty() && la.trip_id == lb.trip_id
-                                    })
-                                })
-                                && b.legs.get(k + 1).is_some_and(|lb| lb.trip_id == fb_tid)
-                        })
-                });
             let block_stoch_overtake =
                 (arr_sched_diff >= 15.0 && a_catchable) || b_is_late_catch_over_normal;
             let stoch_overtake = !block_stoch_overtake
@@ -288,12 +350,7 @@ pub fn prune_slower_connections(
                 && arr_exp_diff <= 2.0
                 && arr_cvar_diff <= 5.0
                 && ok_gain <= 0.03;
-            if same_min_dup
-                || same_min_strict_dom
-                || same_min_stoch_dom
-                || same_min_fb_dom
-                || stoch_overtake
-            {
+            if same_min_dominated_by(a, b) || stoch_overtake {
                 pruned = Some(PrunedWitnessView {
                     witness_id: b.id.clone(),
                     reason: PruneReason::Overtaken,
@@ -351,6 +408,7 @@ pub fn prune_slower_connections(
         if let Some(w) = pruned {
             hidden_by.insert(a.id.clone(), w);
         } else {
+            back_prune_same_min(a, &mut kept_desc, &mut hidden_by);
             kept_desc.push(a);
         }
     }
@@ -1264,6 +1322,138 @@ mod tests {
         );
         assert!(!canc_pruned.contains_key("it_d1"));
         assert!(!canc_pruned.contains_key("it_d2"));
+
+        // Bondorf -> Schifferstadt 13:47 regression (normal & fast pace):
+        // A low-reliability same-minute sibling (11.2% ICE 794 -> S2, exp=982.4) that sorts ahead
+        // of the reliable sibling (86.5% ICE 596 -> S2, exp=983.3) by <=2m MC noise must be
+        // retroactively pruned by the reliable sibling, and any earlier witness links to the noisy
+        // sibling (e.g. it_9e2104de73e2) must redirect to the kept reliable witness.
+        let mut noisy_1347 = mk_prune_item("it_a2eecf978efe", 827, 976, false, 0.112);
+        noisy_1347.transfers = 2;
+        noisy_1347.expected_arr_min = Some(982.4);
+        noisy_1347.cvar90_arr_min = Some(1009.7);
+        noisy_1347.expected_duration_min = Some(155.4);
+
+        let mut reliable_1347 = mk_prune_item("it_c1ebb711f91c", 827, 976, false, 0.865);
+        reliable_1347.transfers = 2;
+        reliable_1347.expected_arr_min = Some(983.3);
+        reliable_1347.cvar90_arr_min = Some(1008.4);
+        reliable_1347.expected_duration_min = Some(156.3);
+
+        let mut slower_1347 = mk_prune_item("it_9e2104de73e2", 827, 983, false, 0.128);
+        slower_1347.transfers = 2;
+        slower_1347.expected_arr_min = Some(983.2);
+        slower_1347.cvar90_arr_min = Some(1010.8);
+        slower_1347.expected_duration_min = Some(156.2);
+
+        let r_1347_a = prune_slower_connections(
+            &[
+                noisy_1347.clone(),
+                slower_1347.clone(),
+                reliable_1347.clone(),
+            ],
+            None,
+            None,
+        );
+        let r_1347_b = prune_slower_connections(
+            &[
+                reliable_1347.clone(),
+                slower_1347.clone(),
+                noisy_1347.clone(),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(r_1347_a, r_1347_b, "order independence must hold");
+        assert_eq!(
+            r_1347_a
+                .get("it_a2eecf978efe")
+                .map(|w| w.witness_id.as_str()),
+            Some("it_c1ebb711f91c")
+        );
+        assert_eq!(
+            r_1347_a
+                .get("it_9e2104de73e2")
+                .map(|w| w.witness_id.as_str()),
+            Some("it_c1ebb711f91c"),
+            "witness links must redirect to the kept reliable sibling"
+        );
+        assert!(!r_1347_a.contains_key("it_c1ebb711f91c"));
+
+        // Guard: best_tradeoff_id is never retroactively pruned by a more reliable same-minute sibling.
+        let r_1347_best = prune_slower_connections(
+            &[noisy_1347.clone(), reliable_1347.clone()],
+            Some("it_a2eecf978efe"),
+            None,
+        );
+        assert!(!r_1347_best.contains_key("it_a2eecf978efe"));
+        assert!(!r_1347_best.contains_key("it_c1ebb711f91c"));
+
+        // Symmetry with forward pruning: a more reliable normal sibling back-prunes a noisy
+        // late-catch sibling, while a late-catch sibling NEVER back-prunes a normal sibling.
+        let mut noisy_late_catch = noisy_1347.clone();
+        noisy_late_catch.id = "it_late_noisy".into();
+        noisy_late_catch.has_delayed_earlier_catch = true;
+        let r_norm_over_lc =
+            prune_slower_connections(&[noisy_late_catch, reliable_1347.clone()], None, None);
+        assert_eq!(
+            r_norm_over_lc
+                .get("it_late_noisy")
+                .map(|w| w.witness_id.as_str()),
+            Some("it_c1ebb711f91c"),
+            "normal 86.5% sibling must symmetrically back-prune weaker late-catch sibling"
+        );
+
+        let mut strong_late_catch = reliable_1347;
+        strong_late_catch.id = "it_late_strong".into();
+        strong_late_catch.has_delayed_earlier_catch = true;
+        let r_lc_over_norm = prune_slower_connections(&[noisy_1347, strong_late_catch], None, None);
+        assert!(
+            !r_lc_over_norm.contains_key("it_a2eecf978efe"),
+            "late-catch sibling must never back-prune a normal sibling"
+        );
+
+        // Guard: higher-transfer sibling must NEVER back-prune a viable fewer-transfer sibling
+        // (even when reliability is >=10pp higher and arrival/CVaR diffs fall within same_min_dup).
+        let mut fast_1tr = mk_prune_item("it_1tr_fast", 827, 976, false, 0.80);
+        fast_1tr.transfers = 1;
+        fast_1tr.expected_arr_min = Some(980.0);
+        fast_1tr.cvar90_arr_min = Some(1005.0);
+        fast_1tr.expected_duration_min = Some(153.0);
+
+        let mut slower_3tr = mk_prune_item("it_3tr_slower", 827, 978, false, 0.91);
+        slower_3tr.transfers = 3;
+        slower_3tr.expected_arr_min = Some(982.0);
+        slower_3tr.cvar90_arr_min = Some(1010.0);
+        slower_3tr.expected_duration_min = Some(155.0);
+
+        for pair in [
+            [fast_1tr.clone(), slower_3tr.clone()],
+            [slower_3tr.clone(), fast_1tr.clone()],
+        ] {
+            let res = prune_slower_connections(&pair, None, None);
+            assert!(
+                res.is_empty(),
+                "3-transfer sibling must never back-prune viable 1-transfer sibling: {res:?}"
+            );
+            let res_best = prune_slower_connections(&pair, Some("it_3tr_slower"), None);
+            assert!(
+                res_best.is_empty(),
+                "3-transfer best_tradeoff_id must still never back-prune viable 1-transfer sibling: {res_best:?}"
+            );
+        }
+
+        // Unviable (<5%) fewer-transfer sibling IS still pruned by a viable higher-transfer sibling.
+        let mut unviable_1tr = fast_1tr;
+        unviable_1tr.id = "it_1tr_unviable".into();
+        unviable_1tr.prob_no_missed_transfer = Some(0.02);
+        let res_unviable = prune_slower_connections(&[unviable_1tr, slower_3tr], None, None);
+        assert_eq!(
+            res_unviable
+                .get("it_1tr_unviable")
+                .map(|w| w.witness_id.as_str()),
+            Some("it_3tr_slower")
+        );
     }
 
     #[test]

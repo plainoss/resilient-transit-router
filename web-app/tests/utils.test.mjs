@@ -13,6 +13,7 @@ import {
   computeTimeRangeLabel,
   computeTimelineTicks,
   computeWindowRanking,
+  condenseSameDepartureRows,
   connectionOkColor,
   customWalkInfeasibleSummary,
   deadlineBannerState,
@@ -31,6 +32,7 @@ import {
   formatBoardingBucket,
   formatBoardingLabel,
   formatBoardingSavings,
+  formatCondensedAlternativesSummary,
   formatFallbackTitle,
   formatOverviewFallbackLabel,
   formatTrainLabel,
@@ -2729,4 +2731,236 @@ test('computeRouteCoverTarget never paginates arrive-by deadline queries on sile
     }),
     null
   );
+});
+
+test('pruneSlowerConnections back-prunes noisy same-minute sibling and redirects witnesses', () => {
+  const noisy = makeItinerary({
+    id: 'it_a2eecf978efe',
+    dep_min: 827,
+    scheduled_arr_min: 976,
+    effective_arr_min: 976,
+    transfers: 2,
+    metrics: {
+      ...makeItinerary().metrics,
+      expected_arr_min: 982.4,
+      cvar90_arr_min: 1009.7,
+      expected_duration_min: 155.4,
+      prob_no_missed_transfer: 0.112,
+    },
+  });
+  const slower = makeItinerary({
+    id: 'it_9e2104de73e2',
+    dep_min: 827,
+    scheduled_arr_min: 983,
+    effective_arr_min: 983,
+    transfers: 2,
+    metrics: {
+      ...makeItinerary().metrics,
+      expected_arr_min: 983.2,
+      cvar90_arr_min: 1010.8,
+      expected_duration_min: 156.2,
+      prob_no_missed_transfer: 0.128,
+    },
+  });
+  const reliable = makeItinerary({
+    id: 'it_c1ebb711f91c',
+    dep_min: 827,
+    scheduled_arr_min: 976,
+    effective_arr_min: 976,
+    transfers: 2,
+    metrics: {
+      ...makeItinerary().metrics,
+      expected_arr_min: 983.3,
+      cvar90_arr_min: 1008.4,
+      expected_duration_min: 156.3,
+      prob_no_missed_transfer: 0.865,
+    },
+  });
+
+  for (const order of [
+    [noisy, slower, reliable],
+    [reliable, slower, noisy],
+    [slower, noisy, reliable],
+  ]) {
+    const res = pruneSlowerConnections(order);
+    assert.deepEqual(
+      res.kept.map((x) => x.id),
+      ['it_c1ebb711f91c']
+    );
+    assert.equal(res.hiddenBy.get('it_a2eecf978efe')?.witness.id, 'it_c1ebb711f91c');
+    assert.equal(res.hiddenBy.get('it_9e2104de73e2')?.witness.id, 'it_c1ebb711f91c');
+  }
+
+  // Guard: bestTradeoffId is never back-pruned.
+  const bestGuard = pruneSlowerConnections([noisy, reliable], {
+    bestTradeoffId: 'it_a2eecf978efe',
+  });
+  assert.equal(bestGuard.kept.length, 2);
+
+  // Symmetry: normal reliable sibling back-prunes weaker late-catch sibling,
+  // while late-catch sibling NEVER back-prunes a normal sibling.
+  const noisyLate = { ...noisy, id: 'it_late_noisy', has_delayed_earlier_catch: true };
+  const normOverLc = pruneSlowerConnections([noisyLate, reliable]);
+  assert.deepEqual(normOverLc.kept.map((x) => x.id), ['it_c1ebb711f91c']);
+  assert.equal(normOverLc.hiddenBy.get('it_late_noisy')?.witness.id, 'it_c1ebb711f91c');
+
+  const strongLate = { ...reliable, id: 'it_late_strong', has_delayed_earlier_catch: true };
+  const lcOverNorm = pruneSlowerConnections([noisy, strongLate]);
+  assert.equal(lcOverNorm.kept.length, 2);
+
+  // Guard: higher-transfer sibling must NEVER back-prune a viable fewer-transfer sibling.
+  const fast1tr = makeItinerary({
+    id: 'it_1tr_fast',
+    dep_min: 827,
+    scheduled_arr_min: 976,
+    effective_arr_min: 976,
+    transfers: 1,
+    metrics: {
+      ...makeItinerary().metrics,
+      expected_arr_min: 980,
+      cvar90_arr_min: 1005,
+      expected_duration_min: 153,
+      prob_no_missed_transfer: 0.8,
+    },
+  });
+  const slower3tr = makeItinerary({
+    id: 'it_3tr_slower',
+    dep_min: 827,
+    scheduled_arr_min: 978,
+    effective_arr_min: 978,
+    transfers: 3,
+    metrics: {
+      ...makeItinerary().metrics,
+      expected_arr_min: 982,
+      cvar90_arr_min: 1010,
+      expected_duration_min: 155,
+      prob_no_missed_transfer: 0.91,
+    },
+  });
+  for (const pair of [
+    [fast1tr, slower3tr],
+    [slower3tr, fast1tr],
+  ]) {
+    const res = pruneSlowerConnections(pair);
+    assert.equal(res.hiddenBy.size, 0);
+    assert.equal(res.kept.length, 2);
+    const resBest = pruneSlowerConnections(pair, { bestTradeoffId: 'it_3tr_slower' });
+    assert.equal(resBest.hiddenBy.size, 0);
+  }
+
+  // Unviable (<5%) fewer-transfer sibling IS still pruned by a viable higher-transfer sibling.
+  const unviable1tr = {
+    ...fast1tr,
+    id: 'it_1tr_unviable',
+    metrics: { ...fast1tr.metrics, prob_no_missed_transfer: 0.02 },
+  };
+  const resUnviable = pruneSlowerConnections([unviable1tr, slower3tr]);
+  assert.deepEqual(resUnviable.kept.map((x) => x.id), ['it_3tr_slower']);
+  assert.equal(resUnviable.hiddenBy.get('it_1tr_unviable')?.witness.id, 'it_3tr_slower');
+});
+
+test('condenseSameDepartureRows groups same-departure alternatives under first card only when enabled', () => {
+  const fast1347 = makeItinerary({
+    id: 'it_fast',
+    dep_min: 827,
+    scheduled_arr_min: 976,
+    transfers: 2,
+    metrics: { ...makeItinerary().metrics, prob_no_missed_transfer: 0.865 },
+  });
+  const safe1347 = makeItinerary({
+    id: 'it_safe',
+    dep_min: 827,
+    scheduled_arr_min: 1001,
+    transfers: 2,
+    metrics: { ...makeItinerary().metrics, prob_no_missed_transfer: 0.976 },
+  });
+  const late1347 = makeItinerary({
+    id: 'it_after_dl',
+    dep_min: 827,
+    scheduled_arr_min: 1020,
+    transfers: 2,
+    metrics: { ...makeItinerary().metrics, prob_no_missed_transfer: 0.99 },
+  });
+  const canc1347 = makeItinerary({
+    id: 'it_canc',
+    dep_min: 827,
+    scheduled_arr_min: 970,
+    transfers: 1,
+    is_canceled: true,
+  });
+  const next1447 = makeItinerary({
+    id: 'it_next',
+    dep_min: 887,
+    scheduled_arr_min: 1036,
+    transfers: 2,
+    metrics: { ...makeItinerary().metrics, prob_no_missed_transfer: 0.92 },
+  });
+
+  const ordered = [fast1347, safe1347, canc1347, next1447, late1347];
+  const baseOpts = {
+    isPast: () => false,
+    isInProgress: () => false,
+    isAfterDeadline: (it) => it.id === 'it_after_dl',
+  };
+
+  // Disabled ("Show all") -> every row stays standalone.
+  const flat = condenseSameDepartureRows(ordered, { ...baseOpts, enabled: false });
+  assert.equal(flat.length, 5);
+  assert.ok(flat.every((g) => g.alternatives.length === 0));
+
+  // Enabled ("Show only fastest") -> safe1347 condenses into fast1347; canceled & after-deadline stay separate.
+  const grouped = condenseSameDepartureRows(ordered, { ...baseOpts, enabled: true });
+  assert.deepEqual(
+    grouped.map((g) => [g.primary.id, g.alternatives.map((a) => a.id)]),
+    [
+      ['it_fast', ['it_safe']],
+      ['it_canc', []],
+      ['it_next', []],
+      ['it_after_dl', []],
+    ]
+  );
+
+  assert.equal(
+    formatCondensedAlternativesSummary(fast1347, [safe1347]),
+    '1 slower alternative · 16:41 (98%)'
+  );
+  assert.equal(
+    formatCondensedAlternativesSummary(fast1347, [safe1347], { bestTradeoffId: 'it_safe' }),
+    '1 slower alternative · 16:41 (98% · Best)'
+  );
+  // Sort: Best order where primary is slower than condensed alternative -> labels "faster".
+  assert.equal(
+    formatCondensedAlternativesSummary(safe1347, [fast1347]),
+    '1 faster alternative · 16:16 (87%)'
+  );
+  // Multiple alternatives
+  const direct1347 = makeItinerary({
+    id: 'it_direct',
+    dep_min: 827,
+    scheduled_arr_min: 1015,
+    transfers: 0,
+  });
+  assert.equal(
+    formatCondensedAlternativesSummary(fast1347, [safe1347, direct1347]),
+    '2 slower alternatives · 16:41–16:55 (Direct)'
+  );
+
+  // Live arrival delay honesty: delayed primary (sched 16:16, eff 16:36) with on-time 16:25 alt
+  // must describe the alt as faster (16:25 < 16:36), not slower.
+  const delayedPrimary = { ...fast1347, effective_arr_min: 996 };
+  const onTime1625 = makeItinerary({
+    id: 'it_1625',
+    dep_min: 827,
+    scheduled_arr_min: 985,
+    effective_arr_min: 985,
+    transfers: 1,
+    metrics: { ...makeItinerary().metrics, prob_no_missed_transfer: 0.94 },
+  });
+  assert.equal(
+    formatCondensedAlternativesSummary(delayedPrimary, [onTime1625]),
+    '1 faster alternative · 16:25 (94%)'
+  );
+
+  // Stable empty alternatives reference preserves React.memo on non-condensed rows.
+  assert.strictEqual(grouped[1].alternatives, grouped[2].alternatives);
 });

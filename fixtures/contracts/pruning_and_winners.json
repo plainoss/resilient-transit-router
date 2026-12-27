@@ -295,6 +295,163 @@
         }
       ],
       "expected_pruned_by": {}
+    },
+    {
+      "id": "same_min_reliability_inversion_back_prunes_noisy_sibling_and_redirects_witness",
+      "best_tradeoff_id": null,
+      "deadline_min": null,
+      "items": [
+        {
+          "id": "it_a2eecf978efe",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.112,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 982.4,
+          "cvar90_arr_min": 1009.7,
+          "expected_duration_min": 155.4,
+          "legs": [],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_9e2104de73e2",
+          "dep_min": 827,
+          "scheduled_arr_min": 983,
+          "eff_arr_min": 983.0,
+          "eff_dur_min": 156.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.128,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 983.2,
+          "cvar90_arr_min": 1010.8,
+          "expected_duration_min": 156.2,
+          "legs": [],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_c1ebb711f91c",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.865,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 983.3,
+          "cvar90_arr_min": 1008.4,
+          "expected_duration_min": 156.3,
+          "legs": [],
+          "transfer_nodes": []
+        }
+      ],
+      "expected_pruned_by": {
+        "it_a2eecf978efe": {
+          "witness_id": "it_c1ebb711f91c",
+          "reason": "overtaken"
+        },
+        "it_9e2104de73e2": {
+          "witness_id": "it_c1ebb711f91c",
+          "reason": "overtaken"
+        }
+      }
+    },
+    {
+      "id": "same_min_back_prune_normal_dominates_noisy_late_catch_symmetrically",
+      "best_tradeoff_id": null,
+      "deadline_min": null,
+      "items": [
+        {
+          "id": "it_late_noisy",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": true,
+          "prob_no_missed_transfer": 0.112,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 982.4,
+          "cvar90_arr_min": 1009.7,
+          "expected_duration_min": 155.4,
+          "legs": [],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_normal_reliable",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 2,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.865,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 983.3,
+          "cvar90_arr_min": 1008.4,
+          "expected_duration_min": 156.3,
+          "legs": [],
+          "transfer_nodes": []
+        }
+      ],
+      "expected_pruned_by": {
+        "it_late_noisy": {
+          "witness_id": "it_normal_reliable",
+          "reason": "overtaken"
+        }
+      }
+    },
+    {
+      "id": "same_min_back_prune_higher_transfer_never_prunes_fewer_transfer_sibling",
+      "best_tradeoff_id": null,
+      "deadline_min": null,
+      "items": [
+        {
+          "id": "it_1tr_fast",
+          "dep_min": 827,
+          "scheduled_arr_min": 976,
+          "eff_arr_min": 976.0,
+          "eff_dur_min": 149.0,
+          "transfers": 1,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.8,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 980.0,
+          "cvar90_arr_min": 1005.0,
+          "expected_duration_min": 153.0,
+          "legs": [],
+          "transfer_nodes": []
+        },
+        {
+          "id": "it_3tr_slower",
+          "dep_min": 827,
+          "scheduled_arr_min": 978,
+          "eff_arr_min": 978.0,
+          "eff_dur_min": 151.0,
+          "transfers": 3,
+          "is_canceled": false,
+          "has_delayed_earlier_catch": false,
+          "prob_no_missed_transfer": 0.91,
+          "prob_arrive_by_deadline": null,
+          "expected_arr_min": 982.0,
+          "cvar90_arr_min": 1010.0,
+          "expected_duration_min": 155.0,
+          "legs": [],
+          "transfer_nodes": []
+        }
+      ],
+      "expected_pruned_by": {}
     }
   ]
 }
