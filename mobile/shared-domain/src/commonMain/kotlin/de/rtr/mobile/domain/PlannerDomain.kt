@@ -1762,6 +1762,67 @@ object PlannerDomain {
         return "saves ~$distM m (~$sec s)"
     }
 
+    private val BOARDING_EXIT_LABELS = listOf(
+        "central underpass",
+        "head concourse",
+        "underpass",
+        "overpass",
+        "escalator",
+        "elevator",
+        "stairs",
+        "ramp",
+        "exit",
+    )
+
+    fun boardingExitLabel(rationale: String): String {
+        val lower = rationale.lowercase()
+        return BOARDING_EXIT_LABELS.firstOrNull { lower.contains(it) } ?: "exit"
+    }
+
+    fun formatBoardingCloser(suggestion: BoardingPositionSuggestion): String {
+        val distM = max(0, suggestion.estimatedSavingsM)
+        val sec = max(0, suggestion.estimatedSavingsSec)
+        val timeTxt = if (sec >= 60) {
+            val mins = max(1, (sec / 60.0).roundToInt())
+            "~$mins min"
+        } else {
+            "~${sec}s"
+        }
+        val exitLabel = boardingExitLabel(suggestion.rationale)
+        return "${distM}m closer to $exitLabel ($timeTxt)"
+    }
+
+    fun isTightTransfer(
+        it: ResilientItinerary,
+        tn: TransferNode?,
+        idx: Int,
+        activeWalkMin: Int? = null,
+        simulatedTripIds: List<String> = emptyList(),
+    ): Boolean {
+        if (tn == null) return false
+        val effBuf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+        val walk = activeWalkMin ?: tn.minTransferMin
+        if (walk > effBuf) return true
+        val cp = tn.catchProb
+        if (cp != null && cp < 0.72) return true
+        val risk = transferRiskAssessment(it, tn, idx, simulatedTripIds)
+        if (risk.level == RiskLevel.BAD || risk.level == RiskLevel.MID) return true
+        if (cp == null && effBuf - walk <= 2) return true
+        return false
+    }
+
+    fun shouldShowBoardingBadgeOnLeg(
+        it: ResilientItinerary,
+        legIdx: Int,
+        boardingSuggestion: BoardingPositionSuggestion?,
+        activeWalkMin: Int? = null,
+        simulatedTripIds: List<String> = emptyList(),
+    ): Boolean {
+        if (boardingSuggestion == null) return false
+        val tn = it.transferNodes.getOrNull(legIdx) ?: return false
+        return isTightTransfer(it, tn, legIdx, activeWalkMin, simulatedTripIds)
+    }
+
     fun boardingTierLabel(tier: BoardingTier): String = when (tier) {
         BoardingTier.TIER_A -> "Live formation"
         BoardingTier.TIER_B -> "Stopping rule"

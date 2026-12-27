@@ -425,12 +425,30 @@ class RtrComposeUiTest {
         composeRule.onNodeWithText("Gl. 4 ⇄").assertIsDisplayed()
         scrollLazyToText("Gl. 2")
         composeRule.onNodeWithText("Gl. 2").assertIsDisplayed()
-        scrollLazyToText("Zugbindung lifted", substring = true)
-        composeRule.onNodeWithText("Zugbindung lifted (≥20m): 12%").assertIsDisplayed()
+        // Comfortable transfer (89%): collapsed list hides boarding badge pill by default
+        composeRule.onAllNodesWithText("Board front").assertCountEquals(0)
+        // 1 tap on leg row expands boarding details + stops + Full trip
+        composeRule.onNodeWithText("ICE 1007").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText("90m closer to underpass", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Board front · 90m closer to underpass (~1 min)").assertIsDisplayed()
+        composeRule.onNodeWithText("Full trip").assertIsDisplayed()
+        // 1 tap on transfer band expands Systemanschluss, walk stepper, and Plan B recovery
+        scrollLazyToText("10m at Vaihingen", substring = true)
+        composeRule.onNodeWithText("10m at Vaihingen", substring = true).performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText("Systemanschluss").fetchSemanticsNodes().isNotEmpty()
+        }
         scrollLazyToText("Systemanschluss")
         composeRule.onNodeWithText("Systemanschluss").assertIsDisplayed()
-        composeRule.onNodeWithText("Recovery options").assertIsDisplayed()
-        composeRule.onNodeWithText("Edit walk").assertIsDisplayed()
+        scrollLazyToText("Plan B recovery")
+        composeRule.onNodeWithText("Plan B recovery").assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(
+            androidx.compose.ui.test.hasContentDescription("Decrease walk time at Vaihingen (Enz)")
+        )
+        composeRule.onNodeWithContentDescription("Decrease walk time at Vaihingen (Enz)").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Increase walk time at Vaihingen (Enz)").assertIsDisplayed()
         scrollLazyToText("Fallback scenarios")
         composeRule.onNodeWithText("Fallback scenarios").assertIsDisplayed()
         scrollLazyToText("Probability analysis")
@@ -555,19 +573,24 @@ class RtrComposeUiTest {
             controller.state.value.planner.search.from == "Stuttgart Hbf"
         }
 
-        // 2. Open Connection Detail & verify Edit walk anti-collapse + Recovery Sheet
+        // 2. Open Connection Detail & expand transfer band -> verify Plan B recovery anti-collapse + Recovery Sheet
         scrollLazyToText(windowLabel)
         composeRule.onNodeWithText(windowLabel).performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
-            composeRule.onAllNodesWithText("Recovery options").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithText("10m at Vaihingen", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
-        scrollLazyToText("Recovery options")
-        val editWalkBounds = composeRule.onNodeWithText("Edit walk").fetchSemanticsNode().boundsInRoot
+        scrollLazyToText("10m at Vaihingen", substring = true)
+        composeRule.onNodeWithText("10m at Vaihingen", substring = true).performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText("Plan B recovery").fetchSemanticsNodes().isNotEmpty()
+        }
+        scrollLazyToText("Plan B recovery")
+        val planBBounds = composeRule.onNodeWithText("Plan B recovery").fetchSemanticsNode().boundsInRoot
         assertTrue(
-            "Edit walk button must not collapse vertically (got ${editWalkBounds.width}x${editWalkBounds.height})",
-            editWalkBounds.width > editWalkBounds.height
+            "Plan B recovery button must not collapse vertically (got ${planBBounds.width}x${planBBounds.height})",
+            planBBounds.width > planBBounds.height
         )
-        composeRule.onNodeWithText("Recovery options").performClick()
+        composeRule.onNodeWithText("Plan B recovery").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithText("Transfer Recovery").fetchSemanticsNodes().isNotEmpty() &&
                 composeRule.onAllNodesWithText("Server Plan B").fetchSemanticsNodes().isNotEmpty()
@@ -847,5 +870,186 @@ class RtrComposeUiTest {
         }
         scrollLazyToText("Gl. 7")
         composeRule.onNodeWithText("Gl. 7").assertIsDisplayed()
+    }
+
+    @Test
+    fun tightTransferShowsBoardingBadgeAndRiskyPillOpensPlanB() {
+        val fs = FakeFileSystem()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val diag = RedactedDiagnosticLog()
+        val endpoint = MutableEndpointProvider(isDebug = true)
+        val loc = UiTestLocationProvider()
+        val platform = UiTestPlatformServices(isDebug = true)
+        val baseDepMin = BerlinClock.berlinCurrentMin(BerlinClock.nowMs()) + 15
+        val nowSec = BerlinClock.nowMs() / 1000L
+        val stops = GermanRailTraceSimulator.sampleMannheimStuttgartUlmStops(nowSec)
+
+        val itin = ResilientItinerary(
+            id = "dep-tight-1",
+            depMin = baseDepMin,
+            scheduledArrMin = baseDepMin + 60,
+            scheduledDurationMin = 60.0,
+            transfers = 1,
+            legs = listOf(
+                LegInfo(
+                    tripId = "t_ice598",
+                    routeShort = "ICE 598",
+                    trainCat = "ICE",
+                    fromId = "s_st",
+                    fromName = "Stuttgart Hbf",
+                    toId = "s_ma",
+                    toName = "Mannheim Hbf",
+                    depMin = baseDepMin,
+                    arrMin = baseDepMin + 37,
+                    depTrack = "10",
+                    arrTrack = "2",
+                    boardingSuggestion = BoardingPositionSuggestion(
+                        bucket = BoardingBucket.MIDDLE,
+                        estimatedSavingsM = 153,
+                        estimatedSavingsSec = 115,
+                        tier = BoardingTier.TIER_B,
+                        confidence = 0.85,
+                        rationale = "Mannheim Hbf transfer central underpass is centrally positioned along the platform",
+                    ),
+                ),
+                LegInfo(
+                    tripId = "t_s3",
+                    routeShort = "S3",
+                    trainCat = "S",
+                    fromId = "s_ma",
+                    fromName = "Mannheim Hbf",
+                    toId = "s_sch",
+                    toName = "Schifferstadt",
+                    depMin = baseDepMin + 42,
+                    arrMin = baseDepMin + 60,
+                    depTrack = "1",
+                    arrTrack = "2",
+                    boardingSuggestion = BoardingPositionSuggestion(
+                        bucket = BoardingBucket.MIDDLE,
+                        estimatedSavingsM = 67,
+                        estimatedSavingsSec = 55,
+                        tier = BoardingTier.TIER_B,
+                        confidence = 0.82,
+                        rationale = "Schifferstadt exit underpass sits near the middle of the platform.",
+                    ),
+                ),
+            ),
+            transferNodes = listOf(
+                TransferNode(
+                    stationId = "s_ma",
+                    stationName = "Mannheim Hbf",
+                    overrideKey = "ma",
+                    scheduledBufferMin = 5,
+                    effectiveBufferMin = 5,
+                    minTransferMin = 3,
+                    catchProb = 0.43,
+                    fallbacks = listOf(
+                        FallbackOption(
+                            nextTripId = "t_fb_s3",
+                            nextRouteShort = "S3",
+                            nextDepMin = baseDepMin + 62,
+                            expectedFinalArrMin = (baseDepMin + 80).toDouble(),
+                            scheduledFinalArrMin = baseDepMin + 80,
+                            triggerProb = 0.57,
+                            jointProb = 0.57,
+                            minTriggerDelayMin = 3,
+                            maxTriggerDelayMin = 30,
+                            missedRouteShort = "S3",
+                            missedDepMin = baseDepMin + 42,
+                        )
+                    ),
+                )
+            ),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 71.0,
+                expectedArrMin = (baseDepMin + 71).toDouble(),
+                cvar90DurationMin = 84.0,
+                cvar90ArrMin = (baseDepMin + 84).toDouble(),
+                probNoMissedTransfer = 0.43,
+                isParetoOptimal = true,
+            ),
+            forecastStatus = ForecastStatus.FULL,
+        )
+        val routeJson = RtrJson.encodeToString(
+            RouteApiResponse(
+                originName = "Stuttgart Hbf",
+                destName = "Schifferstadt",
+                date = BerlinClock.berlinTodayISO(),
+                itineraries = listOf(itin),
+                bestTradeoffId = "dep-tight-1",
+                fastestExpectedDurationMin = 71.0,
+                generations = Generations(1, 1, 1),
+            )
+        )
+        val tripJson = RtrJson.encodeToString(
+            TripTrajectoryResponse(
+                tripId = "t_s3",
+                routeShort = "S3",
+                trainCat = "S",
+                originName = "Mannheim Hbf",
+                terminusName = "Germersheim",
+                totalStops = stops.size,
+                stops = stops,
+            )
+        )
+        val engine = MockEngine { req ->
+            val hdr = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            when (req.url.encodedPath) {
+                "/api/route" -> respond(routeJson, HttpStatusCode.OK, hdr)
+                "/api/trip" -> respond(tripJson, HttpStatusCode.OK, hdr)
+                else -> respond("{}", HttpStatusCode.OK, hdr)
+            }
+        }
+        val apiClient = RtrApiClient(endpoint, createRtrHttpClient(engine), diag)
+        val liveSync = LiveSyncEngine(apiClient, endpoint, scope, diagnosticLog = diag)
+        val dsId = dsCounter.incrementAndGet()
+        val ds = UserPreferencesRepository.createDataStore(fs, scope) { "/ui_tight_$dsId.preferences_pb".toPath() }
+        val prefsRepo = UserPreferencesRepository(ds, isDebug = true)
+        val cache = OfflineSnapshotCache("/ui_tight_cache_$dsId".toPath(), fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = apiClient,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefsRepo,
+            offlineCache = cache,
+            locationProvider = loc,
+            diagnosticLog = diag,
+            platformServices = platform,
+        )
+        controller.start()
+
+        val windowLabel = "${BerlinClock.fmtTime(baseDepMin)} – ${BerlinClock.fmtTime(baseDepMin + 60)}"
+        composeRule.setContent {
+            RtrRootApp(controller = controller, reducedMotion = true)
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText(windowLabel).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText(windowLabel).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("43% · Alt").fetchSemanticsNodes().isNotEmpty()
+        }
+        // Only the tight-transfer leg (ICE 598) shows "Board middle" when collapsed; final leg (S3) does not.
+        composeRule.onAllNodesWithText("Board middle").assertCountEquals(1)
+        composeRule.onNodeWithText("Board middle").assertIsDisplayed()
+
+        // 1 tap on final leg expands its boarding box with "<distance>m closer to <exit> (~<time>)"
+        scrollLazyToText("S3")
+        composeRule.onNodeWithText("S3").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText("67m closer to underpass", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Board middle · 67m closer to underpass (~55s)").assertIsDisplayed()
+
+        // 1 tap on risky "43% · Alt" catch pill opens Plan B Recovery Sheet directly
+        scrollLazyToText("43% · Alt")
+        composeRule.onNodeWithText("43% · Alt").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("Transfer Recovery").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Transfer Recovery").assertIsDisplayed()
+        composeRule.onNodeWithText("Server Plan B").assertIsDisplayed()
     }
 }

@@ -635,6 +635,22 @@ object RtrIcons {
         }
     }
 
+    val OpenInNew: ImageVector by lazy {
+        materialPathIcon("OpenInNew") {
+            moveTo(14f, 3f)
+            verticalLineToRelative(2f)
+            horizontalLineToRelative(3.59f)
+            lineToRelative(-9.83f, 9.83f)
+            lineToRelative(1.41f, 1.41f)
+            lineTo(19f, 6.41f)
+            verticalLineTo(10f)
+            horizontalLineToRelative(2f)
+            verticalLineTo(3f)
+            horizontalLineToRelative(-7f)
+            close()
+        }
+    }
+
     val Share: ImageVector by lazy {
         materialPathIcon("Share") {
             moveTo(18f, 16.08f)

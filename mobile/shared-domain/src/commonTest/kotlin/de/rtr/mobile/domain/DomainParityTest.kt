@@ -744,4 +744,137 @@ class DomainParityTest {
             PlannerDomain.formatCondensedAlternativesSummary(delayedPrimary, listOf(onTime1625)),
         )
     }
+
+    @Test
+    fun boardingExitLabelAndFormatBoardingCloser() {
+        assertEquals(
+            "head concourse",
+            PlannerDomain.boardingExitLabel("Stuttgart Hbf is a terminus station (head concourse at buffer stop)"),
+        )
+        assertEquals(
+            "central underpass",
+            PlannerDomain.boardingExitLabel("Mannheim Hbf transfer central underpass is centrally positioned along the platform"),
+        )
+        assertEquals(
+            "underpass",
+            PlannerDomain.boardingExitLabel("Front coaches exit directly to Vaihingen underpass."),
+        )
+        assertEquals(
+            "overpass",
+            PlannerDomain.boardingExitLabel("Shortest walk to station overpass"),
+        )
+        assertEquals(
+            "escalator",
+            PlannerDomain.boardingExitLabel("Close to escalator at Vaihingen"),
+        )
+        assertEquals(
+            "elevator",
+            PlannerDomain.boardingExitLabel("Near elevator"),
+        )
+        assertEquals(
+            "stairs",
+            PlannerDomain.boardingExitLabel("Closest to stairs"),
+        )
+        assertEquals(
+            "ramp",
+            PlannerDomain.boardingExitLabel("Direct access via ramp"),
+        )
+        assertEquals(
+            "exit",
+            PlannerDomain.boardingExitLabel("No portal keyword here"),
+        )
+
+        fun sug(m: Int, sec: Int, rationale: String) = BoardingPositionSuggestion(
+            bucket = BoardingBucket.FRONT,
+            estimatedSavingsM = m,
+            estimatedSavingsSec = sec,
+            tier = BoardingTier.TIER_B,
+            confidence = 0.85,
+            rationale = rationale,
+        )
+
+        assertEquals(
+            "76m closer to head concourse (~1 min)",
+            PlannerDomain.formatBoardingCloser(sug(76, 65, "Stuttgart Hbf is a terminus station (head concourse at buffer stop)")),
+        )
+        assertEquals(
+            "153m closer to central underpass (~2 min)",
+            PlannerDomain.formatBoardingCloser(sug(153, 115, "Mannheim Hbf transfer central underpass is centrally positioned along the platform")),
+        )
+        assertEquals(
+            "50m closer to exit (~45s)",
+            PlannerDomain.formatBoardingCloser(sug(50, 45, "Shortest walk to exit")),
+        )
+        assertEquals(
+            "0m closer to exit (~0s)",
+            PlannerDomain.formatBoardingCloser(sug(-10, -5, "")),
+        )
+    }
+
+    @Test
+    fun shouldShowBoardingBadgeOnLegOnlyForTightTransfers() {
+        val sug = BoardingPositionSuggestion(
+            bucket = BoardingBucket.MIDDLE,
+            estimatedSavingsM = 120,
+            estimatedSavingsSec = 90,
+            tier = BoardingTier.TIER_B,
+            confidence = 0.85,
+            rationale = "Mannheim Hbf transfer central underpass is centrally positioned along the platform",
+        )
+        val comfortable = makeItinerary(
+            id = "it_comf",
+            depMin = 600,
+            scheduledArrMin = 700,
+            transfers = 1,
+            legs = listOf(
+                makeLeg(tripId = "t1", depMin = 600, arrMin = 640, boardingSuggestion = sug),
+                makeLeg(tripId = "t2", depMin = 650, arrMin = 700, boardingSuggestion = sug),
+            ),
+            transferNodes = listOf(
+                makeTransfer(stationId = "s_hub", scheduledBufferMin = 10, effectiveBufferMin = 10, minTransferMin = 5, catchProb = 0.89),
+            ),
+        )
+        // Comfortable transfer (0.89) -> badge hidden on collapsed leg row
+        assertEquals(false, PlannerDomain.isTightTransfer(comfortable, comfortable.transferNodes[0], 0))
+        assertEquals(false, PlannerDomain.shouldShowBoardingBadgeOnLeg(comfortable, 0, sug))
+        // Final leg (no following transfer) -> badge hidden on collapsed leg row
+        assertEquals(false, PlannerDomain.shouldShowBoardingBadgeOnLeg(comfortable, 1, sug))
+        // Overriding walk time past buffer -> tight!
+        assertEquals(true, PlannerDomain.shouldShowBoardingBadgeOnLeg(comfortable, 0, sug, activeWalkMin = 11))
+
+        val tight = comfortable.copy(
+            id = "it_tight",
+            transferNodes = listOf(
+                makeTransfer(stationId = "s_hub", scheduledBufferMin = 5, effectiveBufferMin = 5, minTransferMin = 3, catchProb = 0.43),
+            ),
+        )
+        assertEquals(true, PlannerDomain.isTightTransfer(tight, tight.transferNodes[0], 0))
+        assertEquals(true, PlannerDomain.shouldShowBoardingBadgeOnLeg(tight, 0, sug))
+        assertEquals(false, PlannerDomain.shouldShowBoardingBadgeOnLeg(tight, 0, null))
+        assertEquals(false, PlannerDomain.shouldShowBoardingBadgeOnLeg(tight, 1, sug))
+
+        val moderate = comfortable.copy(
+            id = "it_mod",
+            transferNodes = listOf(
+                makeTransfer(stationId = "s_hub", scheduledBufferMin = 6, effectiveBufferMin = 6, minTransferMin = 4, catchProb = 0.78),
+            ),
+        )
+        assertEquals(true, PlannerDomain.shouldShowBoardingBadgeOnLeg(moderate, 0, sug))
+
+        val noForecastTight = comfortable.copy(
+            id = "it_nf_tight",
+            transferNodes = listOf(
+                makeTransfer(stationId = "s_hub", scheduledBufferMin = 6, effectiveBufferMin = 6, minTransferMin = 4, catchProb = null),
+            ),
+        )
+        assertEquals(true, PlannerDomain.shouldShowBoardingBadgeOnLeg(noForecastTight, 0, sug))
+
+        val noForecastLoose = comfortable.copy(
+            id = "it_nf_loose",
+            transferNodes = listOf(
+                makeTransfer(stationId = "s_hub", scheduledBufferMin = 20, effectiveBufferMin = 20, minTransferMin = 5, catchProb = null),
+            ),
+        )
+        assertEquals(false, PlannerDomain.shouldShowBoardingBadgeOnLeg(noForecastLoose, 0, sug))
+    }
 }

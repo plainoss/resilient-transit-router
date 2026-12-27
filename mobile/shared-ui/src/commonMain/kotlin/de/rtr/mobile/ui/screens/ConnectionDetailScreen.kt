@@ -1,6 +1,10 @@
 package de.rtr.mobile.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,7 +12,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -59,17 +62,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.rtr.mobile.domain.BerlinClock
@@ -88,15 +92,14 @@ import de.rtr.mobile.ui.charts.CascadeSection
 import de.rtr.mobile.ui.charts.HistogramTab
 import de.rtr.mobile.ui.charts.UnifiedHistograms
 import de.rtr.mobile.ui.components.BadgeTone
-import de.rtr.mobile.ui.components.BoardingPositionStrip
-import de.rtr.mobile.ui.components.LedgerTimeCells
+import de.rtr.mobile.ui.components.BoardingGuidanceBox
+import de.rtr.mobile.ui.components.BoardingPositionPill
 import de.rtr.mobile.ui.components.ProductPill
 import de.rtr.mobile.ui.components.RtrCompactPillButton
 import de.rtr.mobile.ui.components.RtrDeferredUpdatePill
 import de.rtr.mobile.ui.components.TonalBadge
 import de.rtr.mobile.ui.components.TrackBadge
 import de.rtr.mobile.ui.components.formatFeedAge
-import de.rtr.mobile.ui.components.rememberLedgerColumnMetrics
 import de.rtr.mobile.ui.components.semanticToneColors
 import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.state.RtrAppController
@@ -104,6 +107,7 @@ import de.rtr.mobile.ui.state.RtrAppUiState
 import de.rtr.mobile.ui.strings.LocalRtrStrings
 import de.rtr.mobile.ui.theme.LocalRtrColors
 import de.rtr.mobile.ui.theme.RtrTokens
+import de.rtr.mobile.ui.theme.rtrTween
 import de.rtr.mobile.ui.theme.tnum
 import kotlin.math.abs
 import kotlin.math.max
@@ -143,9 +147,8 @@ fun ConnectionDetailScreen(
     var selectedHistOutcome by remember(depId) { mutableStateOf(0) }
     var showRare by remember(depId) { mutableStateOf(false) }
     var histTab by remember(depId) { mutableStateOf(HistogramTab.ARRIVAL) }
-    var editingWalkIdx by remember(depId) { mutableStateOf<Int?>(null) }
     val expandedInlineLegs = remember(depId) { mutableStateMapOf<Int, Boolean>() }
-    val expandedBoardingLegs = remember(depId) { mutableStateMapOf<Int, Boolean>() }
+    val expandedTransfers = remember(depId) { mutableStateMapOf<Int, Boolean>() }
     val listState = rememberLazyListState()
 
     LaunchedEffect(simOpen) {
@@ -170,8 +173,9 @@ fun ConnectionDetailScreen(
         }
     }
 
-    LaunchedEffect(simOpen, editingWalkIdx) {
-        controller.setDeferLiveUpdate("detail-edit", simOpen || editingWalkIdx != null)
+    val hasOpenTransferDrawer = expandedTransfers.values.any { it }
+    LaunchedEffect(simOpen, hasOpenTransferDrawer) {
+        controller.setDeferLiveUpdate("detail-edit", simOpen || hasOpenTransferDrawer)
     }
     DisposableEffect(Unit) {
         onDispose { controller.setDeferLiveUpdate("detail-edit", false) }
@@ -317,7 +321,6 @@ fun ConnectionDetailScreen(
                     lg.liveArrDelayMin != null || lg.liveUpstreamDelayMin != null || lg.liveCanceled
                 )
         }
-        val ledgerLabels = PlannerDomain.ledgerColumnLabels(hasRealLiveLeg, hasSim)
         val isCanceled = PlannerDomain.isItineraryCanceled(it)
         val cancelFlags = PlannerDomain.canceledTimeFlags(it)
         val fontScale = LocalDensity.current.fontScale
@@ -735,358 +738,526 @@ fun ConnectionDetailScreen(
                 }
             }
 
-            // ZONE 2: Unified Vertical Itinerary Spine (DB | Est Ledger)
+            // ZONE 2: Calm Continuous Rail Spine (Option B + C hybrid)
             item(key = "itinerary-spine") {
-                Surface(
-                    shape = RoundedCornerShape(RtrTokens.CardRadius),
-                    color = rtr.cardSurface,
-                    border = BorderStroke(1.dp, rtr.cardBorder),
+                val spineHasOvernight = it.legs.any { lg ->
+                    val dbDep = PlannerDomain.legDbDepDelay(lg) ?: 0
+                    val dbArr = PlannerDomain.legDbArrDelay(lg) ?: 0
+                    val simD = PlannerDomain.simulatedLegDelayMin(lg, simOverrides, uiState.liveOverlay?.simulatedTripIds.orEmpty())
+                    val depEst = if (simD != null && simD > 0) max(PlannerDomain.legEstDepDelay(lg), simD) else PlannerDomain.legEstDepDelay(lg)
+                    val arrEst = PlannerDomain.displayLegEstArrDelay(
+                        lg = lg,
+                        simDelayMin = simD,
+                        isSingleDirectNoDb = it.transfers == 0 && it.legs.size == 1 && !lg.liveCanceled && PlannerDomain.legDbArrDelay(lg) == null,
+                        heroExpectedArrMin = it.metrics.expectedArrMin,
+                    )
+                    lg.depMin !in 0..1439 ||
+                        lg.arrMin !in 0..1439 ||
+                        (lg.depMin + dbDep) !in 0..1439 ||
+                        (lg.arrMin + dbArr) !in 0..1439 ||
+                        (lg.depMin + depEst) !in 0..1439 ||
+                        (lg.arrMin + arrEst) !in 0..1439
+                }
+                val density = LocalDensity.current
+                val textMeasurer = rememberTextMeasurer()
+                val timeStyle = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold).tnum()
+                val sampleTimeWidth = with(density) {
+                    textMeasurer.measure(
+                        if (spineHasOvernight) "+1d 23:59" else "23:59",
+                        style = timeStyle,
+                    ).size.width.toDp()
+                }
+                val timeColWidth = maxOf(if (spineHasOvernight) 58.dp else 44.dp, sampleTimeWidth + 2.dp)
+                val endpointStationStyle = if (isCompactFont) {
+                    MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 13.sp,
+                        lineHeight = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                } else {
+                    MaterialTheme.typography.titleSmall
+                }
+                val inlineStopStyle = if (isCompactFont) {
+                    MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 12.5.sp,
+                        lineHeight = 16.sp,
+                    )
+                } else {
+                    MaterialTheme.typography.bodySmall
+                }
+                val simTripIds = uiState.liveOverlay?.simulatedTripIds.orEmpty()
+                val combinedSimIds = remember(simOverrides, simTripIds) {
+                    (simOverrides.keys + simTripIds).toList()
+                }
+
+                Column(
                     modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(if (isCompactFont) 10.dp else RtrTokens.CardPadding),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
                     ) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                            itemVerticalAlignment = Alignment.CenterVertically,
+                        Text(
+                            "Itinerary & transfers",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(end = 8.dp),
+                        )
+                        val age = if (hasRealLiveLeg) formatFeedAge(uiState.liveOverlay?.feedTimestamp, uiState.planner.nowMs) else ""
+                        Text(
+                            text = listOfNotNull(age.takeIf { it.isNotEmpty() }, "Tap any leg for stops").joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(RtrTokens.CardRadius),
+                        color = rtr.cardSurface,
+                        border = BorderStroke(1.dp, rtr.cardBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(if (isCompactFont) 8.dp else 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Text(
-                                "Itinerary & transfers",
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier.padding(end = 8.dp),
-                            )
-                            val age = if (hasRealLiveLeg) formatFeedAge(uiState.liveOverlay?.feedTimestamp, uiState.planner.nowMs) else ""
-                            Text(
-                                text = listOfNotNull(age.takeIf { it.isNotEmpty() }, ledgerLabels.keyHint).joinToString(" · "),
-                                style = MaterialTheme.typography.bodySmall.tnum(),
-                                color = cs.onSurfaceVariant,
-                            )
-                        }
+                            it.legs.forEachIndexed { li, lg ->
+                                val tn = it.transferNodes.getOrNull(li)
+                                val prod = TransitProductHelper.classifyTransitProduct(lg.routeShort, lg.trainCat)
+                                val prodColor = rtr.productColors(prod)
+                                val dbDepD = PlannerDomain.legDbDepDelay(lg)?.toDouble()
+                                val dbArrD = PlannerDomain.legDbArrDelay(lg)?.toDouble()
+                                val simDelayMin = PlannerDomain.simulatedLegDelayMin(lg, simOverrides, simTripIds)
+                                val depEstD = if (simDelayMin != null && simDelayMin > 0) {
+                                    max(PlannerDomain.legEstDepDelay(lg), simDelayMin).toDouble()
+                                } else {
+                                    PlannerDomain.legEstDepDelay(lg).toDouble()
+                                }
+                                val arrEstD = PlannerDomain.displayLegEstArrDelay(
+                                    lg = lg,
+                                    simDelayMin = simDelayMin,
+                                    isSingleDirectNoDb = it.transfers == 0 && it.legs.size == 1 && !lg.liveCanceled && dbArrD == null,
+                                    heroExpectedArrMin = it.metrics.expectedArrMin,
+                                ).toDouble()
+                                val depDisplayDelay = (dbDepD ?: depEstD).roundToInt()
+                                val arrDisplayDelay = (dbArrD ?: arrEstD).roundToInt()
+                                val hasLiveOnLeg = !lg.liveCanceled && (
+                                    dbDepD != null || dbArrD != null || lg.liveUpstreamDelayMin != null ||
+                                        (simDelayMin != null && simDelayMin > 0)
+                                    )
+                                val depAgrees = if (dbDepD != null) abs(depEstD - dbDepD) < 2.0 else depEstD < 2.0
+                                val arrAgrees = if (dbArrD != null) abs(arrEstD - dbArrD) < 2.0 else arrEstD < 2.0
+                                val hasEstDivergence = !lg.liveCanceled && (!depAgrees || !arrAgrees)
+                                val arrTimeColor = when {
+                                    lg.liveCanceled -> rtr.bad
+                                    arrDisplayDelay >= 10 -> rtr.bad
+                                    arrDisplayDelay >= 1 -> rtr.warn
+                                    hasLiveOnLeg -> rtr.good
+                                    else -> cs.onSurfaceVariant
+                                }
+                                val depTimeColor = when {
+                                    lg.liveCanceled -> cs.onSurfaceVariant
+                                    dbDepD != null && dbDepD.roundToInt() >= 10 -> rtr.bad
+                                    dbDepD != null && dbDepD.roundToInt() >= 1 -> rtr.warn
+                                    else -> cs.onSurface
+                                }
+                                val trackChg = PlannerDomain.legTrackChanged(lg)
+                                val boardingSug = PlannerDomain.effectiveLegBoardingSuggestion(
+                                    legs = it.legs,
+                                    legIdx = li,
+                                    showBoardingTips = uiState.prefs.showBoardingTips,
+                                    simOverrides = simOverrides,
+                                )
+                                val portionWarn = if (simOverrides[lg.tripId]?.canceled == true) {
+                                    null
+                                } else {
+                                    PlannerDomain.legPortionWarningText(lg, boardingSug != null)
+                                }
+                                val ovKeyForLeg = tn?.overrideKey ?: tn?.stationId
+                                val activeWalkForLeg = if (ovKeyForLeg != null) {
+                                    hubWalks[ovKeyForLeg]?.walkMin ?: tn?.minTransferMin
+                                } else {
+                                    null
+                                }
+                                val showCollapsedBoardingBadge = PlannerDomain.shouldShowBoardingBadgeOnLeg(
+                                    it = it,
+                                    legIdx = li,
+                                    boardingSuggestion = boardingSug,
+                                    activeWalkMin = activeWalkForLeg,
+                                    simulatedTripIds = combinedSimIds,
+                                )
 
-                        // Column headers
-                        val spineHasOvernight = it.legs.any { lg ->
-                            val dbDep = PlannerDomain.legDbDepDelay(lg) ?: 0
-                            val dbArr = PlannerDomain.legDbArrDelay(lg) ?: 0
-                            val simD = PlannerDomain.simulatedLegDelayMin(lg, simOverrides, uiState.liveOverlay?.simulatedTripIds.orEmpty())
-                            val depEst = if (simD != null && simD > 0) max(PlannerDomain.legEstDepDelay(lg), simD) else PlannerDomain.legEstDepDelay(lg)
-                            val arrEst = PlannerDomain.displayLegEstArrDelay(
-                                lg = lg,
-                                simDelayMin = simD,
-                                isSingleDirectNoDb = it.transfers == 0 && it.legs.size == 1 && !lg.liveCanceled && PlannerDomain.legDbArrDelay(lg) == null,
-                                heroExpectedArrMin = it.metrics.expectedArrMin,
-                            )
-                            lg.depMin !in 0..1439 ||
-                                lg.arrMin !in 0..1439 ||
-                                (lg.depMin + dbDep) !in 0..1439 ||
-                                (lg.arrMin + dbArr) !in 0..1439 ||
-                                (lg.depMin + depEst) !in 0..1439 ||
-                                (lg.arrMin + arrEst) !in 0..1439
-                        }
-                        val legCardPad = if (isCompactFont) 8.dp else RtrTokens.InnerCardPadding
-                        val ledgerRowGap = if (isCompactFont) 4.dp else 6.dp
-                        val ledgerMetrics = rememberLedgerColumnMetrics(hasKind = false, hasOvernight = spineHasOvernight)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = legCardPad),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(ledgerRowGap),
-                        ) {
-                            Text(
-                                ledgerLabels.leftCol,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cs.onSurfaceVariant,
-                                textAlign = TextAlign.End,
-                                modifier = Modifier.width(ledgerMetrics.leftWidth),
-                            )
-                            Text(
-                                "Est",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cs.onSurfaceVariant,
-                                textAlign = TextAlign.End,
-                                modifier = Modifier.width(ledgerMetrics.estWidth),
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                "Leg / Gl.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cs.onSurfaceVariant,
-                                modifier = Modifier.padding(start = 2.dp),
-                            )
-                        }
-                        HorizontalDivider(color = rtr.subtleDivider)
+                                val tripKey = TripStops.tripCacheKey(lg.tripId, tripDate)
+                                val inlineEntry = uiState.tripCache[tripKey]
+                                val isInlineOpen = expandedInlineLegs[li] == true
+                                val interCount = lg.intermediateStopsCount
+                                val legDurationMin = max(1, lg.arrMin - lg.depMin)
+                                val toggleLegExpand: () -> Unit = {
+                                    val nextOpen = !isInlineOpen
+                                    expandedInlineLegs[li] = nextOpen
+                                    if (nextOpen) {
+                                        controller.loadTrip(lg.tripId, tripDate, false, lg.fromId, lg.toId)
+                                    }
+                                }
 
-                        val endpointStationStyle = if (isCompactFont) {
-                            MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 13.sp,
-                                lineHeight = 17.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        } else {
-                            MaterialTheme.typography.titleSmall
-                        }
-                        val inlineStopStyle = if (isCompactFont) {
-                            MaterialTheme.typography.bodySmall.copy(
-                                fontSize = 12.5.sp,
-                                lineHeight = 16.sp,
-                            )
-                        } else {
-                            MaterialTheme.typography.bodySmall
-                        }
-                        it.legs.forEachIndexed { li, lg ->
-                            val tn = it.transferNodes.getOrNull(li)
-                            val prod = TransitProductHelper.classifyTransitProduct(lg.routeShort, lg.trainCat)
-                            val prodColor = rtr.productColors(prod)
-                            val dbDepD = PlannerDomain.legDbDepDelay(lg)?.toDouble()
-                            val dbArrD = PlannerDomain.legDbArrDelay(lg)?.toDouble()
-                            val simDelayMin = PlannerDomain.simulatedLegDelayMin(lg, simOverrides, uiState.liveOverlay?.simulatedTripIds.orEmpty())
-                            val depEstD = if (simDelayMin != null && simDelayMin > 0) max(PlannerDomain.legEstDepDelay(lg), simDelayMin).toDouble() else PlannerDomain.legEstDepDelay(lg).toDouble()
-                            val arrEstD = PlannerDomain.displayLegEstArrDelay(
-                                lg = lg,
-                                simDelayMin = simDelayMin,
-                                isSingleDirectNoDb = it.transfers == 0 && it.legs.size == 1 && !lg.liveCanceled && dbArrD == null,
-                                heroExpectedArrMin = it.metrics.expectedArrMin,
-                            ).toDouble()
-                            val trackChg = PlannerDomain.legTrackChanged(lg)
-                            val boardingSug = PlannerDomain.effectiveLegBoardingSuggestion(
-                                legs = it.legs,
-                                legIdx = li,
-                                showBoardingTips = uiState.prefs.showBoardingTips,
-                                simOverrides = simOverrides,
-                            )
-                            val portionWarn = if (simOverrides[lg.tripId]?.canceled == true) null else PlannerDomain.legPortionWarningText(lg, boardingSug != null)
-
-                            val tripKey = TripStops.tripCacheKey(lg.tripId, tripDate)
-                            val inlineEntry = uiState.tripCache[tripKey]
-                            val isInlineOpen = expandedInlineLegs[li] == true
-                            val interCount = lg.intermediateStopsCount
-                            val hasInlineStops = interCount == null || interCount > 0
-
-                            Surface(
-                                shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
-                                color = rtr.cardAltSurface,
-                                border = BorderStroke(1.dp, rtr.cardBorder),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                                    val remainingWidth = maxWidth - (legCardPad * 2) - ledgerMetrics.leftWidth - ledgerRowGap - ledgerMetrics.estWidth - (ledgerRowGap * 2) - 12.dp - 2.dp
-                                    val canSpineAlignBoarding = remainingWidth >= 190.dp && !isCompactFont
-
-                                    Column(
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    // 1-tap leg row (calm continuous vertical spine)
+                                    Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(legCardPad),
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(
+                                                role = Role.Button,
+                                                onClickLabel = if (isInlineOpen) "Collapse stops for ${StationUtils.shortHubName(lg.fromName)} to ${StationUtils.shortHubName(lg.toName)}" else "Expand stops for ${StationUtils.shortHubName(lg.fromName)} to ${StationUtils.shortHubName(lg.toName)}",
+                                                onClick = toggleLegExpand,
+                                            )
+                                            .semantics {
+                                                stateDescription = if (isInlineOpen) "Expanded" else "Collapsed"
+                                            }
+                                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                                            .height(IntrinsicSize.Min),
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                        verticalAlignment = Alignment.Top,
                                     ) {
-                                        // Departure stop row with continuous downward spine
-                                        Row(
+                                        // Time column (dep / arr)
+                                        Column(
                                             modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(IntrinsicSize.Min),
-                                            horizontalArrangement = Arrangement.spacedBy(ledgerRowGap),
+                                                .width(timeColWidth)
+                                                .fillMaxHeight(),
+                                            horizontalAlignment = Alignment.End,
+                                            verticalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            Box(
-                                                modifier = Modifier.padding(bottom = 6.dp),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                LedgerTimeCells(
-                                                    schedMin = lg.depMin,
-                                                    estDelayRaw = depEstD,
-                                                    dbDelayRaw = dbDepD,
-                                                    canceled = lg.liveCanceled,
-                                                    hasOvernight = spineHasOvernight,
-                                                )
-                                            }
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(12.dp)
-                                                    .fillMaxHeight(),
-                                                contentAlignment = Alignment.TopCenter,
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .padding(top = 10.dp)
-                                                        .width(2.5.dp)
-                                                        .fillMaxHeight()
-                                                        .background(prodColor.stroke),
-                                                )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .padding(top = 5.dp)
-                                                        .size(10.dp)
-                                                        .clip(CircleShape)
-                                                        .background(rtr.cardAltSurface)
-                                                        .border(2.5.dp, prodColor.stroke, CircleShape),
-                                                )
-                                            }
-                                            FlowRow(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .padding(start = 2.dp, bottom = 8.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                                itemVerticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                Text(
-                                                    text = StationUtils.shortHubName(lg.fromName),
-                                                    style = endpointStationStyle,
-                                                )
-                                                if (!lg.depTrack.isNullOrBlank()) {
-                                                    TrackBadge(track = lg.depTrack!!, changed = trackChg.dep)
-                                                }
-                                            }
+                                            Text(
+                                                text = BerlinClock.fmtTime(lg.depMin + if (dbDepD != null && !lg.liveCanceled) dbDepD.roundToInt() else 0),
+                                                style = timeStyle,
+                                                color = depTimeColor,
+                                                textDecoration = if (lg.liveCanceled) TextDecoration.LineThrough else null,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                textAlign = TextAlign.End,
+                                            )
+                                            Text(
+                                                text = if (lg.liveCanceled) {
+                                                    "skip"
+                                                } else {
+                                                    BerlinClock.fmtTime(lg.arrMin + arrDisplayDelay)
+                                                },
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (arrDisplayDelay >= 1 || lg.liveCanceled) FontWeight.SemiBold else FontWeight.Medium,
+                                                ).tnum(),
+                                                color = arrTimeColor,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                textAlign = TextAlign.End,
+                                            )
                                         }
 
-                                        if (boardingSug != null || portionWarn != null) {
-                                            val isBoardingExpanded = expandedBoardingLegs[li] == true
-                                            val onToggleBoarding: () -> Unit = {
-                                                expandedBoardingLegs[li] = !isBoardingExpanded
-                                            }
-                                            if (canSpineAlignBoarding) {
-                                                val spineOffsetX = ledgerMetrics.leftWidth + ledgerRowGap + ledgerMetrics.estWidth + ledgerRowGap + 6.dp
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .drawBehind {
-                                                            val strokeW = 2.5.dp.toPx()
-                                                            val centerX = spineOffsetX.toPx()
-                                                            drawRect(
-                                                                color = prodColor.stroke,
-                                                                topLeft = Offset(centerX - strokeW / 2f, 0f),
-                                                                size = Size(strokeW, size.height),
-                                                            )
-                                                        },
-                                                    horizontalArrangement = Arrangement.spacedBy(ledgerRowGap),
-                                                ) {
-                                                    Spacer(Modifier.width(ledgerMetrics.leftWidth + ledgerRowGap + ledgerMetrics.estWidth))
-                                                    Spacer(Modifier.width(12.dp))
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .padding(start = 2.dp, bottom = 8.dp),
-                                                    ) {
-                                                        if (boardingSug != null) {
-                                                            BoardingPositionStrip(
-                                                                suggestion = boardingSug,
-                                                                expanded = isBoardingExpanded,
-                                                                onToggleExpanded = onToggleBoarding,
-                                                            )
-                                                        } else if (portionWarn != null) {
-                                                            TonalBadge(text = portionWarn, tone = BadgeTone.MID)
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(bottom = 8.dp),
-                                                ) {
-                                                    if (boardingSug != null) {
-                                                        BoardingPositionStrip(
-                                                            suggestion = boardingSug,
-                                                            expanded = isBoardingExpanded,
-                                                            onToggleExpanded = onToggleBoarding,
-                                                        )
-                                                    } else if (portionWarn != null) {
-                                                        TonalBadge(text = portionWarn, tone = BadgeTone.MID)
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        // Train mid row with continuous vertical spine track
-                                        Row(
+                                        // Continuous vertical rail spine (hollow top dot -> line -> filled bottom dot)
+                                        Box(
                                             modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(IntrinsicSize.Min),
-                                            horizontalArrangement = Arrangement.spacedBy(ledgerRowGap),
+                                                .width(12.dp)
+                                                .fillMaxHeight(),
+                                            contentAlignment = Alignment.Center,
                                         ) {
                                             Box(
                                                 modifier = Modifier
-                                                    .width(ledgerMetrics.leftWidth + 6.dp + ledgerMetrics.estWidth)
-                                                    .padding(top = 2.dp, bottom = 8.dp),
-                                                contentAlignment = Alignment.CenterEnd,
-                                            ) {
-                                                Text(
-                                                    text = "${BerlinClock.fmtDur(max(1, lg.arrMin - lg.depMin))} sched",
-                                                    style = MaterialTheme.typography.bodySmall.tnum(),
-                                                    color = cs.onSurfaceVariant,
-                                                    textAlign = TextAlign.End,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
+                                                    .padding(top = 6.dp, bottom = 6.dp)
+                                                    .width(2.5.dp)
+                                                    .fillMaxHeight()
+                                                    .background(prodColor.stroke),
+                                            )
                                             Box(
                                                 modifier = Modifier
-                                                    .width(12.dp)
-                                                    .fillMaxHeight(),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .width(2.5.dp)
-                                                        .fillMaxHeight()
-                                                        .background(prodColor.stroke),
-                                                )
-                                            }
-                                            Column(
+                                                    .align(Alignment.TopCenter)
+                                                    .padding(top = 3.dp)
+                                                    .size(9.dp)
+                                                    .clip(CircleShape)
+                                                    .background(rtr.cardSurface)
+                                                    .border(2.dp, prodColor.stroke, CircleShape),
+                                            )
+                                            Box(
                                                 modifier = Modifier
-                                                    .weight(1f)
-                                                    .padding(start = 2.dp, bottom = 8.dp),
-                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                    .align(Alignment.BottomCenter)
+                                                    .padding(bottom = 3.dp)
+                                                    .size(9.dp)
+                                                    .clip(CircleShape)
+                                                    .background(prodColor.stroke),
+                                            )
+                                        }
+
+                                        // Main column: from / product+badge / to+chevron
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            // From station row
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
                                             ) {
                                                 FlowRow(
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp),
                                                     itemVerticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text(
+                                                        text = StationUtils.shortHubName(lg.fromName),
+                                                        style = endpointStationStyle,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (!lg.depTrack.isNullOrBlank()) {
+                                                        TrackBadge(track = lg.depTrack!!, changed = trackChg.dep)
+                                                    }
+                                                }
+                                                Text(
+                                                    text = BerlinClock.fmtDur(legDurationMin),
+                                                    style = MaterialTheme.typography.labelSmall.tnum(),
+                                                    color = cs.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
+
+                                            // Product + destination + tight-transfer-only boarding pill
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
                                                 ) {
                                                     ProductPill(lg.routeShort, lg.trainCat)
                                                     if (!lg.terminusName.isNullOrBlank()) {
                                                         Text(
-                                                            "→ ${StationUtils.shortHubName(lg.terminusName)}",
+                                                            text = "→ ${StationUtils.shortHubName(lg.terminusName)}",
                                                             style = MaterialTheme.typography.bodySmall,
                                                             color = cs.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
                                                         )
                                                     }
                                                     if (lg.liveCanceled) {
                                                         TonalBadge("Canceled", BadgeTone.BAD)
-                                                    } else if (lg.isTelemetryMissing == true) {
+                                                    }
+                                                }
+                                                if (showCollapsedBoardingBadge && boardingSug != null) {
+                                                    BoardingPositionPill(suggestion = boardingSug)
+                                                } else if (boardingSug == null && portionWarn != null) {
+                                                    TonalBadge(text = portionWarn, tone = BadgeTone.MID)
+                                                }
+                                            }
+
+                                            // To station row + delay delta + chevron
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                FlowRow(
+                                                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                    itemVerticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text(
+                                                        text = StationUtils.shortHubName(lg.toName),
+                                                        style = endpointStationStyle,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (!lg.arrTrack.isNullOrBlank()) {
+                                                        TrackBadge(track = lg.arrTrack!!, changed = trackChg.arr)
+                                                    }
+                                                    if (!lg.liveCanceled && arrDisplayDelay >= 1) {
+                                                        val prefix = if (dbArrD == null) "Est " else ""
                                                         Text(
-                                                            ForecastDomain.legNoLiveText(lg, arrEstD.roundToInt()),
-                                                            style = MaterialTheme.typography.bodySmall.tnum(),
-                                                            color = cs.onSurfaceVariant,
+                                                            text = "$prefix+${arrDisplayDelay}m",
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp).tnum(),
+                                                            color = if (arrDisplayDelay >= 10) rtr.bad else rtr.warn,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            softWrap = false,
                                                         )
                                                     }
                                                 }
-                                                FlowRow(
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                                ) {
-                                                    if (hasInlineStops) {
-                                                        RtrCompactPillButton(
-                                                            text = interCount?.let { "$it ${if (it == 1) "stop" else "stops"}" } ?: "Stops",
-                                                            onClick = {
-                                                                val nextOpen = !isInlineOpen
-                                                                expandedInlineLegs[li] = nextOpen
-                                                                if (nextOpen) {
-                                                                    controller.loadTrip(lg.tripId, tripDate, false, lg.fromId, lg.toId)
-                                                                }
-                                                            },
-                                                            trailingIcon = if (isInlineOpen) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
-                                                            containerColor = rtr.cardHighestSurface,
-                                                            contentColor = cs.primary,
-                                                            border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.28f)),
-                                                            minHeight = RtrTokens.CompactChipHeight,
-                                                            contentPadding = RtrTokens.CompactChipPadding,
+                                                Icon(
+                                                    imageVector = if (isInlineOpen) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
+                                                    contentDescription = null,
+                                                    tint = if (isInlineOpen) cs.primary else cs.onSurfaceVariant,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // 1-tap expanded leg drawer: boarding details + intermediate stops + Full trip ↗
+                                    AnimatedVisibility(
+                                        visible = isInlineOpen,
+                                        enter = expandVertically(animationSpec = rtrTween<IntSize>(180)) + fadeIn(animationSpec = rtrTween(180)),
+                                        exit = shrinkVertically(animationSpec = rtrTween<IntSize>(160)) + fadeOut(animationSpec = rtrTween(160)),
+                                    ) {
+                                        val drawerIndent = if (isCompactFont) 6.dp else (timeColWidth + 7.dp + 12.dp + 7.dp)
+                                        Surface(
+                                            shape = RoundedCornerShape(11.dp),
+                                            color = rtr.cardAltSurface,
+                                            border = BorderStroke(1.dp, rtr.cardBorder),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = drawerIndent, top = 2.dp, bottom = 6.dp),
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(if (isCompactFont) 8.dp else 10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                if (boardingSug != null) {
+                                                    BoardingGuidanceBox(suggestion = boardingSug)
+                                                } else if (portionWarn != null) {
+                                                    TonalBadge(text = portionWarn, tone = BadgeTone.MID)
+                                                }
+
+                                                if (hasEstDivergence || lg.isTelemetryMissing == true) {
+                                                    val telemetryLine = when {
+                                                        lg.isTelemetryMissing == true ->
+                                                            ForecastDomain.legNoLiveText(lg, arrEstD.roundToInt())
+                                                        else -> buildString {
+                                                            val dbLabel = if (dbDepD != null || dbArrD != null) {
+                                                                "DB ${BerlinClock.fmtTime(lg.depMin + (dbDepD?.roundToInt() ?: 0))}–${BerlinClock.fmtTime(lg.arrMin + (dbArrD?.roundToInt() ?: 0))}"
+                                                            } else {
+                                                                "Sched ${BerlinClock.fmtTime(lg.depMin)}–${BerlinClock.fmtTime(lg.arrMin)}"
+                                                            }
+                                                            append(dbLabel)
+                                                            append(" · Est ~${BerlinClock.fmtTime(lg.depMin + depEstD.roundToInt())}–~${BerlinClock.fmtTime(lg.arrMin + arrEstD.roundToInt())}")
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = telemetryLine,
+                                                        style = MaterialTheme.typography.labelSmall.tnum(),
+                                                        color = cs.onSurfaceVariant,
+                                                    )
+                                                }
+
+                                                if (boardingSug != null || portionWarn != null || hasEstDivergence || lg.isTelemetryMissing == true) {
+                                                    HorizontalDivider(color = rtr.subtleDivider)
+                                                }
+
+                                                val seg = inlineEntry?.data?.let { data ->
+                                                    TripStops.sliceTripStopsBySegment(data.stops, lg.fromId, lg.toId)
+                                                }
+                                                when {
+                                                    inlineEntry?.isRevalidating == true && inlineEntry.data == null -> {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        ) {
+                                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                                            Text("Loading intermediate stops…", style = MaterialTheme.typography.bodySmall)
+                                                        }
+                                                    }
+                                                    inlineEntry?.data == null && inlineEntry?.error != null -> {
+                                                        Row(
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                        ) {
+                                                            Text(
+                                                                inlineEntry.error,
+                                                                style = MaterialTheme.typography.bodySmall,
+                                                                color = rtr.bad,
+                                                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                                            )
+                                                            RtrCompactPillButton(
+                                                                text = "Retry",
+                                                                onClick = { controller.loadTrip(lg.tripId, tripDate, true, lg.fromId, lg.toId) },
+                                                                minHeight = 32.dp,
+                                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                    seg != null && seg.mid.isEmpty() -> {
+                                                        Text(
+                                                            "Nonstop between ${StationUtils.shortHubName(lg.fromName)} and ${StationUtils.shortHubName(lg.toName)}.",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = cs.onSurfaceVariant,
                                                         )
                                                     }
+                                                    seg != null -> {
+                                                        seg.mid.forEach { st ->
+                                                            val arrDb = st.liveArrDelayMin ?: st.liveDelayMin
+                                                            val arrEst = st.expectedArrDelayMin ?: st.expectedDelayMin ?: 0.0
+                                                            val stopDelay = (arrDb ?: arrEst).roundToInt()
+                                                            val stopColor = when {
+                                                                st.liveCanceled -> rtr.bad
+                                                                stopDelay >= 10 -> rtr.bad
+                                                                stopDelay >= 1 -> rtr.warn
+                                                                else -> cs.onSurfaceVariant
+                                                            }
+                                                            Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                            ) {
+                                                                Text(
+                                                                    text = if (st.liveCanceled) "skip" else BerlinClock.fmtTime(st.arrMin + stopDelay),
+                                                                    style = MaterialTheme.typography.labelSmall.tnum(),
+                                                                    color = stopColor,
+                                                                    maxLines = 1,
+                                                                    softWrap = false,
+                                                                    modifier = Modifier.defaultMinSize(minWidth = 36.dp),
+                                                                )
+                                                                Text(
+                                                                    text = st.stationName,
+                                                                    style = inlineStopStyle,
+                                                                    color = cs.onSurface,
+                                                                    textDecoration = if (st.liveCanceled) TextDecoration.LineThrough else null,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                    modifier = Modifier.weight(1f),
+                                                                )
+                                                                if (!st.track.isNullOrBlank()) {
+                                                                    TrackBadge(st.track!!, st.trackChanged == true)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                val shownStopCount = seg?.mid?.size ?: interCount
+                                                val stopCountLabel = when (shownStopCount) {
+                                                    null -> "Intermediate stops"
+                                                    0 -> "Direct · no intermediate stops"
+                                                    1 -> "1 intermediate stop"
+                                                    else -> "$shownStopCount intermediate stops"
+                                                }
+                                                FlowRow(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(top = 2.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                    itemVerticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text(
+                                                        text = stopCountLabel,
+                                                        style = MaterialTheme.typography.labelSmall.tnum(),
+                                                        color = cs.onSurfaceVariant,
+                                                        modifier = Modifier.padding(end = 8.dp),
+                                                    )
                                                     RtrCompactPillButton(
-                                                        text = "Full trip →",
+                                                        text = "Full trip",
                                                         onClick = { controller.openTripTrajectory(it.id, lg.tripId, tripDate) },
+                                                        trailingIcon = RtrIcons.OpenInNew,
                                                         containerColor = rtr.cardHighestSurface,
                                                         contentColor = cs.primary,
                                                         border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.28f)),
@@ -1096,386 +1267,294 @@ fun ConnectionDetailScreen(
                                                 }
                                             }
                                         }
+                                    }
+                                }
 
-                                        // Inline expanded intermediate stops
-                                        AnimatedVisibility(visible = isInlineOpen) {
-                                            Surface(
-                                                shape = RoundedCornerShape(RtrTokens.StripRadius),
-                                                color = rtr.cardHighestSurface,
-                                                border = BorderStroke(1.dp, rtr.cardBorder),
+                                // Compact Transfer Band (1 tap band -> stepper + Plan B + Reset; 1 tap risky pill -> Plan B recovery)
+                                if (tn != null) {
+                                    val hubShort = StationUtils.shortHubName(tn.hubName ?: tn.stationName)
+                                    val ovKey = tn.overrideKey ?: tn.stationId
+                                    val defWalk = tn.defaultWalkMin ?: tn.minTransferMin
+                                    val floorWalk = tn.floorWalkMin ?: defWalk
+                                    val ovWalkMin = hubWalks[ovKey]?.walkMin
+                                    val isDetailLoading = uiState.planner.loading || uiState.planner.isRevalidating
+                                    val isResettingWalk = ovWalkMin == null && tn.isUserOverride == true && isDetailLoading
+                                    val isWalkPending = PlannerDomain.isTransferWalkPending(tn, ovWalkMin, isDetailLoading)
+                                    val activeWalkMin = ovWalkMin ?: if (isResettingWalk) defWalk else tn.minTransferMin
+                                    val isCustomWalk = ovWalkMin != null || (tn.isUserOverride == true && !isDetailLoading)
+                                    val stepWalk: (Int) -> Unit = { nextMin ->
+                                        if (PlannerDomain.shouldResetHubWalkOnStep(nextMin, defWalk)) {
+                                            controller.resetHubWalk(ovKey)
+                                        } else {
+                                            controller.setHubWalk(ovKey, nextMin, hubShort)
+                                        }
+                                    }
+                                    val effBuf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+                                    val isWalkTooLong = activeWalkMin > effBuf
+                                    val risk = PlannerDomain.transferRiskAssessment(it, tn, li, combinedSimIds)
+                                    val isBadRisk = isWalkTooLong || risk.level == RiskLevel.BAD
+                                    val isMidRisk = !isBadRisk && risk.level == RiskLevel.MID
+                                    val isRisky = isBadRisk || isMidRisk
+                                    val isXferOpen = expandedTransfers[li] == true
+                                    val toggleTransfer: () -> Unit = {
+                                        expandedTransfers[li] = !isXferOpen
+                                        selectedTransferIdx = li
+                                        selectedHistOutcome = 0
+                                        histTab = HistogramTab.TRANSFER
+                                    }
+                                    val openRecovery: () -> Unit = {
+                                        val nextLegDep = it.legs.getOrNull(li + 1)?.depMin
+                                        controller.openRecoverySheet(
+                                            stationId = tn.stationId,
+                                            stationName = tn.hubName ?: tn.stationName,
+                                            scheduledTransferDepMin = nextLegDep,
+                                            fallbacks = tn.fallbacks,
+                                            planScheduledArrMin = it.scheduledArrMin,
+                                            originCancelFallbacks = emptyList(),
+                                            transferNode = tn,
+                                            destName = it.legs.lastOrNull()?.toName,
+                                            depId = it.id,
+                                        )
+                                    }
+                                    val bandBg = when {
+                                        isBadRisk -> rtr.badContainer.copy(alpha = if (rtr.isDark) 0.28f else 0.45f)
+                                        isMidRisk -> rtr.warnContainer.copy(alpha = if (rtr.isDark) 0.24f else 0.40f)
+                                        else -> rtr.cardAltSurface
+                                    }
+                                    val bandBorder = when {
+                                        isXferOpen -> cs.primary
+                                        isBadRisk -> rtr.bad.copy(alpha = 0.50f)
+                                        li == selectedTransferIdx && it.transferNodes.size > 1 -> cs.primary.copy(alpha = 0.65f)
+                                        else -> rtr.cardBorder
+                                    }
+                                    val (pillBg, pillFg) = when {
+                                        isBadRisk -> rtr.badContainer to rtr.onBadContainer
+                                        isMidRisk -> rtr.warnContainer to rtr.onWarnContainer
+                                        risk.level == RiskLevel.NONE -> rtr.cardHighestSurface to cs.onSurfaceVariant
+                                        else -> rtr.goodContainer to rtr.onGoodContainer
+                                    }
+                                    val catchPillText = when {
+                                        isWalkTooLong -> "Too tight · Alt"
+                                        tn.catchProb != null && isRisky -> "${PlannerDomain.pct(tn.catchProb)} · Alt"
+                                        tn.catchProb != null -> PlannerDomain.pct(tn.catchProb)
+                                        isRisky -> "${fcLabel.short} · Alt"
+                                        else -> fcLabel.short
+                                    }
+
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(11.dp),
+                                            color = bandBg,
+                                            border = BorderStroke(1.dp, bandBorder),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(vertical = 4.dp),
+                                                    .padding(start = 6.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .defaultMinSize(minHeight = 44.dp)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .clickable(
+                                                            role = Role.Button,
+                                                            onClickLabel = if (isXferOpen) "Collapse transfer options at $hubShort" else "Expand transfer options at $hubShort",
+                                                            onClick = toggleTransfer,
+                                                        )
+                                                        .semantics {
+                                                            stateDescription = if (isXferOpen) "Expanded" else "Collapsed"
+                                                        }
+                                                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    Icon(
+                                                        RtrIcons.Walk,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(14.dp),
+                                                        tint = when {
+                                                            isBadRisk -> rtr.bad
+                                                            isMidRisk -> rtr.warn
+                                                            else -> cs.onSurfaceVariant
+                                                        },
+                                                    )
+                                                    Text(
+                                                        text = "${effBuf}m at $hubShort · ${activeWalkMin}m walk${if (isCustomWalk) "*" else ""}",
+                                                        style = MaterialTheme.typography.bodySmall.tnum(),
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = cs.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false),
+                                                    )
+                                                    Icon(
+                                                        imageVector = if (isXferOpen) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
+                                                        contentDescription = null,
+                                                        tint = if (isXferOpen) cs.primary else cs.onSurfaceVariant,
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                }
+                                                Surface(
+                                                    onClick = if (isRisky) openRecovery else toggleTransfer,
+                                                    shape = RoundedCornerShape(RtrTokens.PillRadius),
+                                                    color = pillBg,
+                                                    modifier = Modifier
+                                                        .defaultMinSize(minHeight = 32.dp)
+                                                        .semantics {
+                                                            contentDescription = if (isRisky) {
+                                                                "Open Plan B recovery for $hubShort ($catchPillText)"
+                                                            } else {
+                                                                "Transfer catch probability $catchPillText at $hubShort"
+                                                            }
+                                                        },
+                                                ) {
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = catchPillText,
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp).tnum(),
+                                                            color = pillFg,
+                                                            fontWeight = FontWeight.Bold,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        AnimatedVisibility(
+                                            visible = isXferOpen,
+                                            enter = expandVertically(animationSpec = rtrTween<IntSize>(180)) + fadeIn(animationSpec = rtrTween(180)),
+                                            exit = shrinkVertically(animationSpec = rtrTween<IntSize>(160)) + fadeOut(animationSpec = rtrTween(160)),
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(11.dp),
+                                                color = rtr.cardAltSurface,
+                                                border = BorderStroke(1.dp, rtr.cardBorder),
+                                                modifier = Modifier.fillMaxWidth(),
                                             ) {
                                                 Column(
                                                     modifier = Modifier.padding(if (isCompactFont) 8.dp else 10.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                                 ) {
-                                                    when {
-                                                        inlineEntry?.isRevalidating == true && inlineEntry.data == null -> {
-                                                            Row(
-                                                                verticalAlignment = Alignment.CenterVertically,
-                                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                            ) {
-                                                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                                                Text("Loading intermediate stops…", style = MaterialTheme.typography.bodySmall)
-                                                            }
+                                                    val walkLabelTxt = if (isWalkPending) {
+                                                        "Walk time (updating… · default ${defWalk}m · min ~${floorWalk}m)"
+                                                    } else {
+                                                        "Walk time (default ${defWalk}m · min ~${floorWalk}m)"
+                                                    }
+                                                    FlowRow(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                        itemVerticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Text(
+                                                            text = walkLabelTxt,
+                                                            style = MaterialTheme.typography.bodySmall.tnum(),
+                                                            color = cs.onSurfaceVariant,
+                                                            modifier = Modifier.padding(end = 8.dp),
+                                                        )
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        ) {
+                                                            OutlinedButton(
+                                                                onClick = { stepWalk(max(2, activeWalkMin - 1)) },
+                                                                enabled = activeWalkMin > 2,
+                                                                shape = CircleShape,
+                                                                contentPadding = PaddingValues(0.dp),
+                                                                modifier = Modifier
+                                                                    .size(36.dp)
+                                                                    .semantics { contentDescription = "Decrease walk time at $hubShort" },
+                                                            ) { Text("−", fontSize = 16.sp, maxLines = 1, softWrap = false) }
+                                                            Text(
+                                                                text = "${activeWalkMin}m",
+                                                                style = MaterialTheme.typography.titleSmall.tnum(),
+                                                                fontWeight = FontWeight.Bold,
+                                                                modifier = Modifier.defaultMinSize(minWidth = 30.dp),
+                                                                textAlign = TextAlign.Center,
+                                                            )
+                                                            OutlinedButton(
+                                                                onClick = { stepWalk(min(45, activeWalkMin + 1)) },
+                                                                enabled = activeWalkMin < 45,
+                                                                shape = CircleShape,
+                                                                contentPadding = PaddingValues(0.dp),
+                                                                modifier = Modifier
+                                                                    .size(36.dp)
+                                                                    .semantics { contentDescription = "Increase walk time at $hubShort" },
+                                                            ) { Text("+", fontSize = 16.sp, maxLines = 1, softWrap = false) }
                                                         }
-                                                        inlineEntry?.data == null && inlineEntry?.error != null -> {
-                                                            Row(
-                                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                                verticalAlignment = Alignment.CenterVertically,
-                                                                modifier = Modifier.fillMaxWidth(),
-                                                            ) {
-                                                                Text(inlineEntry.error, style = MaterialTheme.typography.bodySmall, color = rtr.bad, modifier = Modifier.weight(1f))
-                                                                RtrCompactPillButton(
-                                                                    text = "Retry",
-                                                                    onClick = { controller.loadTrip(lg.tripId, tripDate, true, lg.fromId, lg.toId) },
-                                                                    minHeight = 32.dp,
-                                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                                                )
+                                                    }
+
+                                                    if (tn.isTier1Systemanschluss == true ||
+                                                        (tn.likelyHoldMaxMin != null && tn.likelyHoldMaxMin!! > 0) ||
+                                                        !tn.platformWalkLabel.isNullOrBlank() ||
+                                                        (!isWalkTooLong && uiState.prefs.showBoardingTips && PlannerDomain.shouldShowGuidedCatchHint(tn))
+                                                    ) {
+                                                        FlowRow(
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                        ) {
+                                                            if (tn.isTier1Systemanschluss == true) {
+                                                                TonalBadge("Systemanschluss", BadgeTone.BRAND)
                                                             }
-                                                        }
-                                                        inlineEntry?.data != null -> {
-                                                            val seg = TripStops.sliceTripStopsBySegment(inlineEntry.data.stops, lg.fromId, lg.toId)
-                                                            if (seg.mid.isEmpty()) {
-                                                                Text(
-                                                                    "Nonstop between ${StationUtils.shortHubName(lg.fromName)} and ${StationUtils.shortHubName(lg.toName)}.",
-                                                                    style = MaterialTheme.typography.bodySmall,
-                                                                    color = cs.onSurfaceVariant,
-                                                                )
-                                                            } else {
-                                                                seg.mid.forEach { st ->
-                                                                    val arrDb = st.liveArrDelayMin ?: st.liveDelayMin
-                                                                    val arrEst = st.expectedArrDelayMin ?: st.expectedDelayMin ?: 0.0
-                                                                    Row(
-                                                                        verticalAlignment = Alignment.CenterVertically,
-                                                                        horizontalArrangement = Arrangement.spacedBy(if (isCompactFont) 4.dp else 8.dp),
-                                                                        modifier = Modifier.fillMaxWidth(),
-                                                                    ) {
-                                                                        LedgerTimeCells(
-                                                                            kind = null,
-                                                                            schedMin = st.arrMin,
-                                                                            estDelayRaw = arrEst,
-                                                                            dbDelayRaw = arrDb,
-                                                                            canceled = st.liveCanceled,
-                                                                            hasOvernight = spineHasOvernight,
-                                                                        )
-                                                                        FlowRow(
-                                                                            modifier = Modifier.weight(1f),
-                                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                                                                            itemVerticalAlignment = Alignment.CenterVertically,
-                                                                        ) {
-                                                                            Text(
-                                                                                text = st.stationName,
-                                                                                style = inlineStopStyle,
-                                                                            )
-                                                                            if (!st.track.isNullOrBlank()) {
-                                                                                TrackBadge(st.track!!, st.trackChanged == true)
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
+                                                            if (tn.likelyHoldMaxMin != null && tn.likelyHoldMaxMin!! > 0) {
+                                                                TonalBadge("Likely held up to ~${tn.likelyHoldMaxMin}m", BadgeTone.GOOD)
+                                                            }
+                                                            if (!tn.platformWalkLabel.isNullOrBlank()) {
+                                                                TonalBadge(tn.platformWalkLabel!!, BadgeTone.NEUTRAL)
+                                                            }
+                                                            if (!isWalkTooLong && uiState.prefs.showBoardingTips && PlannerDomain.shouldShowGuidedCatchHint(tn)) {
+                                                                TonalBadge("${PlannerDomain.pct(tn.guidedCatchProb)} w/ boarding tip", BadgeTone.GOOD)
                                                             }
                                                         }
                                                     }
-                                                }
-                                            }
-                                        }
 
-                                        // Arrival stop row with continuous upward spine into filled dot
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(IntrinsicSize.Min),
-                                            horizontalArrangement = Arrangement.spacedBy(ledgerRowGap),
-                                        ) {
-                                            LedgerTimeCells(
-                                                schedMin = lg.arrMin,
-                                                estDelayRaw = arrEstD,
-                                                dbDelayRaw = dbArrD,
-                                                canceled = lg.liveCanceled,
-                                                hasOvernight = spineHasOvernight,
-                                            )
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(12.dp)
-                                                    .fillMaxHeight(),
-                                                contentAlignment = Alignment.TopCenter,
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .width(2.5.dp)
-                                                        .height(10.dp)
-                                                        .background(prodColor.stroke),
-                                                )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .padding(top = 5.dp)
-                                                        .size(10.dp)
-                                                        .clip(CircleShape)
-                                                        .background(prodColor.stroke),
-                                                )
-                                            }
-                                            FlowRow(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .padding(start = 2.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                                itemVerticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                Text(
-                                                    text = StationUtils.shortHubName(lg.toName),
-                                                    style = endpointStationStyle,
-                                                )
-                                                if (!lg.arrTrack.isNullOrBlank()) {
-                                                    TrackBadge(track = lg.arrTrack!!, changed = trackChg.arr)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Interactive Transfer Node
-                            if (tn != null) {
-                                val hubShort = StationUtils.shortHubName(tn.hubName ?: tn.stationName)
-                                val ovKey = tn.overrideKey ?: tn.stationId
-                                val defWalk = tn.defaultWalkMin ?: tn.minTransferMin
-                                val floorWalk = tn.floorWalkMin ?: defWalk
-                                val ovWalkMin = hubWalks[ovKey]?.walkMin
-                                val isDetailLoading = uiState.planner.loading || uiState.planner.isRevalidating
-                                val isResettingWalk = ovWalkMin == null && tn.isUserOverride == true && isDetailLoading
-                                val isWalkPending = PlannerDomain.isTransferWalkPending(tn, ovWalkMin, isDetailLoading)
-                                val activeWalkMin = ovWalkMin ?: if (isResettingWalk) defWalk else tn.minTransferMin
-                                val isCustomWalk = ovWalkMin != null || (tn.isUserOverride == true && !isDetailLoading)
-                                val stepWalk: (Int) -> Unit = { nextMin ->
-                                    if (PlannerDomain.shouldResetHubWalkOnStep(nextMin, defWalk)) {
-                                        controller.resetHubWalk(ovKey)
-                                    } else {
-                                        controller.setHubWalk(ovKey, nextMin, hubShort)
-                                    }
-                                }
-                                val effBuf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
-                                val isWalkTooLong = activeWalkMin > effBuf
-                                val risk = PlannerDomain.transferRiskAssessment(it, tn, li, simOverrides.keys.toList())
-                                val riskTone = when {
-                                    isWalkTooLong -> BadgeTone.BAD
-                                    risk.level == RiskLevel.BAD -> BadgeTone.BAD
-                                    risk.level == RiskLevel.MID -> BadgeTone.MID
-                                    risk.level == RiskLevel.NONE -> BadgeTone.NEUTRAL
-                                    else -> BadgeTone.GOOD
-                                }
-                                val isEditingWalk = editingWalkIdx == li
-
-                                Surface(
-                                    shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
-                                    color = rtr.cardAltSurface,
-                                    border = BorderStroke(
-                                        width = if (li == selectedTransferIdx) 1.5.dp else 1.dp,
-                                        color = if (li == selectedTransferIdx) cs.primary else rtr.cardBorder,
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            selectedTransferIdx = li
-                                            selectedHistOutcome = 0
-                                            histTab = HistogramTab.TRANSFER
-                                        },
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(RtrTokens.InnerCardPadding),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                modifier = Modifier.weight(1f).padding(end = 8.dp),
-                                            ) {
-                                                Icon(RtrIcons.Walk, contentDescription = null, modifier = Modifier.size(15.dp), tint = cs.onSurfaceVariant)
-                                                Text(
-                                                    text = "${effBuf}m transfer at $hubShort",
-                                                    style = MaterialTheme.typography.titleSmall.tnum(),
-                                                )
-                                            }
-                                            TonalBadge(
-                                                text = when {
-                                                    isWalkTooLong -> "Too tight"
-                                                    tn.catchProb != null -> "${PlannerDomain.pct(tn.catchProb)} catch"
-                                                    else -> fcLabel.short
-                                                },
-                                                tone = riskTone,
-                                            )
-                                        }
-
-                                        if (tn.isTier1Systemanschluss == true ||
-                                            (tn.likelyHoldMaxMin != null && tn.likelyHoldMaxMin!! > 0) ||
-                                            !tn.platformWalkLabel.isNullOrBlank() ||
-                                            (!isWalkTooLong && uiState.prefs.showBoardingTips && PlannerDomain.shouldShowGuidedCatchHint(tn))
-                                        ) {
-                                            FlowRow(
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                            ) {
-                                                if (tn.isTier1Systemanschluss == true) {
-                                                    TonalBadge("Systemanschluss", BadgeTone.BRAND)
-                                                }
-                                                if (tn.likelyHoldMaxMin != null && tn.likelyHoldMaxMin!! > 0) {
-                                                    TonalBadge("Likely held up to ~${tn.likelyHoldMaxMin}m", BadgeTone.GOOD)
-                                                }
-                                                if (!tn.platformWalkLabel.isNullOrBlank()) {
-                                                    TonalBadge(tn.platformWalkLabel!!, BadgeTone.NEUTRAL)
-                                                }
-                                                if (!isWalkTooLong && uiState.prefs.showBoardingTips && PlannerDomain.shouldShowGuidedCatchHint(tn)) {
-                                                    TonalBadge("${PlannerDomain.pct(tn.guidedCatchProb)} w/ boarding tip", BadgeTone.GOOD)
-                                                }
-                                            }
-                                        }
-
-                                        if (risk.reason.isNotBlank()) {
-                                            Text(
-                                                text = risk.reason,
-                                                style = MaterialTheme.typography.bodySmall.tnum(),
-                                                color = if (risk.level == RiskLevel.BAD) rtr.bad else cs.onSurfaceVariant,
-                                            )
-                                        }
-
-                                        // Walk-vs-margin split bar + concise summary
-                                        Column(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalArrangement = Arrangement.spacedBy(5.dp),
-                                        ) {
-                                            val totalSpan = max(effBuf, activeWalkMin).coerceAtLeast(1)
-                                            val walkFraction = (activeWalkMin.toFloat() / totalSpan.toFloat()).coerceIn(0.12f, 1f)
-                                            val marginColor = when {
-                                                isWalkTooLong || risk.level == RiskLevel.BAD -> rtr.bad
-                                                risk.level == RiskLevel.MID -> rtr.warn
-                                                else -> rtr.good
-                                            }
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(6.dp)
-                                                    .clip(RoundedCornerShape(RtrTokens.PillRadius))
-                                                    .background(rtr.cardHighestSurface),
-                                            ) {
-                                                Row(modifier = Modifier.fillMaxSize()) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .weight(walkFraction)
-                                                            .fillMaxHeight()
-                                                            .background(cs.outline.copy(alpha = 0.65f)),
-                                                    )
-                                                    val marginFraction = (1f - walkFraction).coerceAtLeast(0f)
-                                                    if (marginFraction > 0.01f && !isWalkTooLong) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .weight(marginFraction)
-                                                                .fillMaxHeight()
-                                                                .background(marginColor),
+                                                    if (risk.reason.isNotBlank()) {
+                                                        Text(
+                                                            text = risk.reason,
+                                                            style = MaterialTheme.typography.bodySmall.tnum(),
+                                                            color = if (isBadRisk) rtr.bad else cs.onSurfaceVariant,
                                                         )
                                                     }
-                                                }
-                                            }
-                                            Text(
-                                                text = if (isWalkPending) {
-                                                    "Walk: ${activeWalkMin}m (updating… · default ${defWalk}m · min ~${floorWalk}m)"
-                                                } else {
-                                                    "Walk: ${activeWalkMin}m (default ${defWalk}m · min ~${floorWalk}m)"
-                                                },
-                                                style = MaterialTheme.typography.bodySmall.tnum(),
-                                                color = cs.onSurfaceVariant,
-                                            )
-                                            FlowRow(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                RtrCompactPillButton(
-                                                    text = "Recovery options",
-                                                    onClick = {
-                                                        val nextLegDep = it.legs.getOrNull(li + 1)?.depMin
-                                                        controller.openRecoverySheet(
-                                                            stationId = tn.stationId,
-                                                            stationName = tn.hubName ?: tn.stationName,
-                                                            scheduledTransferDepMin = nextLegDep,
-                                                            fallbacks = tn.fallbacks,
-                                                            planScheduledArrMin = it.scheduledArrMin,
-                                                            originCancelFallbacks = emptyList(),
-                                                            transferNode = tn,
-                                                            destName = it.legs.lastOrNull()?.toName,
-                                                            depId = it.id,
-                                                        )
-                                                    },
-                                                    containerColor = cs.secondaryContainer,
-                                                    contentColor = cs.onSecondaryContainer,
-                                                    minHeight = RtrTokens.CompactPillMinHeight,
-                                                    contentPadding = RtrTokens.CompactPillPadding,
-                                                )
-                                                RtrCompactPillButton(
-                                                    text = if (isEditingWalk) "Done" else "Edit walk",
-                                                    onClick = { editingWalkIdx = if (isEditingWalk) null else li },
-                                                    containerColor = Color.Transparent,
-                                                    contentColor = cs.primary,
-                                                    border = BorderStroke(1.dp, cs.outlineVariant),
-                                                    minHeight = RtrTokens.CompactPillMinHeight,
-                                                    contentPadding = RtrTokens.CompactPillPadding,
-                                                )
-                                                if (isCustomWalk) {
-                                                    RtrCompactPillButton(
-                                                        text = "Reset",
-                                                        onClick = {
-                                                            controller.resetHubWalk(ovKey)
-                                                            editingWalkIdx = null
-                                                        },
-                                                        containerColor = Color.Transparent,
-                                                        contentColor = rtr.bad,
-                                                        border = BorderStroke(1.dp, rtr.bad.copy(alpha = 0.45f)),
-                                                        minHeight = RtrTokens.CompactPillMinHeight,
-                                                        contentPadding = RtrTokens.CompactPillPadding,
-                                                    )
-                                                }
-                                            }
-                                        }
 
-                                        AnimatedVisibility(visible = isEditingWalk) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                OutlinedButton(
-                                                    onClick = { stepWalk(max(2, activeWalkMin - 1)) },
-                                                    enabled = activeWalkMin > 2,
-                                                    shape = CircleShape,
-                                                    contentPadding = PaddingValues(0.dp),
-                                                    modifier = Modifier
-                                                        .size(40.dp)
-                                                        .semantics { contentDescription = "Decrease walk time at $hubShort" },
-                                                ) { Text("−", fontSize = 18.sp, maxLines = 1, softWrap = false) }
-                                                Text(
-                                                    text = "${activeWalkMin}m",
-                                                    style = MaterialTheme.typography.titleMedium.tnum(),
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.defaultMinSize(minWidth = 40.dp),
-                                                    textAlign = TextAlign.Center,
-                                                )
-                                                OutlinedButton(
-                                                    onClick = { stepWalk(min(45, activeWalkMin + 1)) },
-                                                    enabled = activeWalkMin < 45,
-                                                    shape = CircleShape,
-                                                    contentPadding = PaddingValues(0.dp),
-                                                    modifier = Modifier
-                                                        .size(40.dp)
-                                                        .semantics { contentDescription = "Increase walk time at $hubShort" },
-                                                ) { Text("+", fontSize = 18.sp, maxLines = 1, softWrap = false) }
+                                                    FlowRow(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                    ) {
+                                                        RtrCompactPillButton(
+                                                            text = "Plan B recovery",
+                                                            onClick = openRecovery,
+                                                            leadingIcon = RtrIcons.Info,
+                                                            containerColor = cs.secondaryContainer,
+                                                            contentColor = cs.onSecondaryContainer,
+                                                            minHeight = RtrTokens.CompactPillMinHeight,
+                                                            contentPadding = RtrTokens.CompactPillPadding,
+                                                        )
+                                                        if (isCustomWalk) {
+                                                            RtrCompactPillButton(
+                                                                text = "Reset to ${defWalk}m",
+                                                                onClick = { controller.resetHubWalk(ovKey) },
+                                                                containerColor = Color.Transparent,
+                                                                contentColor = rtr.bad,
+                                                                border = BorderStroke(1.dp, rtr.bad.copy(alpha = 0.45f)),
+                                                                minHeight = RtrTokens.CompactPillMinHeight,
+                                                                contentPadding = RtrTokens.CompactPillPadding,
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
