@@ -79,14 +79,20 @@ import kotlin.test.assertTrue
 private class FakeLocationProvider : LocationProvider {
     private val _fixes = MutableSharedFlow<LocationFix>(extraBufferCapacity = 32)
     var lastKnown: LocationFix? = null
+    var locationEnabled: Boolean = true
+    var currentFixOverride: (suspend () -> LocationFix?)? = null
+    val subscriberCount: Int get() = _fixes.subscriptionCount.value
 
     fun emit(fix: LocationFix) {
         lastKnown = fix
         _fixes.tryEmit(fix)
     }
 
+    override fun isLocationEnabled(): Boolean = locationEnabled
     override fun observeFixes(config: LocationRequestConfig): Flow<LocationFix> = _fixes.asSharedFlow()
     override suspend fun getLastKnownFix(allowMock: Boolean): LocationFix? = lastKnown
+    override suspend fun getCurrentFix(maxAgeMs: Long, timeoutMs: Long, allowMock: Boolean): LocationFix? =
+        currentFixOverride?.invoke() ?: super.getCurrentFix(maxAgeMs, timeoutMs, allowMock)
 }
 
 private class TestPlatformServices(
@@ -857,6 +863,106 @@ class RtrAppControllerTest {
             val resolved = PlannerDomain.resolvePruning(merged.itineraries, merged)
             assertEquals(listOf("p1_fast", "p2_fast"), resolved.kept.map { it.id })
             assertTrue("p2_overtaken" in resolved.hiddenBy)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun gpsLocationDisabledFailsFastAndStaleCacheIsIgnored() = runBlocking {
+        val loc = FakeLocationProvider()
+        loc.locationEnabled = false
+        val platform = TestPlatformServices(isDebug = true, locationPermission = LocationPermissionStatus.GRANTED_FINE)
+        val (controller, scope, _) = createController(isDebug = true, locProvider = loc, platform = platform)
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+
+            // 1. pickNearestStation fails fast when device location toggle is off
+            controller.pickNearestStation("from")
+            awaitCondition { controller.state.value.planner.nearestError != null }
+            assertTrue(controller.state.value.planner.nearestError!!.contains("turned off", ignoreCase = true))
+
+            // 2. Mode B fails fast with locationDisabled = true
+            controller.openModeBSheet(autoIdentify = true)
+            awaitCondition { controller.state.value.modeB.error != null }
+            assertTrue(controller.state.value.modeB.locationDisabled)
+            assertFalse(controller.state.value.modeB.loading)
+
+            // 3. Turn location back on, seed a stale (>60s) cached fix, then emit 2 fresh live fixes -> exits early without hanging!
+            loc.locationEnabled = true
+            val nowMs = BerlinClock.nowMs()
+            loc.lastKnown = LocationFix(52.5255, 13.3695, 10.0, speedMps = 0.2, timestampMs = nowMs - 120_000L, isMock = true)
+            controller.runModeBIdentification()
+            awaitCondition { loc.subscriberCount > 0 }
+            val bearing = GeoMath.initialBearingDeg(52.525589, 13.369548, 52.4750, 13.3653)
+            loc.emit(LocationFix(52.5150, 13.3687, 10.0, speedMps = 26.0, bearingDeg = bearing, timestampMs = nowMs - 5_000L, isMock = true))
+            loc.emit(LocationFix(52.5000, 13.3674, 10.0, speedMps = 28.0, bearingDeg = bearing, timestampMs = nowMs, isMock = true))
+            awaitCondition(timeoutMs = 2_500L) { controller.state.value.modeB.result != null }
+            assertEquals("ICE 1007", controller.state.value.modeB.result?.primaryMatch?.departure?.routeShort)
+
+            // 4. A 40s-old stationary cached fix (<60s policy max age, >15s MODE_B_FRESH_CACHE_MS) must NOT poison EMA speed or short-circuit!
+            val now2Ms = BerlinClock.nowMs()
+            loc.lastKnown = LocationFix(52.5255, 13.3695, 10.0, speedMps = 0.2, timestampMs = now2Ms - 40_000L, isMock = true)
+            controller.runModeBIdentification()
+            awaitCondition { loc.subscriberCount > 0 }
+            // Emit 1 fresh moving fix with speed+bearing; if 40s cached fix had been kept, EMA speed would drop to 0.45*20+0.55*0.2 = 9.11 m/s
+            loc.emit(LocationFix(52.5000, 13.3674, 10.0, speedMps = 24.0, bearingDeg = bearing, timestampMs = now2Ms, isMock = true))
+            awaitCondition(timeoutMs = 3_000L) { controller.state.value.modeB.result != null }
+            assertEquals("ICE 1007", controller.state.value.modeB.result?.primaryMatch?.departure?.routeShort)
+
+            // 5. A fresh (5s old) stationary cached fix must NOT short-circuit to STATIONARY_AT_HUB without listening for a live fix
+            val now3Ms = BerlinClock.nowMs()
+            loc.lastKnown = LocationFix(52.5255, 13.3695, 10.0, speedMps = 0.2, timestampMs = now3Ms - 5_000L, isMock = true)
+            controller.runModeBIdentification()
+            awaitCondition { loc.subscriberCount > 0 }
+            loc.emit(LocationFix(52.5000, 13.3674, 10.0, speedMps = 26.0, bearingDeg = bearing, timestampMs = now3Ms, isMock = true))
+            awaitCondition(timeoutMs = 2_500L) { controller.state.value.modeB.result != null }
+            assertEquals("ICE 1007", controller.state.value.modeB.result?.primaryMatch?.departure?.routeShort)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun modeBReportsCoarsePermissionOnlyFlagWithoutReprompting() = runBlocking {
+        val loc = FakeLocationProvider()
+        val platform = TestPlatformServices(isDebug = true, locationPermission = LocationPermissionStatus.GRANTED_COARSE)
+        val (controller, scope, _) = createController(isDebug = true, locProvider = loc, platform = platform)
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+            val nowMs = BerlinClock.nowMs()
+            controller.openModeBSheet(autoIdentify = true)
+            awaitCondition { loc.subscriberCount > 0 }
+            // Coarse fix (~1500m) with no Doppler speed -> returns INSUFFICIENT_FIXES quickly once stream emits? Wait, emit none?
+            // Actually verify coarsePermissionOnly is set while loading and preserved after result
+            assertTrue(controller.state.value.modeB.coarsePermissionOnly)
+            assertEquals(0, platform.locationPermissionRequestCount)
+            val bearing = GeoMath.initialBearingDeg(52.525589, 13.369548, 52.4750, 13.3653)
+            loc.emit(LocationFix(52.5000, 13.3674, 1500.0, speedMps = null, bearingDeg = bearing, timestampMs = nowMs, isMock = true))
+            awaitCondition(timeoutMs = 8_000L) { controller.state.value.modeB.result != null }
+            assertTrue(controller.state.value.modeB.coarsePermissionOnly)
+            assertEquals(AbstainReason.INSUFFICIENT_FIXES, controller.state.value.modeB.result?.abstainReason)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun modeARespectsCoarsePermissionWithoutReprompting() = runBlocking {
+        val loc = FakeLocationProvider()
+        val platform = TestPlatformServices(isDebug = true, locationPermission = LocationPermissionStatus.GRANTED_COARSE)
+        val (controller, scope, _) = createController(isDebug = true, locProvider = loc, platform = platform)
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+            val itin = controller.state.value.planner.routeData!!.itineraries.first()
+            controller.startTrackingItinerary(itin)
+            awaitCondition { controller.state.value.tracking != null }
+            assertEquals(0, platform.locationPermissionRequestCount)
+            assertTrue(controller.state.value.tracking!!.fgsActive)
+            controller.stopTracking()
         } finally {
             scope.cancel()
         }

@@ -1,37 +1,63 @@
 package de.rtr.mobile.ui.charts
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import de.rtr.mobile.domain.BerlinClock
 import de.rtr.mobile.domain.LegInfo
 import de.rtr.mobile.domain.PlannerDomain
 import de.rtr.mobile.domain.ResilientItinerary
 import de.rtr.mobile.domain.RiskLevel
+import de.rtr.mobile.domain.TopFallback
 import de.rtr.mobile.domain.TransitProductHelper
+import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.theme.LocalRtrColors
+import de.rtr.mobile.ui.theme.RtrTokens
+import de.rtr.mobile.ui.theme.tnum
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -202,7 +228,29 @@ fun OverviewTimeline(
     showDelayShadows: Boolean,
     modifier: Modifier = Modifier,
     warpMaskColor: Color? = null,
+    fbExpanded: Boolean = false,
+    onToggleFb: (() -> Unit)? = null,
+    fbTrainCat: String? = null,
+    fbTrainCats: List<String> = emptyList(),
 ) {
+    val isCanceled = PlannerDomain.isItineraryCanceled(itinerary)
+    val fb = if (isCanceled) null else PlannerDomain.topFallbackOf(itinerary)
+    val splitIdx = if (fb != null) PlannerDomain.resolveTopFallbackIndex(itinerary, fb) else -1
+    if (fb != null && splitIdx >= 0 && itinerary.legs.isNotEmpty()) {
+        MiniCascadeTimeline(
+            itinerary = itinerary,
+            topFallback = fb,
+            splitIdx = splitIdx,
+            showDelayShadows = showDelayShadows,
+            fbExpanded = fbExpanded,
+            onToggleFb = onToggleFb,
+            fbTrainCat = fbTrainCat,
+            fbTrainCats = fbTrainCats,
+            modifier = modifier,
+        )
+        return
+    }
+
     val rtrColors = LocalRtrColors.current
     val cs = MaterialTheme.colorScheme
     val textMeasurer = rememberTextMeasurer()
@@ -210,29 +258,15 @@ fun OverviewTimeline(
 
     val effDep = PlannerDomain.itinEffDep(itinerary)
     val effArr = PlannerDomain.itinEffArr(itinerary)
-    val fb = if (PlannerDomain.isItineraryCanceled(itinerary)) null else PlannerDomain.topFallbackOf(itinerary)
-    val fbStayOnBoard = fb != null && PlannerDomain.isStayOnBoardFallback(
-        itinerary.legs.firstOrNull { l -> l.tripId == fb.incTripId },
-        fb.option,
-    )
-    val whEnd = fb?.let { it.option.expectedFinalArrMin.roundToInt().toDouble() } ?: 0.0
-    val slip = fb?.let { whEnd - effArr } ?: 0.0
-    val jp = fb?.let { it.option.jointProb ?: it.option.triggerProb ?: 0.0 } ?: 0.0
-    val isHotRisk = (jp >= 0.25 && slip >= 50.0) || PlannerDomain.hasUnabsorbedChronicTrain(itinerary)
-    val whColor = if (isHotRisk) rtrColors.bad else cs.onSurfaceVariant
+    val whEnd = 0.0
 
-    val a11yDesc = remember(itinerary.id, itinerary.legs, fb) {
+    val a11yDesc = remember(itinerary.id, itinerary.legs) {
         val legSummary = itinerary.legs.joinToString(", ") { lg ->
             val lbl = TransitProductHelper.formatTrainLabel(lg.routeShort, lg.trainCat)
             val d = PlannerDomain.legEstArrDelay(lg)
             if (lg.liveCanceled) "$lbl canceled" else if (d > 0) "$lbl +${d}m" else lbl
         }
-        val fbNote = fb?.let {
-            " Fallback: " + PlannerDomain.formatOverviewFallbackLabel(
-                itinerary, effArr, effDep, it.option, jp, prefixFallback = false, stayOnBoard = fbStayOnBoard
-            )
-        }.orEmpty()
-        "Timeline: $legSummary.$fbNote"
+        "Timeline: $legSummary."
     }
 
     val vbW = 344f
@@ -379,12 +413,7 @@ fun OverviewTimeline(
     val hasSecondLane = overrunMeta.any { it.first >= 2 && it.third == 1 }
     val barY = if (anyAboveBadge) 18f else 3f
     val barH = 26f
-    val whiskerY = barY + barH + if (hasSecondLane) 19.5f else 15f
-    val svgH = if (fb != null) {
-        whiskerY + 6f
-    } else {
-        barY + barH + if (hasSecondLane) 13.5f else if (hasAnyOverrun) 9f else 4f
-    }
+    val svgH = barY + barH + if (hasSecondLane) 13.5f else if (hasAnyOverrun) 9f else 4f
 
     Column(
         modifier = modifier
@@ -585,70 +614,832 @@ fun OverviewTimeline(
                     )
                 }
             }
+        }
+    }
+}
 
-            // Fallback whisker
-            if (fb != null) {
-                val fbLegIdx = itinerary.legs.indexOfFirst { lg ->
-                    PlannerDomain.legEffArr(lg) == fb.splitArr
-                }
-                val sx = if (fbLegIdx >= 0) {
-                    min(endCap, max(xFn(fb.splitArr), legGeoms[fbLegIdx].x1 + legGeoms[fbLegIdx].drawW))
+@Composable
+private fun MiniProductPill(
+    label: String,
+    trainCat: String,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    dashedBorderColor: Color? = null,
+    textStyle: TextStyle? = null,
+) {
+    val rtrColors = LocalRtrColors.current
+    val prod = TransitProductHelper.classifyTransitProduct(label, trainCat)
+    val clr = rtrColors.productColors(prod)
+    val shape = RoundedCornerShape(6.dp)
+    val resolvedStyle = textStyle ?: MaterialTheme.typography.labelSmall.tnum().copy(
+        fontSize = if (compact) 9.5.sp else 11.sp,
+        lineHeight = if (compact) 12.sp else 13.5.sp,
+        fontWeight = FontWeight.Bold,
+    )
+    Box(
+        modifier = modifier
+            .background(color = clr.bg, shape = shape)
+            .then(
+                if (dashedBorderColor != null) {
+                    Modifier.drawBehind {
+                        drawRoundRect(
+                            color = dashedBorderColor,
+                            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                            style = Stroke(
+                                width = 1.4.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx())),
+                            ),
+                        )
+                    }
                 } else {
-                    xFn(fb.splitArr)
+                    Modifier
                 }
-                val rawEx = xFn(whEnd)
-                val ex = min(endCap, max(sx + 6f, rawEx))
-                val path = Path().apply {
-                    moveTo(px(sx), py(barY + barH))
-                    lineTo(px(sx), py(whiskerY))
-                    lineTo(px(ex), py(whiskerY))
+            ),
+    ) {
+        Text(
+            text = label,
+            style = resolvedStyle,
+            color = clr.fg,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = if (compact) 4.dp else 6.dp, vertical = 2.5.dp),
+        )
+    }
+}
+
+@Composable
+private fun FallbackLegsRow(
+    waitText: String,
+    visibleItems: List<Pair<String, String>>,
+    hiddenCount: Int,
+    compactPills: Boolean,
+    waitStyle: TextStyle,
+    pillStyle: TextStyle,
+    badgeStyle: TextStyle,
+    modifier: Modifier = Modifier,
+) {
+    val rtrColors = LocalRtrColors.current
+    val cs = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val waitGapPx = with(density) { 4.dp.roundToPx() }
+    val dashPx = with(density) { 8.dp.roundToPx() }
+    val badgeGapPx = with(density) { 4.dp.roundToPx() }
+    val hasWait = waitText.isNotEmpty()
+    val visibleCount = visibleItems.size
+    val showBadge = hiddenCount > 0
+    val connectorColor = cs.outline
+
+    val layoutGeom = remember(visibleCount) {
+        object {
+            var connectors: List<Pair<Float, Float>> = emptyList()
+            var midY: Float = 0f
+        }
+    }
+
+    Layout(
+        modifier = modifier.drawBehind {
+            val conns = layoutGeom.connectors
+            if (conns.isEmpty()) return@drawBehind
+            val dashEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx()))
+            val sw = 1.5.dp.toPx()
+            for ((x1, x2) in conns) {
+                if (x2 - x1 >= 2f) {
+                    drawLine(
+                        color = connectorColor,
+                        start = Offset(x1, layoutGeom.midY),
+                        end = Offset(x2, layoutGeom.midY),
+                        strokeWidth = sw,
+                        pathEffect = dashEffect,
+                    )
                 }
-                drawPath(
-                    path = path,
-                    color = whColor,
-                    style = Stroke(
-                        width = 1.5f * syScale,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f * sxScale, 2f * sxScale)),
+            }
+        },
+        content = {
+            if (hasWait) {
+                Text(
+                    text = waitText,
+                    style = waitStyle,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            visibleItems.forEach { (label, trainCat) ->
+                MiniProductPill(
+                    label = label,
+                    trainCat = trainCat,
+                    compact = compactPills,
+                    textStyle = pillStyle,
+                )
+            }
+            if (showBadge) {
+                Box(
+                    modifier = Modifier.background(
+                        color = rtrColors.cardHighestSurface,
+                        shape = RoundedCornerShape(5.dp),
                     ),
-                )
-                if (isTailWarped && ex - sx >= 28f) {
-                    val mx = (sx + ex) / 2f
-                    drawRoundRect(
-                        color = warpMaskColor ?: rtrColors.cardSurface,
-                        topLeft = Offset(px(mx - 7f), py(whiskerY - 5f)),
-                        size = Size(px(14f), py(10f)),
-                        cornerRadius = CornerRadius(px(2f), py(2f)),
-                    )
-                    val wStyle = TextStyle(color = whColor, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
-                    val wm = textMeasurer.measure("//", style = wStyle)
-                    drawText(
-                        textLayoutResult = wm,
-                        topLeft = Offset(px(mx) - wm.size.width / 2f, py(whiskerY) - wm.size.height / 2f),
+                ) {
+                    Text(
+                        text = "+$hiddenCount",
+                        style = badgeStyle,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp),
                     )
                 }
-                drawCircle(
-                    color = whColor,
-                    radius = 3f * syScale,
-                    center = Offset(px(ex), py(whiskerY)),
-                )
+            }
+        },
+    ) { measurables, constraints ->
+        val maxW = constraints.maxWidth.coerceAtLeast(1)
+        val waitIdx = if (hasWait) 0 else -1
+        val pillStart = if (hasWait) 1 else 0
+        val badgeIdx = if (showBadge) pillStart + visibleCount else -1
+
+        val badgeP = if (showBadge) measurables[badgeIdx].measure(Constraints(0, maxW)) else null
+        val badgePart = if (badgeP != null) badgeGapPx + badgeP.width else 0
+
+        val waitNatW = if (hasWait) {
+            measurables[waitIdx].maxIntrinsicWidth(Constraints.Infinity).coerceIn(0, maxW)
+        } else {
+            0
+        }
+        val waitP = if (hasWait) {
+            val waitMax = if (waitNatW + waitGapPx + badgePart + visibleCount <= maxW) {
+                maxW
+            } else {
+                (maxW - badgePart - visibleCount).coerceAtLeast(1)
+            }
+            measurables[waitIdx].measure(Constraints(0, waitMax))
+        } else {
+            null
+        }
+        val waitPart = if (waitP != null) waitP.width + waitGapPx else 0
+        val availForPills = (maxW - waitPart - badgePart - max(0, visibleCount - 1) * dashPx)
+            .coerceAtLeast(visibleCount)
+
+        val pillPs = ArrayList<Placeable>(visibleCount)
+        if (visibleCount == 1) {
+            pillPs.add(measurables[pillStart].measure(Constraints(0, availForPills)))
+        } else {
+            val pillNatWs = IntArray(visibleCount) { i ->
+                measurables[pillStart + i].maxIntrinsicWidth(Constraints.Infinity).coerceAtLeast(1)
+            }
+            val natSum = pillNatWs.sum()
+            if (natSum <= availForPills) {
+                for (i in 0 until visibleCount) {
+                    pillPs.add(measurables[pillStart + i].measure(Constraints(0, availForPills)))
+                }
+            } else {
+                val caps = IntArray(visibleCount) { pillNatWs[it] }
+                var remaining = availForPills
+                val active = BooleanArray(visibleCount) { true }
+                while (true) {
+                    val activeIdxs = (0 until visibleCount).filter { active[it] }
+                    if (activeIdxs.isEmpty()) break
+                    val fairShare = max(1, remaining / activeIdxs.size)
+                    var lockedAny = false
+                    for (idx in activeIdxs) {
+                        if (pillNatWs[idx] <= fairShare) {
+                            caps[idx] = pillNatWs[idx]
+                            remaining = (remaining - pillNatWs[idx]).coerceAtLeast(0)
+                            active[idx] = false
+                            lockedAny = true
+                        }
+                    }
+                    if (!lockedAny) {
+                        val activeNatSum = max(1, activeIdxs.sumOf { pillNatWs[it] })
+                        var used = 0
+                        activeIdxs.forEachIndexed { pos, idx ->
+                            val share = if (pos == activeIdxs.lastIndex) {
+                                (remaining - used).coerceAtLeast(1)
+                            } else {
+                                max(1, (pillNatWs[idx].toLong() * remaining / activeNatSum).toInt())
+                            }
+                            caps[idx] = share
+                            used += share
+                        }
+                        break
+                    }
+                }
+                for (i in 0 until visibleCount) {
+                    pillPs.add(measurables[pillStart + i].measure(Constraints(0, max(1, caps[i]))))
+                }
             }
         }
 
-        if (fb != null) {
-            Text(
-                text = PlannerDomain.formatOverviewFallbackLabel(
-                    it = itinerary,
-                    effArr = effArr,
-                    effDep = effDep,
-                    fb = fb.option,
-                    jp = jp,
-                    prefixFallback = true,
-                    stayOnBoard = fbStayOnBoard,
-                ),
-                style = MaterialTheme.typography.bodySmall,
-                color = whColor,
-                modifier = Modifier.padding(top = 2.dp),
+        val rowH = maxOf(
+            waitP?.height ?: 0,
+            pillPs.maxOfOrNull { it.height } ?: 0,
+            badgeP?.height ?: 0,
+        )
+        var cursor = 0
+        val waitX = 0
+        if (waitP != null) {
+            cursor += waitP.width + waitGapPx
+        }
+        val pillXs = IntArray(visibleCount)
+        val newConnectors = ArrayList<Pair<Float, Float>>(max(0, visibleCount - 1))
+        for (i in 0 until visibleCount) {
+            pillXs[i] = cursor
+            cursor += pillPs[i].width
+            if (i < visibleCount - 1) {
+                newConnectors.add(cursor.toFloat() to (cursor + dashPx).toFloat())
+                cursor += dashPx
+            }
+        }
+        val badgeX = if (badgeP != null) {
+            val rawBx = cursor + badgeGapPx
+            val clampedBx = rawBx.coerceAtMost((maxW - badgeP.width).coerceAtLeast(0))
+            cursor = clampedBx + badgeP.width
+            clampedBx
+        } else {
+            0
+        }
+        layoutGeom.connectors = newConnectors
+        layoutGeom.midY = rowH / 2f
+
+        val totalW = cursor.coerceAtMost(maxW)
+        layout(totalW, rowH) {
+            waitP?.placeRelative(waitX, (rowH - waitP.height) / 2)
+            for (i in 0 until visibleCount) {
+                pillPs[i].placeRelative(pillXs[i], (rowH - pillPs[i].height) / 2)
+            }
+            badgeP?.placeRelative(badgeX, (rowH - badgeP.height) / 2)
+        }
+    }
+}
+
+@Composable
+private fun MiniCascadeTimeline(
+    itinerary: ResilientItinerary,
+    topFallback: TopFallback,
+    splitIdx: Int,
+    showDelayShadows: Boolean,
+    fbExpanded: Boolean,
+    onToggleFb: (() -> Unit)?,
+    fbTrainCat: String?,
+    fbTrainCats: List<String> = emptyList(),
+    modifier: Modifier = Modifier,
+) {
+    val rtrColors = LocalRtrColors.current
+    val cs = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+
+    val legs = itinerary.legs
+    val tns = itinerary.transferNodes
+    val fb = topFallback.option
+    val incLeg = legs[splitIdx]
+    val missedLeg = legs.getOrNull(splitIdx + 1)
+    val stayOnBoard = PlannerDomain.isStayOnBoardFallback(incLeg, fb)
+
+    val effArr = PlannerDomain.itinEffArr(itinerary)
+    val planSchedArr = if (itinerary.hasDelayedEarlierCatch == true) effArr.roundToInt() else itinerary.scheduledArrMin
+    val fbSchedArr = fb.scheduledFinalArrMin ?: fb.expectedFinalArrMin.roundToInt()
+    val slip = fbSchedArr - planSchedArr
+    val fbJointProb = fb.jointProb
+    val jp = fbJointProb ?: fb.triggerProb ?: 0.0
+    val okProb = if (itinerary.transfers == 0) 1.0 else itinerary.metrics.probNoMissedTransfer
+    // Only sum unconditional jointProb onto on-plan probability; triggerProb is conditional on reaching this transfer.
+    val cumulProb = PlannerDomain.cumulativeFallbackProb(okProb, fbJointProb)
+    val fbDominates = okProb != null && fbJointProb != null && fbJointProb > okProb
+    val isHotRisk = fbDominates || (jp >= 0.25 && slip >= 50) || PlannerDomain.hasUnabsorbedChronicTrain(itinerary)
+
+    val okPctTxt = when {
+        itinerary.transfers == 0 -> "Direct"
+        okProb != null -> PlannerDomain.pct(okProb)
+        else -> "—"
+    }
+    val fbPctTxt = when {
+        cumulProb != null -> PlannerDomain.pct(cumulProb)
+        else -> "—"
+    }
+
+    val fbEffDep = fb.nextEffDepMin ?: fb.nextDepMin.toDouble()
+    val missedDep = fb.missedDepMin ?: missedLeg?.let { PlannerDomain.legEffDep(it).roundToInt() }
+    val addedWaitMin = when {
+        fb.waitAddedMin.isFinite() && fb.waitAddedMin.roundToInt() > 0 -> fb.waitAddedMin.roundToInt()
+        missedDep != null -> max(0, (fbEffDep - missedDep).roundToInt())
+        else -> 0
+    }
+    val waitText = when {
+        stayOnBoard -> "stay"
+        addedWaitMin > 0 -> PlannerDomain.formatFallbackWaitDelta(addedWaitMin)
+        else -> ""
+    }
+
+    val fbLegItems = remember(fb, fbTrainCat, fbTrainCats, stayOnBoard, incLeg.trainCat) {
+        val fallbackFirstCat = fbTrainCat.orEmpty().ifEmpty { if (stayOnBoard) incLeg.trainCat else "" }
+        if (fb.fallbackLegs.isNotEmpty()) {
+            val paired = fb.fallbackLegs.mapIndexedNotNull { idx, fl ->
+                val cat = fbTrainCats.getOrNull(idx).orEmpty()
+                    .ifEmpty { if (idx == 0) fallbackFirstCat else "" }
+                val lbl = TransitProductHelper.formatTrainLabel(fl.routeShort, cat)
+                if (lbl.isEmpty()) null else lbl to cat
+            }
+            if (paired.isNotEmpty()) paired else listOf("Alt" to fallbackFirstCat)
+        } else {
+            val lbl = TransitProductHelper.formatTrainLabel(fb.nextRouteShort, fallbackFirstCat)
+            listOf((lbl.ifEmpty { "Alt" }) to fallbackFirstCat)
+        }
+    }
+    val isInteractive = onToggleFb != null
+
+    val legA11y = remember(itinerary.id, legs, okPctTxt) {
+        val chain = legs.joinToString(", ") { lg ->
+            val lbl = TransitProductHelper.formatTrainLabel(lg.routeShort, lg.trainCat)
+            val d = PlannerDomain.legEstArrDelay(lg)
+            if (d > 0) "$lbl +${d}m" else lbl
+        }
+        "Plan A: $chain, $okPctTxt on plan."
+    }
+    val fbA11y = remember(fb, fbJointProb, cumulProb, waitText, fbLegItems, fbSchedArr, fbExpanded, isInteractive) {
+        val waitPart = if (waitText.isNotEmpty()) "$waitText wait, " else ""
+        val chainPart = fbLegItems.joinToString(", ") { it.first }
+        val probPart = when {
+            fbJointProb != null && cumulProb != null -> ", ${PlannerDomain.pct(fbJointProb)} chance, ${PlannerDomain.pct(cumulProb)} cumulative"
+            fbJointProb != null -> ", ${PlannerDomain.pct(fbJointProb)} chance"
+            fb.triggerProb != null -> ", ${PlannerDomain.pct(fb.triggerProb)} chance if reached"
+            else -> ""
+        }
+        val actPart = when {
+            !isInteractive -> ""
+            fbExpanded -> " Tap to hide full trip details."
+            else -> " Tap for full trip details."
+        }
+        "Plan B fallback: $waitPart$chainPart$probPart, arrives ${BerlinClock.fmtTime(fbSchedArr)}.$actPart"
+    }
+
+    val boxBg = if (rtrColors.isDark) cs.background else rtrColors.cardAltSurface
+    val boxBorder = if (rtrColors.isDark) rtrColors.cardHighestSurface else rtrColors.cardBorder.copy(alpha = 0.7f)
+    val elbowColor = if (isHotRisk) rtrColors.bad.copy(alpha = 0.85f) else cs.outline
+    val fbPctColor = if (isHotRisk) cs.onSurface else cs.onSurfaceVariant
+
+    val connectorColors = remember(itinerary, tns, rtrColors, cs) {
+        tns.mapIndexed { i, tn ->
+            val risk = PlannerDomain.transferRiskAssessment(itinerary, tn, i)
+            val clr = when (risk.level) {
+                RiskLevel.BAD -> rtrColors.bad
+                RiskLevel.MID -> rtrColors.warn
+                else -> cs.outline
+            }
+            clr to (risk.level == RiskLevel.BAD)
+        }
+    }
+    val connectorWeights = remember(tns) {
+        tns.map { tn ->
+            val buf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+            buf.coerceIn(6, 32).toFloat()
+        }
+    }
+    val legOverruns = remember(legs, showDelayShadows) {
+        legs.map { lg ->
+            if (showDelayShadows && !lg.liveCanceled) PlannerDomain.legShadowOverrun(lg) else 0
+        }
+    }
+    val hasAnyOverrun = legOverruns.any { it >= 4 }
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(RtrTokens.StripRadius),
+        color = boxBg,
+        border = BorderStroke(1.dp, boxBorder),
+    ) {
+        // Store computed coordinates between measure/layout and drawBehind.
+        val geom = remember(legs.size, splitIdx) {
+            object {
+                var legXs = IntArray(legs.size)
+                var legWs = IntArray(legs.size)
+                var row1Top = 0
+                var row1Bottom = 0
+                var splitLegBottom = 0f
+                var row1MidY = 0f
+                var row2MidY = 0f
+                var splitAnchorX = 0f
+                var elbowX = 0f
+                var fbContentLeft = 0f
+                var ready = false
+            }
+        }
+
+        val minDashPx = with(density) { 8.dp.roundToPx() }
+        val pctGapPx = with(density) { 8.dp.roundToPx() }
+        val elbowWPx = with(density) { 14.dp.roundToPx() }
+        val elbowGapPx = with(density) { 5.dp.roundToPx() }
+        val rowGapPx = with(density) { (if (hasAnyOverrun) 10.dp else 7.dp).roundToPx() }
+        val padTopPx = with(density) { 7.dp.roundToPx() }
+        val padBottomPx = with(density) { 5.dp.roundToPx() }
+        val sidePadPx = with(density) { 8.dp.roundToPx() }
+        val fbTouchMinHPx = with(density) { 32.dp.roundToPx() }
+        val chevronReservePx = with(density) { (if (isInteractive) 15.dp else 0.dp).roundToPx() }
+        val textMeasurer = rememberTextMeasurer()
+        val fontScale = density.fontScale
+
+        val pctStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        val waitStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        val badgeStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        val waitGapPx = with(density) { 4.dp.roundToPx() }
+        val fbDashPx = with(density) { 8.dp.roundToPx() }
+        val badgeGapPx = with(density) { 4.dp.roundToPx() }
+        val badgePadHPx = with(density) { 4.dp.roundToPx() }
+        val minElbowOffsetPx = with(density) { 2.dp.roundToPx() }
+        val chevronGapPx = if (isInteractive) with(density) { 2.dp.roundToPx() } else 0
+        val chevronPx = if (isInteractive) with(density) { 13.dp.roundToPx() } else 0
+
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val useCompactLabels = legs.size >= 4 || (legs.size >= 3 && (maxWidth < 310.dp || fontScale >= 1.25f))
+            val compactFbPills = useCompactLabels && legs.size >= 4
+            val fbPillStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+                fontSize = if (compactFbPills) 9.5.sp else 11.sp,
+                lineHeight = if (compactFbPills) 12.sp else 13.5.sp,
+                fontWeight = FontWeight.Bold,
             )
+            val fbPillPadHPx = with(density) { (if (compactFbPills) 4.dp else 6.dp).roundToPx() }
+            val innerW = (constraints.maxWidth - sidePadPx * 2).coerceAtLeast(1)
+            val okPctW = textMeasurer.measure(okPctTxt, style = pctStyle, maxLines = 1, softWrap = false).size.width
+            val fbPctW = textMeasurer.measure(fbPctTxt, style = pctStyle, maxLines = 1, softWrap = false).size.width
+            val rightColW = max(okPctW + chevronReservePx, fbPctW + chevronGapPx + chevronPx)
+            val chainW = (innerW - rightColW - pctGapPx).coerceAtLeast(1)
+            val maxFbLeftW = (sidePadPx + chainW - (sidePadPx + minElbowOffsetPx) - elbowWPx - elbowGapPx).coerceAtLeast(1)
+            val waitTotalPx = if (waitText.isNotEmpty()) {
+                textMeasurer.measure(waitText, style = waitStyle, maxLines = 1, softWrap = false).size.width + waitGapPx
+            } else {
+                0
+            }
+            val whitespaceRe = remember { Regex("""\s+""") }
+            fun measureChainLabels(labels: List<String>): Pair<Int, Boolean> {
+                val widths = labels.map { lbl ->
+                    textMeasurer.measure(lbl, style = fbPillStyle, maxLines = 1, softWrap = false).size.width + fbPillPadHPx * 2
+                }
+                val m = labels.size
+                for (cand in m downTo 1) {
+                    var needed = waitTotalPx
+                    for (i in 0 until cand) needed += widths[i]
+                    needed += max(0, cand - 1) * fbDashPx
+                    if (cand < m) {
+                        val badgeW = textMeasurer.measure("+${m - cand}", style = badgeStyle, maxLines = 1, softWrap = false).size.width + badgePadHPx * 2
+                        needed += badgeGapPx + badgeW
+                    }
+                    if (needed <= maxFbLeftW) {
+                        return cand to (cand == m)
+                    }
+                }
+                return 1 to (m == 1)
+            }
+            val baseLabels = fbLegItems.map { (raw, _) ->
+                if (useCompactLabels) raw.replace(whitespaceRe, "") else raw
+            }
+            val compactLabels = fbLegItems.map { (raw, _) -> raw.replace(whitespaceRe, "") }
+            val (baseVis, baseAllFit) = measureChainLabels(baseLabels)
+            val (chosenLabels, visibleFbCount) = if (!useCompactLabels && !baseAllFit) {
+                val (compactVis, compactAllFit) = measureChainLabels(compactLabels)
+                if (compactAllFit || compactVis > baseVis) compactLabels to compactVis else baseLabels to baseVis
+            } else {
+                baseLabels to baseVis
+            }
+            val visibleFbItems = fbLegItems.take(visibleFbCount).mapIndexed { i, (_, cat) ->
+                chosenLabels[i] to cat
+            }
+            val hiddenFbCount = fbLegItems.size - visibleFbCount
+
+            Layout(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .drawBehind {
+                        if (!geom.ready) return@drawBehind
+                        val dashOn = 3.dp.toPx()
+                        val dashOff = 2.dp.toPx()
+                        val dashEffect = PathEffect.dashPathEffect(floatArrayOf(dashOn, dashOff))
+
+                        // Row 1 dashed transfer connectors
+                        for (i in 0 until min(geom.legXs.size - 1, connectorColors.size)) {
+                            val x1 = (geom.legXs[i] + geom.legWs[i]).toFloat()
+                            val x2 = geom.legXs[i + 1].toFloat()
+                            if (x2 - x1 >= 2f) {
+                                val (clr, isBad) = connectorColors[i]
+                                drawLine(
+                                    color = clr,
+                                    start = Offset(x1, geom.row1MidY),
+                                    end = Offset(x2, geom.row1MidY),
+                                    strokeWidth = (if (isBad) 2.2.dp else 1.5.dp).toPx(),
+                                    pathEffect = dashEffect,
+                                )
+                            }
+                        }
+
+                        // Delay overrun shadow bars beneath delayed legs when enabled (matching CascadeSection >= 4m threshold)
+                        if (hasAnyOverrun) {
+                            val barH = 2.5.dp.toPx()
+                            val barY = geom.row1Bottom + 2.dp.toPx()
+                            for (i in legs.indices) {
+                                val ov = legOverruns.getOrNull(i) ?: 0
+                                if (ov < 4) continue
+                                val right = (geom.legXs[i] + geom.legWs[i]).toFloat()
+                                val maxEnd = if (i < legs.lastIndex) geom.legXs[i + 1].toFloat() - 2.dp.toPx() else size.width - sidePadPx
+                                val targetW = (ov.coerceAtMost(24) * 0.9f).dp.toPx()
+                                val barW = min(max(6.dp.toPx(), targetW), max(0f, maxEnd - right))
+                                val shClr = if (ov >= 12) rtrColors.bad else rtrColors.warn
+                                if (barW >= 6.dp.toPx()) {
+                                    drawRoundRect(
+                                        color = shClr.copy(alpha = if (ov >= 12) 0.92f else 0.75f),
+                                        topLeft = Offset(right, barY),
+                                        size = Size(barW, barH),
+                                        cornerRadius = CornerRadius(barH / 2f, barH / 2f),
+                                    )
+                                } else {
+                                    // Tight gap: tuck a crisp underline bar along the leg bottom edge.
+                                    val ulW = min(geom.legWs[i].toFloat(), max(8.dp.toPx(), targetW))
+                                    drawRoundRect(
+                                        color = shClr.copy(alpha = if (ov >= 12) 0.92f else 0.75f),
+                                        topLeft = Offset(right - ulW, barY),
+                                        size = Size(ulW, barH),
+                                        cornerRadius = CornerRadius(barH / 2f, barH / 2f),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Rounded dashed L-elbow (or dogleg if slid left) connecting Plan A split leg to Plan B row
+                        val anchorX = geom.splitAnchorX
+                        val ex = geom.elbowX
+                        val eyStart = geom.splitLegBottom
+                        val eyEnd = geom.row2MidY
+                        val targetX = geom.fbContentLeft - 3.dp.toPx()
+                        val elbowPath = Path().apply {
+                            if (anchorX > ex + 2.dp.toPx()) {
+                                val yMid = (geom.row1Bottom + (if (hasAnyOverrun) 6.5.dp else 3.5.dp).toPx())
+                                    .coerceAtMost(eyEnd - 4.dp.toPx())
+                                    .coerceAtLeast(eyStart + 2.dp.toPx())
+                                val r1 = min(3.dp.toPx(), min((yMid - eyStart) * 0.5f, (anchorX - ex) * 0.5f)).coerceAtLeast(1f)
+                                val r2 = min(4.dp.toPx(), min((eyEnd - yMid) * 0.5f, (anchorX - ex) * 0.5f)).coerceAtLeast(1f)
+                                moveTo(anchorX, eyStart)
+                                lineTo(anchorX, yMid - r1)
+                                quadraticTo(anchorX, yMid, anchorX - r1, yMid)
+                                lineTo(ex + r2, yMid)
+                                quadraticTo(ex, yMid, ex, yMid + r2)
+                                if (targetX > ex + 2.dp.toPx()) {
+                                    val r3 = min(5.dp.toPx(), min((eyEnd - yMid - r2) * 0.5f, (targetX - ex) * 0.5f)).coerceAtLeast(1f)
+                                    lineTo(ex, eyEnd - r3)
+                                    quadraticTo(ex, eyEnd, ex + r3, eyEnd)
+                                    lineTo(targetX, eyEnd)
+                                } else {
+                                    lineTo(ex, eyEnd)
+                                }
+                            } else {
+                                moveTo(ex, eyStart)
+                                if (targetX > ex + 2.dp.toPx()) {
+                                    val r = min(5.dp.toPx(), min((eyEnd - eyStart) * 0.5f, (targetX - ex) * 0.5f)).coerceAtLeast(1f)
+                                    lineTo(ex, eyEnd - r)
+                                    quadraticTo(ex, eyEnd, ex + r, eyEnd)
+                                    lineTo(targetX, eyEnd)
+                                } else {
+                                    lineTo(ex, eyEnd)
+                                }
+                            }
+                        }
+                        drawPath(
+                            path = elbowPath,
+                            color = elbowColor,
+                            style = Stroke(
+                                width = 1.5.dp.toPx(),
+                                cap = StrokeCap.Round,
+                                pathEffect = dashEffect,
+                            ),
+                        )
+                    },
+                content = {
+                    // Child legs.size: Row 1 leg pills
+                    legs.forEach { lg ->
+                        val rawLabel = TransitProductHelper.formatTrainLabel(lg.routeShort, lg.trainCat)
+                        val compactLabel = rawLabel.replace(Regex("""\s+"""), "")
+                        MiniProductPill(
+                            label = if (useCompactLabels) compactLabel else rawLabel,
+                            trainCat = lg.trainCat,
+                            compact = useCompactLabels && legs.size >= 4,
+                            dashedBorderColor = when {
+                                lg.liveCanceled -> rtrColors.bad
+                                lg.isDelayedEarlierCatch == true -> rtrColors.warn
+                                else -> null
+                            },
+                        )
+                    }
+
+                    // Child legs.size: Row 1 right-aligned probability
+                    Text(
+                        text = okPctTxt,
+                        style = pctStyle,
+                        color = cs.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.semantics { contentDescription = legA11y },
+                    )
+
+                    // Child legs.size + 1: Row 2 fallback left content (+wait + pills, compacting with +N only if tight)
+                    FallbackLegsRow(
+                        waitText = waitText,
+                        visibleItems = visibleFbItems,
+                        hiddenCount = hiddenFbCount,
+                        compactPills = compactFbPills,
+                        waitStyle = waitStyle,
+                        pillStyle = fbPillStyle,
+                        badgeStyle = badgeStyle,
+                        modifier = if (isInteractive) Modifier.semantics { hideFromAccessibility() } else Modifier,
+                    )
+
+                    // Child legs.size + 2: Row 2 right-aligned probability + optional chevron affordance
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = if (isInteractive) Modifier.semantics { hideFromAccessibility() } else Modifier,
+                    ) {
+                        Text(
+                            text = fbPctTxt,
+                            style = pctStyle,
+                            color = fbPctColor,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        if (isInteractive) {
+                            Icon(
+                                imageVector = if (fbExpanded) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
+                                contentDescription = null,
+                                tint = if (fbExpanded) cs.primary else cs.onSurfaceVariant,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    }
+
+                    // Child legs.size + 3: Row 2 full-width clickable overlay ON TOP of Row 2 visuals
+                    // so tapping pills/wait/pct/whitespace always toggles Plan B (never bubbles to Plan A).
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (onToggleFb != null) {
+                                    Modifier.clickable(
+                                        role = Role.Button,
+                                        onClick = onToggleFb,
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .semantics {
+                                contentDescription = fbA11y
+                                if (onToggleFb != null) {
+                                    stateDescription = if (fbExpanded) "Expanded" else "Collapsed"
+                                }
+                            },
+                    )
+                },
+            ) { measurables, constraints ->
+                val nLegs = legs.size
+                val innerW = (constraints.maxWidth - sidePadPx * 2).coerceAtLeast(1)
+                val loose = Constraints(minWidth = 0, maxWidth = innerW)
+
+                val okPctP = measurables[nLegs].measure(loose)
+                val fbRightP = measurables[nLegs + 2].measure(loose)
+                val rightColW = max(okPctP.width + chevronReservePx, fbRightP.width)
+                val chainW = (innerW - rightColW - pctGapPx).coerceAtLeast(1)
+
+                // Measure each leg pill exactly once using intrinsic widths to cap proportionally if tight.
+                val natLegWs = (0 until nLegs).map { i ->
+                    measurables[i].maxIntrinsicWidth(Constraints.Infinity).coerceIn(1, chainW)
+                }
+                val minTotalGaps = max(0, nLegs - 1) * minDashPx
+                val natLegSum = natLegWs.sum()
+                val legPs = if (natLegSum + minTotalGaps <= chainW) {
+                    (0 until nLegs).map { i -> measurables[i].measure(Constraints(0, chainW)) }
+                } else {
+                    val tightDash = min(minDashPx, max(4, (chainW / max(1, nLegs * 6))))
+                    val availForPills = (chainW - max(0, nLegs - 1) * tightDash).coerceAtLeast(nLegs)
+                    // Water-fill allocate so short pills (e.g. "S3") keep their natural width instead of collapsing to "...".
+                    val caps = IntArray(nLegs) { natLegWs[it] }
+                    var remaining = availForPills
+                    val active = BooleanArray(nLegs) { true }
+                    while (true) {
+                        val activeIdxs = (0 until nLegs).filter { active[it] }
+                        if (activeIdxs.isEmpty()) break
+                        val fairShare = max(1, remaining / activeIdxs.size)
+                        var lockedAny = false
+                        for (idx in activeIdxs) {
+                            if (natLegWs[idx] <= fairShare) {
+                                caps[idx] = natLegWs[idx]
+                                remaining = (remaining - natLegWs[idx]).coerceAtLeast(0)
+                                active[idx] = false
+                                lockedAny = true
+                            }
+                        }
+                        if (!lockedAny) {
+                            val activeNatSum = max(1, activeIdxs.sumOf { natLegWs[it] })
+                            var used = 0
+                            activeIdxs.forEachIndexed { pos, idx ->
+                                val share = if (pos == activeIdxs.lastIndex) {
+                                    (remaining - used).coerceAtLeast(1)
+                                } else {
+                                    max(1, (natLegWs[idx].toLong() * remaining / activeNatSum).toInt())
+                                }
+                                caps[idx] = share
+                                used += share
+                            }
+                            break
+                        }
+                    }
+                    (0 until nLegs).map { i ->
+                        measurables[i].measure(Constraints(0, max(1, caps[i])))
+                    }
+                }
+
+                val row1H = max(legPs.maxOfOrNull { it.height } ?: 0, okPctP.height)
+                val legSum = legPs.sumOf { it.width }
+                val gapCount = max(0, nLegs - 1)
+                val slack = (chainW - legSum).coerceAtLeast(0)
+                val minGap = if (gapCount > 0) min(minDashPx, slack / gapCount) else 0
+                val extraSlack = (slack - minGap * gapCount).coerceAtLeast(0)
+                val weightSum = max(1f, connectorWeights.take(gapCount).sum())
+
+                val xs = IntArray(nLegs)
+                val ws = IntArray(nLegs)
+                var cursor = sidePadPx
+                for (i in 0 until nLegs) {
+                    xs[i] = cursor
+                    ws[i] = legPs[i].width
+                    cursor += ws[i]
+                    if (i < gapCount) {
+                        val wFrac = (connectorWeights.getOrNull(i) ?: 10f) / weightSum
+                        val gW = if (i == gapCount - 1) {
+                            (sidePadPx + chainW - legPs.drop(i + 1).sumOf { it.width } - cursor).coerceAtLeast(minGap)
+                        } else {
+                            minGap + (extraSlack * wFrac).roundToInt()
+                        }
+                        cursor += gW
+                    }
+                }
+
+                // Measure Row 2 fallback left content, capped so it fits inside chainW after elbow.
+                val minElbowX = sidePadPx + 2.dp.roundToPx()
+                val maxFbLeftW = (sidePadPx + chainW - minElbowX - elbowWPx - elbowGapPx).coerceAtLeast(1)
+                val fbLeftP = measurables[nLegs + 1].measure(Constraints(0, maxFbLeftW))
+                val row2ContentH = max(fbLeftP.height, fbRightP.height)
+                val row2BoxH = max(fbTouchMinHPx, row2ContentH + padBottomPx)
+                val hitP = measurables[nLegs + 3].measure(
+                    Constraints.fixed(constraints.maxWidth, row2BoxH),
+                )
+
+                // Dynamically anchor elbow under split leg, sliding left if needed so Row 2 never clips.
+                val safeSplit = splitIdx.coerceIn(0, nLegs - 1)
+                val splitLeft = xs[safeSplit]
+                val splitRight = xs[safeSplit] + ws[safeSplit]
+                val idealElbowX = (splitRight - 3.dp.roundToPx()).coerceAtLeast(splitLeft + 4.dp.roundToPx())
+                val maxElbowX = (sidePadPx + chainW - elbowWPx - elbowGapPx - fbLeftP.width).coerceAtLeast(minElbowX)
+                val elbowX = min(idealElbowX, maxElbowX)
+                val fbLeftX = (elbowX + elbowWPx + elbowGapPx).coerceAtMost(sidePadPx + chainW - fbLeftP.width)
+
+                val row1Top = padTopPx
+                val row1Bottom = row1Top + row1H
+                val splitLegH = legPs[safeSplit].height
+                val splitLegBottom = row1Top + (row1H + splitLegH) / 2f
+                val row2Top = row1Bottom + rowGapPx
+                val totalH = row2Top + row2BoxH
+
+                geom.legXs = xs
+                geom.legWs = ws
+                geom.row1Top = row1Top
+                geom.row1Bottom = row1Bottom
+                geom.splitLegBottom = splitLegBottom
+                geom.row1MidY = row1Top + row1H / 2f
+                geom.row2MidY = row2Top + row2BoxH / 2f
+                geom.splitAnchorX = idealElbowX.toFloat()
+                geom.elbowX = elbowX.toFloat()
+                geom.fbContentLeft = fbLeftX.toFloat()
+                geom.ready = true
+
+                layout(constraints.maxWidth, totalH) {
+                    for (i in 0 until nLegs) {
+                        legPs[i].placeRelative(xs[i], row1Top + (row1H - legPs[i].height) / 2)
+                    }
+                    okPctP.placeRelative(
+                        x = constraints.maxWidth - sidePadPx - chevronReservePx - okPctP.width,
+                        y = row1Top + (row1H - okPctP.height) / 2,
+                    )
+                    fbLeftP.placeRelative(fbLeftX, row2Top + (row2BoxH - fbLeftP.height) / 2)
+                    fbRightP.placeRelative(
+                        x = constraints.maxWidth - sidePadPx - fbRightP.width,
+                        y = row2Top + (row2BoxH - fbRightP.height) / 2,
+                    )
+                    hitP.placeRelative(0, row2Top)
+                }
+            }
         }
     }
 }

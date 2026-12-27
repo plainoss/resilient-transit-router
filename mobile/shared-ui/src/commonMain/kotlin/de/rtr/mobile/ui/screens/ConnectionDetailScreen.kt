@@ -764,11 +764,11 @@ fun ConnectionDetailScreen(
                 val timeStyle = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold).tnum()
                 val sampleTimeWidth = with(density) {
                     textMeasurer.measure(
-                        if (spineHasOvernight) "+1d 23:59" else "23:59",
+                        if (spineHasOvernight) "~+1d 23:59" else "~23:59",
                         style = timeStyle,
                     ).size.width.toDp()
                 }
-                val timeColWidth = maxOf(if (spineHasOvernight) 58.dp else 44.dp, sampleTimeWidth + 2.dp)
+                val timeColWidth = maxOf(if (spineHasOvernight) 66.dp else 52.dp, sampleTimeWidth + 2.dp)
                 val endpointStationStyle = if (isCompactFont) {
                     MaterialTheme.typography.bodyMedium.copy(
                         fontSize = 13.sp,
@@ -929,7 +929,23 @@ fun ConnectionDetailScreen(
                                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                                         verticalAlignment = Alignment.Top,
                                     ) {
-                                        // Time column (dep / arr)
+                                        // Time column (dep / optional ML est / arr)
+                                        val depEstInt = depEstD.roundToInt()
+                                        val arrEstInt = arrEstD.roundToInt()
+                                        val depIsMlOnly = !lg.liveCanceled && dbDepD == null && depEstInt >= 1
+                                        val arrIsMlOnly = !lg.liveCanceled && dbArrD == null && arrEstInt >= 1
+                                        val showDepEstDiverge = !lg.liveCanceled && dbDepD != null && !depAgrees
+                                        val showArrEstDiverge = !lg.liveCanceled && dbArrD != null && !arrAgrees
+                                        val estDepColor = when {
+                                            depEstInt >= 10 -> rtr.bad
+                                            depEstInt >= 1 -> rtr.warn
+                                            else -> cs.onSurfaceVariant
+                                        }
+                                        val estArrColor = when {
+                                            arrEstInt >= 10 -> rtr.bad
+                                            arrEstInt >= 1 -> rtr.warn
+                                            else -> cs.onSurfaceVariant
+                                        }
                                         Column(
                                             modifier = Modifier
                                                 .width(timeColWidth)
@@ -937,30 +953,64 @@ fun ConnectionDetailScreen(
                                             horizontalAlignment = Alignment.End,
                                             verticalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            Text(
-                                                text = BerlinClock.fmtTime(lg.depMin + if (!lg.liveCanceled) depDisplayDelay else 0),
-                                                style = timeStyle,
-                                                color = depTimeColor,
-                                                textDecoration = if (lg.liveCanceled) TextDecoration.LineThrough else null,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                textAlign = TextAlign.End,
-                                            )
-                                            Text(
-                                                text = if (lg.liveCanceled) {
-                                                    "skip"
-                                                } else {
-                                                    BerlinClock.fmtTime(lg.arrMin + arrDisplayDelay)
-                                                },
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontSize = 11.sp,
-                                                    fontWeight = if (arrDisplayDelay >= 1 || lg.liveCanceled) FontWeight.SemiBold else FontWeight.Medium,
-                                                ).tnum(),
-                                                color = arrTimeColor,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                textAlign = TextAlign.End,
-                                            )
+                                            Column(horizontalAlignment = Alignment.End) {
+                                                val depTimeStr = BerlinClock.fmtTime(lg.depMin + if (!lg.liveCanceled) depDisplayDelay else 0)
+                                                Text(
+                                                    text = if (depIsMlOnly) "~$depTimeStr" else depTimeStr,
+                                                    style = timeStyle,
+                                                    color = depTimeColor,
+                                                    textDecoration = if (lg.liveCanceled) TextDecoration.LineThrough else null,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    textAlign = TextAlign.End,
+                                                )
+                                                if (showDepEstDiverge) {
+                                                    Text(
+                                                        text = "~${BerlinClock.fmtTime(lg.depMin + depEstInt)}",
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontSize = 10.sp,
+                                                            lineHeight = 12.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        ).tnum(),
+                                                        color = estDepColor,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        textAlign = TextAlign.End,
+                                                    )
+                                                }
+                                            }
+                                            Column(horizontalAlignment = Alignment.End) {
+                                                if (showArrEstDiverge) {
+                                                    Text(
+                                                        text = "~${BerlinClock.fmtTime(lg.arrMin + arrEstInt)}",
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontSize = 10.sp,
+                                                            lineHeight = 12.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        ).tnum(),
+                                                        color = estArrColor,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        textAlign = TextAlign.End,
+                                                    )
+                                                }
+                                                Text(
+                                                    text = if (lg.liveCanceled) {
+                                                        "skip"
+                                                    } else {
+                                                        val arrTimeStr = BerlinClock.fmtTime(lg.arrMin + arrDisplayDelay)
+                                                        if (arrIsMlOnly) "~$arrTimeStr" else arrTimeStr
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (arrDisplayDelay >= 1 || lg.liveCanceled) FontWeight.SemiBold else FontWeight.Medium,
+                                                    ).tnum(),
+                                                    color = arrTimeColor,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    textAlign = TextAlign.End,
+                                                )
+                                            }
                                         }
 
                                         // Continuous vertical rail spine (hollow top dot -> line -> filled bottom dot)
@@ -1098,6 +1148,17 @@ fun ConnectionDetailScreen(
                                                             softWrap = false,
                                                         )
                                                     }
+                                                    if (!lg.liveCanceled && dbArrD != null && !arrAgrees) {
+                                                        val estTag = if (arrEstInt >= 1) "Est ~+${arrEstInt}m" else "Est ~on time"
+                                                        Text(
+                                                            text = estTag,
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp).tnum(),
+                                                            color = estArrColor,
+                                                            fontWeight = FontWeight.Medium,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                        )
+                                                    }
                                                 }
                                                 Icon(
                                                     imageVector = if (isInlineOpen) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
@@ -1204,6 +1265,8 @@ fun ConnectionDetailScreen(
                                                             val arrDb = st.liveArrDelayMin ?: st.liveDelayMin
                                                             val arrEst = st.expectedArrDelayMin ?: st.expectedDelayMin ?: 0.0
                                                             val stopDelay = (arrDb ?: arrEst).roundToInt()
+                                                            val stopIsMlOnly = !st.liveCanceled && arrDb == null && arrEst.roundToInt() >= 1
+                                                            val stopEstDiverges = !st.liveCanceled && arrDb != null && abs(arrEst - arrDb) >= 2.0
                                                             val stopColor = when {
                                                                 st.liveCanceled -> rtr.bad
                                                                 stopDelay >= 10 -> rtr.bad
@@ -1215,14 +1278,39 @@ fun ConnectionDetailScreen(
                                                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                                 modifier = Modifier.fillMaxWidth(),
                                                             ) {
-                                                                Text(
-                                                                    text = if (st.liveCanceled) "skip" else BerlinClock.fmtTime(st.arrMin + stopDelay),
-                                                                    style = MaterialTheme.typography.labelSmall.tnum(),
-                                                                    color = stopColor,
-                                                                    maxLines = 1,
-                                                                    softWrap = false,
-                                                                    modifier = Modifier.defaultMinSize(minWidth = 36.dp),
-                                                                )
+                                                                Column(
+                                                                    horizontalAlignment = Alignment.End,
+                                                                    modifier = Modifier.defaultMinSize(minWidth = 42.dp),
+                                                                ) {
+                                                                    Text(
+                                                                        text = when {
+                                                                            st.liveCanceled -> "skip"
+                                                                            stopIsMlOnly -> "~${BerlinClock.fmtTime(st.arrMin + stopDelay)}"
+                                                                            else -> BerlinClock.fmtTime(st.arrMin + stopDelay)
+                                                                        },
+                                                                        style = MaterialTheme.typography.labelSmall.tnum(),
+                                                                        color = stopColor,
+                                                                        maxLines = 1,
+                                                                        softWrap = false,
+                                                                    )
+                                                                    if (stopEstDiverges) {
+                                                                        val estInt = arrEst.roundToInt()
+                                                                        Text(
+                                                                            text = "~${BerlinClock.fmtTime(st.arrMin + estInt)}",
+                                                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                                                fontSize = 10.sp,
+                                                                                lineHeight = 12.sp,
+                                                                            ).tnum(),
+                                                                            color = when {
+                                                                                estInt >= 10 -> rtr.bad
+                                                                                estInt >= 1 -> rtr.warn
+                                                                                else -> cs.onSurfaceVariant
+                                                                            },
+                                                                            maxLines = 1,
+                                                                            softWrap = false,
+                                                                        )
+                                                                    }
+                                                                }
                                                                 Text(
                                                                     text = st.stationName,
                                                                     style = inlineStopStyle,

@@ -92,6 +92,23 @@ class UnpinnedTrainMatcher(
         const val MAX_SPEED_DIVERGENCE_RATIO = 0.60
         const val MIN_TOP_CONFIDENCE = 0.65
         const val MIN_MARGIN_OVER_SECOND = 0.15
+
+        /**
+         * Returns true when a single fused/GNSS fix already carries enough Doppler motion
+         * metadata (speed, plus bearing if moving) and acceptable accuracy to classify
+         * stationary vs. moving without forcing the user to wait for a second fix.
+         */
+        fun canResolveWithSingleFix(gated: GatedLocationFix, policy: QualityPolicy): Boolean {
+            val speed = gated.fix.speedMps?.takeIf { it.isFinite() && it >= 0.0 } ?: return false
+            if (gated.fix.accuracyM > policy.downgradeAccuracyM) return false
+            return if (speed < STATIONARY_SPEED_MPS) {
+                // Wi-Fi/cell fixes often report synthetic speed = 0.0 with coarse accuracy;
+                // only trust a single-fix stationary verdict when accuracy indicates GNSS lock.
+                gated.fix.accuracyM <= policy.multipathAccuracyThresholdM
+            } else {
+                gated.effectiveBearingDeg != null
+            }
+        }
     }
 
     suspend fun identifyTrain(
@@ -108,7 +125,12 @@ class UnpinnedTrainMatcher(
                 }
             }
 
-        if (accepted.size < 2) {
+        if (accepted.isEmpty()) {
+            return ModeBMatchResult(null, emptyList(), AbstainReason.INSUFFICIENT_FIXES, 0.0)
+        }
+
+        val isSingleFix = accepted.size == 1
+        if (isSingleFix && !canResolveWithSingleFix(accepted.first(), policy)) {
             return ModeBMatchResult(null, emptyList(), AbstainReason.INSUFFICIENT_FIXES, 0.0)
         }
 
@@ -142,7 +164,11 @@ class UnpinnedTrainMatcher(
         val firstFix = accepted.first().fix
         val lastFix = latest.fix
         val userBearing = latest.effectiveBearingDeg
-            ?: GeoMath.initialBearingDeg(firstFix.lat, firstFix.lon, lastFix.lat, lastFix.lon)
+            ?: if (!isSingleFix) {
+                GeoMath.initialBearingDeg(firstFix.lat, firstFix.lon, lastFix.lat, lastFix.lon)
+            } else {
+                return ModeBMatchResult(null, emptyList(), AbstainReason.INSUFFICIENT_FIXES, 0.0)
+            }
         val nowSec = nowMs / 1000L
 
         for ((station, board) in departureBoards) {
@@ -160,7 +186,7 @@ class UnpinnedTrainMatcher(
                 // Cross-track corridor guard (allow up to 4km or scaled radius)
                 if (projLast.crossTrackM > max(4_000.0, latest.fix.accuracyM * 5.0)) continue
                 // Stop-sequence progression check: moving forward along station -> next_stop
-                if (projLast.rawFraction + 0.01 < projFirst.rawFraction) continue
+                if (!isSingleFix && projLast.rawFraction + 0.01 < projFirst.rawFraction) continue
 
                 // Speed consistency vs scheduled leg speed
                 var speedMismatch: Double? = null
@@ -179,7 +205,11 @@ class UnpinnedTrainMatcher(
                 // Feature scoring (higher = better)
                 val headingScore = cos(bearingDiff * kotlin.math.PI / 180.0).coerceAtLeast(0.0) * 3.0
                 val crossTrackScore = exp(-projLast.crossTrackM / 800.0) * 2.5
-                val progressionScore = ((projLast.rawFraction - projFirst.rawFraction).coerceIn(0.0, 0.5)) * 2.0
+                val progressionScore = if (isSingleFix) {
+                    0.0
+                } else {
+                    ((projLast.rawFraction - projFirst.rawFraction).coerceIn(0.0, 0.5)) * 2.0
+                }
                 val speedScore = if (speedMismatch != null) (1.0 - speedMismatch).coerceIn(0.0, 1.0) * 1.5 else 0.75
                 // Departure recency: train departed shortly before now or matching progress fraction
                 val timeSinceDepSec = (nowSec - effDep).toDouble()

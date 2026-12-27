@@ -834,6 +834,18 @@ private fun LiveGpsOverlayPanel(
 
             if (tracking.statusNote != null) {
                 Text(tracking.statusNote, style = MaterialTheme.typography.bodySmall, color = rtr.warn)
+            } else if (prog?.state == TrackingState.PRE_BOARDING && prog.sourceBadge == GpsSourceBadge.LIVE_ONLY) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.75.dp)
+                    Text(
+                        "Acquiring initial GPS fix…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
             }
 
             // Transfer Risk Alert / Countdown

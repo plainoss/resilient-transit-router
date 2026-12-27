@@ -52,12 +52,14 @@ import de.rtr.mobile.location.IcePortalTrainMatcher
 import de.rtr.mobile.location.LocationFix
 import de.rtr.mobile.location.LocationPriority
 import de.rtr.mobile.location.LocationProvider
+import de.rtr.mobile.location.LocationQualityGate
 import de.rtr.mobile.location.LocationRequestConfig
 import de.rtr.mobile.location.ModeBMatchResult
 import de.rtr.mobile.location.ModeBMatchSource
 import de.rtr.mobile.location.ModeBTransitLookup
 import de.rtr.mobile.location.PinnedTripProgress
 import de.rtr.mobile.location.PinnedTripTracker
+import de.rtr.mobile.location.QualityGateOutcome
 import de.rtr.mobile.location.QualityPolicy
 import de.rtr.mobile.location.TrackedLegSpec
 import de.rtr.mobile.location.TrackingState
@@ -75,9 +77,12 @@ import de.rtr.mobile.network.RedactedDiagnosticLog
 import de.rtr.mobile.network.RtrApiClient
 import de.rtr.mobile.network.StreamMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -85,6 +90,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -152,6 +159,9 @@ data class ModeBUiState(
     val awaitingPermission: Boolean = false,
     val loading: Boolean = false,
     val checkingOnboardWifi: Boolean = false,
+    val statusHint: String? = null,
+    val locationDisabled: Boolean = false,
+    val coarsePermissionOnly: Boolean = false,
     val result: ModeBMatchResult? = null,
     val error: String? = null,
 )
@@ -274,6 +284,11 @@ class RtrAppController(
 
     companion object {
         const val SHORTCUT_RESUME_TRIP_ID = "__rtr_resume_pinned__"
+        const val NEAREST_MAX_CACHE_AGE_MS = 5 * 60_000L
+        const val NEAREST_FIX_TIMEOUT_MS = 8_000L
+        const val MODE_B_FRESH_CACHE_MS = 15_000L
+        const val MODE_B_TOTAL_TIMEOUT_MS = 6_000L
+        const val MODE_B_SINGLE_FIX_GRACE_MS = 1_500L
     }
 
     private var fetchSeq: Long = 0L
@@ -1313,6 +1328,17 @@ class RtrAppController(
         if (side == "from") fromAcJob = newJob else toAcJob = newJob
     }
 
+    private fun isUsableFix(fix: LocationFix?, nowMs: Long, maxAgeMs: Long): Boolean {
+        if (fix == null) return false
+        if (!fix.lat.isFinite() || !fix.lon.isFinite()) return false
+        if (fix.lat !in -90.0..90.0 || fix.lon !in -180.0..180.0) return false
+        if (fix.lat == 0.0 && fix.lon == 0.0) return false
+        if (!fix.accuracyM.isFinite() || fix.accuracyM <= 0.0) return false
+        if (fix.timestampMs <= 0L || (nowMs - fix.timestampMs) > maxAgeMs) return false
+        if (fix.isMock && !platformServices.isDebug) return false
+        return true
+    }
+
     fun pickNearestStation(side: String) {
         scope.launch {
             _state.update { it.copy(planner = it.planner.copy(nearestLoadingSide = side, nearestError = null)) }
@@ -1327,11 +1353,46 @@ class RtrAppController(
                     }
                     return@launch
                 }
-                val fix = locationProvider.getLastKnownFix(allowMock = platformServices.isDebug)
-                    ?: platformServices.fetchFreshLocationFixes(count = 1, timeoutMs = 4_000L).firstOrNull()
+                if (!locationProvider.isLocationEnabled()) {
+                    _state.update {
+                        it.copy(
+                            planner = it.planner.copy(
+                                nearestLoadingSide = null,
+                                nearestError = "Location is turned off on your device. Turn on Location or type a station name.",
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                val allowMock = platformServices.isDebug
+                val nowMs = BerlinClock.nowMs()
+                val cachedFix = locationProvider.getLastKnownFix(allowMock = allowMock)
+                    ?.takeIf { isUsableFix(it, nowMs, NEAREST_MAX_CACHE_AGE_MS) }
+                val fix = if (cachedFix != null) {
+                    cachedFix
+                } else {
+                    val waitStartMs = BerlinClock.nowMs()
+                    val currentFix = locationProvider.getCurrentFix(
+                        maxAgeMs = 60_000L,
+                        timeoutMs = NEAREST_FIX_TIMEOUT_MS,
+                        allowMock = allowMock,
+                    )?.takeIf { isUsableFix(it, BerlinClock.nowMs(), NEAREST_MAX_CACHE_AGE_MS) }
+                    if (currentFix != null) {
+                        currentFix
+                    } else {
+                        val elapsedMs = (BerlinClock.nowMs() - waitStartMs).coerceAtLeast(0L)
+                        val remainingMs = (NEAREST_FIX_TIMEOUT_MS - elapsedMs).coerceAtLeast(0L)
+                        if (remainingMs > 0L) {
+                            platformServices.fetchFreshLocationFixes(count = 1, timeoutMs = remainingMs)
+                                .firstOrNull { isUsableFix(it, BerlinClock.nowMs(), NEAREST_MAX_CACHE_AGE_MS) }
+                        } else {
+                            null
+                        }
+                    }
+                }
                 if (fix == null) {
                     _state.update {
-                        it.copy(planner = it.planner.copy(nearestLoadingSide = null, nearestError = "Couldn't get a GPS fix yet. Try again or type a station name."))
+                        it.copy(planner = it.planner.copy(nearestLoadingSide = null, nearestError = "Couldn't get a recent GPS fix yet. Try again near a window or type a station name."))
                     }
                     return@launch
                 }
@@ -1605,7 +1666,7 @@ class RtrAppController(
             prefsRepo.setGpsConsentAcknowledged(true)
 
             var perm = platformServices.hasLocationPermission()
-            if (perm != LocationPermissionStatus.GRANTED_FINE) {
+            if (perm == LocationPermissionStatus.DENIED) {
                 perm = platformServices.requestLocationPermission(requireFine = true)
             }
             if (perm != LocationPermissionStatus.DENIED) {
@@ -1666,15 +1727,16 @@ class RtrAppController(
                 }
             }
 
+            val locationEnabled = locationProvider.isLocationEnabled()
             val tracker = PinnedTripTracker(
                 legs = legSpecs,
                 itinerary = itinerary,
-                policy = QualityPolicy(allowMockFixes = platformServices.isDebug),
+                policy = QualityPolicy.forRailTracking(allowMockFixes = platformServices.isDebug),
             )
             trackerInstance = tracker
             val initProgress = tracker.currentProgress()
 
-            val fgsStarted = if (perm != LocationPermissionStatus.DENIED) {
+            val fgsStarted = if (perm != LocationPermissionStatus.DENIED && locationEnabled) {
                 platformServices.startTripTrackingService(
                     routeTitle = meta.routeTitle,
                     nextStopSummary = initProgress.nextStopName?.let { "Next: $it" } ?: "Tracking active",
@@ -1684,6 +1746,7 @@ class RtrAppController(
             }
             val note = when {
                 perm == LocationPermissionStatus.DENIED -> "Location permission denied — running in live-only timetable mode."
+                !locationEnabled -> "Device Location is turned off — running in live-only timetable mode."
                 !fgsStarted -> "Foreground service restricted — live-only tracking active while app is open."
                 else -> null
             }
@@ -1705,7 +1768,7 @@ class RtrAppController(
             }
             syncShortcutsIfChanged(_state.value.prefs, forcePinned = true)
 
-            if (perm != LocationPermissionStatus.DENIED) {
+            if (perm != LocationPermissionStatus.DENIED && locationEnabled) {
                 launchLocationCollectionLoop(tracker, meta)
             }
             launchOnboardTelemetryLoop(
@@ -1784,17 +1847,35 @@ class RtrAppController(
         trackingJob?.cancel()
         trackingTickJob?.cancel()
 
-        val intervalFlow = MutableStateFlow(15_000L)
+        val initialIntervalMs = tracker.currentProgress().recommendedIntervalMs.coerceAtMost(10_000L)
+        val intervalFlow = MutableStateFlow(initialIntervalMs)
         trackingJob = scope.launch {
-            intervalFlow
+            val seedFlow = flow {
+                val seed = locationProvider.getCurrentFix(
+                    maxAgeMs = 60_000L,
+                    timeoutMs = 4_000L,
+                    allowMock = platformServices.isDebug,
+                )
+                if (seed != null) emit(seed)
+            }
+            val updatesFlow = intervalFlow
                 .flatMapLatest { intervalMs ->
-                    val priority = if (intervalMs <= 5_000L) {
+                    val priority = if (intervalMs <= 10_000L) {
                         LocationPriority.HIGH_ACCURACY
                     } else {
                         LocationPriority.BALANCED_POWER
                     }
-                    locationProvider.observeFixes(LocationRequestConfig(intervalMs = intervalMs, priority = priority))
+                    val maxAgeMs = if (intervalMs <= 5_000L) 5_000L else 15_000L
+                    locationProvider.observeFixes(
+                        LocationRequestConfig(
+                            intervalMs = intervalMs,
+                            priority = priority,
+                            waitForAccurate = false,
+                            maxUpdateAgeMs = maxAgeMs,
+                        )
+                    )
                 }
+            merge(seedFlow, updatesFlow)
                 .collect { fix ->
                     val progress = tracker.onLocationFix(fix, BerlinClock.nowMs())
                     applyTrackingProgress(meta, progress)
@@ -1844,6 +1925,7 @@ class RtrAppController(
                 progress.sourceBadge == GpsSourceBadge.ONBOARD_WIFI &&
                 (
                     t.statusNote == "Location permission denied — running in live-only timetable mode." ||
+                        t.statusNote == "Device Location is turned off — running in live-only timetable mode." ||
                         t.statusNote == "Foreground service restricted — live-only tracking active while app is open."
                     )
             ) {
@@ -1960,6 +2042,8 @@ class RtrAppController(
                 }
             }
 
+            val modeBPolicy = QualityPolicy.forModeBIdentify(allowMockFixes = platformServices.isDebug)
+            var coarseOnly = false
             val fixes = if (injectedFixes != null) {
                 _state.update {
                     it.copy(
@@ -1968,6 +2052,7 @@ class RtrAppController(
                             awaitingPermission = false,
                             loading = true,
                             checkingOnboardWifi = false,
+                            statusHint = "Matching nearby departures…",
                             error = null,
                         )
                     )
@@ -2003,6 +2088,22 @@ class RtrAppController(
                     }
                     return@launch
                 }
+                if (!locationProvider.isLocationEnabled()) {
+                    _state.update {
+                        it.copy(
+                            modeB = ModeBUiState(
+                                visible = true,
+                                awaitingPermission = false,
+                                loading = false,
+                                checkingOnboardWifi = false,
+                                locationDisabled = true,
+                                error = "Location is turned off on your device. Turn on Location in Quick Settings and tap Scan again.",
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                coarseOnly = perm == LocationPermissionStatus.GRANTED_COARSE
                 _state.update {
                     it.copy(
                         modeB = ModeBUiState(
@@ -2010,33 +2111,92 @@ class RtrAppController(
                             awaitingPermission = false,
                             loading = true,
                             checkingOnboardWifi = false,
+                            coarsePermissionOnly = coarseOnly,
+                            statusHint = "Acquiring GPS fix…",
                             error = null,
                         )
                     )
                 }
-                val collected = ArrayList<LocationFix>()
-                locationProvider.getLastKnownFix(allowMock = platformServices.isDebug)?.let { collected.add(it) }
-                if (collected.size < 2) {
-                    val fresh = platformServices.fetchFreshLocationFixes(count = 2 - collected.size, timeoutMs = 4_000L)
-                    collected.addAll(fresh)
-                }
-                if (collected.size < 2) {
-                    withTimeoutOrNull(4_500L) {
-                        locationProvider.observeFixes(LocationRequestConfig(1_000L, LocationPriority.HIGH_ACCURACY))
-                            .collect { fix ->
-                                if (collected.none { it.timestampMs == fix.timestampMs }) {
-                                    collected.add(fix)
-                                }
-                                if (collected.size >= 2) return@collect
-                            }
+
+                val preGate = LocationQualityGate(modeBPolicy)
+                val acceptedFixes = ArrayList<de.rtr.mobile.location.GatedLocationFix>()
+                val nowStartMs = BerlinClock.nowMs()
+                val cached = locationProvider.getLastKnownFix(allowMock = platformServices.isDebug)
+                // Only seed Mode B with a genuinely fresh cached fix (<= MODE_B_FRESH_CACHE_MS);
+                // older platform fixes would poison EMA speed or expire before identifyTrain() runs.
+                val cachedFreshEnough = cached != null && (nowStartMs - cached.timestampMs) <= MODE_B_FRESH_CACHE_MS
+                if (cachedFreshEnough) {
+                    val outcome = preGate.evaluate(cached, nowStartMs)
+                    if (outcome is QualityGateOutcome.Accepted) {
+                        acceptedFixes.add(outcome.gated)
                     }
                 }
-                collected
+
+                // Never short-circuit to STATIONARY_AT_HUB from a cached fix alone — the train may have just departed.
+                val resolvedFromFreshCache = acceptedFixes.size == 1 &&
+                    acceptedFixes.first().smoothedSpeedMps >= UnpinnedTrainMatcher.STATIONARY_SPEED_MPS &&
+                    UnpinnedTrainMatcher.canResolveWithSingleFix(acceptedFixes.first(), modeBPolicy)
+
+                if (!resolvedFromFreshCache && acceptedFixes.size < 2) {
+                    if (acceptedFixes.size == 1) {
+                        _state.update {
+                            it.copy(modeB = it.modeB.copy(statusHint = "Got 1 fix — confirming speed & heading…"))
+                        }
+                    }
+                    val reqConfig = LocationRequestConfig(
+                        intervalMs = 1_000L,
+                        priority = LocationPriority.HIGH_ACCURACY,
+                        waitForAccurate = false,
+                        maxUpdateAgeMs = 15_000L,
+                    )
+                    coroutineScope {
+                        val done = CompletableDeferred<Unit>()
+                        var graceJob: Job? = null
+                        val collectorJob = launch {
+                            locationProvider.observeFixes(reqConfig).collect { fix ->
+                                val outcome = preGate.evaluate(fix, BerlinClock.nowMs())
+                                if (outcome !is QualityGateOutcome.Accepted) return@collect
+                                val gated = outcome.gated
+                                acceptedFixes.add(gated)
+                                if (acceptedFixes.size >= 2) {
+                                    graceJob?.cancel()
+                                    done.complete(Unit)
+                                } else if (UnpinnedTrainMatcher.canResolveWithSingleFix(gated, modeBPolicy)) {
+                                    _state.update {
+                                        it.copy(modeB = it.modeB.copy(statusHint = "Got 1 fix — confirming speed & heading…"))
+                                    }
+                                    if (graceJob == null) {
+                                        graceJob = launch {
+                                            delay(MODE_B_SINGLE_FIX_GRACE_MS)
+                                            done.complete(Unit)
+                                        }
+                                    }
+                                } else {
+                                    _state.update {
+                                        it.copy(modeB = it.modeB.copy(statusHint = "Got 1 fix — waiting for motion fix…"))
+                                    }
+                                }
+                            }
+                        }
+                        try {
+                            withTimeoutOrNull(MODE_B_TOTAL_TIMEOUT_MS) {
+                                done.await()
+                            }
+                        } finally {
+                            graceJob?.cancel()
+                            collectorJob.cancelAndJoin()
+                        }
+                    }
+                }
+                _state.update {
+                    it.copy(modeB = it.modeB.copy(statusHint = "Matching nearby departures…"))
+                }
+                acceptedFixes.map { it.fix }
             }
 
             val matcher = UnpinnedTrainMatcher(
                 lookup = modeBLookup,
-                policy = QualityPolicy(allowMockFixes = platformServices.isDebug),
+                policy = modeBPolicy,
             )
             val result = matcher.identifyTrain(fixes, BerlinClock.nowMs())
             diagnosticLog.record(
@@ -2049,6 +2209,7 @@ class RtrAppController(
                         visible = true,
                         loading = false,
                         checkingOnboardWifi = false,
+                        coarsePermissionOnly = coarseOnly,
                         result = result,
                     )
                 )

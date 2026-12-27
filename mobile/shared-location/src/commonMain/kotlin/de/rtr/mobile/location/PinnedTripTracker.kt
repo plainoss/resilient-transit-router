@@ -153,7 +153,7 @@ class PinnedTripTracker(
                 sourceBadge = GpsSourceBadge.LIVE_ONLY,
                 transferRiskAlert = null,
                 approachingStopNudge = false,
-                recommendedIntervalMs = 30_000L,
+                recommendedIntervalMs = 10_000L,
                 isMockUsed = false,
             )
         }
@@ -178,7 +178,7 @@ class PinnedTripTracker(
             sourceBadge = if (hasCoords) GpsSourceBadge.LIVE_ONLY else GpsSourceBadge.LIVE_ONLY,
             transferRiskAlert = null,
             approachingStopNudge = false,
-            recommendedIntervalMs = 30_000L,
+            recommendedIntervalMs = 10_000L,
             isMockUsed = false,
         )
     }
@@ -498,14 +498,19 @@ class PinnedTripTracker(
                 state = TrackingState.AT_STATION
             }
         } else if (state == TrackingState.PRE_BOARDING || state == TrackingState.AT_STATION) {
-            if (!gated.isDowngraded && onCorridor && (proj.alongTrackM > 250.0 || transitBearingStreak >= 2)) {
+            val clearlyDepartedWithCoarseFix = gated.isDowngraded &&
+                fix.accuracyM <= 500.0 &&
+                onCorridor &&
+                proj.alongTrackM > max(1_000.0, fix.accuracyM * 2.5)
+            val departedWithGoodFix = !gated.isDowngraded &&
+                onCorridor &&
+                (proj.alongTrackM > 250.0 || transitBearingStreak >= 2)
+            if (departedWithGoodFix || clearlyDepartedWithCoarseFix) {
                 leaveStationStreak += 1
                 if (leaveStationStreak >= AT_STATION_LEAVE_CONFIRM_FIXES || firstFix) {
                     state = TrackingState.IN_TRANSIT
                     leaveStationStreak = 0
                 }
-            } else if (firstFix && !gated.isDowngraded && onCorridor && proj.alongTrackM > 250.0) {
-                state = TrackingState.IN_TRANSIT
             } else {
                 leaveStationStreak = 0
             }
@@ -750,8 +755,12 @@ class PinnedTripTracker(
         val approachingNudge = state == TrackingState.APPROACHING_STOP
         val recommendedInterval = when (state) {
             TrackingState.APPROACHING_STOP, TrackingState.TRANSFER_WALK -> 5_000L
-            TrackingState.IN_TRANSIT, TrackingState.GPS_LOST_DEGRADED, TrackingState.OFF_ROUTE -> 15_000L
-            TrackingState.PRE_BOARDING, TrackingState.AT_STATION, TrackingState.ARRIVED -> 30_000L
+            TrackingState.PRE_BOARDING,
+            TrackingState.AT_STATION,
+            TrackingState.IN_TRANSIT,
+            TrackingState.GPS_LOST_DEGRADED,
+            TrackingState.OFF_ROUTE -> 10_000L
+            TrackingState.ARRIVED -> 30_000L
         }
         return PinnedTripProgress(
             state = state,

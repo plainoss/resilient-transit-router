@@ -74,6 +74,12 @@ data class TopFallback(
     val option: FallbackOption,
     val splitArr: Double,
     val incTripId: String?,
+    val transferIdx: Int = -1,
+)
+
+data class PartitionedAlternatives(
+    val matchedFallbackAlt: ResilientItinerary?,
+    val extraAlternatives: List<ResilientItinerary>,
 )
 
 data class LedgerColumnLabels(
@@ -663,11 +669,104 @@ object PlannerDomain {
                 val mass = fb.jointProb ?: fb.triggerProb ?: 0.0
                 if (mass > bestMass) {
                     bestMass = mass
-                    best = TopFallback(option = fb, splitArr = legEffArr(leg), incTripId = leg.tripId)
+                    best = TopFallback(
+                        option = fb,
+                        splitArr = legEffArr(leg),
+                        incTripId = leg.tripId,
+                        transferIdx = idx,
+                    )
                 }
             }
         }
         return best
+    }
+
+    fun resolveTopFallbackIndex(it: ResilientItinerary, topFallback: TopFallback): Int {
+        val incId = topFallback.incTripId
+        if (topFallback.transferIdx in it.legs.indices && topFallback.transferIdx in it.transferNodes.indices) {
+            val idxLegId = it.legs[topFallback.transferIdx].tripId
+            if (incId.isNullOrEmpty() || idxLegId == incId) {
+                return topFallback.transferIdx
+            }
+        }
+        if (!incId.isNullOrEmpty()) {
+            val idx = it.legs.indexOfFirst { lg -> lg.tripId == incId }
+            if (idx in it.transferNodes.indices) return idx
+        }
+        return it.legs.indexOfFirst { lg -> legEffArr(lg) == topFallback.splitArr }
+            .takeIf { idx -> idx in it.transferNodes.indices } ?: -1
+    }
+
+    fun partitionAlternativesForFallback(
+        primary: ResilientItinerary,
+        alternatives: List<ResilientItinerary>,
+        topFallback: TopFallback?,
+    ): PartitionedAlternatives {
+        if (topFallback == null || alternatives.isEmpty() || isItineraryCanceled(primary)) {
+            return PartitionedAlternatives(matchedFallbackAlt = null, extraAlternatives = alternatives)
+        }
+        val splitIdx = resolveTopFallbackIndex(primary, topFallback)
+        if (splitIdx < 0) {
+            return PartitionedAlternatives(matchedFallbackAlt = null, extraAlternatives = alternatives)
+        }
+        val fb = topFallback.option
+        val incLeg = primary.legs[splitIdx]
+        val stayOnBoard = isStayOnBoardFallback(incLeg, fb)
+        val fbSchedArr = fb.scheduledFinalArrMin ?: fb.expectedFinalArrMin.roundToInt()
+
+        fun matchesFallback(alt: ResilientItinerary): Boolean {
+            if (isItineraryCanceled(alt)) return false
+            val prefixEnd = if (stayOnBoard) splitIdx else splitIdx + 1
+            if (alt.legs.size <= prefixEnd) return false
+            for (j in 0 until prefixEnd) {
+                val pTid = primary.legs[j].tripId
+                if (pTid.isEmpty() || alt.legs[j].tripId != pTid) return false
+            }
+            val altTail = alt.legs.subList(prefixEnd, alt.legs.size)
+            return if (fb.fallbackLegs.isNotEmpty()) {
+                altTail.size == fb.fallbackLegs.size &&
+                    altTail.indices.all { i ->
+                        val fTid = fb.fallbackLegs[i].tripId
+                        fTid.isNotEmpty() && altTail[i].tripId == fTid
+                    }
+            } else {
+                fb.nextTripId.isNotEmpty() &&
+                    altTail.first().tripId == fb.nextTripId &&
+                    (altTail.size == 1 || abs(alt.scheduledArrMin - fbSchedArr) <= 2)
+            }
+        }
+
+        var matched: ResilientItinerary? = null
+        var matchedTripIds: List<String>? = null
+        val extras = ArrayList<ResilientItinerary>(alternatives.size)
+        for (alt in alternatives) {
+            if (matchesFallback(alt)) {
+                val altTripIds = alt.legs.map { it.tripId }
+                if (matched == null) {
+                    matched = alt
+                    matchedTripIds = altTripIds
+                } else if (altTripIds != matchedTripIds) {
+                    // Do not silently drop a distinct itinerary matched only via empty-fallbackLegs heuristic.
+                    extras.add(alt)
+                }
+            } else {
+                extras.add(alt)
+            }
+        }
+        return PartitionedAlternatives(matchedFallbackAlt = matched, extraAlternatives = extras)
+    }
+
+    fun formatFallbackWaitDelta(minutes: Int): String = when {
+        minutes <= 0 -> ""
+        minutes >= 120 -> "+${ForecastDomain.fmtOpensIn(minutes)}"
+        else -> "+${minutes}m"
+    }
+
+    fun cumulativeFallbackProb(okProb: Double?, fallbackProb: Double?): Double? {
+        if (okProb == null || !okProb.isFinite() || fallbackProb == null || !fallbackProb.isFinite()) {
+            return null
+        }
+        return (max(0.0, okProb) + max(0.0, fallbackProb)).coerceIn(0.0, 1.0)
     }
 
     fun ledgerColumnLabels(hasAnyLive: Boolean, hasSimulated: Boolean = false): LedgerColumnLabels = when {
@@ -1668,6 +1767,7 @@ object PlannerDomain {
         alternatives: List<ResilientItinerary>,
         bestTradeoffId: String? = null,
         bestInWinId: String? = null,
+        otherPrefix: Boolean = false,
     ): String {
         val n = alternatives.size
         if (n == 0) return ""
@@ -1680,7 +1780,13 @@ object PlannerDomain {
             allFaster -> "faster "
             else -> ""
         }
-        val noun = if (n == 1) "alternative" else "alternatives"
+        val lead = if (otherPrefix) "other " else ""
+        val noun = when {
+            otherPrefix && n == 1 -> "alt"
+            otherPrefix -> "alts"
+            n == 1 -> "alternative"
+            else -> "alternatives"
+        }
         val hasBest = alternatives.any { it.id == bestTradeoffId || it.id == bestInWinId }
         val bestSuffix = if (hasBest) " · Best" else ""
 
@@ -1692,7 +1798,7 @@ object PlannerDomain {
 
         if (n == 1) {
             val alt = alternatives[0]
-            return "1 $qualifier$noun · ${BerlinClock.fmtTime(effArr(alt))} (${okLabel(alt)}$bestSuffix)"
+            return "1 $lead$qualifier$noun · ${BerlinClock.fmtTime(effArr(alt))} (${okLabel(alt)}$bestSuffix)"
         }
 
         var minArr = effArr(alternatives[0])
@@ -1724,7 +1830,7 @@ object PlannerDomain {
             bestSuffix.isNotEmpty() -> " (${bestSuffix.removePrefix(" · ")})"
             else -> ""
         }
-        return "$n $qualifier$noun · $arrRange$paren"
+        return "$n $lead$qualifier$noun · $arrRange$paren"
     }
 
     fun resetSearchToNow(prev: PlannerSearch): PlannerSearch =

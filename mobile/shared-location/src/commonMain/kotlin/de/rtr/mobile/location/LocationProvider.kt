@@ -10,6 +10,8 @@ enum class LocationPriority {
 data class LocationRequestConfig(
     val intervalMs: Long,
     val priority: LocationPriority,
+    val waitForAccurate: Boolean = false,
+    val maxUpdateAgeMs: Long = 15_000L,
 )
 
 data class LocationFix(
@@ -32,4 +34,10 @@ enum class GpsSourceBadge(val wireLabel: String) {
 interface LocationProvider {
     fun observeFixes(config: LocationRequestConfig): Flow<LocationFix>
     suspend fun getLastKnownFix(allowMock: Boolean = false): LocationFix?
+    fun isLocationEnabled(): Boolean = true
+    suspend fun getCurrentFix(
+        maxAgeMs: Long = 15_000L,
+        timeoutMs: Long = 4_000L,
+        allowMock: Boolean = false,
+    ): LocationFix? = getLastKnownFix(allowMock)
 }

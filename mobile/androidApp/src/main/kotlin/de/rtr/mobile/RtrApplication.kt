@@ -36,7 +36,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
 import okio.Path.Companion.toPath
 
@@ -246,11 +246,23 @@ class AndroidPlatformServices(
     }
 
     override suspend fun fetchFreshLocationFixes(count: Int, timeoutMs: Long): List<LocationFix> {
+        if (count <= 0 || !locationProvider.isLocationEnabled()) return emptyList()
         val collected = ArrayList<LocationFix>(count)
+        val seenTimestamps = HashSet<Long>(count)
         withTimeoutOrNull(timeoutMs) {
-            locationProvider.observeFixes(LocationRequestConfig(1_000L, LocationPriority.HIGH_ACCURACY))
-                .take(count)
-                .collect { collected.add(it) }
+            locationProvider.observeFixes(
+                LocationRequestConfig(
+                    intervalMs = 1_000L,
+                    priority = LocationPriority.HIGH_ACCURACY,
+                    waitForAccurate = false,
+                    maxUpdateAgeMs = 15_000L,
+                )
+            ).firstOrNull { fix ->
+                if (fix.timestampMs > 0L && seenTimestamps.add(fix.timestampMs)) {
+                    collected.add(fix)
+                }
+                collected.size >= count
+            }
         }
         return collected
     }

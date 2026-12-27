@@ -1,7 +1,10 @@
 package de.rtr.mobile
 
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToNodeAction
@@ -18,6 +21,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import de.rtr.mobile.data.OfflineSnapshotCache
 import de.rtr.mobile.data.UserPreferencesRepository
@@ -1226,5 +1230,919 @@ class RtrComposeUiTest {
         }
         scrollLazyToText("Coupled 2-unit train", substring = true)
         composeRule.onNodeWithText("Coupled 2-unit train", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun miniCascadeDedupesPlanBAndExpandsFullTripDrawerAtLargeFontScale() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val fs = FakeFileSystem()
+        val diag = RedactedDiagnosticLog()
+        val loc = UiTestLocationProvider()
+        val platform = UiTestPlatformServices(isDebug = true)
+        val endpoint = MutableEndpointProvider(isDebug = true)
+        val baseDepMin = ((BerlinClock.berlinCurrentMin() + 25).coerceAtMost(20 * 60))
+        val planAArrMin = baseDepMin + 119
+        val planBArrMin = baseDepMin + 147
+        val extraArrMin = baseDepMin + 178
+
+        val leg0 = LegInfo(
+            tripId = "t_re14a",
+            routeShort = "RE14a",
+            trainCat = "RE",
+            fromId = "s_bo",
+            fromName = "Bondorf",
+            toId = "s_st",
+            toName = "Stuttgart Hbf",
+            depMin = baseDepMin,
+            arrMin = baseDepMin + 25,
+        )
+        val leg1 = LegInfo(
+            tripId = "t_ice1074",
+            routeShort = "ICE 1074",
+            trainCat = "ICE",
+            isLongDistance = true,
+            fromId = "s_st",
+            fromName = "Stuttgart Hbf",
+            toId = "s_ma",
+            toName = "Mannheim Hbf",
+            depMin = baseDepMin + 46,
+            arrMin = baseDepMin + 101,
+            expectedArrDelayMin = 4.0,
+            liveDelayMin = 4.0,
+        )
+        val leg2S3 = LegInfo(
+            tripId = "t_s3",
+            routeShort = "S3",
+            trainCat = "S",
+            fromId = "s_ma",
+            fromName = "Mannheim Hbf",
+            toId = "s_sc",
+            toName = "Schifferstadt",
+            depMin = baseDepMin + 106,
+            arrMin = planAArrMin,
+        )
+        val leg2S2 = LegInfo(
+            tripId = "t_s2",
+            routeShort = "S2",
+            trainCat = "S",
+            fromId = "s_ma",
+            fromName = "Mannheim Hbf",
+            toId = "s_sc",
+            toName = "Schifferstadt",
+            depMin = baseDepMin + 134,
+            arrMin = planBArrMin,
+        )
+        val leg2Re4 = LegInfo(
+            tripId = "t_re4",
+            routeShort = "RE4",
+            trainCat = "RE",
+            fromId = "s_ma",
+            fromName = "Mannheim Hbf",
+            toId = "s_sc",
+            toName = "Schifferstadt",
+            depMin = baseDepMin + 148,
+            arrMin = extraArrMin,
+        )
+
+        val fbS2 = FallbackOption(
+            triggerLabel = "If +2..30m late",
+            nextTripId = "t_s2",
+            nextRouteShort = "S2",
+            nextDepMin = baseDepMin + 134,
+            nextEffDepMin = (baseDepMin + 134).toDouble(),
+            waitAddedMin = 28.0,
+            scheduledFinalArrMin = planBArrMin,
+            expectedFinalArrMin = (planBArrMin + 2).toDouble(),
+            triggerProb = 0.52,
+            jointProb = 0.52,
+            catchProb = 0.98,
+            missedRouteShort = "S3",
+            missedDepMin = baseDepMin + 106,
+            fallbackLegs = listOf(
+                FallbackLeg(tripId = "t_s2", routeShort = "S2", depMin = baseDepMin + 134, arrMin = planBArrMin),
+            ),
+        )
+        val planA = ResilientItinerary(
+            id = "it-plan-a",
+            depMin = baseDepMin,
+            scheduledArrMin = planAArrMin,
+            scheduledDurationMin = 119.0,
+            effectiveDepMin = baseDepMin.toDouble(),
+            effectiveArrMin = planAArrMin.toDouble(),
+            effectiveDurationMin = 119.0,
+            transfers = 2,
+            legs = listOf(leg0, leg1, leg2S3),
+            transferNodes = listOf(
+                TransferNode(
+                    stationId = "s_st",
+                    stationName = "Stuttgart Hbf",
+                    scheduledBufferMin = 21,
+                    effectiveBufferMin = 21,
+                    minTransferMin = 5,
+                    catchProb = 0.99,
+                ),
+                TransferNode(
+                    stationId = "s_ma",
+                    stationName = "Mannheim Hbf",
+                    scheduledBufferMin = 5,
+                    effectiveBufferMin = 5,
+                    minTransferMin = 4,
+                    catchProb = 0.47,
+                    fallbacks = listOf(fbS2),
+                ),
+            ),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 140.0,
+                expectedArrMin = (baseDepMin + 140).toDouble(),
+                cvar90DurationMin = 152.0,
+                cvar90ArrMin = (baseDepMin + 152).toDouble(),
+                probNoMissedTransfer = 0.46,
+                isParetoOptimal = true,
+            ),
+            forecastStatus = ForecastStatus.FULL,
+        )
+        val planBAlt = planA.copy(
+            id = "it-plan-b",
+            scheduledArrMin = planBArrMin,
+            scheduledDurationMin = 147.0,
+            effectiveArrMin = planBArrMin.toDouble(),
+            effectiveDurationMin = 147.0,
+            legs = listOf(leg0, leg1, leg2S2),
+            transferNodes = listOf(
+                planA.transferNodes[0],
+                TransferNode(
+                    stationId = "s_ma",
+                    stationName = "Mannheim Hbf",
+                    scheduledBufferMin = 30,
+                    effectiveBufferMin = 30,
+                    minTransferMin = 4,
+                    catchProb = 0.85,
+                ),
+            ),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 149.0,
+                expectedArrMin = (planBArrMin + 2).toDouble(),
+                cvar90DurationMin = 165.0,
+                cvar90ArrMin = (planBArrMin + 18).toDouble(),
+                probNoMissedTransfer = 0.84,
+                isParetoOptimal = true,
+            ),
+        )
+        val extraRe4Alt = planA.copy(
+            id = "it-extra-re4",
+            scheduledArrMin = extraArrMin,
+            scheduledDurationMin = 178.0,
+            effectiveArrMin = extraArrMin.toDouble(),
+            effectiveDurationMin = 178.0,
+            legs = listOf(leg0, leg1, leg2Re4),
+            transferNodes = listOf(
+                planA.transferNodes[0],
+                TransferNode(
+                    stationId = "s_ma",
+                    stationName = "Mannheim Hbf",
+                    scheduledBufferMin = 45,
+                    effectiveBufferMin = 45,
+                    minTransferMin = 4,
+                    catchProb = 0.99,
+                ),
+            ),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 179.0,
+                expectedArrMin = (extraArrMin + 1).toDouble(),
+                cvar90DurationMin = 185.0,
+                cvar90ArrMin = (extraArrMin + 7).toDouble(),
+                probNoMissedTransfer = 0.98,
+                isParetoOptimal = true,
+            ),
+        )
+
+        val routeJson = RtrJson.encodeToString(
+            RouteApiResponse(
+                originName = "Bondorf",
+                destName = "Schifferstadt",
+                date = BerlinClock.berlinTodayISO(),
+                itineraries = listOf(planA, planBAlt, extraRe4Alt),
+                bestTradeoffId = "it-plan-b",
+                prunedBy = null,
+                fastestExpectedDurationMin = 140.0,
+                generations = Generations(1, 1, 1),
+            )
+        )
+        val engine = MockEngine { req ->
+            val hdr = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            when (req.url.encodedPath) {
+                "/api/route" -> respond(routeJson, HttpStatusCode.OK, hdr)
+                else -> respond("{}", HttpStatusCode.OK, hdr)
+            }
+        }
+        val apiClient = RtrApiClient(endpoint, createRtrHttpClient(engine), diag)
+        val liveSync = LiveSyncEngine(apiClient, endpoint, scope, diagnosticLog = diag)
+        val dsId = dsCounter.incrementAndGet()
+        val ds = UserPreferencesRepository.createDataStore(fs, scope) { "/ui_mc_$dsId.preferences_pb".toPath() }
+        val prefsRepo = UserPreferencesRepository(ds, isDebug = true)
+        val cache = OfflineSnapshotCache("/ui_mc_cache_$dsId".toPath(), fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = apiClient,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefsRepo,
+            offlineCache = cache,
+            locationProvider = loc,
+            diagnosticLog = diag,
+            platformServices = platform,
+        )
+        controller.start()
+
+        val planAWindow = "${BerlinClock.fmtTime(baseDepMin)} – ${BerlinClock.fmtTime(planAArrMin)}"
+        val planBDrawerTitle = "Plan B · S2 (${BerlinClock.fmtTime(planBArrMin)}, +28m)"
+        val expectedExtraFooter = "1 other slower alt · ${BerlinClock.fmtTime(extraArrMin)} (98%)"
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.45f)
+            ) {
+                RtrRootApp(controller = controller, reducedMotion = true)
+            }
+        }
+
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText(planAWindow).fetchSemanticsNodes().isNotEmpty()
+        }
+        // Mini Cascade shows Plan A and Plan B inline; old "Fallback:" text is gone.
+        composeRule.onNodeWithText(planAWindow).assertIsDisplayed()
+        composeRule.onAllNodesWithText("Fallback:", substring = true).assertCountEquals(0)
+        composeRule.onNodeWithText("+28m").assertIsDisplayed()
+        composeRule.onNodeWithText("S2").assertIsDisplayed()
+        // Cumulative probability on Row 2: 46% (Plan A) + 52% (Plan B) = 98%
+        composeRule.onNodeWithText("98%").assertIsDisplayed()
+        composeRule.onAllNodesWithText("52%").assertCountEquals(0)
+        // Deduplicated Plan B Best badge remains discoverable while collapsed.
+        scrollLazyToText("Plan B · Best")
+        composeRule.onNodeWithText("Plan B · Best").assertIsDisplayed()
+        scrollLazyToText("+28m")
+
+        // Assert zero horizontal/vertical overlap between Mini Cascade pills and probabilities at 1.45x font scale.
+        val re14aBounds = composeRule.onNodeWithText("RE14a", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val iceBounds = composeRule.onNodeWithText("ICE1074", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val s3Bounds = composeRule.onNodeWithText("S3", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val row1PctBounds = composeRule.onAllNodesWithText("46%", useUnmergedTree = true).fetchSemanticsNodes()
+            .maxBy { it.boundsInRoot.top }.boundsInRoot
+        val waitBounds = composeRule.onNodeWithText("+28m", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val s2Bounds = composeRule.onNodeWithText("S2", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val fbPctBounds = composeRule.onAllNodesWithText("98%", useUnmergedTree = true).fetchSemanticsNodes()
+            .minBy { it.boundsInRoot.top }.boundsInRoot
+        assertTrue("RE14a must sit left of ICE1074 ($re14aBounds vs $iceBounds)", re14aBounds.right <= iceBounds.left + 1f)
+        assertTrue("ICE1074 must sit left of S3 ($iceBounds vs $s3Bounds)", iceBounds.right <= s3Bounds.left + 1f)
+        assertTrue("S3 must sit left of 46% ($s3Bounds vs $row1PctBounds)", s3Bounds.right <= row1PctBounds.left + 1f)
+        assertTrue("+28m must sit left of S2 ($waitBounds vs $s2Bounds)", waitBounds.right <= s2Bounds.left + 1f)
+        assertTrue("S2 must sit left of 98% ($s2Bounds vs $fbPctBounds)", s2Bounds.right <= fbPctBounds.left + 1f)
+        assertTrue("Row 1 must sit above Row 2 ($iceBounds vs $s2Bounds)", iceBounds.bottom <= s2Bounds.top + 1f)
+
+        // Verify TalkBack semantics announce both branch and cumulative probability
+        composeRule.onNodeWithContentDescription("52% chance, 98% cumulative", substring = true).assertIsDisplayed()
+
+        // Matching S2 alt is deduped from footer; only distinct extra RE4 remains.
+        scrollLazyToText(expectedExtraFooter)
+        composeRule.onNodeWithText(expectedExtraFooter).assertIsDisplayed()
+        composeRule.onAllNodesWithText("2 slower", substring = true).assertCountEquals(0)
+
+        // Tap Plan B row to expand inline full-trip drawer (must NOT navigate to Plan A detail!).
+        scrollLazyToText("+28m")
+        composeRule.onNodeWithContentDescription("Plan B fallback:", substring = true).performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText(planBDrawerTitle).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertTrue(
+            "Tapping Plan B row must stay on planner list (got ${controller.state.value.activeRoute})",
+            controller.state.value.activeRoute is de.rtr.mobile.ui.state.RtrRoute.Tab,
+        )
+        scrollLazyToText(planBDrawerTitle)
+        composeRule.onNodeWithText(planBDrawerTitle).assertIsDisplayed()
+        composeRule.onNodeWithText("84% full").assertIsDisplayed()
+        composeRule.onNodeWithText("Best").assertIsDisplayed()
+        composeRule.onNodeWithText("Mannheim 30m (85%)", substring = true).assertIsDisplayed()
+
+        // Tapping the expanded drawer opens Plan B's detail screen.
+        composeRule.onNodeWithText(planBDrawerTitle).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            controller.state.value.activeRoute == de.rtr.mobile.ui.state.RtrRoute.ConnectionDetail("it-plan-b")
+        }
+    }
+
+    @Test
+    fun miniCascadeFourLegMidSplitTwoLegFallbackNoOverlapAt145xFontScale() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val fs = FakeFileSystem()
+        val diag = RedactedDiagnosticLog()
+        val loc = UiTestLocationProvider()
+        val platform = UiTestPlatformServices(isDebug = true)
+        val endpoint = MutableEndpointProvider(isDebug = true)
+        val baseDepMin = ((BerlinClock.berlinCurrentMin() + 20).coerceAtMost(19 * 60))
+        val planAArrMin = baseDepMin + 179
+        val fbArrMin = baseDepMin + 215
+
+        val fourLeg = ResilientItinerary(
+            id = "it-4leg-mid-split",
+            depMin = baseDepMin,
+            scheduledArrMin = planAArrMin,
+            scheduledDurationMin = 179.0,
+            effectiveDepMin = baseDepMin.toDouble(),
+            effectiveArrMin = planAArrMin.toDouble(),
+            effectiveDurationMin = 179.0,
+            transfers = 3,
+            legs = listOf(
+                LegInfo(tripId = "l0", routeShort = "S3", trainCat = "S", fromId = "a", fromName = "Schifferstadt", toId = "b", toName = "Mannheim Hbf", depMin = baseDepMin, arrMin = baseDepMin + 15),
+                LegInfo(tripId = "l1", routeShort = "ICE 101", trainCat = "ICE", isLongDistance = true, fromId = "b", fromName = "Mannheim Hbf", toId = "c", toName = "Karlsruhe Hbf", depMin = baseDepMin + 26, arrMin = baseDepMin + 48),
+                LegInfo(tripId = "l2", routeShort = "IC 2067", trainCat = "IC", isLongDistance = true, fromId = "c", fromName = "Karlsruhe Hbf", toId = "d", toName = "Stuttgart Hbf", depMin = baseDepMin + 55, arrMin = baseDepMin + 112),
+                LegInfo(tripId = "l3", routeShort = "MEX14", trainCat = "MEX", fromId = "d", fromName = "Stuttgart Hbf", toId = "e", toName = "Bondorf", depMin = baseDepMin + 138, arrMin = planAArrMin),
+            ),
+            transferNodes = listOf(
+                TransferNode(stationId = "b", stationName = "Mannheim Hbf", scheduledBufferMin = 11, effectiveBufferMin = 9, minTransferMin = 7, catchProb = 1.0),
+                TransferNode(
+                    stationId = "c",
+                    stationName = "Karlsruhe Hbf",
+                    scheduledBufferMin = 7,
+                    effectiveBufferMin = 7,
+                    minTransferMin = 6,
+                    catchProb = 0.79,
+                    fallbacks = listOf(
+                        FallbackOption(
+                            triggerLabel = "If +2..8m late",
+                            nextTripId = "f0",
+                            nextRouteShort = "RE40",
+                            nextDepMin = baseDepMin + 61,
+                            nextEffDepMin = (baseDepMin + 62).toDouble(),
+                            waitAddedMin = 7.0,
+                            scheduledFinalArrMin = fbArrMin,
+                            expectedFinalArrMin = (fbArrMin + 1).toDouble(),
+                            triggerProb = 0.21,
+                            jointProb = 0.21,
+                            catchProb = 0.99,
+                            missedRouteShort = "IC 2067",
+                            missedDepMin = baseDepMin + 55,
+                            walkMin = 6,
+                            fallbackLegs = listOf(
+                                FallbackLeg(tripId = "f0", routeShort = "RE40", depMin = baseDepMin + 61, arrMin = baseDepMin + 154),
+                                FallbackLeg(tripId = "f1", routeShort = "RE14b", depMin = baseDepMin + 172, arrMin = fbArrMin),
+                            ),
+                        ),
+                    ),
+                ),
+                TransferNode(stationId = "d", stationName = "Stuttgart Hbf", scheduledBufferMin = 26, effectiveBufferMin = 26, minTransferMin = 7, catchProb = 0.99),
+            ),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 191.0,
+                expectedArrMin = (baseDepMin + 191).toDouble(),
+                cvar90DurationMin = 217.0,
+                cvar90ArrMin = (baseDepMin + 217).toDouble(),
+                probNoMissedTransfer = 0.79,
+                isParetoOptimal = true,
+            ),
+            forecastStatus = ForecastStatus.FULL,
+        )
+
+        val routeJson = RtrJson.encodeToString(
+            RouteApiResponse(
+                originName = "Schifferstadt",
+                destName = "Bondorf",
+                date = BerlinClock.berlinTodayISO(),
+                itineraries = listOf(fourLeg),
+                bestTradeoffId = fourLeg.id,
+                fastestExpectedDurationMin = 191.0,
+                generations = Generations(1, 1, 1),
+            )
+        )
+        val engine = MockEngine { req ->
+            val hdr = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            when (req.url.encodedPath) {
+                "/api/route" -> respond(routeJson, HttpStatusCode.OK, hdr)
+                else -> respond("{}", HttpStatusCode.OK, hdr)
+            }
+        }
+        val apiClient = RtrApiClient(endpoint, createRtrHttpClient(engine), diag)
+        val liveSync = LiveSyncEngine(apiClient, endpoint, scope, diagnosticLog = diag)
+        val dsId = dsCounter.incrementAndGet()
+        val ds = UserPreferencesRepository.createDataStore(fs, scope) { "/ui_mc4_$dsId.preferences_pb".toPath() }
+        val prefsRepo = UserPreferencesRepository(ds, isDebug = true)
+        val cache = OfflineSnapshotCache("/ui_mc4_cache_$dsId".toPath(), fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = apiClient,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefsRepo,
+            offlineCache = cache,
+            locationProvider = loc,
+            diagnosticLog = diag,
+            platformServices = platform,
+        )
+        controller.start()
+
+        val planAWindow = "${BerlinClock.fmtTime(baseDepMin)} – ${BerlinClock.fmtTime(planAArrMin)}"
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.45f)
+            ) {
+                RtrRootApp(controller = controller, reducedMotion = true)
+            }
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText(planAWindow).fetchSemanticsNodes().isNotEmpty()
+        }
+        // Compact pill labels for 4-leg trip; both fallback legs fit so no "+1" badge should appear.
+        composeRule.onNodeWithText("S3").assertIsDisplayed()
+        composeRule.onNodeWithText("ICE101").assertIsDisplayed()
+        composeRule.onNodeWithText("IC2067").assertIsDisplayed()
+        composeRule.onNodeWithText("MEX14").assertIsDisplayed()
+        composeRule.onNodeWithText("+7m").assertIsDisplayed()
+        composeRule.onNodeWithText("RE40").assertIsDisplayed()
+        composeRule.onNodeWithText("RE14b").assertIsDisplayed()
+        composeRule.onAllNodesWithText("+1", useUnmergedTree = true).assertCountEquals(0)
+        // Cumulative probability on Row 2: 79% (Plan A) + 21% (Plan B) = 100%
+        composeRule.onNodeWithText("100%").assertIsDisplayed()
+        composeRule.onAllNodesWithText("21%").assertCountEquals(0)
+
+        val s3 = composeRule.onNodeWithText("S3", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val ice = composeRule.onNodeWithText("ICE101", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val ic = composeRule.onNodeWithText("IC2067", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val mex = composeRule.onNodeWithText("MEX14", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val r1Pct = composeRule.onAllNodesWithText("79%", useUnmergedTree = true).fetchSemanticsNodes().maxBy { it.boundsInRoot.top }.boundsInRoot
+        val wait = composeRule.onNodeWithText("+7m", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val re40 = composeRule.onNodeWithText("RE40", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val re14b = composeRule.onNodeWithText("RE14b", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val fbPct = composeRule.onNodeWithText("100%", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+
+        assertTrue("S3 < ICE101 ($s3 vs $ice)", s3.right <= ice.left + 1f)
+        assertTrue("ICE101 < IC2067 ($ice vs $ic)", ice.right <= ic.left + 1f)
+        assertTrue("IC2067 < MEX14 ($ic vs $mex)", ic.right <= mex.left + 1f)
+        assertTrue("MEX14 < 79% ($mex vs $r1Pct)", mex.right <= r1Pct.left + 1f)
+        assertTrue("+7m < RE40 ($wait vs $re40)", wait.right <= re40.left + 1f)
+        assertTrue("RE40 < RE14b ($re40 vs $re14b)", re40.right <= re14b.left + 1f)
+        assertTrue("RE14b < 100% ($re14b vs $fbPct)", re14b.right <= fbPct.left + 1f)
+        assertTrue("Row 1 above Row 2 ($ic vs $re40)", ic.bottom <= re40.top + 1f)
+
+        // Expand non-matched FallbackOption drawer (shows catch prob & walk note)
+        val fbNodeBefore = composeRule.onNodeWithContentDescription("Plan B fallback:", substring = true).fetchSemanticsNode()
+        val fbBoundsBefore = fbNodeBefore.boundsInRoot
+        composeRule.onNodeWithContentDescription("Plan B fallback:", substring = true).performClick()
+        composeRule.waitForIdle()
+        assertTrue(
+            "Plan B click must stay on planner list (bounds=$fbBoundsBefore, activeRoute=${controller.state.value.activeRoute})",
+            controller.state.value.activeRoute is de.rtr.mobile.ui.state.RtrRoute.Tab,
+        )
+        val fbNodeAfter = composeRule.onNodeWithContentDescription("Plan B fallback:", substring = true).fetchSemanticsNode()
+        assertEquals(
+            "Plan B row should toggle to Expanded (bounds=$fbBoundsBefore, activeRoute=${controller.state.value.activeRoute})",
+            "Expanded",
+            fbNodeAfter.config.getOrNull(SemanticsProperties.StateDescription),
+        )
+        val drawerTitle = "Plan B · RE40 (${BerlinClock.fmtTime(fbArrMin)}, +36m)"
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText(drawerTitle).fetchSemanticsNodes().isNotEmpty()
+        }
+        scrollLazyToText(drawerTitle)
+        composeRule.onNodeWithText(drawerTitle).assertIsDisplayed()
+        composeRule.onNodeWithText("99% catch").assertIsDisplayed()
+        composeRule.onNodeWithText("RE40 → RE14b", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Karlsruhe 6m walk", substring = true).assertIsDisplayed()
+
+        // Tapping directly on the RE40 pill collapses the drawer instead of opening Plan A.
+        scrollLazyToText("+7m")
+        composeRule.onNodeWithText("RE40", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTrue(
+            "Tapping RE40 pill must stay on planner list (got ${controller.state.value.activeRoute})",
+            controller.state.value.activeRoute is de.rtr.mobile.ui.state.RtrRoute.Tab,
+        )
+        assertEquals(
+            "Collapsed",
+            composeRule.onNodeWithContentDescription("Plan B fallback:", substring = true)
+                .fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
+    }
+
+    @Test
+    fun miniCascadeNarrow320dpAt145xDoesNotDoubleMeasureAndStayOnBoardOmitsWalk() {
+        val stayItin = ResilientItinerary(
+            id = "stay-on-board",
+            depMin = 827,
+            scheduledArrMin = 946,
+            scheduledDurationMin = 119.0,
+            effectiveDepMin = 827.0,
+            effectiveArrMin = 946.0,
+            effectiveDurationMin = 119.0,
+            transfers = 2,
+            legs = listOf(
+                LegInfo(tripId = "s0", routeShort = "MEX14", trainCat = "MEX", fromId = "a", fromName = "Bondorf", toId = "b", toName = "Stuttgart Hbf", depMin = 827, arrMin = 852),
+                LegInfo(tripId = "s1", routeShort = "ICE 596", trainCat = "ICE", isLongDistance = true, fromId = "b", fromName = "Stuttgart Hbf", toId = "c", toName = "Mannheim Hbf", depMin = 873, arrMin = 928, expectedArrDelayMin = 3.0),
+                LegInfo(tripId = "s2", routeShort = "S3", trainCat = "S", fromId = "c", fromName = "Mannheim Hbf", toId = "d", toName = "Schifferstadt", depMin = 933, arrMin = 946),
+            ),
+            transferNodes = listOf(
+                TransferNode(stationId = "b", stationName = "Stuttgart Hbf", scheduledBufferMin = 21, effectiveBufferMin = 21, catchProb = 0.98),
+                TransferNode(
+                    stationId = "c",
+                    stationName = "Mannheim Hbf",
+                    scheduledBufferMin = 5,
+                    effectiveBufferMin = 5,
+                    minTransferMin = 6,
+                    catchProb = 0.70,
+                    fallbacks = listOf(
+                        FallbackOption(
+                            nextTripId = "s1",
+                            nextRouteShort = "ICE 596",
+                            nextDepMin = 928,
+                            nextEffDepMin = 928.0,
+                            waitAddedMin = 0.0,
+                            scheduledFinalArrMin = 980,
+                            expectedFinalArrMin = 980.0,
+                            jointProb = 0.25,
+                            triggerProb = 0.25,
+                            catchProb = 0.95,
+                            walkMin = 6,
+                            fallbackLegs = listOf(FallbackLeg(tripId = "s1", routeShort = "ICE 596", depMin = 873, arrMin = 980)),
+                        ),
+                    ),
+                ),
+            ),
+            metrics = McMetrics(expectedDurationMin = 126.0, probNoMissedTransfer = 0.70),
+        )
+        val fourLeg = ResilientItinerary(
+            id = "four-leg-narrow",
+            depMin = 800,
+            scheduledArrMin = 960,
+            scheduledDurationMin = 160.0,
+            effectiveDepMin = 800.0,
+            effectiveArrMin = 960.0,
+            effectiveDurationMin = 160.0,
+            transfers = 3,
+            legs = listOf(
+                LegInfo(tripId = "f0", routeShort = "S3", trainCat = "S", fromId = "a", fromName = "A", toId = "b", toName = "Mannheim Hbf", depMin = 800, arrMin = 818),
+                LegInfo(tripId = "f1", routeShort = "ICE 101", trainCat = "ICE", isLongDistance = true, fromId = "b", fromName = "Mannheim Hbf", toId = "c", toName = "Karlsruhe Hbf", depMin = 826, arrMin = 852, expectedArrDelayMin = 14.0),
+                LegInfo(tripId = "f2", routeShort = "IC 2067", trainCat = "IC", isLongDistance = true, fromId = "c", fromName = "Karlsruhe Hbf", toId = "d", toName = "Pforzheim Hbf", depMin = 861, arrMin = 886),
+                LegInfo(tripId = "f3", routeShort = "MEX14", trainCat = "MEX", fromId = "d", fromName = "Pforzheim Hbf", toId = "e", toName = "Bondorf", depMin = 895, arrMin = 960),
+            ),
+            transferNodes = listOf(
+                TransferNode(stationId = "b", stationName = "Mannheim Hbf", scheduledBufferMin = 8, effectiveBufferMin = 8, catchProb = 0.98),
+                TransferNode(
+                    stationId = "c",
+                    stationName = "Karlsruhe Hbf",
+                    scheduledBufferMin = 9,
+                    effectiveBufferMin = 5,
+                    minTransferMin = 6,
+                    catchProb = 0.79,
+                    fallbacks = listOf(
+                        FallbackOption(
+                            nextTripId = "fb_re40",
+                            nextRouteShort = "RE40",
+                            nextDepMin = 868,
+                            nextEffDepMin = 868.0,
+                            waitAddedMin = 7.0,
+                            scheduledFinalArrMin = 996,
+                            expectedFinalArrMin = 998.0,
+                            jointProb = 0.21,
+                            triggerProb = 0.21,
+                            catchProb = 0.99,
+                            walkMin = 6,
+                            fallbackLegs = listOf(
+                                FallbackLeg(tripId = "fb_re40", routeShort = "RE40", depMin = 868, arrMin = 910),
+                                FallbackLeg(tripId = "fb_re14b", routeShort = "RE14b", depMin = 920, arrMin = 996),
+                            ),
+                        ),
+                    ),
+                ),
+                TransferNode(stationId = "d", stationName = "Pforzheim Hbf", scheduledBufferMin = 9, effectiveBufferMin = 9, catchProb = 0.99),
+            ),
+            metrics = McMetrics(expectedDurationMin = 169.0, probNoMissedTransfer = 0.79),
+        )
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, 1.45f)) {
+                de.rtr.mobile.ui.theme.RtrTheme {
+                    androidx.compose.foundation.layout.Column(
+                        modifier = androidx.compose.ui.Modifier.width(320.dp),
+                    ) {
+                        de.rtr.mobile.ui.components.ItineraryRowCard(
+                            itinerary = fourLeg,
+                            loading = false,
+                            isPast = false,
+                            afterDeadline = false,
+                            showDeadlineDivider = false,
+                            dlCutoffMin = null,
+                            isGlobalBest = false,
+                            isWinBest = false,
+                            prunedReason = null,
+                            fastestOnly = false,
+                            showDelayShadows = true,
+                            simOverrides = emptyMap(),
+                            onOpen = {},
+                        )
+                        de.rtr.mobile.ui.components.ItineraryRowCard(
+                            itinerary = stayItin,
+                            fbExpanded = true,
+                            onToggleFb = {},
+                            loading = false,
+                            isPast = false,
+                            afterDeadline = false,
+                            showDeadlineDivider = false,
+                            dlCutoffMin = null,
+                            isGlobalBest = false,
+                            isWinBest = false,
+                            prunedReason = null,
+                            fastestOnly = false,
+                            showDelayShadows = true,
+                            simOverrides = emptyMap(),
+                            onOpen = {},
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        // Short pill "S3" must remain visible on both cards at 320dp + 1.45x (no IllegalStateException double-measure).
+        composeRule.onAllNodesWithText("S3", useUnmergedTree = true).assertCountEquals(2)
+        // Stay-on-board drawer must not display a bogus walk instruction.
+        composeRule.onNodeWithText("stay on board at Mannheim", substring = true).assertIsDisplayed()
+        composeRule.onAllNodesWithText("Mannheim 6m walk", substring = true).assertCountEquals(0)
+        // Cumulative probability on stay-on-board card: 70% + 25% = 95%.
+        composeRule.onNodeWithText("95%").assertIsDisplayed()
+        // Cumulative probability on fourLeg card: 79% + 21% = 100%.
+        composeRule.onNodeWithText("100%").assertIsDisplayed()
+    }
+
+    @Test
+    fun miniCascadeCompactsFallbackLegsOnlyWhenNeededAtNarrow320dpAndExpandsWhenWide() {
+        val threeLegFallbackItin = ResilientItinerary(
+            id = "three-leg-fb",
+            depMin = 800,
+            scheduledArrMin = 960,
+            scheduledDurationMin = 160.0,
+            effectiveDepMin = 800.0,
+            effectiveArrMin = 960.0,
+            effectiveDurationMin = 160.0,
+            transfers = 1,
+            legs = listOf(
+                LegInfo(tripId = "a0", routeShort = "ICE 101", trainCat = "ICE", fromId = "a", fromName = "A", toId = "b", toName = "Karlsruhe Hbf", depMin = 800, arrMin = 860),
+                LegInfo(tripId = "a1", routeShort = "IC 2067", trainCat = "IC", fromId = "b", fromName = "Karlsruhe Hbf", toId = "c", toName = "Bondorf", depMin = 867, arrMin = 960),
+            ),
+            transferNodes = listOf(
+                TransferNode(
+                    stationId = "b",
+                    stationName = "Karlsruhe Hbf",
+                    scheduledBufferMin = 7,
+                    effectiveBufferMin = 7,
+                    minTransferMin = 6,
+                    catchProb = 0.65,
+                    fallbacks = listOf(
+                        FallbackOption(
+                            nextTripId = "fb0",
+                            nextRouteShort = "ICE 1074",
+                            nextDepMin = 875,
+                            nextEffDepMin = 875.0,
+                            waitAddedMin = 12.0,
+                            scheduledFinalArrMin = 1005,
+                            expectedFinalArrMin = 1006.0,
+                            jointProb = 0.30,
+                            triggerProb = 0.30,
+                            catchProb = 0.96,
+                            fallbackLegs = listOf(
+                                FallbackLeg(tripId = "fb0", routeShort = "ICE 1074", depMin = 875, arrMin = 920),
+                                FallbackLeg(tripId = "fb1", routeShort = "IC 2069", depMin = 930, arrMin = 975),
+                                FallbackLeg(tripId = "fb2", routeShort = "RE 14b", depMin = 982, arrMin = 1005),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            metrics = McMetrics(expectedDurationMin = 175.0, probNoMissedTransfer = 0.65),
+        )
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, 1.45f)) {
+                de.rtr.mobile.ui.theme.RtrTheme {
+                    androidx.compose.foundation.layout.Column {
+                        // Narrow 320dp at 1.45x: 3 long fallback legs must compact with "+1" or "+2".
+                        androidx.compose.foundation.layout.Box(
+                            modifier = androidx.compose.ui.Modifier.width(320.dp),
+                        ) {
+                            de.rtr.mobile.ui.components.ItineraryRowCard(
+                                itinerary = threeLegFallbackItin,
+                                loading = false,
+                                isPast = false,
+                                afterDeadline = false,
+                                showDeadlineDivider = false,
+                                dlCutoffMin = null,
+                                isGlobalBest = false,
+                                isWinBest = false,
+                                prunedReason = null,
+                                fastestOnly = false,
+                                showDelayShadows = false,
+                                simOverrides = emptyMap(),
+                                onOpen = {},
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val hasPlusBadge = composeRule.onAllNodesWithText("+1", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() ||
+            composeRule.onAllNodesWithText("+2", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        assertTrue("Expected +1 or +2 compaction badge for 3 long fallback legs at 320dp/1.45x", hasPlusBadge)
+        composeRule.onNodeWithText("95%").assertIsDisplayed()
+        composeRule.onAllNodesWithText("30%").assertCountEquals(0)
+        // Verify RE 14b is compacted away and not left as an unplaced phantom semantics node.
+        composeRule.onAllNodesWithText("RE 14b", useUnmergedTree = true).assertCountEquals(0)
+        composeRule.onAllNodesWithText("RE14b", useUnmergedTree = true).assertCountEquals(0)
+        // Verify cumulative bounds remain strictly non-overlapping.
+        val fbFirst = composeRule.onAllNodesWithText("ICE 1074", useUnmergedTree = true).fetchSemanticsNodes()
+            .firstOrNull()?.boundsInRoot
+            ?: composeRule.onNodeWithText("ICE1074", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val badge = (composeRule.onAllNodesWithText("+1", useUnmergedTree = true).fetchSemanticsNodes() +
+            composeRule.onAllNodesWithText("+2", useUnmergedTree = true).fetchSemanticsNodes())
+            .single().boundsInRoot
+        val pct95 = composeRule.onNodeWithText("95%", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        assertTrue("ICE 1074 < badge ($fbFirst vs $badge)", fbFirst.right <= badge.left + 1f)
+        assertTrue("badge < 95% ($badge vs $pct95)", badge.right <= pct95.left + 1f)
+    }
+
+    @Test
+    fun miniCascadeWideTwoLegFallbackShowsAllLabelsWithoutBadgeAtNormalScale() {
+        val twoLegFbItin = ResilientItinerary(
+            id = "two-leg-fb-wide",
+            depMin = 800,
+            scheduledArrMin = 920,
+            scheduledDurationMin = 120.0,
+            effectiveDepMin = 800.0,
+            effectiveArrMin = 920.0,
+            effectiveDurationMin = 120.0,
+            transfers = 1,
+            legs = listOf(
+                LegInfo(tripId = "w0", routeShort = "ICE 596", trainCat = "ICE", fromId = "a", fromName = "A", toId = "b", toName = "Mannheim Hbf", depMin = 800, arrMin = 860),
+                LegInfo(tripId = "w1", routeShort = "S3", trainCat = "S", fromId = "b", fromName = "Mannheim Hbf", toId = "c", toName = "Schifferstadt", depMin = 868, arrMin = 920),
+            ),
+            transferNodes = listOf(
+                TransferNode(
+                    stationId = "b",
+                    stationName = "Mannheim Hbf",
+                    scheduledBufferMin = 8,
+                    effectiveBufferMin = 8,
+                    minTransferMin = 5,
+                    catchProb = 0.62,
+                    fallbacks = listOf(
+                        FallbackOption(
+                            nextTripId = "wf0",
+                            nextRouteShort = "RE 40",
+                            nextDepMin = 880,
+                            nextEffDepMin = 880.0,
+                            waitAddedMin = 12.0,
+                            scheduledFinalArrMin = 955,
+                            expectedFinalArrMin = 955.0,
+                            jointProb = 0.34,
+                            triggerProb = 0.34,
+                            catchProb = 0.99,
+                            fallbackLegs = listOf(
+                                FallbackLeg(tripId = "wf0", routeShort = "RE 40", depMin = 880, arrMin = 918),
+                                FallbackLeg(tripId = "wf1", routeShort = "RE 14b", depMin = 926, arrMin = 955),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            metrics = McMetrics(expectedDurationMin = 132.0, probNoMissedTransfer = 0.62),
+        )
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, 1.0f)) {
+                de.rtr.mobile.ui.theme.RtrTheme {
+                    de.rtr.mobile.ui.components.ItineraryRowCard(
+                        itinerary = twoLegFbItin,
+                        loading = false,
+                        isPast = false,
+                        afterDeadline = false,
+                        showDeadlineDivider = false,
+                        dlCutoffMin = null,
+                        isGlobalBest = false,
+                        isWinBest = false,
+                        prunedReason = null,
+                        fastestOnly = false,
+                        showDelayShadows = false,
+                        simOverrides = emptyMap(),
+                        onOpen = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("RE 40").assertIsDisplayed()
+        composeRule.onNodeWithText("RE 14b").assertIsDisplayed()
+        composeRule.onAllNodesWithText("+1", useUnmergedTree = true).assertCountEquals(0)
+        // Cumulative probability: 62% + 34% = 96%
+        composeRule.onNodeWithText("96%").assertIsDisplayed()
+        composeRule.onAllNodesWithText("34%").assertCountEquals(0)
+        val re40 = composeRule.onNodeWithText("RE 40", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val re14b = composeRule.onNodeWithText("RE 14b", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val pct96 = composeRule.onNodeWithText("96%", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        assertTrue("RE 40 < RE 14b ($re40 vs $re14b)", re40.right <= re14b.left + 1f)
+        assertTrue("RE 14b < 96% ($re14b vs $pct96)", re14b.right <= pct96.left + 1f)
+    }
+
+    @Test
+    fun miniCascadeNullJointProbShowsDashAndBareRouteShortUsesTrainCat() {
+        val bareLeg0 = LegInfo(tripId = "b0", routeShort = "S3", trainCat = "S", fromId = "a", fromName = "A", toId = "b", toName = "Mannheim Hbf", depMin = 800, arrMin = 820)
+        val bareLeg1 = LegInfo(tripId = "b1", routeShort = "ICE 596", trainCat = "ICE", fromId = "b", fromName = "Mannheim Hbf", toId = "c", toName = "Stuttgart Hbf", depMin = 830, arrMin = 870)
+        val bareLeg2 = LegInfo(tripId = "b2", routeShort = "S1", trainCat = "S", fromId = "c", fromName = "Stuttgart Hbf", toId = "d", toName = "Bondorf", depMin = 876, arrMin = 920)
+        val barePrimary = ResilientItinerary(
+            id = "bare-null-jp",
+            depMin = 800,
+            scheduledArrMin = 920,
+            scheduledDurationMin = 120.0,
+            effectiveDepMin = 800.0,
+            effectiveArrMin = 920.0,
+            effectiveDurationMin = 120.0,
+            transfers = 2,
+            legs = listOf(bareLeg0, bareLeg1, bareLeg2),
+            transferNodes = listOf(
+                TransferNode(stationId = "b", stationName = "Mannheim Hbf", scheduledBufferMin = 10, effectiveBufferMin = 10, minTransferMin = 5, catchProb = 0.50),
+                TransferNode(
+                    stationId = "c",
+                    stationName = "Stuttgart Hbf",
+                    scheduledBufferMin = 6,
+                    effectiveBufferMin = 6,
+                    minTransferMin = 5,
+                    catchProb = 0.20,
+                    fallbacks = listOf(
+                        FallbackOption(
+                            nextTripId = "bf0",
+                            nextRouteShort = "1072",
+                            nextDepMin = 890,
+                            nextEffDepMin = 890.0,
+                            waitAddedMin = 14.0,
+                            scheduledFinalArrMin = 945,
+                            expectedFinalArrMin = 945.0,
+                            jointProb = null,
+                            triggerProb = 0.80,
+                            catchProb = 0.99,
+                            fallbackLegs = listOf(
+                                FallbackLeg(tripId = "bf0", routeShort = "1072", depMin = 890, arrMin = 945),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            metrics = McMetrics(expectedDurationMin = 140.0, probNoMissedTransfer = 0.30),
+        )
+        val matchedAlt = barePrimary.copy(
+            id = "bare-matched-alt",
+            scheduledArrMin = 945,
+            scheduledDurationMin = 145.0,
+            effectiveArrMin = 945.0,
+            effectiveDurationMin = 145.0,
+            legs = listOf(
+                bareLeg0,
+                bareLeg1,
+                LegInfo(tripId = "bf0", routeShort = "1072", trainCat = "ICE", fromId = "c", fromName = "Stuttgart Hbf", toId = "d", toName = "Bondorf", depMin = 890, arrMin = 945),
+            ),
+        )
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, 1.0f)) {
+                de.rtr.mobile.ui.theme.RtrTheme {
+                    de.rtr.mobile.ui.components.ItineraryRowCard(
+                        itinerary = barePrimary,
+                        alternatives = listOf(matchedAlt),
+                        loading = false,
+                        isPast = false,
+                        afterDeadline = false,
+                        showDeadlineDivider = false,
+                        dlCutoffMin = null,
+                        isGlobalBest = false,
+                        isWinBest = false,
+                        prunedReason = null,
+                        fastestOnly = false,
+                        showDelayShadows = false,
+                        simOverrides = emptyMap(),
+                        onOpen = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        // Bare routeShort "1072" must adopt trainCat "ICE" from matchedFallbackAlt.
+        composeRule.onNodeWithText("ICE 1072").assertIsDisplayed()
+        // Null jointProb on multi-transfer itinerary must NOT add conditional triggerProb (0.30 + 0.80 -> 100%).
+        composeRule.onNodeWithText("—").assertIsDisplayed()
+        composeRule.onAllNodesWithText("100%").assertCountEquals(0)
+        composeRule.onNodeWithContentDescription("80% chance if reached", substring = true).assertIsDisplayed()
     }
 }

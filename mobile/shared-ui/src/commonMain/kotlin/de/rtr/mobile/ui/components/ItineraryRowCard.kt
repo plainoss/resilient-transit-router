@@ -49,6 +49,7 @@ import de.rtr.mobile.domain.RiskLevel
 import de.rtr.mobile.domain.SemanticTone
 import de.rtr.mobile.domain.SimOverride
 import de.rtr.mobile.domain.StationUtils
+import de.rtr.mobile.domain.TopFallback
 import de.rtr.mobile.domain.TransitProductHelper
 import de.rtr.mobile.ui.charts.OverviewTimeline
 import de.rtr.mobile.ui.icons.RtrIcons
@@ -65,6 +66,8 @@ fun ItineraryRowCard(
     alternatives: List<ResilientItinerary> = emptyList(),
     altsExpanded: Boolean? = null,
     onToggleAlts: (() -> Unit)? = null,
+    fbExpanded: Boolean? = null,
+    onToggleFb: (() -> Unit)? = null,
     bestTradeoffId: String? = null,
     bestInWinId: String? = null,
     loading: Boolean,
@@ -121,6 +124,40 @@ fun ItineraryRowCard(
         durExcess >= 4 -> rtr.warn
         else -> cs.onSurface
     }
+    var localFbExpanded by remember(itinerary.id) { mutableStateOf(false) }
+    val isFbExpanded = fbExpanded ?: localFbExpanded
+    val toggleFb: () -> Unit = onToggleFb ?: { localFbExpanded = !localFbExpanded }
+    val topFallback = remember(itinerary, isCanceled) {
+        if (isCanceled) null else PlannerDomain.topFallbackOf(itinerary)
+    }
+    val topFbSplitIdx = remember(itinerary, topFallback) {
+        if (topFallback != null) PlannerDomain.resolveTopFallbackIndex(itinerary, topFallback) else -1
+    }
+    val hasMiniCascade = topFallback != null && topFbSplitIdx >= 0 && itinerary.legs.isNotEmpty()
+    val partitionedAlts = remember(itinerary, alternatives, topFallback) {
+        PlannerDomain.partitionAlternativesForFallback(itinerary, alternatives, topFallback)
+    }
+    val matchedFallbackAlt = partitionedAlts.matchedFallbackAlt
+    val extraAlternatives = partitionedAlts.extraAlternatives
+    val fbStayOnBoard = topFallback != null && topFbSplitIdx >= 0 &&
+        PlannerDomain.isStayOnBoardFallback(itinerary.legs.getOrNull(topFbSplitIdx), topFallback.option)
+    val fbTrainCats = remember(itinerary, topFbSplitIdx, matchedFallbackAlt, fbStayOnBoard) {
+        when {
+            topFbSplitIdx < 0 -> emptyList()
+            matchedFallbackAlt != null -> {
+                val prefixEnd = if (fbStayOnBoard) topFbSplitIdx else topFbSplitIdx + 1
+                if (prefixEnd < matchedFallbackAlt.legs.size) {
+                    matchedFallbackAlt.legs.subList(prefixEnd, matchedFallbackAlt.legs.size).map { it.trainCat }
+                } else {
+                    emptyList()
+                }
+            }
+            fbStayOnBoard -> listOfNotNull(itinerary.legs.getOrNull(topFbSplitIdx)?.trainCat)
+            else -> emptyList()
+        }
+    }
+    val fbTrainCat = fbTrainCats.firstOrNull()
+
     var localAltsExpanded by remember(itinerary.id, fastestOnly) { mutableStateOf(false) }
     val isAltsExpanded = altsExpanded ?: localAltsExpanded
     val toggleAlts: () -> Unit = onToggleAlts ?: { localAltsExpanded = !localAltsExpanded }
@@ -128,13 +165,14 @@ fun ItineraryRowCard(
     val effBestTradeoffId = if (allowAltBest) bestTradeoffId else null
     val effBestInWinId = if (allowAltBest) bestInWinId else null
     val primaryEffArrMin = PlannerDomain.itinEffArr(itinerary).roundToInt()
-    val altsSummary = remember(itinerary, alternatives, effBestTradeoffId, effBestInWinId) {
-        if (alternatives.isNotEmpty()) {
+    val altsSummary = remember(itinerary, extraAlternatives, effBestTradeoffId, effBestInWinId, hasMiniCascade) {
+        if (extraAlternatives.isNotEmpty()) {
             PlannerDomain.formatCondensedAlternativesSummary(
                 primary = itinerary,
-                alternatives = alternatives,
+                alternatives = extraAlternatives,
                 bestTradeoffId = effBestTradeoffId,
                 bestInWinId = effBestInWinId,
+                otherPrefix = hasMiniCascade,
             )
         } else ""
     }
@@ -391,6 +429,10 @@ fun ItineraryRowCard(
                     itinerary = itinerary,
                     showDelayShadows = showDelayShadows,
                     warpMaskColor = cardBg.compositeOver(rtr.cardSurface),
+                    fbExpanded = isFbExpanded,
+                    onToggleFb = if (hasMiniCascade) toggleFb else null,
+                    fbTrainCat = fbTrainCat,
+                    fbTrainCats = fbTrainCats,
                 )
 
                 Spacer(Modifier.height(8.dp))
@@ -419,6 +461,16 @@ fun ItineraryRowCard(
                                 if (prunedReason == PruneReason.OVERTAKEN) "Overtaken" else "Slower",
                                 BadgeTone.NEUTRAL,
                             )
+                        }
+
+                        val fbIsGlobalBest = matchedFallbackAlt != null && allowAltBest &&
+                            matchedFallbackAlt.id == bestTradeoffId && !isGlobalBest
+                        val fbIsWinBest = matchedFallbackAlt != null && allowAltBest &&
+                            matchedFallbackAlt.id == bestInWinId && !isWinBest && !isGlobalBest
+                        if (fbIsGlobalBest) {
+                            TonalBadge("Plan B · Best", BadgeTone.BRAND, leadingSparkle = true)
+                        } else if (fbIsWinBest) {
+                            TonalBadge("Plan B · Window best", BadgeTone.BRAND)
                         }
 
                         if (itinerary.hasDelayedEarlierCatch == true) {
@@ -473,7 +525,27 @@ fun ItineraryRowCard(
                 }
                 }
 
-                if (alternatives.isNotEmpty()) {
+                if (topFallback != null && topFbSplitIdx >= 0 && itinerary.legs.isNotEmpty()) {
+                    AnimatedVisibility(visible = isFbExpanded) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HorizontalDivider(color = rtr.cardBorder.copy(alpha = 0.55f))
+                            PlanBFallbackDrawer(
+                                primary = itinerary,
+                                topFallback = topFallback,
+                                splitIdx = topFbSplitIdx,
+                                matchedAlt = matchedFallbackAlt,
+                                isPast = isPast,
+                                isBest = matchedFallbackAlt != null && allowAltBest &&
+                                    (matchedFallbackAlt.id == bestTradeoffId || matchedFallbackAlt.id == bestInWinId),
+                                isGlobalBest = matchedFallbackAlt != null && matchedFallbackAlt.id == bestTradeoffId,
+                                loading = loading,
+                                onOpen = onOpen,
+                            )
+                        }
+                    }
+                }
+
+                if (extraAlternatives.isNotEmpty()) {
                     HorizontalDivider(color = rtr.cardBorder.copy(alpha = 0.7f))
                     Row(
                         modifier = Modifier
@@ -502,7 +574,7 @@ fun ItineraryRowCard(
                     }
                     AnimatedVisibility(visible = isAltsExpanded) {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            alternatives.forEach { alt ->
+                            extraAlternatives.forEach { alt ->
                                 HorizontalDivider(color = rtr.cardBorder.copy(alpha = 0.5f))
                                 CondensedAlternativeRow(
                                     primaryEffArrMin = primaryEffArrMin,
@@ -689,5 +761,200 @@ private fun CondensedAlternativeRow(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PlanBFallbackDrawer(
+    primary: ResilientItinerary,
+    topFallback: TopFallback,
+    splitIdx: Int,
+    matchedAlt: ResilientItinerary?,
+    isPast: Boolean,
+    isBest: Boolean,
+    isGlobalBest: Boolean,
+    loading: Boolean,
+    onOpen: (String) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val rtr = LocalRtrColors.current
+    val fb = topFallback.option
+    val effDep = PlannerDomain.itinEffDep(primary)
+    val effArr = PlannerDomain.itinEffArr(primary)
+    val planSchedArr = if (primary.hasDelayedEarlierCatch == true) effArr.roundToInt() else primary.scheduledArrMin
+    val incLeg = primary.legs.getOrNull(splitIdx)
+    val stayOnBoard = PlannerDomain.isStayOnBoardFallback(incLeg, fb)
+    val fbTrainRaw = fb.fallbackLegs.firstOrNull()?.let { TransitProductHelper.formatTrainLabel(it.routeShort) }
+        ?.takeIf { it.isNotEmpty() }
+        ?: TransitProductHelper.formatTrainLabel(fb.nextRouteShort)
+            .ifEmpty { "Fallback" }
+    val fbTitleTrain = if (stayOnBoard) "stay on board $fbTrainRaw" else fbTrainRaw
+
+    val fbSchedArr = matchedAlt?.scheduledArrMin ?: fb.scheduledFinalArrMin ?: fb.expectedFinalArrMin.roundToInt()
+    val fbExpArr = matchedAlt?.metrics?.expectedArrMin?.roundToInt() ?: fb.expectedFinalArrMin.roundToInt()
+    val slip = ForecastDomain.fbLaterMin(fbSchedArr, fb.laterThanPlanMin, planSchedArr)
+    val slipPart = when {
+        slip == null || slip == 0 -> ""
+        slip > 0 -> ", +${slip}m"
+        else -> ", ${slip}m"
+    }
+    val showExpNote = abs(fbExpArr - fbSchedArr) >= 2
+
+    val pillTone = when {
+        isPast -> SemanticTone.MUTED
+        matchedAlt != null -> when {
+            matchedAlt.transfers == 0 -> SemanticTone.GOOD
+            else -> PlannerDomain.connectionOkTone(matchedAlt)
+        }
+        fb.catchProb >= 0.8 -> SemanticTone.GOOD
+        fb.catchProb >= 0.5 -> SemanticTone.MID
+        else -> SemanticTone.BAD
+    }
+    val (pillBg, pillFg) = semanticToneColors(pillTone)
+    val pillText = when {
+        matchedAlt != null -> when {
+            matchedAlt.transfers == 0 -> "Direct"
+            matchedAlt.metrics.probNoMissedTransfer != null -> "${PlannerDomain.pct(matchedAlt.metrics.probNoMissedTransfer)} full"
+            else -> "${matchedAlt.transfers} chg"
+        }
+        else -> "${PlannerDomain.pct(fb.catchProb)} catch"
+    }
+
+    val durText = if (matchedAlt != null) {
+        val altPlanDur = PlannerDomain.itinPlanDur(matchedAlt).roundToInt()
+        BerlinClock.fmtDur(maxOf(1, altPlanDur))
+    } else {
+        BerlinClock.fmtDur(maxOf(1, (fbSchedArr - effDep).roundToInt()))
+    }
+
+    val legChain = if (matchedAlt != null) {
+        matchedAlt.legs
+            .map { TransitProductHelper.formatTrainLabel(it.routeShort, it.trainCat) }
+            .filter { it.isNotEmpty() }
+            .joinToString(" → ")
+    } else {
+        val prefixEnd = if (stayOnBoard) splitIdx else splitIdx + 1
+        val prefixNames = primary.legs.take(prefixEnd.coerceIn(0, primary.legs.size))
+            .map { TransitProductHelper.formatTrainLabel(it.routeShort, it.trainCat) }
+        val tailNames = if (fb.fallbackLegs.isNotEmpty()) {
+            fb.fallbackLegs.map { TransitProductHelper.formatTrainLabel(it.routeShort) }
+        } else {
+            listOf(fbTrainRaw)
+        }
+        (prefixNames + tailNames).filter { it.isNotEmpty() }.joinToString(" → ")
+    }
+
+    val detailTail = if (matchedAlt != null) {
+        buildString {
+            append(durText)
+            if (showExpNote) append(" · exp ~${BerlinClock.fmtTime(fbExpArr)}")
+            if (legChain.isNotEmpty()) append(" · $legChain")
+            if (matchedAlt.transferNodes.isNotEmpty()) {
+                val xfers = matchedAlt.transferNodes.joinToString(" · ") { tn ->
+                    val buf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+                    val bufTxt = if (tn.isDelayedEarlierCatch == true) "~${buf}m*" else "${buf}m"
+                    val cpTxt = tn.catchProb?.let { " (${PlannerDomain.pct(it)})" }.orEmpty()
+                    "${StationUtils.shortHubName(tn.stationName)} $bufTxt$cpTxt"
+                }
+                append(" · $xfers")
+            }
+        }
+    } else {
+        val splitTn = primary.transferNodes.getOrNull(splitIdx)
+        val hubNote = splitTn?.let { tn ->
+            val hub = StationUtils.shortHubName(tn.stationName)
+            if (stayOnBoard) {
+                "stay on board at $hub"
+            } else {
+                val walk = fb.walkMin ?: tn.minTransferMin
+                if (walk > 0) "$hub ${walk}m walk" else hub
+            }
+        }.orEmpty()
+        buildString {
+            append(durText)
+            if (showExpNote) append(" · exp ~${BerlinClock.fmtTime(fbExpArr)}")
+            if (legChain.isNotEmpty()) append(" · $legChain")
+            if (hubNote.isNotEmpty()) append(" · $hubNote")
+        }
+    }
+
+    val drawerBg = if (rtr.isDark) cs.background else rtr.cardAltSurface
+    val rowModifier = if (matchedAlt != null) {
+        Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .clickable(enabled = !loading) { onOpen(matchedAlt.id) }
+            .padding(horizontal = RtrTokens.CardPadding, vertical = 10.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = RtrTokens.CardPadding, vertical = 10.dp)
+    }
+
+    Surface(color = drawerBg, modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = rowModifier,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FlowRow(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Plan B · $fbTitleTrain (${BerlinClock.fmtTime(fbSchedArr)}$slipPart)",
+                        style = MaterialTheme.typography.bodySmall.tnum(),
+                        color = cs.onSurface,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (isBest) {
+                        TonalBadge(
+                            text = if (isGlobalBest) "Best" else "Window best",
+                            tone = BadgeTone.BRAND,
+                            leadingSparkle = isGlobalBest,
+                        )
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(RtrTokens.PillRadius),
+                        color = pillBg,
+                    ) {
+                        Text(
+                            text = pillText,
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = pillFg,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                    if (matchedAlt != null) {
+                        Icon(
+                            imageVector = RtrIcons.ChevronRight,
+                            contentDescription = "Open Plan B details",
+                            tint = cs.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+            Text(
+                text = detailTail,
+                style = MaterialTheme.typography.bodySmall.tnum(),
+                color = cs.onSurfaceVariant,
+            )
+        }
     }
 }

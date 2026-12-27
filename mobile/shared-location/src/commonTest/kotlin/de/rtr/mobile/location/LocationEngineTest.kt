@@ -325,4 +325,131 @@ class LocationEngineTest {
         assertTrue(movingRes.primaryMatch.confidence >= 0.65)
         assertTrue(abs(bearingEast - bearingSouth) > 55.0)
     }
+
+    @Test
+    fun modeBSingleFusedFixResolvesWhenDopplerMetadataPresentAndGuardsMissingFields() = runTest {
+        val berlinHbf = NearbyStationItem("e1:4030", "4030", "Berlin Hbf", 52.525589, 13.369548, 250.0, 5558)
+        val bearingSouth = GeoMath.initialBearingDeg(52.525589, 13.369548, 52.4750, 13.3653)
+        val iceSouth = DepartureItem(
+            tripId = "10sf2",
+            routeShort = "ICE 1007",
+            trainCat = "ICE",
+            terminusName = "München Hbf",
+            stopId = "5600",
+            stopName = "Berlin Hbf",
+            stopSeq = 1,
+            depSched = baseEpochSec - 120L,
+            depRt = baseEpochSec - 120L,
+            nextStopId = "3o5r",
+            nextStopName = "Berlin Südkreuz",
+            nextStopLat = 52.4750,
+            nextStopLon = 13.3653,
+            nextArrSched = baseEpochSec + 120L,
+        )
+        val fakeLookup = object : ModeBTransitLookup {
+            override suspend fun getNearbyStations(lat: Double, lon: Double, radiusM: Double, limit: Int): List<NearbyStationItem> =
+                listOf(berlinHbf)
+
+            override suspend fun getDepartures(stationId: String, fromTs: Long, windowMin: Int, limit: Int): DeparturesResponse =
+                DeparturesResponse(
+                    stationId = stationId,
+                    stationName = "Berlin Hbf",
+                    lat = 52.525589,
+                    lon = 13.369548,
+                    fromTs = fromTs,
+                    windowMin = windowMin.toLong(),
+                    departures = listOf(iceSouth),
+                )
+        }
+        val matcher = UnpinnedTrainMatcher(fakeLookup, QualityPolicy.forModeBIdentify(allowMockFixes = true))
+
+        // 1. Single fused moving fix with speed + bearing + good accuracy -> matches immediately
+        val singleMoving = matcher.identifyTrain(
+            listOf(LocationFix(52.500, 13.3674, 25.0, speedMps = 27.0, bearingDeg = bearingSouth, timestampMs = baseMs, isMock = true)),
+            nowMs = baseMs,
+        )
+        assertNotNull(singleMoving.primaryMatch)
+        assertEquals("10sf2", singleMoving.primaryMatch.departure.tripId)
+        assertNull(singleMoving.abstainReason)
+
+        // 2. Single fused stationary fix -> STATIONARY_AT_HUB immediately
+        val singleStationary = matcher.identifyTrain(
+            listOf(LocationFix(52.5255, 13.3695, 25.0, speedMps = 0.3, timestampMs = baseMs, isMock = true)),
+            nowMs = baseMs,
+        )
+        assertEquals(AbstainReason.STATIONARY_AT_HUB, singleStationary.abstainReason)
+
+        // 3. Single fix missing speed -> INSUFFICIENT_FIXES
+        val noSpeed = matcher.identifyTrain(
+            listOf(LocationFix(52.500, 13.3674, 25.0, speedMps = null, bearingDeg = bearingSouth, timestampMs = baseMs, isMock = true)),
+            nowMs = baseMs,
+        )
+        assertEquals(AbstainReason.INSUFFICIENT_FIXES, noSpeed.abstainReason)
+
+        // 4. Single moving fix missing bearing -> INSUFFICIENT_FIXES
+        val noBearing = matcher.identifyTrain(
+            listOf(LocationFix(52.500, 13.3674, 25.0, speedMps = 27.0, bearingDeg = null, timestampMs = baseMs, isMock = true)),
+            nowMs = baseMs,
+        )
+        assertEquals(AbstainReason.INSUFFICIENT_FIXES, noBearing.abstainReason)
+
+        // 5. Single moving fix with poor accuracy (> 200m downgradeAccuracyM) -> INSUFFICIENT_FIXES
+        val poorAccuracy = matcher.identifyTrain(
+            listOf(LocationFix(52.500, 13.3674, 300.0, speedMps = 27.0, bearingDeg = bearingSouth, timestampMs = baseMs, isMock = true)),
+            nowMs = baseMs,
+        )
+        assertEquals(AbstainReason.INSUFFICIENT_FIXES, poorAccuracy.abstainReason)
+
+        // 6. Single coarse Wi-Fi/cell fix reporting synthetic speed = 0.0 (accuracy > 35m) -> INSUFFICIENT_FIXES (not false STATIONARY_AT_HUB)
+        val coarseZeroSpeed = matcher.identifyTrain(
+            listOf(LocationFix(52.5255, 13.3695, 60.0, speedMps = 0.0, timestampMs = baseMs, isMock = true)),
+            nowMs = baseMs,
+        )
+        assertEquals(AbstainReason.INSUFFICIENT_FIXES, coarseZeroSpeed.abstainReason)
+    }
+
+    @Test
+    fun qualityGateMissingSpeedDoesNotPoisonSecondFixEmaSpeed() {
+        val gate = LocationQualityGate(QualityPolicy.forModeBIdentify(allowMockFixes = true))
+        val first = assertIs<QualityGateOutcome.Accepted>(
+            gate.evaluate(LocationFix(52.5255, 13.3695, 25.0, speedMps = null, timestampMs = baseMs, isMock = true), baseMs)
+        )
+        assertEquals(0.0, first.gated.smoothedSpeedMps, 1e-6)
+
+        // Second fix 2s later at 30 m/s with 40m accuracy must initialize EMA at 30.0 (not 0.30 * 30.0 = 9.0)
+        val second = assertIs<QualityGateOutcome.Accepted>(
+            gate.evaluate(LocationFix(52.5250, 13.3695, 40.0, speedMps = 30.0, timestampMs = baseMs + 2_000L, isMock = true), baseMs + 2_000L)
+        )
+        assertEquals(30.0, second.gated.smoothedSpeedMps, 1e-6)
+    }
+
+    @Test
+    fun railTrackingPolicyAndIntervalsAvoidLongWaitsAndCoarseStationStall() {
+        val trackingPolicy = QualityPolicy.forRailTracking(allowMockFixes = true)
+        val gate = LocationQualityGate(trackingPolicy)
+        // 45s-old fix and 180m rail-car fix are accepted without downgrade under rail policy
+        val accepted = assertIs<QualityGateOutcome.Accepted>(
+            gate.evaluate(LocationFix(49.4796, 8.4694, 180.0, speedMps = 0.5, timestampMs = baseMs - 45_000L, isMock = true), baseMs)
+        )
+        assertFalse(accepted.gated.isDowngraded)
+
+        val stops = GermanRailTraceSimulator.sampleMannheimStuttgartUlmStops(baseEpochSec)
+        val leg = LegInfo(tripId = "t1", routeShort = "ICE 47", fromId = "s_ma", toId = "s_st", depMin = 600, arrMin = 642)
+        val tracker = PinnedTripTracker(
+            legs = listOf(TrackedLegSpec(0, leg, TripTrajectoryResponse("t1", routeShort = "ICE 47", originName = "Mannheim", terminusName = "Stuttgart", stops = stops))),
+            policy = trackingPolicy,
+        )
+        assertEquals(10_000L, tracker.currentProgress().recommendedIntervalMs)
+
+        // At Mannheim station -> stays at 10s interval (not 30s!)
+        val atStation = tracker.onLocationFix(LocationFix(49.4796, 8.4694, 15.0, speedMps = 0.2, timestampMs = baseMs, isMock = true), baseMs)
+        assertEquals(TrackingState.AT_STATION, atStation.state)
+        assertEquals(10_000L, atStation.recommendedIntervalMs)
+
+        // Coarse cell/Wi-Fi fixes (300m, downgraded > 250m) ~2.5km then ~5km down corridor at realistic ICE speed (~51-57 m/s) exit AT_STATION cleanly
+        tracker.onLocationFix(LocationFix(49.460, 8.488, 300.0, speedMps = 50.0, timestampMs = baseMs + 50_000L, isMock = true), baseMs + 50_000L)
+        val departed = tracker.onLocationFix(LocationFix(49.440, 8.506, 300.0, speedMps = 55.0, timestampMs = baseMs + 95_000L, isMock = true), baseMs + 95_000L)
+        assertEquals(TrackingState.IN_TRANSIT, departed.state)
+        assertEquals(10_000L, departed.recommendedIntervalMs)
+    }
 }

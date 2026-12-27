@@ -929,4 +929,243 @@ class DomainParityTest {
         assertEquals("5d 2h", ForecastDomain.fmtOpensIn(7320))
         assertEquals("0m", ForecastDomain.fmtOpensIn(-5))
     }
+
+    @Test
+    fun partitionAlternativesForFallbackAndMiniCascadeHelpers() {
+        val leg0 = makeLeg(tripId = "t_mex14", routeShort = "MEX14", trainCat = "MEX", depMin = 827, arrMin = 852)
+        val leg1 = makeLeg(tripId = "t_ice596", routeShort = "ICE 596", trainCat = "ICE", depMin = 873, arrMin = 928)
+        val leg2 = makeLeg(tripId = "t_s3", routeShort = "S3", trainCat = "S", depMin = 933, arrMin = 946)
+        val fbS2Leg = FallbackLeg(tripId = "t_s2", routeShort = "S2", depMin = 963, arrMin = 976)
+        val fbS2 = FallbackOption(
+            triggerLabel = "If +2..30m late",
+            nextTripId = "t_s2",
+            nextRouteShort = "S2",
+            nextDepMin = 963,
+            nextEffDepMin = 963.0,
+            waitAddedMin = 30.0,
+            scheduledFinalArrMin = 976,
+            expectedFinalArrMin = 978.0,
+            jointProb = 0.30,
+            triggerProb = 0.30,
+            catchProb = 0.92,
+            fallbackLegs = listOf(fbS2Leg),
+        )
+        val primary = makeItinerary(
+            id = "it_plan_a",
+            depMin = 827,
+            scheduledArrMin = 946,
+            transfers = 2,
+            legs = listOf(leg0, leg1, leg2),
+            transferNodes = listOf(
+                makeTransfer(stationId = "s_st", stationName = "Stuttgart Hbf", scheduledBufferMin = 21, effectiveBufferMin = 21, catchProb = 0.98),
+                makeTransfer(stationId = "s_ma", stationName = "Mannheim Hbf", scheduledBufferMin = 5, effectiveBufferMin = 5, catchProb = 0.63, fallbacks = listOf(fbS2)),
+            ),
+            metrics = makeMetrics(probNoMissedTransfer = 0.61),
+        )
+        val topFb = PlannerDomain.topFallbackOf(primary)
+        assertNotNull(topFb)
+        assertEquals(1, topFb.transferIdx)
+        assertEquals(1, PlannerDomain.resolveTopFallbackIndex(primary, topFb))
+
+        // Exact matching Plan B alt (same prefix t_mex14 -> t_ice596, onward leg t_s2)
+        val planBAlt = makeItinerary(
+            id = "it_plan_b",
+            depMin = 827,
+            scheduledArrMin = 976,
+            transfers = 2,
+            legs = listOf(
+                leg0,
+                leg1,
+                makeLeg(tripId = "t_s2", routeShort = "S2", trainCat = "S", depMin = 963, arrMin = 976),
+            ),
+            metrics = makeMetrics(probNoMissedTransfer = 0.91),
+        )
+        // Distinct extra slower alt (onward leg RE4)
+        val extraAlt = makeItinerary(
+            id = "it_extra_re4",
+            depMin = 827,
+            scheduledArrMin = 1005,
+            transfers = 2,
+            legs = listOf(
+                leg0,
+                leg1,
+                makeLeg(tripId = "t_re4", routeShort = "RE4", trainCat = "RE", depMin = 975, arrMin = 1005),
+            ),
+            metrics = makeMetrics(probNoMissedTransfer = 0.95),
+        )
+        // Same onward leg t_s2 but DIFFERENT earlier train -> must NOT dedupe
+        val diffPrefixAlt = makeItinerary(
+            id = "it_diff_prefix",
+            depMin = 827,
+            scheduledArrMin = 976,
+            transfers = 2,
+            legs = listOf(
+                leg0,
+                makeLeg(tripId = "t_ice_other", routeShort = "ICE 1072", trainCat = "ICE", depMin = 875, arrMin = 930),
+                makeLeg(tripId = "t_s2", routeShort = "S2", trainCat = "S", depMin = 963, arrMin = 976),
+            ),
+            metrics = makeMetrics(probNoMissedTransfer = 0.88),
+        )
+        // Duplicate of Plan B should also be deduplicated out of extraAlternatives
+        val dupPlanBAlt = planBAlt.copy(id = "it_plan_b_dup")
+        // Canceled alt matching tripIds should NOT be picked as matchedFallbackAlt
+        val cancAlt = planBAlt.copy(id = "it_plan_b_canc", isCanceled = true)
+
+        val partitioned = PlannerDomain.partitionAlternativesForFallback(
+            primary = primary,
+            alternatives = listOf(cancAlt, planBAlt, dupPlanBAlt, extraAlt, diffPrefixAlt),
+            topFallback = topFb,
+        )
+        assertEquals("it_plan_b", partitioned.matchedFallbackAlt?.id)
+        assertEquals(listOf("it_plan_b_canc", "it_extra_re4", "it_diff_prefix"), partitioned.extraAlternatives.map { it.id })
+
+        // Empty fallbackLegs falls back to nextTripId + arrival tolerance, without dropping distinct multi-leg alts
+        val fbNoLegs = fbS2.copy(fallbackLegs = emptyList())
+        val primaryNoFbLegs = primary.copy(
+            transferNodes = listOf(
+                primary.transferNodes[0],
+                primary.transferNodes[1].copy(fallbacks = listOf(fbNoLegs)),
+            ),
+        )
+        val noLegsMultiA = planBAlt.copy(
+            id = "it_no_legs_multi_a",
+            scheduledArrMin = 976,
+            legs = listOf(
+                leg0,
+                leg1,
+                makeLeg(tripId = "t_s2", routeShort = "S2", depMin = 963, arrMin = 970),
+                makeLeg(tripId = "t_bus_a", routeShort = "Bus 1", depMin = 971, arrMin = 976),
+            ),
+        )
+        val noLegsMultiB = planBAlt.copy(
+            id = "it_no_legs_multi_b",
+            scheduledArrMin = 977,
+            legs = listOf(
+                leg0,
+                leg1,
+                makeLeg(tripId = "t_s2", routeShort = "S2", depMin = 963, arrMin = 970),
+                makeLeg(tripId = "t_bus_b", routeShort = "Bus 2", depMin = 972, arrMin = 977),
+            ),
+        )
+        val pNoLegs = PlannerDomain.partitionAlternativesForFallback(
+            primary = primaryNoFbLegs,
+            alternatives = listOf(noLegsMultiA, noLegsMultiB, extraAlt),
+            topFallback = PlannerDomain.topFallbackOf(primaryNoFbLegs),
+        )
+        assertEquals("it_no_legs_multi_a", pNoLegs.matchedFallbackAlt?.id)
+        assertEquals(listOf("it_no_legs_multi_b", "it_extra_re4"), pNoLegs.extraAlternatives.map { it.id })
+
+        // Stale transferIdx mismatching incTripId must resolve to incTripId index
+        val staleTopFb = topFb.copy(transferIdx = 0)
+        assertEquals(1, PlannerDomain.resolveTopFallbackIndex(primary, staleTopFb))
+
+        // Multi-leg fallback: partial onward match must NOT dedupe
+        val twoLegFb = fbS2.copy(
+            fallbackLegs = listOf(
+                FallbackLeg(tripId = "t_re40", routeShort = "RE40", depMin = 960, arrMin = 990),
+                FallbackLeg(tripId = "t_re14b", routeShort = "RE14b", depMin = 998, arrMin = 1020),
+            ),
+        )
+        val primaryTwoLegFb = primary.copy(
+            transferNodes = listOf(
+                primary.transferNodes[0],
+                primary.transferNodes[1].copy(fallbacks = listOf(twoLegFb)),
+            ),
+        )
+        val partialTailAlt = planBAlt.copy(
+            id = "it_partial_tail",
+            legs = listOf(leg0, leg1, makeLeg(tripId = "t_re40", routeShort = "RE40", depMin = 960, arrMin = 1015)),
+        )
+        val fullTwoLegAlt = planBAlt.copy(
+            id = "it_full_two_leg",
+            scheduledArrMin = 1020,
+            legs = listOf(
+                leg0,
+                leg1,
+                makeLeg(tripId = "t_re40", routeShort = "RE40", depMin = 960, arrMin = 990),
+                makeLeg(tripId = "t_re14b", routeShort = "RE14b", depMin = 998, arrMin = 1020),
+            ),
+        )
+        val pTwoLeg = PlannerDomain.partitionAlternativesForFallback(
+            primary = primaryTwoLegFb,
+            alternatives = listOf(partialTailAlt, fullTwoLegAlt),
+            topFallback = PlannerDomain.topFallbackOf(primaryTwoLegFb),
+        )
+        assertEquals("it_full_two_leg", pTwoLeg.matchedFallbackAlt?.id)
+        assertEquals(listOf("it_partial_tail"), pTwoLeg.extraAlternatives.map { it.id })
+
+        // Stay-on-board fallback matches prefix before splitIdx + incLeg onward
+        val stayFb = FallbackOption(
+            nextTripId = "t_ice596",
+            nextRouteShort = "ICE 596",
+            nextDepMin = 928,
+            scheduledFinalArrMin = 980,
+            expectedFinalArrMin = 980.0,
+            jointProb = 0.25,
+            fallbackLegs = listOf(
+                FallbackLeg(tripId = "t_ice596", routeShort = "ICE 596", depMin = 873, arrMin = 980),
+            ),
+        )
+        val primaryStay = primary.copy(
+            transferNodes = listOf(
+                primary.transferNodes[0],
+                primary.transferNodes[1].copy(fallbacks = listOf(stayFb)),
+            ),
+        )
+        val stayAlt = makeItinerary(
+            id = "it_stay",
+            depMin = 827,
+            scheduledArrMin = 980,
+            transfers = 1,
+            legs = listOf(leg0, makeLeg(tripId = "t_ice596", routeShort = "ICE 596", depMin = 873, arrMin = 980)),
+        )
+        val pStay = PlannerDomain.partitionAlternativesForFallback(
+            primary = primaryStay,
+            alternatives = listOf(stayAlt, extraAlt),
+            topFallback = PlannerDomain.topFallbackOf(primaryStay),
+        )
+        assertEquals("it_stay", pStay.matchedFallbackAlt?.id)
+        assertEquals(listOf("it_extra_re4"), pStay.extraAlternatives.map { it.id })
+
+        // Canceled primary and null topFallback never deduplicate
+        val pNull = PlannerDomain.partitionAlternativesForFallback(primary, listOf(planBAlt), null)
+        assertNull(pNull.matchedFallbackAlt)
+        assertEquals(listOf("it_plan_b"), pNull.extraAlternatives.map { it.id })
+        val pCanc = PlannerDomain.partitionAlternativesForFallback(primary.copy(isCanceled = true), listOf(planBAlt), topFb)
+        assertNull(pCanc.matchedFallbackAlt)
+        assertEquals(listOf("it_plan_b"), pCanc.extraAlternatives.map { it.id })
+
+        // Wait formatting including >=120m
+        assertEquals("", PlannerDomain.formatFallbackWaitDelta(0))
+        assertEquals("", PlannerDomain.formatFallbackWaitDelta(-5))
+        assertEquals("+28m", PlannerDomain.formatFallbackWaitDelta(28))
+        assertEquals("+119m", PlannerDomain.formatFallbackWaitDelta(119))
+        assertEquals("+2h", PlannerDomain.formatFallbackWaitDelta(120))
+        assertEquals("+2h 25m", PlannerDomain.formatFallbackWaitDelta(145))
+
+        // Summary wording with otherPrefix
+        assertEquals(
+            "1 other slower alt · 16:45 (95%)",
+            PlannerDomain.formatCondensedAlternativesSummary(primary, listOf(extraAlt), otherPrefix = true),
+        )
+        assertEquals(
+            "2 other slower alts · 16:16–16:45 (up to 95%)",
+            PlannerDomain.formatCondensedAlternativesSummary(primary, listOf(diffPrefixAlt, extraAlt), otherPrefix = true),
+        )
+        assertEquals(
+            "1 other slower alt · 16:45 (95% · Best)",
+            PlannerDomain.formatCondensedAlternativesSummary(primary, listOf(extraAlt), bestTradeoffId = "it_extra_re4", otherPrefix = true),
+        )
+
+        // Cumulative fallback probability helpers
+        assertEquals(0.98, PlannerDomain.cumulativeFallbackProb(0.46, 0.52)!!, 1e-9)
+        assertEquals(1.0, PlannerDomain.cumulativeFallbackProb(0.79, 0.25)!!, 1e-9)
+        assertEquals(0.85, PlannerDomain.cumulativeFallbackProb(0.0, 0.85)!!, 1e-9)
+        assertEquals(0.50, PlannerDomain.cumulativeFallbackProb(-0.1, 0.50)!!, 1e-9)
+        assertEquals(0.46, PlannerDomain.cumulativeFallbackProb(0.46, -0.05)!!, 1e-9)
+        assertNull(PlannerDomain.cumulativeFallbackProb(null, 0.52))
+        assertNull(PlannerDomain.cumulativeFallbackProb(0.46, null))
+        assertNull(PlannerDomain.cumulativeFallbackProb(Double.NaN, 0.52))
+        assertNull(PlannerDomain.cumulativeFallbackProb(0.46, Double.POSITIVE_INFINITY))
+    }
 }

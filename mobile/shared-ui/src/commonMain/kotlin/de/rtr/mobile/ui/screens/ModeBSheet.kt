@@ -153,7 +153,7 @@ fun ModeBSheet(
                             text = if (state.checkingOnboardWifi) {
                                 strings.checkingOnboardWifiLabel
                             } else {
-                                "Sampling GPS & checking nearby departures…"
+                                state.statusHint ?: "Acquiring GPS fix & checking nearby departures…"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.weight(1f, fill = false),
@@ -161,8 +161,20 @@ fun ModeBSheet(
                     }
                 }
                 state.error != null -> {
-                    Surface(shape = RoundedCornerShape(RtrTokens.InnerCardRadius), color = rtr.badContainer, modifier = Modifier.fillMaxWidth()) {
-                        Text(state.error, style = MaterialTheme.typography.bodySmall, color = rtr.onBadContainer, modifier = Modifier.padding(12.dp))
+                    val containerColor = if (state.locationDisabled) rtr.warnContainer else rtr.badContainer
+                    val contentColor = if (state.locationDisabled) rtr.onWarnContainer else rtr.onBadContainer
+                    Surface(shape = RoundedCornerShape(RtrTokens.InnerCardRadius), color = containerColor, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (state.locationDisabled) {
+                                Text(
+                                    text = "Device location is turned off",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = contentColor,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Text(state.error, style = MaterialTheme.typography.bodySmall, color = contentColor)
+                        }
                     }
                 }
                 state.result != null -> {
@@ -208,12 +220,16 @@ fun ModeBSheet(
                         }
                     } else {
                         if (res.abstainReason != null) {
-                            val reasonText = when (res.abstainReason!!) {
-                                AbstainReason.STATIONARY_AT_HUB -> "You appear to be stationary (< 11 km/h) at or near a station. Board a moving train or pick a connection from the Planner."
-                                AbstainReason.INSUFFICIENT_FIXES -> "Need at least 2 recent GPS fixes to determine speed and direction."
-                                AbstainReason.NO_NEARBY_STATIONS -> "No rail stations found within ${(res.searchedRadiusM / 1000.0).roundToInt()} km."
-                                AbstainReason.NO_DEPARTURES -> "No recent departures matched nearby stations."
-                                AbstainReason.LOW_CONFIDENCE -> "Confidence too low to lock a single train (could be highway/non-rail motion or ambiguous corridor)."
+                            val (reasonTitle, reasonText) = when (res.abstainReason!!) {
+                                AbstainReason.STATIONARY_AT_HUB -> "Waiting for train motion" to "You appear to be stationary (< 11 km/h) at or near a station. Board a moving train or pick a connection from the Planner."
+                                AbstainReason.INSUFFICIENT_FIXES -> "Not enough GPS signal yet" to if (state.coarsePermissionOnly) {
+                                    "Approximate location is enabled. Allow Precise location in App settings for faster train matching, or move closer to a window and scan again."
+                                } else {
+                                    "Could not get a usable GPS speed & heading fix yet. Move closer to a window or wait a moment, then scan again."
+                                }
+                                AbstainReason.NO_NEARBY_STATIONS -> "No nearby rail stations" to "No rail stations found within ${(res.searchedRadiusM / 1000.0).roundToInt()} km."
+                                AbstainReason.NO_DEPARTURES -> "No matching departures" to "No recent departures matched nearby stations."
+                                AbstainReason.LOW_CONFIDENCE -> "Couldn't confirm a single train" to "Confidence is too low to lock a single train (could be highway/non-rail motion or an ambiguous corridor)."
                             }
                             Surface(
                                 shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
@@ -221,7 +237,7 @@ fun ModeBSheet(
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("Abstained: ${res.abstainReason!!.name}", style = MaterialTheme.typography.labelMedium, color = rtr.onWarnContainer, fontWeight = FontWeight.Bold)
+                                    Text(reasonTitle, style = MaterialTheme.typography.labelMedium, color = rtr.onWarnContainer, fontWeight = FontWeight.Bold)
                                     Text(reasonText, style = MaterialTheme.typography.bodySmall.tnum(), color = rtr.onWarnContainer)
                                 }
                             }

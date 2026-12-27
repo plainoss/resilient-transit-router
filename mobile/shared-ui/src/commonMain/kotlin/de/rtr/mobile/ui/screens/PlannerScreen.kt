@@ -281,6 +281,9 @@ fun PlannerScreen(
     var expandedAltIds by rememberSaveable(planner.dataKey, fastestOnly) {
         mutableStateOf(emptyList<String>())
     }
+    var expandedFbIds by rememberSaveable(planner.dataKey) {
+        mutableStateOf(emptyList<String>())
+    }
 
     val hasResults = routeData != null && allItins.isNotEmpty()
     val isMobileCollapsed = hasResults && !searchExpanded
@@ -808,6 +811,14 @@ fun PlannerScreen(
                             expandedAltIds - item.id
                         } else {
                             expandedAltIds + item.id
+                        }
+                    },
+                    fbExpanded = item.id in expandedFbIds,
+                    onToggleFb = {
+                        expandedFbIds = if (item.id in expandedFbIds) {
+                            expandedFbIds - item.id
+                        } else {
+                            expandedFbIds + item.id
                         }
                     },
                     bestTradeoffId = routeData?.bestTradeoffId,
