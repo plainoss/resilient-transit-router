@@ -995,6 +995,7 @@ pub struct World {
     rt_sources: RtSourcesObservability,
     event_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     bottlenecks_cache: Mutex<BottlenecksMemoCache>,
+    future_forecasts: Mutex<crate::forecast::FutureForecastCache>,
 }
 
 impl std::fmt::Debug for World {
@@ -1060,12 +1061,17 @@ impl World {
             rt_sources: RtSourcesObservability::default(),
             event_hook: RwLock::new(None),
             bottlenecks_cache: Mutex::new(BottlenecksMemoCache::default()),
+            future_forecasts: Mutex::new(crate::forecast::FutureForecastCache::default()),
         }
     }
 
     /// Unique identifier generated once per `World` instance (flushes client caches on restart).
     pub fn boot_id(&self) -> &str {
         &self.boot_id
+    }
+
+    pub(crate) fn future_forecasts(&self) -> &Mutex<crate::forecast::FutureForecastCache> {
+        &self.future_forecasts
     }
 
     pub fn health_rev(&self) -> u64 {

@@ -1,11 +1,13 @@
 //! Shared application state.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use chrono::NaiveDate;
-use rtr_core::{Clock, DegradedReason, EpochSec};
-use rtr_routing::{RoutingConfig, RoutingPool};
+use rtr_core::{Clock, DegradedReason, EpochSec, JourneyUidV2};
+use rtr_routing::{ForecastSnapshotMeta, RoutingConfig, RoutingPool, StopEventForecast};
+use rtr_timetable::{Timetable, TripIdx};
 use serde::Serialize;
 use std::path::PathBuf;
 use tokio::sync::{Semaphore, watch};
@@ -50,6 +52,43 @@ pub trait WorldUpdateObserver: Send + Sync {
     fn on_world_updated(&self);
 }
 
+/// Candidate trip stop span requested for on-demand schedule-only ML scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FutureTripTarget {
+    pub trip_idx: TripIdx,
+    pub first_pos: usize,
+    pub last_pos: usize,
+}
+
+/// Optional control-plane hook that runs on-demand schedule-only ML inference
+/// for future candidate trips not covered by the rolling near/far live passes
+/// (e.g. DELFI horizon dates such as `2027-01-03` or day+2 primary trips past
+/// `forecast_horizon_sec`).
+///
+/// Implemented by `bins/rtr`'s `control` feature so `rtr-serve` stays free of
+/// `rtr-ml` dependencies.
+pub trait FutureForecastScorer: Send + Sync {
+    /// Active champion bundle SHA-256 hex digest, or `None` if no model is loaded.
+    fn bundle_sha256(&self) -> Option<String>;
+
+    /// Scores `targets` on `tt` with an empty `RtOverlay` (schedule + calendar +
+    /// topology + operator/class features + unanchored empirical prior guard).
+    #[allow(clippy::type_complexity)]
+    fn score_future_trips(
+        &self,
+        tt: &Arc<Timetable>,
+        trip_juids: &[Option<JourneyUidV2>],
+        targets: &[FutureTripTarget],
+        now: EpochSec,
+    ) -> Result<
+        Option<(
+            ForecastSnapshotMeta,
+            HashMap<(JourneyUidV2, u32), StopEventForecast>,
+        )>,
+        String,
+    >;
+}
+
 /// Route request counters.
 #[derive(Debug, Default)]
 pub struct RouteCounters {
@@ -83,6 +122,7 @@ pub struct AppState {
     world_events_tx: watch::Sender<WorldEventSnapshot>,
     model_reloader: RwLock<Option<Arc<dyn ModelReloader>>>,
     world_observer: RwLock<Option<Arc<dyn WorldUpdateObserver>>>,
+    future_forecast_scorer: RwLock<Option<Arc<dyn FutureForecastScorer>>>,
     last_readiness: AtomicU8,
 }
 
@@ -160,6 +200,7 @@ impl AppState {
             world_events_tx,
             model_reloader: RwLock::new(None),
             world_observer: RwLock::new(None),
+            future_forecast_scorer: RwLock::new(None),
             last_readiness: AtomicU8::new(u8::MAX),
             clock,
             config,
@@ -320,6 +361,21 @@ impl AppState {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         *slot = Some(observer);
+    }
+
+    pub fn set_future_forecast_scorer(&self, scorer: Arc<dyn FutureForecastScorer>) {
+        let mut slot = self
+            .future_forecast_scorer
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(scorer);
+    }
+
+    pub fn future_forecast_scorer(&self) -> Option<Arc<dyn FutureForecastScorer>> {
+        self.future_forecast_scorer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn notify_world_updated(&self) {

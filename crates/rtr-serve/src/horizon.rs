@@ -30,7 +30,7 @@ use rtr_timetable::{ClusterIdx, RtOverlay, Timetable, TripIdx, haversine_m};
 
 use crate::config::TransferTimesConfig;
 use crate::error::ApiError;
-use crate::forecast::ForecastSnapshot;
+use crate::forecast::{ForecastSnapshot, FutureForecastCache};
 use crate::world::{
     CorridorCache, Generations, StaticCorridorPair, WorldSnapshot, build_trip_juids_and_map,
 };
@@ -69,6 +69,7 @@ pub struct CachedHorizonDay {
     pub trip_juids: Arc<Vec<Option<JourneyUidV2>>>,
     pub trips_by_juid: Arc<HashMap<JourneyUidV2, Vec<TripIdx>>>,
     pub corridor_cache: Arc<CorridorCache>,
+    pub future_forecasts: Mutex<FutureForecastCache>,
 }
 
 #[derive(Default)]
@@ -279,6 +280,7 @@ impl HorizonStore {
                     trip_juids: Arc::new(trip_juids),
                     trips_by_juid: Arc::new(trips_by_juid),
                     corridor_cache: Arc::new(CorridorCache::default()),
+                    future_forecasts: Mutex::new(FutureForecastCache::default()),
                 }))
             })();
 

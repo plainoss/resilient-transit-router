@@ -401,6 +401,60 @@ pub(crate) fn build_anchored_forecast<'a>(
     }
 }
 
+/// Bounded per-timetable cache of on-demand schedule-only ML forecasts for
+/// future trips outside the live inference window. Invalidates automatically
+/// whenever the champion `bundle_sha256` or `tt_epoch` changes.
+pub const MAX_FUTURE_CACHE_EVENTS: usize = 120_000;
+
+#[derive(Debug, Default)]
+pub struct FutureForecastCache {
+    bundle_sha256: Option<String>,
+    tt_epoch: u64,
+    entries: HashMap<(JourneyUidV2, u32), StopEventForecast>,
+}
+
+impl FutureForecastCache {
+    pub fn lookup(
+        &self,
+        bundle_sha256: Option<&str>,
+        tt_epoch: u64,
+        key: &(JourneyUidV2, u32),
+    ) -> Option<StopEventForecast> {
+        if self.tt_epoch != tt_epoch || self.bundle_sha256.as_deref() != bundle_sha256 {
+            return None;
+        }
+        self.entries.get(key).cloned()
+    }
+
+    pub fn insert_batch(
+        &mut self,
+        bundle_sha256: Option<&str>,
+        tt_epoch: u64,
+        batch: HashMap<(JourneyUidV2, u32), StopEventForecast>,
+    ) {
+        if self.tt_epoch != tt_epoch || self.bundle_sha256.as_deref() != bundle_sha256 {
+            self.entries.clear();
+            self.tt_epoch = tt_epoch;
+            self.bundle_sha256 = bundle_sha256.map(str::to_string);
+        }
+        if batch.len() > MAX_FUTURE_CACHE_EVENTS {
+            return;
+        }
+        if self.entries.len().saturating_add(batch.len()) > MAX_FUTURE_CACHE_EVENTS {
+            self.entries.clear();
+        }
+        self.entries.extend(batch);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// One immutable forecast generation.
 pub struct ForecastSnapshot {
     /// Generation id stamped into `ReplayManifest` + audit events.

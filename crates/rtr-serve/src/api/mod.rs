@@ -42,8 +42,8 @@ use sha2::{Digest, Sha256};
 use crate::audit::AuditEvent;
 use crate::error::ApiError;
 use crate::forecast::{
-    AnchoredForecastSource, anchor_forecast_to_live_delay, build_anchored_forecast,
-    resolve_live_anchor_step, stop_live_delay_min,
+    AnchoredForecastSource, FutureForecastCache, anchor_forecast_to_live_delay,
+    build_anchored_forecast, resolve_live_anchor_step, stop_live_delay_min,
 };
 use crate::manifest::{REPLAY_MANIFEST_HEADER, StampedManifest, stamp};
 use crate::query::{RouteParams, build_query_request, guard_request, parse_hub_walks};
@@ -52,7 +52,7 @@ use crate::reload::berlin_date;
 use crate::shadow::{
     MAX_PRE_MC_CANDIDATES, ShadowJob, prune_candidates_pre_mc, prune_candidates_pre_mc_to_cap,
 };
-use crate::state::AppState;
+use crate::state::{AppState, FutureForecastScorer, FutureTripTarget};
 use crate::world::{Generations, SnapshotError, WorldSnapshot};
 
 pub type Shared = State<Arc<AppState>>;
@@ -2043,6 +2043,143 @@ fn itinerary_forecast_status(
     } else {
         ("not_covered", None)
     }
+}
+
+/// Hard cap on unique un-scored trips inferred on-demand per `/api/route` request.
+const MAX_FUTURE_SCORE_TRIPS_PER_REQ: usize = 256;
+
+/// Populates per-query schedule-only ML overrides for candidate legs outside the
+/// rolling near/far live passes (either on a future [`HorizonStore`] day or on a
+/// primary timetable day beyond `forecast_horizon_sec` when `allow_primary_beyond_horizon`
+/// is true). Never masks `model_unavailable`, `warming`, `completed`, `in_progress`,
+/// or `not_covered`.
+#[allow(clippy::too_many_arguments)]
+fn collect_future_forecast_overrides(
+    tt: &Arc<Timetable>,
+    trip_juids: &[Option<JourneyUidV2>],
+    cands: &[rtr_routing::CandidateItinerary],
+    base: &dyn ForecastSource,
+    scorer: Option<&dyn FutureForecastScorer>,
+    cache: Option<&std::sync::Mutex<FutureForecastCache>>,
+    cache_tt_epoch: u64,
+    is_horizon: bool,
+    allow_primary_beyond_horizon: bool,
+    now: EpochSec,
+    horizon_sec: i64,
+) -> HashMap<(JourneyUidV2, u32), rtr_routing::StopEventForecast> {
+    let mut overrides = HashMap::new();
+    let Some(scorer) = scorer else {
+        return overrides;
+    };
+    if base.meta().availability != rtr_routing::ForecastAvailability::Available {
+        return overrides;
+    }
+    if !is_horizon && !allow_primary_beyond_horizon {
+        return overrides;
+    }
+    let Some(bundle_sha) = scorer.bundle_sha256() else {
+        return overrides;
+    };
+
+    let horizon_cutoff = now.get().saturating_add(horizon_sec);
+    let mut seen_keys: HashSet<(JourneyUidV2, u32)> = HashSet::new();
+    let mut needed_keys: Vec<(JourneyUidV2, u32)> = Vec::new();
+    let mut missing_by_trip: HashMap<u32, (usize, usize)> = HashMap::new();
+
+    {
+        let cache_guard =
+            cache.map(|c| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for cand in cands {
+            for leg in &cand.legs {
+                if leg.rt_state.is_unavailable() {
+                    continue;
+                }
+                if !is_horizon {
+                    let arr_eff = leg.rt_arr.map_or(leg.sched_arr.get(), RtEpoch::get);
+                    if arr_eff <= horizon_cutoff {
+                        continue;
+                    }
+                }
+                let uid = leg.run_key.journey_uid();
+                let mut leg_missing = false;
+                for seq in [leg.board_seq, leg.alight_seq] {
+                    let key = (uid.clone(), seq);
+                    if !seen_keys.insert(key.clone()) {
+                        continue;
+                    }
+                    if base.event_forecast(uid, seq).is_some() {
+                        continue;
+                    }
+                    if let Some(hit) = cache_guard
+                        .as_ref()
+                        .and_then(|c| c.lookup(Some(bundle_sha.as_str()), cache_tt_epoch, &key))
+                    {
+                        overrides.insert(key, hit);
+                        continue;
+                    }
+                    needed_keys.push(key);
+                    leg_missing = true;
+                }
+                if !leg_missing {
+                    continue;
+                }
+                let tidx = TripIdx(leg.trip_idx);
+                let stop_times = tt.stop_times_of_trip(tidx);
+                let first_pos = leg
+                    .board_pos
+                    .map(|p| p as usize)
+                    .or_else(|| stop_times.iter().position(|st| st.seq == leg.board_seq))
+                    .unwrap_or(0);
+                let last_pos = leg
+                    .alight_pos
+                    .map(|p| p as usize)
+                    .or_else(|| stop_times.iter().position(|st| st.seq == leg.alight_seq))
+                    .unwrap_or(first_pos);
+                let (lo, hi) = (first_pos.min(last_pos), first_pos.max(last_pos));
+                if let Some(bounds) = missing_by_trip.get_mut(&leg.trip_idx) {
+                    bounds.0 = bounds.0.min(lo);
+                    bounds.1 = bounds.1.max(hi);
+                } else if missing_by_trip.len() < MAX_FUTURE_SCORE_TRIPS_PER_REQ {
+                    missing_by_trip.insert(leg.trip_idx, (lo, hi));
+                }
+            }
+        }
+    }
+
+    if missing_by_trip.is_empty() {
+        return overrides;
+    }
+
+    let mut targets: Vec<FutureTripTarget> = missing_by_trip
+        .into_iter()
+        .map(|(trip_idx, (first_pos, last_pos))| FutureTripTarget {
+            trip_idx: TripIdx(trip_idx),
+            first_pos,
+            last_pos,
+        })
+        .collect();
+    targets.sort_unstable_by_key(|t| t.trip_idx.0);
+
+    match scorer.score_future_trips(tt, trip_juids, &targets, now) {
+        Ok(Some((_meta, scored))) => {
+            for key in needed_keys {
+                if let Some(fc) = scored.get(&key) {
+                    overrides.insert(key, fc.clone());
+                }
+            }
+            if let Some(cache) = cache {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.insert_batch(Some(bundle_sha.as_str()), cache_tt_epoch, scored);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, trips = targets.len(), "on-demand future ML scoring failed");
+        }
+    }
+    overrides
 }
 
 /// Ensures `prob_no_missed_transfer + prob_origin_cancel + sum(joint_prob) <= 1.0`
@@ -6072,11 +6209,14 @@ async fn execute_route(
     } else {
         None
     };
-    let forecast_warming = if horizon_candidate.is_some() {
+    let is_horizon = horizon_candidate.is_some();
+    let forecast_warming = if is_horizon {
         false
     } else {
         !state.world.far_tier_ready()
     };
+    let future_scorer = state.future_forecast_scorer();
+    let has_future_scorer = u8::from(future_scorer.is_some());
     let route_etag = if allow_etag && req.sim.is_empty() {
         let qh = route_query_hash(&req, &requested_hub_walks, &date);
         let etag = if let Some((ref h, _)) = horizon_candidate {
@@ -6086,14 +6226,14 @@ async fn execute_route(
                     == rtr_routing::ForecastAvailability::Available,
             );
             format!(
-                "W/\"{}-h{}-f{}-{fc_avail}-{qh}\"",
+                "W/\"{}-h{}-f{}-{fc_avail}-{has_future_scorer}-{qh}\"",
                 state.world.boot_id(),
                 h.generation(),
                 snapshot.generations.forecast,
             )
         } else {
             format!(
-                "W/\"{}-{}-{}-{}-{}-{}-{qh}\"",
+                "W/\"{}-{}-{}-{}-{}-{}-{has_future_scorer}-{qh}\"",
                 state.world.boot_id(),
                 snapshot.generations.timetable,
                 snapshot.generations.overlay,
@@ -6117,7 +6257,7 @@ async fn execute_route(
     let now = state.now();
     let started = Instant::now();
 
-    let (snapshot, req, permit) = if let Some((horizon, h_date)) = horizon_candidate {
+    let (snapshot, req, permit, horizon_day) = if let Some((horizon, h_date)) = horizon_candidate {
         let include_next_day = req.max_dep.get() >= day_anchor.saturating_add(86_400);
         let tt_cfg = state.world.transfer_times();
         let pl = state.world.platform_layouts();
@@ -6125,7 +6265,7 @@ async fn execute_route(
         let base_fc = Arc::clone(&snapshot.forecast);
         let orig_req = req;
         let h_clone = Arc::clone(&horizon);
-        let (h_snap, h_req, permit) = tokio::task::spawn_blocking(move || {
+        let (h_snap, h_req, permit, day) = tokio::task::spawn_blocking(move || {
             let day = h_clone.get_or_materialize(
                 h_date,
                 include_next_day,
@@ -6161,6 +6301,7 @@ async fn execute_route(
                 h_clone.snapshot_for_day(&day, now, Some(&base_fc)),
                 mapped_req,
                 permit,
+                day,
             ))
         })
         .await
@@ -6173,9 +6314,9 @@ async fn execute_route(
         )?;
         date = hd;
         day_anchor = ha;
-        (h_snap, h_req, permit)
+        (h_snap, h_req, permit, Some(day))
     } else {
-        (snapshot, req, permit)
+        (snapshot, req, permit, None)
     };
 
     // Per-request overlay of user transfer-walk overrides (`hub_walks`) resolved onto
@@ -6225,6 +6366,9 @@ async fn execute_route(
     let job_state = Arc::clone(state);
     let job_snapshot = snapshot.clone();
     let job_req = req.clone();
+    let job_future_scorer = future_scorer;
+    let job_horizon_day = horizon_day;
+    let job_primary_epoch = if is_horizon { 0 } else { state.world.epoch() };
     let (route, boarding_by_itin, phase_timings, anchored_overrides, hub_fallbacks) =
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -6347,12 +6491,49 @@ async fn execute_route(
                     };
                     let precomputed_advices =
                         (!advices_per_cand.is_empty()).then_some(advices_per_cand.as_slice());
-                    let anchored = build_anchored_forecast(
+                    let future_cache_ref = match job_horizon_day.as_deref() {
+                        Some(day) => Some(&day.future_forecasts),
+                        None => Some(job_state.world.future_forecasts()),
+                    };
+                    let mut combined_overrides = collect_future_forecast_overrides(
                         &job_snapshot.timetable,
-                        &job_overlay,
+                        &job_snapshot.trip_juids,
                         &cands,
                         &*forecast,
+                        job_future_scorer.as_deref(),
+                        future_cache_ref,
+                        job_primary_epoch,
+                        is_horizon,
+                        !forecast_warming,
+                        now,
+                        job_state.config.forecast_horizon_sec,
                     );
+                    let anchored = if !combined_overrides.is_empty() {
+                        let with_future =
+                            AnchoredForecastSource::from_overrides(&*forecast, combined_overrides);
+                        let live_ov = build_anchored_forecast(
+                            &job_snapshot.timetable,
+                            &job_overlay,
+                            &cands,
+                            &with_future,
+                        )
+                        .map(AnchoredForecastSource::into_overrides);
+                        combined_overrides = with_future.into_overrides();
+                        if let Some(ov) = live_ov {
+                            combined_overrides.extend(ov);
+                        }
+                        Some(AnchoredForecastSource::from_overrides(
+                            &*forecast,
+                            combined_overrides,
+                        ))
+                    } else {
+                        build_anchored_forecast(
+                            &job_snapshot.timetable,
+                            &job_overlay,
+                            &cands,
+                            &*forecast,
+                        )
+                    };
                     let resp = match anchored {
                         Some(ref a) => score_candidates_with_advices(
                             cands,
@@ -6451,7 +6632,7 @@ async fn execute_route(
     // and is skipped when the route gate is saturated so it never contends with
     // live traffic.
     let champion_response = Arc::new(route);
-    if has_user_walks || has_sim || effective_limit > MAX_PRE_MC_CANDIDATES {
+    if has_user_walks || has_sim || is_horizon || effective_limit > MAX_PRE_MC_CANDIDATES {
         // The shadow challenger replays default-policy routing against the shared overlay,
         // corridor cache, and 64-candidate cap; per-request overrides/simulations/expanded
         // limits are not comparable, so skip (not "busy").

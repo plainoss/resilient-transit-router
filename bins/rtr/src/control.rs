@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -44,8 +44,8 @@ use rtr_serve::rtr_timetable::{
     ClusterIdx, LineIdx, RouteIdx, RtOverlay, Timetable, TripIdx, TripRt, haversine_m,
 };
 use rtr_serve::{
-    AppState, ForecastSnapshot, ModelReloadReport, ModelReloader, RtFrameObserver,
-    WorldUpdateObserver,
+    AppState, ForecastSnapshot, FutureForecastScorer, FutureTripTarget, ModelReloadReport,
+    ModelReloader, RtFrameObserver, WorldUpdateObserver,
 };
 
 const MAX_BUNDLE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -1224,6 +1224,244 @@ struct ReloaderImpl {
     cfg: ControlConfig,
     slots: Arc<Mutex<EngineSlots>>,
     signal: Arc<WorkerSignal>,
+}
+
+const MAX_FUTURE_HUB_TOPO_CACHES: usize = 8;
+const MAX_FUTURE_BATCH_NODES: usize = 32_768;
+
+struct FutureForecastScorerImpl {
+    slots: Arc<Mutex<EngineSlots>>,
+    max_stops_per_trip: usize,
+    calendar: Option<Arc<HolidayCalendar>>,
+    hub_topo_cache: Mutex<Vec<(Weak<Timetable>, Arc<HubTopologyCache>)>>,
+}
+
+impl FutureForecastScorerImpl {
+    fn hub_topo_for(&self, tt: &Arc<Timetable>) -> Arc<HubTopologyCache> {
+        let mut guard = self
+            .hub_topo_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|(weak, _)| weak.strong_count() > 0);
+        if let Some((_, cached)) = guard
+            .iter()
+            .find(|(weak, _)| weak.ptr_eq(&Arc::downgrade(tt)))
+        {
+            return Arc::clone(cached);
+        }
+        let built = Arc::new(HubTopologyCache::build(0, tt));
+        if guard.len() >= MAX_FUTURE_HUB_TOPO_CACHES {
+            guard.remove(0);
+        }
+        guard.push((Arc::downgrade(tt), Arc::clone(&built)));
+        built
+    }
+}
+
+fn future_trip_stop_slices(
+    total_stops: usize,
+    first_pos: usize,
+    last_pos: usize,
+    max_stops_per_trip: usize,
+) -> Vec<Vec<usize>> {
+    if total_stops == 0 || max_stops_per_trip == 0 {
+        return Vec::new();
+    }
+    if total_stops <= max_stops_per_trip {
+        return vec![(0..total_stops).collect()];
+    }
+    let lo = first_pos.min(total_stops - 1);
+    let hi = last_pos.min(total_stops - 1);
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let end = (hi + 1).min(total_stops);
+    let start = end.saturating_sub(max_stops_per_trip);
+    let mut slices = vec![(start..end).collect()];
+    if lo < start {
+        let lo_end = (lo + max_stops_per_trip).min(start).max(lo + 1);
+        slices.push((lo..lo_end).collect());
+    }
+    slices
+}
+
+impl FutureForecastScorer for FutureForecastScorerImpl {
+    fn bundle_sha256(&self) -> Option<String> {
+        let guard = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.champion.as_ref().map(|c| c.bundle_sha256.clone())
+    }
+
+    fn score_future_trips(
+        &self,
+        tt: &Arc<Timetable>,
+        trip_juids: &[Option<JourneyUidV2>],
+        targets: &[FutureTripTarget],
+        now: EpochSec,
+    ) -> Result<
+        Option<(
+            ForecastSnapshotMeta,
+            HashMap<(JourneyUidV2, u32), StopEventForecast>,
+        )>,
+        String,
+    > {
+        let loaded = {
+            let guard = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.champion.clone()
+        };
+        let Some(loaded) = loaded else {
+            return Ok(None);
+        };
+        if targets.is_empty() {
+            return Ok(None);
+        }
+
+        let spec = loaded.engine.spec();
+        let hub_topo = self.hub_topo_for(tt);
+        let empty_overlay = RtOverlay::empty();
+        let empty_net_stats = loaded.scaler.as_ref().map(|_| LiveNetworkStats::default());
+        let max_batch_nodes = MAX_FUTURE_BATCH_NODES.min(MAX_BATCH_NODES);
+
+        type ActiveTripEntry = (TripIdx, JourneyUidV2, Vec<usize>);
+        struct PlannedBatch {
+            trips: Vec<ActiveTripEntry>,
+            n_nodes: usize,
+            n_edges: usize,
+            trip_len: usize,
+        }
+
+        let mut batches: Vec<PlannedBatch> = Vec::new();
+        let mut cur_trips: Vec<ActiveTripEntry> = Vec::new();
+        let mut cur_nodes = 0usize;
+        let mut cur_edges = 0usize;
+        let mut cur_trip_len = 0usize;
+
+        for target in targets {
+            let total_stops = tt.stop_times_of_trip(target.trip_idx).len();
+            if total_stops == 0 {
+                continue;
+            }
+            let juid = trip_juids
+                .get(target.trip_idx.idx())
+                .and_then(Clone::clone)
+                .or_else(|| compute_trip_juid(tt, target.trip_idx));
+            let Some(juid) = juid else {
+                continue;
+            };
+            for stop_positions in future_trip_stop_slices(
+                total_stops,
+                target.first_pos,
+                target.last_pos,
+                self.max_stops_per_trip,
+            ) {
+                let st_len = stop_positions.len();
+                if st_len == 0 || st_len > max_batch_nodes {
+                    continue;
+                }
+                if cur_nodes > 0 && cur_nodes.saturating_add(st_len) > max_batch_nodes {
+                    batches.push(PlannedBatch {
+                        trips: std::mem::take(&mut cur_trips),
+                        n_nodes: cur_nodes,
+                        n_edges: cur_edges,
+                        trip_len: cur_trip_len,
+                    });
+                    cur_nodes = 0;
+                    cur_edges = 0;
+                    cur_trip_len = 0;
+                }
+                cur_trip_len = cur_trip_len.max(st_len);
+                cur_nodes = cur_nodes.saturating_add(st_len);
+                cur_edges = cur_edges.saturating_add(st_len.saturating_sub(1));
+                cur_trips.push((target.trip_idx, juid.clone(), stop_positions));
+            }
+        }
+        if !cur_trips.is_empty() {
+            batches.push(PlannedBatch {
+                trips: cur_trips,
+                n_nodes: cur_nodes,
+                n_edges: cur_edges,
+                trip_len: cur_trip_len,
+            });
+        }
+        if batches.is_empty() {
+            return Ok(None);
+        }
+
+        let k = spec.n_moln_components;
+        let mut meta_out: Option<ForecastSnapshotMeta> = None;
+        let mut scored: HashMap<(JourneyUidV2, u32), StopEventForecast> = HashMap::new();
+        let started = Instant::now();
+        let mut total_nodes = 0usize;
+        let mut total_trips = 0usize;
+
+        for batch in batches {
+            total_nodes = total_nodes.saturating_add(batch.n_nodes);
+            total_trips = total_trips.saturating_add(batch.trips.len());
+            let owned = materialize_batch(
+                tt,
+                &empty_overlay,
+                spec,
+                loaded.scaler.as_deref(),
+                empty_net_stats.as_ref(),
+                self.calendar.as_deref(),
+                Some(&hub_topo),
+                None,
+                now,
+                batch.trips,
+                batch.n_nodes,
+                batch.n_edges,
+                batch.trip_len,
+            );
+            let inputs = RtrmInputs {
+                n_nodes: owned.n_nodes,
+                n_trips: owned.n_trips,
+                trip_len: owned.trip_len,
+                n_edges: owned.n_edges,
+                x_num: &owned.x_num,
+                x_mask: &owned.x_mask,
+                x_cat: &owned.x_cat,
+                trip_node_idx: &owned.trip_node_idx,
+                trip_valid: &owned.trip_valid,
+                edge_src: &owned.edge_src,
+                edge_dst: &owned.edge_dst,
+                edge_type: &owned.edge_type,
+                edge_attr: &owned.edge_attr,
+                feed_id: &owned.feed_id,
+                floor_bias: &owned.floor_bias,
+                prior_vec: owned.prior_vec.as_deref(),
+                fp16_ecsr: false,
+            };
+            let outputs = loaded
+                .engine
+                .forward_budgeted(&inputs, MAX_WORKSPACE_BYTES, TILE_NODES)
+                .map_err(|e| format!("future forward_budgeted failed: {e}"))?;
+            if !outputs_all_finite(&outputs) {
+                return Err("non-finite value detected in future RtrmOutputs".to_string());
+            }
+            let copula_nu = outputs.student_nu().unwrap_or(loaded.engine.header_nu());
+            if meta_out.is_none() {
+                meta_out = Some(ForecastSnapshotMeta {
+                    availability: ForecastAvailability::Available,
+                    generated_at: Some(now),
+                    bundle_sha256: Some(loaded.bundle_sha256.clone()),
+                    copula_nu,
+                });
+            }
+            for (i, meta) in owned.node_meta.into_iter().enumerate() {
+                let (fc, _) = decode_stop_event_forecast(&outputs, i, k, &meta, None);
+                scored.insert((meta.juid, meta.seq), fc);
+            }
+        }
+
+        let Some(fc_meta) = meta_out else {
+            return Ok(None);
+        };
+        tracing::debug!(
+            total_trips,
+            total_nodes,
+            scored_events = scored.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "on-demand future ML scoring completed"
+        );
+        Ok(Some((fc_meta, scored)))
+    }
 }
 
 impl ModelReloader for ReloaderImpl {
@@ -2592,6 +2830,12 @@ impl ControlPlane {
                 cfg: cfg.clone(),
                 slots: Arc::clone(&slots),
                 signal: Arc::clone(&signal),
+            }));
+            state.set_future_forecast_scorer(Arc::new(FutureForecastScorerImpl {
+                slots: Arc::clone(&slots),
+                max_stops_per_trip: cfg.live_max_stops_per_trip.max(1),
+                calendar: calendar.clone(),
+                hub_topo_cache: Mutex::new(Vec::new()),
             }));
         }
         state.set_world_observer(Arc::new(WorkerObserver(Arc::clone(&signal))));
@@ -6164,6 +6408,133 @@ fn apply_unanchored_prior_guard(
     }
 }
 
+fn decode_stop_event_forecast(
+    outputs: &RtrmOutputs,
+    i: usize,
+    k: usize,
+    meta: &NodeMeta,
+    recalibrators: Option<(&CausalRecalibrator, &CancelCalibrator)>,
+) -> (StopEventForecast, (f64, f64, f64, f64, f64)) {
+    let fdim = outputs.factor_dim;
+    let w0 = outputs.w0.get(i).copied().unwrap_or(0.0);
+    let p_cancel_raw = f64::from(outputs.p_cancel.get(i).copied().unwrap_or(0.0)).clamp(0.0, 1.0);
+    let m_start = i.saturating_mul(k);
+    let m_end = m_start.saturating_add(k);
+    let w_mix = outputs.w_mix.get(m_start..m_end).unwrap_or(&[]);
+    let mu = outputs.mu.get(m_start..m_end).unwrap_or(&[]);
+    let sigma = outputs.sigma.get(m_start..m_end).unwrap_or(&[]);
+
+    let expected_raw = moln_mean_f64(w_mix, mu, sigma);
+    let p_gt5_raw = (1.0 - moln_cdf_f64(w0, w_mix, mu, sigma, 5.0)).clamp(0.0, 1.0);
+    let p_gt15_raw = (1.0 - moln_cdf_f64(w0, w_mix, mu, sigma, 15.0)).clamp(0.0, 1.0);
+    let p50_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.50);
+    let p80_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.80);
+    let p90_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.90);
+    let p95_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.95);
+    let cvar90_raw = [0.91, 0.93, 0.95, 0.97, 0.99]
+        .iter()
+        .map(|&q| moln_quantile_f64(w0, w_mix, mu, sigma, q))
+        .sum::<f64>()
+        / 5.0;
+
+    let mut pmf15_raw = [0.0f32; NUM_DELAY_BINS];
+    let mut prev_cdf = 0.0f64;
+    for (bin, &(_, hi)) in pmf15_raw.iter_mut().zip(DELAY_BIN_BOUNDS_MIN.iter()) {
+        let cdf = moln_cdf_f64(w0, w_mix, mu, sigma, hi);
+        let mass = (cdf - prev_cdf).max(0.0);
+        *bin = mass as f32;
+        prev_cdf = cdf.max(prev_cdf);
+    }
+    normalize_pmf15(&mut pmf15_raw);
+
+    let recal = if let Some((delay_recal, cancel_recal)) = recalibrators {
+        apply_recalibration(
+            expected_raw,
+            p50_raw,
+            p80_raw,
+            p90_raw,
+            p95_raw,
+            cvar90_raw,
+            p_cancel_raw,
+            &pmf15_raw,
+            delay_recal.offset_for_feed(meta.feed_id),
+            cancel_recal.delta_logit_for_feed(meta.feed_id),
+        )
+    } else {
+        let (p_gt5_norm, p_gt15_norm) = tail_probs_from_pmf15(&pmf15_raw);
+        RecalibratedForecast {
+            expected: expected_raw,
+            p50: p50_raw,
+            p80: p80_raw,
+            p90: p90_raw,
+            p95: p95_raw,
+            cvar90: cvar90_raw,
+            p_cancel: p_cancel_raw,
+            pmf15: pmf15_raw,
+            p_gt5: p_gt5_norm,
+            p_gt15: p_gt15_norm,
+        }
+    };
+
+    let guarded = apply_unanchored_prior_guard(
+        recal,
+        meta.has_ris_snapshot,
+        meta.has_obs_upstream,
+        meta.is_canceled_ris,
+        meta.is_long_distance,
+        meta.h_arr_min_raw,
+    );
+    let RecalibratedForecast {
+        expected,
+        p50,
+        p80,
+        p90,
+        p95,
+        cvar90,
+        p_cancel,
+        pmf15,
+        p_gt5,
+        p_gt15,
+    } = apply_live_delay_anchor_guard(
+        guarded,
+        meta.live_delay_min,
+        meta.anchor_run_min,
+        meta.is_canceled_ris,
+    );
+
+    let mut f_arr = [0.0f32; FactorVec::DIM];
+    let f_start = i.saturating_mul(fdim);
+    let f_slice = outputs
+        .factors
+        .get(f_start..f_start.saturating_add(fdim))
+        .unwrap_or(&[]);
+    for (dst, &src) in f_arr.iter_mut().zip(f_slice.iter()) {
+        *dst = src;
+    }
+
+    // Leave `moln: None` so `rtr-routing` MC samples directly from `pmf15`,
+    // which already integrates the exact multi-component `moln_cdf_f64`
+    // (with the `<= 0m` hurdle mapped to `0.0` rather than `HURDLE_DELTA_F64 = -15.0`).
+    let fc = StopEventForecast::from_factor_vec_with_stats(
+        p_cancel,
+        p_gt5,
+        p_gt15,
+        expected,
+        p50,
+        p80,
+        p90,
+        p95,
+        cvar90,
+        pmf15,
+        None,
+        FactorVec(f_arr),
+    );
+    (
+        fc,
+        (expected_raw, p_cancel_raw, p_gt5_raw, p_gt15_raw, p90_raw),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_snapshot_with_context(
     tt: &Timetable,
@@ -6291,29 +6662,9 @@ fn infer_snapshot_tiered(
                 copula_nu,
             })
         });
-        let fdim = outputs.factor_dim;
         for (i, meta) in owned.node_meta.into_iter().enumerate() {
-            let w0 = outputs.w0.get(i).copied().unwrap_or(0.0);
-            let p_cancel_raw =
-                f64::from(outputs.p_cancel.get(i).copied().unwrap_or(0.0)).clamp(0.0, 1.0);
-            let m_start = i.saturating_mul(k);
-            let m_end = m_start.saturating_add(k);
-            let w_mix = outputs.w_mix.get(m_start..m_end).unwrap_or(&[]);
-            let mu = outputs.mu.get(m_start..m_end).unwrap_or(&[]);
-            let sigma = outputs.sigma.get(m_start..m_end).unwrap_or(&[]);
-
-            let expected_raw = moln_mean_f64(w_mix, mu, sigma);
-            let p_gt5 = (1.0 - moln_cdf_f64(w0, w_mix, mu, sigma, 5.0)).clamp(0.0, 1.0);
-            let p_gt15 = (1.0 - moln_cdf_f64(w0, w_mix, mu, sigma, 15.0)).clamp(0.0, 1.0);
-            let p50_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.50);
-            let p80_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.80);
-            let p90_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.90);
-            let p95_raw = moln_quantile_f64(w0, w_mix, mu, sigma, 0.95);
-            let cvar90_raw = [0.91, 0.93, 0.95, 0.97, 0.99]
-                .iter()
-                .map(|&q| moln_quantile_f64(w0, w_mix, mu, sigma, q))
-                .sum::<f64>()
-                / 5.0;
+            let (fc, (expected_raw, p_cancel_raw, p_gt5, p_gt15, p90_raw)) =
+                decode_stop_event_forecast(&outputs, i, k, &meta, recalibrators);
 
             // Record RAW (uncalibrated) model outputs BEFORE recalibration to prevent feedback loops.
             if !far
@@ -6341,106 +6692,7 @@ fn infer_snapshot_tiered(
                 });
             }
 
-            let mut pmf15_raw = [0.0f32; NUM_DELAY_BINS];
-            let mut prev_cdf = 0.0f64;
-            for (bin, &(_, hi)) in pmf15_raw.iter_mut().zip(DELAY_BIN_BOUNDS_MIN.iter()) {
-                let cdf = moln_cdf_f64(w0, w_mix, mu, sigma, hi);
-                let mass = (cdf - prev_cdf).max(0.0);
-                *bin = mass as f32;
-                prev_cdf = cdf.max(prev_cdf);
-            }
-            normalize_pmf15(&mut pmf15_raw);
-
-            let recal = if let Some((delay_recal, cancel_recal)) = recalibrators {
-                apply_recalibration(
-                    expected_raw,
-                    p50_raw,
-                    p80_raw,
-                    p90_raw,
-                    p95_raw,
-                    cvar90_raw,
-                    p_cancel_raw,
-                    &pmf15_raw,
-                    delay_recal.offset_for_feed(meta.feed_id),
-                    cancel_recal.delta_logit_for_feed(meta.feed_id),
-                )
-            } else {
-                let (p_gt5_norm, p_gt15_norm) = tail_probs_from_pmf15(&pmf15_raw);
-                RecalibratedForecast {
-                    expected: expected_raw,
-                    p50: p50_raw,
-                    p80: p80_raw,
-                    p90: p90_raw,
-                    p95: p95_raw,
-                    cvar90: cvar90_raw,
-                    p_cancel: p_cancel_raw,
-                    pmf15: pmf15_raw,
-                    p_gt5: p_gt5_norm,
-                    p_gt15: p_gt15_norm,
-                }
-            };
-
-            let guarded = apply_unanchored_prior_guard(
-                recal,
-                meta.has_ris_snapshot,
-                meta.has_obs_upstream,
-                meta.is_canceled_ris,
-                meta.is_long_distance,
-                meta.h_arr_min_raw,
-            );
-            let RecalibratedForecast {
-                expected,
-                p50,
-                p80,
-                p90,
-                p95,
-                cvar90,
-                p_cancel,
-                pmf15,
-                p_gt5,
-                p_gt15,
-            } = apply_live_delay_anchor_guard(
-                guarded,
-                meta.live_delay_min,
-                meta.anchor_run_min,
-                meta.is_canceled_ris,
-            );
-
-            let mut f_arr = [0.0f32; FactorVec::DIM];
-            let f_start = i.saturating_mul(fdim);
-            let f_slice = outputs
-                .factors
-                .get(f_start..f_start.saturating_add(fdim))
-                .unwrap_or(&[]);
-            for (dst, &src) in f_arr.iter_mut().zip(f_slice.iter()) {
-                *dst = src;
-            }
-
-            // Leave `moln: None` so `rtr-routing` MC samples directly from `pmf15`,
-            // which already integrates the exact multi-component `moln_cdf_f64`
-            // (with the `<= 0m` hurdle mapped to `0.0` rather than `HURDLE_DELTA_F64 = -15.0`).
-            // Passing `p_zero = w0` + `shift_min = -15.0` caused ~90% of on-time draws
-            // to teleport `-15.0` minutes early and grossly inflate tight transfer `catch_prob`.
-            let moln = None;
-
-            source.insert(
-                meta.juid,
-                meta.seq,
-                StopEventForecast::from_factor_vec_with_stats(
-                    p_cancel,
-                    p_gt5,
-                    p_gt15,
-                    expected,
-                    p50,
-                    p80,
-                    p90,
-                    p95,
-                    cvar90,
-                    pmf15,
-                    moln,
-                    FactorVec(f_arr),
-                ),
-            );
+            source.insert(meta.juid, meta.seq, fc);
         }
     }
 
@@ -10578,5 +10830,189 @@ mod tests {
             .unwrap()
             .2;
         assert!((reverted.expected_delay_min - unanchored_fc.expected_delay_min).abs() < 1e-6);
+    }
+
+    #[test]
+    fn future_trip_stop_slices_covers_short_and_long_trips() {
+        assert_eq!(
+            future_trip_stop_slices(10, 2, 7, 64),
+            vec![(0..10).collect::<Vec<_>>()]
+        );
+        // Long trip where [first_pos..=last_pos] fits inside one window.
+        let s1 = future_trip_stop_slices(80, 40, 75, 64);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].len(), 64);
+        assert!(s1[0].contains(&40) && s1[0].contains(&75));
+        // Long trip where boarding and alighting are farther apart than max_stops_per_trip.
+        let s2 = future_trip_stop_slices(100, 5, 95, 64);
+        assert_eq!(s2.len(), 2);
+        assert!(s2[0].contains(&95));
+        assert!(s2[1].contains(&5));
+    }
+
+    #[test]
+    fn future_forecast_scorer_runs_champion_and_caches_hub_topology() {
+        let seed_key = [7u8; 32];
+        let sk = parse_signing_key(&seed_key).unwrap();
+        let bytes = pack_tiny_bundle(&seed_key, 42);
+        let bundle = load_rtrm_v2(&bytes, &sk.verifying_key(), None, None).unwrap();
+        let engine = RtrmEngine::new(bundle, 1).unwrap();
+        let sha = encode_hex(&engine.bundle_sha256());
+
+        let slots = Arc::new(Mutex::new(EngineSlots::default()));
+        let scorer = FutureForecastScorerImpl {
+            slots: Arc::clone(&slots),
+            max_stops_per_trip: 64,
+            calendar: None,
+            hub_topo_cache: Mutex::new(Vec::new()),
+        };
+
+        let d_future = NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+        let dep_utc = d_future.and_hms_opt(9, 0, 0).unwrap().and_utc().timestamp();
+        let arr_utc = d_future
+            .and_hms_opt(11, 15, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let mut b =
+            TimetableBuilder::new(rtr_ml::rtr_core::ClusterEpoch(1), TransferPolicy::default());
+        let feed = b
+            .add_feed(
+                FeedId::new("delfi").unwrap(),
+                OpenLicense::CcBy4,
+                None,
+                "h".to_string(),
+            )
+            .unwrap();
+        let tz = TzId::new("Europe/Berlin").unwrap();
+        let s0 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("bonn").unwrap(),
+                name: "Bonn Hbf".into(),
+                lat: 50.7320,
+                lon: 7.0971,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz: tz.clone(),
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let s1 = b
+            .add_stop(RawStop {
+                feed,
+                id: StopId::new("schiff").unwrap(),
+                name: "Schifferstadt".into(),
+                lat: 49.3928,
+                lon: 8.3649,
+                kind: LocationKind::Platform,
+                parent_id: None,
+                tz,
+                level: LevelTag::Surface,
+                platform_code: None,
+                global_ref: None,
+            })
+            .unwrap();
+        let line = b
+            .add_line(RawLine {
+                feed,
+                id: RouteId::new("r_ice").unwrap(),
+                agency: None,
+                agency_name: Some("DB Fernverkehr AG".into()),
+                operator_uid: None,
+                short_name: "ICE 11".into(),
+                long_name: "Bonn - Schifferstadt".into(),
+                route_type: 101,
+                service_class: "ICE".into(),
+                is_long_distance: true,
+            })
+            .unwrap();
+        b.add_trip(RawTrip {
+            feed,
+            line_key: line,
+            id: TripId::new("3529415089").unwrap(),
+            service_date: d_future,
+            short_name: "ICE 11".into(),
+            headsign: "Schifferstadt".into(),
+            direction_id: Some(0),
+            block_id: None,
+            stop_times: vec![
+                (
+                    s0,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(dep_utc),
+                        dep: SchedEpoch::from_utc(dep_utc),
+                        seq: 1,
+                        pickup: true,
+                        drop_off: false,
+                    },
+                ),
+                (
+                    s1,
+                    StopTime {
+                        arr: SchedEpoch::from_utc(arr_utc),
+                        dep: SchedEpoch::from_utc(arr_utc),
+                        seq: 2,
+                        pickup: false,
+                        drop_off: true,
+                    },
+                ),
+            ],
+        });
+        let tt = Arc::new(b.build().unwrap());
+        let juids = rtr_serve::rtr_routing::TimetableRtView::precompute_trip_juids(&tt);
+        let targets = vec![FutureTripTarget {
+            trip_idx: TripIdx(0),
+            first_pos: 0,
+            last_pos: 1,
+        }];
+        let now = EpochSec::new(
+            NaiveDate::from_ymd_opt(2026, 12, 27)
+                .unwrap()
+                .and_hms_opt(13, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp(),
+        );
+
+        // No champion loaded => returns Ok(None).
+        assert!(scorer.bundle_sha256().is_none());
+        assert!(
+            scorer
+                .score_future_trips(&tt, &juids, &targets, now)
+                .unwrap()
+                .is_none()
+        );
+
+        slots.lock().unwrap().champion = Some(LoadedEngine {
+            engine: Arc::new(engine),
+            scaler: None,
+            bundle_sha256: sha.clone(),
+            ml_threads: 1,
+        });
+        assert_eq!(scorer.bundle_sha256().as_deref(), Some(sha.as_str()));
+
+        let res = scorer
+            .score_future_trips(&tt, &juids, &targets, now)
+            .unwrap()
+            .expect("expected scored output");
+        assert_eq!(res.0.availability, ForecastAvailability::Available);
+        assert_eq!(res.0.bundle_sha256.as_deref(), Some(sha.as_str()));
+        assert!(!res.1.is_empty());
+        for fc in res.1.values() {
+            assert!(fc.expected_delay_min.is_finite());
+            assert!(fc.p_cancel.is_finite());
+            assert!((0.0..=1.0).contains(&fc.p_cancel));
+        }
+        // Hub topology cache holds one Weak entry and reuses it on repeat call.
+        assert_eq!(scorer.hub_topo_cache.lock().unwrap().len(), 1);
+        let res2 = scorer
+            .score_future_trips(&tt, &juids, &targets, now)
+            .unwrap()
+            .expect("repeat scored output");
+        assert_eq!(res2.1.len(), res.1.len());
+        assert_eq!(scorer.hub_topo_cache.lock().unwrap().len(), 1);
     }
 }

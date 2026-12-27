@@ -71,7 +71,10 @@ pub use reload::{
 };
 pub use server::{ServerHandle, admin_router, public_router, spawn_servers};
 pub use shadow::{ShadowForecastSlots, ShadowJob, ShadowOutcome, ShadowStats, compare_responses};
-pub use state::{AppState, ModelReloadReport, ModelReloader, ReloadSource, WorldUpdateObserver};
+pub use state::{
+    AppState, FutureForecastScorer, FutureTripTarget, ModelReloadReport, ModelReloader,
+    ReloadSource, WorldUpdateObserver,
+};
 pub use world::{
     BottlenecksCacheKey, Generations, LiveSourceFreshness, LiveSourcesSnapshot,
     OpenBoardsPublishStats, PlatformLayoutsExtras, RuntimeObservability,

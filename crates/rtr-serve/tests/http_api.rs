@@ -4419,3 +4419,334 @@ async fn horizon_store_serves_cross_namespace_future_dates_dst_and_trip_detail()
 
     h.stop().await;
 }
+
+#[tokio::test]
+async fn future_horizon_and_primary_beyond_horizon_routes_get_ml_forecasts_and_cache() {
+    use chrono::NaiveDate;
+    use rtr_core::{
+        AgencyId, ClusterEpoch, EpochSec, FactorVec, FeedId, JourneyUidV2, LevelTag, OpenLicense,
+        OperatorUid, RouteId, SchedEpoch, StopId, TripId, TzId,
+    };
+    use rtr_ingest::FeedInput;
+    use rtr_ingest::horizon::{HorizonOptions, TemplateHorizon};
+    use rtr_routing::StopEventForecast;
+    use rtr_serve::{FutureForecastScorer, FutureTripTarget};
+    use rtr_timetable::{
+        LocationKind, RawLine, RawStop, RawTrip, StopTime, TimetableBuilder, TransferPolicy,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct StubFutureScorer {
+        sha: std::sync::Mutex<Option<String>>,
+        calls: AtomicUsize,
+        fail: AtomicBool,
+    }
+
+    impl FutureForecastScorer for StubFutureScorer {
+        fn bundle_sha256(&self) -> Option<String> {
+            self.sha.lock().unwrap().clone()
+        }
+
+        fn score_future_trips(
+            &self,
+            tt: &Arc<rtr_timetable::Timetable>,
+            trip_juids: &[Option<JourneyUidV2>],
+            targets: &[FutureTripTarget],
+            now: EpochSec,
+        ) -> Result<
+            Option<(
+                ForecastSnapshotMeta,
+                std::collections::HashMap<(JourneyUidV2, u32), StopEventForecast>,
+            )>,
+            String,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err("injected scorer failure".to_string());
+            }
+            let sha = self.bundle_sha256();
+            let mut out = std::collections::HashMap::new();
+            for target in targets {
+                let Some(uid) = trip_juids.get(target.trip_idx.idx()).and_then(Clone::clone) else {
+                    continue;
+                };
+                let mut pmf = [0.0f32; rtr_routing::NUM_DELAY_BINS];
+                pmf[0] = 0.5;
+                pmf[4] = 0.25;
+                pmf[6] = 0.15;
+                pmf[8] = 0.10;
+                for st in tt.stop_times_of_trip(target.trip_idx) {
+                    out.insert(
+                        (uid.clone(), st.seq),
+                        StopEventForecast::from_factor_vec_with_stats(
+                            0.01,
+                            0.25,
+                            0.10,
+                            5.5,
+                            2.0,
+                            6.0,
+                            12.0,
+                            18.0,
+                            24.0,
+                            pmf,
+                            None,
+                            FactorVec([0.1; FactorVec::DIM]),
+                        ),
+                    );
+                }
+            }
+            Ok(Some((
+                ForecastSnapshotMeta {
+                    availability: ForecastAvailability::Available,
+                    generated_at: Some(now),
+                    bundle_sha256: sha,
+                    copula_nu: StudentNu::new(4.5).unwrap(),
+                },
+                out,
+            )))
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rtr_future_ml_horizon_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("agency.txt"),
+        "agency_id,agency_name,agency_url,agency_timezone\n\
+         db,DB Fernverkehr AG,https://example.org,Europe/Berlin\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("stops.txt"),
+        "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n\
+         de:05314:1:1:1,Bonn Hbf,50.7320,7.0971,0,\n\
+         de:07338:1:1:1,Schifferstadt,49.3928,8.3649,0,\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("routes.txt"),
+        "route_id,agency_id,route_short_name,route_long_name,route_type\n\
+         r_ice,db,ICE 11,Bonn - Schifferstadt,101\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("calendar.txt"),
+        "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+         daily,1,1,1,1,1,1,1,20261205,20270331\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("trips.txt"),
+        "route_id,service_id,trip_id,trip_headsign\n\
+         r_ice,daily,3529415089,Schifferstadt\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("stop_times.txt"),
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+         3529415089,10:00:00,10:00:00,de:05314:1:1:1,1\n\
+         3529415089,12:15:00,12:15:00,de:07338:1:1:1,2\n",
+    )
+    .unwrap();
+
+    let mut pb = TimetableBuilder::new(ClusterEpoch(1), TransferPolicy::default());
+    let feed_id = FeedId::new("fv_free").unwrap();
+    let f = pb
+        .add_feed(feed_id.clone(), OpenLicense::CcBySa4, None, "p".to_string())
+        .unwrap();
+    let tz = TzId::new("Europe/Berlin").unwrap();
+    let s1 = pb
+        .add_stop(RawStop {
+            feed: f,
+            id: StopId::new("avvx").unwrap(),
+            name: "Bonn Hbf".to_string(),
+            lat: 50.7320,
+            lon: 7.0971,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz: tz.clone(),
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: Some("de:05314:1".to_string()),
+        })
+        .unwrap();
+    let s2 = pb
+        .add_stop(RawStop {
+            feed: f,
+            id: StopId::new("bmf0").unwrap(),
+            name: "Schifferstadt".to_string(),
+            lat: 49.3928,
+            lon: 8.3649,
+            kind: LocationKind::Platform,
+            parent_id: None,
+            tz,
+            level: LevelTag::Surface,
+            platform_code: None,
+            global_ref: Some("de:07338:1".to_string()),
+        })
+        .unwrap();
+    let line = pb
+        .add_line(RawLine {
+            feed: f,
+            id: RouteId::new("r1").unwrap(),
+            agency: None,
+            agency_name: Some("DB Fernverkehr AG".to_string()),
+            operator_uid: Some(
+                OperatorUid::from_parts(&feed_id, &AgencyId::new("80").unwrap()).unwrap(),
+            ),
+            short_name: "ICE 11".to_string(),
+            long_name: "Bonn - Schifferstadt".to_string(),
+            route_type: 101,
+            service_class: "ICE".to_string(),
+            is_long_distance: true,
+        })
+        .unwrap();
+    // Primary day +7 (well past Harness's default clock) to verify uncovered primary beyond-horizon scoring.
+    let d_today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let d_day2 = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+    let d_day2_dep = d_day2.and_hms_opt(9, 0, 0).unwrap().and_utc().timestamp();
+    let d_day2_arr = d_day2.and_hms_opt(11, 15, 0).unwrap().and_utc().timestamp();
+    pb.add_trip(RawTrip {
+        feed: f,
+        line_key: line,
+        id: TripId::new("prim-d2").unwrap(),
+        service_date: d_day2,
+        short_name: "ICE 11".to_string(),
+        headsign: "Schifferstadt".to_string(),
+        direction_id: Some(0),
+        block_id: None,
+        stop_times: vec![
+            (
+                s1,
+                StopTime {
+                    arr: SchedEpoch::from_utc(d_day2_dep),
+                    dep: SchedEpoch::from_utc(d_day2_dep),
+                    seq: 1,
+                    pickup: true,
+                    drop_off: false,
+                },
+            ),
+            (
+                s2,
+                StopTime {
+                    arr: SchedEpoch::from_utc(d_day2_arr),
+                    dep: SchedEpoch::from_utc(d_day2_arr),
+                    seq: 2,
+                    pickup: false,
+                    drop_off: true,
+                },
+            ),
+        ],
+    });
+    pb.set_primary_service_dates(vec![d_today, d_day2]);
+    let primary_tt = pb.build().unwrap();
+
+    let feed = FeedInput::from_dir(
+        FeedId::new("delfi_static").unwrap(),
+        OpenLicense::CcBy4,
+        &tmp_dir,
+    );
+    let (template, _) =
+        TemplateHorizon::from_gtfs_feeds(&[feed], &HorizonOptions::default()).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let store = Arc::new(rtr_serve::HorizonStore::new(
+        Arc::new(template),
+        "delfi_static.zip".to_string(),
+        false,
+        1,
+        4,
+    ));
+
+    let h = Harness::start(HarnessOpts {
+        load_timetable: false,
+        ..HarnessOpts::default()
+    })
+    .await;
+    h.state.world.install_timetable(Arc::new(primary_tt));
+    h.state.world.set_horizon(store);
+    install_forecast(
+        &h.state,
+        InMemoryForecastSource::new(ForecastSnapshotMeta {
+            availability: ForecastAvailability::Available,
+            generated_at: Some(h.state.now()),
+            bundle_sha256: Some("sha-a".to_string()),
+            copula_nu: StudentNu::new(4.5).unwrap(),
+        }),
+    );
+
+    let scorer = Arc::new(StubFutureScorer {
+        sha: std::sync::Mutex::new(Some("sha-a".to_string())),
+        calls: AtomicUsize::new(0),
+        fail: AtomicBool::new(false),
+    });
+    h.state
+        .set_future_forecast_scorer(Arc::clone(&scorer) as Arc<dyn FutureForecastScorer>);
+
+    // 1. Failing scorer degrades gracefully to HTTP 200 `beyond_horizon` without poisoning cache.
+    scorer.fail.store(true, Ordering::SeqCst);
+    let r_fail = h
+        .get("/api/route?from=e1:avvx&to=e1:bmf0&date=2027-01-03&min_dep=09:00&max_dep=12:00")
+        .await;
+    assert_eq!(r_fail.status, 200, "{}", r_fail.body);
+    assert_eq!(
+        r_fail.json()["itineraries"][0]["forecast_status"].as_str(),
+        Some("beyond_horizon")
+    );
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 1);
+
+    // 2. Healthy scorer populates full ML forecast on 2027-01-03 (Bonn -> Schifferstadt).
+    scorer.fail.store(false, Ordering::SeqCst);
+    let r1 = h
+        .get("/api/route?from=e1:avvx&to=e1:bmf0&date=2027-01-03&min_dep=09:00&max_dep=12:00")
+        .await;
+    assert_eq!(r1.status, 200, "{}", r1.body);
+    let j1 = r1.json();
+    let it1 = &j1["itineraries"][0];
+    assert_eq!(it1["forecast_status"].as_str(), Some("full"), "{it1}");
+    assert_eq!(it1["metrics"]["has_forecast"].as_bool(), Some(true));
+    assert!(it1["forecast_opens_in_min"].is_null());
+    assert!(it1["metrics"]["expected_duration_min"].as_f64().unwrap() > 130.0);
+    assert_eq!(it1["legs"][0]["is_ml_forecast"].as_bool(), Some(true));
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 2);
+
+    // 3. Repeated request for the same day/bundle hits the per-day cache (no extra ML call).
+    let r2 = h
+        .get("/api/route?from=e1:avvx&to=e1:bmf0&date=2027-01-03&min_dep=09:00&max_dep=12:00")
+        .await;
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    assert_eq!(
+        r2.json()["itineraries"][0]["forecast_status"].as_str(),
+        Some("full")
+    );
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 2);
+
+    // 4. Changing champion bundle_sha256 invalidates cache and re-scores.
+    *scorer.sha.lock().unwrap() = Some("sha-b".to_string());
+    let r3 = h
+        .get("/api/route?from=e1:avvx&to=e1:bmf0&date=2027-01-03&min_dep=09:00&max_dep=12:00")
+        .await;
+    assert_eq!(r3.status, 200, "{}", r3.body);
+    assert_eq!(
+        r3.json()["itineraries"][0]["forecast_status"].as_str(),
+        Some("full")
+    );
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 3);
+
+    // 5. Primary timetable day+7 (past forecast_horizon_sec) also gets on-demand ML forecasts!
+    let r_d2 = h
+        .get("/api/route?from=e1:avvx&to=e1:bmf0&date=2026-12-29&min_dep=09:00&max_dep=12:00")
+        .await;
+    assert_eq!(r_d2.status, 200, "{}", r_d2.body);
+    let it_d2 = &r_d2.json()["itineraries"][0];
+    assert_eq!(it_d2["forecast_status"].as_str(), Some("full"), "{it_d2}");
+    assert_eq!(it_d2["metrics"]["has_forecast"].as_bool(), Some(true));
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 4);
+
+    h.stop().await;
+}
