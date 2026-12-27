@@ -4440,6 +4440,7 @@ async fn future_horizon_and_primary_beyond_horizon_routes_get_ml_forecasts_and_c
         sha: std::sync::Mutex<Option<String>>,
         calls: AtomicUsize,
         fail: AtomicBool,
+        delay_ms: std::sync::atomic::AtomicU64,
     }
 
     impl FutureForecastScorer for StubFutureScorer {
@@ -4461,6 +4462,10 @@ async fn future_horizon_and_primary_beyond_horizon_routes_get_ml_forecasts_and_c
             String,
         > {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            let delay = self.delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
             if self.fail.load(Ordering::SeqCst) {
                 return Err("injected scorer failure".to_string());
             }
@@ -4684,6 +4689,7 @@ async fn future_horizon_and_primary_beyond_horizon_routes_get_ml_forecasts_and_c
         sha: std::sync::Mutex::new(Some("sha-a".to_string())),
         calls: AtomicUsize::new(0),
         fail: AtomicBool::new(false),
+        delay_ms: std::sync::atomic::AtomicU64::new(0),
     });
     h.state
         .set_future_forecast_scorer(Arc::clone(&scorer) as Arc<dyn FutureForecastScorer>);
@@ -4724,21 +4730,48 @@ async fn future_horizon_and_primary_beyond_horizon_routes_get_ml_forecasts_and_c
         r2.json()["itineraries"][0]["forecast_status"].as_str(),
         Some("full")
     );
+    let etag_sha_a = r2.headers.get("etag").expect("etag header").clone();
     assert_eq!(scorer.calls.load(Ordering::SeqCst), 2);
 
-    // 4. Changing champion bundle_sha256 invalidates cache and re-scores.
+    // 3b. `/api/trip` on cached horizon trip reuses ML forecasts with zero extra calls.
+    let trip_h = h.get("/api/trip?trip_id=3529415089&date=2027-01-03").await;
+    assert_eq!(trip_h.status, 200, "{}", trip_h.body);
+    let trip_h_stops = trip_h.json()["stops"].as_array().cloned().unwrap();
+    assert!(!trip_h_stops.is_empty());
+    assert!(
+        trip_h_stops
+            .iter()
+            .all(|s| s["has_forecast"].as_bool() == Some(true)
+                && (s["expected_delay_min"].as_f64().unwrap() - 5.5).abs() < 1e-6),
+        "{trip_h_stops:?}"
+    );
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 2);
+
+    // 4. Changing champion bundle_sha256 invalidates both ETag (no stale 304!) and cache.
     *scorer.sha.lock().unwrap() = Some("sha-b".to_string());
-    let r3 = h
-        .get("/api/route?from=e1:avvx&to=e1:bmf0&date=2027-01-03&min_dep=09:00&max_dep=12:00")
-        .await;
-    assert_eq!(r3.status, 200, "{}", r3.body);
+    let r3 = http(
+        h.public,
+        "GET",
+        "/api/route?from=e1:avvx&to=e1:bmf0&date=2027-01-03&min_dep=09:00&max_dep=12:00",
+        None,
+        &[("If-None-Match", &etag_sha_a)],
+    )
+    .await;
+    assert_eq!(
+        r3.status, 200,
+        "expected 200 after bundle reload, got {}",
+        r3.status
+    );
+    let etag_sha_b = r3.headers.get("etag").expect("etag header").clone();
+    assert_ne!(etag_sha_a, etag_sha_b);
     assert_eq!(
         r3.json()["itineraries"][0]["forecast_status"].as_str(),
         Some("full")
     );
     assert_eq!(scorer.calls.load(Ordering::SeqCst), 3);
 
-    // 5. Primary timetable day+7 (past forecast_horizon_sec) also gets on-demand ML forecasts!
+    // 5. Primary timetable day+7 (past forecast_horizon_sec) gets on-demand ML forecasts
+    // on both `/api/route` and `/api/trip` (with `/api/trip` reusing the cache).
     let r_d2 = h
         .get("/api/route?from=e1:avvx&to=e1:bmf0&date=2026-12-29&min_dep=09:00&max_dep=12:00")
         .await;
@@ -4747,6 +4780,48 @@ async fn future_horizon_and_primary_beyond_horizon_routes_get_ml_forecasts_and_c
     assert_eq!(it_d2["forecast_status"].as_str(), Some("full"), "{it_d2}");
     assert_eq!(it_d2["metrics"]["has_forecast"].as_bool(), Some(true));
     assert_eq!(scorer.calls.load(Ordering::SeqCst), 4);
+
+    let trip_d2 = h.get("/api/trip?trip_id=prim-d2&date=2026-12-29").await;
+    assert_eq!(trip_d2.status, 200, "{}", trip_d2.body);
+    let trip_d2_stops = trip_d2.json()["stops"].as_array().cloned().unwrap();
+    assert!(
+        trip_d2_stops
+            .iter()
+            .all(|s| s["has_forecast"].as_bool() == Some(true)
+                && (s["expected_delay_min"].as_f64().unwrap() - 5.5).abs() < 1e-6),
+        "{trip_d2_stops:?}"
+    );
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 4);
+
+    // 6. Cold `/api/trip` on an uncached future date scores on-demand and caches.
+    let trip_cold = h.get("/api/trip?trip_id=3529415089&date=2027-01-05").await;
+    assert_eq!(trip_cold.status, 200, "{}", trip_cold.body);
+    assert!(
+        trip_cold.json()["stops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["has_forecast"].as_bool() == Some(true)),
+        "{}",
+        trip_cold.body
+    );
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 5);
+
+    // 7. Concurrent cold `/api/route` requests for the same uncached date single-flight to 1 ML call.
+    scorer.delay_ms.store(150, Ordering::SeqCst);
+    let url_conc = "/api/route?from=e1:avvx&to=e1:bmf0&date=2027-01-04&min_dep=09:00&max_dep=12:00";
+    let (rc1, rc2) = tokio::join!(h.get(url_conc), h.get(url_conc));
+    assert_eq!(rc1.status, 200, "{}", rc1.body);
+    assert_eq!(rc2.status, 200, "{}", rc2.body);
+    assert_eq!(
+        rc1.json()["itineraries"][0]["forecast_status"].as_str(),
+        Some("full")
+    );
+    assert_eq!(
+        rc2.json()["itineraries"][0]["forecast_status"].as_str(),
+        Some("full")
+    );
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 6);
 
     h.stop().await;
 }

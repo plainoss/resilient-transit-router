@@ -70,6 +70,7 @@ pub struct CachedHorizonDay {
     pub trips_by_juid: Arc<HashMap<JourneyUidV2, Vec<TripIdx>>>,
     pub corridor_cache: Arc<CorridorCache>,
     pub future_forecasts: Mutex<FutureForecastCache>,
+    pub future_score_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -281,6 +282,7 @@ impl HorizonStore {
                     trips_by_juid: Arc::new(trips_by_juid),
                     corridor_cache: Arc::new(CorridorCache::default()),
                     future_forecasts: Mutex::new(FutureForecastCache::default()),
+                    future_score_lock: Mutex::new(()),
                 }))
             })();
 
@@ -366,6 +368,25 @@ impl HorizonStore {
         now: EpochSec,
         base_forecast: Option<&ForecastSnapshot>,
     ) -> Option<(WorldSnapshot, TripIdx, Option<JourneyUidV2>)> {
+        self.find_trip_in_cached_with_day(trip_id_raw, juid_raw, date, now, base_forecast)
+            .map(|(_, snap, tidx, juid)| (snap, tidx, juid))
+    }
+
+    /// Like [`Self::find_trip_in_cached`], but also returns the owning
+    /// [`CachedHorizonDay`] so callers can read/populate its per-day future ML cache.
+    pub fn find_trip_in_cached_with_day(
+        &self,
+        trip_id_raw: Option<&str>,
+        juid_raw: Option<&str>,
+        date: Option<NaiveDate>,
+        now: EpochSec,
+        base_forecast: Option<&ForecastSnapshot>,
+    ) -> Option<(
+        Arc<CachedHorizonDay>,
+        WorldSnapshot,
+        TripIdx,
+        Option<JourneyUidV2>,
+    )> {
         let guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         let candidates: Vec<Arc<CachedHorizonDay>> = guard
             .entries
@@ -389,7 +410,8 @@ impl HorizonStore {
                 juid_raw,
                 date,
             ) {
-                return Some((self.snapshot_for_day(&day, now, base_forecast), tidx, juid));
+                let snap = self.snapshot_for_day(&day, now, base_forecast);
+                return Some((day, snap, tidx, juid));
             }
         }
         None

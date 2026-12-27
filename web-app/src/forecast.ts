@@ -29,16 +29,25 @@ export interface ForecastLabel {
 
 type ForecastLabelInput = Pick<ResilientItinerary, 'forecast_status' | 'forecast_opens_in_min'> & {
   metrics?: { has_forecast?: boolean } | null;
+  legs?: Array<Pick<LegInfo, 'is_telemetry_missing'>> | null;
 };
+
+function fullForecastLong(it: ForecastLabelInput): string {
+  const legs = it.legs;
+  if (legs && legs.length > 0 && legs.every((l) => l.is_telemetry_missing === true)) {
+    return 'ML forecast available (schedule-based; no live telemetry yet).';
+  }
+  return 'Live forecast available.';
+}
 
 export function forecastLabel(it: ForecastLabelInput): ForecastLabel {
   if (it.metrics?.has_forecast === true) {
-    return { status: 'full', hasMetrics: true, short: 'Forecast', long: 'Live forecast available.' };
+    return { status: 'full', hasMetrics: true, short: 'Forecast', long: fullForecastLong(it) };
   }
   const status = it.forecast_status;
   switch (status) {
     case 'full':
-      return { status, hasMetrics: true, short: 'Forecast', long: 'Live forecast available.' };
+      return { status, hasMetrics: true, short: 'Forecast', long: fullForecastLong(it) };
     case 'completed':
       return {
         status,

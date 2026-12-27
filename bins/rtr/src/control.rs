@@ -446,6 +446,21 @@ impl EmbeddedScaler {
         if let Some(&idx) = self.cat_vocab_idx.get(&upper) {
             return idx.clamp(0, max_idx);
         }
+        // Match `pipeline/models/build_features_v2.py::map_train_cat_sql` aliases plus
+        // DELFI's generic long-distance `FV` class (`route_type=102`, predominantly IC/EC)
+        // when the exact token is absent from `cat_vocab`.
+        let alias = match upper.as_str() {
+            "ECE" | "TGV" | "EST" | "RJ" | "RJX" => Some("ICE"),
+            "EC" | "EN" | "NJ" | "FLX" | "D" | "ICN" | "FV" => Some("IC"),
+            "IRE" | "MEX" | "FEX" | "RRX" => Some("RE"),
+            "BSB" | "STB" => Some("S"),
+            _ => None,
+        };
+        if let Some(a) = alias
+            && let Some(&idx) = self.cat_vocab_idx.get(a)
+        {
+            return idx.clamp(0, max_idx);
+        }
         if let Some(&unk) = self.cat_vocab_idx.get("__UNK__") {
             return unk.clamp(0, max_idx);
         }
@@ -1234,6 +1249,10 @@ struct FutureForecastScorerImpl {
     max_stops_per_trip: usize,
     calendar: Option<Arc<HolidayCalendar>>,
     hub_topo_cache: Mutex<Vec<(Weak<Timetable>, Arc<HubTopologyCache>)>>,
+    /// Serializes `forward_budgeted` calls across different future dates so
+    /// concurrent cold misses cannot multiply peak workspace memory against
+    /// `MemoryMax=6G` (each call already saturates `ml_threads` via its own pool).
+    infer_lock: Mutex<()>,
 }
 
 impl FutureForecastScorerImpl {
@@ -1313,6 +1332,10 @@ impl FutureForecastScorer for FutureForecastScorerImpl {
             return Ok(None);
         }
 
+        let _infer_guard = self
+            .infer_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let spec = loaded.engine.spec();
         let hub_topo = self.hub_topo_for(tt);
         let empty_overlay = RtOverlay::empty();
@@ -2836,6 +2859,7 @@ impl ControlPlane {
                 max_stops_per_trip: cfg.live_max_stops_per_trip.max(1),
                 calendar: calendar.clone(),
                 hub_topo_cache: Mutex::new(Vec::new()),
+                infer_lock: Mutex::new(()),
             }));
         }
         state.set_world_observer(Arc::new(WorkerObserver(Arc::clone(&signal))));
@@ -3356,6 +3380,9 @@ fn run_inference_worker(
     let mut last_infer_chall: Option<(EpochSec, u64, Option<String>)> = None;
     let mut last_far_infer: Option<(EpochSec, u64, Option<String>)> = None;
     let mut last_far_infer_ml_trips: usize = 0;
+    // Retained only while `!state.world.far_tier_ready()` so the first far-tier
+    // completion can publish a merged snapshot BEFORE flipping `far_tier_ready(true)`.
+    let mut pending_near_source: Option<(u64, Option<String>, InMemoryForecastSource)> = None;
 
     // Replay retained WAL segments on startup so online calibration survives restarts.
     if params.enable_recalibrator {
@@ -3518,6 +3545,10 @@ fn run_inference_worker(
                         active_recal,
                     ) {
                         Ok(Some((mut source, stats, candidates))) => {
+                            if params.far_enabled() && !state.world.far_tier_ready() {
+                                pending_near_source =
+                                    Some((tt_epoch, champ_sha.clone(), source.clone()));
+                            }
                             let far_reanchored = forecast_retention.merge_into_with_rt(
                                 &mut source,
                                 now,
@@ -3617,6 +3648,29 @@ fn run_inference_worker(
                         ) {
                             Ok(Some((far_source, stats, _))) => {
                                 let absorbed = forecast_retention.absorb(&far_source, now);
+                                if !state.world.far_tier_ready()
+                                    && absorbed > 0
+                                    && let Some((p_epoch, p_sha, mut merged)) =
+                                        pending_near_source.take()
+                                    && p_epoch == tt_epoch
+                                    && p_sha == champ_sha
+                                {
+                                    forecast_retention.merge_into_with_rt(
+                                        &mut merged,
+                                        now,
+                                        &world_snap.timetable,
+                                        &ml_overlay,
+                                    );
+                                    let gen_id = state.world.next_forecast_generation();
+                                    state.world.publish_forecast(ForecastSnapshot::new(
+                                        gen_id,
+                                        now,
+                                        "champion",
+                                        Arc::new(merged),
+                                    ));
+                                } else {
+                                    pending_near_source = None;
+                                }
                                 last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
                                 last_far_infer_ml_trips = ml_trip_count;
                                 state.world.set_far_tier_ready(true);
@@ -3635,11 +3689,13 @@ fn run_inference_worker(
                                 );
                             }
                             Ok(None) => {
+                                pending_near_source = None;
                                 last_far_infer = Some((now, tt_epoch, champ_sha.clone()));
                                 last_far_infer_ml_trips = ml_trip_count;
                                 state.world.set_far_tier_ready(true);
                             }
                             Err(err) => {
+                                pending_near_source = None;
                                 tracing::warn!(
                                     role = "champion",
                                     tier = "far",
@@ -10865,6 +10921,7 @@ mod tests {
             max_stops_per_trip: 64,
             calendar: None,
             hub_topo_cache: Mutex::new(Vec::new()),
+            infer_lock: Mutex::new(()),
         };
 
         let d_future = NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
@@ -11014,5 +11071,28 @@ mod tests {
             .expect("repeat scored output");
         assert_eq!(res2.1.len(), res.1.len());
         assert_eq!(scorer.hub_topo_cache.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn embedded_scaler_cat_idx_maps_delfi_fv_and_family_aliases() {
+        let mut spec = tiny_spec();
+        spec.n_num_features = 1;
+        spec.n_mask_features = 0;
+        spec.n_cat_vocab = 6;
+        let json = br#"{"scaler":{"num_cols":["d_ris"],"mask_cols":[],"mean":[0.0],"std":[1.0],"impute_vals":[0.0],"cat_vocab":["__UNK__","ICE","IC","RE","RB","S"]}}"#;
+        let sc = EmbeddedScaler::from_manifest_json(json, &spec)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sc.cat_idx_for("ICE", 6), 1);
+        assert_eq!(sc.cat_idx_for("ECE", 6), 1);
+        assert_eq!(sc.cat_idx_for("TGV", 6), 1);
+        assert_eq!(sc.cat_idx_for("RJX", 6), 1);
+        assert_eq!(sc.cat_idx_for("IC", 6), 2);
+        assert_eq!(sc.cat_idx_for("FV", 6), 2);
+        assert_eq!(sc.cat_idx_for("EC", 6), 2);
+        assert_eq!(sc.cat_idx_for("IRE", 6), 3);
+        assert_eq!(sc.cat_idx_for("MEX", 6), 3);
+        assert_eq!(sc.cat_idx_for("BSB", 6), 5);
+        assert_eq!(sc.cat_idx_for("BUS", 6), 0);
     }
 }

@@ -50,6 +50,25 @@ test('forecastLabel falls back to the generic text only for servers without fore
   assert.equal(forecastLabel({ metrics: { has_forecast: true } }).hasMetrics, true);
 });
 
+test('forecastLabel distinguishes schedule-only future ML forecasts from live forecasts', () => {
+  const futureMl = forecastLabel({
+    forecast_status: 'full',
+    metrics: { has_forecast: true },
+    legs: [{ is_telemetry_missing: true }, { is_telemetry_missing: true }],
+  });
+  assert.equal(futureMl.hasMetrics, true);
+  assert.equal(futureMl.short, 'Forecast');
+  assert.match(futureMl.long, /schedule-based/i);
+  assert.doesNotMatch(futureMl.long, /^Live forecast available/i);
+
+  const liveMixed = forecastLabel({
+    forecast_status: 'full',
+    metrics: { has_forecast: true },
+    legs: [{ is_telemetry_missing: false }, { is_telemetry_missing: true }],
+  });
+  assert.equal(liveMixed.long, 'Live forecast available.');
+});
+
 test('forecastLabel treats metrics.has_forecast === true as hasMetrics even if forecast_status is partial or withheld', () => {
   for (const s of ['partial', 'completed', 'beyond_horizon', 'in_progress', 'not_covered', 'model_unavailable']) {
     const l = forecastLabel({ forecast_status: s, metrics: { has_forecast: true } });

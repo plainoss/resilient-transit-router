@@ -842,10 +842,12 @@ pub async fn trip(
             parsed_date,
         )
     };
+    let mut horizon_day: Option<Arc<crate::horizon::CachedHorizonDay>> = None;
+    let mut is_horizon = false;
     let found = if let Some(hit) = primary_hit {
         Some(hit)
     } else if let Some(horizon) = horizon_opt {
-        if let Some((h_snap, tidx, juid)) = horizon.find_trip_in_cached(
+        if let Some((day, h_snap, tidx, juid)) = horizon.find_trip_in_cached_with_day(
             trip_id_raw,
             juid_raw,
             parsed_date,
@@ -853,6 +855,8 @@ pub async fn trip(
             Some(&snapshot.forecast),
         ) {
             snapshot = h_snap;
+            horizon_day = Some(day);
+            is_horizon = true;
             Some((tidx, juid))
         } else if let Some(d) = parsed_date.filter(|&d| horizon.covers_date(d)) {
             let tt_cfg = state.world.transfer_times();
@@ -876,6 +880,8 @@ pub async fn trip(
             );
             if hit.is_some() {
                 snapshot = h_snap;
+                horizon_day = Some(loaded);
+                is_horizon = true;
             }
             hit
         } else {
@@ -884,13 +890,55 @@ pub async fn trip(
     } else {
         None
     };
-    let tt = &snapshot.timetable;
     let (trip_idx, juid) = found.ok_or_else(|| {
         ApiError::NotFound(format!(
             "unknown trip {:?}",
             trip_id_raw.or(juid_raw).unwrap_or("")
         ))
     })?;
+    let allow_primary_beyond_horizon = state.world.far_tier_ready();
+    let future_overrides = if let Some(ref uid) = juid
+        && snapshot.forecast.meta().availability == rtr_routing::ForecastAvailability::Available
+        && (is_horizon || allow_primary_beyond_horizon)
+        && let Some(scorer) = state.future_forecast_scorer()
+    {
+        let job_snapshot = snapshot.clone();
+        let job_state = Arc::clone(&state);
+        let job_day = horizon_day.clone();
+        let job_uid = uid.clone();
+        let cache_tt_epoch = if is_horizon { 0 } else { state.world.epoch() };
+        let horizon_sec = state.config.forecast_horizon_sec;
+        tokio::task::spawn_blocking(move || {
+            let cache_ref = match job_day.as_deref() {
+                Some(day) => &day.future_forecasts,
+                None => job_state.world.future_forecasts(),
+            };
+            let lock_ref = match job_day.as_deref() {
+                Some(day) => &day.future_score_lock,
+                None => job_state.world.future_score_lock(),
+            };
+            collect_trip_future_overrides(
+                &job_snapshot.timetable,
+                &job_snapshot.trip_juids,
+                &job_snapshot.overlay,
+                trip_idx,
+                &job_uid,
+                &*job_snapshot.forecast,
+                &*scorer,
+                cache_ref,
+                lock_ref,
+                cache_tt_epoch,
+                is_horizon,
+                now,
+                horizon_sec,
+            )
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("future trip forecast task failed: {e}")))?
+    } else {
+        HashMap::new()
+    };
+    let tt = &snapshot.timetable;
     let trip = tt
         .trip(trip_idx)
         .ok_or_else(|| ApiError::NotFound("trip not found".to_string()))?;
@@ -973,9 +1021,12 @@ pub async fn trip(
             last_live_pos = Some(pos);
         }
 
-        let fc = juid
-            .as_ref()
-            .and_then(|uid| snapshot.forecast.event_forecast(uid, st.seq));
+        let fc = juid.as_ref().and_then(|uid| {
+            snapshot
+                .forecast
+                .event_forecast(uid, st.seq)
+                .or_else(|| future_overrides.get(&(uid.clone(), st.seq)))
+        });
         let anchored_fc = fc.and_then(|f| {
             anchor_forecast_to_live_delay(f, anchor_d, anchor_run_min, stop_canceled)
         });
@@ -2048,11 +2099,128 @@ fn itinerary_forecast_status(
 /// Hard cap on unique un-scored trips inferred on-demand per `/api/route` request.
 const MAX_FUTURE_SCORE_TRIPS_PER_REQ: usize = 256;
 
+/// Populates per-query schedule-only ML overrides for a single `/api/trip` request
+/// outside the rolling near/far live passes, reusing the per-day [`FutureForecastCache`]
+/// with single-flight locking via `score_lock`.
+#[allow(clippy::too_many_arguments)]
+fn collect_trip_future_overrides(
+    tt: &Arc<Timetable>,
+    trip_juids: &[Option<JourneyUidV2>],
+    overlay: &RtOverlay,
+    trip_idx: TripIdx,
+    juid: &JourneyUidV2,
+    base: &dyn ForecastSource,
+    scorer: &dyn FutureForecastScorer,
+    cache: &std::sync::Mutex<FutureForecastCache>,
+    score_lock: &std::sync::Mutex<()>,
+    cache_tt_epoch: u64,
+    is_horizon: bool,
+    now: EpochSec,
+    horizon_sec: i64,
+) -> HashMap<(JourneyUidV2, u32), rtr_routing::StopEventForecast> {
+    let mut overrides = HashMap::new();
+    if base.meta().availability != rtr_routing::ForecastAvailability::Available {
+        return overrides;
+    }
+    let Some(bundle_sha) = scorer.bundle_sha256() else {
+        return overrides;
+    };
+    let stop_times = tt.stop_times_of_trip(trip_idx);
+    if stop_times.is_empty() {
+        return overrides;
+    }
+    let horizon_cutoff = now.get().saturating_add(horizon_sec);
+    let mut needed_keys: Vec<(JourneyUidV2, u32)> = Vec::new();
+    let mut first_pos: Option<usize> = None;
+    let mut last_pos: usize = 0;
+
+    {
+        let cache_guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (pos, st) in stop_times.iter().enumerate() {
+            if overlay.is_unavailable(trip_idx, pos) {
+                continue;
+            }
+            if !is_horizon {
+                let arr_eff = overlay
+                    .arr_delay_sec(trip_idx, pos)
+                    .map_or(st.arr.get(), |d| st.arr.get().saturating_add(i64::from(d)));
+                if arr_eff <= horizon_cutoff {
+                    continue;
+                }
+            }
+            if base.event_forecast(juid, st.seq).is_some() {
+                continue;
+            }
+            let key = (juid.clone(), st.seq);
+            if let Some(hit) = cache_guard.lookup(Some(bundle_sha.as_str()), cache_tt_epoch, &key) {
+                overrides.insert(key, hit);
+                continue;
+            }
+            first_pos = Some(first_pos.map_or(pos, |p| p.min(pos)));
+            last_pos = last_pos.max(pos);
+            needed_keys.push(key);
+        }
+    }
+
+    if needed_keys.is_empty() {
+        return overrides;
+    }
+
+    let _flight = score_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(active_sha) = scorer.bundle_sha256() else {
+        return overrides;
+    };
+    let mut still_missing: Vec<(JourneyUidV2, u32)> = Vec::new();
+    {
+        let cache_guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in needed_keys {
+            if let Some(hit) = cache_guard.lookup(Some(active_sha.as_str()), cache_tt_epoch, &key) {
+                overrides.insert(key, hit);
+            } else {
+                still_missing.push(key);
+            }
+        }
+    }
+    if still_missing.is_empty() {
+        return overrides;
+    }
+
+    let targets = [FutureTripTarget {
+        trip_idx,
+        first_pos: first_pos.unwrap_or(0),
+        last_pos,
+    }];
+    match scorer.score_future_trips(tt, trip_juids, &targets, now) {
+        Ok(Some((_meta, scored))) => {
+            for key in still_missing {
+                if let Some(fc) = scored.get(&key) {
+                    overrides.insert(key, fc.clone());
+                }
+            }
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert_batch(Some(active_sha.as_str()), cache_tt_epoch, scored);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, trip = trip_idx.0, "on-demand future trip ML scoring failed");
+        }
+    }
+    overrides
+}
+
 /// Populates per-query schedule-only ML overrides for candidate legs outside the
 /// rolling near/far live passes (either on a future [`HorizonStore`] day or on a
 /// primary timetable day beyond `forecast_horizon_sec` when `allow_primary_beyond_horizon`
 /// is true). Never masks `model_unavailable`, `warming`, `completed`, `in_progress`,
-/// or `not_covered`.
+/// or `not_covered`. Uses fast-path cache lookup and single-flight `score_lock` on misses.
 #[allow(clippy::too_many_arguments)]
 fn collect_future_forecast_overrides(
     tt: &Arc<Timetable>,
@@ -2061,6 +2229,7 @@ fn collect_future_forecast_overrides(
     base: &dyn ForecastSource,
     scorer: Option<&dyn FutureForecastScorer>,
     cache: Option<&std::sync::Mutex<FutureForecastCache>>,
+    score_lock: Option<&std::sync::Mutex<()>>,
     cache_tt_epoch: u64,
     is_horizon: bool,
     allow_primary_beyond_horizon: bool,
@@ -2083,8 +2252,8 @@ fn collect_future_forecast_overrides(
 
     let horizon_cutoff = now.get().saturating_add(horizon_sec);
     let mut seen_keys: HashSet<(JourneyUidV2, u32)> = HashSet::new();
-    let mut needed_keys: Vec<(JourneyUidV2, u32)> = Vec::new();
-    let mut missing_by_trip: HashMap<u32, (usize, usize)> = HashMap::new();
+    let mut needed_entries: Vec<((JourneyUidV2, u32), u32, usize, usize)> = Vec::new();
+    let mut has_missing_trip = false;
 
     {
         let cache_guard =
@@ -2101,7 +2270,7 @@ fn collect_future_forecast_overrides(
                     }
                 }
                 let uid = leg.run_key.journey_uid();
-                let mut leg_missing = false;
+                let mut leg_missing_keys: Vec<(JourneyUidV2, u32)> = Vec::new();
                 for seq in [leg.board_seq, leg.alight_seq] {
                     let key = (uid.clone(), seq);
                     if !seen_keys.insert(key.clone()) {
@@ -2117,10 +2286,9 @@ fn collect_future_forecast_overrides(
                         overrides.insert(key, hit);
                         continue;
                     }
-                    needed_keys.push(key);
-                    leg_missing = true;
+                    leg_missing_keys.push(key);
                 }
-                if !leg_missing {
+                if leg_missing_keys.is_empty() {
                     continue;
                 }
                 let tidx = TripIdx(leg.trip_idx);
@@ -2136,12 +2304,41 @@ fn collect_future_forecast_overrides(
                     .or_else(|| stop_times.iter().position(|st| st.seq == leg.alight_seq))
                     .unwrap_or(first_pos);
                 let (lo, hi) = (first_pos.min(last_pos), first_pos.max(last_pos));
-                if let Some(bounds) = missing_by_trip.get_mut(&leg.trip_idx) {
-                    bounds.0 = bounds.0.min(lo);
-                    bounds.1 = bounds.1.max(hi);
-                } else if missing_by_trip.len() < MAX_FUTURE_SCORE_TRIPS_PER_REQ {
-                    missing_by_trip.insert(leg.trip_idx, (lo, hi));
+                for key in leg_missing_keys {
+                    needed_entries.push((key, leg.trip_idx, lo, hi));
                 }
+                has_missing_trip = true;
+            }
+        }
+    }
+
+    if !has_missing_trip {
+        return overrides;
+    }
+
+    let _flight = score_lock.map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let Some(active_sha) = scorer.bundle_sha256() else {
+        return overrides;
+    };
+    let mut still_needed_keys: Vec<(JourneyUidV2, u32)> = Vec::new();
+    let mut missing_by_trip: HashMap<u32, (usize, usize)> = HashMap::new();
+    {
+        let cache_guard =
+            cache.map(|c| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for (key, trip_idx, lo, hi) in needed_entries {
+            if let Some(hit) = cache_guard
+                .as_ref()
+                .and_then(|c| c.lookup(Some(active_sha.as_str()), cache_tt_epoch, &key))
+            {
+                overrides.insert(key, hit);
+                continue;
+            }
+            still_needed_keys.push(key);
+            if let Some(bounds) = missing_by_trip.get_mut(&trip_idx) {
+                bounds.0 = bounds.0.min(lo);
+                bounds.1 = bounds.1.max(hi);
+            } else if missing_by_trip.len() < MAX_FUTURE_SCORE_TRIPS_PER_REQ {
+                missing_by_trip.insert(trip_idx, (lo, hi));
             }
         }
     }
@@ -2162,7 +2359,7 @@ fn collect_future_forecast_overrides(
 
     match scorer.score_future_trips(tt, trip_juids, &targets, now) {
         Ok(Some((_meta, scored))) => {
-            for key in needed_keys {
+            for key in still_needed_keys {
                 if let Some(fc) = scored.get(&key) {
                     overrides.insert(key, fc.clone());
                 }
@@ -2171,7 +2368,7 @@ fn collect_future_forecast_overrides(
                 let mut guard = cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.insert_batch(Some(bundle_sha.as_str()), cache_tt_epoch, scored);
+                guard.insert_batch(Some(active_sha.as_str()), cache_tt_epoch, scored);
             }
         }
         Ok(None) => {}
@@ -6216,7 +6413,13 @@ async fn execute_route(
         !state.world.far_tier_ready()
     };
     let future_scorer = state.future_forecast_scorer();
-    let has_future_scorer = u8::from(future_scorer.is_some());
+    let future_bundle_tag = future_scorer
+        .as_deref()
+        .and_then(FutureForecastScorer::bundle_sha256)
+        .map_or_else(
+            || "none".to_string(),
+            |sha| sha.chars().take(12).collect::<String>(),
+        );
     let route_etag = if allow_etag && req.sim.is_empty() {
         let qh = route_query_hash(&req, &requested_hub_walks, &date);
         let etag = if let Some((ref h, _)) = horizon_candidate {
@@ -6226,14 +6429,14 @@ async fn execute_route(
                     == rtr_routing::ForecastAvailability::Available,
             );
             format!(
-                "W/\"{}-h{}-f{}-{fc_avail}-{has_future_scorer}-{qh}\"",
+                "W/\"{}-h{}-f{}-{fc_avail}-{future_bundle_tag}-{qh}\"",
                 state.world.boot_id(),
                 h.generation(),
                 snapshot.generations.forecast,
             )
         } else {
             format!(
-                "W/\"{}-{}-{}-{}-{}-{}-{has_future_scorer}-{qh}\"",
+                "W/\"{}-{}-{}-{}-{}-{}-{future_bundle_tag}-{qh}\"",
                 state.world.boot_id(),
                 snapshot.generations.timetable,
                 snapshot.generations.overlay,
@@ -6446,7 +6649,7 @@ async fn execute_route(
                 BoardingScoringContext::new(&view, pl, &noop_formation)
                     .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
             });
-            let (resp, boarding_by_itin, anchored, discover_ms, prune_ms, mc_ms, n_raw, n_pruned) =
+            let (cands, advices_per_cand, discover_ms, prune_ms, n_raw, n_pruned) =
                 job_state.pool.install(|| -> Result<_, ApiError> {
                     let t_disc = Instant::now();
                     let mut cands = discover_candidates_with_corridor(
@@ -6474,7 +6677,6 @@ async fn execute_route(
                     }
                     let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
                     let n_pruned = cands.len();
-                    let t_mc = Instant::now();
                     let advices_per_cand: Vec<Vec<LegBoardingAdvice>> = match boarding_ctx.as_ref()
                     {
                         Some(bctx) => cands
@@ -6489,89 +6691,93 @@ async fn execute_route(
                             .collect(),
                         None => Vec::new(),
                     };
-                    let precomputed_advices =
-                        (!advices_per_cand.is_empty()).then_some(advices_per_cand.as_slice());
-                    let future_cache_ref = match job_horizon_day.as_deref() {
-                        Some(day) => Some(&day.future_forecasts),
-                        None => Some(job_state.world.future_forecasts()),
-                    };
-                    let mut combined_overrides = collect_future_forecast_overrides(
-                        &job_snapshot.timetable,
-                        &job_snapshot.trip_juids,
-                        &cands,
-                        &*forecast,
-                        job_future_scorer.as_deref(),
-                        future_cache_ref,
-                        job_primary_epoch,
-                        is_horizon,
-                        !forecast_warming,
-                        now,
-                        job_state.config.forecast_horizon_sec,
-                    );
-                    let anchored = if !combined_overrides.is_empty() {
-                        let with_future =
-                            AnchoredForecastSource::from_overrides(&*forecast, combined_overrides);
-                        let live_ov = build_anchored_forecast(
-                            &job_snapshot.timetable,
-                            &job_overlay,
-                            &cands,
-                            &with_future,
-                        )
-                        .map(AnchoredForecastSource::into_overrides);
-                        combined_overrides = with_future.into_overrides();
-                        if let Some(ov) = live_ov {
-                            combined_overrides.extend(ov);
-                        }
-                        Some(AnchoredForecastSource::from_overrides(
-                            &*forecast,
-                            combined_overrides,
-                        ))
-                    } else {
-                        build_anchored_forecast(
-                            &job_snapshot.timetable,
-                            &job_overlay,
-                            &cands,
-                            &*forecast,
-                        )
-                    };
-                    let resp = match anchored {
-                        Some(ref a) => score_candidates_with_advices(
-                            cands,
-                            a,
-                            &job_req,
-                            now,
-                            &routing_cfg,
-                            boarding_ctx.as_ref(),
-                            precomputed_advices,
-                        ),
-                        None => score_candidates_with_advices(
-                            cands,
-                            &*forecast,
-                            &job_req,
-                            now,
-                            &routing_cfg,
-                            boarding_ctx.as_ref(),
-                            precomputed_advices,
-                        ),
-                    };
-                    let boarding_by_itin: HashMap<String, Vec<LegBoardingAdvice>> = resp
-                        .itineraries
-                        .iter()
-                        .zip(advices_per_cand)
-                        .map(|(it, adv)| (it.id.clone(), adv))
-                        .collect();
-                    let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
                     Ok((
-                        resp,
-                        boarding_by_itin,
-                        anchored,
+                        cands,
+                        advices_per_cand,
                         discover_ms,
                         prune_ms,
-                        mc_ms,
                         n_raw,
                         n_pruned,
                     ))
                 })?;
+            // Run on-demand future ML scoring outside `job_state.pool.install(...)` so
+            // blocking on `RtrmEngine`'s dedicated rayon pool never ties up a routing worker.
+            let t_mc = Instant::now();
+            let future_cache_ref = match job_horizon_day.as_deref() {
+                Some(day) => Some(&day.future_forecasts),
+                None => Some(job_state.world.future_forecasts()),
+            };
+            let future_lock_ref = match job_horizon_day.as_deref() {
+                Some(day) => Some(&day.future_score_lock),
+                None => Some(job_state.world.future_score_lock()),
+            };
+            let mut combined_overrides = collect_future_forecast_overrides(
+                &job_snapshot.timetable,
+                &job_snapshot.trip_juids,
+                &cands,
+                &*forecast,
+                job_future_scorer.as_deref(),
+                future_cache_ref,
+                future_lock_ref,
+                job_primary_epoch,
+                is_horizon,
+                !forecast_warming,
+                now,
+                job_state.config.forecast_horizon_sec,
+            );
+            let anchored = if !combined_overrides.is_empty() {
+                let with_future =
+                    AnchoredForecastSource::from_overrides(&*forecast, combined_overrides);
+                let live_ov = build_anchored_forecast(
+                    &job_snapshot.timetable,
+                    &job_overlay,
+                    &cands,
+                    &with_future,
+                )
+                .map(AnchoredForecastSource::into_overrides);
+                combined_overrides = with_future.into_overrides();
+                if let Some(ov) = live_ov {
+                    combined_overrides.extend(ov);
+                }
+                Some(AnchoredForecastSource::from_overrides(
+                    &*forecast,
+                    combined_overrides,
+                ))
+            } else {
+                build_anchored_forecast(&job_snapshot.timetable, &job_overlay, &cands, &*forecast)
+            };
+            let (resp, boarding_by_itin) = job_state.pool.install(|| {
+                let precomputed_advices =
+                    (!advices_per_cand.is_empty()).then_some(advices_per_cand.as_slice());
+                let resp = match anchored {
+                    Some(ref a) => score_candidates_with_advices(
+                        cands,
+                        a,
+                        &job_req,
+                        now,
+                        &routing_cfg,
+                        boarding_ctx.as_ref(),
+                        precomputed_advices,
+                    ),
+                    None => score_candidates_with_advices(
+                        cands,
+                        &*forecast,
+                        &job_req,
+                        now,
+                        &routing_cfg,
+                        boarding_ctx.as_ref(),
+                        precomputed_advices,
+                    ),
+                };
+                let boarding_by_itin: HashMap<String, Vec<LegBoardingAdvice>> = resp
+                    .itineraries
+                    .iter()
+                    .zip(advices_per_cand)
+                    .map(|(it, adv)| (it.id.clone(), adv))
+                    .collect();
+                (resp, boarding_by_itin)
+            });
+            let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
             // Run hub fallback sub-queries outside `job_state.pool.install(...)` so
             // `pool.map_parallel` never nests inside an active pool worker.
             let resp_keep_id = if job_req.include_alternatives {

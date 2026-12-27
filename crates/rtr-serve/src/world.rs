@@ -996,6 +996,7 @@ pub struct World {
     event_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     bottlenecks_cache: Mutex<BottlenecksMemoCache>,
     future_forecasts: Mutex<crate::forecast::FutureForecastCache>,
+    future_score_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for World {
@@ -1062,6 +1063,7 @@ impl World {
             event_hook: RwLock::new(None),
             bottlenecks_cache: Mutex::new(BottlenecksMemoCache::default()),
             future_forecasts: Mutex::new(crate::forecast::FutureForecastCache::default()),
+            future_score_lock: Mutex::new(()),
         }
     }
 
@@ -1072,6 +1074,10 @@ impl World {
 
     pub(crate) fn future_forecasts(&self) -> &Mutex<crate::forecast::FutureForecastCache> {
         &self.future_forecasts
+    }
+
+    pub(crate) fn future_score_lock(&self) -> &Mutex<()> {
+        &self.future_score_lock
     }
 
     pub fn health_rev(&self) -> u64 {
