@@ -908,6 +908,7 @@ class RtrAppController(
                         fromMin = minDepMin,
                     )
                     var didPaginate = false
+                    var didMerge = false
                     if (coverTarget != null) {
                         var page = 0
                         while (page < 12 && through < coverTarget && through < BerlinClock.SERVICE_DAY_END_MIN) {
@@ -923,7 +924,9 @@ class RtrAppController(
                             val more = apiClient.getRoute(moreParams)
                             if (mySeq != fetchSeq) return@launch
                             if (more !is ApiResult.Success || more.data.date != firstData.date) break
-                            itineraries = PlannerDomain.mergeItineraries(itineraries, more.data.itineraries).first
+                            val merged = PlannerDomain.mergeItineraries(itineraries, more.data.itineraries)
+                            if (merged.second > 0) didMerge = true
+                            itineraries = merged.first
                             through = PlannerDomain.pageCoveredThrough(
                                 data = more.data,
                                 rawCount = more.data.itineraries.size,
@@ -938,10 +941,15 @@ class RtrAppController(
                         val prevItins = _state.value.planner.routeData?.itineraries.orEmpty()
                         val cutoffMin = BerlinClock.berlinCurrentMin() - 30
                         val kept = prevItins.filter { !(isToday && it.depMin < cutoffMin) }
-                        itineraries = PlannerDomain.mergeItineraries(itineraries, kept).first
+                        val merged = PlannerDomain.mergeItineraries(itineraries, kept)
+                        if (merged.second > 0) didMerge = true
+                        itineraries = merged.first
                     }
 
-                    val finalData = firstData.copy(itineraries = itineraries)
+                    val finalData = firstData.copy(
+                        itineraries = itineraries,
+                        prunedBy = if (didMerge) null else firstData.prunedBy,
+                    )
                     if (firstRes.etag != null && simsOverride.isEmpty() && isSinglePage && !didPaginate) {
                         lastRouteEtag = etagKey to firstRes.etag!!
                     } else {
@@ -1010,7 +1018,7 @@ class RtrAppController(
 
         val allItins = PlannerDomain.deduplicateItineraries(routeData.itineraries)
         val poolNow = if (fastestOnly) {
-            PlannerDomain.pruneSlowerConnections(allItins, routeData.bestTradeoffId, routeData.deadlineMin).kept
+            PlannerDomain.resolvePruning(allItins, routeData).kept
         } else allItins
 
         val winMax = baseStart + baseSpan
@@ -1097,7 +1105,7 @@ class RtrAppController(
 
                 if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                 loadedThroughMin = through
-                val updatedRoute = routeData.copy(itineraries = currentList)
+                val updatedRoute = routeData.copy(itineraries = currentList, prunedBy = null)
                 _state.update {
                     it.copy(
                         planner = it.planner.copy(
@@ -1214,7 +1222,7 @@ class RtrAppController(
                 if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                 loadedMinDepMin = target
                 minDepOverride = target
-                val updated = routeData.copy(itineraries = currentList)
+                val updated = routeData.copy(itineraries = currentList, prunedBy = null)
                 _state.update {
                     it.copy(
                         planner = it.planner.copy(

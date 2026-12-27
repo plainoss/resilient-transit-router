@@ -18,6 +18,8 @@ import de.rtr.mobile.domain.LegInfo
 import de.rtr.mobile.domain.LiveOverlay
 import de.rtr.mobile.domain.McMetrics
 import de.rtr.mobile.domain.NearbyStationItem
+import de.rtr.mobile.domain.PlannerDomain
+import de.rtr.mobile.domain.PrunedByWitness
 import de.rtr.mobile.domain.ReadyzResponse
 import de.rtr.mobile.domain.RecoverySource
 import de.rtr.mobile.domain.ResilientItinerary
@@ -707,6 +709,156 @@ class RtrAppControllerTest {
             controllerGranted.stopTracking()
         } finally {
             scopeGranted.cancel()
+        }
+    }
+
+    @Test
+    fun loadLaterClearsStalePrunedBySoMergedPageItinerariesArePruned() = runBlocking {
+        val fs = FakeFileSystem()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val diag = RedactedDiagnosticLog()
+        val endpoint = MutableEndpointProvider(isDebug = true)
+        val today = BerlinClock.berlinTodayISO()
+
+        val page1Fast = ResilientItinerary(
+            id = "p1_fast",
+            depMin = 600,
+            scheduledArrMin = 700,
+            scheduledDurationMin = 100.0,
+            effectiveArrMin = 700.0,
+            effectiveDurationMin = 100.0,
+            transfers = 1,
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedArrMin = 702.0,
+                cvar90ArrMin = 710.0,
+                expectedDurationMin = 102.0,
+                probNoMissedTransfer = 0.92,
+            ),
+        )
+        val page1Slow = ResilientItinerary(
+            id = "p1_slow",
+            depMin = 600,
+            scheduledArrMin = 720,
+            scheduledDurationMin = 120.0,
+            effectiveArrMin = 720.0,
+            effectiveDurationMin = 120.0,
+            transfers = 2,
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedArrMin = 722.0,
+                cvar90ArrMin = 735.0,
+                expectedDurationMin = 122.0,
+                probNoMissedTransfer = 0.70,
+            ),
+        )
+        val page2Fast = ResilientItinerary(
+            id = "p2_fast",
+            depMin = 827,
+            scheduledArrMin = 976,
+            scheduledDurationMin = 149.0,
+            effectiveArrMin = 976.0,
+            effectiveDurationMin = 149.0,
+            transfers = 2,
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedArrMin = 983.0,
+                cvar90ArrMin = 1008.0,
+                expectedDurationMin = 156.0,
+                probNoMissedTransfer = 0.88,
+            ),
+        )
+        val page2Overtaken = ResilientItinerary(
+            id = "p2_overtaken",
+            depMin = 827,
+            scheduledArrMin = 1004,
+            scheduledDurationMin = 177.0,
+            effectiveArrMin = 1004.0,
+            effectiveDurationMin = 177.0,
+            transfers = 3,
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedArrMin = 1005.0,
+                cvar90ArrMin = 1025.0,
+                expectedDurationMin = 178.0,
+                probNoMissedTransfer = 0.73,
+            ),
+        )
+
+        val page1Resp = RouteApiResponse(
+            originName = "Bondorf (b Herrenberg)",
+            destName = "Schifferstadt",
+            date = today,
+            itineraries = listOf(page1Fast, page1Slow),
+            bestTradeoffId = "p1_fast",
+            prunedBy = mapOf("p1_slow" to PrunedByWitness(witnessId = "p1_fast", reason = "overtaken")),
+            truncated = false,
+            generations = Generations(1, 1, 1),
+        )
+        val page2Resp = RouteApiResponse(
+            originName = "Bondorf (b Herrenberg)",
+            destName = "Schifferstadt",
+            date = today,
+            itineraries = listOf(page2Fast, page2Overtaken),
+            bestTradeoffId = "p2_fast",
+            prunedBy = mapOf("p2_overtaken" to PrunedByWitness(witnessId = "p2_fast", reason = "overtaken")),
+            truncated = false,
+            generations = Generations(1, 1, 1),
+        )
+
+        val engine = MockEngine { request ->
+            val path = request.url.encodedPath
+            val jsonHeaders = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            when (path) {
+                "/api/route" -> {
+                    val minDep = request.url.parameters["min_dep"]
+                    val body = if (minDep == "10:00") RtrJson.encodeToString(page1Resp) else RtrJson.encodeToString(page2Resp)
+                    respond(body, HttpStatusCode.OK, jsonHeaders)
+                }
+                else -> respond("{}", HttpStatusCode.OK, jsonHeaders)
+            }
+        }
+        val apiClient = RtrApiClient(endpoint, createRtrHttpClient(engine), diag)
+        val liveSync = LiveSyncEngine(apiClient, endpoint, scope, diagnosticLog = diag)
+        val id = ++dsCounter
+        val ds = UserPreferencesRepository.createDataStore(
+            fileSystem = fs,
+            scope = scope,
+            producePath = { "/test_prefs_$id.preferences_pb".toPath() },
+        )
+        val prefsRepo = UserPreferencesRepository(ds, isDebug = true)
+        val cache = OfflineSnapshotCache(baseDir = "/test_cache_$id".toPath(), fileSystem = fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = apiClient,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefsRepo,
+            offlineCache = cache,
+            locationProvider = FakeLocationProvider(),
+            diagnosticLog = diag,
+            platformServices = TestPlatformServices(true),
+        )
+        try {
+            controller.start()
+            controller.updateSearch {
+                it.copy(from = "Bondorf (b Herrenberg)", to = "Schifferstadt", time = "10:00", winStart = 600, winSpan = 180)
+            }
+            awaitCondition { controller.state.value.planner.routeData?.itineraries?.map { it.id } == listOf("p1_fast", "p1_slow") }
+            // Page 1 keeps server prunedBy
+            assertEquals(setOf("p1_slow"), controller.state.value.planner.routeData?.prunedBy?.keys)
+
+            // Tapping loadLater merges Page 2 and MUST clear stale Page-1 prunedBy so Page 2 rows are pruned locally!
+            controller.loadLater()
+            awaitCondition { (controller.state.value.planner.routeData?.itineraries?.size ?: 0) >= 4 }
+            val merged = controller.state.value.planner.routeData!!
+            assertNull(merged.prunedBy, "merged multi-page routeData must clear stale Page-1 prunedBy")
+
+            val resolved = PlannerDomain.resolvePruning(merged.itineraries, merged)
+            assertEquals(listOf("p1_fast", "p2_fast"), resolved.kept.map { it.id })
+            assertTrue("p2_overtaken" in resolved.hiddenBy)
+        } finally {
+            scope.cancel()
         }
     }
 }

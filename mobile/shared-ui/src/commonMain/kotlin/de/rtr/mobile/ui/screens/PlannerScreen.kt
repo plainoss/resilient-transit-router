@@ -68,6 +68,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,8 +93,6 @@ import de.rtr.mobile.domain.POPULAR_ROUTES
 import de.rtr.mobile.domain.PlannerDomain
 import de.rtr.mobile.domain.PlannerDomain.DEFAULT_WIN_SPAN
 import de.rtr.mobile.domain.PlannerSearch
-import de.rtr.mobile.domain.PruneReason
-import de.rtr.mobile.domain.PruneWitness
 import de.rtr.mobile.domain.ResilientItinerary
 import de.rtr.mobile.domain.SavedCorridor
 import de.rtr.mobile.domain.SortMode
@@ -169,31 +168,10 @@ fun PlannerScreen(
     val sortMode = search.sort ?: SortMode.TIME
 
     val pruneResult = remember(allItins, routeData) {
-        val srvPruned = routeData?.prunedBy
-        if (srvPruned != null && allItins.size == routeData.itineraries.size) {
-            val byId = allItins.associateBy { it.id }
-            val hMap = LinkedHashMap<String, PruneWitness>()
-            for ((id, entry) in srvPruned) {
-                val w = byId[entry.witnessId]
-                if (w != null) {
-                    val reason = if (entry.reason == "slower") PruneReason.SLOWER else PruneReason.OVERTAKEN
-                    hMap[id] = PruneWitness(w, reason)
-                }
-            }
-            if (hMap.size == srvPruned.size) {
-                PlannerDomain.pruneSlowerConnections(emptyList()) // just fallback if mismatch
-                Pair(allItins.filter { it.id !in hMap }, hMap)
-            } else {
-                val res = PlannerDomain.pruneSlowerConnections(allItins, routeData.bestTradeoffId, routeData.deadlineMin)
-                res.kept to res.hiddenBy
-            }
-        } else {
-            val res = PlannerDomain.pruneSlowerConnections(allItins, routeData?.bestTradeoffId, routeData?.deadlineMin)
-            res.kept to res.hiddenBy
-        }
+        PlannerDomain.resolvePruning(allItins, routeData)
     }
-    val fastestPool = pruneResult.first
-    val hiddenBy = pruneResult.second
+    val fastestPool = pruneResult.kept
+    val hiddenBy = pruneResult.hiddenBy
 
     val todayISO = planner.berlinDate
     val isToday = (search.date ?: todayISO) == todayISO
@@ -218,10 +196,9 @@ fun PlannerScreen(
     }
     val afterFastStart = fastestPool.filter { it.depMin >= baseStart }
     if (search.timeMode != TimeMode.ARR && fastestInWin.size < min(6, afterFastStart.size)) {
-        fastestInWin = afterFastStart.take(min(6, afterFastStart.size))
-        if (fastestInWin.isNotEmpty()) {
-            winMax = max(winMax, fastestInWin.last().depMin)
-        }
+        val expandedEnd = afterFastStart[min(6, afterFastStart.size) - 1].depMin
+        winMax = max(winMax, expandedEnd)
+        fastestInWin = afterFastStart.filter { it.depMin <= winMax }
     }
 
     val allInWin = if (search.timeMode == TimeMode.ARR) {
@@ -289,6 +266,20 @@ fun PlannerScreen(
         lastFreezeKey = freezeKey
         frozenOrderIds = freshIds
         freshOrdered to false
+    }
+
+    val condensedGroups = remember(ordered, fastestOnly, activeDataDate, todayISO, nowMin, dlCutoffMin) {
+        PlannerDomain.condenseSameDepartureRows(
+            ordered = ordered,
+            enabled = fastestOnly,
+            isPast = isPastRow,
+            isInProgress = isInProgressRow,
+            isAfterDeadline = isPastDeadline,
+        )
+    }
+    val condensedAltCount = ordered.size - condensedGroups.size
+    var expandedAltIds by rememberSaveable(planner.dataKey, fastestOnly) {
+        mutableStateOf(emptyList<String>())
     }
 
     val hasResults = routeData != null && allItins.isNotEmpty()
@@ -574,8 +565,16 @@ fun PlannerScreen(
                     val countLabel = when {
                         planner.loading && ordered.isEmpty() -> "Searching…"
                         planner.loading -> "Searching… · $rangeLabel"
-                        fastestOnly && hiddenInWin > 0 -> "${ordered.size} fastest ($hiddenInWin slower hidden) · $rangeLabel"
-                        else -> "${ordered.size} ${if (ordered.size == 1) "connection" else "connections"} · $rangeLabel"
+                        fastestOnly && (hiddenInWin > 0 || condensedAltCount > 0) -> {
+                            val detail = if (condensedAltCount > 0) {
+                                val altTxt = "+$condensedAltCount ${if (condensedAltCount == 1) "alt" else "alts"}"
+                                if (hiddenInWin > 0) "$altTxt, $hiddenInWin slower hidden" else altTxt
+                            } else {
+                                "$hiddenInWin slower hidden"
+                            }
+                            "${condensedGroups.size} fastest ($detail) · $rangeLabel"
+                        }
+                        else -> "${condensedGroups.size} ${if (condensedGroups.size == 1) "connection" else "connections"} · $rangeLabel"
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -786,18 +785,30 @@ fun PlannerScreen(
             }
 
             // Itinerary cards
-            itemsIndexed(ordered, key = { _, it -> it.id }) { rowIdx, item ->
+            itemsIndexed(condensedGroups, key = { _, grp -> grp.primary.id }) { rowIdx, group ->
+                val item = group.primary
                 val isCanceled = PlannerDomain.isItineraryCanceled(item)
                 val isPast = isPastRow(item)
                 val isInProgress = isInProgressRow(item)
                 val afterDeadline = isPastDeadline(item)
-                val showDeadlineDivider = dlCutoffMin != null && afterDeadline && (rowIdx == 0 || !isPastDeadline(ordered[rowIdx - 1]))
+                val showDeadlineDivider = dlCutoffMin != null && afterDeadline && (rowIdx == 0 || !isPastDeadline(condensedGroups[rowIdx - 1].primary))
                 val isGlobalBest = !isCanceled && !isPast && !isInProgress && !afterDeadline && item.id == routeData?.bestTradeoffId
                 val isWinBest = !isCanceled && !isPast && !isInProgress && !afterDeadline && !isGlobalBest && item.id == winRank?.bestInWinId
                 val prunedInfo = hiddenBy[item.id]
 
                 ItineraryRowCard(
                     itinerary = item,
+                    alternatives = group.alternatives,
+                    altsExpanded = item.id in expandedAltIds,
+                    onToggleAlts = {
+                        expandedAltIds = if (item.id in expandedAltIds) {
+                            expandedAltIds - item.id
+                        } else {
+                            expandedAltIds + item.id
+                        }
+                    },
+                    bestTradeoffId = routeData?.bestTradeoffId,
+                    bestInWinId = winRank?.bestInWinId,
                     loading = planner.loading,
                     isPast = isPast,
                     isInProgress = isInProgress,

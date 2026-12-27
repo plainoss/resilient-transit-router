@@ -405,7 +405,8 @@ class RtrComposeUiTest {
             composeRule.onAllNodesWithText(windowLabel).fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText(windowLabel).assertIsDisplayed()
-        composeRule.onNodeWithText("Gl. 4 ⇄").assertIsDisplayed()
+        // Rule: ZERO `Gl.` platform pills in Planner list view
+        composeRule.onAllNodesWithText("Gl.", substring = true).assertCountEquals(0)
         composeRule.onNodeWithText("24h chart").performClick()
         composeRule.onNodeWithText("24h reliability profile").assertIsDisplayed()
 
@@ -419,6 +420,12 @@ class RtrComposeUiTest {
             composeRule.onAllNodesWithText("Track this trip").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Track this trip").assertIsDisplayed()
+        // Detail View keeps BOTH dep and arr `Gl.` platform pills
+        scrollLazyToText("Gl. 4 ⇄")
+        composeRule.onNodeWithText("Gl. 4 ⇄").assertIsDisplayed()
+        scrollLazyToText("Gl. 2")
+        composeRule.onNodeWithText("Gl. 2").assertIsDisplayed()
+        scrollLazyToText("Zugbindung lifted", substring = true)
         composeRule.onNodeWithText("Zugbindung lifted (≥20m): 12%").assertIsDisplayed()
         scrollLazyToText("Systemanschluss")
         composeRule.onNodeWithText("Systemanschluss").assertIsDisplayed()
@@ -590,5 +597,255 @@ class RtrComposeUiTest {
             "Normal walk pace chip must not wrap vertically (got ${normalBounds.width}x${normalBounds.height})",
             normalBounds.width > normalBounds.height
         )
+    }
+
+    @Test
+    fun condensedSameDepartureAlternativesExpandTapAndNoClippingAt145xFontScale() {
+        val fs = FakeFileSystem()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val diag = RedactedDiagnosticLog()
+        val endpoint = MutableEndpointProvider(isDebug = true)
+        val loc = UiTestLocationProvider()
+        val platform = UiTestPlatformServices(isDebug = true)
+        val baseDepMin = BerlinClock.berlinCurrentMin(BerlinClock.nowMs()) + 15
+        val fastArrMin = baseDepMin + 90
+        val safeArrMin = baseDepMin + 115
+        val overtakenArrMin = baseDepMin + 125
+
+        val fastItin = ResilientItinerary(
+            id = "dep-fast",
+            depMin = baseDepMin,
+            scheduledArrMin = fastArrMin,
+            scheduledDurationMin = 90.0,
+            effectiveArrMin = fastArrMin.toDouble(),
+            effectiveDurationMin = 90.0,
+            transfers = 2,
+            legs = listOf(
+                LegInfo(
+                    tripId = "t_mex",
+                    routeShort = "MEX 14",
+                    trainCat = "MEX",
+                    fromId = "s_bon",
+                    fromName = "Bondorf",
+                    toId = "s_st",
+                    toName = "Stuttgart Hbf",
+                    depMin = baseDepMin,
+                    arrMin = baseDepMin + 35,
+                    depTrack = "1",
+                    arrTrack = "9",
+                ),
+                LegInfo(
+                    tripId = "t_ice596",
+                    routeShort = "ICE 596",
+                    trainCat = "ICE",
+                    fromId = "s_st",
+                    fromName = "Stuttgart Hbf",
+                    toId = "s_ma",
+                    toName = "Mannheim Hbf",
+                    depMin = baseDepMin + 42,
+                    arrMin = baseDepMin + 75,
+                    depTrack = "5",
+                    arrTrack = "3",
+                ),
+                LegInfo(
+                    tripId = "t_s3",
+                    routeShort = "S3",
+                    trainCat = "S",
+                    fromId = "s_ma",
+                    fromName = "Mannheim Hbf",
+                    toId = "s_sch",
+                    toName = "Schifferstadt",
+                    depMin = baseDepMin + 80,
+                    arrMin = fastArrMin,
+                    depTrack = "4",
+                    arrTrack = "2",
+                ),
+            ),
+            transferNodes = listOf(
+                TransferNode(
+                    stationId = "s_st",
+                    stationName = "Stuttgart Hbf",
+                    scheduledBufferMin = 7,
+                    effectiveBufferMin = 7,
+                    minTransferMin = 5,
+                    catchProb = 0.72,
+                ),
+                TransferNode(
+                    stationId = "s_ma",
+                    stationName = "Mannheim Hbf",
+                    scheduledBufferMin = 5,
+                    effectiveBufferMin = 5,
+                    minTransferMin = 4,
+                    catchProb = 0.86,
+                ),
+            ),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 99.0,
+                expectedArrMin = (baseDepMin + 99).toDouble(),
+                cvar90DurationMin = 126.0,
+                cvar90ArrMin = (baseDepMin + 126).toDouble(),
+                probNoMissedTransfer = 0.62,
+                isParetoOptimal = true,
+            ),
+            forecastStatus = ForecastStatus.FULL,
+        )
+        val safeItin = fastItin.copy(
+            id = "dep-safe",
+            scheduledArrMin = safeArrMin,
+            scheduledDurationMin = 115.0,
+            effectiveArrMin = safeArrMin.toDouble(),
+            effectiveDurationMin = 115.0,
+            legs = listOf(
+                fastItin.legs[0],
+                fastItin.legs[1].copy(
+                    tripId = "t_ice218",
+                    routeShort = "ICE 218",
+                    depMin = baseDepMin + 60,
+                    arrMin = baseDepMin + 95,
+                    depTrack = "7",
+                    arrTrack = "4",
+                ),
+                fastItin.legs[2].copy(
+                    tripId = "t_s1",
+                    routeShort = "S1",
+                    depMin = baseDepMin + 102,
+                    arrMin = safeArrMin,
+                ),
+            ),
+            transferNodes = listOf(
+                TransferNode(
+                    stationId = "s_st",
+                    stationName = "Stuttgart Hbf",
+                    scheduledBufferMin = 25,
+                    effectiveBufferMin = 25,
+                    minTransferMin = 5,
+                    catchProb = 0.99,
+                ),
+                TransferNode(
+                    stationId = "s_ma",
+                    stationName = "Mannheim Hbf",
+                    scheduledBufferMin = 7,
+                    effectiveBufferMin = 7,
+                    minTransferMin = 4,
+                    catchProb = 0.99,
+                ),
+            ),
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 118.0,
+                expectedArrMin = (baseDepMin + 118).toDouble(),
+                cvar90DurationMin = 130.0,
+                cvar90ArrMin = (baseDepMin + 130).toDouble(),
+                probNoMissedTransfer = 0.98,
+                isParetoOptimal = true,
+            ),
+        )
+        val overtakenItin = fastItin.copy(
+            id = "dep-overtaken",
+            scheduledArrMin = overtakenArrMin,
+            scheduledDurationMin = 125.0,
+            effectiveArrMin = overtakenArrMin.toDouble(),
+            effectiveDurationMin = 125.0,
+            transfers = 3,
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedDurationMin = 126.0,
+                expectedArrMin = (baseDepMin + 126).toDouble(),
+                cvar90DurationMin = 148.0,
+                cvar90ArrMin = (baseDepMin + 148).toDouble(),
+                probNoMissedTransfer = 0.70,
+                isParetoOptimal = false,
+            ),
+        )
+        val routeJson = RtrJson.encodeToString(
+            RouteApiResponse(
+                originName = "Bondorf",
+                destName = "Schifferstadt",
+                date = BerlinClock.berlinTodayISO(),
+                itineraries = listOf(fastItin, safeItin, overtakenItin),
+                bestTradeoffId = "dep-safe",
+                prunedBy = null,
+                fastestExpectedDurationMin = 99.0,
+                generations = Generations(1, 1, 1),
+            )
+        )
+        val engine = MockEngine { req ->
+            val hdr = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            when (req.url.encodedPath) {
+                "/api/route" -> respond(routeJson, HttpStatusCode.OK, hdr)
+                else -> respond("{}", HttpStatusCode.OK, hdr)
+            }
+        }
+        val apiClient = RtrApiClient(endpoint, createRtrHttpClient(engine), diag)
+        val liveSync = LiveSyncEngine(apiClient, endpoint, scope, diagnosticLog = diag)
+        val dsId = dsCounter.incrementAndGet()
+        val ds = UserPreferencesRepository.createDataStore(fs, scope) { "/ui_cond_$dsId.preferences_pb".toPath() }
+        val prefsRepo = UserPreferencesRepository(ds, isDebug = true)
+        val cache = OfflineSnapshotCache("/ui_cond_cache_$dsId".toPath(), fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = apiClient,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefsRepo,
+            offlineCache = cache,
+            locationProvider = loc,
+            diagnosticLog = diag,
+            platformServices = platform,
+        )
+        controller.start()
+
+        val primaryWindow = "${BerlinClock.fmtTime(baseDepMin)} – ${BerlinClock.fmtTime(fastArrMin)}"
+        val safeWindow = "${BerlinClock.fmtTime(baseDepMin)} – ${BerlinClock.fmtTime(safeArrMin)}"
+        val expectedSummary = "1 slower alternative · ${BerlinClock.fmtTime(safeArrMin)} (98% · Best)"
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.45f)
+            ) {
+                RtrRootApp(controller = controller, reducedMotion = true)
+            }
+        }
+
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText(primaryWindow).fetchSemanticsNodes().isNotEmpty()
+        }
+        // Only the primary card renders initially; slower safe alternative is condensed, overtaken is hidden.
+        composeRule.onNodeWithText(primaryWindow).assertIsDisplayed()
+        composeRule.onAllNodesWithText(safeWindow).assertCountEquals(0)
+        composeRule.onAllNodesWithText("Gl.", substring = true).assertCountEquals(0)
+        composeRule.onNodeWithText(expectedSummary).assertIsDisplayed()
+
+        // Expand condensed alternatives inside the card and assert non-clipped layout at 1.45x font scale.
+        composeRule.onNodeWithText(expectedSummary).performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText(safeWindow).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText(safeWindow).assertIsDisplayed()
+        composeRule.onNodeWithText("(+25m)").assertIsDisplayed()
+        composeRule.onNodeWithText("98%").assertIsDisplayed()
+        composeRule.onNodeWithText("Best").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Gl.", substring = true).assertCountEquals(0)
+
+        val deltaBounds = composeRule.onNodeWithText("(+25m)").fetchSemanticsNode().boundsInRoot
+        val bestBounds = composeRule.onNodeWithText("Best").fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "Delta label (+25m) must not clip vertically (got ${deltaBounds.width}x${deltaBounds.height})",
+            deltaBounds.width > deltaBounds.height
+        )
+        assertTrue(
+            "Best badge inside condensed alternative must not collapse vertically (got ${bestBounds.width}x${bestBounds.height})",
+            bestBounds.width > bestBounds.height
+        )
+
+        // Tapping the expanded alternative opens its Connection Detail screen (with Gl. pills kept in Detail).
+        composeRule.onNodeWithText(safeWindow).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("Track this trip").fetchSemanticsNodes().isNotEmpty()
+        }
+        scrollLazyToText("Gl. 7")
+        composeRule.onNodeWithText("Gl. 7").assertIsDisplayed()
     }
 }

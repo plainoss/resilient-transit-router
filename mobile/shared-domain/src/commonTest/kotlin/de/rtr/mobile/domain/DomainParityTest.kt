@@ -360,13 +360,18 @@ class DomainParityTest {
             hasDelayedEarlierCatch = false,
             metrics = makeMetrics(expectedArrMin = 580.0, expectedDurationMin = 80.0, cvar90ArrMin = 590.0, cvar90DurationMin = 90.0, probNoMissedTransfer = 0.9),
         )
+        // Mirrors web utils.test.mjs: a higher-prob delayed earlier catch (0.92) must NOT prune
+        // the normal same-minute sibling (0.90), while a lower-prob late catch (0.85) IS pruned behind normal.
         val lateCatch = normal.copy(
             id = "it_late_catch",
             hasDelayedEarlierCatch = true,
-            metrics = normal.metrics.copy(probNoMissedTransfer = 0.85),
+            metrics = normal.metrics.copy(probNoMissedTransfer = 0.92),
         )
         val prunedRes = PlannerDomain.pruneSlowerConnections(listOf(normal, lateCatch))
         assertEquals(listOf("it_late_catch", "it_normal"), prunedRes.kept.map { it.id }.sorted())
+        val weakerLateCatch = lateCatch.copy(metrics = normal.metrics.copy(probNoMissedTransfer = 0.85))
+        val weakerRes = PlannerDomain.pruneSlowerConnections(listOf(normal, weakerLateCatch))
+        assertEquals(listOf("it_normal"), weakerRes.kept.map { it.id })
     }
 
     @Test
@@ -498,5 +503,245 @@ class DomainParityTest {
         assertEquals("hh=12,ma=9", query.hubWalks)
         assertEquals("t1:cancel,t2:15", query.sim)
         assertNull(PlannerDomain.resetSearchToNow(PlannerSearch(from = "A", to = "B", date = "2026-12-26", winStart = 300)).date)
+    }
+
+    @Test
+    fun pruneSlowerConnectionsParityBackPruneAndResolvePruning() {
+        // Bondorf -> Schifferstadt 13:47 reliability inversion + witness redirection
+        val noisy = makeItinerary(
+            id = "it_a2eecf978efe",
+            depMin = 827,
+            scheduledArrMin = 976,
+            scheduledDurationMin = 149.0,
+            effectiveArrMin = 976.0,
+            effectiveDurationMin = 149.0,
+            transfers = 2,
+            metrics = makeMetrics(
+                expectedArrMin = 982.4,
+                cvar90ArrMin = 1009.7,
+                expectedDurationMin = 155.4,
+                probNoMissedTransfer = 0.112,
+            ),
+        )
+        val slower = makeItinerary(
+            id = "it_9e2104de73e2",
+            depMin = 827,
+            scheduledArrMin = 983,
+            scheduledDurationMin = 156.0,
+            effectiveArrMin = 983.0,
+            effectiveDurationMin = 156.0,
+            transfers = 2,
+            metrics = makeMetrics(
+                expectedArrMin = 983.2,
+                cvar90ArrMin = 1010.8,
+                expectedDurationMin = 156.2,
+                probNoMissedTransfer = 0.128,
+            ),
+        )
+        val reliable = makeItinerary(
+            id = "it_c1ebb711f91c",
+            depMin = 827,
+            scheduledArrMin = 976,
+            scheduledDurationMin = 149.0,
+            effectiveArrMin = 976.0,
+            effectiveDurationMin = 149.0,
+            transfers = 2,
+            metrics = makeMetrics(
+                expectedArrMin = 983.3,
+                cvar90ArrMin = 1008.4,
+                expectedDurationMin = 156.3,
+                probNoMissedTransfer = 0.865,
+            ),
+        )
+        for (order in listOf(listOf(noisy, slower, reliable), listOf(reliable, slower, noisy))) {
+            val res = PlannerDomain.pruneSlowerConnections(order)
+            assertEquals(listOf("it_c1ebb711f91c"), res.kept.map { it.id })
+            assertEquals("it_c1ebb711f91c", res.hiddenBy["it_a2eecf978efe"]?.witness?.id)
+            assertEquals("it_c1ebb711f91c", res.hiddenBy["it_9e2104de73e2"]?.witness?.id)
+        }
+
+        // Symmetric late-catch guard: reliable normal back-prunes noisy late-catch,
+        // while strong late-catch never back-prunes noisy normal.
+        val noisyLate = noisy.copy(id = "it_late_noisy", hasDelayedEarlierCatch = true)
+        val normOverLc = PlannerDomain.pruneSlowerConnections(listOf(noisyLate, reliable))
+        assertEquals(listOf("it_c1ebb711f91c"), normOverLc.kept.map { it.id })
+        assertEquals("it_c1ebb711f91c", normOverLc.hiddenBy["it_late_noisy"]?.witness?.id)
+
+        val strongLate = reliable.copy(id = "it_late_strong", hasDelayedEarlierCatch = true)
+        val lcOverNorm = PlannerDomain.pruneSlowerConnections(listOf(noisy, strongLate))
+        assertEquals(2, lcOverNorm.kept.size)
+
+        // Guard: higher-transfer sibling must NEVER back-prune a viable fewer-transfer sibling.
+        val fast1tr = makeItinerary(
+            id = "it_1tr_fast",
+            depMin = 827,
+            scheduledArrMin = 976,
+            scheduledDurationMin = 149.0,
+            effectiveArrMin = 976.0,
+            effectiveDurationMin = 149.0,
+            transfers = 1,
+            metrics = makeMetrics(
+                expectedArrMin = 980.0,
+                cvar90ArrMin = 1005.0,
+                expectedDurationMin = 153.0,
+                probNoMissedTransfer = 0.80,
+            ),
+        )
+        val slower3tr = makeItinerary(
+            id = "it_3tr_slower",
+            depMin = 827,
+            scheduledArrMin = 978,
+            scheduledDurationMin = 151.0,
+            effectiveArrMin = 978.0,
+            effectiveDurationMin = 151.0,
+            transfers = 3,
+            metrics = makeMetrics(
+                expectedArrMin = 982.0,
+                cvar90ArrMin = 1010.0,
+                expectedDurationMin = 155.0,
+                probNoMissedTransfer = 0.91,
+            ),
+        )
+        for (pair in listOf(listOf(fast1tr, slower3tr), listOf(slower3tr, fast1tr))) {
+            val res = PlannerDomain.pruneSlowerConnections(pair)
+            assertTrue(res.hiddenBy.isEmpty())
+            assertEquals(2, res.kept.size)
+            val resBest = PlannerDomain.pruneSlowerConnections(pair, bestTradeoffId = "it_3tr_slower")
+            assertTrue(resBest.hiddenBy.isEmpty())
+        }
+
+        // Unviable (<5%) fewer-transfer sibling IS still pruned by a viable higher-transfer sibling.
+        val unviable1tr = fast1tr.copy(
+            id = "it_1tr_unviable",
+            metrics = fast1tr.metrics.copy(probNoMissedTransfer = 0.02),
+        )
+        val resUnviable = PlannerDomain.pruneSlowerConnections(listOf(unviable1tr, slower3tr))
+        assertEquals(listOf("it_3tr_slower"), resUnviable.kept.map { it.id })
+        assertEquals("it_3tr_slower", resUnviable.hiddenBy["it_1tr_unviable"]?.witness?.id)
+
+        // sameMinStochDom parity (later scheduled safe 2-tx dominates earlier fragile 3-tx & 0% ghost)
+        val s2Safe = makeItinerary(
+            id = "it_s2_safe",
+            depMin = 887,
+            scheduledArrMin = 1035,
+            effectiveArrMin = 1035.0,
+            transfers = 2,
+            metrics = makeMetrics(expectedArrMin = 1035.6, cvar90ArrMin = 1039.1, expectedDurationMin = 148.6, probNoMissedTransfer = 0.993),
+        )
+        val s6Tx3 = makeItinerary(
+            id = "it_s6_re4_tx3",
+            depMin = 887,
+            scheduledArrMin = 1024,
+            effectiveArrMin = 1024.0,
+            transfers = 3,
+            metrics = makeMetrics(expectedArrMin = 1037.0, cvar90ArrMin = 1055.9, expectedDurationMin = 150.0, probNoMissedTransfer = 0.421),
+        )
+        val stochRes = PlannerDomain.pruneSlowerConnections(listOf(s6Tx3, s2Safe), bestTradeoffId = "it_s2_safe")
+        assertEquals(listOf("it_s2_safe"), stochRes.kept.map { it.id })
+        assertEquals("it_s2_safe", stochRes.hiddenBy["it_s6_re4_tx3"]?.witness?.id)
+
+        // resolvePruning falls back to local pruning when prunedBy is null (e.g. after pagination merge)
+        val mergedRoute = RouteApiResponse(
+            originName = "Bondorf (b Herrenberg)",
+            destName = "Schifferstadt",
+            date = "2026-12-27",
+            itineraries = listOf(noisy, slower, reliable),
+            prunedBy = null,
+        )
+        val resolved = PlannerDomain.resolvePruning(mergedRoute.itineraries, mergedRoute)
+        assertEquals(listOf("it_c1ebb711f91c"), resolved.kept.map { it.id })
+    }
+
+    @Test
+    fun condenseSameDepartureRowsAndSummary() {
+        val fast1347 = makeItinerary(
+            id = "it_fast",
+            depMin = 827,
+            scheduledArrMin = 976,
+            transfers = 2,
+            metrics = makeMetrics(probNoMissedTransfer = 0.865),
+        )
+        val safe1347 = makeItinerary(
+            id = "it_safe",
+            depMin = 827,
+            scheduledArrMin = 1001,
+            transfers = 2,
+            metrics = makeMetrics(probNoMissedTransfer = 0.976),
+        )
+        val afterDl1347 = makeItinerary(
+            id = "it_after_dl",
+            depMin = 827,
+            scheduledArrMin = 1020,
+            transfers = 2,
+            metrics = makeMetrics(probNoMissedTransfer = 0.99),
+        )
+        val canc1347 = makeItinerary(
+            id = "it_canc",
+            depMin = 827,
+            scheduledArrMin = 970,
+            transfers = 1,
+            isCanceled = true,
+        )
+        val next1447 = makeItinerary(
+            id = "it_next",
+            depMin = 887,
+            scheduledArrMin = 1036,
+            transfers = 2,
+            metrics = makeMetrics(probNoMissedTransfer = 0.92),
+        )
+
+        val ordered = listOf(fast1347, safe1347, canc1347, next1447, afterDl1347)
+        val flat = PlannerDomain.condenseSameDepartureRows(
+            ordered = ordered,
+            enabled = false,
+            isPast = { false },
+            isAfterDeadline = { it.id == "it_after_dl" },
+        )
+        assertEquals(5, flat.size)
+        assertTrue(flat.all { it.alternatives.isEmpty() })
+
+        val grouped = PlannerDomain.condenseSameDepartureRows(
+            ordered = ordered,
+            enabled = true,
+            isPast = { false },
+            isAfterDeadline = { it.id == "it_after_dl" },
+        )
+        assertEquals(
+            listOf(
+                "it_fast" to listOf("it_safe"),
+                "it_canc" to emptyList(),
+                "it_next" to emptyList(),
+                "it_after_dl" to emptyList(),
+            ),
+            grouped.map { it.primary.id to it.alternatives.map { a -> a.id } },
+        )
+
+        assertEquals(
+            "1 slower alternative · 16:41 (98%)",
+            PlannerDomain.formatCondensedAlternativesSummary(fast1347, listOf(safe1347)),
+        )
+        assertEquals(
+            "1 slower alternative · 16:41 (98% · Best)",
+            PlannerDomain.formatCondensedAlternativesSummary(fast1347, listOf(safe1347), bestTradeoffId = "it_safe"),
+        )
+        assertEquals(
+            "1 faster alternative · 16:16 (87%)",
+            PlannerDomain.formatCondensedAlternativesSummary(safe1347, listOf(fast1347)),
+        )
+
+        // Live arrival delay honesty: delayed primary (sched 16:16, eff 16:36) with on-time 16:25 alt
+        val delayedPrimary = fast1347.copy(effectiveArrMin = 996.0)
+        val onTime1625 = makeItinerary(
+            id = "it_1625",
+            depMin = 827,
+            scheduledArrMin = 985,
+            effectiveArrMin = 985.0,
+            transfers = 1,
+            metrics = makeMetrics(probNoMissedTransfer = 0.94),
+        )
+        assertEquals(
+            "1 faster alternative · 16:25 (94%)",
+            PlannerDomain.formatCondensedAlternativesSummary(delayedPrimary, listOf(onTime1625)),
+        )
     }
 }

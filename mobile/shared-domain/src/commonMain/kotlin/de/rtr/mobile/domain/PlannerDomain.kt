@@ -117,6 +117,11 @@ data class PruneResult(
     val hiddenBy: Map<String, PruneWitness>,
 )
 
+data class CondensedRowGroup(
+    val primary: ResilientItinerary,
+    val alternatives: List<ResilientItinerary>,
+)
+
 data class CascadeSeg(
     val a: Double,
     val b: Double,
@@ -1328,6 +1333,29 @@ object PlannerDomain {
         return out
     }
 
+    fun resolvePruning(
+        allItins: List<ResilientItinerary>,
+        routeData: RouteApiResponse?,
+    ): PruneResult {
+        val srvPruned = routeData?.prunedBy
+        if (srvPruned != null && allItins.size == routeData.itineraries.size) {
+            val byId = allItins.associateBy { it.id }
+            val hMap = LinkedHashMap<String, PruneWitness>(srvPruned.size)
+            for ((id, entry) in srvPruned) {
+                if (id !in byId) continue
+                val w = byId[entry.witnessId]
+                if (w != null) {
+                    val reason = if (entry.reason == "slower") PruneReason.SLOWER else PruneReason.OVERTAKEN
+                    hMap[id] = PruneWitness(w, reason)
+                }
+            }
+            if (hMap.size == srvPruned.size) {
+                return PruneResult(allItins.filter { it.id !in hMap }, hMap)
+            }
+        }
+        return pruneSlowerConnections(allItins, routeData?.bestTradeoffId, routeData?.deadlineMin)
+    }
+
     fun pruneSlowerConnections(
         allItins: List<ResilientItinerary>,
         bestTradeoffId: String? = null,
@@ -1338,8 +1366,37 @@ object PlannerDomain {
 
         val activeItins = allItins.filter { it.isCanceled != true }
         val canceledItins = allItins.filter { it.isCanceled == true }
+
+        // Collapse dead duplicate itineraries sharing the exact same canceled first leg
+        // (dep_min, leg0.trip_id). Keep the single best representative per canceled departure;
+        // rows whose first leg still runs (downstream cancellation) are never collapsed.
+        val cancByOrigin = LinkedHashMap<String, MutableList<ResilientItinerary>>()
+        for (it in canceledItins) {
+            val l0 = it.legs.firstOrNull()
+            if (l0?.liveCanceled == true && l0.tripId.isNotEmpty()) {
+                val key = "${it.depMin}|${l0.tripId}"
+                cancByOrigin.getOrPut(key) { ArrayList() }.add(it)
+            }
+        }
+        for (grp in cancByOrigin.values) {
+            if (grp.size < 2) continue
+            grp.sortWith { a, b ->
+                val bestCmp = (if (b.id == bestTradeoffId) 1 else 0) - (if (a.id == bestTradeoffId) 1 else 0)
+                if (bestCmp != 0) return@sortWith bestCmp
+                val tCmp = a.transfers.compareTo(b.transfers)
+                if (tCmp != 0) return@sortWith tCmp
+                val arrCmp = a.scheduledArrMin.compareTo(b.scheduledArrMin)
+                if (arrCmp != 0) return@sortWith arrCmp
+                a.id.compareTo(b.id)
+            }
+            val winner = grp.first()
+            for (i in 1 until grp.size) {
+                hiddenBy[grp[i].id] = PruneWitness(winner, PruneReason.OVERTAKEN)
+            }
+        }
+        val keptCanceled = canceledItins.filter { it.id !in hiddenBy }
         if (activeItins.isEmpty()) {
-            return PruneResult(canceledItins, hiddenBy)
+            return PruneResult(keptCanceled, hiddenBy)
         }
 
         val dlActive = deadlineMin != null && activeItins.any { (it.metrics.probArriveByDeadline ?: 0.0) >= 0.05 }
@@ -1353,20 +1410,128 @@ object PlannerDomain {
             if (depCmp != 0) return@sortedWith depCmp
             val uCmp = (if (isUnviableMultiTransfer(a)) 1 else 0) - (if (isUnviableMultiTransfer(b)) 1 else 0)
             if (uCmp != 0) return@sortedWith uCmp
-            val saCmp = a.scheduledArrMin.compareTo(b.scheduledArrMin)
-            if (saCmp != 0) return@sortedWith saCmp
             val tCmp = a.transfers.compareTo(b.transfers)
             if (tCmp != 0) return@sortedWith tCmp
             val eaCmp = expArrOf(a).compareTo(expArrOf(b))
             if (eaCmp != 0) return@sortedWith eaCmp
             val caCmp = cvarArrOf(a).compareTo(cvarArrOf(b))
             if (caCmp != 0) return@sortedWith caCmp
+            val okCmp = okProb(b).compareTo(okProb(a))
+            if (okCmp != 0) return@sortedWith okCmp
+            val saCmp = a.scheduledArrMin.compareTo(b.scheduledArrMin)
+            if (saCmp != 0) return@sortedWith saCmp
             a.id.compareTo(b.id)
         }
 
-        val keptDesc = ArrayList<ResilientItinerary>()
+        val keptDesc = ArrayList<ResilientItinerary>(desc.size)
+
+        fun sameMinDominatedBy(a: ResilientItinerary, b: ResilientItinerary): Boolean {
+            if (a.depMin != b.depMin) return false
+            val pDlA = a.metrics.probArriveByDeadline ?: 0.0
+            if (dlActive && pDlA >= 0.1 && pDlA - (b.metrics.probArriveByDeadline ?: 0.0) >= 0.05) {
+                return false
+            }
+            val bIsLateCatchOverNormal = b.hasDelayedEarlierCatch == true && a.hasDelayedEarlierCatch != true
+            if (bIsLateCatchOverNormal) return false
+
+            val arrSchedDiff = itinEffArr(b) - itinEffArr(a)
+            val arrExpDiff = expArrOf(b) - expArrOf(a)
+            val arrCvarDiff = cvarArrOf(b) - cvarArrOf(a)
+            val pOkA = okProb(a)
+            val pOkB = okProb(b)
+            val okGain = pOkA - pOkB
+
+            val sameMinDup = (isUnviableMultiTransfer(a) || a.transfers >= b.transfers) &&
+                arrSchedDiff <= 2.0 && arrExpDiff <= 2.0 && arrCvarDiff <= 5.0 && okGain < 0.1
+            val expDomTol = if (isUnviableMultiTransfer(a)) 5.0 else 0.0
+            val sameMinStrictDom = arrSchedDiff <= 0.0 && arrExpDiff <= expDomTol && okGain <= 0.0 &&
+                a.transfers >= b.transfers && (pOkA < 0.05 || arrCvarDiff <= 15.0)
+            val aHasFc = a.metrics.expectedArrMin != null ||
+                (a.transfers > 0 && a.metrics.probNoMissedTransfer != null)
+            val bHasFc = b.metrics.expectedArrMin != null &&
+                (b.metrics.cvar90ArrMin != null || a.metrics.cvar90ArrMin == null) &&
+                (b.transfers == 0 || b.metrics.probNoMissedTransfer != null)
+            val unviableGhostTol = if (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(b)) 3.0 else 0.5
+            val sameMinStochDom = !isUnviableMultiTransfer(b) &&
+                (!aHasFc || bHasFc) &&
+                a.transfers >= b.transfers &&
+                arrExpDiff <= unviableGhostTol &&
+                arrCvarDiff <= 0.5 &&
+                okGain <= 0.0 &&
+                (
+                    arrExpDiff < -0.5 ||
+                        arrCvarDiff < -0.5 ||
+                        okGain < -0.05 ||
+                        a.transfers > b.transfers ||
+                        (isUnviableMultiTransfer(a) && !isUnviableMultiTransfer(b))
+                    )
+            val aLegs = a.legs
+            val bLegs = b.legs
+            val sameMinFbDom = !isUnviableMultiTransfer(b) &&
+                arrSchedDiff <= 0.0 &&
+                okGain <= 0.0 &&
+                a.transfers >= b.transfers &&
+                a.transferNodes.withIndex().any { (k, tn) ->
+                    val cp = tn.catchProb
+                    if (cp == null || cp > 0.0) return@any false
+                    var topFb: FallbackOption? = null
+                    for (fb in tn.fallbacks) {
+                        val jp = fb.jointProb ?: 0.0
+                        val tp = fb.triggerProb ?: 0.0
+                        if (!(jp > 0.0 || tp > 0.0)) continue
+                        val prevJp = topFb?.jointProb ?: 0.0
+                        val prevTp = topFb?.triggerProb ?: 0.0
+                        if (topFb == null || jp > prevJp || (jp == prevJp && tp > prevTp)) {
+                            topFb = fb
+                        }
+                    }
+                    val fbTid = topFb?.nextTripId
+                    if (fbTid.isNullOrEmpty() || aLegs.size <= k + 1 || bLegs.size <= k + 1) return@any false
+                    for (j in 0..k) {
+                        val la = aLegs.getOrNull(j)
+                        val lb = bLegs.getOrNull(j)
+                        if (la == null || lb == null || la.tripId.isEmpty() || la.tripId != lb.tripId) {
+                            return@any false
+                        }
+                    }
+                    bLegs.getOrNull(k + 1)?.tripId == fbTid
+                }
+
+            return sameMinDup || sameMinStrictDom || sameMinStochDom || sameMinFbDom
+        }
+
+        fun backPruneSameMin(winner: ResilientItinerary) {
+            val pOkW = okProb(winner)
+            val evictedIds = HashSet<String>()
+            val iter = keptDesc.iterator()
+            while (iter.hasNext()) {
+                val prev = iter.next()
+                if (
+                    prev.depMin == winner.depMin &&
+                    prev.transfers >= winner.transfers &&
+                    prev.id != bestTradeoffId &&
+                    pOkW - okProb(prev) >= 0.10 &&
+                    sameMinDominatedBy(prev, winner)
+                ) {
+                    evictedIds.add(prev.id)
+                    iter.remove()
+                }
+            }
+            if (evictedIds.isNotEmpty()) {
+                for (evId in evictedIds) {
+                    hiddenBy[evId] = PruneWitness(winner, PruneReason.OVERTAKEN)
+                }
+                for (entry in hiddenBy.entries) {
+                    if (entry.value.witness.id in evictedIds) {
+                        entry.setValue(PruneWitness(winner, entry.value.reason))
+                    }
+                }
+            }
+        }
+
         for (a in desc) {
             if (a.id == bestTradeoffId) {
+                backPruneSameMin(a)
                 keptDesc.add(a)
                 continue
             }
@@ -1404,16 +1569,10 @@ object PlannerDomain {
                 }
 
                 val bIsLateCatchOverNormal = b.hasDelayedEarlierCatch == true && a.hasDelayedEarlierCatch != true
-                val sameMinDup = depDiff == 0 && !bIsLateCatchOverNormal &&
-                    arrSchedDiff <= 2.0 && arrExpDiff <= 2.0 && arrCvarDiff <= 5.0 && okGain < 0.1
-                val expDomTol = if (isUnviableMultiTransfer(a)) 5.0 else 0.0
-                val sameMinStrictDom = depDiff == 0 && !bIsLateCatchOverNormal &&
-                    arrSchedDiff <= 0.0 && arrExpDiff <= expDomTol && okGain <= 0.0 &&
-                    a.transfers >= b.transfers && (pOkA < 0.05 || arrCvarDiff <= 15.0)
                 val blockStochOvertake = (arrSchedDiff >= 15.0 && aCatchable) || bIsLateCatchOverNormal
                 val stochOvertake = !blockStochOvertake && depDiff > 0 &&
                     arrExpDiff <= 2.0 && arrCvarDiff <= 5.0 && okGain <= 0.03
-                if (sameMinDup || sameMinStrictDom || stochOvertake) {
+                if (sameMinDominatedBy(a, b) || stochOvertake) {
                     pruned = PruneWitness(b, PruneReason.OVERTAKEN)
                     break
                 }
@@ -1455,11 +1614,12 @@ object PlannerDomain {
             if (pruned != null) {
                 hiddenBy[a.id] = pruned
             } else {
+                backPruneSameMin(a)
                 keptDesc.add(a)
             }
         }
 
-        val kept = (keptDesc.asReversed() + canceledItins).sortedWith { a, b ->
+        val kept = (keptDesc.asReversed() + keptCanceled).sortedWith { a, b ->
             val depCmp = a.depMin.compareTo(b.depMin)
             if (depCmp != 0) return@sortedWith depCmp
             val cCmp = (if (a.isCanceled == true) 1 else 0) - (if (b.isCanceled == true) 1 else 0)
@@ -1467,6 +1627,104 @@ object PlannerDomain {
             a.scheduledArrMin.compareTo(b.scheduledArrMin)
         }
         return PruneResult(kept, hiddenBy)
+    }
+
+    fun condenseSameDepartureRows(
+        ordered: List<ResilientItinerary>,
+        enabled: Boolean,
+        isPast: (ResilientItinerary) -> Boolean,
+        isInProgress: (ResilientItinerary) -> Boolean = { false },
+        isAfterDeadline: (ResilientItinerary) -> Boolean,
+    ): List<CondensedRowGroup> {
+        if (!enabled || ordered.size <= 1) {
+            return ordered.map { CondensedRowGroup(primary = it, alternatives = emptyList()) }
+        }
+        val primaries = ArrayList<ResilientItinerary>(ordered.size)
+        val altsByIdx = ArrayList<MutableList<ResilientItinerary>>(ordered.size)
+        val groupIdxByKey = HashMap<String, Int>()
+        for (it in ordered) {
+            if (isItineraryCanceled(it)) {
+                primaries.add(it)
+                altsByIdx.add(ArrayList(0))
+                continue
+            }
+            val key = "${it.depMin}|${if (isAfterDeadline(it)) 1 else 0}|${if (isPast(it)) 1 else 0}|${if (isInProgress(it)) 1 else 0}"
+            val existingIdx = groupIdxByKey[key]
+            if (existingIdx != null) {
+                altsByIdx[existingIdx].add(it)
+            } else {
+                groupIdxByKey[key] = primaries.size
+                primaries.add(it)
+                altsByIdx.add(ArrayList())
+            }
+        }
+        return primaries.indices.map { i ->
+            CondensedRowGroup(primary = primaries[i], alternatives = altsByIdx[i])
+        }
+    }
+
+    fun formatCondensedAlternativesSummary(
+        primary: ResilientItinerary,
+        alternatives: List<ResilientItinerary>,
+        bestTradeoffId: String? = null,
+        bestInWinId: String? = null,
+    ): String {
+        val n = alternatives.size
+        if (n == 0) return ""
+        val primaryEffArr = itinEffArr(primary).roundToInt()
+        fun effArr(it: ResilientItinerary): Int = itinEffArr(it).roundToInt()
+        val allSlower = alternatives.all { effArr(it) > primaryEffArr }
+        val allFaster = alternatives.all { effArr(it) < primaryEffArr }
+        val qualifier = when {
+            allSlower -> "slower "
+            allFaster -> "faster "
+            else -> ""
+        }
+        val noun = if (n == 1) "alternative" else "alternatives"
+        val hasBest = alternatives.any { it.id == bestTradeoffId || it.id == bestInWinId }
+        val bestSuffix = if (hasBest) " · Best" else ""
+
+        fun okLabel(it: ResilientItinerary): String = when {
+            it.transfers == 0 -> "Direct"
+            it.metrics.probNoMissedTransfer != null -> pct(it.metrics.probNoMissedTransfer)
+            else -> "${it.transfers} chg"
+        }
+
+        if (n == 1) {
+            val alt = alternatives[0]
+            return "1 $qualifier$noun · ${BerlinClock.fmtTime(effArr(alt))} (${okLabel(alt)}$bestSuffix)"
+        }
+
+        var minArr = effArr(alternatives[0])
+        var maxArr = minArr
+        var bestOk: Double? = null
+        var anyDirect = false
+        for (a in alternatives) {
+            val aArr = effArr(a)
+            if (aArr < minArr) minArr = aArr
+            if (aArr > maxArr) maxArr = aArr
+            if (a.transfers == 0) {
+                anyDirect = true
+                bestOk = 1.0
+            } else {
+                val p = a.metrics.probNoMissedTransfer
+                if (p != null) {
+                    bestOk = if (bestOk == null) p else max(bestOk, p)
+                }
+            }
+        }
+        val arrRange = if (minArr == maxArr) BerlinClock.fmtTime(minArr) else "${BerlinClock.fmtTime(minArr)}–${BerlinClock.fmtTime(maxArr)}"
+        val relPart = when {
+            anyDirect -> "Direct"
+            bestOk != null -> "up to ${pct(bestOk)}"
+            else -> ""
+        }
+        val paren = when {
+            relPart.isNotEmpty() -> " ($relPart$bestSuffix)"
+            bestSuffix.isNotEmpty() -> " (${bestSuffix.removePrefix(" · ")})"
+            else -> ""
+        }
+        return "$n $qualifier$noun · $arrRange$paren"
     }
 
     fun resetSearchToNow(prev: PlannerSearch): PlannerSearch =
