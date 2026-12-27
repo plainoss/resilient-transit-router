@@ -373,9 +373,7 @@ pub async fn departures(
             });
         let track_changed = ev_track_changed && track.is_some();
 
-        let trip_rt = overlay.trip_rt(trip_idx);
-        let live_canceled = trip_rt.is_some_and(|t| t.state.is_unavailable())
-            || overlay.is_unavailable(trip_idx, sel.pos);
+        let live_canceled = overlay.is_dep_skipped(trip_idx, sel.pos);
 
         let item = DepartureItem {
             trip_id: trip.id.to_string(),

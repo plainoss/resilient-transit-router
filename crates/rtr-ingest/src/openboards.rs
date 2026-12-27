@@ -2636,6 +2636,19 @@ fn decode_openboards_inner(
         }
     }
 
+    // Persist directional partial-stop skips (`differingOrigin` / `differingDestination`)
+    // so a running opposite-direction event (e.g. Arrival `la=0.0` at Stuttgart Hbf)
+    // never silently erases a cancelled departure (`MEX18 19342`, `MEX12 19344`).
+    for &(tidx, pos, dir) in dir_skipped_rank.keys() {
+        let Ok(pos_u32) = u32::try_from(pos) else {
+            continue;
+        };
+        match dir {
+            BoardDirection::Departure => overlay.set_dep_skipped(tidx, pos_u32, true),
+            BoardDirection::Arrival => overlay.set_arr_skipped(tidx, pos_u32, true),
+        }
+    }
+
     // Count unique matched trips (not raw event count).
     stats.matched_trips = overlay.trips.len() as u64;
 
@@ -3517,7 +3530,10 @@ mod tests {
             );
             assert_eq!(ev_re60.dep_delay_sec, Some(0), "arr_first={arr_first}");
             assert_eq!(ev_re60.arr_delay_sec, None, "arr_first={arr_first}");
-            // differingDestination: Arrival stays running (not Skipped), Departure delay cleared.
+            assert!(ov.is_arr_skipped(t_re60, 0), "arr_first={arr_first}");
+            assert!(!ov.is_dep_skipped(t_re60, 0), "arr_first={arr_first}");
+            // differingDestination: Arrival stays running (not Skipped), Departure delay cleared
+            // AND directional departure skip preserved so /api/departures marks it cancelled.
             let ev_rb10 = ov.stop_event(t_rb10, 0);
             assert_ne!(
                 ev_rb10.state,
@@ -3526,6 +3542,8 @@ mod tests {
             );
             assert_eq!(ev_rb10.arr_delay_sec, Some(60), "arr_first={arr_first}");
             assert_eq!(ev_rb10.dep_delay_sec, None, "arr_first={arr_first}");
+            assert!(!ov.is_arr_skipped(t_rb10, 0), "arr_first={arr_first}");
+            assert!(ov.is_dep_skipped(t_rb10, 0), "arr_first={arr_first}");
             // Both directions cancelled -> Skipped.
             assert_eq!(
                 ov.stop_event(t_re14, 0).state,

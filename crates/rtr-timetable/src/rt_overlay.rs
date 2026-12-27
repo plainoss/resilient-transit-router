@@ -684,6 +684,14 @@ pub struct RtOverlay {
     /// Kept separate from [`StopEventRt`] to preserve `Copy` and keep edge memory lean.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub stop_provenance: HashMap<TripIdx, Vec<StopProvenance>>,
+    /// Sparse per-trip stop positions whose *departure* was cancelled while the
+    /// arrival remains running (`differingDestination` / early termination).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub dep_skipped_stops: HashMap<TripIdx, Vec<u32>>,
+    /// Sparse per-trip stop positions whose *arrival* was cancelled while the
+    /// departure remains running (`differingOrigin` / late start).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub arr_skipped_stops: HashMap<TripIdx, Vec<u32>>,
     /// Dense bitset (`1 bit per TripIdx`) skipping SipHash on the ~96% of trips
     /// with no realtime record. Populated by [`Self::rebuild_fast_index`].
     #[serde(skip)]
@@ -721,6 +729,62 @@ impl RtOverlay {
         if let Some(slot) = entry.get_mut(pos) {
             *slot = prov;
         }
+    }
+
+    /// Sets or clears a directional departure-only cancellation at `(trip, pos)`.
+    pub fn set_dep_skipped(&mut self, trip: TripIdx, pos: u32, skipped: bool) {
+        if skipped {
+            let entry = self.dep_skipped_stops.entry(trip).or_default();
+            if !entry.contains(&pos) {
+                entry.push(pos);
+            }
+        } else if let Some(entry) = self.dep_skipped_stops.get_mut(&trip) {
+            entry.retain(|&p| p != pos);
+            if entry.is_empty() {
+                self.dep_skipped_stops.remove(&trip);
+            }
+        }
+    }
+
+    /// Sets or clears a directional arrival-only cancellation at `(trip, pos)`.
+    pub fn set_arr_skipped(&mut self, trip: TripIdx, pos: u32, skipped: bool) {
+        if skipped {
+            let entry = self.arr_skipped_stops.entry(trip).or_default();
+            if !entry.contains(&pos) {
+                entry.push(pos);
+            }
+        } else if let Some(entry) = self.arr_skipped_stops.get_mut(&trip) {
+            entry.retain(|&p| p != pos);
+            if entry.is_empty() {
+                self.arr_skipped_stops.remove(&trip);
+            }
+        }
+    }
+
+    /// Returns `true` when departing from `(trip, pos)` is cancelled (whole
+    /// trip cancelled, whole stop skipped, or directional departure skip).
+    pub fn is_dep_skipped(&self, trip: TripIdx, pos: usize) -> bool {
+        if self.trip_state(trip).is_unavailable() || self.is_unavailable(trip, pos) {
+            return true;
+        }
+        u32::try_from(pos).ok().is_some_and(|p| {
+            self.dep_skipped_stops
+                .get(&trip)
+                .is_some_and(|v| v.contains(&p))
+        })
+    }
+
+    /// Returns `true` when arriving at `(trip, pos)` is cancelled (whole
+    /// trip cancelled, whole stop skipped, or directional arrival skip).
+    pub fn is_arr_skipped(&self, trip: TripIdx, pos: usize) -> bool {
+        if self.trip_state(trip).is_unavailable() || self.is_unavailable(trip, pos) {
+            return true;
+        }
+        u32::try_from(pos).ok().is_some_and(|p| {
+            self.arr_skipped_stops
+                .get(&trip)
+                .is_some_and(|v| v.contains(&p))
+        })
     }
 
     /// Builds the dense `has_rt_bits` index for `n_trips` static trips so
@@ -2127,6 +2191,45 @@ pub fn merge_rt_overlays(
         (a, b) => a.or(b),
     };
 
+    let merge_skip_maps = |a: &HashMap<TripIdx, Vec<u32>>,
+                           b: &HashMap<TripIdx, Vec<u32>>,
+                           is_dep: bool|
+     -> HashMap<TripIdx, Vec<u32>> {
+        let mut out: HashMap<TripIdx, Vec<u32>> = HashMap::new();
+        for src in [a, b] {
+            for (&tidx, stops) in src {
+                let Some(merged_rt) = trips.get(&tidx) else {
+                    continue;
+                };
+                if merged_rt.state.is_unavailable() {
+                    continue;
+                }
+                for &p in stops {
+                    let ev_running = merged_rt.stop_events.get(p as usize).is_some_and(|ev| {
+                        !ev.is_unavailable()
+                            && if is_dep {
+                                ev.dep_delay_sec.is_some()
+                            } else {
+                                ev.arr_delay_sec.is_some()
+                            }
+                    });
+                    if ev_running {
+                        continue;
+                    }
+                    let entry = out.entry(tidx).or_default();
+                    if !entry.contains(&p) {
+                        entry.push(p);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let dep_skipped_stops =
+        merge_skip_maps(&base.dep_skipped_stops, &primary.dep_skipped_stops, true);
+    let arr_skipped_stops =
+        merge_skip_maps(&base.arr_skipped_stops, &primary.arr_skipped_stops, false);
+
     let mut merged = RtOverlay {
         snapshot_ts,
         generation,
@@ -2135,6 +2238,8 @@ pub fn merge_rt_overlays(
         added_by_signature,
         feed_meta,
         stop_provenance,
+        dep_skipped_stops,
+        arr_skipped_stops,
         has_rt_bits: Vec::new(),
     };
     merged.rebuild_fast_index(tt.n_trips());
@@ -4810,5 +4915,67 @@ mod tests {
         let merged_primary_wins = merge_rt_overlays(&tt, &base, &primary, 2);
         assert_eq!(merged_primary_wins.live_dep_track_at(tidx, 1), Some("4"));
         assert_eq!(merged_primary_wins.live_arr_track_at(tidx, 1), Some("5"));
+    }
+
+    #[test]
+    fn merge_rt_overlays_clears_stale_directional_skip_on_running_reinstatement() {
+        let tt = build_4stop_timetable();
+        let tidx = TripIdx(0);
+        let mut primary = RtOverlay::empty();
+        primary.trips.insert(
+            tidx,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(Some(0), None),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                ..TripRt::NO_DATA
+            },
+        );
+        primary.set_dep_skipped(tidx, 1, true);
+
+        // When base has no running departure delay at stop 1, primary's dep skip survives.
+        let mut base_quiet = RtOverlay::empty();
+        base_quiet.trips.insert(
+            tidx,
+            TripRt {
+                state: RealtimeState::Scheduled,
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(Some(0), None),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000)),
+                ..TripRt::NO_DATA
+            },
+        );
+        let merged_keep = merge_rt_overlays(&tt, &base_quiet, &primary, 1);
+        assert!(merged_keep.is_dep_skipped(tidx, 1));
+        assert!(!merged_keep.is_arr_skipped(tidx, 1));
+
+        // When fresher base reinstates stop 1's departure with +120s delay, stale dep skip drops.
+        let mut base_reinstated = RtOverlay::empty();
+        base_reinstated.trips.insert(
+            tidx,
+            TripRt {
+                state: RealtimeState::Delayed(120),
+                stop_events: vec![
+                    StopEventRt::NO_DATA,
+                    StopEventRt::from_delays(Some(0), Some(120)),
+                    StopEventRt::NO_DATA,
+                    StopEventRt::NO_DATA,
+                ],
+                update_ts: Some(EpochSec::new(1000 + PRIMARY_DELAY_STICKY_SEC + 60)),
+                ..TripRt::NO_DATA
+            },
+        );
+        let merged_clear = merge_rt_overlays(&tt, &base_reinstated, &primary, 2);
+        assert!(!merged_clear.is_dep_skipped(tidx, 1));
+        assert_eq!(merged_clear.dep_delay_sec(tidx, 1), Some(120));
     }
 }

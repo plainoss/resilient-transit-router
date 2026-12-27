@@ -277,6 +277,90 @@ fn merge_non_unavailable(
 /// reinstatement such as `Scheduled`/`Delayed`) overwrites a prior
 /// `Cancelled`/`Skipped` entry in both history and serving overlay; stale
 /// cancellations never resurrect over fresher live data.
+type DirSkipHistory = HashMap<TripIdx, (EpochSec, Vec<u32>, Vec<u32>)>;
+
+/// Retains and backfills sparse directional partial-stop skips
+/// (`differingOrigin` / `differingDestination`) alongside `retain_and_backfill_rt`
+/// so transient poll misses never drop a cancelled departure/arrival, while a
+/// fresh running delay on that direction clears the saved skip immediately.
+fn retain_and_backfill_dir_skips(
+    skip_history: &mut DirSkipHistory,
+    overlay: &mut RtOverlay,
+    now_ts: EpochSec,
+) {
+    let cutoff = now_ts.get().saturating_sub(RT_HISTORY_TTL_SEC);
+    skip_history.retain(|_, (ts, _, _)| ts.get() >= cutoff);
+
+    // 1. Update history from fresh skips.
+    let mut touched: HashSet<TripIdx> = HashSet::new();
+    for &tidx in overlay
+        .dep_skipped_stops
+        .keys()
+        .chain(overlay.arr_skipped_stops.keys())
+    {
+        touched.insert(tidx);
+    }
+    for tidx in touched {
+        let fresh_ts = overlay
+            .trips
+            .get(&tidx)
+            .and_then(|t| t.update_ts)
+            .unwrap_or(now_ts);
+        let deps = overlay
+            .dep_skipped_stops
+            .get(&tidx)
+            .cloned()
+            .unwrap_or_default();
+        let arrs = overlay
+            .arr_skipped_stops
+            .get(&tidx)
+            .cloned()
+            .unwrap_or_default();
+        skip_history.insert(tidx, (fresh_ts, deps, arrs));
+    }
+
+    // 2. Clear saved skips when a fresh observation reinstates that direction
+    //    or marks the whole trip unavailable.
+    skip_history.retain(|&tidx, (saved_ts, deps, arrs)| {
+        let Some(fresh) = overlay.trips.get(&tidx) else {
+            return true;
+        };
+        if fresh.state.is_unavailable() {
+            return false;
+        }
+        let fresh_ts = fresh.update_ts.unwrap_or(now_ts);
+        if fresh_ts >= *saved_ts {
+            deps.retain(|&p| {
+                fresh
+                    .stop_events
+                    .get(p as usize)
+                    .is_none_or(|ev| ev.dep_delay_sec.is_none())
+            });
+            arrs.retain(|&p| {
+                fresh
+                    .stop_events
+                    .get(p as usize)
+                    .is_none_or(|ev| ev.arr_delay_sec.is_none())
+            });
+        }
+        !(deps.is_empty() && arrs.is_empty())
+    });
+
+    // 3. Backfill surviving directional skips into the serving overlay.
+    let to_restore: Vec<(TripIdx, Vec<u32>, Vec<u32>)> = skip_history
+        .iter()
+        .map(|(&tidx, (_, deps, arrs))| (tidx, deps.clone(), arrs.clone()))
+        .collect();
+    for (tidx, deps, arrs) in to_restore {
+        for p in deps {
+            overlay.set_dep_skipped(tidx, p, true);
+        }
+        for p in arrs {
+            overlay.set_arr_skipped(tidx, p, true);
+        }
+    }
+}
+
 fn retain_and_backfill_rt(
     history: &mut HashMap<TripIdx, (EpochSec, TripRt)>,
     overlay: &mut RtOverlay,
@@ -852,6 +936,7 @@ pub struct World {
     rt_history_base: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
     rt_history_siri: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
     rt_history_gated: Mutex<HashMap<TripIdx, (EpochSec, TripRt)>>,
+    rt_history_gated_skips: Mutex<DirSkipHistory>,
     forecast: Arc<ArcSwap<ForecastSnapshot>>,
     hub_transfers: ArcSwapOption<CompiledHubTransfers>,
     platform_layouts: ArcSwapOption<PlatformLayoutIndex>,
@@ -911,6 +996,7 @@ impl World {
             rt_history_base: Mutex::new(HashMap::new()),
             rt_history_siri: Mutex::new(HashMap::new()),
             rt_history_gated: Mutex::new(HashMap::new()),
+            rt_history_gated_skips: Mutex::new(HashMap::new()),
             forecast: Arc::new(ArcSwap::from_pointee(ForecastSnapshot::none(0, now))),
             hub_transfers: ArcSwapOption::from(None),
             platform_layouts: ArcSwapOption::from(None),
@@ -1694,6 +1780,10 @@ impl World {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.rt_history_gated_skips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let ov_gen = self.next_overlay_generation();
         let mut empty_open = RtOverlay::empty();
         empty_open.generation = ov_gen;
@@ -2309,6 +2399,11 @@ impl World {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             retain_and_backfill_rt(&mut hist, &mut inner, ref_ts);
+            let mut skip_hist = self
+                .rt_history_gated_skips
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            retain_and_backfill_dir_skips(&mut skip_hist, &mut inner, ref_ts);
         }
         let matched: u64 = inner.feed_meta.iter().map(|m| m.matched_trips).sum();
         let served_gen = self.monotonic_overlay_gen_locked(inner.generation);
@@ -2360,6 +2455,10 @@ impl World {
                 .unwrap_or_else(PoisonError::into_inner);
             let had = self.gated_overlay.swap(None).is_some();
             self.rt_history_gated
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            self.rt_history_gated_skips
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
