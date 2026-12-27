@@ -1673,6 +1673,134 @@ a {
   color: var(--md-sys-color-on-surface-variant);
 }
 
+.u-alts-wrap {
+  border-top: 1px dashed var(--md-sys-color-outline-variant);
+  background: color-mix(in srgb, var(--md-sys-color-surface-container-low) 72%, transparent);
+}
+
+.u-alts-toggle {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--md-sys-color-primary);
+  padding: 8px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  text-align: left;
+  min-height: 44px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .u-alts-toggle:hover,
+  .u-alt-row:hover {
+    background: color-mix(in srgb, var(--md-sys-color-on-surface) var(--md-sys-state-hover), transparent);
+  }
+}
+
+.u-alts-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 70%, transparent);
+}
+
+.u-alt-row {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  padding: 9px 16px 9px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-height: 44px;
+}
+
+.u-alt-row:last-child {
+  border-bottom: 0;
+}
+
+.u-alt-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.u-alt-times {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.u-alt-delay {
+  font-size: 12px;
+  font-weight: 700;
+}
+.u-alt-delay.is-good { color: var(--good); }
+.u-alt-delay.is-mid { color: var(--mid); }
+.u-alt-delay.is-bad { color: var(--bad); }
+
+.u-alt-delta {
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.u-alt-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.u-alt-chain {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.u-alt-trs {
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+
+.u-alt-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.u-alt-dur {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 /* Option 4B List Header: Aligned Sched / DB / Est Clocks + Vertical Est / Plan Stack */
 .u4b-head {
   grid-area: head;
