@@ -66,7 +66,7 @@ data class RtrStrings(
     val nonAffiliationTitle: String = "Non-Affiliation Notice",
     val nonAffiliationBody: String = "Resilient Transit Router is an independent open-source project. It is NOT affiliated with, endorsed by, or sponsored by Deutsche Bahn AG, DB InfraGO AG, DELFI e.V., Trainline, or any rail operator. Product names (ICE, IC, RE, RB, S, Flexpreis, Sparpreis, Zugbindung, BahnCard, Deutschlandticket) are trademarks of their respective owners. Delay estimates, connection probabilities, and passenger rights indicators are probabilistic software outputs provided without warranty.",
     val openBoardsNotice: String = "DB OpenBoards API (open-boards/v1) is active in this server feed and is governed by DB Web Bahnhofstafel Terms (WBT): non-commercial restriction without written permission from Deutsche Bahn AG.",
-    val recoverySheetTitle: String = "Transfer Recovery & Hub Departures",
+    val recoverySheetTitle: String = "Transfer Recovery",
     val exploreRecoveryCta: String = "Explore Recovery Options",
     val missedRerouteCta: String = "Missed / Reroute",
     val savedCommutesLabel: String = "Saved commutes",

@@ -32,6 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
@@ -175,7 +176,14 @@ fun RecoverySheet(
                 }
             }
 
-            if (state.mergedCandidates.isEmpty() && !state.loading) {
+            val recoveryOptions = remember(state.mergedCandidates) {
+                state.mergedCandidates.filter {
+                    it.source == RecoverySource.MATCHED_BOTH || it.source == RecoverySource.SERVER_FALLBACK
+                }
+            }
+            val destShort = state.destName?.takeIf { it.isNotBlank() }?.let { StationUtils.shortHubName(it) }
+
+            if (recoveryOptions.isEmpty() && !state.loading) {
                 Surface(
                     shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
                     color = rtr.cardAltSurface,
@@ -183,20 +191,25 @@ fun RecoverySheet(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "No upcoming fallback or departure candidates found in the next 2 hours. Use \"Plan new route from $hubShort\" above.",
+                        text = "No precomputed Plan B recovery options found for this transfer. Use \"Plan new route from $hubShort\" above to search onward trains.",
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp),
                     )
                 }
-            } else {
+            } else if (recoveryOptions.isNotEmpty()) {
+                val headingText = if (!destShort.isNullOrBlank()) {
+                    "${recoveryOptions.size} recovery option${if (recoveryOptions.size == 1) "" else "s"} to $destShort"
+                } else {
+                    "${recoveryOptions.size} recovery option${if (recoveryOptions.size == 1) "" else "s"}"
+                }
                 Text(
-                    text = "${state.mergedCandidates.size} candidate${if (state.mergedCandidates.size == 1) "" else "s"} at $hubShort",
+                    text = headingText,
                     style = MaterialTheme.typography.labelLarge.tnum(),
                     color = cs.onSurfaceVariant,
                 )
 
-                state.mergedCandidates.forEach { cand ->
+                recoveryOptions.forEach { cand ->
                     val isMatched = cand.source == RecoverySource.MATCHED_BOTH && !cand.liveCanceled
                     Surface(
                         shape = RoundedCornerShape(RtrTokens.InnerCardRadius),

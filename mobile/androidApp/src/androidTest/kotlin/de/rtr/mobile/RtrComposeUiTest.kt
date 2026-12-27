@@ -562,11 +562,12 @@ class RtrComposeUiTest {
         )
         composeRule.onNodeWithText("Recovery options").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
-            composeRule.onAllNodesWithText("Transfer Recovery & Hub Departures").fetchSemanticsNodes().isNotEmpty() &&
-                composeRule.onAllNodesWithText("Live board").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithText("Transfer Recovery").fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodesWithText("Server Plan B").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Server Plan B").assertIsDisplayed()
-        composeRule.onNodeWithText("Live board").assertIsDisplayed()
+        // Unrelated live station departures must never appear inside Transfer Recovery
+        assertTrue(composeRule.onAllNodesWithText("Live board").fetchSemanticsNodes().isEmpty())
         composeRule.onAllNodesWithText("Inspect stops").onFirst().performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithText("Missed / Reroute").fetchSemanticsNodes().isNotEmpty()
