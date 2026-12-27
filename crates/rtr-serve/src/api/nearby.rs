@@ -281,7 +281,15 @@ pub async fn departures(
     let window_end_ts = from_ts.saturating_add(window_min.saturating_mul(60));
     let mut by_trip: HashMap<TripIdx, SelectedDeparture> = HashMap::new();
 
-    for &stop_idx in &resolved.stops {
+    // Match DeparturesResponse.station_id (the canonical cluster): when the user did not
+    // request an explicit level qualifier (e.g. "(tief)"), expand non-anchor child platform
+    // stop IDs (like transfer_nodes[].station_id = "79zt") to every served stop in the cluster.
+    let target_stops: Vec<rtr_timetable::StopIdx> = if resolved.level_filtered {
+        resolved.stops
+    } else {
+        tt.cluster_served_stops(resolved.cluster).collect()
+    };
+    for stop_idx in target_stops {
         for (trip_idx, pos_u32) in tt.trips_serving_stop(stop_idx) {
             let pos = pos_u32 as usize;
             let stops = tt.stops_of_trip(trip_idx);
