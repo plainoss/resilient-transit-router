@@ -1608,8 +1608,11 @@ mod tests {
 
         let feed =
             FeedInput::from_zip_bytes(FeedId::new("delfi").unwrap(), OpenLicense::CcBy4, z.clone());
-        let (horizon, _rep) =
-            TemplateHorizon::from_gtfs_feeds(&[feed.clone()], &HorizonOptions::default()).unwrap();
+        let (horizon, _rep) = TemplateHorizon::from_gtfs_feeds(
+            std::slice::from_ref(&feed),
+            &HorizonOptions::default(),
+        )
+        .unwrap();
 
         let (min_d, max_d) = horizon.date_bounds().unwrap();
         assert_eq!(min_d, NaiveDate::from_ymd_opt(2026, 12, 5).unwrap());
@@ -1655,7 +1658,7 @@ mod tests {
         let ti_dst = tt_dst
             .trip_idx(&TripId::new("ice_dst").unwrap(), dst_day)
             .unwrap();
-        let dep_dst = tt_dst.stop_times_of_trip(ti_dst)[0].dep.get();
+        let dep_dst = tt_dst.stop_times_of_trip(ti_dst).first().unwrap().dep.get();
         let expected_dst = chrono::NaiveDate::from_ymd_opt(2027, 3, 28)
             .unwrap()
             .and_hms_opt(8, 0, 0)
