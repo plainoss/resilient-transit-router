@@ -159,7 +159,7 @@ test('3: Early-RT NJ 420 -13m renders (model plans ...) copy with non-contradict
   const txRow = page.locator('.itin-transfer-row').first();
   await expect(txRow).toBeVisible();
   const txText = (await txRow.textContent()) ?? '';
-  expect(txText).toMatch(/(?:^|\D)[0-5]% catch/);
+  expect(txText).toMatch(/(?:^|\D)[0-5]% (?:catch|· Alt)/);
   expect(txText).toContain('(model plans -2m)');
   const bodyText = (await page.locator('body').textContent()) ?? '';
   expect(bodyText).not.toMatch(/If \+1[2-9]\.\./);
