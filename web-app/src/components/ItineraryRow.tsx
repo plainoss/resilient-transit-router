@@ -271,6 +271,7 @@ export const ItineraryRow = memo(function ItineraryRow({
   );
   const matchedFallbackAlt = miniCascade?.matchedTopFallbackAlt ?? partMatchedAlt;
   const extraAlternatives = hasMiniCascade ? [] : partExtras;
+  const hasInlineToggle = hasMiniCascade || extraAlternatives.length > 0;
 
   const allowAltBest = !isPast && !isInProgress && !afterDeadline;
   const effBestTradeoffId = allowAltBest ? bestTradeoffId : null;
@@ -309,7 +310,7 @@ export const ItineraryRow = memo(function ItineraryRow({
     [r, extraAlternatives, effBestTradeoffId, effBestInWinId]
   );
 
-  const rowClassName = `u-rowbtn ${dom ? 'row-dominated' : ''} ${isCanceled ? 'row-canceled' : ''} ${isGlobalBest || isWinBest ? 'u-row-best' : ''}${hasMiniCascade ? ' has-mini-cascade' : ''}`;
+  const rowClassName = `u-rowbtn ${dom ? 'row-dominated' : ''} ${isCanceled ? 'row-canceled' : ''} ${isGlobalBest || isWinBest ? 'u-row-best' : ''}${hasInlineToggle ? ' has-mini-cascade' : ''}`;
 
   const timeSummaryContent = isCanceled ? (
     cancelFlags.strikeDep ? (
@@ -406,7 +407,7 @@ export const ItineraryRow = memo(function ItineraryRow({
 
   const headContent = (
     <div className="u4b-head">
-      {hasMiniCascade ? (
+      {hasInlineToggle ? (
         <button
           type="button"
           className="u-row-open-btn"
@@ -489,20 +490,24 @@ export const ItineraryRow = memo(function ItineraryRow({
     </div>
   );
 
-  const hasBottomToggle = hasMiniCascade || extraAlternatives.length > 0;
   const mcTotalBranches = miniCascade?.branches.length ?? 0;
   const mcHasTopFb = miniCascade?.branches.some((b) => b.isTopFallback) ?? false;
+  const mcExtraCount = Math.max(0, mcTotalBranches - 1);
   const mcToggleLabel = fbExpanded
     ? mcHasTopFb && mcTotalBranches === 1
       ? 'Hide fallback'
       : 'Hide alternatives'
     : mcHasTopFb && mcTotalBranches > 1
-    ? `Plan B + ${mcTotalBranches - 1} more`
+    ? `Show Plan B and ${mcExtraCount} more`
     : mcHasTopFb
     ? 'Show Plan B fallback'
     : mcTotalBranches === 1
     ? 'Show 1 alternative'
     : `Show ${mcTotalBranches} alternatives`;
+  const altInlineCount = extraAlternatives.length;
+  const altInlineLabel = altsExpanded
+    ? 'Hide alternatives'
+    : altsSummary || `Show ${altInlineCount} alternatives`;
 
   const timelineContent = (
     <OverviewTimeline
@@ -523,84 +528,117 @@ export const ItineraryRow = memo(function ItineraryRow({
     />
   );
 
+  const inlineExpandBtn = hasMiniCascade ? (
+    <button
+      type="button"
+      className={`u-inline-expand-btn${fbExpanded ? ' is-open' : ''}${mcExtraCount === 0 || fbExpanded ? ' is-icon-only' : ''}`}
+      data-testid="itinerary-fb-toggle"
+      aria-expanded={fbExpanded}
+      aria-controls={fbExpanded ? fbDrawerId : undefined}
+      aria-label={mcToggleLabel}
+      title={mcToggleLabel}
+      onClick={() => setFbExpanded((v) => !v)}
+    >
+      {!fbExpanded && mcExtraCount > 0 && <span className="u-inline-expand-cnt">+{mcExtraCount}</span>}
+      {fbExpanded ? <IconExpandLess size={14} /> : <IconExpandMore size={14} />}
+    </button>
+  ) : extraAlternatives.length > 0 ? (
+    <button
+      type="button"
+      className={`u-inline-expand-btn${altsExpanded ? ' is-open' : ''}`}
+      data-testid="itinerary-alts-toggle"
+      aria-expanded={altsExpanded}
+      aria-controls={altsExpanded ? altsListId : undefined}
+      aria-label={altInlineLabel}
+      title={altInlineLabel}
+      onClick={() => setAltsExpanded((v) => !v)}
+    >
+      {!altsExpanded && <span className="u-inline-expand-cnt">+{altInlineCount}</span>}
+      {altsExpanded ? <IconExpandLess size={14} /> : <IconExpandMore size={14} />}
+    </button>
+  ) : null;
+
   const trsContent = (
     <div className="u-trs">
-      {isCanceled ? (
-        <span className="u-cancel-reason">
-          {canceledReasonCopy(r, simOverrides).label}
-        </span>
-      ) : (
-        <>
-          {badge}
-          {fbIsGlobalBest ? (
-            <span className="badge badge-brand">
-              <IconSparkle size={11} />
-              <span>Plan B · Best</span>
-            </span>
-          ) : fbIsWinBest ? (
-            <span className="badge badge-brand">Plan B · Window best</span>
-          ) : otherBranchGlobalBest ? (
-            <span className="badge badge-brand">
-              <IconSparkle size={11} />
-              <span>Alt · Best</span>
-            </span>
-          ) : otherBranchWinBest ? (
-            <span className="badge badge-brand">Alt · Window best</span>
-          ) : null}
-          {r.has_delayed_earlier_catch && (
-            <span
-              className="badge badge-mid"
-              title="Catches an earlier-scheduled train currently running late"
-            >
-              Late catch
-            </span>
-          )}
-          {!depHasDb && !arrHasDb && upstreamLeg && upstreamLeg.live_upstream_delay_min != null && (
-            <span
-              className={`u4b-track is-${delayTone(Math.round(upstreamLeg.live_upstream_delay_min))}${fCls('upstream')}`}
-              title={`Last live DB report at ${upstreamLeg.live_upstream_station || 'upstream stop'}`}
-            >
-              {formatTrainLabel(upstreamLeg.route_short, upstreamLeg.train_cat)}{' '}
-              {Math.round(upstreamLeg.live_upstream_delay_min) === 0
-                ? 'on time'
-                : `${Math.round(upstreamLeg.live_upstream_delay_min) > 0 ? '+' : ''}${Math.round(upstreamLeg.live_upstream_delay_min)}m`}{' '}
-              live
-            </span>
-          )}
-          {r.transfers === 0 ? (
-            <span>Direct · no changes</span>
-          ) : (
-            (r.transfer_nodes || []).map((tn, idx) => {
-              const risk = transferRiskAssessment(r, tn, idx);
-              const color =
-                risk.level === 'bad' ? 'var(--bad)' : risk.level === 'mid' ? 'var(--mid)' : undefined;
-              const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
-              return (
-                <span
-                  key={tn.station_id + idx}
-                  className={fCls(`tr:${idx}`).trim() || undefined}
-                  style={color ? { color, fontWeight: 600 } : undefined}
-                >
-                  {shortHubName(tn.station_name)}{' '}
-                  {tn.is_delayed_earlier_catch ? `~${buf}m*` : `${buf}m`}
-                  {tn.catch_prob != null ? ` (${pct(tn.catch_prob)})` : ''}
-                </span>
-              );
-            })
-          )}
-        </>
-      )}
+      <div className="u-trs-main">
+        {isCanceled ? (
+          <span className="u-cancel-reason">
+            {canceledReasonCopy(r, simOverrides).label}
+          </span>
+        ) : (
+          <>
+            {badge}
+            {fbIsGlobalBest ? (
+              <span className="badge badge-brand">
+                <IconSparkle size={11} />
+                <span>Plan B · Best</span>
+              </span>
+            ) : fbIsWinBest ? (
+              <span className="badge badge-brand">Plan B · Window best</span>
+            ) : otherBranchGlobalBest ? (
+              <span className="badge badge-brand">
+                <IconSparkle size={11} />
+                <span>Alt · Best</span>
+              </span>
+            ) : otherBranchWinBest ? (
+              <span className="badge badge-brand">Alt · Window best</span>
+            ) : null}
+            {r.has_delayed_earlier_catch && (
+              <span
+                className="badge badge-mid"
+                title="Catches an earlier-scheduled train currently running late"
+              >
+                Late catch
+              </span>
+            )}
+            {!depHasDb && !arrHasDb && upstreamLeg && upstreamLeg.live_upstream_delay_min != null && (
+              <span
+                className={`u4b-track is-${delayTone(Math.round(upstreamLeg.live_upstream_delay_min))}${fCls('upstream')}`}
+                title={`Last live DB report at ${upstreamLeg.live_upstream_station || 'upstream stop'}`}
+              >
+                {formatTrainLabel(upstreamLeg.route_short, upstreamLeg.train_cat)}{' '}
+                {Math.round(upstreamLeg.live_upstream_delay_min) === 0
+                  ? 'on time'
+                  : `${Math.round(upstreamLeg.live_upstream_delay_min) > 0 ? '+' : ''}${Math.round(upstreamLeg.live_upstream_delay_min)}m`}{' '}
+                live
+              </span>
+            )}
+            {r.transfers === 0 ? (
+              <span>Direct · no changes</span>
+            ) : (
+              (r.transfer_nodes || []).map((tn, idx) => {
+                const risk = transferRiskAssessment(r, tn, idx);
+                const color =
+                  risk.level === 'bad' ? 'var(--bad)' : risk.level === 'mid' ? 'var(--mid)' : undefined;
+                const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
+                return (
+                  <span
+                    key={tn.station_id + idx}
+                    className={fCls(`tr:${idx}`).trim() || undefined}
+                    style={color ? { color, fontWeight: 600 } : undefined}
+                  >
+                    {shortHubName(tn.station_name)}{' '}
+                    {tn.is_delayed_earlier_catch ? `~${buf}m*` : `${buf}m`}
+                    {tn.catch_prob != null ? ` (${pct(tn.catch_prob)})` : ''}
+                  </span>
+                );
+              })
+            )}
+          </>
+        )}
+      </div>
+      {inlineExpandBtn}
     </div>
   );
 
   return (
-    <div className={`u-item${hasBottomToggle ? ' u-item-has-alts' : ''}`}>
+    <div className={`u-item${!hasMiniCascade && extraAlternatives.length > 0 && altsExpanded ? ' u-item-has-alts' : ''}`}>
       {showDeadlineDivider && dlCutoffMin != null && (
         <div className="deadline-divider" role="separator">
           After {fmtTime(dlCutoffMin)} deadline
         </div>
       )}
-      {hasMiniCascade ? (
+      {hasInlineToggle ? (
         <div
           className={rowClassName}
           data-testid="itinerary-row"
@@ -627,41 +665,15 @@ export const ItineraryRow = memo(function ItineraryRow({
           {trsContent}
         </button>
       )}
-      {hasMiniCascade ? (
+      {!hasMiniCascade && extraAlternatives.length > 0 && altsExpanded && (
         <div className="u-alts-wrap">
-          <button
-            type="button"
-            className="u-alts-toggle"
-            data-testid="itinerary-fb-toggle"
-            aria-expanded={fbExpanded}
-            aria-controls={fbExpanded ? fbDrawerId : undefined}
-            onClick={() => setFbExpanded((v) => !v)}
+          <div
+            id={altsListId}
+            className="u-alts-list"
+            role="region"
+            aria-label={`Alternative connections departing ${fmtTime(schedDepMin)}`}
           >
-            <span className="u-alts-toggle-label">{mcToggleLabel}</span>
-            {fbExpanded ? <IconExpandLess size={16} /> : <IconExpandMore size={16} />}
-          </button>
-        </div>
-      ) : extraAlternatives.length > 0 && (
-        <div className="u-alts-wrap">
-          <button
-            type="button"
-            className="u-alts-toggle"
-            data-testid="itinerary-alts-toggle"
-            aria-expanded={altsExpanded}
-            aria-controls={altsExpanded ? altsListId : undefined}
-            onClick={() => setAltsExpanded((v) => !v)}
-          >
-            <span className="u-alts-toggle-label">{altsSummary}</span>
-            {altsExpanded ? <IconExpandLess size={16} /> : <IconExpandMore size={16} />}
-          </button>
-          {altsExpanded && (
-            <div
-              id={altsListId}
-              className="u-alts-list"
-              role="region"
-              aria-label={`Alternative connections departing ${fmtTime(schedDepMin)}`}
-            >
-              {extraAlternatives.map((alt) => {
+            {extraAlternatives.map((alt) => {
                 const altPlanDur = Math.round(itinPlanDur(alt));
                 const altHasExp =
                   alt.metrics?.expected_duration_min != null &&
@@ -753,8 +765,7 @@ export const ItineraryRow = memo(function ItineraryRow({
                   </button>
                 );
               })}
-            </div>
-          )}
+          </div>
         </div>
       )}
     </div>

@@ -1942,9 +1942,71 @@ a {
   line-height: 16px;
   color: var(--md-sys-color-on-surface-variant);
   display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.u-trs-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 3px 8px;
+}
+
+.u-inline-expand-btn {
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
+  appearance: none;
+  border: 0;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 24px;
+  min-width: 28px;
+  padding: 0 6px 0 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 12%, transparent);
+  color: var(--md-sys-color-primary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color 140ms ease-out;
+}
+
+.u-inline-expand-btn.is-icon-only {
+  padding: 0 6px;
+}
+
+.u-inline-expand-btn::after {
+  content: "";
+  position: absolute;
+  inset: -10px -8px;
+}
+
+.u-inline-expand-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .u-inline-expand-btn:hover {
+    background: color-mix(in srgb, var(--md-sys-color-primary) 20%, transparent);
+  }
+}
+
+.u-inline-expand-cnt {
+  white-space: nowrap;
 }
 
 .overview-tl-wrap {
@@ -1971,7 +2033,8 @@ a {
   pointer-events: none;
 }
 
-.u-rowbtn.has-mini-cascade .mc-fb-btn.is-branch {
+.u-rowbtn.has-mini-cascade .mc-fb-btn.is-branch,
+.u-rowbtn.has-mini-cascade .u-inline-expand-btn {
   position: relative;
   z-index: 2;
   pointer-events: auto;

@@ -524,22 +524,38 @@ fun ItineraryRowCard(
 
                 Spacer(Modifier.height(8.dp))
 
-                // Footer badges, track & transfer summary
-                if (isCanceled) {
-                    Text(
-                        text = PlannerDomain.canceledReasonCopy(itinerary, simOverrides).label,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = rtr.bad,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        itemVerticalAlignment = Alignment.CenterVertically,
-                    ) {
+                // Footer badges, track & transfer summary + inline compact expand pill (0dp extra height)
+                val mcTotal = miniCascade?.branches?.size ?: 0
+                val mcHasTopFb = miniCascade?.branches?.any { it.isTopFallback } == true
+                val mcExtraCount = (mcTotal - 1).coerceAtLeast(0)
+                val mcA11yLabel = when {
+                    isFbExpanded && mcHasTopFb && mcTotal == 1 -> "Hide fallback"
+                    isFbExpanded -> "Hide alternatives"
+                    mcHasTopFb && mcTotal > 1 -> "Show Plan B and $mcExtraCount more"
+                    mcHasTopFb -> "Show Plan B fallback"
+                    mcTotal == 1 -> "Show 1 alternative"
+                    else -> "Show $mcTotal alternatives"
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (isCanceled) {
+                        Text(
+                            text = PlannerDomain.canceledReasonCopy(itinerary, simOverrides).label,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = rtr.bad,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        FlowRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
                         when {
                             isPast -> TonalBadge("Already ran", BadgeTone.NEUTRAL)
                             afterDeadline && dlCutoffMin != null -> TonalBadge("After ${BerlinClock.fmtTime(dlCutoffMin)} deadline", BadgeTone.MID)
@@ -622,75 +638,93 @@ fun ItineraryRowCard(
                             TonalBadge(fc.short, BadgeTone.NEUTRAL)
                         }
                     }
+                    }
+                    if (hasMiniCascade && miniCascade != null) {
+                        val showCount = !isFbExpanded && mcExtraCount > 0
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = cs.primary.copy(alpha = if (rtr.isDark) 0.16f else 0.12f),
+                            modifier = Modifier
+                                .height(24.dp)
+                                .defaultMinSize(minWidth = 28.dp)
+                                .clickable(role = Role.Button, onClick = toggleFb)
+                                .semantics {
+                                    contentDescription = mcA11yLabel
+                                    stateDescription = if (isFbExpanded) "Expanded" else "Collapsed"
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.padding(
+                                    start = if (showCount) 8.dp else 6.dp,
+                                    end = 6.dp,
+                                ),
+                            ) {
+                                if (showCount) {
+                                    Text(
+                                        text = "+$mcExtraCount",
+                                        style = MaterialTheme.typography.labelSmall.tnum(),
+                                        color = cs.primary,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = if (isFbExpanded) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
+                                    contentDescription = null,
+                                    tint = cs.primary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                    } else if (extraAlternatives.isNotEmpty()) {
+                        val altCount = extraAlternatives.size
+                        val altA11y = if (isAltsExpanded) "Hide alternatives" else altsSummary.ifBlank { "Show $altCount alternatives" }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = cs.primary.copy(alpha = if (rtr.isDark) 0.16f else 0.12f),
+                            modifier = Modifier
+                                .height(24.dp)
+                                .defaultMinSize(minWidth = 28.dp)
+                                .clickable(role = Role.Button, onClick = toggleAlts)
+                                .semantics {
+                                    contentDescription = altA11y
+                                    stateDescription = if (isAltsExpanded) "Expanded" else "Collapsed"
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.padding(
+                                    start = if (!isAltsExpanded) 8.dp else 6.dp,
+                                    end = 6.dp,
+                                ),
+                            ) {
+                                if (!isAltsExpanded) {
+                                    Text(
+                                        text = "+$altCount",
+                                        style = MaterialTheme.typography.labelSmall.tnum(),
+                                        color = cs.primary,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = if (isAltsExpanded) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
+                                    contentDescription = null,
+                                    tint = cs.primary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                    }
                 }
                 }
 
-                if (hasMiniCascade && miniCascade != null) {
-                    val mcTotal = miniCascade.branches.size
-                    val mcHasTopFb = miniCascade.branches.any { it.isTopFallback }
-                    val mcToggleLabel = when {
-                        isFbExpanded && mcHasTopFb && mcTotal == 1 -> "Hide fallback"
-                        isFbExpanded -> "Hide alternatives"
-                        mcHasTopFb && mcTotal > 1 -> "Plan B + ${mcTotal - 1} more"
-                        mcHasTopFb -> "Show Plan B fallback"
-                        mcTotal == 1 -> "Show 1 alternative"
-                        else -> "Show $mcTotal alternatives"
-                    }
-                    HorizontalDivider(color = rtr.cardBorder.copy(alpha = 0.7f))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clickable(role = Role.Button, onClick = toggleFb)
-                            .semantics { stateDescription = if (isFbExpanded) "Expanded" else "Collapsed" }
-                            .padding(horizontal = RtrTokens.CardPadding, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = mcToggleLabel,
-                            style = MaterialTheme.typography.labelLarge.tnum(),
-                            color = cs.primary,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp),
-                        )
-                        Icon(
-                            imageVector = if (isFbExpanded) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
-                            contentDescription = null,
-                            tint = cs.primary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                } else if (extraAlternatives.isNotEmpty()) {
-                    HorizontalDivider(color = rtr.cardBorder.copy(alpha = 0.7f))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clickable(role = Role.Button, onClick = toggleAlts)
-                            .semantics { stateDescription = if (isAltsExpanded) "Expanded" else "Collapsed" }
-                            .padding(horizontal = RtrTokens.CardPadding, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = altsSummary,
-                            style = MaterialTheme.typography.labelLarge.tnum(),
-                            color = cs.primary,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp),
-                        )
-                        Icon(
-                            imageVector = if (isAltsExpanded) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
-                            contentDescription = null,
-                            tint = cs.primary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+                if (!hasMiniCascade && extraAlternatives.isNotEmpty()) {
                     AnimatedVisibility(visible = isAltsExpanded) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             extraAlternatives.forEach { alt ->
