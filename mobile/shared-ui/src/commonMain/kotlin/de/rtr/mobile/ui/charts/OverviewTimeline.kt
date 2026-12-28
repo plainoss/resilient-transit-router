@@ -1132,6 +1132,8 @@ private fun MiniCascadeTimeline(
         }
     }
     val hasAnyOverrun = legOverruns.any { it >= 4 }
+    val legIndicators = remember(legs) { legs.map { legEstIndicator(it) } }
+    val hasAnyDelayBadge = legIndicators.any { it != null }
 
     Surface(
         modifier = modifier
@@ -1184,8 +1186,32 @@ private fun MiniCascadeTimeline(
             }
         }
         val gapLabelH = gapLabelLayouts.maxOfOrNull { it?.size?.height ?: 0 } ?: 0
-        val padTopPx = if (hasAnyGapLabel) {
-            with(density) { 4.dp.roundToPx() } + gapLabelH + with(density) { 1.5.dp.roundToPx() }
+        val delayBadgeStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+            fontSize = 9.sp,
+            lineHeight = 10.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        val legDelayLayouts = remember(legIndicators, delayBadgeStyle, textMeasurer) {
+            legIndicators.map { ind ->
+                if (ind != null) {
+                    val txt = if (ind.isCanceled) "Canc" else ind.text
+                    textMeasurer.measure(
+                        txt,
+                        style = delayBadgeStyle,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                } else null
+            }
+        }
+        val delayPadV = with(density) { 1.dp.roundToPx() }
+        val delayPadH = with(density) { 4.dp.roundToPx() }
+        val delayBadgeH = if (hasAnyDelayBadge) {
+            (legDelayLayouts.maxOfOrNull { it?.size?.height ?: 0 } ?: 0) + delayPadV * 2
+        } else 0
+        val topMetaH = max(gapLabelH, delayBadgeH)
+        val padTopPx = if (hasAnyGapLabel || hasAnyDelayBadge) {
+            with(density) { 4.dp.roundToPx() } + topMetaH + with(density) { 2.dp.roundToPx() }
         } else {
             with(density) { 7.dp.roundToPx() }
         }
@@ -1497,6 +1523,45 @@ private fun MiniCascadeTimeline(
                                     textLayoutResult = layout,
                                     color = gapMetas[i].labelColor,
                                     topLeft = Offset(x, yTop),
+                                )
+                            }
+                        }
+
+                        // Per-leg live/estimated delay badges centered above Plan A pills
+                        if (hasAnyDelayBadge) {
+                            val badgeGapY = 2.dp.toPx()
+                            val padHF = delayPadH.toFloat()
+                            val padVF = delayPadV.toFloat()
+                            for (i in legDelayLayouts.indices) {
+                                val layout = legDelayLayouts[i] ?: continue
+                                val ind = legIndicators.getOrNull(i) ?: continue
+                                val lx = geom.legXs.getOrNull(i) ?: continue
+                                val lw = geom.legWs.getOrNull(i) ?: continue
+                                val pillW = layout.size.width + padHF * 2f
+                                val pillH = layout.size.height + padVF * 2f
+                                val cx = lx + lw / 2f
+                                val px = (cx - pillW / 2f).coerceIn(0f, (size.width - pillW).coerceAtLeast(0f))
+                                val py = (geom.row1Top - badgeGapY - pillH).coerceAtLeast(1f)
+                                val bg = if (ind.isCanceled || ind.severe) {
+                                    rtrColors.badContainer
+                                } else {
+                                    rtrColors.warnContainer
+                                }
+                                val fg = if (ind.isCanceled || ind.severe) {
+                                    rtrColors.bad
+                                } else {
+                                    rtrColors.warn
+                                }
+                                drawRoundRect(
+                                    color = bg,
+                                    topLeft = Offset(px, py),
+                                    size = Size(pillW, pillH),
+                                    cornerRadius = CornerRadius(pillH / 2f, pillH / 2f),
+                                )
+                                drawText(
+                                    textLayoutResult = layout,
+                                    color = fg,
+                                    topLeft = Offset(px + padHF, py + padVF),
                                 )
                             }
                         }

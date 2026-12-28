@@ -2120,6 +2120,34 @@ a {
   padding-top: 16px;
 }
 
+.mc-box.has-delay-badges {
+  padding-top: 20px;
+}
+
+.mc-delay-badge {
+  position: absolute;
+  bottom: calc(100% + 2px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  padding: 1px 4px;
+  border-radius: 999px;
+  font-size: 9px;
+  line-height: 1.1;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  background: var(--mid-soft);
+  color: var(--mid);
+  box-shadow: 0 0 0 1px var(--md-sys-color-surface);
+}
+
+.mc-delay-badge.is-bad {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
 .mc-box.is-open {
   border-color: var(--md-sys-color-outline);
   padding-bottom: 4px;

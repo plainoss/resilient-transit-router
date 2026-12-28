@@ -275,6 +275,8 @@ function MiniCascadeTimeline({
     [legs, showDelayShadows]
   );
   const hasAnyOverrun = legOverruns.some((ov) => ov >= 4);
+  const legIndicators = useMemo(() => legs.map((lg) => legEstIndicator(lg)), [legs]);
+  const hasAnyDelayBadge = legIndicators.some(Boolean);
 
   const legDurations = useMemo(
     () => legs.map((lg) => Math.max(1, legEffArr(lg) - legEffDep(lg))),
@@ -713,8 +715,14 @@ function MiniCascadeTimeline({
     <div className="overview-tl-wrap">
       <div
         ref={boxRef}
-        className={`mc-box${hasAnyOverrun ? ' has-overrun' : ''}${hasAnyGapLabel ? ' has-gap-labels' : ''}${fbExpanded ? ' is-open' : ''}`}
-        style={hasAnyGapLabel && geom.gapTopPad > 16 ? { paddingTop: `${geom.gapTopPad}px` } : undefined}
+        className={`mc-box${hasAnyOverrun ? ' has-overrun' : ''}${hasAnyGapLabel ? ' has-gap-labels' : ''}${hasAnyDelayBadge ? ' has-delay-badges' : ''}${fbExpanded ? ' is-open' : ''}`}
+        style={
+          hasAnyDelayBadge
+            ? { paddingTop: `${Math.max(20, geom.gapTopPad)}px` }
+            : hasAnyGapLabel && geom.gapTopPad > 16
+            ? { paddingTop: `${geom.gapTopPad}px` }
+            : undefined
+        }
         data-testid="mini-cascade"
       >
         {/* Offscreen natural-width ruler for Plan A & fallback pill compaction */}
@@ -829,6 +837,7 @@ function MiniCascadeTimeline({
               const dashStyle = hasAllocated
                 ? { flex: `0 0 ${gapW}px`, width: `${gapW}px` }
                 : { flex: `0 1 ${gapW}px`, width: `${gapW}px` };
+              const ind = legIndicators[i] ?? null;
               return (
                 <Fragment key={`leg-${lg.trip_id}-${i}`}>
                   <span
@@ -836,6 +845,14 @@ function MiniCascadeTimeline({
                     className="mc-pill-wrap"
                     style={legWrapStyle}
                   >
+                    {ind && (
+                      <span
+                        className={`mc-delay-badge${ind.isCanceled || ind.severe ? ' is-bad' : ' is-mid'}${ind.agreed && !ind.isCanceled ? ' is-live' : ''}`}
+                        aria-hidden="true"
+                      >
+                        {ind.isCanceled ? 'Canc' : ind.text}
+                      </span>
+                    )}
                     <span
                       className={`mc-pill is-plan-a${compactChain ? ' is-compact' : ''}${isDashed ? ' is-dashed' : ''}`}
                       style={{
