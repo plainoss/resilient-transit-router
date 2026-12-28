@@ -932,10 +932,6 @@ function MiniCascadeTimeline({
               : b.ownTransfers != null
               ? `${b.ownTransfers} chg`
               : '—';
-            const margTxt =
-              fbExpanded && !geom.hideMarg && b.cumProb != null && b.jointProb != null && b.jointProb > 0
-                ? `+${fmtScenarioProb(b.jointProb)}`
-                : '';
             const staticSub =
               fbExpanded && b.openDepId == null ? buildStaticFallbackSubline(it, b) : '';
             const canOpen = fbExpanded && b.openDepId != null && Boolean(onOpenBranch) && !loading;
@@ -1024,12 +1020,9 @@ function MiniCascadeTimeline({
                   }}
                   className={`mc-fb-right${fbExpanded || (b.cumProb != null && model.isHotRisk) ? ' is-hot' : ''}`}
                   title={
-                    b.cumProb != null && b.jointProb != null
-                      ? `${pct(b.cumProb)} cumulative (+${fmtScenarioProb(b.jointProb)} this branch)`
-                      : undefined
+                    b.cumProb != null ? `${pct(b.cumProb)} cumulative` : undefined
                   }
                 >
-                  {margTxt && <span className="mc-delta">{margTxt}</span>}
                   <span className={pctCls}>{pctTxt}</span>
                   {showPlusBadge && (
                     <span className="mc-plus-badge">+{model.extraBranchCount}</span>

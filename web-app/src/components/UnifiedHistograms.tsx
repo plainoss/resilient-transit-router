@@ -869,8 +869,8 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                         : [];
                     const planACum = cumCondProbs[0] ?? null;
                     const planACumTxt =
-                      planACum != null && tn.catch_prob != null && planACum - tn.catch_prob >= 0.005
-                        ? `${fmtScenarioProb(planACum)} (+${pct(tn.catch_prob)})`
+                      planACum != null
+                        ? fmtScenarioProb(planACum)
                         : tn.catch_prob != null
                         ? pct(tn.catch_prob)
                         : '—';

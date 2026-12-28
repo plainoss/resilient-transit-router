@@ -659,8 +659,8 @@ fun UnifiedHistograms(
                             } else emptyList()
                             val fbCum = cumCondList.getOrNull(activeOut)
                             val fbArr = fb.scheduledFinalArrMin?.toDouble() ?: fb.expectedFinalArrMin
-                            val probDetail = if (fbCum != null && fb.triggerProb != null) {
-                                "${PlannerDomain.fmtScenarioProb(fbCum)} by ${BerlinClock.fmtTime(fbArr)} · +${PlannerDomain.fmtScenarioProb(fb.triggerProb)}"
+                            val probDetail = if (fbCum != null) {
+                                "${PlannerDomain.fmtScenarioProb(fbCum)} by ${BerlinClock.fmtTime(fbArr)}"
                             } else {
                                 PlannerDomain.fmtScenarioProb(fb.triggerProb ?: fb.jointProb)
                             }

@@ -2413,17 +2413,6 @@ a {
   color: var(--bad);
 }
 
-.mc-delta {
-  font-size: 10px;
-  line-height: 12px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  color: var(--md-sys-color-on-surface-variant);
-  white-space: nowrap;
-  flex-shrink: 0;
-  margin-right: 2px;
-}
-
 .mc-plus-badge {
   display: inline-flex;
   align-items: center;

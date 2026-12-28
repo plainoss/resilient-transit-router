@@ -1299,10 +1299,7 @@ private fun MiniCascadeTimeline(
                     b.ownTransfers != null -> "${b.ownTransfers} chg"
                     else -> "—"
                 }
-                val jp = b.jointProb
-                val margTxt = if (fbExpanded && b.cumProb != null && jp != null && jp > 0.0) {
-                    "+${PlannerDomain.fmtScenarioProb(jp)}"
-                } else ""
+                val margTxt = ""
                 val pctColor = when {
                     b.isCanceled -> rtrColors.bad
                     isPast -> cs.onSurfaceVariant

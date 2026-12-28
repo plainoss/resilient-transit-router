@@ -324,10 +324,10 @@ fun RecoverySheet(
                                 }
                                 val cumCond = serverFbProbs[cand.tripId]
                                 val probBadgeText = when {
-                                    cumCond != null && cand.triggerProb != null -> {
+                                    cumCond != null -> {
                                         val arrMin = cand.scheduledFinalArrMin?.toDouble() ?: cand.expectedFinalArrMin
                                         val byTxt = arrMin?.let { " by ${BerlinClock.fmtTime(it)}" }.orEmpty()
-                                        "${PlannerDomain.fmtScenarioProb(cumCond)}$byTxt (+${PlannerDomain.fmtScenarioProb(cand.triggerProb)})"
+                                        "${PlannerDomain.fmtScenarioProb(cumCond)}$byTxt"
                                     }
                                     cand.jointProb != null -> "${PlannerDomain.fmtScenarioProb(cand.jointProb)} overall"
                                     else -> null
