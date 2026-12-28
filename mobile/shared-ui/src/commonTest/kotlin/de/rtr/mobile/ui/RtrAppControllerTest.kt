@@ -1334,7 +1334,7 @@ class RtrAppControllerTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val diag = RedactedDiagnosticLog()
         val endpoint = MutableEndpointProvider(isDebug = true)
-        val today = BerlinClock.berlinTodayISO()
+        val today = "2099-01-15"
 
         fun itin(
             id: String,
@@ -1430,6 +1430,7 @@ class RtrAppControllerTest {
                 it.copy(
                     from = "Mannheim Hbf",
                     to = "Stuttgart Hbf",
+                    date = today,
                     time = "12:00",
                     winStart = 720,
                     winSpan = 180,

@@ -4,6 +4,7 @@ import type { LegInfo, ResilientItinerary } from '../types';
 import {
   buildMiniCascadeBranches,
   classifyTransitProduct,
+  computeMiniCascadeRowLayout,
   fmtDur,
   fmtScenarioProb,
   fmtTime,
@@ -16,9 +17,11 @@ import {
   legEffDep,
   legEstArrDelay,
   legShadowOverrun,
+  miniCascadeGapWidth,
   pct,
   productColors,
   shortHubName,
+  shouldShowMiniCascadeGapLabel,
   topFallbackOf,
   transferRiskAssessment,
 } from '../utils';
@@ -185,6 +188,10 @@ interface MultiElbowGeom {
   visibleCounts: number[];
   useCompactLabels: boolean;
   hideMarg: boolean;
+  legWidths: number[];
+  gapWidths: number[];
+  gapLabelLefts: Array<number | null>;
+  gapTopPad: number;
 }
 
 function buildStaticFallbackSubline(
@@ -234,6 +241,7 @@ function MiniCascadeTimeline({
   loading?: boolean;
 }) {
   const boxRef = useRef<HTMLDivElement>(null);
+  const chainRef = useRef<HTMLDivElement>(null);
   const splitPillRef = useRef<HTMLSpanElement>(null);
   const rowARef = useRef<HTMLDivElement>(null);
   const branchRowRefs = useRef<Array<HTMLElement | null>>([]);
@@ -268,6 +276,33 @@ function MiniCascadeTimeline({
   );
   const hasAnyOverrun = legOverruns.some((ov) => ov >= 4);
 
+  const legDurations = useMemo(
+    () => legs.map((lg) => Math.max(1, legEffArr(lg) - legEffDep(lg))),
+    [legs]
+  );
+  const gapMetas = useMemo(
+    () =>
+      legs.slice(0, Math.max(0, legs.length - 1)).map((_, i) => {
+        const tn = tns[i];
+        const buf = tn ? tn.effective_buffer_min ?? tn.scheduled_buffer_min : null;
+        const showLabel = buf != null && shouldShowMiniCascadeGapLabel(buf);
+        const label = showLabel
+          ? tn?.is_delayed_earlier_catch
+            ? `~${buf}m`
+            : `${buf}m`
+          : '';
+        const risk = tn ? transferRiskAssessment(it, tn, i) : null;
+        return {
+          buf: buf ?? 10,
+          showLabel,
+          label,
+          level: risk?.level === 'bad' ? 'bad' : risk?.level === 'mid' ? 'mid' : 'ok',
+        };
+      }),
+    [it, legs, tns]
+  );
+  const hasAnyGapLabel = gapMetas.some((g) => g.showLabel);
+
   const legA11y = useMemo(() => {
     const chain = legs
       .map((lg) => {
@@ -288,6 +323,10 @@ function MiniCascadeTimeline({
     visibleCounts: displayBranches.map((b) => b.legItems.length),
     useCompactLabels: legs.length >= 4,
     hideMarg: false,
+    legWidths: [],
+    gapWidths: [],
+    gapLabelLefts: [],
+    gapTopPad: 16,
   });
 
   const compactChain = legs.length >= 4;
@@ -305,6 +344,11 @@ function MiniCascadeTimeline({
       }),
     [displayBranches, useCompactLabels]
   );
+
+  const legDurKey = legDurations.map((d) => Math.round(d)).join(',');
+  const gapBufKey = gapMetas.map((g) => `${g.buf}:${g.showLabel ? g.label : ''}`).join(',');
+  const legWidthsKey = geom.legWidths.join(',');
+  const gapWidthsKey = geom.gapWidths.join(',');
 
   const splitHasOverrun = trunkSplitIdx >= 0 && (legOverruns[trunkSplitIdx] ?? 0) >= 4;
   const legLabelKey = legs
@@ -339,6 +383,84 @@ function MiniCascadeTimeline({
 
       const nextCompactLabels = legs.length >= 4 || (legs.length >= 3 && svgW < 310);
       const nextHideMarg = fbExpanded && svgW < 280;
+
+      // Measure Plan A natural pill widths & compute Option C ("Ride-scaled + capped gaps") widths.
+      const chainEl = chainRef.current;
+      const chainW = chainEl ? Math.floor(chainEl.clientWidth) : 0;
+      let nextLegWidths: number[] = [];
+      let nextGapWidths: number[] = [];
+      let nextGapLabelLefts: Array<number | null> = [];
+      let nextGapTopPad = 16;
+      if (chainW > 0 && legs.length > 0) {
+        const aPillNodes = measureEl
+          ? Array.from(measureEl.querySelectorAll<HTMLElement>('[data-mc-m="a-pill"]'))
+          : [];
+        const legMinWidths = legs.map((lg, i) => {
+          const measured = aPillNodes[i] ? Math.ceil(aPillNodes[i].getBoundingClientRect().width) : 0;
+          if (measured > 0) return measured;
+          const rawLabel = formatTrainLabel(lg.route_short, lg.train_cat);
+          const lbl = nextCompactLabels ? rawLabel.replace(/\s+/g, '') : rawLabel;
+          return Math.ceil(estTextWidth(lbl, compactChain ? 9.5 : 11.5) + (compactChain ? 11 : 16));
+        });
+        const allocated = computeMiniCascadeRowLayout({
+          chainWidth: chainW,
+          legDurations,
+          legMinWidths,
+          gapBuffers: gapMetas.map((g) => g.buf),
+        });
+        nextLegWidths = allocated.legWidths;
+        nextGapWidths = allocated.gapWidths;
+
+        // Compute centered, clamped, non-overlapping positions for visible gap labels (buf <= 10 || buf >= 30).
+        nextGapLabelLefts = gapMetas.map(() => null);
+        if (hasAnyGapLabel && nextGapWidths.length > 0) {
+          const gapLabelNodes = measureEl
+            ? Array.from(measureEl.querySelectorAll<HTMLElement>('[data-mc-m="gap-lbl"]'))
+            : [];
+          const items: Array<{ i: number; left: number; w: number }> = [];
+          let maxGapLblH = 0;
+          let xCur = 0;
+          for (let i = 0; i < nextGapWidths.length; i++) {
+            xCur += nextLegWidths[i] ?? 0;
+            const gw = nextGapWidths[i];
+            const gm = gapMetas[i];
+            if (gm.showLabel) {
+              const node = gapLabelNodes[i];
+              const rect = node ? node.getBoundingClientRect() : null;
+              const measuredW = rect ? Math.ceil(rect.width) : 0;
+              if (rect && rect.height > maxGapLblH) maxGapLblH = rect.height;
+              const lw = measuredW > 0 ? measuredW : Math.ceil(estTextWidth(gm.label, 9) + 2);
+              const center = xCur + gw / 2;
+              const left = Math.max(0, Math.min(Math.max(0, chainW - lw), center - lw / 2));
+              items.push({ i, left, w: lw });
+            }
+            xCur += gw;
+          }
+          if (maxGapLblH > 0) {
+            // 1.5px offset above .mc-chain + 4px breathing room below top border
+            nextGapTopPad = Math.max(16, Math.ceil(maxGapLblH + 5.5));
+          }
+          const lblGap = 3;
+          for (let k = 1; k < items.length; k++) {
+            const minLeft = items[k - 1].left + items[k - 1].w + lblGap;
+            if (items[k].left < minLeft) items[k].left = minLeft;
+          }
+          if (items.length > 0) {
+            const last = items[items.length - 1];
+            const overflow = last.left + last.w - chainW;
+            if (overflow > 0) {
+              last.left = Math.max(0, last.left - overflow);
+              for (let k = items.length - 2; k >= 0; k--) {
+                const maxLeft = items[k + 1].left - items[k].w - lblGap;
+                if (items[k].left > maxLeft) items[k].left = Math.max(0, maxLeft);
+              }
+            }
+          }
+          for (const item of items) {
+            nextGapLabelLefts[item.i] = Math.round(item.left * 10) / 10;
+          }
+        }
+      }
 
       const splitRect = splitEl.getBoundingClientRect();
       const rowARect = rowAEl.getBoundingClientRect();
@@ -515,7 +637,14 @@ function MiniCascadeTimeline({
         prev.paths.length === paths.length &&
         prev.paths.every((p, i) => p === paths[i]) &&
         prev.visibleCounts.length === visibleCounts.length &&
-        prev.visibleCounts.every((v, i) => v === visibleCounts[i])
+        prev.visibleCounts.every((v, i) => v === visibleCounts[i]) &&
+        prev.legWidths.length === nextLegWidths.length &&
+        prev.legWidths.every((v, i) => v === nextLegWidths[i]) &&
+        prev.gapWidths.length === nextGapWidths.length &&
+        prev.gapWidths.every((v, i) => v === nextGapWidths[i]) &&
+        prev.gapLabelLefts.length === nextGapLabelLefts.length &&
+        prev.gapLabelLefts.every((v, i) => v === nextGapLabelLefts[i]) &&
+        prev.gapTopPad === nextGapTopPad
           ? prev
           : {
               w: svgW,
@@ -526,6 +655,10 @@ function MiniCascadeTimeline({
               visibleCounts,
               useCompactLabels: nextCompactLabels,
               hideMarg: nextHideMarg,
+              legWidths: nextLegWidths,
+              gapWidths: nextGapWidths,
+              gapLabelLefts: nextGapLabelLefts,
+              gapTopPad: nextGapTopPad,
             }
       );
     };
@@ -557,6 +690,13 @@ function MiniCascadeTimeline({
     trunkSplitIdx,
     legs.length,
     legLabelKey,
+    legDurKey,
+    gapBufKey,
+    legWidthsKey,
+    gapWidthsKey,
+    geom.gapTopPad,
+    hasAnyGapLabel,
+    compactChain,
     branchKey,
     okPctTxt,
     hasAnyBranchChevron,
@@ -573,11 +713,30 @@ function MiniCascadeTimeline({
     <div className="overview-tl-wrap">
       <div
         ref={boxRef}
-        className={`mc-box${hasAnyOverrun ? ' has-overrun' : ''}${fbExpanded ? ' is-open' : ''}`}
+        className={`mc-box${hasAnyOverrun ? ' has-overrun' : ''}${hasAnyGapLabel ? ' has-gap-labels' : ''}${fbExpanded ? ' is-open' : ''}`}
+        style={hasAnyGapLabel && geom.gapTopPad > 16 ? { paddingTop: `${geom.gapTopPad}px` } : undefined}
         data-testid="mini-cascade"
       >
-        {/* Offscreen natural-width ruler for fallback pill compaction */}
+        {/* Offscreen natural-width ruler for Plan A & fallback pill compaction */}
         <div ref={fbMeasureRef} className="mc-measure" aria-hidden="true">
+          {legs.map((lg, i) => {
+            const rawLabel = formatTrainLabel(lg.route_short, lg.train_cat);
+            const label = useCompactLabels ? rawLabel.replace(/\s+/g, '') : rawLabel;
+            return (
+              <span
+                key={`ap-${lg.trip_id}-${i}`}
+                data-mc-m="a-pill"
+                className={`mc-pill${compactChain ? ' is-compact' : ''}`}
+              >
+                {label}
+              </span>
+            );
+          })}
+          {gapMetas.map((gm, i) => (
+            <span key={`gl-${i}`} data-mc-m="gap-lbl" className="mc-gap-lbl is-measure">
+              {gm.showLabel ? gm.label : ''}
+            </span>
+          ))}
           {displayItemsPerBranch.map(({ prefix, legs: items }, bi) => {
             const b = displayBranches[bi];
             const isDiffFirst = b.isDifferentFirstTrain || b.splitIdx < 0;
@@ -643,28 +802,42 @@ function MiniCascadeTimeline({
         )}
 
         <div ref={rowARef} className="mc-row-a" aria-label={legA11y}>
-          <div className="mc-chain">
+          <div ref={chainRef} className="mc-chain">
             {legs.map((lg, i) => {
               const rawLabel = formatTrainLabel(lg.route_short, lg.train_cat);
               const label = useCompactLabels ? rawLabel.replace(/\s+/g, '') : rawLabel;
               const clr = productColors(classifyTransitProduct(rawLabel, lg.train_cat));
               const ov = legOverruns[i] ?? 0;
-              const tn = tns[i];
-              const risk = i < tns.length && tn ? transferRiskAssessment(it, tn, i) : null;
-              const buf = tn ? tn.effective_buffer_min ?? tn.scheduled_buffer_min : 10;
-              const dashWeight = Math.min(32, Math.max(6, buf));
+              const gm = gapMetas[i];
               const isSplit = trunkSplitIdx >= 0 ? i === trunkSplitIdx : i === 0;
               const isDashed = Boolean(lg.live_canceled || lg.is_delayed_earlier_catch);
               const dashBorderClr = lg.live_canceled ? 'var(--bad)' : 'var(--mid)';
               const ovW = Math.min(24, Math.max(6, Math.round(ov * 0.9)));
+              const hasAllocated = geom.legWidths.length === legs.length;
+              const estMinW = Math.ceil(
+                estTextWidth(label, compactChain ? 9.5 : 11.5) + (compactChain ? 11 : 16)
+              );
+              const legWrapStyle = hasAllocated
+                ? { flex: `0 0 ${geom.legWidths[i]}px`, width: `${geom.legWidths[i]}px` }
+                : { flex: `${Math.round(legDurations[i] ?? 1)} 1 ${estMinW}px`, minWidth: `${estMinW}px` };
+              const gapW =
+                i < legs.length - 1
+                  ? hasAllocated && geom.gapWidths.length === legs.length - 1
+                    ? geom.gapWidths[i]
+                    : miniCascadeGapWidth(gm?.buf ?? 10)
+                  : 0;
+              const dashStyle = hasAllocated
+                ? { flex: `0 0 ${gapW}px`, width: `${gapW}px` }
+                : { flex: `0 1 ${gapW}px`, width: `${gapW}px` };
               return (
                 <Fragment key={`leg-${lg.trip_id}-${i}`}>
                   <span
                     ref={isSplit ? splitPillRef : undefined}
                     className="mc-pill-wrap"
+                    style={legWrapStyle}
                   >
                     <span
-                      className={`mc-pill${compactChain ? ' is-compact' : ''}${isDashed ? ' is-dashed' : ''}`}
+                      className={`mc-pill is-plan-a${compactChain ? ' is-compact' : ''}${isDashed ? ' is-dashed' : ''}`}
                       style={{
                         background: clr.bg,
                         color: clr.fg,
@@ -685,19 +858,39 @@ function MiniCascadeTimeline({
                   {i < legs.length - 1 && (
                     <span
                       className={`mc-dash${
-                        risk?.level === 'bad'
+                        gm?.level === 'bad'
                           ? ' is-bad'
-                          : risk?.level === 'mid'
+                          : gm?.level === 'mid'
                           ? ' is-mid'
                           : ''
                       }`}
-                      style={{ flexGrow: dashWeight }}
+                      style={dashStyle}
+                      data-testid="mc-dash"
+                      data-gap-min={gm?.buf ?? 10}
                       aria-hidden="true"
                     />
                   )}
                 </Fragment>
               );
             })}
+            {hasAnyGapLabel &&
+              gapMetas.map((gm, i) => {
+                if (!gm.showLabel) return null;
+                const left = geom.gapLabelLefts[i];
+                if (left == null) return null;
+                return (
+                  <span
+                    key={`gl-${i}`}
+                    className={`mc-gap-lbl${
+                      gm.level === 'bad' ? ' is-bad' : gm.level === 'mid' ? ' is-mid' : ''
+                    }`}
+                    style={{ left: `${left.toFixed(1)}px` }}
+                    aria-hidden="true"
+                  >
+                    {gm.label}
+                  </span>
+                );
+              })}
           </div>
           <span className={`mc-pct mc-pct-a${hasAnyBranchChevron ? ' has-chev-pad' : ''}`}>
             {okPctTxt}

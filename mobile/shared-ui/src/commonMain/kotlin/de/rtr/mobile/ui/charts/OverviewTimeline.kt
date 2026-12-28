@@ -657,6 +657,7 @@ private fun MiniProductPill(
         fontWeight = FontWeight.Bold,
     )
     Box(
+        contentAlignment = Alignment.Center,
         modifier = modifier
             .background(color = clr.bg, shape = shape)
             .then(
@@ -1016,6 +1017,15 @@ private fun buildStaticFallbackSubline(
     return parts.joinToString(" · ")
 }
 
+private data class MiniGapMeta(
+    val buf: Int,
+    val showLabel: Boolean,
+    val label: String,
+    val color: Color,
+    val labelColor: Color,
+    val isBad: Boolean,
+)
+
 @Composable
 private fun MiniCascadeTimeline(
     itinerary: ResilientItinerary,
@@ -1083,23 +1093,39 @@ private fun MiniCascadeTimeline(
         else -> cs.outline
     }
 
-    val connectorColors = remember(itinerary, tns, rtrColors, cs) {
-        tns.mapIndexed { i, tn ->
-            val risk = PlannerDomain.transferRiskAssessment(itinerary, tn, i)
-            val clr = when (risk.level) {
+    val legDurations = remember(legs) {
+        legs.map { lg -> max(1.0, PlannerDomain.legEffArr(lg) - PlannerDomain.legEffDep(lg)) }
+    }
+    val gapMetas = remember(itinerary, legs, tns, rtrColors, cs) {
+        List(max(0, legs.size - 1)) { i ->
+            val tn = tns.getOrNull(i)
+            val risk = if (tn != null) PlannerDomain.transferRiskAssessment(itinerary, tn, i) else null
+            val clr = when (risk?.level) {
                 RiskLevel.BAD -> rtrColors.bad
                 RiskLevel.MID -> rtrColors.warn
                 else -> cs.outline
             }
-            clr to (risk.level == RiskLevel.BAD)
+            val lblClr = when (risk?.level) {
+                RiskLevel.BAD -> rtrColors.bad
+                RiskLevel.MID -> rtrColors.warn
+                else -> cs.onSurfaceVariant
+            }
+            val buf = tn?.let { it.effectiveBufferMin ?: it.scheduledBufferMin }
+            val showLbl = buf != null && PlannerDomain.shouldShowMiniCascadeGapLabel(buf)
+            val lbl = if (showLbl) {
+                if (tn.isDelayedEarlierCatch == true) "~${buf}m" else "${buf}m"
+            } else ""
+            MiniGapMeta(
+                buf = buf ?: 10,
+                showLabel = showLbl,
+                label = lbl,
+                color = clr,
+                labelColor = lblClr,
+                isBad = risk?.level == RiskLevel.BAD,
+            )
         }
     }
-    val connectorWeights = remember(tns) {
-        tns.map { tn ->
-            val buf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
-            buf.coerceIn(6, 32).toFloat()
-        }
-    }
+    val hasAnyGapLabel = gapMetas.any { it.showLabel }
     val legOverruns = remember(legs, showDelayShadows) {
         legs.map { lg ->
             if (showDelayShadows && !lg.liveCanceled) PlannerDomain.legShadowOverrun(lg) else 0
@@ -1119,6 +1145,7 @@ private fun MiniCascadeTimeline(
             object {
                 var legXs = IntArray(legs.size)
                 var legWs = IntArray(legs.size)
+                var gapLabelXs = FloatArray(max(0, legs.size - 1)) { Float.NaN }
                 var row1Top = 0
                 var row1Bottom = 0
                 var splitLegBottom = 0f
@@ -1132,19 +1159,40 @@ private fun MiniCascadeTimeline(
             }
         }
 
-        val minDashPx = with(density) { 8.dp.roundToPx() }
         val pctGapPx = with(density) { 8.dp.roundToPx() }
         val elbowWPx = with(density) { 14.dp.roundToPx() }
         val elbowGapPx = with(density) { 5.dp.roundToPx() }
         val rowGapPx = with(density) { (if (hasAnyOverrun) 10.dp else 6.dp).roundToPx() }
         val branchGapPx = with(density) { 2.dp.roundToPx() }
-        val padTopPx = with(density) { 7.dp.roundToPx() }
+        val textMeasurer = rememberTextMeasurer()
+        val fontScale = density.fontScale
+        val gapLabelStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+            fontSize = 9.sp,
+            lineHeight = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        val gapLabelLayouts = remember(gapMetas, gapLabelStyle, textMeasurer) {
+            gapMetas.map { gm ->
+                if (gm.showLabel) {
+                    textMeasurer.measure(
+                        gm.label,
+                        style = gapLabelStyle,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                } else null
+            }
+        }
+        val gapLabelH = gapLabelLayouts.maxOfOrNull { it?.size?.height ?: 0 } ?: 0
+        val padTopPx = if (hasAnyGapLabel) {
+            with(density) { 4.dp.roundToPx() } + gapLabelH + with(density) { 1.5.dp.roundToPx() }
+        } else {
+            with(density) { 7.dp.roundToPx() }
+        }
         val padBottomPx = with(density) { (if (fbExpanded) 2.dp else 5.dp).roundToPx() }
         val sidePadPx = with(density) { 8.dp.roundToPx() }
         val fbTouchMinHPx = with(density) { (if (fbExpanded) 36.dp else 32.dp).roundToPx() }
         val collapseMinHPx = with(density) { 32.dp.roundToPx() }
-        val textMeasurer = rememberTextMeasurer()
-        val fontScale = density.fontScale
 
         val pctStyle = MaterialTheme.typography.labelSmall.tnum().copy(
             fontSize = 11.sp,
@@ -1424,18 +1472,34 @@ private fun MiniCascadeTimeline(
                         val dashOff = 2.dp.toPx()
                         val dashEffect = PathEffect.dashPathEffect(floatArrayOf(dashOn, dashOff))
 
-                        // Row 1 dashed transfer connectors
-                        for (i in 0 until min(geom.legXs.size - 1, connectorColors.size)) {
+                        // Row 1 dashed transfer connectors (Option C: capped gaps, zero slack stretching)
+                        for (i in 0 until min(geom.legXs.size - 1, gapMetas.size)) {
                             val x1 = (geom.legXs[i] + geom.legWs[i]).toFloat()
                             val x2 = geom.legXs[i + 1].toFloat()
                             if (x2 - x1 >= 2f) {
-                                val (clr, isBad) = connectorColors[i]
+                                val gm = gapMetas[i]
                                 drawLine(
-                                    color = clr,
+                                    color = gm.color,
                                     start = Offset(x1, geom.row1MidY),
                                     end = Offset(x2, geom.row1MidY),
-                                    strokeWidth = (if (isBad) 2.2.dp else 1.5.dp).toPx(),
+                                    strokeWidth = (if (gm.isBad) 2.2.dp else 1.5.dp).toPx(),
                                     pathEffect = dashEffect,
+                                )
+                            }
+                        }
+
+                        // Compact inline minute labels above tight (<= 10m) or long (>= 30m) transfers
+                        if (hasAnyGapLabel) {
+                            val gapOffY = 1.5.dp.toPx()
+                            for (i in gapLabelLayouts.indices) {
+                                val layout = gapLabelLayouts[i] ?: continue
+                                val x = geom.gapLabelXs.getOrNull(i) ?: continue
+                                if (x.isNaN()) continue
+                                val yTop = (geom.row1Top - gapOffY - layout.size.height).coerceAtLeast(1f)
+                                drawText(
+                                    textLayoutResult = layout,
+                                    color = gapMetas[i].labelColor,
+                                    topLeft = Offset(x, yTop),
                                 )
                             }
                         }
@@ -1732,61 +1796,24 @@ private fun MiniCascadeTimeline(
                 )
                 val chainW = (maxW - rightColW - pctGapPx).coerceAtLeast(1)
 
-                // Measure Plan A leg pills with water-fill allocation so short pills keep natural width.
+                // Option C ("Ride-scaled + capped gaps"): pills scale by effective ride duration with
+                // natural-width floors; transfer connectors stay capped at 6..46dp and never stretch.
                 val natLegWs = (0 until nLegs).map { i ->
                     measurables[i].maxIntrinsicWidth(Constraints.Infinity).coerceIn(1, chainW)
                 }
-                val minTotalGaps = max(0, nLegs - 1) * minDashPx
-                val natLegSum = natLegWs.sum()
-                val legPs = if (natLegSum + minTotalGaps <= chainW) {
-                    (0 until nLegs).map { i -> measurables[i].measure(Constraints(0, chainW)) }
-                } else {
-                    val tightDash = min(minDashPx, max(4, (chainW / max(1, nLegs * 6))))
-                    val availForPills = (chainW - max(0, nLegs - 1) * tightDash).coerceAtLeast(nLegs)
-                    val caps = IntArray(nLegs) { natLegWs[it] }
-                    var remaining = availForPills
-                    val active = BooleanArray(nLegs) { true }
-                    while (true) {
-                        val activeIdxs = (0 until nLegs).filter { active[it] }
-                        if (activeIdxs.isEmpty()) break
-                        val fairShare = max(1, remaining / activeIdxs.size)
-                        var lockedAny = false
-                        for (idx in activeIdxs) {
-                            if (natLegWs[idx] <= fairShare) {
-                                caps[idx] = natLegWs[idx]
-                                remaining = (remaining - natLegWs[idx]).coerceAtLeast(0)
-                                active[idx] = false
-                                lockedAny = true
-                            }
-                        }
-                        if (!lockedAny) {
-                            val activeNatSum = max(1, activeIdxs.sumOf { natLegWs[it] })
-                            var used = 0
-                            activeIdxs.forEachIndexed { pos, idx ->
-                                val share = if (pos == activeIdxs.lastIndex) {
-                                    (remaining - used).coerceAtLeast(1)
-                                } else {
-                                    max(1, (natLegWs[idx].toLong() * remaining / activeNatSum).toInt())
-                                }
-                                caps[idx] = share
-                                used += share
-                            }
-                            break
-                        }
-                    }
-                    (0 until nLegs).map { i ->
-                        measurables[i].measure(Constraints(0, max(1, caps[i])))
-                    }
+                val rowLayout = PlannerDomain.computeMiniCascadeRowLayout(
+                    chainWidth = chainW,
+                    legDurations = legDurations,
+                    legMinWidths = natLegWs,
+                    gapBuffers = gapMetas.map { it.buf },
+                    scale = density.density,
+                )
+                val legPs = (0 until nLegs).map { i ->
+                    val targetW = rowLayout.legWidths[i].coerceIn(1, chainW)
+                    measurables[i].measure(Constraints.fixedWidth(targetW))
                 }
 
                 val row1H = max(legPs.maxOfOrNull { it.height } ?: 0, okPctP.height)
-                val legSum = legPs.sumOf { it.width }
-                val gapCount = max(0, nLegs - 1)
-                val slack = (chainW - legSum).coerceAtLeast(0)
-                val minGap = if (gapCount > 0) min(minDashPx, slack / gapCount) else 0
-                val extraSlack = (slack - minGap * gapCount).coerceAtLeast(0)
-                val weightSum = max(1f, connectorWeights.take(gapCount).sum())
-
                 val xs = IntArray(nLegs)
                 val ws = IntArray(nLegs)
                 var cursor = sidePadPx
@@ -1794,14 +1821,8 @@ private fun MiniCascadeTimeline(
                     xs[i] = cursor
                     ws[i] = legPs[i].width
                     cursor += ws[i]
-                    if (i < gapCount) {
-                        val wFrac = (connectorWeights.getOrNull(i) ?: 10f) / weightSum
-                        val gW = if (i == gapCount - 1) {
-                            (sidePadPx + chainW - legPs.drop(i + 1).sumOf { it.width } - cursor).coerceAtLeast(minGap)
-                        } else {
-                            minGap + (extraSlack * wFrac).roundToInt()
-                        }
-                        cursor += gW
+                    if (i < rowLayout.gapWidths.size) {
+                        cursor += rowLayout.gapWidths[i]
                     }
                 }
 
@@ -1894,8 +1915,49 @@ private fun MiniCascadeTimeline(
                 val collapseTop = yCursor
                 val totalH = if (collapseP != null) collapseTop + collapseP.height else yCursor + if (fbExpanded) padBottomPx else 0
 
+                val gapLabelXs = FloatArray(max(0, nLegs - 1)) { Float.NaN }
+                if (hasAnyGapLabel && nLegs >= 2) {
+                    val minLeftBound = sidePadPx.toFloat()
+                    val maxRightBound = (sidePadPx + chainW).toFloat().coerceAtLeast(minLeftBound + 1f)
+                    val visIdxs = ArrayList<Int>(gapLabelLayouts.size)
+                    val widths = FloatArray(gapLabelLayouts.size)
+                    for (i in 0 until min(nLegs - 1, gapLabelLayouts.size)) {
+                        val layout = gapLabelLayouts[i] ?: continue
+                        val x1 = (xs[i] + ws[i]).toFloat()
+                        val x2 = xs[i + 1].toFloat()
+                        val lw = layout.size.width.toFloat()
+                        widths[i] = lw
+                        gapLabelXs[i] = ((x1 + x2) / 2f - lw / 2f).coerceIn(
+                            minLeftBound,
+                            max(minLeftBound, maxRightBound - lw),
+                        )
+                        visIdxs.add(i)
+                    }
+                    val lblGap = with(density) { 3.dp.toPx() }
+                    for (k in 1 until visIdxs.size) {
+                        val prevI = visIdxs[k - 1]
+                        val curI = visIdxs[k]
+                        val minL = gapLabelXs[prevI] + widths[prevI] + lblGap
+                        if (gapLabelXs[curI] < minL) gapLabelXs[curI] = minL
+                    }
+                    if (visIdxs.isNotEmpty()) {
+                        val lastI = visIdxs.last()
+                        val overflow = gapLabelXs[lastI] + widths[lastI] - maxRightBound
+                        if (overflow > 0f) {
+                            gapLabelXs[lastI] = max(minLeftBound, gapLabelXs[lastI] - overflow)
+                            for (k in visIdxs.size - 2 downTo 0) {
+                                val curI = visIdxs[k]
+                                val nextI = visIdxs[k + 1]
+                                val maxL = gapLabelXs[nextI] - widths[curI] - lblGap
+                                if (gapLabelXs[curI] > maxL) gapLabelXs[curI] = max(minLeftBound, maxL)
+                            }
+                        }
+                    }
+                }
+
                 geom.legXs = xs
                 geom.legWs = ws
+                geom.gapLabelXs = gapLabelXs
                 geom.row1Top = row1Top
                 geom.row1Bottom = row1Bottom
                 geom.splitLegBottom = splitLegBottom

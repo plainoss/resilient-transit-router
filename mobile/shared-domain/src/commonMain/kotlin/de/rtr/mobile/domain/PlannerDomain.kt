@@ -1119,6 +1119,274 @@ object PlannerDomain {
         )
     }
 
+    const val MINI_CASCADE_GAP_MIN = 6
+    const val MINI_CASCADE_GAP_MAX = 46
+
+    /**
+     * Capped transfer connector width (in logical dp/px) for Option C ("Ride-scaled + capped gaps").
+     * Keeps short transfers visually compact (`6dp` min) and prevents long waits from dominating (`46dp` max).
+     */
+    fun miniCascadeGapDp(bufferMin: Int): Float =
+        bufferMin.coerceIn(MINI_CASCADE_GAP_MIN, MINI_CASCADE_GAP_MAX).toFloat()
+
+    /**
+     * Shows a compact inline minute label above a MiniCascade transfer dash only at the extremes:
+     * tight transfers (`buf <= 10m`) and long waits (`buf >= 30m`).
+     */
+    fun shouldShowMiniCascadeGapLabel(bufferMin: Int): Boolean =
+        bufferMin <= 10 || bufferMin >= 30
+
+    data class MiniCascadeRowLayout(
+        val legWidths: List<Int>,
+        val gapWidths: List<Int>,
+    )
+
+    /**
+     * Option C ("Ride-scaled + capped gaps") row allocator for MiniCascade Plan A.
+     *
+     * - Train leg pills scale proportionally by effective ride duration (water-fill with legible min widths).
+     * - Transfer connectors use a fixed capped scale (`6..46` dp/px) with zero stretching across slack.
+     * - On narrow viewports where `sum(legMinWidths) + sum(desiredGaps) > chainWidth`, gaps compress
+     *   first toward `minGapFloor` (preserving relative ordering), then legs squeeze via water-fill.
+     */
+    fun computeMiniCascadeRowLayout(
+        chainWidth: Int,
+        legDurations: List<Double>,
+        legMinWidths: List<Int>,
+        gapBuffers: List<Int>,
+        scale: Float = 1f,
+        minGapFloor: Int = MINI_CASCADE_GAP_MIN,
+    ): MiniCascadeRowLayout {
+        val nLegs = legDurations.size
+        if (nLegs == 0) return MiniCascadeRowLayout(emptyList(), emptyList())
+        val safeScale = if (scale.isFinite() && scale > 0f) scale else 1f
+        val totalW = max(nLegs, chainWidth)
+        val nGaps = nLegs - 1
+
+        if (nLegs == 1) {
+            return MiniCascadeRowLayout(listOf(totalW), emptyList())
+        }
+
+        val defaultMinW = (24f * safeScale).roundToInt().coerceIn(1, totalW)
+        val minWs = IntArray(nLegs) { i ->
+            (legMinWidths.getOrNull(i) ?: defaultMinW).coerceIn(1, totalW)
+        }
+        val durs = DoubleArray(nLegs) { i ->
+            val d = legDurations[i]
+            if (d.isFinite() && d > 0.0) d else 1.0
+        }
+        val desiredGaps = IntArray(nGaps) { i ->
+            val buf = gapBuffers.getOrNull(i) ?: 10
+            (miniCascadeGapDp(buf) * safeScale).roundToInt()
+        }
+
+        val minLegSum = minWs.sum()
+        val desiredGapSum = desiredGaps.sum()
+
+        // Compress gaps first if min pills + capped gaps would overflow the row.
+        val baseFloor = max(1, (minGapFloor * safeScale).roundToInt())
+        val maxAllowedGapSum = max(0, totalW - nLegs)
+        val gapFloor = min(
+            baseFloor,
+            min(
+                maxAllowedGapSum / max(1, nGaps),
+                max(1, totalW / max(1, nLegs * 6)),
+            ),
+        )
+        val gapWidths = desiredGaps.copyOf()
+
+        if (minLegSum + desiredGapSum > totalW) {
+            val maxGapBudget = min(maxAllowedGapSum, max(nGaps * gapFloor, totalW - minLegSum))
+            if (desiredGapSum > maxGapBudget) {
+                val effFloors = IntArray(nGaps) { min(desiredGaps[it], gapFloor) }
+                val floorSum = effFloors.sum()
+                val excessSum = (0 until nGaps).sumOf { desiredGaps[it] - effFloors[it] }
+                val availExcess = max(0, maxGapBudget - floorSum)
+                if (excessSum <= 0 || availExcess <= 0) {
+                    for (i in 0 until nGaps) gapWidths[i] = effFloors[i]
+                } else {
+                    // Largest-remainder (Hamilton) distribution capped at desiredGaps[i] so tight gaps
+                    // are never stretched above their cap and relative gap ordering is strictly preserved.
+                    val ratio = min(1.0, availExcess.toDouble() / excessSum.toDouble())
+                    val rems = ArrayList<Triple<Int, Double, Int>>(nGaps)
+                    var usedGap = 0
+                    for (i in 0 until nGaps) {
+                        val excess = desiredGaps[i] - effFloors[i]
+                        val exact = excess * ratio
+                        val floored = kotlin.math.floor(exact).toInt()
+                        val g = min(desiredGaps[i], effFloors[i] + floored)
+                        gapWidths[i] = g
+                        usedGap += g
+                        if (g < desiredGaps[i]) {
+                            rems.add(Triple(i, exact - floored, excess))
+                        }
+                    }
+                    var rem = maxGapBudget - usedGap
+                    if (rem > 0 && rems.isNotEmpty()) {
+                        rems.sortWith(
+                            compareByDescending<Triple<Int, Double, Int>> { it.second }
+                                .thenByDescending { it.third }
+                                .thenBy { it.first },
+                        )
+                        var k = 0
+                        while (k < rems.size && rem > 0) {
+                            gapWidths[rems[k].first] += 1
+                            rem -= 1
+                            k++
+                        }
+                    }
+                }
+            }
+        }
+
+        var totalGapW = gapWidths.sum()
+        if (totalGapW > maxAllowedGapSum) {
+            var over = totalGapW - maxAllowedGapSum
+            var i = nGaps - 1
+            while (i >= 0 && over > 0) {
+                val take = min(gapWidths[i], over)
+                gapWidths[i] -= take
+                over -= take
+                i--
+            }
+            totalGapW = gapWidths.sum()
+        }
+
+        val availForLegs = max(nLegs, totalW - totalGapW)
+        val legWidths = IntArray(nLegs)
+
+        if (minLegSum <= availForLegs) {
+            // Water-fill proportional to ride duration with legible min floors.
+            val floatWs = DoubleArray(nLegs)
+            val locked = BooleanArray(nLegs)
+            var remainingW = availForLegs.toDouble()
+            var remainingDur = durs.sum()
+
+            repeat(nLegs) {
+                var lockedAny = false
+                for (i in 0 until nLegs) {
+                    if (locked[i]) continue
+                    val share = if (remainingDur > 0.0) {
+                        (durs[i] / remainingDur) * remainingW
+                    } else {
+                        remainingW / max(1, nLegs)
+                    }
+                    if (share < minWs[i].toDouble()) {
+                        floatWs[i] = minWs[i].toDouble()
+                        remainingW -= minWs[i]
+                        remainingDur -= durs[i]
+                        locked[i] = true
+                        lockedAny = true
+                    }
+                }
+                if (!lockedAny) return@repeat
+            }
+
+            val freeIdxs = (0 until nLegs).filter { !locked[it] }
+            if (freeIdxs.isEmpty()) {
+                for (i in 0 until nLegs) legWidths[i] = floatWs[i].roundToInt()
+            } else {
+                val freeDurSum = max(1e-6, freeIdxs.sumOf { durs[it] })
+                var used = 0
+                for (i in 0 until nLegs) {
+                    if (locked[i]) {
+                        legWidths[i] = floatWs[i].roundToInt()
+                        used += legWidths[i]
+                    }
+                }
+                var freeUsed = 0
+                freeIdxs.forEachIndexed { k, idx ->
+                    val w = if (k == freeIdxs.lastIndex) {
+                        max(minWs[idx], availForLegs - used - freeUsed)
+                    } else {
+                        max(
+                            minWs[idx],
+                            ((durs[idx] / freeDurSum) * max(0, availForLegs - used)).roundToInt(),
+                        )
+                    }
+                    legWidths[idx] = w
+                    freeUsed += w
+                }
+            }
+        } else {
+            // Extreme narrow squeeze: short pills keep natural width, long pills share the squeeze.
+            val active = BooleanArray(nLegs) { true }
+            var remaining = availForLegs
+            while (true) {
+                val activeIdxs = (0 until nLegs).filter { active[it] }
+                if (activeIdxs.isEmpty()) break
+                val fairShare = max(1, remaining / activeIdxs.size)
+                var lockedAny = false
+                for (idx in activeIdxs) {
+                    if (minWs[idx] <= fairShare) {
+                        legWidths[idx] = minWs[idx]
+                        remaining = max(0, remaining - minWs[idx])
+                        active[idx] = false
+                        lockedAny = true
+                    }
+                }
+                if (!lockedAny) {
+                    val activeSum = max(1, activeIdxs.sumOf { minWs[it] })
+                    var used = 0
+                    activeIdxs.forEachIndexed { k, idx ->
+                        val share = if (k == activeIdxs.lastIndex) {
+                            max(1, remaining - used)
+                        } else {
+                            max(1, (minWs[idx].toLong() * remaining / activeSum).toInt())
+                        }
+                        legWidths[idx] = share
+                        used += share
+                    }
+                    break
+                }
+            }
+        }
+
+        // Final rounding guard: ensure sum(legWidths) + sum(gapWidths) == totalW without
+        // cutting below minWs when slack remains on any leg.
+        val diff = totalW - totalGapW - legWidths.sum()
+        if (diff > 0) {
+            var widestIdx = 0
+            for (i in 1 until nLegs) {
+                if (legWidths[i] > legWidths[widestIdx]) widestIdx = i
+            }
+            legWidths[widestIdx] += diff
+        } else if (diff < 0) {
+            var excess = -diff
+            while (excess > 0) {
+                var pickIdx = -1
+                var maxSlack = 0
+                for (i in 0 until nLegs) {
+                    val slack = legWidths[i] - minWs[i]
+                    if (slack > maxSlack) {
+                        maxSlack = slack
+                        pickIdx = i
+                    }
+                }
+                if (pickIdx < 0) break
+                val take = min(maxSlack, excess)
+                legWidths[pickIdx] -= take
+                excess -= take
+            }
+            while (excess > 0) {
+                var widestIdx = 0
+                for (i in 1 until nLegs) {
+                    if (legWidths[i] > legWidths[widestIdx]) widestIdx = i
+                }
+                val avail = max(0, legWidths[widestIdx] - 1)
+                if (avail == 0) break
+                val take = min(avail, excess)
+                legWidths[widestIdx] -= take
+                excess -= take
+            }
+        }
+
+        return MiniCascadeRowLayout(
+            legWidths = legWidths.toList(),
+            gapWidths = gapWidths.toList(),
+        )
+    }
+
     fun formatFallbackWaitDelta(minutes: Int): String = when {
         minutes <= 0 -> ""
         minutes >= 120 -> "+${ForecastDomain.fmtOpensIn(minutes)}"

@@ -21,6 +21,7 @@ import {
   customWalkInfeasibleSummary,
   deadlineBannerState,
   computeRouteCoverTarget,
+  computeMiniCascadeRowLayout,
   detailDroppedItineraryState,
   simulatedTransferGapMin,
   detailVerdict,
@@ -69,6 +70,7 @@ import {
   legTrackChanged,
   liveBadgeState,
   matchesStationFilter,
+  miniCascadeGapWidth,
   okToneClass,
   partitionAlternativesForFallback,
   pruneSlowerConnections,
@@ -79,6 +81,7 @@ import {
   shouldResetHubWalkOnStep,
   shouldShowBoardingBadgeOnLeg,
   shouldShowGuidedCatchHint,
+  shouldShowMiniCascadeGapLabel,
   simulatedLegDelayMin,
   topFallbackOf,
   transferRiskAssessment,
@@ -3764,4 +3767,189 @@ test('applyFrozenAndPrependedOrder keeps Earlier connections at the top in Sort:
     [e1.id, e2.id, e3.id]
   );
   assert.equal(rankSwap.rankingsPendingResort, true);
+});
+
+test('Option C miniCascadeGapWidth and shouldShowMiniCascadeGapLabel handle boundaries', () => {
+  assert.equal(miniCascadeGapWidth(-5), 6);
+  assert.equal(miniCascadeGapWidth(0), 6);
+  assert.equal(miniCascadeGapWidth(5), 6);
+  assert.equal(miniCascadeGapWidth(6), 6);
+  assert.equal(miniCascadeGapWidth(10), 10);
+  assert.equal(miniCascadeGapWidth(22), 22);
+  assert.equal(miniCascadeGapWidth(46), 46);
+  assert.equal(miniCascadeGapWidth(90), 46);
+  assert.equal(miniCascadeGapWidth(Number.NaN), 10);
+
+  assert.equal(shouldShowMiniCascadeGapLabel(-2), true);
+  assert.equal(shouldShowMiniCascadeGapLabel(0), true);
+  assert.equal(shouldShowMiniCascadeGapLabel(5), true);
+  assert.equal(shouldShowMiniCascadeGapLabel(10), true);
+  assert.equal(shouldShowMiniCascadeGapLabel(11), false);
+  assert.equal(shouldShowMiniCascadeGapLabel(22), false);
+  assert.equal(shouldShowMiniCascadeGapLabel(29), false);
+  assert.equal(shouldShowMiniCascadeGapLabel(30), true);
+  assert.equal(shouldShowMiniCascadeGapLabel(46), true);
+  assert.equal(shouldShowMiniCascadeGapLabel(Number.NaN), false);
+});
+
+test('computeMiniCascadeRowLayout implements Option C ride-scaled pills with capped non-stretching gaps', () => {
+  // Empty and single-leg cases.
+  assert.deepEqual(
+    computeMiniCascadeRowLayout({ chainWidth: 260, legDurations: [], legMinWidths: [], gapBuffers: [] }),
+    { legWidths: [], gapWidths: [] }
+  );
+  assert.deepEqual(
+    computeMiniCascadeRowLayout({ chainWidth: 260, legDurations: [80], legMinWidths: [52], gapBuffers: [] }),
+    { legWidths: [260], gapWidths: [] }
+  );
+
+  // Bonn -> Schifferstadt 13:14-15:41: IC 2044 (127m) -> 5m -> S1 (15m).
+  const icS1 = computeMiniCascadeRowLayout({
+    chainWidth: 260,
+    legDurations: [127, 15],
+    legMinWidths: [52, 24],
+    gapBuffers: [5],
+  });
+  assert.deepEqual(icS1.gapWidths, [6]);
+  assert.equal(icS1.legWidths[0] + icS1.legWidths[1] + icS1.gapWidths[0], 260);
+  assert.equal(icS1.legWidths[0], 227);
+  assert.equal(icS1.legWidths[1], 27);
+
+  // Long transfer capped at 46px (never stretches across card).
+  const iceRe = computeMiniCascadeRowLayout({
+    chainWidth: 260,
+    legDurations: [85, 51],
+    legMinWidths: [52, 32],
+    gapBuffers: [90],
+  });
+  assert.deepEqual(iceRe.gapWidths, [46]);
+  assert.equal(iceRe.legWidths[0] + iceRe.legWidths[1] + iceRe.gapWidths[0], 260);
+  assert.ok(iceRe.legWidths[0] > iceRe.legWidths[1]);
+
+  // 3-leg RB26 (35m) -> 22m -> ICE 919 (83m) -> 11m -> S3 (19m).
+  const threeLeg = computeMiniCascadeRowLayout({
+    chainWidth: 260,
+    legDurations: [35, 83, 19],
+    legMinWidths: [36, 52, 24],
+    gapBuffers: [22, 11],
+  });
+  assert.deepEqual(threeLeg.gapWidths, [22, 11]);
+  assert.equal(threeLeg.legWidths.reduce((a, b) => a + b, 0) + 33, 260);
+  assert.ok(threeLeg.legWidths[1] > threeLeg.legWidths[0]);
+  assert.ok(threeLeg.legWidths[0] > threeLeg.legWidths[2]);
+
+  // Water-fill keeps tiny leg legible at minW when paired with very long leg.
+  const tinyLeg = computeMiniCascadeRowLayout({
+    chainWidth: 260,
+    legDurations: [180, 3],
+    legMinWidths: [52, 28],
+    gapBuffers: [5],
+  });
+  assert.deepEqual(tinyLeg.gapWidths, [6]);
+  assert.equal(tinyLeg.legWidths[1], 28);
+  assert.equal(tinyLeg.legWidths[0], 226);
+
+  // Narrow viewport compresses large gaps first so pills keep their natural minimums.
+  const narrow = computeMiniCascadeRowLayout({
+    chainWidth: 200,
+    legDurations: [40, 80, 30, 20],
+    legMinWidths: [36, 44, 34, 24],
+    gapBuffers: [46, 20, 6],
+  });
+  const narrowSum =
+    narrow.legWidths.reduce((a, b) => a + b, 0) + narrow.gapWidths.reduce((a, b) => a + b, 0);
+  assert.equal(narrowSum, 200);
+  assert.deepEqual(narrow.legWidths, [36, 44, 34, 24]); // sum = 138, gap budget = 62
+  assert.equal(narrow.gapWidths.reduce((a, b) => a + b, 0), 62);
+  assert.ok(narrow.gapWidths[0] >= narrow.gapWidths[1]);
+  assert.ok(narrow.gapWidths[1] >= narrow.gapWidths[2]);
+
+  // Extreme squeeze: all widths remain >= 1 and fit total width exactly.
+  const squeezed = computeMiniCascadeRowLayout({
+    chainWidth: 80,
+    legDurations: [40, 80, 30, 20],
+    legMinWidths: [40, 50, 40, 20],
+    gapBuffers: [46, 46, 46],
+  });
+  const squeezedSum =
+    squeezed.legWidths.reduce((a, b) => a + b, 0) + squeezed.gapWidths.reduce((a, b) => a + b, 0);
+  assert.equal(squeezedSum, 80);
+  assert.ok(squeezed.legWidths.every((w) => w >= 1));
+  assert.ok(squeezed.gapWidths.every((g) => g >= 1));
+
+  // Scale factor (density parity) and degenerate durations (0, negative, NaN).
+  const scaled = computeMiniCascadeRowLayout({
+    chainWidth: 520,
+    legDurations: [0, -5, Number.NaN],
+    legMinWidths: [80, 80, 80],
+    gapBuffers: [5, 90],
+    scale: 2,
+  });
+  assert.deepEqual(scaled.gapWidths, [12, 92]);
+  assert.equal(
+    scaled.legWidths.reduce((a, b) => a + b, 0) + scaled.gapWidths.reduce((a, b) => a + b, 0),
+    520
+  );
+
+  // NaN / Infinity chainWidth and minGapFloor never emit NaN widths.
+  const nanW = computeMiniCascadeRowLayout({
+    chainWidth: Number.NaN,
+    legDurations: [60, 20],
+    legMinWidths: [40, 24],
+    gapBuffers: [5],
+    minGapFloor: Number.NaN,
+  });
+  assert.equal(nanW.legWidths.every((w) => Number.isFinite(w) && w >= 1), true);
+  assert.equal(nanW.gapWidths.every((g) => Number.isFinite(g) && g >= 0), true);
+  assert.equal(
+    nanW.legWidths.reduce((a, b) => a + b, 0) + nanW.gapWidths.reduce((a, b) => a + b, 0),
+    2
+  );
+
+  // Gap compression never stretches a tight gap above its cap or exceeds 46px max cap.
+  const tightNotStretched = computeMiniCascadeRowLayout({
+    chainWidth: 389,
+    legDurations: [30, 30, 30, 30, 30, 30],
+    legMinWidths: [40, 40, 40, 40, 40, 40],
+    gapBuffers: [46, 46, 46, 46, 5],
+  });
+  assert.equal(
+    tightNotStretched.legWidths.reduce((a, b) => a + b, 0) +
+      tightNotStretched.gapWidths.reduce((a, b) => a + b, 0),
+    389
+  );
+  assert.equal(tightNotStretched.gapWidths[4], 6);
+  assert.ok(tightNotStretched.gapWidths.every((g, i) => g <= miniCascadeGapWidth([46, 46, 46, 46, 5][i])));
+
+  const threeMaxCaps = computeMiniCascadeRowLayout({
+    chainWidth: 287,
+    legDurations: [30, 30, 30, 30],
+    legMinWidths: [50, 50, 50, 50],
+    gapBuffers: [46, 46, 46],
+  });
+  assert.equal(
+    threeMaxCaps.legWidths.reduce((a, b) => a + b, 0) +
+      threeMaxCaps.gapWidths.reduce((a, b) => a + b, 0),
+    287
+  );
+  assert.ok(threeMaxCaps.gapWidths.every((g) => g <= 46));
+  assert.deepEqual(threeMaxCaps.gapWidths, [29, 29, 29]);
+
+  // Gap compression preserves relative ordering across density scales (regression for 336/20k inversions).
+  const orderedGaps = computeMiniCascadeRowLayout({
+    chainWidth: 1314,
+    legDurations: [207, 2, 87, 161, 74, 108, 227],
+    legMinWidths: [252, 165, 219, 105, 114, 63, 257],
+    gapBuffers: [23, 15, -10, 61, 86, 21],
+    scale: 3,
+  });
+  assert.equal(
+    orderedGaps.legWidths.reduce((a, b) => a + b, 0) +
+      orderedGaps.gapWidths.reduce((a, b) => a + b, 0),
+    1314
+  );
+  assert.ok(orderedGaps.gapWidths[0] >= orderedGaps.gapWidths[5]); // 23m >= 21m
+  assert.equal(orderedGaps.gapWidths[2], 18); // -10m capped at 6*3=18px
+  assert.ok(orderedGaps.gapWidths[3] >= orderedGaps.gapWidths[0]); // 61m >= 23m
+  assert.ok(orderedGaps.gapWidths[4] >= orderedGaps.gapWidths[3]); // 86m >= 61m
 });

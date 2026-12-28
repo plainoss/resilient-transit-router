@@ -1352,6 +1352,277 @@ export function buildMiniCascadeBranches(
   };
 }
 
+export const MINI_CASCADE_GAP_MIN = 6;
+export const MINI_CASCADE_GAP_MAX = 46;
+
+/**
+ * Capped transfer connector width (in logical px/dp) for Option C ("Ride-scaled + capped gaps").
+ * Keeps short transfers visually compact (`6px` min) and prevents long waits from dominating (`46px` max).
+ */
+export function miniCascadeGapWidth(bufferMin: number): number {
+  if (!Number.isFinite(bufferMin)) return 10;
+  return Math.max(MINI_CASCADE_GAP_MIN, Math.min(MINI_CASCADE_GAP_MAX, Math.round(bufferMin)));
+}
+
+/**
+ * Shows a compact inline minute label above a MiniCascade transfer dash only at the extremes:
+ * tight transfers (`buf <= 10m`) and long waits (`buf >= 30m`).
+ */
+export function shouldShowMiniCascadeGapLabel(bufferMin: number): boolean {
+  if (!Number.isFinite(bufferMin)) return false;
+  return bufferMin <= 10 || bufferMin >= 30;
+}
+
+export interface MiniCascadeRowLayout {
+  legWidths: number[];
+  gapWidths: number[];
+}
+
+/**
+ * Option C ("Ride-scaled + capped gaps") row allocator for MiniCascade Plan A.
+ *
+ * - Train leg pills scale proportionally by effective ride duration (water-fill with legible min widths).
+ * - Transfer connectors use a fixed capped scale (`6..46` logical px/dp) with zero stretching across slack.
+ * - On narrow viewports where `sum(legMinWidths) + sum(desiredGaps) > chainWidth`, gaps compress
+ *   first toward `minGapFloor` (preserving relative ordering), then legs squeeze via water-fill.
+ */
+export function computeMiniCascadeRowLayout(params: {
+  chainWidth: number;
+  legDurations: readonly number[];
+  legMinWidths: readonly number[];
+  gapBuffers: readonly number[];
+  scale?: number;
+  minGapFloor?: number;
+}): MiniCascadeRowLayout {
+  const {
+    chainWidth,
+    legDurations,
+    legMinWidths,
+    gapBuffers,
+    scale = 1,
+    minGapFloor = MINI_CASCADE_GAP_MIN,
+  } = params;
+  const nLegs = legDurations.length;
+  if (nLegs === 0) return { legWidths: [], gapWidths: [] };
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const safeMinGapFloor = Number.isFinite(minGapFloor) && minGapFloor > 0 ? minGapFloor : MINI_CASCADE_GAP_MIN;
+  const safeChainW = Number.isFinite(chainWidth) ? Math.floor(chainWidth) : nLegs;
+  const totalW = Math.max(nLegs, safeChainW);
+  const nGaps = nLegs - 1;
+
+  if (nLegs === 1) {
+    return { legWidths: [totalW], gapWidths: [] };
+  }
+
+  const minWs = legMinWidths
+    .slice(0, nLegs)
+    .map((w) => Math.max(1, Math.min(totalW, Number.isFinite(w) ? Math.round(w) : Math.round(24 * safeScale))));
+  while (minWs.length < nLegs) {
+    minWs.push(Math.max(1, Math.min(totalW, Math.round(24 * safeScale))));
+  }
+  const durs = legDurations.slice(0, nLegs).map((d) => (Number.isFinite(d) && d > 0 ? d : 1));
+  const desiredGaps = Array.from({ length: nGaps }, (_, i) => {
+    const buf = i < gapBuffers.length ? gapBuffers[i] : 10;
+    return Math.round(miniCascadeGapWidth(buf) * safeScale);
+  });
+
+  const minLegSum = minWs.reduce((a, b) => a + b, 0);
+  const desiredGapSum = desiredGaps.reduce((a, b) => a + b, 0);
+
+  // Compress gaps first if min pills + capped gaps would overflow the row.
+  const baseFloor = Math.max(1, Math.round(safeMinGapFloor * safeScale));
+  const maxAllowedGapSum = Math.max(0, totalW - nLegs);
+  const gapFloor = Math.min(
+    baseFloor,
+    Math.floor(maxAllowedGapSum / Math.max(1, nGaps)),
+    Math.max(1, Math.floor(totalW / Math.max(1, nLegs * 6)))
+  );
+  const gapWidths = desiredGaps.slice();
+
+  if (minLegSum + desiredGapSum > totalW) {
+    const maxGapBudget = Math.min(maxAllowedGapSum, Math.max(nGaps * gapFloor, totalW - minLegSum));
+    if (desiredGapSum > maxGapBudget) {
+      const effFloors = desiredGaps.map((g) => Math.min(g, gapFloor));
+      const floorSum = effFloors.reduce((a, b) => a + b, 0);
+      const excessSum = desiredGaps.reduce((a, g, i) => a + (g - effFloors[i]), 0);
+      const availExcess = Math.max(0, maxGapBudget - floorSum);
+      if (excessSum <= 0 || availExcess <= 0) {
+        for (let i = 0; i < nGaps; i++) gapWidths[i] = effFloors[i];
+      } else {
+        // Largest-remainder (Hamilton) distribution capped at desiredGaps[i] so tight gaps
+        // are never stretched above their cap and relative gap ordering is strictly preserved.
+        const ratio = Math.min(1, availExcess / excessSum);
+        const rems: Array<{ i: number; frac: number; excess: number }> = [];
+        let usedGap = 0;
+        for (let i = 0; i < nGaps; i++) {
+          const excess = desiredGaps[i] - effFloors[i];
+          const exact = excess * ratio;
+          const floored = Math.floor(exact);
+          const g = Math.min(desiredGaps[i], effFloors[i] + floored);
+          gapWidths[i] = g;
+          usedGap += g;
+          if (g < desiredGaps[i]) {
+            rems.push({ i, frac: exact - floored, excess });
+          }
+        }
+        let rem = maxGapBudget - usedGap;
+        if (rem > 0 && rems.length > 0) {
+          rems.sort((a, b) => b.frac - a.frac || b.excess - a.excess || a.i - b.i);
+          for (let k = 0; k < rems.length && rem > 0; k++) {
+            const idx = rems[k].i;
+            gapWidths[idx] += 1;
+            rem -= 1;
+          }
+        }
+      }
+    }
+  }
+
+  let totalGapW = gapWidths.reduce((a, b) => a + b, 0);
+  if (totalGapW > maxAllowedGapSum) {
+    let over = totalGapW - maxAllowedGapSum;
+    for (let i = nGaps - 1; i >= 0 && over > 0; i--) {
+      const take = Math.min(gapWidths[i], over);
+      gapWidths[i] -= take;
+      over -= take;
+    }
+    totalGapW = gapWidths.reduce((a, b) => a + b, 0);
+  }
+
+  const availForLegs = Math.max(nLegs, totalW - totalGapW);
+  const legWidths = new Array<number>(nLegs).fill(0);
+
+  if (minLegSum <= availForLegs) {
+    // Water-fill proportional to ride duration with legible min floors.
+    const floatWs = new Array<number>(nLegs).fill(0);
+    const locked = new Array<boolean>(nLegs).fill(false);
+    let remainingW = availForLegs;
+    let remainingDur = durs.reduce((a, b) => a + b, 0);
+
+    for (let iter = 0; iter < nLegs; iter++) {
+      let lockedAny = false;
+      for (let i = 0; i < nLegs; i++) {
+        if (locked[i]) continue;
+        const share =
+          remainingDur > 0 ? (durs[i] / remainingDur) * remainingW : remainingW / Math.max(1, nLegs);
+        if (share < minWs[i]) {
+          floatWs[i] = minWs[i];
+          remainingW -= minWs[i];
+          remainingDur -= durs[i];
+          locked[i] = true;
+          lockedAny = true;
+        }
+      }
+      if (!lockedAny) break;
+    }
+
+    const freeIdxs: number[] = [];
+    for (let i = 0; i < nLegs; i++) {
+      if (!locked[i]) freeIdxs.push(i);
+    }
+    if (freeIdxs.length === 0) {
+      for (let i = 0; i < nLegs; i++) legWidths[i] = Math.round(floatWs[i]);
+    } else {
+      const freeDurSum = freeIdxs.reduce((a, i) => a + durs[i], 0);
+      let used = 0;
+      for (let i = 0; i < nLegs; i++) {
+        if (locked[i]) {
+          legWidths[i] = Math.round(floatWs[i]);
+          used += legWidths[i];
+        }
+      }
+      let freeUsed = 0;
+      for (let k = 0; k < freeIdxs.length; k++) {
+        const idx = freeIdxs[k];
+        const w =
+          k === freeIdxs.length - 1
+            ? Math.max(minWs[idx], availForLegs - used - freeUsed)
+            : Math.max(
+                minWs[idx],
+                Math.round((durs[idx] / Math.max(1e-6, freeDurSum)) * Math.max(0, availForLegs - used))
+              );
+        legWidths[idx] = w;
+        freeUsed += w;
+      }
+    }
+  } else {
+    // Extreme narrow squeeze: short pills keep natural width, long pills share the squeeze.
+    const active = new Array<boolean>(nLegs).fill(true);
+    let remaining = availForLegs;
+    while (true) {
+      const activeIdxs: number[] = [];
+      for (let i = 0; i < nLegs; i++) if (active[i]) activeIdxs.push(i);
+      if (activeIdxs.length === 0) break;
+      const fairShare = Math.max(1, Math.floor(remaining / activeIdxs.length));
+      let lockedAny = false;
+      for (const idx of activeIdxs) {
+        if (minWs[idx] <= fairShare) {
+          legWidths[idx] = minWs[idx];
+          remaining = Math.max(0, remaining - minWs[idx]);
+          active[idx] = false;
+          lockedAny = true;
+        }
+      }
+      if (!lockedAny) {
+        const activeSum = Math.max(1, activeIdxs.reduce((a, idx) => a + minWs[idx], 0));
+        let used = 0;
+        for (let k = 0; k < activeIdxs.length; k++) {
+          const idx = activeIdxs[k];
+          const share =
+            k === activeIdxs.length - 1
+              ? Math.max(1, remaining - used)
+              : Math.max(1, Math.floor((minWs[idx] * remaining) / activeSum));
+          legWidths[idx] = share;
+          used += share;
+        }
+        break;
+      }
+    }
+  }
+
+  // Final rounding guard: ensure sum(legWidths) + sum(gapWidths) === totalW without
+  // cutting below minWs when slack remains on any leg.
+  const sumLegs = legWidths.reduce((a, b) => a + b, 0);
+  const diff = totalW - totalGapW - sumLegs;
+  if (diff > 0) {
+    let widestIdx = 0;
+    for (let i = 1; i < nLegs; i++) {
+      if (legWidths[i] > legWidths[widestIdx]) widestIdx = i;
+    }
+    legWidths[widestIdx] += diff;
+  } else if (diff < 0) {
+    let excess = -diff;
+    while (excess > 0) {
+      let pickIdx = -1;
+      let maxSlack = 0;
+      for (let i = 0; i < nLegs; i++) {
+        const slack = legWidths[i] - minWs[i];
+        if (slack > maxSlack) {
+          maxSlack = slack;
+          pickIdx = i;
+        }
+      }
+      if (pickIdx < 0) break;
+      const take = Math.min(maxSlack, excess);
+      legWidths[pickIdx] -= take;
+      excess -= take;
+    }
+    while (excess > 0) {
+      let widestIdx = 0;
+      for (let i = 1; i < nLegs; i++) {
+        if (legWidths[i] > legWidths[widestIdx]) widestIdx = i;
+      }
+      const avail = Math.max(0, legWidths[widestIdx] - 1);
+      if (avail === 0) break;
+      const take = Math.min(avail, excess);
+      legWidths[widestIdx] -= take;
+      excess -= take;
+    }
+  }
+
+  return { legWidths, gapWidths };
+}
+
 export function formatFallbackWaitDelta(minutes: number): string {
   if (!Number.isFinite(minutes) || minutes <= 0) return '';
   const m = Math.round(minutes);

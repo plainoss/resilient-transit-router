@@ -1530,4 +1530,147 @@ class DomainParityTest {
         assertEquals(emptyList(), bStay.sharedPrefixLegs)
         assertEquals(listOf("RE 1"), bStay.legItems.map { it.label })
     }
+
+    @Test
+    fun miniCascadeOptionCLayoutScalesLegsAndCapsGaps() {
+        assertEquals(6f, PlannerDomain.miniCascadeGapDp(-5))
+        assertEquals(6f, PlannerDomain.miniCascadeGapDp(0))
+        assertEquals(6f, PlannerDomain.miniCascadeGapDp(5))
+        assertEquals(10f, PlannerDomain.miniCascadeGapDp(10))
+        assertEquals(22f, PlannerDomain.miniCascadeGapDp(22))
+        assertEquals(46f, PlannerDomain.miniCascadeGapDp(46))
+        assertEquals(46f, PlannerDomain.miniCascadeGapDp(90))
+
+        assertTrue(PlannerDomain.shouldShowMiniCascadeGapLabel(-2))
+        assertTrue(PlannerDomain.shouldShowMiniCascadeGapLabel(0))
+        assertTrue(PlannerDomain.shouldShowMiniCascadeGapLabel(5))
+        assertTrue(PlannerDomain.shouldShowMiniCascadeGapLabel(10))
+        assertFalse(PlannerDomain.shouldShowMiniCascadeGapLabel(11))
+        assertFalse(PlannerDomain.shouldShowMiniCascadeGapLabel(22))
+        assertFalse(PlannerDomain.shouldShowMiniCascadeGapLabel(29))
+        assertTrue(PlannerDomain.shouldShowMiniCascadeGapLabel(30))
+        assertTrue(PlannerDomain.shouldShowMiniCascadeGapLabel(46))
+
+        // Empty and single-leg cases.
+        val empty = PlannerDomain.computeMiniCascadeRowLayout(260, emptyList(), emptyList(), emptyList())
+        assertEquals(emptyList(), empty.legWidths)
+        assertEquals(emptyList(), empty.gapWidths)
+        val single = PlannerDomain.computeMiniCascadeRowLayout(260, listOf(80.0), listOf(52), emptyList())
+        assertEquals(listOf(260), single.legWidths)
+        assertEquals(emptyList(), single.gapWidths)
+
+        // Bonn -> Schifferstadt 13:14-15:41: IC 2044 (127m) -> 5m -> S1 (15m).
+        val icS1 = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 260,
+            legDurations = listOf(127.0, 15.0),
+            legMinWidths = listOf(52, 24),
+            gapBuffers = listOf(5),
+        )
+        assertEquals(listOf(6), icS1.gapWidths)
+        assertEquals(listOf(227, 27), icS1.legWidths)
+        assertEquals(260, icS1.legWidths.sum() + icS1.gapWidths.sum())
+
+        // Long transfer capped at 46dp (never stretches across card).
+        val iceRe = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 260,
+            legDurations = listOf(85.0, 51.0),
+            legMinWidths = listOf(52, 32),
+            gapBuffers = listOf(90),
+        )
+        assertEquals(listOf(46), iceRe.gapWidths)
+        assertEquals(260, iceRe.legWidths.sum() + iceRe.gapWidths.sum())
+        assertTrue(iceRe.legWidths[0] > iceRe.legWidths[1])
+
+        // 3-leg RB26 (35m) -> 22m -> ICE 919 (83m) -> 11m -> S3 (19m).
+        val threeLeg = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 260,
+            legDurations = listOf(35.0, 83.0, 19.0),
+            legMinWidths = listOf(36, 52, 24),
+            gapBuffers = listOf(22, 11),
+        )
+        assertEquals(listOf(22, 11), threeLeg.gapWidths)
+        assertEquals(260, threeLeg.legWidths.sum() + threeLeg.gapWidths.sum())
+        assertTrue(threeLeg.legWidths[1] > threeLeg.legWidths[0])
+        assertTrue(threeLeg.legWidths[0] > threeLeg.legWidths[2])
+
+        // Water-fill keeps tiny leg legible at minW when paired with very long leg.
+        val tinyLeg = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 260,
+            legDurations = listOf(180.0, 3.0),
+            legMinWidths = listOf(52, 28),
+            gapBuffers = listOf(5),
+        )
+        assertEquals(listOf(6), tinyLeg.gapWidths)
+        assertEquals(listOf(226, 28), tinyLeg.legWidths)
+
+        // Narrow viewport compresses large gaps first so pills keep their natural minimums.
+        val narrow = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 200,
+            legDurations = listOf(40.0, 80.0, 30.0, 20.0),
+            legMinWidths = listOf(36, 44, 34, 24),
+            gapBuffers = listOf(46, 20, 6),
+        )
+        assertEquals(200, narrow.legWidths.sum() + narrow.gapWidths.sum())
+        assertEquals(listOf(36, 44, 34, 24), narrow.legWidths)
+        assertEquals(62, narrow.gapWidths.sum())
+        assertTrue(narrow.gapWidths[0] >= narrow.gapWidths[1])
+        assertTrue(narrow.gapWidths[1] >= narrow.gapWidths[2])
+
+        // Extreme squeeze: all widths remain >= 1 and fit total width exactly.
+        val squeezed = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 80,
+            legDurations = listOf(40.0, 80.0, 30.0, 20.0),
+            legMinWidths = listOf(40, 50, 40, 20),
+            gapBuffers = listOf(46, 46, 46),
+        )
+        assertEquals(80, squeezed.legWidths.sum() + squeezed.gapWidths.sum())
+        assertTrue(squeezed.legWidths.all { it >= 1 })
+        assertTrue(squeezed.gapWidths.all { it >= 1 })
+
+        // Density scale parity and degenerate durations.
+        val scaled = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 520,
+            legDurations = listOf(0.0, -5.0, Double.NaN),
+            legMinWidths = listOf(80, 80, 80),
+            gapBuffers = listOf(5, 90),
+            scale = 2f,
+        )
+        assertEquals(listOf(12, 92), scaled.gapWidths)
+        assertEquals(520, scaled.legWidths.sum() + scaled.gapWidths.sum())
+
+        // Gap compression never stretches a tight gap above its cap or exceeds 46dp max cap.
+        val tightNotStretched = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 389,
+            legDurations = listOf(30.0, 30.0, 30.0, 30.0, 30.0, 30.0),
+            legMinWidths = listOf(40, 40, 40, 40, 40, 40),
+            gapBuffers = listOf(46, 46, 46, 46, 5),
+        )
+        assertEquals(389, tightNotStretched.legWidths.sum() + tightNotStretched.gapWidths.sum())
+        assertEquals(6, tightNotStretched.gapWidths[4])
+        val caps = listOf(46, 46, 46, 46, 5).map { PlannerDomain.miniCascadeGapDp(it).toInt() }
+        assertTrue(tightNotStretched.gapWidths.indices.all { tightNotStretched.gapWidths[it] <= caps[it] })
+
+        val threeMaxCaps = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 287,
+            legDurations = listOf(30.0, 30.0, 30.0, 30.0),
+            legMinWidths = listOf(50, 50, 50, 50),
+            gapBuffers = listOf(46, 46, 46),
+        )
+        assertEquals(287, threeMaxCaps.legWidths.sum() + threeMaxCaps.gapWidths.sum())
+        assertEquals(listOf(29, 29, 29), threeMaxCaps.gapWidths)
+
+        // Gap compression preserves relative ordering across density scales.
+        val orderedGaps = PlannerDomain.computeMiniCascadeRowLayout(
+            chainWidth = 1314,
+            legDurations = listOf(207.0, 2.0, 87.0, 161.0, 74.0, 108.0, 227.0),
+            legMinWidths = listOf(252, 165, 219, 105, 114, 63, 257),
+            gapBuffers = listOf(23, 15, -10, 61, 86, 21),
+            scale = 3f,
+        )
+        assertEquals(1314, orderedGaps.legWidths.sum() + orderedGaps.gapWidths.sum())
+        assertTrue(orderedGaps.gapWidths[0] >= orderedGaps.gapWidths[5])
+        assertEquals(18, orderedGaps.gapWidths[2])
+        assertTrue(orderedGaps.gapWidths[3] >= orderedGaps.gapWidths[0])
+        assertTrue(orderedGaps.gapWidths[4] >= orderedGaps.gapWidths[3])
+    }
 }
