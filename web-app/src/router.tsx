@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from 'react';
 import { RouteDataProvider, useRouteData } from './context/RouteDataContext';
 import { LiveSyncProvider, useLiveSync, useNowMs } from './context/LiveSyncContext';
 import { IconBolt } from './components/Icons';
+import { useHideOnScroll } from './scrollChrome';
 import { ConnectionDetailRoute } from './routes/ConnectionDetailRoute';
 import { HotspotsPage } from './routes/HotspotsPage';
 import { PlannerPage } from './routes/PlannerPage';
@@ -59,6 +60,10 @@ function RootLayout() {
   const matchRoute = useMatchRoute();
   const isHotspots = Boolean(matchRoute({ to: '/hotspots' }));
   const savedPlannerSearch = isHotspots ? activeSearch : undefined;
+  const { hidden: headerHidden, scrolled: headerScrolled } = useHideOnScroll({
+    locked: rtOpen,
+    resetKey: isHotspots ? 'hotspots' : 'planner',
+  });
 
   useEffect(() => {
     if (overlayPulseSeq === 0) return;
@@ -198,7 +203,9 @@ function RootLayout() {
 
   return (
     <div className="app-shell">
-      <header className="topbar">
+      <header
+        className={`topbar${headerScrolled ? ' is-scrolled' : ''}${headerHidden ? ' is-hidden' : ''}${rtOpen ? ' has-popover-open' : ''}`}
+      >
         <div className="container topbar-inner">
           <div className="brand-nav">
             <Link
@@ -310,7 +317,9 @@ function RootLayout() {
       </header>
 
       <main className="container main-content">
-        <Outlet />
+        <div key={isHotspots ? 'hotspots' : 'planner'} className="route-stage">
+          <Outlet />
+        </div>
       </main>
     </div>
   );

@@ -17,7 +17,6 @@ import {
 import {
   IconCheck,
   IconClose,
-  IconExpandLess,
   IconExpandMore,
   IconSearch,
   IconSwapHoriz,
@@ -100,6 +99,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
   const [timeMode, setTimeMode] = useState<TimeMode>(search.timeMode || 'dep');
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [mobileExpanded, setMobileExpanded] = useState(false);
+  const [swapRotated, setSwapRotated] = useState(false);
 
   const [fromOpen, setFromOpen] = useState(false);
   const [toOpen, setToOpen] = useState(false);
@@ -230,6 +230,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
   };
 
   const handleSwap = () => {
+    setSwapRotated((v) => !v);
     const nextFrom = toVal;
     const nextTo = fromVal;
     setFromOpen(false);
@@ -472,7 +473,9 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
             aria-label="Swap origin and destination"
             onClick={handleSwap}
           >
-            {compact ? <IconSwapVert size={20} /> : <IconSwapHoriz size={20} />}
+            <span className={`db-swap-icon${swapRotated ? ' is-rotated' : ''}`} aria-hidden="true">
+              {compact ? <IconSwapVert size={20} /> : <IconSwapHoriz size={20} />}
+            </span>
           </button>
 
           <div className="field db-station-field">
@@ -676,7 +679,7 @@ export function SearchBar({ search, compact, hasResults, onUpdateSearch, onOptio
           </span>
           <span className="options-summary-right">
             <span>{optionsOpen ? 'Hide' : 'Edit'}</span>
-            {optionsOpen ? <IconExpandLess size={18} /> : <IconExpandMore size={18} />}
+            <IconExpandMore size={18} className={`disclosure-chev${optionsOpen ? ' is-open' : ''}`} />
           </span>
         </button>
       </div>

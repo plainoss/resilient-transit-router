@@ -36,7 +36,9 @@ function loadStoredSearch(): PlannerSearch | null {
     if (typeof window === 'undefined') return null;
     const raw = window.sessionStorage.getItem(LAST_SEARCH_STORAGE_KEY);
     if (!raw) return null;
-    return sanitizeStoredSearch(JSON.parse(raw));
+    const parsed = sanitizeStoredSearch(JSON.parse(raw));
+    if (!parsed) return null;
+    return { ...parsed, sort: undefined };
   } catch {
     return null;
   }
@@ -45,7 +47,8 @@ function loadStoredSearch(): PlannerSearch | null {
 function saveStoredSearch(search: PlannerSearch) {
   try {
     if (typeof window === 'undefined') return;
-    window.sessionStorage.setItem(LAST_SEARCH_STORAGE_KEY, JSON.stringify(search));
+    const toStore: PlannerSearch = { ...search, sort: undefined };
+    window.sessionStorage.setItem(LAST_SEARCH_STORAGE_KEY, JSON.stringify(toStore));
   } catch {
     // ignore quota / privacy errors
   }

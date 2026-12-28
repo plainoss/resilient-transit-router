@@ -16,6 +16,7 @@ import { SearchBar } from '../components/SearchBar';
 import { useLiveSync, useNowMs } from '../context/LiveSyncContext';
 import { useRouteData } from '../context/RouteDataContext';
 import { FORECAST_WARMING_BANNER, forecastLabel, horizonNoticeText } from '../forecast';
+import { suppressScrollChrome } from '../scrollChrome';
 import type { PlannerSearch, SortMode } from '../types';
 import {
   addDaysISO,
@@ -635,7 +636,10 @@ export function PlannerPage() {
     const el = document.querySelector<HTMLElement>(`[data-dep-id="${CSS.escape(anchor.depId)}"]`);
     if (!el) return;
     const delta = el.getBoundingClientRect().top - anchor.prevTop;
-    if (Math.abs(delta) > 0.5) window.scrollBy({ top: delta, behavior: 'instant' as ScrollBehavior });
+    if (Math.abs(delta) > 0.5) {
+      suppressScrollChrome(250);
+      window.scrollBy({ top: delta, behavior: 'instant' as ScrollBehavior });
+    }
   });
 
   const captureScrollAnchor = () => {

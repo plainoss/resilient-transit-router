@@ -790,7 +790,7 @@ function MiniCascadeTimeline({
 
         {geom.paths.length > 0 && geom.w > 0 && geom.h > 0 && (
           <svg
-            className="mc-elbow-svg"
+            className={`mc-elbow-svg${fbExpanded ? ' is-expanded' : ''}`}
             viewBox={`0 0 ${geom.w.toFixed(1)} ${geom.h.toFixed(1)}`}
             aria-hidden="true"
           >

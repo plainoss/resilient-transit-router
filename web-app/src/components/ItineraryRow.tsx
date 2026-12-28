@@ -1,5 +1,5 @@
 import { memo, useCallback, useId, useMemo, useState } from 'react';
-import { IconChevronRight, IconExpandLess, IconExpandMore, IconSparkle } from './Icons';
+import { IconChevronRight, IconExpandMore, IconSparkle } from './Icons';
 import { OverviewTimeline } from './OverviewTimeline';
 import { forecastLabel } from '../forecast';
 import { rtFlashClass, useLiveFlashMap } from '../rtFlash';
@@ -540,7 +540,7 @@ export const ItineraryRow = memo(function ItineraryRow({
       onClick={() => setFbExpanded((v) => !v)}
     >
       {!fbExpanded && mcExtraCount > 0 && <span className="u-inline-expand-cnt">+{mcExtraCount}</span>}
-      {fbExpanded ? <IconExpandLess size={14} /> : <IconExpandMore size={14} />}
+      <IconExpandMore size={14} className={`u-inline-expand-chev${fbExpanded ? ' is-open' : ''}`} />
     </button>
   ) : extraAlternatives.length > 0 ? (
     <button
@@ -554,7 +554,7 @@ export const ItineraryRow = memo(function ItineraryRow({
       onClick={() => setAltsExpanded((v) => !v)}
     >
       {!altsExpanded && <span className="u-inline-expand-cnt">+{altInlineCount}</span>}
-      {altsExpanded ? <IconExpandLess size={14} /> : <IconExpandMore size={14} />}
+      <IconExpandMore size={14} className={`u-inline-expand-chev${altsExpanded ? ' is-open' : ''}`} />
     </button>
   ) : null;
 

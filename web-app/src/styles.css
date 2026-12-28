@@ -336,6 +336,27 @@ a {
   -webkit-backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--md-sys-color-outline-variant);
   padding-top: env(safe-area-inset-top, 0px);
+  transform: translateY(0);
+  transition:
+    transform 240ms var(--md-sys-motion-easing-emphasized),
+    box-shadow 180ms var(--md-sys-motion-easing-emphasized),
+    background-color 180ms var(--md-sys-motion-easing-emphasized);
+}
+
+.topbar.is-scrolled {
+  box-shadow: var(--md-sys-elevation-level1);
+}
+
+.topbar.is-hidden:not(:focus-within):not(.has-popover-open) {
+  transform: translateY(-100%);
+  box-shadow: none;
+}
+
+.route-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
 }
 
 .topbar-inner {
@@ -5642,4 +5663,207 @@ td {
 .pager-btn-now:disabled {
   cursor: default;
   opacity: 0.45;
+}
+
+/* ==================== Android-Parity Expressive Motion ==================== */
+.db-swap-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transform: rotate(0deg);
+}
+
+.db-swap-icon.is-rotated {
+  transform: rotate(180deg);
+}
+
+.disclosure-chev,
+.u-inline-expand-chev {
+  display: inline-block;
+  flex-shrink: 0;
+  transform: rotate(0deg);
+}
+
+.disclosure-chev.is-open,
+.u-inline-expand-chev.is-open {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes rtrFadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes rtrFadeDrop {
+    from {
+      opacity: 0;
+      transform: translateY(-5px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes rtrPopoverIn {
+    from {
+      opacity: 0;
+      transform: translateY(-6px) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes rtrPillSlideUp {
+    from {
+      opacity: 0;
+      transform: translateX(-50%) translateY(12px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+  }
+
+  @keyframes rtrDialogIn {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes rtrSubviewIn {
+    from {
+      opacity: 0;
+      transform: translateX(12px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes rtrClipReveal {
+    from {
+      opacity: 0;
+      clip-path: inset(0 0 100% 0);
+    }
+    to {
+      opacity: 1;
+      clip-path: inset(0 0 0 0);
+    }
+  }
+
+  /* Opacity-only matches Android tab AnimatedContent and keeps fixed pills anchored to viewport. */
+  .route-stage {
+    animation: rtrFadeIn 180ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  .db-swap-icon {
+    transition: transform 280ms var(--md-sys-motion-spring-effects);
+  }
+
+  .disclosure-chev,
+  .u-inline-expand-chev {
+    transition: transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized);
+  }
+
+  .live-popover {
+    transform-origin: top right;
+    animation: rtrPopoverIn 180ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  .autocomplete-list {
+    animation: rtrFadeDrop 160ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  .options-panel {
+    animation: rtrFadeDrop 180ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  .search-summary-card,
+  .search-card {
+    animation: rtrFadeIn 160ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  .status-banner,
+  .horizon-note,
+  .custom-walk-bar,
+  .out-of-win-nudge,
+  .chart-card {
+    animation: rtrFadeDrop 180ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  /* Match Android ItineraryRowCard color transitions without dropping base button transitions. */
+  .u-rowbtn {
+    transition:
+      background-color 220ms var(--md-sys-motion-easing-emphasized),
+      border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized),
+      color 200ms var(--md-sys-motion-easing-emphasized),
+      transform 100ms var(--md-sys-motion-spring-effects);
+  }
+
+  .u-ok-pill,
+  .u4b-dur-est {
+    transition:
+      background-color 220ms var(--md-sys-motion-easing-emphasized),
+      color 200ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  /* Opacity-only entrance keeps scrollAnchorRef getBoundingClientRect().top sub-pixel exact. */
+  .u-item {
+    animation: rtrFadeIn 200ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  /* clip-path + opacity only keeps MiniCascade SVG elbow getBoundingClientRect() exact. */
+  .mc-branches,
+  .mc-elbow-svg.is-expanded {
+    animation: rtrClipReveal 200ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  .u-alts-wrap {
+    animation: rtrClipReveal 200ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  .live-update-pill-bar {
+    animation: rtrPillSlideUp 180ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  dialog.detail-dialog[open] .detail-shell {
+    animation: rtrDialogIn 220ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  dialog.detail-dialog[open]::backdrop {
+    animation: rtrFadeIn 180ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  .trip-subview {
+    animation: rtrSubviewIn 180ms var(--md-sys-motion-easing-emphasized);
+  }
+
+  .added-bar-fill {
+    transition: width var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized);
+  }
+
+  .hotspot-card-row {
+    animation: rtrFadeIn 180ms var(--md-sys-motion-easing-emphasized);
+    transition:
+      background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized),
+      border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized),
+      color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized),
+      transform 100ms var(--md-sys-motion-spring-effects);
+  }
+
+  .live-dot {
+    transition:
+      background-color 200ms var(--md-sys-motion-easing-emphasized),
+      border-color 200ms var(--md-sys-motion-easing-emphasized);
+  }
 }

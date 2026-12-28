@@ -370,11 +370,11 @@ class RtrAppController(
                                     transfers = match.maxTransfers,
                                 )
                             } else {
-                                prefs.lastSearch?.takeIf { !it.from.isNullOrBlank() || !it.to.isNullOrBlank() }
+                                prefs.lastSearch?.takeIf { !it.from.isNullOrBlank() || !it.to.isNullOrBlank() }?.copy(sort = null)
                                     ?: PlannerSearch(from = DEFAULT_FROM, to = DEFAULT_TO, pace = prefs.defaultWalkPace)
                             }
                         }
-                        else -> prefs.lastSearch?.takeIf { !it.from.isNullOrBlank() || !it.to.isNullOrBlank() }
+                        else -> prefs.lastSearch?.takeIf { !it.from.isNullOrBlank() || !it.to.isNullOrBlank() }?.copy(sort = null)
                             ?: PlannerSearch(from = DEFAULT_FROM, to = DEFAULT_TO, pace = prefs.defaultWalkPace)
                     }
                     _state.update { it.copy(planner = it.planner.copy(search = initialSearch)) }
@@ -760,7 +760,7 @@ class RtrAppController(
             )
         }
         scope.launch {
-            prefsRepo.saveLastSearch(next)
+            prefsRepo.saveLastSearch(next.copy(sort = null))
             if (!next.from.isNullOrBlank() && !next.to.isNullOrBlank()) {
                 prefsRepo.recordRecentSearch(next.from!!, next.to!!)
             }
