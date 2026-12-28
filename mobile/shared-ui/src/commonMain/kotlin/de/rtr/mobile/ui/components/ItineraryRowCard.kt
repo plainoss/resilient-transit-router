@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -264,15 +265,8 @@ fun ItineraryRowCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(
-                            if (!hasMiniCascade) {
-                                Modifier
-                                    .clickable(enabled = !loading) { onOpen(itinerary.id) }
-                                    .semantics { contentDescription = cardA11y }
-                            } else {
-                                Modifier
-                            }
-                        )
+                        .clickable(enabled = !loading) { onOpen(itinerary.id) }
+                        .semantics { contentDescription = cardA11y }
                         .padding(RtrTokens.CardPadding),
                 ) {
                 val fontScale = LocalDensity.current.fontScale
@@ -437,17 +431,7 @@ fun ItineraryRowCard(
 
                 // Header: Times & Duration + On-plan pill
                 BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(
-                            if (hasMiniCascade) {
-                                Modifier
-                                    .clickable(enabled = !loading) { onOpen(itinerary.id) }
-                                    .semantics { contentDescription = cardA11y }
-                            } else {
-                                Modifier
-                            }
-                        ),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     val isCompactHeader = maxWidth < 340.dp || (fontScale >= 1.25f && maxWidth < 380.dp)
                     if (isCompactHeader) {
@@ -541,22 +525,17 @@ fun ItineraryRowCard(
                 Spacer(Modifier.height(8.dp))
 
                 // Footer badges, track & transfer summary
-                val footerClickMod = if (hasMiniCascade) {
-                    Modifier.clickable(enabled = !loading) { onOpen(itinerary.id) }
-                } else {
-                    Modifier
-                }
                 if (isCanceled) {
                     Text(
                         text = PlannerDomain.canceledReasonCopy(itinerary, simOverrides).label,
                         style = MaterialTheme.typography.bodySmall,
                         color = rtr.bad,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.fillMaxWidth().then(footerClickMod),
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 } else {
                     FlowRow(
-                        modifier = Modifier.fillMaxWidth().then(footerClickMod),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         itemVerticalAlignment = Alignment.CenterVertically,
@@ -646,13 +625,52 @@ fun ItineraryRowCard(
                 }
                 }
 
-                if (extraAlternatives.isNotEmpty()) {
+                if (hasMiniCascade && miniCascade != null) {
+                    val mcTotal = miniCascade.branches.size
+                    val mcHasTopFb = miniCascade.branches.any { it.isTopFallback }
+                    val mcToggleLabel = when {
+                        isFbExpanded && mcHasTopFb && mcTotal == 1 -> "Hide fallback"
+                        isFbExpanded -> "Hide alternatives"
+                        mcHasTopFb && mcTotal > 1 -> "Plan B + ${mcTotal - 1} more"
+                        mcHasTopFb -> "Show Plan B fallback"
+                        mcTotal == 1 -> "Show 1 alternative"
+                        else -> "Show $mcTotal alternatives"
+                    }
+                    HorizontalDivider(color = rtr.cardBorder.copy(alpha = 0.7f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clickable(role = Role.Button, onClick = toggleFb)
+                            .semantics { stateDescription = if (isFbExpanded) "Expanded" else "Collapsed" }
+                            .padding(horizontal = RtrTokens.CardPadding, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = mcToggleLabel,
+                            style = MaterialTheme.typography.labelLarge.tnum(),
+                            color = cs.primary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
+                        Icon(
+                            imageVector = if (isFbExpanded) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
+                            contentDescription = null,
+                            tint = cs.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                } else if (extraAlternatives.isNotEmpty()) {
                     HorizontalDivider(color = rtr.cardBorder.copy(alpha = 0.7f))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .defaultMinSize(minHeight = 48.dp)
                             .clickable(role = Role.Button, onClick = toggleAlts)
+                            .semantics { stateDescription = if (isAltsExpanded) "Expanded" else "Collapsed" }
                             .padding(horizontal = RtrTokens.CardPadding, vertical = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -668,7 +686,7 @@ fun ItineraryRowCard(
                         )
                         Icon(
                             imageVector = if (isAltsExpanded) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
-                            contentDescription = if (isAltsExpanded) "Hide alternatives" else "Show alternatives",
+                            contentDescription = null,
                             tint = cs.primary,
                             modifier = Modifier.size(18.dp),
                         )

@@ -1962,7 +1962,19 @@ a {
 
 /* Option A · Mini Cascade (2-row Detail tree matching mobile ItineraryRowCard) */
 .u-rowbtn.has-mini-cascade {
-  cursor: default;
+  cursor: pointer;
+}
+
+.u-rowbtn.has-mini-cascade > .u4b-head > .u4b-right-stack,
+.u-rowbtn.has-mini-cascade > .mc-box,
+.u-rowbtn.has-mini-cascade > .u-trs {
+  pointer-events: none;
+}
+
+.u-rowbtn.has-mini-cascade .mc-fb-btn.is-branch {
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
 }
 
 .u-rowbtn.has-mini-cascade .u-row-open-btn {
@@ -2043,7 +2055,7 @@ a {
 
 .mc-box.is-open {
   border-color: var(--md-sys-color-outline);
-  padding-bottom: 0;
+  padding-bottom: 4px;
   gap: 6px;
 }
 
@@ -2337,40 +2349,6 @@ a {
 
 .mc-pct.is-bad {
   color: var(--bad);
-}
-
-.mc-collapse-btn {
-  width: calc(100% + 16px);
-  margin: 2px -8px 0;
-  min-height: 30px;
-  padding: 4px 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  border: 0;
-  border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
-  border-radius: 0 0 9px 9px;
-  background: transparent;
-  color: var(--md-sys-color-primary);
-  font: inherit;
-  font-size: 11px;
-  line-height: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  pointer-events: auto;
-  transition: background-color 140ms ease-out;
-}
-
-.mc-collapse-btn:focus-visible {
-  outline: 2px solid var(--md-sys-color-primary);
-  outline-offset: -2px;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .mc-collapse-btn:hover {
-    background: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent);
-  }
 }
 
 .mc-fb-content {
@@ -3663,44 +3641,6 @@ dialog.detail-dialog::backdrop {
   .itin-transfer-wrap:not(.is-selected) .itin-tr-bar-btn:hover {
     background: color-mix(in srgb, var(--md-sys-color-on-surface) var(--md-sys-state-hover), transparent);
   }
-}
-
-.itin-tr-split-bar {
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--md-sys-color-surface-container-highest);
-  overflow: hidden;
-  display: flex;
-}
-
-.itin-tr-bar-walk {
-  height: 100%;
-  background: var(--md-sys-color-outline);
-}
-
-.itin-tr-bar-margin {
-  height: 100%;
-}
-
-.itin-tr-bar-margin.is-good {
-  background: var(--good);
-}
-
-.itin-tr-bar-margin.is-mid {
-  background: var(--mid);
-}
-
-.itin-tr-bar-margin.is-bad {
-  background: var(--bad);
-}
-
-.itin-transfer-wrap.is-selected .itin-tr-split-bar {
-  background: color-mix(in srgb, var(--md-sys-color-on-secondary-container) 18%, transparent);
-}
-
-.itin-transfer-wrap.is-selected .itin-tr-bar-walk {
-  background: color-mix(in srgb, var(--md-sys-color-on-secondary-container) 48%, transparent);
 }
 
 .itin-walk-bar.itin-walk-ledger {

@@ -1,5 +1,5 @@
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { IconChevronRight, IconExpandLess, IconExpandMore } from './Icons';
+import { IconChevronRight } from './Icons';
 import type { LegInfo, ResilientItinerary } from '../types';
 import {
   buildMiniCascadeBranches,
@@ -219,7 +219,7 @@ function MiniCascadeTimeline({
   model,
   showDelayShadows,
   fbExpanded,
-  onToggleFb,
+  fbDrawerId,
   onOpenBranch,
   isPast = false,
   loading = false,
@@ -228,7 +228,7 @@ function MiniCascadeTimeline({
   model: MiniCascadeModel;
   showDelayShadows: boolean;
   fbExpanded: boolean;
-  onToggleFb?: () => void;
+  fbDrawerId?: string;
   onOpenBranch?: (depId: string) => void;
   isPast?: boolean;
   loading?: boolean;
@@ -256,7 +256,8 @@ function MiniCascadeTimeline({
     [model, fbExpanded]
   );
   const showPlusBadge = !fbExpanded && model.extraBranchCount > 0;
-  const isInteractive = Boolean(onToggleFb);
+  const hasAnyBranchChevron =
+    fbExpanded && displayBranches.some((b) => b.openDepId != null && Boolean(onOpenBranch));
 
   const legOverruns = useMemo(
     () =>
@@ -558,7 +559,7 @@ function MiniCascadeTimeline({
     legLabelKey,
     branchKey,
     okPctTxt,
-    isInteractive,
+    hasAnyBranchChevron,
     showPlusBadge,
   ]);
 
@@ -698,12 +699,17 @@ function MiniCascadeTimeline({
               );
             })}
           </div>
-          <span className={`mc-pct mc-pct-a${isInteractive ? ' has-chev-pad' : ''}`}>
+          <span className={`mc-pct mc-pct-a${hasAnyBranchChevron ? ' has-chev-pad' : ''}`}>
             {okPctTxt}
           </span>
         </div>
 
-        <div className={fbExpanded ? 'mc-branches' : undefined}>
+        <div
+          id={fbExpanded && fbDrawerId ? fbDrawerId : undefined}
+          className={fbExpanded ? 'mc-branches' : undefined}
+          role={fbExpanded ? 'region' : undefined}
+          aria-label={fbExpanded ? 'Fallback and alternative connections' : undefined}
+        >
           {displayBranches
             .map((b, bi) => ({ b, bi }))
             .sort((x, y) => {
@@ -758,13 +764,7 @@ function MiniCascadeTimeline({
               : b.ownOkProb != null
               ? `, ${pct(b.ownOkProb)} on plan`
               : '';
-            const actPart = !fbExpanded && isInteractive
-              ? model.extraBranchCount > 0
-                ? ` Plus ${model.extraBranchCount} more. Show branches.`
-                : ' Show details.'
-              : canOpen
-              ? ' Open details.'
-              : '';
+            const actPart = canOpen ? ' Open details.' : '';
             const a11y = `${b.isTopFallback ? 'Plan B fallback' : 'Alternative'}: ${viaPart}${waitPart}${chainPart}${probPart}, arrives ${fmtTime(b.arrMin)}.${actPart}`;
 
             const pctCls = `mc-pct${b.isCanceled ? ' is-bad' : !isPast && b.isDirect && !fbExpanded ? ' is-good' : ''}`;
@@ -841,36 +841,15 @@ function MiniCascadeTimeline({
                   {showPlusBadge && (
                     <span className="mc-plus-badge">+{model.extraBranchCount}</span>
                   )}
-                  {!fbExpanded && isInteractive ? (
-                    <IconExpandMore size={14} className="mc-chev" />
-                  ) : showChevron ? (
+                  {showChevron ? (
                     <IconChevronRight size={14} className="mc-chev" />
-                  ) : (
+                  ) : hasAnyBranchChevron ? (
                     <span className="mc-chev-spacer" aria-hidden="true" />
-                  )}
+                  ) : null}
                 </span>
               </>
             );
 
-            if (!fbExpanded && isInteractive) {
-              return (
-                <button
-                  key={b.key}
-                  ref={(el) => {
-                    branchRowRefs.current[bi] = el;
-                  }}
-                  type="button"
-                  className={`mc-fb-btn${isDiffFirst ? ' is-diff-first' : ''}`}
-                  style={{ marginLeft: `${rowMarginLeft.toFixed(1)}px` }}
-                  data-testid="itinerary-fb-toggle"
-                  aria-expanded={false}
-                  aria-label={a11y}
-                  onClick={onToggleFb}
-                >
-                  {inner}
-                </button>
-              );
-            }
             const branchNode =
               fbExpanded && b.openDepId != null && onOpenBranch ? (
                 <button
@@ -900,7 +879,7 @@ function MiniCascadeTimeline({
                   className={`mc-fb-static${fbExpanded ? ' is-branch' : ''}${staticSub ? ' has-sub' : ''}${isDiffFirst ? ' is-diff-first' : ''}`}
                   style={{ marginLeft: `${rowMarginLeft.toFixed(1)}px` }}
                   data-testid={fbExpanded ? 'mini-cascade-branch-static' : undefined}
-                  aria-label={a11y}
+                  aria-label={fbExpanded ? a11y : undefined}
                 >
                   <div className="mc-fb-static-row">{inner}</div>
                   {staticSub && (
@@ -923,20 +902,6 @@ function MiniCascadeTimeline({
             );
           })}
         </div>
-
-        {fbExpanded && isInteractive && (
-          <button
-            type="button"
-            className="mc-collapse-btn"
-            data-testid="itinerary-fb-toggle"
-            aria-expanded={true}
-            aria-label="Hide fallback and alternative branches"
-            onClick={onToggleFb}
-          >
-            <IconExpandLess size={14} />
-            <span>Hide branches</span>
-          </button>
-        )}
       </div>
     </div>
   );
@@ -950,7 +915,7 @@ export function OverviewTimeline({
   endCap,
   compact: compactProp,
   fbExpanded = false,
-  onToggleFb,
+  fbDrawerId,
   miniCascade,
   onOpenBranch,
   isPast = false,
@@ -971,7 +936,7 @@ export function OverviewTimeline({
         model={resolvedModel}
         showDelayShadows={showDelayShadows}
         fbExpanded={fbExpanded}
-        onToggleFb={onToggleFb}
+        fbDrawerId={fbDrawerId}
         onOpenBranch={onOpenBranch}
         isPast={isPast}
         loading={loading}

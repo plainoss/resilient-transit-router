@@ -1225,7 +1225,7 @@ private fun MiniCascadeTimeline(
                 textMeasurer.measure(plusBadgeTxt, style = plusBadgeStyle, maxLines = 1, softWrap = false).size.width + plusPadHPx * 2 + plusGapPx
             } else 0
 
-            val chevronSlotW = if (isInteractive || (fbExpanded && displayBranches.any { it.openDepId != null && onOpenBranch != null })) {
+            val chevronSlotW = if (fbExpanded && displayBranches.any { it.openDepId != null && onOpenBranch != null }) {
                 chevronGapPx + chevronPx
             } else 0
             val okPctW = textMeasurer.measure(okPctTxt, style = pctStyle, maxLines = 1, softWrap = false).size.width
@@ -1388,12 +1388,7 @@ private fun MiniCascadeTimeline(
                     b.ownOkProb != null -> ", ${PlannerDomain.pct(b.ownOkProb)} on plan"
                     else -> ""
                 }
-                val actPart = when {
-                    !fbExpanded && isInteractive ->
-                        if (extraBranchCount > 0) " Plus $extraBranchCount more. Tap to expand branches." else " Tap to expand details."
-                    fbExpanded && canTap -> " Tap to open details."
-                    else -> ""
-                }
+                val actPart = if (fbExpanded && canTap) " Tap to open details." else ""
                 val a11y = "${if (b.isTopFallback) "Plan B fallback" else "Alternative"}: $viaPart$waitPart$chainPart$probPart, arrives ${BerlinClock.fmtTime(b.arrMin)}.$actPart"
 
                 BranchRenderSpec(
@@ -1418,7 +1413,7 @@ private fun MiniCascadeTimeline(
             }
 
             val rowCount = branchSpecs.size
-            val hasCollapseFooter = fbExpanded && isInteractive
+            val hasCollapseFooter = false
 
             Layout(
                 modifier = Modifier
@@ -1619,14 +1614,7 @@ private fun MiniCascadeTimeline(
                                     )
                                 }
                             }
-                            if (!fbExpanded && isInteractive) {
-                                Icon(
-                                    imageVector = RtrIcons.ExpandMore,
-                                    contentDescription = null,
-                                    tint = cs.onSurfaceVariant,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                            } else if (fbExpanded && spec.showChevron) {
+                            if (fbExpanded && spec.showChevron) {
                                 Icon(
                                     imageVector = RtrIcons.ChevronRight,
                                     contentDescription = null,
@@ -1652,12 +1640,12 @@ private fun MiniCascadeTimeline(
                         }
 
                         val openId = spec.branch.openDepId
-                        val rowClickModifier = when {
-                            !fbExpanded && onToggleFb != null -> Modifier.clickable(role = Role.Button, onClick = onToggleFb)
-                            fbExpanded && spec.canTap && openId != null -> Modifier.clickable(role = Role.Button) {
+                        val rowClickModifier = if (fbExpanded && spec.canTap && openId != null) {
+                            Modifier.clickable(role = Role.Button) {
                                 onOpenBranch?.invoke(openId)
                             }
-                            else -> Modifier
+                        } else {
+                            Modifier
                         }
                         Box(
                             modifier = Modifier
@@ -1677,12 +1665,13 @@ private fun MiniCascadeTimeline(
                                         Modifier
                                     }
                                 )
-                                .semantics {
-                                    contentDescription = spec.a11y
-                                    if (!fbExpanded && onToggleFb != null) {
-                                        stateDescription = "Collapsed"
+                                .then(
+                                    if (fbExpanded) {
+                                        Modifier.semantics { contentDescription = spec.a11y }
+                                    } else {
+                                        Modifier
                                     }
-                                },
+                                ),
                         )
                     }
 
@@ -1699,7 +1688,7 @@ private fun MiniCascadeTimeline(
                                         strokeWidth = 1.dp.toPx(),
                                     )
                                 }
-                                .clickable(role = Role.Button, onClick = onToggleFb)
+                                .clickable(role = Role.Button, onClick = { onToggleFb?.invoke() })
                                 .semantics {
                                     contentDescription = "Hide fallback and alternative branches"
                                     stateDescription = "Expanded"

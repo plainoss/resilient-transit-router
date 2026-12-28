@@ -168,6 +168,12 @@ data class CondensedRowGroup(
     val alternatives: List<ResilientItinerary>,
 )
 
+data class OrderedItinerariesResult(
+    val ordered: List<ResilientItinerary>,
+    val nextFrozenIds: List<String>,
+    val rankingsPendingResort: Boolean,
+)
+
 data class CascadeSeg(
     val a: Double,
     val b: Double,
@@ -2156,6 +2162,72 @@ object PlannerDomain {
             a.scheduledArrMin.compareTo(b.scheduledArrMin)
         }
         return PruneResult(kept, hiddenBy)
+    }
+
+    fun orderPlannerItineraries(
+        shown: List<ResilientItinerary>,
+        sortMode: SortMode,
+        dlCutoffMin: Int?,
+        winRank: WindowRankingResult?,
+        isPast: (ResilientItinerary) -> Boolean,
+        isInProgress: (ResilientItinerary) -> Boolean,
+        isPastDeadline: (ResilientItinerary) -> Boolean,
+        earlierPrependedCutoffMin: Int? = null,
+        isArriveBy: Boolean = false,
+        isScrolled: Boolean = false,
+        frozenIds: List<String> = emptyList(),
+    ): OrderedItinerariesResult {
+        val baseOrdered = shown.sortedWith { a, b ->
+            if (sortMode == SortMode.TIME) {
+                if (dlCutoffMin != null) {
+                    val aLate = if (isPastDeadline(a)) 1 else 0
+                    val bLate = if (isPastDeadline(b)) 1 else 0
+                    if (aLate != bLate) return@sortedWith aLate - bLate
+                }
+                compareItinerariesByTime.compare(a, b)
+            } else {
+                compareItinerariesByBest(
+                    a = a,
+                    b = b,
+                    isPast = isPast,
+                    isLate = if (dlCutoffMin != null) isPastDeadline else null,
+                    arrivalDominatedBy = winRank?.arrivalDominatedBy?.keys ?: emptySet(),
+                    winScore = winRank?.winScore ?: { 0.0 },
+                    isInProgress = isInProgress,
+                )
+            }
+        }
+
+        // Keep explicitly loaded earlier connections pinned at the top in chronological order
+        // (even under sort=best when past/in-progress/scrolled would otherwise send them to the bottom).
+        val activeEarlierCutoff = earlierPrependedCutoffMin?.takeIf { !isArriveBy }
+        val (prependedEarlier, mainPool) = if (activeEarlierCutoff != null) {
+            val (earlier, rest) = baseOrdered.partition { it.depMin < activeEarlierCutoff }
+            earlier.sortedWith(compareItinerariesByTime) to rest
+        } else {
+            emptyList<ResilientItinerary>() to baseOrdered
+        }
+
+        val mainIds = mainPool.map { it.id }
+        val (orderedMain, pending, nextFrozen) = if (sortMode == SortMode.BEST && isScrolled && frozenIds.isNotEmpty()) {
+            val frozenSet = frozenIds.toSet()
+            val mainIdSet = mainIds.toSet()
+            val commonFresh = mainIds.filter { it in frozenSet }
+            val commonFrozen = frozenIds.filter { it in mainIdSet }
+            val isPending = commonFresh != commonFrozen
+            val rankMap = frozenIds.withIndex().associate { (i, id) -> id to i }
+            val frozenMain = mainPool.sortedBy { rankMap[it.id] ?: Int.MAX_VALUE }
+            Triple(frozenMain, isPending, frozenIds)
+        } else {
+            Triple(mainPool, false, mainIds)
+        }
+
+        val ordered = if (prependedEarlier.isNotEmpty()) prependedEarlier + orderedMain else orderedMain
+        return OrderedItinerariesResult(
+            ordered = ordered,
+            nextFrozenIds = nextFrozen,
+            rankingsPendingResort = pending,
+        )
     }
 
     fun condenseSameDepartureRows(

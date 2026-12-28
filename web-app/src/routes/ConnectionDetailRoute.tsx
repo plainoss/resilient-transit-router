@@ -1726,14 +1726,6 @@ export function ConnectionDetailRoute() {
                               : `${fmtMargin(puf)} ${
                                   tn.is_delayed_earlier_catch ? 'live margin' : 'buffer'
                                 }${modelPuf != null && modelPuf < puf ? ` (model plans ${fmtMargin(modelPuf)})` : ''}`;
-                            const walkPct =
-                              effBuf <= 0
-                                ? 100
-                                : Math.max(
-                                    12,
-                                    Math.min(100, Math.round((activeWalkMin / Math.max(effBuf, activeWalkMin)) * 100))
-                                  );
-                            const marginPct = 100 - walkPct;
                             const isTight = isTightTransfer(it, tn, li, activeWalkMin, activeSimTripIds);
                             const isBadRisk = isWalkTooLong || isSimBrokenTransfer || risk?.level === 'bad';
                             const isMidRisk = !isBadRisk && risk?.level === 'mid';
@@ -1934,21 +1926,6 @@ export function ConnectionDetailRoute() {
                                         setEditingWalkIdx(isEditingWalk ? null : li);
                                       }}
                                     >
-                                      <div className="itin-tr-split-bar" aria-hidden="true">
-                                        <span className="itin-tr-bar-walk" style={{ width: `${walkPct}%` }} />
-                                        {!hasCanceledLeg && !isSimDelayDropped && !isWalkPending && !isWalkTooLong && marginPct > 0 && (
-                                          <span
-                                            className={`itin-tr-bar-margin is-${
-                                              risk?.level === 'bad'
-                                                ? 'bad'
-                                                : risk?.level === 'mid'
-                                                ? 'mid'
-                                                : 'good'
-                                            }`}
-                                            style={{ width: `${marginPct}%` }}
-                                          />
-                                        )}
-                                      </div>
                                       <div className="itin-tr-sub muted">
                                         {hasCanceledLeg ? (
                                           <span style={{ color: trClr, fontWeight: 600 }}>

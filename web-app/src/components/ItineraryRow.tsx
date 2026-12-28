@@ -489,6 +489,21 @@ export const ItineraryRow = memo(function ItineraryRow({
     </div>
   );
 
+  const hasBottomToggle = hasMiniCascade || extraAlternatives.length > 0;
+  const mcTotalBranches = miniCascade?.branches.length ?? 0;
+  const mcHasTopFb = miniCascade?.branches.some((b) => b.isTopFallback) ?? false;
+  const mcToggleLabel = fbExpanded
+    ? mcHasTopFb && mcTotalBranches === 1
+      ? 'Hide fallback'
+      : 'Hide alternatives'
+    : mcHasTopFb && mcTotalBranches > 1
+    ? `Plan B + ${mcTotalBranches - 1} more`
+    : mcHasTopFb
+    ? 'Show Plan B fallback'
+    : mcTotalBranches === 1
+    ? 'Show 1 alternative'
+    : `Show ${mcTotalBranches} alternatives`;
+
   const timelineContent = (
     <OverviewTimeline
       it={r}
@@ -498,7 +513,6 @@ export const ItineraryRow = memo(function ItineraryRow({
       endCap={endCap}
       compact={compact}
       fbExpanded={fbExpanded}
-      onToggleFb={hasMiniCascade ? () => setFbExpanded((v) => !v) : undefined}
       fbDrawerId={fbDrawerId}
       miniCascade={miniCascade}
       onOpenBranch={onOpen}
@@ -580,7 +594,7 @@ export const ItineraryRow = memo(function ItineraryRow({
   );
 
   return (
-    <div className={`u-item${extraAlternatives.length > 0 ? ' u-item-has-alts' : ''}`}>
+    <div className={`u-item${hasBottomToggle ? ' u-item-has-alts' : ''}`}>
       {showDeadlineDivider && dlCutoffMin != null && (
         <div className="deadline-divider" role="separator">
           After {fmtTime(dlCutoffMin)} deadline
@@ -613,7 +627,21 @@ export const ItineraryRow = memo(function ItineraryRow({
           {trsContent}
         </button>
       )}
-      {extraAlternatives.length > 0 && (
+      {hasMiniCascade ? (
+        <div className="u-alts-wrap">
+          <button
+            type="button"
+            className="u-alts-toggle"
+            data-testid="itinerary-fb-toggle"
+            aria-expanded={fbExpanded}
+            aria-controls={fbExpanded ? fbDrawerId : undefined}
+            onClick={() => setFbExpanded((v) => !v)}
+          >
+            <span className="u-alts-toggle-label">{mcToggleLabel}</span>
+            {fbExpanded ? <IconExpandLess size={16} /> : <IconExpandMore size={16} />}
+          </button>
+        </div>
+      ) : extraAlternatives.length > 0 && (
         <div className="u-alts-wrap">
           <button
             type="button"

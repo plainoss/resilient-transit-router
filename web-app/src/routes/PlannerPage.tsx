@@ -19,6 +19,7 @@ import { FORECAST_WARMING_BANNER, forecastLabel, horizonNoticeText } from '../fo
 import type { PlannerSearch, SortMode } from '../types';
 import {
   addDaysISO,
+  applyFrozenAndPrependedOrder,
   berlinCurrentMin,
   compareItinerariesByBest,
   compareItinerariesByTime,
@@ -87,6 +88,9 @@ export function PlannerPage() {
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [, setSortTick] = useState(0);
   const frozenOrderRef = useRef<{ key: string; ids: string[] }>({ key: '', ids: [] });
+  /** Earlier-connection batches explicitly loaded in Sort: Best so they stay prepended at the top. */
+  const prependedEarlierRef = useRef<{ key: string; ids: string[] }>({ key: '', ids: [] });
+  const latestPrependKeyRef = useRef('');
   const stableOrderedRef = useRef<typeof allItins>([]);
   const compact = useCompactView(720);
   const phoneCompact = useCompactView(480);
@@ -305,27 +309,28 @@ export function PlannerPage() {
     });
   });
 
-  // Under Sort: Best with scrollY > 120, freeze row order so items don't jump under the reader.
+  // Under Sort: Best, keep explicitly loaded earlier rows prepended (scoped by dataKey + sortMode so
+  // toggling Fastest doesn't drop them), and freeze row order only while scrolled (scrollY > 120).
+  const prependKey = JSON.stringify([dataKey, sortMode]);
+  latestPrependKeyRef.current = prependKey;
+  if (prependedEarlierRef.current.key !== prependKey) {
+    prependedEarlierRef.current = { key: prependKey, ids: [] };
+  }
   const freezeKey = JSON.stringify([dataKey, sortMode, fastestOnly]);
+  const prependedIds = sortMode === 'best' ? prependedEarlierRef.current.ids : [];
   const freshIds = freshOrdered.map((r) => r.id);
-  let ordered = freshOrdered;
-  let rankingsPendingResort = false;
-  if (sortMode === 'best' && isScrolled && frozenOrderRef.current.key === freezeKey && frozenOrderRef.current.ids.length > 0) {
-    const frozenIds = frozenOrderRef.current.ids;
-    const frozenSet = new Set(frozenIds);
-    const freshSet = new Set(freshIds);
-    // Ignore explicit pagination (newly appended/prepended IDs) or expired IDs; only flag real rank swaps.
-    const commonFresh = freshIds.filter((id) => frozenSet.has(id));
-    const commonFrozen = frozenIds.filter((id) => freshSet.has(id));
-    rankingsPendingResort =
-      commonFresh.length !== commonFrozen.length ||
-      commonFresh.some((id, i) => commonFrozen[i] !== id);
-    const rankMap = new Map(frozenIds.map((id, i) => [id, i]));
-    ordered = [...freshOrdered].sort(
-      (a, b) => (rankMap.get(a.id) ?? 99999) - (rankMap.get(b.id) ?? 99999)
-    );
-  } else {
-    frozenOrderRef.current = { key: freezeKey, ids: freshIds };
+  const canFreezeBest =
+    sortMode === 'best' &&
+    frozenOrderRef.current.key === freezeKey &&
+    frozenOrderRef.current.ids.length > 0 &&
+    isScrolled;
+  const { ordered, rankingsPendingResort } = applyFrozenAndPrependedOrder(freshOrdered, {
+    frozenIds: canFreezeBest ? frozenOrderRef.current.ids : undefined,
+    freezeExisting: canFreezeBest,
+    prependedIds,
+  });
+  if (!canFreezeBest) {
+    frozenOrderRef.current = { key: freezeKey, ids: ordered.map((r) => r.id) };
   }
 
   if (
@@ -424,6 +429,12 @@ export function PlannerPage() {
     if (busy) return;
     setPagerError(null);
     const myNav = navSeqRef.current;
+    const myPrependKey = prependKey;
+    const myFreezeKey = freezeKey;
+    const mySortMode = sortMode;
+    const myDlCutoff = dlCutoffMin;
+    const myShownIds = new Set(shownIdSet);
+    const myOrderedIds = ordered.map((r) => r.id);
     let target = Math.max(0, baseStart - 120);
     captureScrollAnchor();
     setPagerBusy('earlier');
@@ -464,6 +475,25 @@ export function PlannerPage() {
         scrollAnchorRef.current = null;
         setPagerError({ dir: 'earlier', msg: `Couldn't load earlier connections: ${res.error}` });
         return;
+      }
+      // Guard against mid-flight sort/fastest toggles using pre-await snapshot + latest key ref.
+      if (mySortMode === 'best' && myDlCutoff == null && latestPrependKeyRef.current === myPrependKey) {
+        const newEarlierIds = res.itineraries
+          .filter((r) => r.dep_min >= target && r.dep_min < baseStart && !myShownIds.has(r.id))
+          .sort(compareItinerariesByTime)
+          .map((r) => r.id);
+        if (newEarlierIds.length > 0) {
+          const prevPrepended =
+            prependedEarlierRef.current.key === myPrependKey ? prependedEarlierRef.current.ids : [];
+          const newSet = new Set(newEarlierIds);
+          prependedEarlierRef.current = {
+            key: myPrependKey,
+            ids: [...newEarlierIds, ...prevPrepended.filter((id) => !newSet.has(id))],
+          };
+          if (frozenOrderRef.current.key !== myFreezeKey || frozenOrderRef.current.ids.length === 0) {
+            frozenOrderRef.current = { key: myFreezeKey, ids: myOrderedIds };
+          }
+        }
       }
       // Only ever lowers winStart / extends the span: the end of the window stays where it was.
       updateSearch({ winStart: target, winSpan: baseSpan + Math.max(0, baseStart - target) });
@@ -554,6 +584,8 @@ export function PlannerPage() {
   const goToDay = (iso: string, anchor?: { winStart: number; winSpan: number }) => {
     navSeqRef.current += 1;
     scrollAnchorRef.current = null;
+    prependedEarlierRef.current = { key: '', ids: [] };
+    frozenOrderRef.current = { key: '', ids: [] };
     setPagerError(null);
     updateSearch({
       date: iso,
@@ -577,6 +609,8 @@ export function PlannerPage() {
     if (busy || isDefaultNowView) return;
     navSeqRef.current += 1;
     scrollAnchorRef.current = null;
+    prependedEarlierRef.current = { key: '', ids: [] };
+    frozenOrderRef.current = { key: '', ids: [] };
     setPagerError(null);
     updateSearch({
       date: undefined,
@@ -751,6 +785,7 @@ export function PlannerPage() {
                 type="button"
                 className="live-update-pill"
                 onClick={() => {
+                  prependedEarlierRef.current = { key: freezeKey, ids: [] };
                   frozenOrderRef.current = { key: freezeKey, ids: freshIds };
                   setSortTick((n) => n + 1);
                 }}

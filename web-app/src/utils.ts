@@ -495,6 +495,75 @@ export function compareItinerariesByBest<
   );
 }
 
+/**
+ * Applies Sort: Best ordering guards while ensuring connections loaded via "Earlier connections"
+ * (`prependedIds`) are placed at the **top** of the list in chronological order (preserving batch
+ * precedence across repeated clicks) rather than sunk to the bottom by `compareItinerariesByBest`
+ * (past/in-progress/score order) or by frozen-order fallback rank `99999` when scrolled.
+ */
+export function applyFrozenAndPrependedOrder<
+  T extends Pick<ResilientItinerary, 'dep_min' | 'scheduled_arr_min' | 'is_canceled' | 'id'> & {
+    legs?: Array<{ live_canceled?: boolean; is_canceled?: boolean }>;
+  }
+>(
+  freshOrdered: T[],
+  opts: {
+    frozenIds?: readonly string[];
+    freezeExisting?: boolean;
+    prependedIds?: readonly string[];
+  } = {}
+): { ordered: T[]; rankingsPendingResort: boolean } {
+  const { frozenIds = [], freezeExisting = false, prependedIds = [] } = opts;
+  const hasFrozen = freezeExisting && frozenIds.length > 0;
+  const hasPrepended = prependedIds.length > 0;
+  if (!hasFrozen && !hasPrepended) {
+    return { ordered: freshOrdered, rankingsPendingResort: false };
+  }
+
+  const freshIds = freshOrdered.map((r) => r.id);
+  let ordered: T[];
+  if (hasPrepended) {
+    const prependedSet = new Set(prependedIds);
+    const prependedRank = new Map(prependedIds.map((id, i) => [id, i]));
+    const prependedRows = freshOrdered
+      .filter((r) => prependedSet.has(r.id))
+      .sort(
+        (a, b) =>
+          (prependedRank.get(a.id) ?? 99999) - (prependedRank.get(b.id) ?? 99999) ||
+          compareItinerariesByTime(a, b)
+      );
+    const restRows = freshOrdered.filter((r) => !prependedSet.has(r.id));
+    if (hasFrozen) {
+      const rankMap = new Map(frozenIds.map((id, i) => [id, i]));
+      restRows.sort((a, b) => (rankMap.get(a.id) ?? 99999) - (rankMap.get(b.id) ?? 99999));
+    }
+    ordered = [...prependedRows, ...restRows];
+  } else {
+    const rankMap = new Map(frozenIds.map((id, i) => [id, i]));
+    ordered = [...freshOrdered].sort(
+      (a, b) => (rankMap.get(a.id) ?? 99999) - (rankMap.get(b.id) ?? 99999)
+    );
+  }
+
+  let rankingsPendingResort = false;
+  if (hasFrozen) {
+    // Ignore explicit pagination (newly appended/prepended IDs) or expired IDs; only flag real rank swaps
+    // within the non-prepended main pool (matches mobile PlannerDomain.orderPlannerItineraries).
+    const prependedSet = hasPrepended ? new Set(prependedIds) : null;
+    const baseFrozenIds = prependedSet ? frozenIds.filter((id) => !prependedSet.has(id)) : frozenIds;
+    const baseFreshIds = prependedSet ? freshIds.filter((id) => !prependedSet.has(id)) : freshIds;
+    const frozenSet = new Set(baseFrozenIds);
+    const freshSet = new Set(baseFreshIds);
+    const commonFresh = baseFreshIds.filter((id) => frozenSet.has(id));
+    const commonFrozen = baseFrozenIds.filter((id) => freshSet.has(id));
+    rankingsPendingResort =
+      commonFresh.length !== commonFrozen.length ||
+      commonFresh.some((id, i) => commonFrozen[i] !== id);
+  }
+
+  return { ordered, rankingsPendingResort };
+}
+
 export type DeadlineBannerKind = 'none' | 'ok' | 'no_forecast' | 'impossible';
 
 export function deadlineBannerState(

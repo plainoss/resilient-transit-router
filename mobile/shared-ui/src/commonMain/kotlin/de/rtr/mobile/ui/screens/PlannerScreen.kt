@@ -255,47 +255,41 @@ fun PlannerScreen(
         if (shown.isNotEmpty()) PlannerDomain.computeWindowRanking(shown, true, isPastRow, isInProgressRow) else null
     }
 
-    val freshOrdered = remember(shown, sortMode, dlCutoffMin, winRank, activeDataDate, nowMin) {
-        shown.sortedWith { a, b ->
-            if (sortMode == SortMode.TIME) {
-                if (dlCutoffMin != null) {
-                    val aLate = if (isPastDeadline(a)) 1 else 0
-                    val bLate = if (isPastDeadline(b)) 1 else 0
-                    if (aLate != bLate) return@sortedWith aLate - bLate
-                }
-                PlannerDomain.compareItinerariesByTime.compare(a, b)
-            } else {
-                PlannerDomain.compareItinerariesByBest(
-                    a = a,
-                    b = b,
-                    isPast = isPastRow,
-                    isLate = if (dlCutoffMin != null) isPastDeadline else null,
-                    arrivalDominatedBy = winRank?.arrivalDominatedBy?.keys ?: emptySet(),
-                    winScore = winRank?.winScore ?: { 0.0 },
-                    isInProgress = isInProgressRow,
-                )
-            }
-        }
-    }
-
     val freezeKey = "${planner.dataKey}|$sortMode|$fastestOnly|$paretoOnly"
-    val freshIds = remember(freshOrdered) { freshOrdered.map { it.id } }
-    val (ordered, rankingsPendingResort) = remember(freshOrdered, freshIds, sortMode, isScrolled, freezeKey, sortTick) {
-        if (sortMode == SortMode.BEST && isScrolled && freezeRef.key == freezeKey && freezeRef.ids.isNotEmpty()) {
-            val frozenIds = freezeRef.ids
-            val frozenSet = frozenIds.toSet()
-            val freshSet = freshIds.toSet()
-            val commonFresh = freshIds.filter { it in frozenSet }
-            val commonFrozen = frozenIds.filter { it in freshSet }
-            val pending = commonFresh != commonFrozen
-            val rankMap = frozenIds.withIndex().associate { (i, id) -> id to i }
-            val sorted = freshOrdered.sortedBy { rankMap[it.id] ?: Int.MAX_VALUE }
-            sorted to pending
-        } else {
-            freezeRef.key = freezeKey
-            freezeRef.ids = freshIds
-            freshOrdered to false
-        }
+    val activeFrozenIds = if (freezeRef.key == freezeKey) freezeRef.ids else emptyList()
+    val orderResult = remember(
+        shown,
+        sortMode,
+        dlCutoffMin,
+        winRank,
+        activeDataDate,
+        todayISO,
+        nowMin,
+        planner.earlierPrependedCutoffMin,
+        search.timeMode,
+        isScrolled,
+        freezeKey,
+        sortTick,
+    ) {
+        PlannerDomain.orderPlannerItineraries(
+            shown = shown,
+            sortMode = sortMode,
+            dlCutoffMin = dlCutoffMin,
+            winRank = winRank,
+            isPast = isPastRow,
+            isInProgress = isInProgressRow,
+            isPastDeadline = isPastDeadline,
+            earlierPrependedCutoffMin = planner.earlierPrependedCutoffMin,
+            isArriveBy = search.timeMode == TimeMode.ARR,
+            isScrolled = isScrolled,
+            frozenIds = activeFrozenIds,
+        )
+    }
+    val ordered = orderResult.ordered
+    val rankingsPendingResort = orderResult.rankingsPendingResort
+    SideEffect {
+        freezeRef.key = freezeKey
+        freezeRef.ids = orderResult.nextFrozenIds
     }
 
     val condensedGroups = remember(ordered, fastestOnly, activeDataDate, todayISO, nowMin, dlCutoffMin) {
@@ -932,8 +926,9 @@ fun PlannerScreen(
                 RtrDeferredUpdatePill(
                     text = strings.rankingsUpdatedResort,
                     onClick = {
-                        freezeRef.key = freezeKey
-                        freezeRef.ids = freshIds
+                        controller.clearEarlierPrepend()
+                        freezeRef.key = ""
+                        freezeRef.ids = emptyList()
                         sortTick += 1
                     },
                 )

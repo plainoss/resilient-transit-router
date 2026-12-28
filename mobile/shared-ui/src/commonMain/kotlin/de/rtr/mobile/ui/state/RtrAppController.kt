@@ -208,6 +208,7 @@ data class PlannerUiState(
     val hasDeferredLiveUpdate: Boolean = false,
     val dayRolloverPending: Boolean = false,
     val loadedMinDepMin: Int? = null,
+    val earlierPrependedCutoffMin: Int? = null,
     val dataKey: String? = null,
     val nowMs: Long = BerlinClock.nowMs(),
     val berlinDate: String = BerlinClock.berlinTodayISO(),
@@ -739,14 +740,23 @@ class RtrAppController(
         PlannerDomain.serializeSimParam(sims),
     ).joinToString("#")
 
+    fun clearEarlierPrepend() {
+        if (_state.value.planner.earlierPrependedCutoffMin == null) return
+        _state.update { it.copy(planner = it.planner.copy(earlierPrependedCutoffMin = null)) }
+    }
+
     fun updateSearch(transform: (PlannerSearch) -> PlannerSearch) {
         val prev = _state.value.planner.search
         val next = normalizeSearch(transform(prev))
         val sims = if (next.sim != prev.sim) PlannerDomain.parseSimParam(next.sim) else _state.value.simOverrides
+        val sortChanged = next.sort != prev.sort
         _state.update {
             it.copy(
                 simOverrides = sims,
-                planner = it.planner.copy(search = next),
+                planner = it.planner.copy(
+                    search = next,
+                    earlierPrependedCutoffMin = if (sortChanged) null else it.planner.earlierPrependedCutoffMin,
+                ),
             )
         }
         scope.launch {
@@ -853,6 +863,7 @@ class RtrAppController(
                             error = "Origin and destination must be different stations.",
                             dataKey = null,
                             laterExhausted = false,
+                            earlierPrependedCutoffMin = null,
                         )
                     )
                 }
@@ -952,6 +963,7 @@ class RtrAppController(
                                         showingCachedOffline = true,
                                         error = "$errMsg Showing saved offline snapshot.",
                                         dataKey = dKey,
+                                        earlierPrependedCutoffMin = null,
                                     ),
                                     liveOverlay = cached.data.live,
                                 )
@@ -968,6 +980,7 @@ class RtrAppController(
                                         error = errMsg,
                                         dataKey = null,
                                         laterExhausted = false,
+                                        earlierPrependedCutoffMin = null,
                                     )
                                 )
                             }
@@ -1105,6 +1118,11 @@ class RtrAppController(
                                 error = null,
                                 laterExhausted = exhausted,
                                 loadedMinDepMin = minDepMin,
+                                earlierPrependedCutoffMin = if (cur.planner.dataKey == dKey && (!fresh || minDepOverride != null)) {
+                                    cur.planner.earlierPrependedCutoffMin
+                                } else {
+                                    null
+                                },
                                 dataKey = dKey,
                             ),
                             liveOverlay = finalData.live,
@@ -1331,20 +1349,33 @@ class RtrAppController(
                 val upper = loadedMinDepMin ?: currentList.minOfOrNull { it.depMin } ?: target
 
                 var foundVisible = false
+                var fetchedTarget = upper
+                var incompleteGap = false
                 for (step in 0 until 4) {
-                    if (target >= upper) {
-                        foundVisible = true
+                    val stepUpper = min(upper, fetchedTarget)
+                    if (target >= stepUpper) {
+                        val pool = if (fastestOnly) {
+                            PlannerDomain.pruneSlowerConnections(currentList, routeData.bestTradeoffId, routeData.deadlineMin).kept
+                        } else currentList
+                        if (pool.any { it.depMin in target until baseStart } || target == 0) {
+                            foundVisible = true
+                            break
+                        }
+                        if (step < 3) {
+                            target = max(0, target - 120)
+                            continue
+                        }
                         break
                     }
                     var cursor = target
                     var working = currentList
                     var page = 0
-                    while (page < 12 && cursor < upper) {
+                    while (page < 12 && cursor < stepUpper) {
                         val params = PlannerDomain.buildRouteQueryParams(
                             search = currentSearch,
                             date = date,
                             minDepMin = cursor,
-                            maxDepMin = upper,
+                            maxDepMin = stepUpper,
                             walks = _state.value.prefs.hubWalks,
                             sims = _state.value.simOverrides,
                         )
@@ -1352,7 +1383,7 @@ class RtrAppController(
                             is ApiResult.Success -> {
                                 if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
                                 working = PlannerDomain.mergeItineraries(working, res.data.itineraries).first
-                                cursor = PlannerDomain.pageCoveredThrough(res.data, res.data.itineraries.size, upper, cursor)
+                                cursor = PlannerDomain.pageCoveredThrough(res.data, res.data.itineraries.size, stepUpper, cursor)
                             }
                             is ApiResult.HttpError -> {
                                 if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
@@ -1372,7 +1403,12 @@ class RtrAppController(
                         }
                         page++
                     }
+                    if (cursor < stepUpper) {
+                        incompleteGap = true
+                        break
+                    }
                     currentList = working
+                    fetchedTarget = target
                     val pool = if (fastestOnly) {
                         PlannerDomain.pruneSlowerConnections(currentList, routeData.bestTradeoffId, routeData.deadlineMin).kept
                     } else currentList
@@ -1380,18 +1416,33 @@ class RtrAppController(
                         foundVisible = true
                         break
                     }
-                    target = max(0, target - 120)
+                    if (step < 3) {
+                        target = max(0, target - 120)
+                    }
                 }
 
                 if (fetchSeq != expectedSeq || dataSearchKey != expectedSearchKey) return@launch
-                loadedMinDepMin = target
-                minDepOverride = target
+                if (incompleteGap) {
+                    _state.update {
+                        it.copy(planner = it.planner.copy(pagerBusy = null, pagerError = "Too many departures in that period. Please try again."))
+                    }
+                    return@launch
+                }
+                val newLoadedMin = min(upper, fetchedTarget)
+                loadedMinDepMin = newLoadedMin
+                minDepOverride = newLoadedMin
+                val nextEarlierCutoff = if (foundVisible) {
+                    max(_state.value.planner.earlierPrependedCutoffMin ?: baseStart, baseStart)
+                } else {
+                    _state.value.planner.earlierPrependedCutoffMin
+                }
                 val updated = routeData.copy(itineraries = currentList, prunedBy = null)
                 _state.update {
                     it.copy(
                         planner = it.planner.copy(
                             routeData = updated,
-                            loadedMinDepMin = target,
+                            loadedMinDepMin = newLoadedMin,
+                            earlierPrependedCutoffMin = nextEarlierCutoff,
                             pagerBusy = null,
                         )
                     )

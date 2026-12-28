@@ -1327,4 +1327,375 @@ class RtrAppControllerTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun loadEarlierPrependsAtTopUnderSortBestAndSortTimeAndMultiTap() = runBlocking {
+        val fs = FakeFileSystem()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val diag = RedactedDiagnosticLog()
+        val endpoint = MutableEndpointProvider(isDebug = true)
+        val today = BerlinClock.berlinTodayISO()
+
+        fun itin(
+            id: String,
+            depMin: Int,
+            arrMin: Int,
+            expArr: Double,
+            cvarArr: Double,
+            okProb: Double,
+            transfers: Int = 1,
+        ) = ResilientItinerary(
+            id = id,
+            depMin = depMin,
+            scheduledArrMin = arrMin,
+            scheduledDurationMin = (arrMin - depMin).toDouble(),
+            effectiveArrMin = arrMin.toDouble(),
+            effectiveDurationMin = (arrMin - depMin).toDouble(),
+            transfers = transfers,
+            metrics = McMetrics(
+                hasForecast = true,
+                expectedArrMin = expArr,
+                cvar90ArrMin = cvarArr,
+                expectedDurationMin = expArr - depMin,
+                cvar90DurationMin = cvarArr - depMin,
+                probNoMissedTransfer = okProb,
+            ),
+        )
+
+        // Initial window: 12:00..15:00 (720..900)
+        val curA = itin("cur_720", depMin = 720, arrMin = 840, expArr = 855.0, cvarArr = 880.0, okProb = 0.75)
+        val curB = itin("cur_750", depMin = 750, arrMin = 840, expArr = 842.0, cvarArr = 850.0, okProb = 0.96, transfers = 0)
+        // Earlier tap 1: 10:00..12:00 (600..720) — past / in-progress relative to nowMin=720
+        val e1Late = itin("e1_660", depMin = 660, arrMin = 760, expArr = 762.0, cvarArr = 770.0, okProb = 0.90)
+        val e1Early = itin("e1_600", depMin = 600, arrMin = 700, expArr = 702.0, cvarArr = 710.0, okProb = 0.88)
+        // Earlier tap 2: 08:00..10:00 (480..600)
+        val e2Mid = itin("e2_540", depMin = 540, arrMin = 630, expArr = 632.0, cvarArr = 640.0, okProb = 0.92)
+        val e2First = itin("e2_480", depMin = 480, arrMin = 570, expArr = 572.0, cvarArr = 580.0, okProb = 0.85)
+        // Later tap: 15:00+ (900+)
+        val later1 = itin("later_960", depMin = 960, arrMin = 1050, expArr = 1052.0, cvarArr = 1060.0, okProb = 0.94, transfers = 0)
+
+        fun resp(items: List<ResilientItinerary>) = RtrJson.encodeToString(
+            RouteApiResponse(
+                originName = "Mannheim Hbf",
+                destName = "Stuttgart Hbf",
+                date = today,
+                itineraries = items,
+                bestTradeoffId = items.firstOrNull()?.id,
+                truncated = false,
+                generations = Generations(1, 1, 1),
+            )
+        )
+
+        val engine = MockEngine { request ->
+            val jsonHeaders = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            when (request.url.encodedPath) {
+                "/api/route" -> {
+                    val minDep = request.url.parameters["min_dep"]
+                    val maxDep = request.url.parameters["max_dep"]
+                    val body = when {
+                        minDep == "10:00" && maxDep == "12:00" -> resp(listOf(e1Late, e1Early))
+                        minDep == "08:00" && maxDep == "10:00" -> resp(listOf(e2Mid, e2First))
+                        minDep == "12:00" -> resp(listOf(curA, curB))
+                        else -> resp(listOf(later1))
+                    }
+                    respond(body, HttpStatusCode.OK, jsonHeaders)
+                }
+                else -> respond("{}", HttpStatusCode.OK, jsonHeaders)
+            }
+        }
+        val apiClient = RtrApiClient(endpoint, createRtrHttpClient(engine), diag)
+        val liveSync = LiveSyncEngine(apiClient, endpoint, scope, diagnosticLog = diag)
+        val id = ++dsCounter
+        val ds = UserPreferencesRepository.createDataStore(
+            fileSystem = fs,
+            scope = scope,
+            producePath = { "/test_prefs_$id.preferences_pb".toPath() },
+        )
+        val prefsRepo = UserPreferencesRepository(ds, isDebug = true)
+        val cache = OfflineSnapshotCache(baseDir = "/test_cache_$id".toPath(), fileSystem = fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = apiClient,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefsRepo,
+            offlineCache = cache,
+            locationProvider = FakeLocationProvider(),
+            diagnosticLog = diag,
+            platformServices = TestPlatformServices(true),
+        )
+        try {
+            controller.start()
+            controller.updateSearch {
+                it.copy(
+                    from = "Mannheim Hbf",
+                    to = "Stuttgart Hbf",
+                    time = "12:00",
+                    winStart = 720,
+                    winSpan = 180,
+                    sort = SortMode.BEST,
+                    fastest = false,
+                )
+            }
+            awaitCondition { controller.state.value.planner.routeData?.itineraries?.size == 2 }
+            assertNull(controller.state.value.planner.earlierPrependedCutoffMin)
+
+            // Simulate nowMin = 720 so all earlier rows (dep < 720) are past or in-progress.
+            val nowMin = 720
+            val isPast: (ResilientItinerary) -> Boolean = { it.scheduledArrMin < nowMin }
+            val isInProgress: (ResilientItinerary) -> Boolean = { it.scheduledArrMin >= nowMin && it.depMin < nowMin - 1 }
+            val noDeadline: (ResilientItinerary) -> Boolean = { false }
+
+            val initial = PlannerDomain.orderPlannerItineraries(
+                shown = controller.state.value.planner.routeData!!.itineraries,
+                sortMode = SortMode.BEST,
+                dlCutoffMin = null,
+                winRank = null,
+                isPast = isPast,
+                isInProgress = isInProgress,
+                isPastDeadline = noDeadline,
+            )
+            val frozenBefore = initial.nextFrozenIds
+
+            // Tap 1: loadEarlier (10:00..12:00)
+            controller.loadEarlier()
+            awaitCondition { controller.state.value.planner.earlierPrependedCutoffMin == 720 }
+            val afterTap1 = controller.state.value.planner
+            assertEquals(600, afterTap1.search.winStart)
+            assertEquals(300, afterTap1.search.winSpan)
+            assertEquals(720, afterTap1.earlierPrependedCutoffMin)
+
+            // Unscrolled sort=best: past/in-progress earlier rows MUST appear at TOP in chronological order
+            val orderedUnscrolled = PlannerDomain.orderPlannerItineraries(
+                shown = afterTap1.routeData!!.itineraries,
+                sortMode = SortMode.BEST,
+                dlCutoffMin = null,
+                winRank = null,
+                isPast = isPast,
+                isInProgress = isInProgress,
+                isPastDeadline = noDeadline,
+                earlierPrependedCutoffMin = afterTap1.earlierPrependedCutoffMin,
+                isScrolled = false,
+                frozenIds = emptyList(),
+            )
+            assertEquals(
+                listOf("e1_600", "e1_660"),
+                orderedUnscrolled.ordered.take(2).map { it.id },
+            )
+
+            // Scrolled sort=best (freeze active): earlier rows MUST STILL prepend at TOP and keep frozen main order
+            val orderedScrolled = PlannerDomain.orderPlannerItineraries(
+                shown = afterTap1.routeData!!.itineraries,
+                sortMode = SortMode.BEST,
+                dlCutoffMin = null,
+                winRank = null,
+                isPast = isPast,
+                isInProgress = isInProgress,
+                isPastDeadline = noDeadline,
+                earlierPrependedCutoffMin = afterTap1.earlierPrependedCutoffMin,
+                isScrolled = true,
+                frozenIds = frozenBefore,
+            )
+            assertEquals(
+                listOf("e1_600", "e1_660") + frozenBefore,
+                orderedScrolled.ordered.map { it.id },
+            )
+            assertFalse(orderedScrolled.rankingsPendingResort)
+
+            // Tap 2: loadEarlier (08:00..10:00) — stacks chronologically above tap 1
+            controller.loadEarlier()
+            awaitCondition { controller.state.value.planner.search.winStart == 480 }
+            val afterTap2 = controller.state.value.planner
+            assertEquals(720, afterTap2.earlierPrependedCutoffMin)
+            val orderedTap2 = PlannerDomain.orderPlannerItineraries(
+                shown = afterTap2.routeData!!.itineraries,
+                sortMode = SortMode.BEST,
+                dlCutoffMin = null,
+                winRank = null,
+                isPast = isPast,
+                isInProgress = isInProgress,
+                isPastDeadline = noDeadline,
+                earlierPrependedCutoffMin = afterTap2.earlierPrependedCutoffMin,
+                isScrolled = true,
+                frozenIds = orderedScrolled.nextFrozenIds,
+            )
+            assertEquals(
+                listOf("e2_480", "e2_540", "e1_600", "e1_660") + frozenBefore,
+                orderedTap2.ordered.map { it.id },
+            )
+
+            // sort=time: chronological order puts earlier rows at the top as well
+            val orderedTime = PlannerDomain.orderPlannerItineraries(
+                shown = afterTap2.routeData!!.itineraries,
+                sortMode = SortMode.TIME,
+                dlCutoffMin = null,
+                winRank = null,
+                isPast = isPast,
+                isInProgress = isInProgress,
+                isPastDeadline = noDeadline,
+                earlierPrependedCutoffMin = afterTap2.earlierPrependedCutoffMin,
+            )
+            assertEquals(
+                listOf("e2_480", "e2_540", "e1_600", "e1_660", "cur_720", "cur_750"),
+                orderedTime.ordered.map { it.id },
+            )
+
+            // Arrive-by invariant: on-time rows remain before late rows even if earlierPrependedCutoffMin is set
+            val isLate: (ResilientItinerary) -> Boolean = { it.scheduledArrMin > 700 }
+            val orderedArr = PlannerDomain.orderPlannerItineraries(
+                shown = afterTap2.routeData!!.itineraries,
+                sortMode = SortMode.TIME,
+                dlCutoffMin = 700,
+                winRank = null,
+                isPast = isPast,
+                isInProgress = isInProgress,
+                isPastDeadline = isLate,
+                earlierPrependedCutoffMin = afterTap2.earlierPrependedCutoffMin,
+                isArriveBy = true,
+            )
+            assertEquals(
+                listOf("e2_480", "e2_540", "e1_600"),
+                orderedArr.ordered.take(3).map { it.id },
+            )
+
+            // Silent live update preserves earlierPrependedCutoffMin
+            controller.fetchRoutes(silent = true, carryOver = true)
+            awaitCondition { !controller.state.value.planner.isRevalidating }
+            assertEquals(720, controller.state.value.planner.earlierPrependedCutoffMin)
+
+            // loadLater keeps earlierPrependedCutoffMin and appends later row to main pool (not top)
+            controller.loadLater()
+            awaitCondition { controller.state.value.planner.routeData!!.itineraries.any { it.id == "later_960" } }
+            val afterLater = controller.state.value.planner
+            assertEquals(720, afterLater.earlierPrependedCutoffMin)
+            val orderedAfterLater = PlannerDomain.orderPlannerItineraries(
+                shown = afterLater.routeData!!.itineraries,
+                sortMode = SortMode.BEST,
+                dlCutoffMin = null,
+                winRank = null,
+                isPast = isPast,
+                isInProgress = isInProgress,
+                isPastDeadline = noDeadline,
+                earlierPrependedCutoffMin = afterLater.earlierPrependedCutoffMin,
+                isScrolled = true,
+                frozenIds = orderedTap2.nextFrozenIds,
+            )
+            assertEquals(
+                listOf("e2_480", "e2_540", "e1_600", "e1_660") + frozenBefore + "later_960",
+                orderedAfterLater.ordered.map { it.id },
+            )
+
+            // Resort (clearEarlierPrepend) restores full compareItinerariesByBest ordering (past rows drop after upcoming)
+            controller.clearEarlierPrepend()
+            assertNull(controller.state.value.planner.earlierPrependedCutoffMin)
+            val afterResort = PlannerDomain.orderPlannerItineraries(
+                shown = afterLater.routeData!!.itineraries,
+                sortMode = SortMode.BEST,
+                dlCutoffMin = null,
+                winRank = null,
+                isPast = isPast,
+                isInProgress = isInProgress,
+                isPastDeadline = noDeadline,
+                earlierPrependedCutoffMin = null,
+                isScrolled = false,
+                frozenIds = emptyList(),
+            )
+            assertTrue(afterResort.ordered.first().depMin >= nowMin)
+
+            // Re-load earlier, then toggling sort mode clears earlierPrependedCutoffMin
+            controller.updateSearch { it.copy(winStart = 720, winSpan = 180) }
+            controller.loadEarlier()
+            awaitCondition { controller.state.value.planner.earlierPrependedCutoffMin == 720 }
+            controller.updateSearch { it.copy(sort = SortMode.TIME) }
+            assertNull(controller.state.value.planner.earlierPrependedCutoffMin)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun loadEarlierEmptyWindowStepsBackWithoutSkippingUnfetchedGap() = runBlocking {
+        val fs = FakeFileSystem()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val diag = RedactedDiagnosticLog()
+        val endpoint = MutableEndpointProvider(isDebug = true)
+        val today = BerlinClock.berlinTodayISO()
+        val requestedRanges = mutableListOf<Pair<String?, String?>>()
+
+        val cur = ResilientItinerary(
+            id = "cur_1080",
+            depMin = 1080,
+            scheduledArrMin = 1140,
+            scheduledDurationMin = 60.0,
+            effectiveArrMin = 1140.0,
+            effectiveDurationMin = 60.0,
+            transfers = 0,
+            metrics = McMetrics(hasForecast = true, expectedArrMin = 1140.0, expectedDurationMin = 60.0),
+        )
+        fun resp(items: List<ResilientItinerary>) = RtrJson.encodeToString(
+            RouteApiResponse(
+                originName = "Mannheim Hbf",
+                destName = "Stuttgart Hbf",
+                date = today,
+                itineraries = items,
+                truncated = false,
+                generations = Generations(1, 1, 1),
+            )
+        )
+        val engine = MockEngine { request ->
+            val jsonHeaders = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            when (request.url.encodedPath) {
+                "/api/route" -> {
+                    val minDep = request.url.parameters["min_dep"]
+                    val maxDep = request.url.parameters["max_dep"]
+                    requestedRanges.add(minDep to maxDep)
+                    val body = if (minDep == "18:00") resp(listOf(cur)) else resp(emptyList())
+                    respond(body, HttpStatusCode.OK, jsonHeaders)
+                }
+                else -> respond("{}", HttpStatusCode.OK, jsonHeaders)
+            }
+        }
+        val apiClient = RtrApiClient(endpoint, createRtrHttpClient(engine), diag)
+        val liveSync = LiveSyncEngine(apiClient, endpoint, scope, diagnosticLog = diag)
+        val id = ++dsCounter
+        val ds = UserPreferencesRepository.createDataStore(
+            fileSystem = fs,
+            scope = scope,
+            producePath = { "/test_prefs_$id.preferences_pb".toPath() },
+        )
+        val prefsRepo = UserPreferencesRepository(ds, isDebug = true)
+        val cache = OfflineSnapshotCache(baseDir = "/test_cache_$id".toPath(), fileSystem = fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = apiClient,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefsRepo,
+            offlineCache = cache,
+            locationProvider = FakeLocationProvider(),
+            diagnosticLog = diag,
+            platformServices = TestPlatformServices(true),
+        )
+        try {
+            controller.start()
+            controller.updateSearch {
+                it.copy(from = "Mannheim Hbf", to = "Stuttgart Hbf", time = "18:00", winStart = 1080, winSpan = 180)
+            }
+            awaitCondition { controller.state.value.planner.routeData?.itineraries?.size == 1 }
+            requestedRanges.clear()
+
+            controller.loadEarlier()
+            awaitCondition { controller.state.value.planner.pagerBusy == null && requestedRanges.size == 4 }
+            // 4 steps back from 18:00 (1080): 16:00..18:00, 14:00..16:00, 12:00..14:00, 10:00..12:00
+            assertEquals(
+                listOf<Pair<String?, String?>>("16:00" to "18:00", "14:00" to "16:00", "12:00" to "14:00", "10:00" to "12:00"),
+                requestedRanges,
+            )
+            // Must NOT decrement loadedMinDepMin past 10:00 (600) to an unfetched 08:00 (480)!
+            assertEquals(600, controller.state.value.planner.loadedMinDepMin)
+            assertNull(controller.state.value.planner.earlierPrependedCutoffMin)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

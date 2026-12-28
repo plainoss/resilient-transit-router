@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  applyFrozenAndPrependedOrder,
   applyOptimisticSimCancel,
   boardingExitLabel,
   boardingTierLabel,
@@ -3648,4 +3649,119 @@ test('buildMiniCascadeBranches populates sharedPrefixLegs for multi-split trips 
   assert.deepEqual(b1.legItems.map((x) => x.label), ['S3']);
   assert.deepEqual(bStay.sharedPrefixLegs, []);
   assert.deepEqual(bStay.legItems.map((x) => x.label), ['RE 1']);
+});
+
+test('applyFrozenAndPrependedOrder keeps Earlier connections at the top in Sort: Best (scrolled and unscrolled)', () => {
+  const q1 = makeItinerary({ id: 'it_0645', dep_min: 405, scheduled_arr_min: 525 });
+  const q2 = makeItinerary({ id: 'it_0730', dep_min: 450, scheduled_arr_min: 570 });
+  const p1 = makeItinerary({ id: 'it_0815_past', dep_min: 495, scheduled_arr_min: 615, forecast_status: 'completed' });
+  const p2 = makeItinerary({ id: 'it_0915_ip', dep_min: 555, scheduled_arr_min: 675 });
+  const p2Cancel = makeItinerary({ id: 'it_0915_cancel', dep_min: 555, scheduled_arr_min: 660, is_canceled: true });
+  const e1 = makeItinerary({ id: 'it_1030_best', dep_min: 630, scheduled_arr_min: 730 });
+  const e2 = makeItinerary({ id: 'it_1000', dep_min: 600, scheduled_arr_min: 720 });
+  const e3 = makeItinerary({ id: 'it_1100', dep_min: 660, scheduled_arr_min: 780 });
+  const l1 = makeItinerary({ id: 'it_1230_later', dep_min: 750, scheduled_arr_min: 870 });
+
+  // Pure Sort: Best would place past/in-progress/canceled earlier rows at the bottom.
+  const freshBestAfterEarlier = [e1, e2, e3, p2, p1, p2Cancel];
+
+  // 1. Scrolled Sort: Best previously assigned rank 99999 to unknown IDs, dumping earlier rows at bottom.
+  const scrolledLegacy = applyFrozenAndPrependedOrder(freshBestAfterEarlier, {
+    frozenIds: [e1.id, e2.id, e3.id],
+    freezeExisting: true,
+    prependedIds: [],
+  });
+  assert.deepEqual(
+    scrolledLegacy.ordered.map((x) => x.id),
+    [e1.id, e2.id, e3.id, p2.id, p1.id, p2Cancel.id]
+  );
+  assert.equal(scrolledLegacy.rankingsPendingResort, false);
+
+  // 2. With prependedIds (scrolled): earlier batch lands at top chronologically, existing stay frozen.
+  const firstBatch = [p2Cancel, p1, p2].sort(compareItinerariesByTime).map((x) => x.id);
+  assert.deepEqual(firstBatch, [p1.id, p2.id, p2Cancel.id]);
+  const scrolledWithEarlier = applyFrozenAndPrependedOrder(freshBestAfterEarlier, {
+    frozenIds: [e1.id, e2.id, e3.id],
+    freezeExisting: true,
+    prependedIds: firstBatch,
+  });
+  assert.deepEqual(
+    scrolledWithEarlier.ordered.map((x) => x.id),
+    [p1.id, p2.id, p2Cancel.id, e1.id, e2.id, e3.id]
+  );
+  // Prepending earlier rows alone must NOT raise a spurious "Rankings updated" banner.
+  assert.equal(scrolledWithEarlier.rankingsPendingResort, false);
+
+  // 3. Unscrolled Sort: Best with prependedIds also hoists earlier batch to the top (not sunk by Best score/past).
+  const unscrolledWithEarlier = applyFrozenAndPrependedOrder(freshBestAfterEarlier, {
+    freezeExisting: false,
+    prependedIds: firstBatch,
+  });
+  assert.deepEqual(
+    unscrolledWithEarlier.ordered.map((x) => x.id),
+    [p1.id, p2.id, p2Cancel.id, e1.id, e2.id, e3.id]
+  );
+  assert.equal(unscrolledWithEarlier.rankingsPendingResort, false);
+
+  // 4. Repeated Earlier click prepends newer-clicked older batch above previous earlier batch,
+  //    while a subsequent Later row appends at the bottom.
+  const secondBatch = [q2, q1].sort(compareItinerariesByTime).map((x) => x.id);
+  const combinedFresh = [e1, e2, l1, e3, q2, q1, p2, p1, p2Cancel];
+  const repeatedAndLater = applyFrozenAndPrependedOrder(combinedFresh, {
+    frozenIds: [e1.id, e2.id, e3.id],
+    freezeExisting: true,
+    prependedIds: [...secondBatch, ...firstBatch],
+  });
+  assert.deepEqual(
+    repeatedAndLater.ordered.map((x) => x.id),
+    [q1.id, q2.id, p1.id, p2.id, p2Cancel.id, e1.id, e2.id, e3.id, l1.id]
+  );
+
+  // 5. Re-sort clears prependedIds and restores pure freshOrdered order.
+  const resorted = applyFrozenAndPrependedOrder(freshBestAfterEarlier, {
+    frozenIds: freshBestAfterEarlier.map((x) => x.id),
+    freezeExisting: true,
+    prependedIds: [],
+  });
+  assert.deepEqual(
+    resorted.ordered.map((x) => x.id),
+    freshBestAfterEarlier.map((x) => x.id)
+  );
+  assert.equal(resorted.rankingsPendingResort, false);
+
+  // 6. When prependedIds already match fresh Best order at the top, rankingsPendingResort stays false.
+  const alignedFresh = [p1, p2, e1, e2, e3];
+  const aligned = applyFrozenAndPrependedOrder(alignedFresh, {
+    frozenIds: [e1.id, e2.id, e3.id],
+    freezeExisting: true,
+    prependedIds: [p1.id, p2.id],
+  });
+  assert.deepEqual(
+    aligned.ordered.map((x) => x.id),
+    [p1.id, p2.id, e1.id, e2.id, e3.id]
+  );
+  assert.equal(aligned.rankingsPendingResort, false);
+
+  // 7. No duplicate rows even if an ID appears in both frozenIds and prependedIds.
+  const overlap = applyFrozenAndPrependedOrder([e1, p1, e2], {
+    frozenIds: [e1.id, p1.id, e2.id],
+    freezeExisting: true,
+    prependedIds: [p1.id],
+  });
+  assert.deepEqual(
+    overlap.ordered.map((x) => x.id),
+    [p1.id, e1.id, e2.id]
+  );
+
+  // 8. Existing scrolled rank-swap detection without prependedIds continues to work.
+  const rankSwap = applyFrozenAndPrependedOrder([e2, e1, e3], {
+    frozenIds: [e1.id, e2.id, e3.id],
+    freezeExisting: true,
+    prependedIds: [],
+  });
+  assert.deepEqual(
+    rankSwap.ordered.map((x) => x.id),
+    [e1.id, e2.id, e3.id]
+  );
+  assert.equal(rankSwap.rankingsPendingResort, true);
 });
