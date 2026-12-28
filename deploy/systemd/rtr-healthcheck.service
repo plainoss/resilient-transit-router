@@ -1,14 +1,20 @@
 [Unit]
-Description=Check Resilient Transit Router v2 /readyz (fail loudly on non-200)
+Description=Check Resilient Transit Router v2 /readyz and optional R2 ACK staleness
 After=rtr-engine.service
 
 [Service]
 Type=oneshot
 User=rtr
 Group=rtr
-# Fails non-zero and prints response body to journald on connection errors or any HTTP status != 200.
-# Double %% escapes literal % for systemd specifier expansion.
-ExecStart=/bin/sh -ec 'body=$(/usr/bin/curl -sS --noproxy 127.0.0.1 --max-time 5 -w "\n%%{http_code}" http://127.0.0.1:8080/readyz); code=$(printf "%%s\n" "$body" | tail -n1); if [ "$code" != "200" ]; then printf "rtr-healthcheck: /readyz returned HTTP %%s\n%%s\n" "$code" "$body" >&2; exit 1; fi'
+WorkingDirectory=/opt/resilient-transit-router
+EnvironmentFile=-/opt/resilient-transit-router/.env
+# Runs scripts/check_health.py against /readyz (derived from RTR_BIND).
+# When R2 sync is configured (RTR_R2_REMOTE and RTR_R2_BUCKET/R2_BUCKET) or
+# RTR_HEALTHCHECK_ACK_FILE is set, also checks .upload_ack.json freshness.
+# Optional RTR_HEALTHCHECK_FAIL_DEGRADED_FLAGS (CSV) fails on specific degraded_flags entries.
+# Double $$ escapes literal $ from systemd ExecStart variable expansion.
+# Systemd unescapes %% -> % so /bin/sh receives ${bind%:*} (IPv6-safe shortest suffix strip).
+ExecStart=/bin/sh -ec 'bind="$${RTR_BIND:-127.0.0.1:8080}"; host="$${bind%%:*}"; port="$${bind##*:}"; case "$$host" in ""|"0.0.0.0"|"::"|"[::]") host="127.0.0.1" ;; esac; set -- --url "http://$${host}:$${port}/readyz"; archive_dir="$${RTR_ARCHIVE_DIR:-/opt/resilient-transit-router/data/archive}"; ack_file="$${RTR_HEALTHCHECK_ACK_FILE:-}"; if [ -z "$$ack_file" ] && [ -n "$${RTR_R2_REMOTE:-}" ] && [ -n "$${RTR_R2_BUCKET:-$${R2_BUCKET:-}}" ]; then ack_file="$${archive_dir}/bronze/.upload_ack.json"; fi; if [ -n "$$ack_file" ]; then set -- "$$@" --check-ack-file "$$ack_file" --max-ack-age-sec "$${RTR_HEALTHCHECK_MAX_ACK_AGE_SEC:-1800}"; fi; if [ -n "$${RTR_HEALTHCHECK_FAIL_DEGRADED_FLAGS:-}" ]; then set -- "$$@" --fail-degraded-flags "$$RTR_HEALTHCHECK_FAIL_DEGRADED_FLAGS"; fi; exec /usr/bin/python3 /opt/resilient-transit-router/scripts/check_health.py "$$@"'
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

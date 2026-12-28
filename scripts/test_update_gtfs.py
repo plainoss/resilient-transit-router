@@ -287,7 +287,16 @@ class UpdateGtfsHybridEndToEndTests(unittest.TestCase):
             )
         return buf.getvalue()
 
-    def _run_with_server(self, responses: dict[str, tuple[int, bytes, str]], reload_status: int, argv_extra: list[str], raw_dir: Path, delfi_dir: Path) -> tuple[int, list[str]]:
+    def _run_with_server(
+        self,
+        responses: dict[str, tuple[int, bytes, str]],
+        reload_status: int,
+        argv_extra: list[str],
+        raw_dir: Path,
+        delfi_dir: Path,
+        *,
+        captured_auth: list[str | None] | None = None,
+    ) -> tuple[int, list[str]]:
         reloads: list[str] = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -307,6 +316,8 @@ class UpdateGtfsHybridEndToEndTests(unittest.TestCase):
 
             def do_POST(self) -> None:
                 reloads.append(self.path)
+                if captured_auth is not None:
+                    captured_auth.append(self.headers.get("Authorization"))
                 self.send_response(reload_status)
                 self.end_headers()
                 self.wfile.write(b'{"ok":true}' if 200 <= reload_status < 300 else b'{"err":"boom"}')
@@ -442,6 +453,120 @@ class UpdateGtfsHybridEndToEndTests(unittest.TestCase):
             )
             self.assertEqual(rc, 1)
             self.assertEqual(reloads, [])
+
+    def test_rtr_admin_token_fallback_and_precedence(self) -> None:
+        today = update_gtfs.berlin_today().isoformat()
+        z_delfi = self._make_gtfs_zip("20261205", "20270331", 1020, "d_tok")
+        with tempfile.TemporaryDirectory() as td:
+            raw, delfi = Path(td) / "raw", Path(td) / "delfi"
+            raw.mkdir()
+            delfi.mkdir()
+            (raw / "fv_free.zip").write_bytes(self._make_gtfs_zip("20261220", "20270118", 120, "fv"))
+            (raw / "rv_free.zip").write_bytes(self._make_gtfs_zip("20261220", "20270118", 1020, "rv"))
+            (raw / ".gtfs_update_meta.json").write_text(
+                json.dumps({"_reload_state": {"last_reload_date_berlin": today}}), encoding="utf-8"
+            )
+            # Fallback to RTR_ADMIN_TOKEN when ADMIN_TOKEN is unset.
+            auths: list[str | None] = []
+            env_fallback = {k: v for k, v in os.environ.items() if k != "ADMIN_TOKEN"}
+            env_fallback["RTR_ADMIN_TOKEN"] = "rtr-secret-fallback"
+            with (
+                mock.patch.dict(os.environ, env_fallback, clear=True),
+                mock.patch.object(update_gtfs, "_load_dotenv_if_present"),
+            ):
+                rc, reloads = self._run_with_server(
+                    {
+                        "/fv.zip": (304, b"", ""),
+                        "/rv.zip": (304, b"", ""),
+                        "/delfi.zip": (200, z_delfi, '"etag-tok1"'),
+                    },
+                    200,
+                    [],
+                    raw,
+                    delfi,
+                    captured_auth=auths,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(reloads, ["/admin/reload"])
+            self.assertEqual(auths, ["Bearer rtr-secret-fallback"])
+
+            # ADMIN_TOKEN takes precedence over RTR_ADMIN_TOKEN.
+            auths2: list[str | None] = []
+            z_delfi2 = self._make_gtfs_zip("20261205", "20270401", 1020, "d_tok2")
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"ADMIN_TOKEN": "primary-token", "RTR_ADMIN_TOKEN": "secondary-token"},
+                    clear=False,
+                ),
+                mock.patch.object(update_gtfs, "_load_dotenv_if_present"),
+            ):
+                rc2, reloads2 = self._run_with_server(
+                    {
+                        "/fv.zip": (304, b"", ""),
+                        "/rv.zip": (304, b"", ""),
+                        "/delfi.zip": (200, z_delfi2, '"etag-tok2"'),
+                    },
+                    200,
+                    [],
+                    raw,
+                    delfi,
+                    captured_auth=auths2,
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(reloads2, ["/admin/reload"])
+            self.assertEqual(auths2, ["Bearer primary-token"])
+
+    def test_archive_r2_archives_raw_and_delfi_dirs_and_is_non_fatal(self) -> None:
+        today = update_gtfs.berlin_today().isoformat()
+        z_delfi = self._make_gtfs_zip("20261205", "20270331", 1020, "d_arch")
+        with tempfile.TemporaryDirectory() as td:
+            raw, delfi = Path(td) / "raw", Path(td) / "delfi"
+            raw.mkdir()
+            delfi.mkdir()
+            (raw / "fv_free.zip").write_bytes(self._make_gtfs_zip("20261220", "20270118", 120, "fv"))
+            (raw / "rv_free.zip").write_bytes(self._make_gtfs_zip("20261220", "20270118", 1020, "rv"))
+            (raw / ".gtfs_update_meta.json").write_text(
+                json.dumps({"_reload_state": {"last_reload_date_berlin": today}}), encoding="utf-8"
+            )
+            archived_dirs: list[Path] = []
+
+            def fake_sync(static_dir: Path, *, remote: str, bucket: str):
+                archived_dirs.append(static_dir)
+                if static_dir == raw:
+                    raise RuntimeError("transient R2 failure on raw")
+                return [{"file": "delfi_static.zip", "status": "uploaded"}]
+
+            fake_sync_mod = mock.MagicMock()
+            fake_sync_mod.sync_static_dir_to_r2 = fake_sync
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "RTR_STATIC_ARCHIVE_R2": "true",
+                        "RTR_R2_REMOTE": "r2",
+                        "RTR_R2_BUCKET": "bkt",
+                    },
+                    clear=False,
+                ),
+                mock.patch.dict(sys.modules, {"sync_bronze_r2": fake_sync_mod}),
+                mock.patch.object(update_gtfs, "_load_dotenv_if_present"),
+            ):
+                rc, reloads = self._run_with_server(
+                    {
+                        "/fv.zip": (304, b"", ""),
+                        "/rv.zip": (304, b"", ""),
+                        "/delfi.zip": (200, z_delfi, '"etag-arch"'),
+                    },
+                    200,
+                    [],
+                    raw,
+                    delfi,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(reloads, ["/admin/reload"])
+            self.assertEqual(archived_dirs, [raw, delfi])
+            self.assertEqual((delfi / "delfi_static.zip").read_bytes(), z_delfi)
 
 
 if __name__ == "__main__":

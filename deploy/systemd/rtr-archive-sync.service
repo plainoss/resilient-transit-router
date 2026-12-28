@@ -1,20 +1,27 @@
 [Unit]
-Description=Direct Bronze archive sync from bins/rtr to R2 (Option A)
+Description=Continuous Bronze and static archive sync from bins/rtr to R2
 After=network-online.target rtr-engine.service
 Wants=network-online.target
 
 [Service]
-Type=oneshot
+Type=simple
 User=rtr
 Group=rtr
 WorkingDirectory=/opt/resilient-transit-router
 EnvironmentFile=-/opt/resilient-transit-router/.env
-# Exits 0 cleanly when R2 bucket/remote credentials are not configured so systemd
-# does not enter a failed state on standalone hosts without object-storage sync.
-# Set RCLONE_CONFIG in .env outside $HOME (required with ProtectHome=true).
-ExecStart=/usr/bin/env sh -c 'archive_dir="${RTR_ARCHIVE_DIR:-/opt/resilient-transit-router/data/archive}"; exec /usr/bin/python3 scripts/sync_bronze_r2.py --archive-dir "$archive_dir" --once --skip-if-unconfigured'
+# Exits 0 cleanly when R2 remote/bucket are unset (Restart=on-failure does not restart on exit 0).
+# When R2 IS configured, fails loudly (exit 1) if RCLONE_CONFIG is set to an unreadable path.
+# With ProtectHome=true, store rclone.conf at /etc/rtr/rclone.conf (chmod 0600, owned by rtr:rtr).
+# Double $$ escapes literal $ from systemd ExecStart variable expansion.
+ExecStart=/bin/sh -ec 'remote="$${RTR_R2_REMOTE:-}"; bucket="$${RTR_R2_BUCKET:-$${R2_BUCKET:-}}"; if [ -z "$$remote" ] || [ -z "$$bucket" ]; then echo "rtr-archive-sync: RTR_R2_REMOTE or RTR_R2_BUCKET/R2_BUCKET unset; skipping." >&2; exit 0; fi; if [ -n "$${RCLONE_CONFIG:-}" ] && [ ! -r "$$RCLONE_CONFIG" ]; then echo "rtr-archive-sync: RCLONE_CONFIG=$$RCLONE_CONFIG is not readable (with ProtectHome=true, place rclone.conf at /etc/rtr/rclone.conf mode 0600 owned by rtr:rtr)" >&2; exit 1; fi; archive_dir="$${RTR_ARCHIVE_DIR:-/opt/resilient-transit-router/data/archive}"; static_dir="$${RTR_GTFS_DIR:-/opt/resilient-transit-router/data/raw}"; exec /usr/bin/python3 /opt/resilient-transit-router/scripts/sync_bronze_r2.py --archive-dir "$$archive_dir" --sync-static-dir "$$static_dir" --loop --interval-sec 300 --strict-static'
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=60
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/resilient-transit-router/data/archive /opt/resilient-transit-router/data/archive_staging
+ReadWritePaths=/opt/resilient-transit-router/data/archive /opt/resilient-transit-router/data/raw
+
+[Install]
+WantedBy=multi-user.target

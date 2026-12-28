@@ -444,7 +444,11 @@ def main() -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     _load_dotenv_if_present(REPO_ROOT / ".env")
-    admin_token = os.environ.get("ADMIN_TOKEN", "").strip() or None
+    admin_token = (
+        os.environ.get("ADMIN_TOKEN", "").strip()
+        or os.environ.get("RTR_ADMIN_TOKEN", "").strip()
+        or None
+    )
 
     single_url = args.single_url.strip() if args.single_url else None
     if single_url == "":
@@ -801,12 +805,30 @@ def main() -> int:
             r2_remote = os.environ.get("RTR_R2_REMOTE", "").strip()
             r2_bucket = (os.environ.get("RTR_R2_BUCKET") or os.environ.get("R2_BUCKET") or "").strip()
             if sync_static_dir_to_r2 is not None and r2_remote and r2_bucket:
-                try:
-                    archived = sync_static_dir_to_r2(raw_dir, remote=r2_remote, bucket=r2_bucket)
-                    log.info("[static-r2] archived snapshots: %s", json.dumps(archived))
-                except Exception as exc:
-                    # Never roll back a healthy GTFS swap on a transient R2 error.
-                    log.warning("[static-r2] archive upload failed (non-fatal): %s", exc)
+                dirs_to_archive: list[Path] = [raw_dir]
+                if (
+                    delfi_url is not None
+                    and args.delfi_dir.is_dir()
+                    and args.delfi_dir.resolve() != raw_dir.resolve()
+                ):
+                    dirs_to_archive.append(args.delfi_dir)
+                for static_dir in dirs_to_archive:
+                    try:
+                        archived = sync_static_dir_to_r2(
+                            static_dir, remote=r2_remote, bucket=r2_bucket
+                        )
+                        log.info(
+                            "[static-r2] archived snapshots from %s: %s",
+                            static_dir,
+                            json.dumps(archived),
+                        )
+                    except Exception as exc:
+                        # Never roll back a healthy GTFS swap on a transient R2 error.
+                        log.warning(
+                            "[static-r2] archive upload failed for %s (non-fatal): %s",
+                            static_dir,
+                            exc,
+                        )
             elif sync_static_dir_to_r2 is not None:
                 log.info("[static-r2] RTR_R2_REMOTE or RTR_R2_BUCKET unset; skipping static archive")
         _emit_summary(reloaded=reloaded, reload_reason=reload_reason)

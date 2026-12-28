@@ -1,0 +1,11 @@
+/opt/resilient-transit-router/data/live/audit.jsonl /opt/resilient-transit-router/data/live/audit-shadow.jsonl {
+    su rtr rtr
+    daily
+    maxsize 256M
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

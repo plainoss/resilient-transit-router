@@ -1,0 +1,44 @@
+# Production Docker Compose for Resilient Transit Router v2 (`bins/rtr`).
+# Uses host networking so public traffic binds to 127.0.0.1:8080 (forwarded via
+# cloudflared/Caddy) and admin/metrics stay strictly loopback-only on 127.0.0.1:8081.
+#
+# Usage (from repository root):
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# Notes:
+# - Ensure ../data/{raw,raw_delfi,live,archive,models} exist and are writable by
+#   the container user (distroless nonroot defaults to UID:GID 65532:65532).
+# - If you uncomment optional path vars in ../.env (RTR_FUTURE_GTFS_PATH,
+#   RTR_RT_SIRI_ETAG_FILE, RTR_RT_FILE, challenger bundle/pubkey, or mTLS
+#   cert/key), override them below to /app/data/... or add matching bind mounts.
+# - The distroless image has no shell/curl; run scripts/check_health.py (or
+#   deploy/systemd/rtr-healthcheck.timer) from the host for readiness checks.
+
+services:
+  rtr:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.rtr
+    image: rtr:v2
+    container_name: rtr-engine
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 60s
+    mem_limit: 6g
+    command: ["--role", "monolith"]
+    env_file:
+      - ../.env
+    environment:
+      RTR_BIND: "127.0.0.1:8080"
+      ADMIN_BIND: "127.0.0.1:8081"
+      RTR_DATA_DIR: "/app/data"
+      RTR_WEB_DIST: "/app/web-app/dist"
+      RTR_GTFS_DIR: "/app/data/raw"
+      RTR_RT_ETAG_FILE: "/app/data/live/rt_etag.json"
+      RTR_RTRM_BUNDLE: "/app/data/models/s3_l4_live_only_v1.rtrm"
+      RTR_RTRM_PUBKEY: "/app/data/models/s3_l4_live_only_v1.pub"
+      RTR_AUDIT_JSONL: "/app/data/live/audit.jsonl"
+      RTR_WAL_DIR: "/app/data/live/wal_s3_v1"
+      RTR_ARCHIVE_DIR: "/app/data/archive"
+    volumes:
+      - ../data:/app/data

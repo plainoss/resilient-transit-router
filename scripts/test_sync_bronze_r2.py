@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import fcntl
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -157,6 +160,219 @@ class SyncBronzeR2Tests(unittest.TestCase):
         self.assertEqual(mod.STATIC_ARCHIVE_SPECS["rv_free.zip"][0], "cc_by_4")
         self.assertEqual(mod.STATIC_ARCHIVE_SPECS["delfi_static.zip"][0], "cc_by_4")
         self.assertEqual(mod.STATIC_ARCHIVE_SPECS["stations.csv"][0], "odbl_1")
+
+    def test_sync_once_skips_when_lock_held(self) -> None:
+        root = self._tmp()
+        try:
+            bronze = root / "bronze"
+            bronze.mkdir(parents=True)
+            lock_path = bronze / mod.SYNC_LOCK_FILENAME
+            with lock_path.open("a+", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    with patch.object(mod.subprocess, "run") as mock_run:
+                        res = mod.sync_once(archive_dir=root, remote="r2", bucket="bkt")
+                        self.assertEqual(res["status"], "skipped_locked")
+                        self.assertFalse(res["uploaded"])
+                        self.assertEqual(res["files_in_snapshot"], 0)
+                        mock_run.assert_not_called()
+
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = mod.main(
+                            [
+                                "--archive-dir",
+                                str(root),
+                                "--remote",
+                                "r2",
+                                "--bucket",
+                                "bkt",
+                                "--once",
+                            ]
+                        )
+                    self.assertEqual(rc, 0)
+                    payload = json.loads(out.getvalue().strip())
+                    self.assertEqual(payload["status"], "skipped_locked")
+                    self.assertFalse(payload["uploaded"])
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            import shutil
+
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_sync_once_lock_covers_static_sync(self) -> None:
+        root = self._tmp()
+        static_dir = root / "static"
+        try:
+            (root / "bronze").mkdir(parents=True)
+            static_dir.mkdir(parents=True)
+            lock_path = root / "bronze" / mod.SYNC_LOCK_FILENAME
+            with lock_path.open("a+", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    with patch.object(mod, "sync_static_dir_to_r2") as mock_static:
+                        res = mod.sync_once(
+                            archive_dir=root,
+                            remote="r2",
+                            bucket="bkt",
+                            static_dir=static_dir,
+                        )
+                        self.assertEqual(res["status"], "skipped_locked")
+                        mock_static.assert_not_called()
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            import shutil
+
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_strict_static_exits_nonzero_in_once_mode_only_when_enabled(self) -> None:
+        root = self._tmp()
+        static_dir = root / "static"
+        try:
+            (root / "bronze").mkdir(parents=True)
+            static_dir.mkdir(parents=True)
+            for status in ("error", "skipped_missing_tool"):
+                fake_static = [{"file": "fv_free.zip", "status": status}]
+                with patch.object(mod, "sync_static_dir_to_r2", return_value=fake_static):
+                    # Backwards compat: without --strict-static, exits 0.
+                    out_default = io.StringIO()
+                    with redirect_stdout(out_default):
+                        rc_default = mod.main(
+                            [
+                                "--archive-dir",
+                                str(root),
+                                "--remote",
+                                "r2",
+                                "--bucket",
+                                "bkt",
+                                "--sync-static-dir",
+                                str(static_dir),
+                                "--once",
+                            ]
+                        )
+                    self.assertEqual(rc_default, 0)
+                    p_default = json.loads(out_default.getvalue().strip())
+                    self.assertTrue(p_default["static_error"])
+                    self.assertEqual(p_default["static_error_count"], 1)
+
+                    # With --strict-static, exits 1 and logs clearly to stderr.
+                    out_strict = io.StringIO()
+                    err_strict = io.StringIO()
+                    with redirect_stdout(out_strict), redirect_stderr(err_strict):
+                        rc_strict = mod.main(
+                            [
+                                "--archive-dir",
+                                str(root),
+                                "--remote",
+                                "r2",
+                                "--bucket",
+                                "bkt",
+                                "--sync-static-dir",
+                                str(static_dir),
+                                "--strict-static",
+                                "--once",
+                            ]
+                        )
+                    self.assertEqual(rc_strict, 1)
+                    p_strict = json.loads(out_strict.getvalue().strip())
+                    self.assertTrue(p_strict["static_error"])
+                    self.assertIn("static archive failed", err_strict.getvalue())
+
+            # Healthy static statuses pass even with --strict-static.
+            healthy_static = [
+                {"file": "fv_free.zip", "status": "uploaded"},
+                {"file": "rv_free.zip", "status": "already_archived"},
+            ]
+            with patch.object(mod, "sync_static_dir_to_r2", return_value=healthy_static):
+                out_ok = io.StringIO()
+                with redirect_stdout(out_ok):
+                    rc_ok = mod.main(
+                        [
+                            "--archive-dir",
+                            str(root),
+                            "--remote",
+                            "r2",
+                            "--bucket",
+                            "bkt",
+                            "--sync-static-dir",
+                            str(static_dir),
+                            "--strict-static",
+                            "--once",
+                        ]
+                    )
+                self.assertEqual(rc_ok, 0)
+                self.assertNotIn("static_error", json.loads(out_ok.getvalue().strip()))
+        finally:
+            import shutil
+
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_loop_mode_logs_static_error_without_crashing_and_skips_locked(self) -> None:
+        root = self._tmp()
+        static_dir = root / "static"
+        try:
+            (root / "bronze").mkdir(parents=True)
+            static_dir.mkdir(parents=True)
+            fake_static = [{"file": "fv_free.zip", "status": "error", "error": "boom"}]
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                patch.object(mod, "sync_static_dir_to_r2", return_value=fake_static),
+                patch.object(mod.time, "sleep", side_effect=KeyboardInterrupt),
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    mod.main(
+                        [
+                            "--archive-dir",
+                            str(root),
+                            "--remote",
+                            "r2",
+                            "--bucket",
+                            "bkt",
+                            "--sync-static-dir",
+                            str(static_dir),
+                            "--strict-static",
+                            "--loop",
+                        ]
+                    )
+            payload = json.loads(out.getvalue().strip())
+            self.assertTrue(payload["static_error"])
+            self.assertIn("static archive failed", err.getvalue())
+
+            # Loop mode also skips cleanly when locked without calling sleep crash or rclone.
+            lock_path = root / "bronze" / mod.SYNC_LOCK_FILENAME
+            out_locked = io.StringIO()
+            with lock_path.open("a+", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    with (
+                        patch.object(mod.time, "sleep", side_effect=KeyboardInterrupt),
+                        redirect_stdout(out_locked),
+                    ):
+                        with self.assertRaises(KeyboardInterrupt):
+                            mod.main(
+                                [
+                                    "--archive-dir",
+                                    str(root),
+                                    "--remote",
+                                    "r2",
+                                    "--bucket",
+                                    "bkt",
+                                    "--loop",
+                                ]
+                            )
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            locked_payload = json.loads(out_locked.getvalue().strip())
+            self.assertEqual(locked_payload["status"], "skipped_locked")
+        finally:
+            import shutil
+
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

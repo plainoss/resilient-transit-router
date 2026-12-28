@@ -23,6 +23,7 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
+import errno
 import hashlib
 import json
 import os
@@ -41,6 +42,7 @@ FORBIDDEN_FRAGMENTS = (".rtrp.zlib", ".rtrp.zst", ".tmp")
 UPLOAD_ACK_FILENAME = ".upload_ack.json"
 SYNC_LOCK_FILENAME = ".sync_bronze_r2.lock"
 STATIC_STATE_FILENAME = ".static_archive_state.json"
+STATIC_FAILURE_STATUSES = frozenset({"error", "skipped_missing_tool"})
 FILENAME_TS_RE = re.compile(r"_(\d{9,})_[0-9a-fA-F]{12}\.(?:pb|xml|ndjson|json)\.zst(?:\.meta\.json)?$")
 MISSING_SIDECAR_GRACE_SEC = 60
 
@@ -240,19 +242,36 @@ def build_rclone_files_from_cmd(
 
 
 @contextmanager
-def _sync_lock(bronze_dir: Path):
-    """Advisory file lock serializing concurrent upload/ACK updates within `bronze_dir`."""
+def _sync_lock(bronze_dir: Path, *, non_blocking: bool = False):
+    """Advisory file lock serializing concurrent upload/ACK updates within `bronze_dir`.
+
+    Yields `True` when the lock is acquired (or locking is unavailable/not applicable),
+    and `False` when `non_blocking=True` and another process currently holds the lock.
+    """
     if fcntl is None or not bronze_dir.is_dir():
-        yield
+        yield True
         return
     lock_path = bronze_dir / SYNC_LOCK_FILENAME
     fh = lock_path.open("a+", encoding="utf-8")
+    acquired = False
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        yield
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
+        try:
+            fcntl.flock(fh.fileno(), flags)
+            acquired = True
+        except OSError as exc:
+            if non_blocking and (
+                isinstance(exc, BlockingIOError)
+                or exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK)
+            ):
+                yield False
+                return
+            raise
+        yield True
     finally:
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            if acquired:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         finally:
             fh.close()
 
@@ -360,13 +379,29 @@ def sync_once(
     allow_commercial_gated: bool = False,
     dry_run: bool = False,
     timeout_sec: float = 300.0,
+    non_blocking: bool = True,
 ) -> dict[str, Any]:
     bronze_dir = archive_dir / "bronze"
     ts = int(time.time())
     uploaded = False
     ack_after: dict[str, int] = {}
 
-    with _sync_lock(bronze_dir):
+    with _sync_lock(bronze_dir, non_blocking=non_blocking) as acquired:
+        if not acquired:
+            return {
+                "ts": ts,
+                "mode": "dry_run" if dry_run else "sync_once",
+                "status": "skipped_locked",
+                "archive_dir": str(archive_dir),
+                "remote": remote,
+                "bucket": bucket,
+                "files_in_snapshot": 0,
+                "bytes_in_snapshot": 0,
+                "uploaded": False,
+                "ack_watermarks": {},
+                "static": [],
+            }
+
         rel_paths, watermarks, total_bytes = scan_bronze_snapshot(
             bronze_dir,
             allow_commercial_gated=allow_commercial_gated,
@@ -392,12 +427,16 @@ def sync_once(
             if uploaded and watermarks:
                 ack_after = update_upload_ack(bronze_dir, watermarks)
 
-    static_results = (
-        sync_static_dir_to_r2(static_dir, remote=remote, bucket=bucket, dry_run=dry_run)
-        if static_dir is not None
-        else []
-    )
-    return {
+        static_results = (
+            sync_static_dir_to_r2(static_dir, remote=remote, bucket=bucket, dry_run=dry_run)
+            if static_dir is not None
+            else []
+        )
+
+    static_errors = [
+        entry for entry in static_results if entry.get("status") in STATIC_FAILURE_STATUSES
+    ]
+    summary: dict[str, Any] = {
         "ts": ts,
         "mode": "dry_run" if dry_run else "sync_once",
         "archive_dir": str(archive_dir),
@@ -409,6 +448,10 @@ def sync_once(
         "ack_watermarks": ack_after if uploaded else watermarks,
         "static": static_results,
     }
+    if static_errors:
+        summary["static_error"] = True
+        summary["static_error_count"] = len(static_errors)
+    return summary
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -418,6 +461,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--bucket", type=str, default=None, help="R2 bucket name (default: RTR_R2_BUCKET or R2_BUCKET)")
     p.add_argument("--sync-static-dir", type=Path, default=None, help="Optional data/raw dir for daily static/ snapshots")
     p.add_argument("--allow-commercial-gated", action="store_true", help="Include license=commercial_gated (default OFF)")
+    p.add_argument(
+        "--strict-static",
+        action="store_true",
+        help="Fail non-zero in --once mode (and log loudly in --loop) if static archive entries report error or skipped_missing_tool",
+    )
     p.add_argument("--skip-if-unconfigured", action="store_true", help="Exit 0 cleanly when remote/bucket unset")
     p.add_argument("--once", action="store_true", help="Run a single sync pass")
     p.add_argument("--loop", action="store_true", help="Run continuously on --interval-sec")
@@ -453,8 +501,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_commercial_gated=args.allow_commercial_gated,
                 dry_run=args.dry_run,
                 timeout_sec=args.timeout_sec,
+                non_blocking=True,
             )
             print(json.dumps(summary), flush=True)
+            if args.strict_static and summary.get("static_error"):
+                print(
+                    f"[sync_bronze_r2] ERROR: static archive failed for "
+                    f"{summary.get('static_error_count', 0)} file(s).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if args.once:
+                    return 1
             if args.once:
                 return 0
         except Exception as exc:

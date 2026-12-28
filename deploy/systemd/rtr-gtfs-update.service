@@ -9,12 +9,16 @@ User=rtr
 Group=rtr
 WorkingDirectory=/opt/resilient-transit-router
 EnvironmentFile=/opt/resilient-transit-router/.env
-# Reload trigger: POST http://127.0.0.1:8081/admin/reload with Authorization: Bearer $RTR_ADMIN_TOKEN.
-# Passes RTR_ADMIN_TOKEN via env (never argv) to scripts/update_gtfs.py, which still reads ADMIN_TOKEN
-# and rolls back swapped zips automatically if /admin/reload returns non-2xx.
-ExecStart=/usr/bin/env sh -c 'ADMIN_TOKEN="${RTR_ADMIN_TOKEN:-}" exec /usr/bin/python3 /opt/resilient-transit-router/scripts/update_gtfs.py --raw-dir /opt/resilient-transit-router/data/raw --reload-url http://127.0.0.1:8081/admin/reload'
+TimeoutStartSec=600
+# Respects RTR_GTFS_DIR, ADMIN_BIND, DELFI_STATIC_GTFS_URL (--min-interval-hours 48 for DELFI's
+# 5 downloads/week quota), RTR_SINGLE_GTFS_FEED (--single-url vs --delfi-url),
+# RTR_RT_CLIENT_CERT/RTR_RT_CLIENT_KEY, and RTR_STATIC_ARCHIVE_R2=true (--archive-r2).
+# Passes RTR_ADMIN_TOKEN via env (never argv) as ADMIN_TOKEN; rolls back zips if /admin/reload fails.
+# Double $$ escapes literal $ from systemd ExecStart variable expansion.
+# Systemd unescapes %% -> % so /bin/sh receives ${admin_bind%:*} (IPv6-safe shortest suffix strip).
+ExecStart=/bin/sh -ec 'raw_dir="$${RTR_GTFS_DIR:-/opt/resilient-transit-router/data/raw}"; admin_bind="$${ADMIN_BIND:-127.0.0.1:8081}"; reload_host="$${admin_bind%%:*}"; reload_port="$${admin_bind##*:}"; case "$$reload_host" in ""|"0.0.0.0"|"::"|"[::]") reload_host="127.0.0.1" ;; esac; reload_url="http://$${reload_host}:$${reload_port}/admin/reload"; set -- --raw-dir "$$raw_dir" --reload-url "$$reload_url"; delfi_url="$${DELFI_STATIC_GTFS_URL:-}"; single_mode=$$(printf "%%s" "$${RTR_SINGLE_GTFS_FEED:-false}" | tr "[:upper:]" "[:lower:]"); if [ -n "$$delfi_url" ]; then case "$$single_mode" in 1|true|yes) set -- "$$@" --single-url "$$delfi_url" --min-interval-hours 48 ;; *) set -- "$$@" --delfi-url "$$delfi_url" --delfi-dir /opt/resilient-transit-router/data/raw_delfi --min-interval-hours 48 ;; esac; case "$$delfi_url" in https://mobilithek.info/*|https://*.mobilithek.info/*) if [ -n "$${RTR_RT_CLIENT_CERT:-}" ]; then set -- "$$@" --client-cert "$$RTR_RT_CLIENT_CERT"; fi; if [ -n "$${RTR_RT_CLIENT_KEY:-}" ]; then set -- "$$@" --client-key "$$RTR_RT_CLIENT_KEY"; fi ;; esac; fi; archive_r2=$$(printf "%%s" "$${RTR_STATIC_ARCHIVE_R2:-false}" | tr "[:upper:]" "[:lower:]"); case "$$archive_r2" in 1|true|yes) set -- "$$@" --archive-r2 ;; esac; ADMIN_TOKEN="$${RTR_ADMIN_TOKEN:-}" exec /usr/bin/python3 /opt/resilient-transit-router/scripts/update_gtfs.py "$$@"'
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/resilient-transit-router/data/raw
+ReadWritePaths=/opt/resilient-transit-router/data/raw /opt/resilient-transit-router/data/raw_delfi
