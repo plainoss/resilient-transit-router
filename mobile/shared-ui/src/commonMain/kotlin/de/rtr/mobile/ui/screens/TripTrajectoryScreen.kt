@@ -75,11 +75,14 @@ import de.rtr.mobile.ui.components.BadgeTone
 import de.rtr.mobile.ui.components.LedgerTimeCells
 import de.rtr.mobile.ui.components.ProductPill
 import de.rtr.mobile.ui.components.RtrCompactPillButton
+import de.rtr.mobile.ui.components.RtrRevalidateHairline
 import de.rtr.mobile.ui.components.TonalBadge
 import de.rtr.mobile.ui.components.TrackBadge
 import de.rtr.mobile.ui.components.displayLabel
 import de.rtr.mobile.ui.components.formatFeedAge
+import de.rtr.mobile.ui.components.liveFlashHighlight
 import de.rtr.mobile.ui.components.rememberLedgerColumnMetrics
+import de.rtr.mobile.ui.components.rememberLiveFlashMap
 import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.state.ActiveTrackingUi
 import de.rtr.mobile.ui.state.RtrAppController
@@ -87,6 +90,7 @@ import de.rtr.mobile.ui.state.RtrAppUiState
 import de.rtr.mobile.ui.strings.LocalRtrStrings
 import de.rtr.mobile.ui.theme.LocalRtrColors
 import de.rtr.mobile.ui.theme.RtrTokens
+import de.rtr.mobile.ui.theme.rtrSpring
 import de.rtr.mobile.ui.theme.tnum
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -142,59 +146,106 @@ fun TripTrajectoryScreen(
     val isTrackingThisTrip = tracking != null &&
         (tracking.metadata.tripId == tripId || (depId != null && tracking.metadata.depId == depId))
 
-    Column(modifier = modifier.fillMaxSize()) {
-        TopAppBar(
-            windowInsets = WindowInsets(0, 0, 0, 0),
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = rtr.cardSurface),
-            navigationIcon = {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                ) {
-                    Icon(RtrIcons.ArrowBack, contentDescription = "Back")
+    val tripFlashValues = remember(trajectory, stops, seg.ridden, leg, isAllStopsSkipped) {
+        val boardSeq = seg.ridden.firstOrNull()?.seq
+        val alightSeq = seg.ridden.lastOrNull()?.seq
+        buildMap {
+            put("trip:canceled", if (trajectory?.liveCanceled == true || isAllStopsSkipped) "1" else "0")
+            stops.forEach { st ->
+                val isBoard = boardSeq == st.seq
+                val isAlight = alightSeq == st.seq
+                val arrLive = if (isAlight && leg != null) {
+                    PlannerDomain.legDbArrDelay(leg)?.toDouble()
+                } else {
+                    st.liveArrDelayMin ?: st.liveDelayMin
                 }
-            },
-            title = {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    val rShort = trajectory?.routeShort ?: leg?.routeShort ?: tripId
-                    val cat = trajectory?.trainCat ?: leg?.trainCat ?: ""
-                    ProductPill(rShort, cat)
-                    val sub = when {
-                        trajectory != null -> "${StationUtils.shortHubName(trajectory.originName)} → ${StationUtils.shortHubName(trajectory.terminusName)} (${trajectory.totalStops} stops)"
-                        leg != null -> "${BerlinClock.fmtTime(leg.depMin)} ${StationUtils.shortHubName(leg.fromName)} → ${BerlinClock.fmtTime(leg.arrMin)} ${StationUtils.shortHubName(leg.toName)}"
-                        else -> "Loading stop sequence…"
-                    }
-                    Text(
-                        text = sub,
-                        style = MaterialTheme.typography.bodySmall.tnum(),
-                        color = cs.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                val arrEst = if (isAlight && leg != null) {
+                    PlannerDomain.legEstArrDelay(leg).toDouble()
+                } else {
+                    st.expectedArrDelayMin ?: st.liveArrDelayMin ?: st.expectedDelayMin ?: 0.0
                 }
-            },
-            actions = {
-                if (!isTrackingThisTrip && trajectory != null) {
-                    RtrCompactPillButton(
-                        text = "Track",
-                        onClick = {
-                            if (it != null) controller.startTrackingItinerary(it)
-                            else controller.startTrackingSingleTrip(trajectory, depId)
-                        },
-                        leadingIcon = RtrIcons.MyLocation,
-                        containerColor = cs.primaryContainer,
-                        contentColor = cs.onPrimaryContainer,
-                        minHeight = RtrTokens.CompactChipHeight,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.padding(end = 8.dp),
-                    )
+                val depLive = if (isBoard && leg != null) {
+                    PlannerDomain.legDbDepDelay(leg)?.toDouble()
+                } else {
+                    st.liveDepDelayMin ?: st.liveDelayMin
                 }
-            },
-        )
-        HorizontalDivider(thickness = 1.dp, color = rtr.subtleDivider)
+                val depEst = if (isBoard && leg != null) {
+                    PlannerDomain.legEstDepDelay(leg).toDouble()
+                } else {
+                    st.expectedDepDelayMin ?: st.liveDepDelayMin ?: st.expectedDelayMin ?: 0.0
+                }
+                put("stop:${st.seq}:arrDb", "${arrLive?.roundToInt() ?: ""}")
+                put("stop:${st.seq}:arrEst", "${arrEst.roundToInt()}")
+                put("stop:${st.seq}:depDb", "${depLive?.roundToInt() ?: ""}")
+                put("stop:${st.seq}:depEst", "${depEst.roundToInt()}")
+                put("stop:${st.seq}:track", "${st.track.orEmpty()}:${st.trackChanged == true}")
+                put("stop:${st.seq}:canceled", if (st.liveCanceled) "1" else "0")
+            }
+        }
+    }
+    val tripFlashMap = rememberLiveFlashMap(
+        resetKey = "$tripId|$date",
+        values = tripFlashValues,
+    )
+    fun tfTok(key: String): Int = tripFlashMap[key] ?: 0
 
-        if (trajectory != null && tripEntry.isRevalidating) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+    Column(modifier = modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                TopAppBar(
+                    windowInsets = WindowInsets(0, 0, 0, 0),
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = rtr.cardSurface),
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                        ) {
+                            Icon(RtrIcons.ArrowBack, contentDescription = "Back")
+                        }
+                    },
+                    title = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val rShort = trajectory?.routeShort ?: leg?.routeShort ?: tripId
+                            val cat = trajectory?.trainCat ?: leg?.trainCat ?: ""
+                            ProductPill(rShort, cat)
+                            val sub = when {
+                                trajectory != null -> "${StationUtils.shortHubName(trajectory.originName)} → ${StationUtils.shortHubName(trajectory.terminusName)} (${trajectory.totalStops} stops)"
+                                leg != null -> "${BerlinClock.fmtTime(leg.depMin)} ${StationUtils.shortHubName(leg.fromName)} → ${BerlinClock.fmtTime(leg.arrMin)} ${StationUtils.shortHubName(leg.toName)}"
+                                else -> "Loading stop sequence…"
+                            }
+                            Text(
+                                text = sub,
+                                style = MaterialTheme.typography.bodySmall.tnum(),
+                                color = cs.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    actions = {
+                        if (!isTrackingThisTrip && trajectory != null) {
+                            RtrCompactPillButton(
+                                text = "Track",
+                                onClick = {
+                                    if (it != null) controller.startTrackingItinerary(it)
+                                    else controller.startTrackingSingleTrip(trajectory, depId)
+                                },
+                                leadingIcon = RtrIcons.MyLocation,
+                                containerColor = cs.primaryContainer,
+                                contentColor = cs.onPrimaryContainer,
+                                minHeight = RtrTokens.CompactChipHeight,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(end = 8.dp),
+                            )
+                        }
+                    },
+                )
+                HorizontalDivider(thickness = 1.dp, color = rtr.subtleDivider)
+            }
+            RtrRevalidateHairline(
+                visible = trajectory != null && tripEntry.isRevalidating,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
 
         // Multi-leg switcher tabs
@@ -315,7 +366,13 @@ fun TripTrajectoryScreen(
             // Cancellation / diversion banners
             if (trajectory?.liveCanceled == true || isAllStopsSkipped) {
                 item(key = "cancel-banner") {
-                    Surface(shape = RoundedCornerShape(12.dp), color = rtr.badContainer, modifier = Modifier.fillMaxWidth()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = rtr.badContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liveFlashHighlight(tfTok("trip:canceled"), cornerRadius = 12.dp, maxAlpha = 0.2f, tintOverride = rtr.bad),
+                    ) {
                         Row(modifier = Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Icon(RtrIcons.Warning, contentDescription = null, tint = rtr.onBadContainer, modifier = Modifier.size(18.dp))
                             Text(
@@ -361,7 +418,11 @@ fun TripTrajectoryScreen(
                 }
             } else if (trajectory == null && tripEntry.error != null) {
                 item(key = "trip-error") {
-                    Surface(shape = RoundedCornerShape(12.dp), color = rtr.badContainer, modifier = Modifier.fillMaxWidth()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = rtr.badContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         Row(
                             modifier = Modifier.padding(12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -502,7 +563,9 @@ fun TripTrajectoryScreen(
                         shape = RoundedCornerShape(RtrTokens.InnerCardRadius),
                         color = cardBg,
                         border = BorderStroke(1.dp, if (isGpsActiveStop) cs.primary else rtr.cardBorder),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem(placementSpec = rtrSpring()),
                     ) {
                         Column(
                             modifier = Modifier.padding(RtrTokens.InnerCardPadding),
@@ -524,6 +587,9 @@ fun TripTrajectoryScreen(
                                         dbDelayRaw = if (showArr) arrLive else depLive,
                                         canceled = st.liveCanceled,
                                         hasOvernight = trajectoryHasOvernight,
+                                        flashDb = tfTok(if (showArr) "stop:${st.seq}:arrDb" else "stop:${st.seq}:depDb"),
+                                        flashEst = tfTok(if (showArr) "stop:${st.seq}:arrEst" else "stop:${st.seq}:depEst"),
+                                        flashCanceled = tfTok("stop:${st.seq}:canceled"),
                                     )
                                 }
                                 Box(
@@ -579,10 +645,18 @@ fun TripTrajectoryScreen(
                                         if (isAlight) TonalBadge("Get off", BadgeTone.NEUTRAL)
                                         if (isGpsActiveStop) TonalBadge("Next stop", BadgeTone.GOOD)
                                         if (!st.track.isNullOrBlank()) {
-                                            TrackBadge(st.track!!, st.trackChanged == true)
+                                            TrackBadge(
+                                                track = st.track!!,
+                                                changed = st.trackChanged == true,
+                                                flashToken = tfTok("stop:${st.seq}:track"),
+                                            )
                                         }
                                         if (st.liveCanceled) {
-                                            TonalBadge(if (trajectory.liveCanceled) "Canceled" else "Skipped", BadgeTone.BAD)
+                                            TonalBadge(
+                                                text = if (trajectory.liveCanceled) "Canceled" else "Skipped",
+                                                tone = BadgeTone.BAD,
+                                                modifier = Modifier.liveFlashHighlight(tfTok("stop:${st.seq}:canceled"), cornerRadius = 8.dp, maxAlpha = 0.25f, tintOverride = rtr.bad),
+                                            )
                                         }
                                     }
                                 }
@@ -603,6 +677,9 @@ fun TripTrajectoryScreen(
                                         dbDelayRaw = depLive,
                                         canceled = st.liveCanceled,
                                         hasOvernight = trajectoryHasOvernight,
+                                        flashDb = tfTok("stop:${st.seq}:depDb"),
+                                        flashEst = tfTok("stop:${st.seq}:depEst"),
+                                        flashCanceled = tfTok("stop:${st.seq}:canceled"),
                                     )
                                     Box(
                                         modifier = Modifier

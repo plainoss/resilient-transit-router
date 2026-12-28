@@ -42,7 +42,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -98,9 +97,13 @@ import de.rtr.mobile.ui.components.PortionWarningNote
 import de.rtr.mobile.ui.components.ProductPill
 import de.rtr.mobile.ui.components.RtrCompactPillButton
 import de.rtr.mobile.ui.components.RtrDeferredUpdatePill
+import de.rtr.mobile.ui.components.RtrFloatingPillOverlay
+import de.rtr.mobile.ui.components.RtrRevalidateHairline
 import de.rtr.mobile.ui.components.TonalBadge
 import de.rtr.mobile.ui.components.TrackBadge
 import de.rtr.mobile.ui.components.formatFeedAge
+import de.rtr.mobile.ui.components.liveFlashHighlight
+import de.rtr.mobile.ui.components.rememberLiveFlashMap
 import de.rtr.mobile.ui.components.semanticToneColors
 import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.state.RtrAppController
@@ -214,51 +217,56 @@ fun ConnectionDetailScreen(
     val isTrackingThis = uiState.tracking?.metadata?.depId == depId
 
     Column(modifier = modifier.fillMaxSize()) {
-        TopAppBar(
-            windowInsets = WindowInsets(0, 0, 0, 0),
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = rtr.cardSurface),
-            navigationIcon = {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                ) {
-                    Icon(RtrIcons.ArrowBack, contentDescription = strings.backToConnections)
-                }
-            },
-            title = {
-                val title = if (routeData != null) {
-                    "${StationUtils.shortHubName(routeData.originName)} → ${StationUtils.shortHubName(routeData.destName)}"
-                } else {
-                    strings.connectionDetailsTitle
-                }
-                Text(
-                    title,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                TopAppBar(
+                    windowInsets = WindowInsets(0, 0, 0, 0),
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = rtr.cardSurface),
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                        ) {
+                            Icon(RtrIcons.ArrowBack, contentDescription = strings.backToConnections)
+                        }
+                    },
+                    title = {
+                        val title = if (routeData != null) {
+                            "${StationUtils.shortHubName(routeData.originName)} → ${StationUtils.shortHubName(routeData.destName)}"
+                        } else {
+                            strings.connectionDetailsTitle
+                        }
+                        Text(
+                            title,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    actions = {
+                        if (it != null && it.legs.isNotEmpty()) {
+                            val activeSim = simOpen || hasSim
+                            RtrCompactPillButton(
+                                text = strings.whatIfLabel,
+                                onClick = { simOpen = !simOpen },
+                                leadingIcon = RtrIcons.Bolt,
+                                containerColor = if (activeSim) cs.primaryContainer else rtr.cardAltSurface,
+                                contentColor = if (activeSim) cs.onPrimaryContainer else cs.onSurface,
+                                border = BorderStroke(1.dp, if (activeSim) cs.primary else rtr.cardBorder),
+                                minHeight = RtrTokens.CompactChipHeight,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(end = 8.dp),
+                            )
+                        }
+                    },
                 )
-            },
-            actions = {
-                if (it != null && it.legs.isNotEmpty()) {
-                    val activeSim = simOpen || hasSim
-                    RtrCompactPillButton(
-                        text = strings.whatIfLabel,
-                        onClick = { simOpen = !simOpen },
-                        leadingIcon = RtrIcons.Bolt,
-                        containerColor = if (activeSim) cs.primaryContainer else rtr.cardAltSurface,
-                        contentColor = if (activeSim) cs.onPrimaryContainer else cs.onSurface,
-                        border = BorderStroke(1.dp, if (activeSim) cs.primary else rtr.cardBorder),
-                        minHeight = RtrTokens.CompactChipHeight,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.padding(end = 8.dp),
-                    )
-                }
-            },
-        )
-        HorizontalDivider(thickness = 1.dp, color = rtr.subtleDivider)
-
-        if (uiState.planner.loading || uiState.planner.isRevalidating) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                HorizontalDivider(thickness = 1.dp, color = rtr.subtleDivider)
+            }
+            RtrRevalidateHairline(
+                visible = uiState.planner.loading || uiState.planner.isRevalidating,
+                immediate = uiState.planner.loading,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
 
         if (it == null || routeData == null) {
@@ -333,14 +341,100 @@ fun ConnectionDetailScreen(
             else -> PlannerDomain.connectionOkTone(it)
         }
         val (okBg, okFg) = semanticToneColors(okTone)
+        val detailSimKey = remember(simOverrides) {
+            PlannerDomain.serializeSimParam(simOverrides)
+        }
+        val isFutureTripDate = tripDate > uiState.planner.berlinDate
+        val detailFlashValues = remember(
+            it,
+            isCanceled,
+            uiState.tripCache,
+            expandedInlineLegs.toMap(),
+            tripDate,
+        ) {
+            buildMap {
+                put("hero:canceled", if (isCanceled) "1" else "0")
+                put("hero:ok", "${it.transfers}:${it.metrics.probNoMissedTransfer?.let { p -> (p * 100.0).roundToInt() } ?: -1}:$isCanceled")
+                it.legs.forEachIndexed { li, lg ->
+                    val dbDep = PlannerDomain.legDbDepDelay(lg)
+                    val estDep = PlannerDomain.legEstDepDelay(lg)
+                    val dbArr = PlannerDomain.legDbArrDelay(lg)
+                    val estArr = PlannerDomain.legEstArrDelay(lg)
+                    put("ep:$li:canceled", if (lg.liveCanceled) "1" else "0")
+                    put("ep:$li:dep", "${dbDep ?: ""}:${if (dbDep == null) estDep else ""}")
+                    put("ep:$li:dep:est", "$estDep")
+                    put("ep:$li:arr", "${dbArr ?: ""}:${if (dbArr == null) estArr else ""}")
+                    put("ep:$li:arr:est", "$estArr")
+                    put("ep:$li:dep:track", "${lg.depTrack.orEmpty()}:${PlannerDomain.legTrackChanged(lg).dep}")
+                    put("ep:$li:arr:track", "${lg.arrTrack.orEmpty()}:${PlannerDomain.legTrackChanged(lg).arr}")
+                    if (expandedInlineLegs[li] == true) {
+                        val entry = uiState.tripCache[TripStops.tripCacheKey(lg.tripId, tripDate)]?.data
+                        entry?.stops?.forEach { st ->
+                            val stopDb = (st.liveArrDelayMin ?: st.liveDelayMin)?.roundToInt()
+                            val stopEst = (st.expectedArrDelayMin ?: st.expectedDelayMin ?: 0.0).roundToInt()
+                            put("stop:${lg.tripId}:${st.seq}:db", "${stopDb ?: ""}")
+                            put("stop:${lg.tripId}:${st.seq}:est", "$stopEst")
+                            put("stop:${lg.tripId}:${st.seq}:track", "${st.track.orEmpty()}:${st.trackChanged == true}")
+                            put("stop:${lg.tripId}:${st.seq}:skipped", if (st.liveCanceled) "1" else "0")
+                        }
+                    }
+                }
+            }
+        }
+        val detailFlashMap = rememberLiveFlashMap(
+            resetKey = "$depId|$tripDate|$detailSimKey",
+            values = detailFlashValues,
+        )
+        fun dTok(key: String): Int = detailFlashMap[key] ?: 0
 
+        val bootIdKey = uiState.worldMeta?.bootId
+        val ttGenKey = uiState.worldMeta?.ttGen
+        val fcGenKey = uiState.worldMeta?.forecastGen
+        val overlayGenKey = if (isFutureTripDate) null else uiState.worldMeta?.overlayGen
+        val inlineWorldRef = remember(depId, tripDate) {
+            object {
+                var bootId: String? = bootIdKey
+                var ttGen: Long? = ttGenKey
+                var fcGen: Long? = fcGenKey
+            }
+        }
+        LaunchedEffect(bootIdKey, ttGenKey, fcGenKey, overlayGenKey, depId, tripDate) {
+            val semanticChanged = (inlineWorldRef.bootId != null && inlineWorldRef.bootId != bootIdKey) ||
+                (inlineWorldRef.ttGen != null && inlineWorldRef.ttGen != ttGenKey) ||
+                (inlineWorldRef.fcGen != null && inlineWorldRef.fcGen != fcGenKey)
+            inlineWorldRef.bootId = bootIdKey
+            inlineWorldRef.ttGen = ttGenKey
+            inlineWorldRef.fcGen = fcGenKey
+            if (bootIdKey == null && overlayGenKey == null && !semanticChanged) return@LaunchedEffect
+            expandedInlineLegs.entries.forEach { (li, open) ->
+                if (open) {
+                    val lg = it.legs.getOrNull(li) ?: return@forEach
+                    controller.loadTrip(
+                        tripId = lg.tripId,
+                        date = tripDate,
+                        force = false,
+                        fromId = lg.fromId,
+                        toId = lg.toId,
+                        bypassOverlayCheck = semanticChanged,
+                    )
+                }
+            }
+        }
+
+        val hasDeferredPill = uiState.planner.hasDeferredLiveUpdate
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(
                 start = screenHorizPad,
                 top = RtrTokens.ScreenPadding,
                 end = screenHorizPad,
-                bottom = if (uiState.tracking != null) 96.dp else 20.dp,
+                bottom = when {
+                    uiState.tracking != null -> 96.dp
+                    hasDeferredPill -> 76.dp
+                    else -> 20.dp
+                },
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize(),
@@ -446,16 +540,6 @@ fun ConnectionDetailScreen(
                 }
             }
 
-            // Deferred live update pill
-            if (uiState.planner.hasDeferredLiveUpdate) {
-                item(key = "detail-deferred") {
-                    RtrDeferredUpdatePill(
-                        text = strings.liveUpdateApply,
-                        onClick = { controller.applyDeferredLiveUpdate() },
-                    )
-                }
-            }
-
             // ZONE 1: Hero Summary Card
             item(key = "hero-card") {
                 Surface(
@@ -472,7 +556,9 @@ fun ConnectionDetailScreen(
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = rtr.badContainer,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .liveFlashHighlight(dTok("hero:canceled"), cornerRadius = 10.dp, maxAlpha = 0.2f, tintOverride = rtr.bad),
                             ) {
                                 Row(
                                     modifier = Modifier.padding(10.dp),
@@ -517,7 +603,11 @@ fun ConnectionDetailScreen(
                                 it.metrics.probNoMissedTransfer != null -> "${PlannerDomain.pct(it.metrics.probNoMissedTransfer)} on plan"
                                 else -> fcLabel.short
                             }
-                            Surface(shape = RoundedCornerShape(RtrTokens.PillRadius), color = okBg) {
+                            Surface(
+                                shape = RoundedCornerShape(RtrTokens.PillRadius),
+                                color = okBg,
+                                modifier = Modifier.liveFlashHighlight(dTok("hero:ok"), cornerRadius = RtrTokens.PillRadius, maxAlpha = 0.28f),
+                            ) {
                                 Text(
                                     text = okTxt,
                                     style = MaterialTheme.typography.labelMedium.tnum(),
@@ -879,7 +969,7 @@ fun ConnectionDetailScreen(
                                 } else {
                                     PlannerDomain.legPortionWarningText(lg, boardingSug != null)
                                 }
-                                val isDetailLoading = uiState.planner.loading || uiState.planner.isRevalidating
+                                val isDetailLoading = uiState.planner.loading
                                 val ovKeyForLeg = tn?.overrideKey ?: tn?.stationId
                                 val ovWalkForLeg = ovKeyForLeg?.let { hubWalks[it]?.walkMin }
                                 val defWalkForLeg = tn?.defaultWalkMin ?: tn?.minTransferMin
@@ -963,6 +1053,9 @@ fun ConnectionDetailScreen(
                                                     maxLines = 1,
                                                     softWrap = false,
                                                     textAlign = TextAlign.End,
+                                                    modifier = Modifier.liveFlashHighlight(
+                                                        if (lg.liveCanceled) dTok("ep:$li:canceled") else dTok("ep:$li:dep"),
+                                                    ),
                                                 )
                                                 if (showDepEstDiverge) {
                                                     Text(
@@ -976,6 +1069,7 @@ fun ConnectionDetailScreen(
                                                         maxLines = 1,
                                                         softWrap = false,
                                                         textAlign = TextAlign.End,
+                                                        modifier = Modifier.liveFlashHighlight(dTok("ep:$li:dep:est")),
                                                     )
                                                 }
                                             }
@@ -992,6 +1086,7 @@ fun ConnectionDetailScreen(
                                                         maxLines = 1,
                                                         softWrap = false,
                                                         textAlign = TextAlign.End,
+                                                        modifier = Modifier.liveFlashHighlight(dTok("ep:$li:arr:est")),
                                                     )
                                                 }
                                                 Text(
@@ -1009,6 +1104,9 @@ fun ConnectionDetailScreen(
                                                     maxLines = 1,
                                                     softWrap = false,
                                                     textAlign = TextAlign.End,
+                                                    modifier = Modifier.liveFlashHighlight(
+                                                        if (lg.liveCanceled) dTok("ep:$li:canceled") else dTok("ep:$li:arr"),
+                                                    ),
                                                 )
                                             }
                                         }
@@ -1070,7 +1168,11 @@ fun ConnectionDetailScreen(
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
                                                     if (!lg.depTrack.isNullOrBlank()) {
-                                                        TrackBadge(track = lg.depTrack!!, changed = trackChg.dep)
+                                                        TrackBadge(
+                                                            track = lg.depTrack!!,
+                                                            changed = trackChg.dep,
+                                                            flashToken = dTok("ep:$li:dep:track"),
+                                                        )
                                                     }
                                                 }
                                                 Text(
@@ -1105,7 +1207,16 @@ fun ConnectionDetailScreen(
                                                         )
                                                     }
                                                     if (lg.liveCanceled) {
-                                                        TonalBadge("Canceled", BadgeTone.BAD)
+                                                        TonalBadge(
+                                                            "Canceled",
+                                                            BadgeTone.BAD,
+                                                            modifier = Modifier.liveFlashHighlight(
+                                                                dTok("ep:$li:canceled"),
+                                                                cornerRadius = 8.dp,
+                                                                maxAlpha = 0.25f,
+                                                                tintOverride = rtr.bad,
+                                                            ),
+                                                        )
                                                     }
                                                 }
                                                 if (showCollapsedBoardingBadge && boardingSug != null) {
@@ -1135,7 +1246,11 @@ fun ConnectionDetailScreen(
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
                                                     if (!lg.arrTrack.isNullOrBlank()) {
-                                                        TrackBadge(track = lg.arrTrack!!, changed = trackChg.arr)
+                                                        TrackBadge(
+                                                            track = lg.arrTrack!!,
+                                                            changed = trackChg.arr,
+                                                            flashToken = dTok("ep:$li:arr:track"),
+                                                        )
                                                     }
                                                     if (!lg.liveCanceled && arrDisplayDelay >= 1) {
                                                         val prefix = if (dbArrD == null) "Est " else ""
@@ -1146,6 +1261,7 @@ fun ConnectionDetailScreen(
                                                             fontWeight = FontWeight.SemiBold,
                                                             maxLines = 1,
                                                             softWrap = false,
+                                                            modifier = Modifier.liveFlashHighlight(dTok("ep:$li:arr")),
                                                         )
                                                     }
                                                     if (!lg.liveCanceled && dbArrD != null && !arrAgrees) {
@@ -1157,6 +1273,7 @@ fun ConnectionDetailScreen(
                                                             fontWeight = FontWeight.Medium,
                                                             maxLines = 1,
                                                             softWrap = false,
+                                                            modifier = Modifier.liveFlashHighlight(dTok("ep:$li:arr:est")),
                                                         )
                                                     }
                                                 }
@@ -1280,7 +1397,12 @@ fun ConnectionDetailScreen(
                                                             ) {
                                                                 Column(
                                                                     horizontalAlignment = Alignment.End,
-                                                                    modifier = Modifier.defaultMinSize(minWidth = 42.dp),
+                                                                    modifier = Modifier
+                                                                        .defaultMinSize(minWidth = 42.dp)
+                                                                        .liveFlashHighlight(
+                                                                            if (st.liveCanceled) dTok("stop:${lg.tripId}:${st.seq}:skipped")
+                                                                            else dTok("stop:${lg.tripId}:${st.seq}:db"),
+                                                                        ),
                                                                 ) {
                                                                     Text(
                                                                         text = when {
@@ -1308,6 +1430,7 @@ fun ConnectionDetailScreen(
                                                                             },
                                                                             maxLines = 1,
                                                                             softWrap = false,
+                                                                            modifier = Modifier.liveFlashHighlight(dTok("stop:${lg.tripId}:${st.seq}:est")),
                                                                         )
                                                                     }
                                                                 }
@@ -1321,7 +1444,11 @@ fun ConnectionDetailScreen(
                                                                     modifier = Modifier.weight(1f),
                                                                 )
                                                                 if (!st.track.isNullOrBlank()) {
-                                                                    TrackBadge(st.track!!, st.trackChanged == true)
+                                                                    TrackBadge(
+                                                                        track = st.track!!,
+                                                                        changed = st.trackChanged == true,
+                                                                        flashToken = dTok("stop:${lg.tripId}:${st.seq}:track"),
+                                                                    )
                                                                 }
                                                             }
                                                         }
@@ -1743,6 +1870,17 @@ fun ConnectionDetailScreen(
                     )
                 }
             }
+        }
+
+        RtrFloatingPillOverlay(
+            visible = hasDeferredPill,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            RtrDeferredUpdatePill(
+                text = strings.liveUpdateApply,
+                onClick = { controller.applyDeferredLiveUpdate() },
+            )
+        }
         }
     }
 }

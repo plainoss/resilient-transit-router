@@ -43,6 +43,7 @@ import de.rtr.mobile.domain.ForecastStatus
 import de.rtr.mobile.ui.components.LiveDiagnosticsDialog
 import de.rtr.mobile.ui.components.LiveStatusPill
 import de.rtr.mobile.ui.components.ResumeTrackingBanner
+import de.rtr.mobile.ui.components.RtrRevalidateHairline
 import de.rtr.mobile.ui.components.StickyActiveTripMiniCard
 import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.screens.ConnectionDetailScreen
@@ -104,58 +105,64 @@ fun RtrRootAppContent(
             contentWindowInsets = WindowInsets.safeDrawing,
             topBar = {
                 if (isTabRoot) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(containerColor = rtr.cardSurface),
-                            title = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(30.dp)
-                                            .clip(RoundedCornerShape(9.dp))
-                                            .background(cs.primary),
-                                        contentAlignment = Alignment.Center,
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            TopAppBar(
+                                colors = TopAppBarDefaults.topAppBarColors(containerColor = rtr.cardSurface),
+                                title = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        Icon(
-                                            RtrIcons.Bolt,
-                                            contentDescription = null,
-                                            tint = cs.onPrimary,
-                                            modifier = Modifier.size(17.dp),
+                                        Box(
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .background(cs.primary),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                RtrIcons.Bolt,
+                                                contentDescription = null,
+                                                tint = cs.onPrimary,
+                                                modifier = Modifier.size(17.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = strings.appName,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    Text(
-                                        text = strings.appName,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                },
+                                actions = {
+                                    LiveStatusPill(
+                                        live = uiState.liveOverlay,
+                                        worldMeta = uiState.worldMeta,
+                                        connectionState = uiState.liveConnectionState,
+                                        isRevalidating = uiState.planner.isRevalidating,
+                                        routeDate = uiState.planner.routeData?.date,
+                                        searchDate = uiState.planner.search.date,
+                                        hasForecast = hasForecast,
+                                        simsCount = maxOf(
+                                            uiState.liveOverlay?.simulatedTripIds?.size ?: 0,
+                                            uiState.simOverrides.size,
+                                        ),
+                                        nowMs = uiState.planner.nowMs,
+                                        berlinDate = uiState.planner.berlinDate,
+                                        onClick = { liveDialogOpen = true },
+                                        modifier = Modifier.padding(end = 10.dp),
                                     )
-                                }
-                            },
-                            actions = {
-                                LiveStatusPill(
-                                    live = uiState.liveOverlay,
-                                    worldMeta = uiState.worldMeta,
-                                    connectionState = uiState.liveConnectionState,
-                                    isRevalidating = uiState.planner.isRevalidating,
-                                    routeDate = uiState.planner.routeData?.date,
-                                    searchDate = uiState.planner.search.date,
-                                    hasForecast = hasForecast,
-                                    simsCount = maxOf(
-                                        uiState.liveOverlay?.simulatedTripIds?.size ?: 0,
-                                        uiState.simOverrides.size,
-                                    ),
-                                    nowMs = uiState.planner.nowMs,
-                                    berlinDate = uiState.planner.berlinDate,
-                                    onClick = { liveDialogOpen = true },
-                                    modifier = Modifier.padding(end = 10.dp),
-                                )
-                            },
+                                },
+                            )
+                            HorizontalDivider(thickness = 1.dp, color = rtr.subtleDivider)
+                        }
+                        RtrRevalidateHairline(
+                            visible = uiState.currentTab == RtrTab.PLANNER && uiState.planner.isRevalidating,
+                            modifier = Modifier.align(Alignment.BottomCenter),
                         )
-                        HorizontalDivider(thickness = 1.dp, color = rtr.subtleDivider)
                     }
                 }
             },

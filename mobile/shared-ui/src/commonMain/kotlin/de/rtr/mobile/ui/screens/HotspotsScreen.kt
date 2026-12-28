@@ -3,6 +3,7 @@ package de.rtr.mobile.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -31,6 +33,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +48,8 @@ import de.rtr.mobile.domain.PlannerDomain
 import de.rtr.mobile.domain.StationUtils
 import de.rtr.mobile.ui.components.BadgeTone
 import de.rtr.mobile.ui.components.RtrDeferredUpdatePill
+import de.rtr.mobile.ui.components.RtrFloatingPillOverlay
+import de.rtr.mobile.ui.components.RtrRevalidateHairline
 import de.rtr.mobile.ui.components.TonalBadge
 import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.state.HotspotSortKey
@@ -51,6 +58,7 @@ import de.rtr.mobile.ui.state.RtrAppUiState
 import de.rtr.mobile.ui.strings.LocalRtrStrings
 import de.rtr.mobile.ui.theme.LocalRtrColors
 import de.rtr.mobile.ui.theme.RtrTokens
+import de.rtr.mobile.ui.theme.rtrSpring
 import de.rtr.mobile.ui.theme.tnum
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -98,27 +106,35 @@ fun HotspotsScreen(
         max(0.4, hs.rows.maxOfOrNull { it.avgAddedDelay } ?: 0.4)
     }
 
+    val listState = rememberLazyListState()
+    val isScrolled by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 120
+        }
+    }
+    LaunchedEffect(isScrolled) {
+        controller.setHotspotsScrolled(isScrolled)
+    }
+
     PullToRefreshBox(
         isRefreshing = hs.loading && hs.rows.isNotEmpty(),
         onRefresh = { controller.loadHotspots(silent = false) },
         modifier = modifier.fillMaxSize(),
     ) {
+        Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
-            contentPadding = PaddingValues(RtrTokens.ScreenPadding),
+            state = listState,
+            contentPadding = PaddingValues(
+                start = RtrTokens.ScreenPadding,
+                top = RtrTokens.ScreenPadding,
+                end = RtrTokens.ScreenPadding,
+                bottom = if (hs.hasDeferredUpdate) 84.dp else RtrTokens.ScreenPadding,
+            ),
             verticalArrangement = Arrangement.spacedBy(RtrTokens.ScreenItemSpacing),
             modifier = Modifier.fillMaxSize(),
         ) {
             item(key = "hotspots-header") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (hs.isRevalidating) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
-                    if (hs.hasDeferredUpdate) {
-                        RtrDeferredUpdatePill(
-                            text = "Live rankings updated · Refresh",
-                            onClick = { controller.loadHotspots(silent = true) },
-                        )
-                    }
                     Text(strings.hotspotsTitle, style = MaterialTheme.typography.titleLarge)
                     val subtitle = if (hs.minEventsUsed != null) {
                         "Stations ranked by incremental delay added per train (n ≥ ${PlannerDomain.formatGroupedInt(hs.minEventsUsed)} events, live rolling window)."
@@ -234,7 +250,9 @@ fun HotspotsScreen(
                         shape = RoundedCornerShape(RtrTokens.CardRadius),
                         color = rtr.cardSurface,
                         border = BorderStroke(1.dp, rtr.cardBorder),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem(placementSpec = rtrSpring()),
                     ) {
                         Column(
                             modifier = Modifier.padding(RtrTokens.CardPadding),
@@ -337,6 +355,22 @@ fun HotspotsScreen(
                     }
                 }
             }
+        }
+
+        RtrRevalidateHairline(
+            visible = hs.isRevalidating,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
+
+        RtrFloatingPillOverlay(
+            visible = hs.hasDeferredUpdate,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            RtrDeferredUpdatePill(
+                text = "Live rankings updated · Refresh",
+                onClick = { controller.loadHotspots(silent = true) },
+            )
+        }
         }
     }
 }

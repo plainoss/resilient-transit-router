@@ -126,6 +126,7 @@ data class TripCacheEntry(
     val isRevalidating: Boolean = false,
     val error: String? = null,
     val checkedOverlayGen: Long? = null,
+    val bootId: String? = null,
 )
 
 @Immutable
@@ -228,6 +229,7 @@ data class HotspotsUiState(
     val sortBy: HotspotSortKey = HotspotSortKey.AVG_ADDED_DELAY,
     val minEventsUsed: Int? = null,
     val showingCachedOffline: Boolean = false,
+    val isScrolled: Boolean = false,
 )
 
 @Immutable
@@ -292,6 +294,12 @@ class RtrAppController(
     }
 
     private var fetchSeq: Long = 0L
+    private var loudPendingSeq: Long? = null
+    private var silentPendingCount: Int = 0
+    private var hotspotsSilentPendingCount: Int = 0
+    private var hotspotsReqSeq: Long = 0L
+    private var bootEpoch: Long = 0L
+    private var lastObservedBootId: String? = null
     private var activeRouteJob: Job? = null
     private var fromAcJob: Job? = null
     private var toAcJob: Job? = null
@@ -404,11 +412,25 @@ class RtrAppController(
         scope.launch {
             liveSync.worldMeta.collectLatest { wm ->
                 if (wm != null) {
+                    val wmBootId = wm.bootId
+                    val prevObservedBoot = lastObservedBootId
+                    val observedEpoch = bootEpoch
+                    lastObservedBootId = wmBootId
                     scope.launch {
-                        val flushed = offlineCache.onBootIdChanged(wm.bootId)
-                        if (flushed) {
-                            lastRouteEtag = null
-                            hotspotsEtag = null
+                        val flushed = offlineCache.onBootIdChanged(wmBootId)
+                        if (flushed && observedEpoch == bootEpoch && (prevObservedBoot == null || lastObservedBootId == wmBootId)) {
+                            // Never wipe fresh in-memory entries already fetched for wmBootId.
+                            if (_state.value.tripCache.values.any { it.bootId != wmBootId }) {
+                                _state.update { cur ->
+                                    cur.copy(tripCache = cur.tripCache.filterValues { it.bootId == wmBootId })
+                                }
+                            }
+                            if (prevObservedBoot == null) {
+                                bootEpoch += 1L
+                                lastRouteEtag = null
+                                hotspotsEtag = null
+                                lastCommittedGen = null
+                            }
                         }
                     }
                     if (wm.berlinDate.isNotBlank() && wm.berlinDate > initialBerlinDate) {
@@ -446,9 +468,11 @@ class RtrAppController(
         scope.launch {
             liveSync.worldChanges.collect { meta ->
                 if (meta.bootChanged) {
+                    bootEpoch += 1L
                     lastRouteEtag = null
                     lastCommittedGen = null
                     hotspotsEtag = null
+                    _state.update { it.copy(tripCache = emptyMap()) }
                 }
                 if (meta.bootChanged || meta.ttChanged) {
                     fetchInitialHealth()
@@ -475,17 +499,27 @@ class RtrAppController(
                 }
 
                 // Revalidate cached trips that might be open
-                if (meta.bootChanged || meta.ttChanged || meta.forecastChanged || (meta.overlayChanged && !isFutureDate)) {
-                    val activeRoute = cur.activeRoute
-                    if (activeRoute is RtrRoute.TripTrajectory) {
-                        loadTrip(activeRoute.tripId, activeRoute.date, force = false)
+                val activeRoute = cur.activeRoute
+                if (activeRoute is RtrRoute.TripTrajectory) {
+                    val tripIsFuture = activeRoute.date > (meta.snap.berlinDate.ifBlank { cur.planner.berlinDate })
+                    val tripNeedsRefresh = meta.bootChanged ||
+                        meta.ttChanged ||
+                        meta.forecastChanged ||
+                        (meta.overlayChanged && !tripIsFuture)
+                    if (tripNeedsRefresh) {
+                        loadTrip(
+                            tripId = activeRoute.tripId,
+                            date = activeRoute.date,
+                            force = false,
+                            bypassOverlayCheck = meta.bootChanged || meta.ttChanged || meta.forecastChanged,
+                        )
                     }
                 }
 
                 // Revalidate hotspots if on hotspots tab or loaded
                 if (meta.bootChanged || meta.ttChanged || meta.overlayChanged) {
                     if (cur.hotspots.rows.isNotEmpty()) {
-                        if (cur.hotspots.query.isNotBlank() || cur.planner.isScrolled) {
+                        if (cur.hotspots.query.isNotBlank() || cur.hotspots.isScrolled) {
                             _state.update { it.copy(hotspots = it.hotspots.copy(hasDeferredUpdate = true)) }
                         } else if (cur.currentTab == RtrTab.HOTSPOTS) {
                             loadHotspots(silent = true)
@@ -620,7 +654,44 @@ class RtrAppController(
         val prev = _state.value.planner.isScrolled
         if (prev == scrolled) return
         _state.update { it.copy(planner = it.planner.copy(isScrolled = scrolled)) }
-        setDeferLiveUpdate("scroll", scrolled)
+    }
+
+    fun setHotspotsScrolled(scrolled: Boolean) {
+        val prev = _state.value.hotspots.isScrolled
+        if (prev == scrolled) return
+        _state.update { it.copy(hotspots = it.hotspots.copy(isScrolled = scrolled)) }
+    }
+
+    fun onAppForegrounded() {
+        val now = BerlinClock.nowMs()
+        _state.update { cur ->
+            val nextDate = cur.worldMeta?.berlinDate?.takeIf { it.isNotBlank() }
+                ?: BerlinClock.berlinTodayISO(now)
+            cur.copy(planner = cur.planner.copy(nowMs = now, berlinDate = nextDate))
+        }
+        val cur = _state.value
+        val today = cur.planner.berlinDate
+        if (lastFetchedQueryKey.isNotEmpty()) {
+            val activeDate = cur.planner.search.date ?: today
+            if (activeDate <= today) {
+                if (deferReasons.isNotEmpty()) {
+                    _state.update { it.copy(planner = it.planner.copy(hasDeferredLiveUpdate = true)) }
+                } else {
+                    fetchRoutes(cur.planner.search, minDepOverride = minDepOverride, silent = true, carryOver = true)
+                }
+            }
+        }
+        val activeRoute = cur.activeRoute
+        if (activeRoute is RtrRoute.TripTrajectory && activeRoute.date <= today) {
+            loadTrip(activeRoute.tripId, activeRoute.date, force = false)
+        }
+        if (cur.currentTab == RtrTab.HOTSPOTS && cur.hotspots.rows.isNotEmpty()) {
+            if (cur.hotspots.query.isNotBlank() || cur.hotspots.isScrolled) {
+                _state.update { it.copy(hotspots = it.hotspots.copy(hasDeferredUpdate = true)) }
+            } else {
+                loadHotspots(silent = true)
+            }
+        }
     }
 
     fun setDeferLiveUpdate(reason: String, defer: Boolean) {
@@ -789,13 +860,24 @@ class RtrAppController(
             return
         }
 
+        // A silent live poll must never supersede a pending user-visible fetch
+        // (it would drop that fetch's result and leave `loading` stuck).
+        if (silent && loudPendingSeq != null) return
+
         if (!silent) {
             activeRouteJob?.cancel()
         }
         val mySeq = ++fetchSeq
+        if (!silent) {
+            loudPendingSeq = mySeq
+        }
         lastFetchedQueryKey = qKey
 
         val job = scope.launch {
+            if (silent) {
+                silentPendingCount += 1
+            }
+            try {
             val (minDepMin, firstEndMin) = PlannerDomain.computeFirstPageBounds(
                 search = search,
                 todayISO = todayISO,
@@ -847,9 +929,6 @@ class RtrAppController(
                     if (firstRes.etag != null) {
                         lastRouteEtag = etagKey to firstRes.etag!!
                     }
-                    _state.update {
-                        it.copy(planner = it.planner.copy(loading = false, isRevalidating = false))
-                    }
                     return@launch
                 }
                 is ApiResult.HttpError, is ApiResult.NetworkError -> {
@@ -870,7 +949,6 @@ class RtrAppController(
                                     planner = it.planner.copy(
                                         routeData = cached.data,
                                         loading = false,
-                                        isRevalidating = false,
                                         showingCachedOffline = true,
                                         error = "$errMsg Showing saved offline snapshot.",
                                         dataKey = dKey,
@@ -886,7 +964,6 @@ class RtrAppController(
                                     planner = it.planner.copy(
                                         routeData = null,
                                         loading = false,
-                                        isRevalidating = false,
                                         showingCachedOffline = false,
                                         error = errMsg,
                                         dataKey = null,
@@ -895,8 +972,6 @@ class RtrAppController(
                                 )
                             }
                         }
-                    } else {
-                        _state.update { it.copy(planner = it.planner.copy(isRevalidating = false)) }
                     }
                     return@launch
                 }
@@ -917,7 +992,6 @@ class RtrAppController(
                                 (respGen.timetable == prevCommit.second.timetable && respGen.overlay == prevCommit.second.overlay && respGen.forecast < prevCommit.second.forecast)
                             )
                     ) {
-                        _state.update { it.copy(planner = it.planner.copy(isRevalidating = false)) }
                         return@launch
                     }
 
@@ -958,8 +1032,9 @@ class RtrAppController(
                         }
                     }
 
-                    if (carryOver && !fresh && dataSearchKey == dKey) {
-                        val prevItins = _state.value.planner.routeData?.itineraries.orEmpty()
+                    val prevRouteData = _state.value.planner.routeData
+                    val prevItins = prevRouteData?.itineraries
+                    if (carryOver && !fresh && dataSearchKey == dKey && prevItins != null) {
                         val cutoffMin = BerlinClock.berlinCurrentMin() - 30
                         val kept = prevItins.filter { !(isToday && it.depMin < cutoffMin) }
                         val merged = PlannerDomain.mergeItineraries(itineraries, kept)
@@ -967,8 +1042,14 @@ class RtrAppController(
                         itineraries = merged.first
                     }
 
+                    val sharedItins = if (!fresh && dataSearchKey == dKey && prevRouteData != null) {
+                        shareUnchangedItineraries(prevItins, itineraries)
+                    } else {
+                        itineraries
+                    }
+
                     val finalData = firstData.copy(
-                        itineraries = itineraries,
+                        itineraries = sharedItins,
                         prunedBy = if (didMerge) null else firstData.prunedBy,
                     )
                     if (firstRes.etag != null && simsOverride.isEmpty() && isSinglePage && !didPaginate) {
@@ -978,6 +1059,27 @@ class RtrAppController(
                     }
                     if (respGen != null && worldSnap != null) {
                         lastCommittedGen = Triple(worldSnap.bootId, respGen, worldSnap.calibWalOffset)
+                    }
+
+                    val itinsChanged = prevItins !== sharedItins
+                    val prevLive = prevRouteData?.live
+                    val liveChanged = prevLive?.feedTimestamp != finalData.live.feedTimestamp ||
+                        prevLive.delayedTrips != finalData.live.delayedTrips ||
+                        prevLive.canceledTrips != finalData.live.canceledTrips ||
+                        prevLive.matchedTrips != finalData.live.matchedTrips ||
+                        prevLive.lastRefreshSource != finalData.live.lastRefreshSource
+                    val winnersChanged = prevRouteData?.bestTradeoffId != finalData.bestTradeoffId ||
+                        prevRouteData?.bestReliableId != finalData.bestReliableId ||
+                        prevRouteData?.bestMeanId != finalData.bestMeanId ||
+                        prevRouteData?.bestCvar90Id != finalData.bestCvar90Id ||
+                        prevRouteData?.bestP90Id != finalData.bestP90Id
+                    val metaChanged = prevRouteData?.forecastWarming != finalData.forecastWarming ||
+                        prevRouteData?.truncated != finalData.truncated ||
+                        prevRouteData?.totalCandidates != finalData.totalCandidates
+                    val anyRouteChange = itinsChanged || liveChanged || winnersChanged || metaChanged
+
+                    if (silent && dataSearchKey == dKey && prevRouteData != null && !anyRouteChange) {
+                        return@launch
                     }
 
                     val exhausted = through >= BerlinClock.SERVICE_DAY_END_MIN
@@ -998,8 +1100,7 @@ class RtrAppController(
                         cur.copy(
                             planner = cur.planner.copy(
                                 routeData = finalData,
-                                loading = false,
-                                isRevalidating = false,
+                                loading = if (!silent) false else cur.planner.loading,
                                 showingCachedOffline = false,
                                 error = null,
                                 laterExhausted = exhausted,
@@ -1011,10 +1112,52 @@ class RtrAppController(
                     }
                 }
             }
+            } finally {
+                if (loudPendingSeq == mySeq) {
+                    loudPendingSeq = null
+                }
+                if (!silent && mySeq == fetchSeq) {
+                    _state.update { it.copy(planner = it.planner.copy(loading = false)) }
+                }
+                if (silent) {
+                    silentPendingCount = max(0, silentPendingCount - 1)
+                    if (silentPendingCount == 0) {
+                        _state.update { it.copy(planner = it.planner.copy(isRevalidating = false)) }
+                    }
+                }
+            }
         }
         if (!silent) {
             activeRouteJob = job
         }
+    }
+
+    /**
+     * Structural sharing by itinerary id so Compose skips unchanged row cards on live updates.
+     */
+    private fun shareUnchangedItineraries(
+        prev: List<ResilientItinerary>?,
+        next: List<ResilientItinerary>,
+    ): List<ResilientItinerary> {
+        if (prev.isNullOrEmpty()) return next
+        val prevById = HashMap<String, ResilientItinerary>(prev.size)
+        for (item in prev) prevById[item.id] = item
+        var allSame = prev.size == next.size
+        val out = ArrayList<ResilientItinerary>(next.size)
+        for (idx in next.indices) {
+            val item = next[idx]
+            val old = prevById[item.id]
+            if (old != null && old == item) {
+                if (idx >= prev.size || prev[idx].id != item.id) {
+                    allSame = false
+                }
+                out.add(old)
+            } else {
+                allSame = false
+                out.add(item)
+            }
+        }
+        return if (allSame) prev else out
     }
 
     fun loadLater() {
@@ -1502,8 +1645,10 @@ class RtrAppController(
                         else -> "Status: $outcome"
                     }
                     _state.update { it.copy(isRefreshingRt = false, refreshFeedback = msg, refreshFeedbackIsError = false) }
-                    val cur = _state.value
-                    fetchRoutes(cur.planner.search, minDepOverride = minDepOverride, silent = true, carryOver = true)
+                    if (res.data.triggered) {
+                        val cur = _state.value
+                        fetchRoutes(cur.planner.search, minDepOverride = minDepOverride, silent = true, carryOver = true)
+                    }
                 }
                 is ApiResult.HttpError -> {
                     _state.update { it.copy(isRefreshingRt = false, refreshFeedback = res.message, refreshFeedbackIsError = true) }
@@ -1520,64 +1665,92 @@ class RtrAppController(
 
     // ---- Trip Cache & Trajectory ----
 
-    fun loadTrip(tripId: String, date: String, force: Boolean = false, fromId: String? = null, toId: String? = null) {
+    fun loadTrip(
+        tripId: String,
+        date: String,
+        force: Boolean = false,
+        fromId: String? = null,
+        toId: String? = null,
+        bypassOverlayCheck: Boolean = false,
+    ) {
         val key = TripStops.tripCacheKey(tripId, date)
         val existing = _state.value.tripCache[key]
         if (existing?.isRevalidating == true && !force) return
         val curOverlay = _state.value.worldMeta?.overlayGen
-        if (!force && existing?.data != null && (curOverlay == null || (existing.checkedOverlayGen ?: -1L) >= curOverlay)) {
+        if (!force && !bypassOverlayCheck && existing?.data != null && (curOverlay == null || (existing.checkedOverlayGen ?: -1L) >= curOverlay)) {
             return
         }
+        val reqBootEpoch = bootEpoch
+        val reqBootId = _state.value.worldMeta?.bootId
 
         scope.launch {
             _state.update { cur ->
-                val curEntry = cur.tripCache[key] ?: TripCacheEntry()
+                val curEntry = cur.tripCache[key] ?: TripCacheEntry(bootId = reqBootId)
                 cur.copy(tripCache = cur.tripCache + (key to curEntry.copy(isRevalidating = true, error = null)))
             }
             val etag = if (force) null else existing?.etag
             when (val res = apiClient.getTrip(tripId, date, fromId, toId, ifNoneMatch = etag)) {
                 is ApiResult.Success -> {
-                    offlineCache.saveTripSnapshot(tripId, date, res.data, res.etag, _state.value.worldMeta?.bootId)
+                    if (reqBootEpoch != bootEpoch) return@launch
+                    val unchangedHash = existing?.data != null &&
+                        !existing.data.tripDataHash.isNullOrBlank() &&
+                        existing.data.tripDataHash == res.data.tripDataHash
+                    val resolvedData = if (unchangedHash) existing.data else res.data
+                    if (!unchangedHash) {
+                        offlineCache.saveTripSnapshot(tripId, date, resolvedData, res.etag, reqBootId)
+                    }
+                    val respOv = res.data.generations?.overlay
+                    val nextCheckedOverlay = if (respOv != null || curOverlay != null) {
+                        max(respOv ?: 0L, curOverlay ?: 0L)
+                    } else existing?.checkedOverlayGen
                     _state.update { cur ->
                         val nextEntry = TripCacheEntry(
-                            data = res.data,
-                            etag = res.etag,
+                            data = resolvedData,
+                            etag = res.etag ?: existing?.etag,
                             isRevalidating = false,
                             error = null,
-                            checkedOverlayGen = res.data.generations?.overlay ?: curOverlay,
+                            checkedOverlayGen = nextCheckedOverlay,
+                            bootId = reqBootId,
                         )
                         cur.copy(tripCache = cur.tripCache + (key to nextEntry))
                     }
                 }
                 is ApiResult.NotModified -> {
+                    if (reqBootEpoch != bootEpoch) return@launch
+                    val nextCheckedOverlay = if (curOverlay != null || existing?.checkedOverlayGen != null) {
+                        max(curOverlay ?: 0L, existing?.checkedOverlayGen ?: 0L)
+                    } else null
                     _state.update { cur ->
-                        val curEntry = cur.tripCache[key] ?: TripCacheEntry()
+                        val curEntry = cur.tripCache[key] ?: TripCacheEntry(bootId = reqBootId)
                         cur.copy(
                             tripCache = cur.tripCache + (
                                 key to curEntry.copy(
                                     etag = res.etag ?: curEntry.etag,
                                     isRevalidating = false,
                                     error = null,
-                                    checkedOverlayGen = curOverlay ?: curEntry.checkedOverlayGen,
+                                    checkedOverlayGen = nextCheckedOverlay ?: curEntry.checkedOverlayGen,
+                                    bootId = reqBootId ?: curEntry.bootId,
                                 )
                                 )
                         )
                     }
                 }
                 is ApiResult.HttpError, is ApiResult.NetworkError -> {
+                    if (reqBootEpoch != bootEpoch) return@launch
                     val errMsg = when (res) {
                         is ApiResult.HttpError -> res.message
                         is ApiResult.NetworkError -> res.message
                     }
                     val cached = offlineCache.loadTripSnapshot(tripId, date)
                     _state.update { cur ->
-                        val curEntry = cur.tripCache[key] ?: TripCacheEntry()
+                        val curEntry = cur.tripCache[key] ?: TripCacheEntry(bootId = reqBootId)
                         val nextEntry = if (cached != null && curEntry.data == null) {
                             TripCacheEntry(
                                 data = cached.data,
                                 etag = cached.etag,
                                 isRevalidating = false,
                                 error = "$errMsg (showing cached)",
+                                bootId = cached.bootId,
                             )
                         } else {
                             curEntry.copy(isRevalidating = false, error = errMsg)
@@ -2227,7 +2400,11 @@ class RtrAppController(
     // ---- Hotspots ----
 
     fun loadHotspots(silent: Boolean = false) {
+        val myHsSeq = ++hotspotsReqSeq
+        val reqBootEpoch = bootEpoch
+        val reqBootId = _state.value.worldMeta?.bootId
         scope.launch {
+            if (silent) hotspotsSilentPendingCount += 1
             _state.update { cur ->
                 cur.copy(
                     hotspots = cur.hotspots.copy(
@@ -2237,56 +2414,74 @@ class RtrAppController(
                     )
                 )
             }
-            val etag = if (silent) hotspotsEtag else null
-            when (val res = apiClient.getBottlenecks(limit = 50, autoThreshold = true, ifNoneMatch = etag)) {
-                is ApiResult.Success -> {
-                    hotspotsEtag = res.etag
-                    offlineCache.saveBottlenecksSnapshot(res.data, res.etag, _state.value.worldMeta?.bootId)
-                    _state.update { cur ->
-                        cur.copy(
-                            hotspots = cur.hotspots.copy(
-                                rows = res.data.rows,
-                                minEventsUsed = res.data.minEventsUsed,
-                                loading = false,
-                                isRevalidating = false,
-                                hasDeferredUpdate = false,
-                                error = null,
-                                showingCachedOffline = false,
-                            )
-                        )
-                    }
-                }
-                is ApiResult.NotModified -> {
-                    _state.update { cur ->
-                        cur.copy(hotspots = cur.hotspots.copy(loading = false, isRevalidating = false, hasDeferredUpdate = false))
-                    }
-                }
-                is ApiResult.HttpError, is ApiResult.NetworkError -> {
-                    val errMsg = when (res) {
-                        is ApiResult.HttpError -> res.message
-                        is ApiResult.NetworkError -> res.message
-                    }
-                    val cached = offlineCache.loadBottlenecksSnapshot()
-                    _state.update { cur ->
-                        if (cached != null && cur.hotspots.rows.isEmpty()) {
+            try {
+                val etag = if (silent) hotspotsEtag else null
+                when (val res = apiClient.getBottlenecks(limit = 50, autoThreshold = true, ifNoneMatch = etag)) {
+                    is ApiResult.Success -> {
+                        if (reqBootEpoch != bootEpoch || myHsSeq < hotspotsReqSeq) return@launch
+                        hotspotsEtag = res.etag
+                        val prevHs = _state.value.hotspots
+                        val unchanged = silent &&
+                            prevHs.rows == res.data.rows &&
+                            prevHs.minEventsUsed == res.data.minEventsUsed &&
+                            !prevHs.showingCachedOffline
+                        if (!unchanged) {
+                            offlineCache.saveBottlenecksSnapshot(res.data, res.etag, reqBootId)
+                        }
+                        _state.update { cur ->
                             cur.copy(
                                 hotspots = cur.hotspots.copy(
-                                    rows = cached.data.rows,
-                                    minEventsUsed = cached.data.minEventsUsed,
-                                    loading = false,
-                                    isRevalidating = false,
+                                    rows = if (unchanged) cur.hotspots.rows else res.data.rows,
+                                    minEventsUsed = res.data.minEventsUsed,
+                                    loading = if (!silent) false else cur.hotspots.loading,
+                                    hasDeferredUpdate = false,
                                     error = null,
-                                    showingCachedOffline = true,
+                                    showingCachedOffline = false,
                                 )
                             )
-                        } else {
-                            cur.copy(
-                                hotspots = cur.hotspots.copy(
-                                    loading = false,
-                                    isRevalidating = false,
-                                    error = if (cur.hotspots.rows.isEmpty()) "Couldn't load delay hotspots. $errMsg" else null,
+                        }
+                    }
+                    is ApiResult.NotModified -> {
+                        if (reqBootEpoch != bootEpoch || myHsSeq < hotspotsReqSeq) return@launch
+                        _state.update { cur ->
+                            cur.copy(hotspots = cur.hotspots.copy(loading = if (!silent) false else cur.hotspots.loading, hasDeferredUpdate = false))
+                        }
+                    }
+                    is ApiResult.HttpError, is ApiResult.NetworkError -> {
+                        if (reqBootEpoch != bootEpoch || myHsSeq < hotspotsReqSeq) return@launch
+                        val errMsg = when (res) {
+                            is ApiResult.HttpError -> res.message
+                            is ApiResult.NetworkError -> res.message
+                        }
+                        val cached = offlineCache.loadBottlenecksSnapshot()
+                        _state.update { cur ->
+                            if (cached != null && cur.hotspots.rows.isEmpty()) {
+                                cur.copy(
+                                    hotspots = cur.hotspots.copy(
+                                        rows = cached.data.rows,
+                                        minEventsUsed = cached.data.minEventsUsed,
+                                        loading = false,
+                                        error = null,
+                                        showingCachedOffline = true,
+                                    )
                                 )
-                            )
+                            } else {
+                                cur.copy(
+                                    hotspots = cur.hotspots.copy(
+                                        loading = false,
+                                        error = if (cur.hotspots.rows.isEmpty()) "Couldn't load delay hotspots. $errMsg" else null,
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            } finally {
+                if (silent) {
+                    hotspotsSilentPendingCount = max(0, hotspotsSilentPendingCount - 1)
+                    if (hotspotsSilentPendingCount == 0) {
+                        _state.update { cur ->
+                            cur.copy(hotspots = cur.hotspots.copy(isRevalidating = false))
                         }
                     }
                 }

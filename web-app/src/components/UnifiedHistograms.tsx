@@ -3,7 +3,9 @@ import type { ResilientItinerary, RouteApiResponse } from '../types';
 import {
   buildArrivalDensityCurve,
   buildDelayPdfCurve,
+  cumulativeProbsByArrival,
   fmtDur,
+  fmtScenarioProb,
   fmtTime,
   fmtTransferSpan,
   formatFallbackTitle,
@@ -67,6 +69,13 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
 }: UnifiedHistogramsProps) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const peaks = it.metrics?.arrival_peaks || [];
+  const peakCumProbs = cumulativeProbsByArrival(
+    peaks.map((pk) => ({
+      arrMin: pk.arr_min,
+      prob: pk.prob,
+      isPrimary: pk.is_plan_a,
+    }))
+  );
   const tns = it.transfer_nodes || [];
   if (!peaks.length && !tns.length) return null;
 
@@ -88,14 +97,6 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
     ? tn.max_catch_delay_min ?? Math.max(0, tn.scheduled_buffer_min - tn.min_transfer_min)
     : 0;
 
-  // Shared SVG plot frame
-  const W = 360;
-  const H = 144;
-  const pad = { top: 28, bot: 26, x: 12 };
-  const pw = W - pad.x * 2;
-  const ph = H - pad.top - pad.bot;
-  const baseY = pad.top + ph;
-
   // Panel 1: Continuous boundary-aware KDE arrival density
   const effArr = itinEffArr(it);
   // Plan A arrival all "+Nm later" numbers are measured against (same as the scenario cards).
@@ -115,6 +116,15 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
   const delayCurve = tn
     ? buildDelayPdfCurve(incLeg?.arr_delay_pmf, data.delay_bin_upper, maxCatch, tn.fallbacks || [], liveObsDelay)
     : null;
+
+  // Shared SVG plot frame (widen viewBox when rendering a single desktop panel so text stays crisp)
+  const isSinglePanel = !compact && (!arrCurve || !delayCurve);
+  const W = isSinglePanel ? 680 : 360;
+  const H = isSinglePanel ? 156 : 144;
+  const pad = { top: 28, bot: 26, x: 12 };
+  const pw = W - pad.x * 2;
+  const ph = H - pad.top - pad.bot;
+  const baseY = pad.top + ph;
 
   return (
     <section className="detail-section-card hist-card" aria-label="Probability analysis">
@@ -499,12 +509,17 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                 })}
               </svg>
 
-              {selPk && (
-                <div className="hist-readout muted">
-                  {selPk.is_plan_a ? 'Plan A window' : selPk.is_tail ? 'Severe fallback tail' : 'Fallback arrival'}:{' '}
-                  <strong>{pct(selPk.prob)}</strong> arrive ~{fmtTime(selPk.arr_min)} ({fmtDur(selPk.dur_min)})
-                </div>
-              )}
+              {selPk && (() => {
+                const selCumP = peakCumProbs[activePeak] ?? null;
+                const showPeakCum = selCumP != null && selCumP - selPk.prob >= 0.005;
+                return (
+                  <div className="hist-readout muted">
+                    {selPk.is_plan_a ? 'Plan A window' : selPk.is_tail ? 'Severe fallback tail' : 'Fallback arrival'}:{' '}
+                    <strong>{pct(selPk.prob)}</strong> arrive ~{fmtTime(selPk.arr_min)}
+                    {showPeakCum ? ` · ${fmtScenarioProb(selCumP)} by here` : ''} ({fmtDur(selPk.dur_min)})
+                  </div>
+                );
+              })()}
             </div>
           );
         })()}
@@ -833,10 +848,33 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                   )}
 
                   <div className="outcome-caption muted">
-                    {`If you reach ${shortHubName(tn.station_name)}: share of outcomes · → arrival, vs Plan A ${fmtTime(
+                    {`If you reach ${shortHubName(tn.station_name)}: cumulative % by arrival (+X% = option alone) · → arrival, vs Plan A ${fmtTime(
                       planSchedArr
                     )}${it.has_delayed_earlier_catch ? ' (live)' : ' (sched.)'}`}
                   </div>
+                  {(() => {
+                    const hasTnForecastGlobal =
+                      it.metrics?.has_forecast === true ||
+                      it.metrics?.prob_no_missed_transfer != null ||
+                      tn.catch_prob != null;
+                    const cumCondProbs =
+                      hasTnForecastGlobal && tn.catch_prob != null
+                        ? cumulativeProbsByArrival([
+                            { arrMin: planSchedArr, prob: tn.catch_prob, isPrimary: true },
+                            ...(tn.fallbacks || []).map((fb) => ({
+                              arrMin: fb.scheduled_final_arr_min ?? fb.expected_final_arr_min,
+                              prob: fb.trigger_prob,
+                            })),
+                          ])
+                        : [];
+                    const planACum = cumCondProbs[0] ?? null;
+                    const planACumTxt =
+                      planACum != null && tn.catch_prob != null && planACum - tn.catch_prob >= 0.005
+                        ? `${fmtScenarioProb(planACum)} (+${pct(tn.catch_prob)})`
+                        : tn.catch_prob != null
+                        ? pct(tn.catch_prob)
+                        : '—';
+                    return (
                   <div className="outcome-list" role="group" aria-label="Next train outcomes">
                     <button
                       type="button"
@@ -862,7 +900,7 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                   </span>
                 </div>
                 <div className="outcome-right">
-                  <strong style={{ color: 'var(--good)' }}>{tn.catch_prob != null ? pct(tn.catch_prob) : '—'}</strong>
+                  <strong style={{ color: 'var(--good)' }}>{planACumTxt}</strong>
                   <span className="muted">→ {fmtTime(effArr)} · on plan</span>
                 </div>
               </button>
@@ -870,14 +908,13 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
               {(tn.fallbacks || []).map((fb, fi) => {
                 const oid = fi + 1;
                 const cProb = fb.catch_prob ?? 1.0;
-                const hasTnForecast =
-                  it.metrics?.has_forecast === true ||
-                  it.metrics?.prob_no_missed_transfer != null ||
-                  tn.catch_prob != null;
+                const hasTnForecast = hasTnForecastGlobal;
                 const condShare = fb.trigger_prob ?? 0;
                 const jProb = fb.joint_prob ?? condShare;
-                const jTxt = !hasTnForecast ? '—' : jProb > 0 && jProb < 0.005 ? '<1%' : pct(jProb);
-                const condTxt = !hasTnForecast ? '—' : condShare > 0 && condShare < 0.005 ? '<1%' : pct(condShare);
+                const jTxt = fmtScenarioProb(jProb, hasTnForecast);
+                const condTxt = fmtScenarioProb(condShare, hasTnForecast);
+                const cumCond = cumCondProbs[oid] ?? null;
+                const cumCondTxt = cumCond != null ? fmtScenarioProb(cumCond, true) : null;
                 // Show the overall (all-transfer) probability only when it differs from the share at
                 // this transfer (earlier transfers / cancellations), so the two are never confused.
                 const showOverall = hasTnForecast && Math.abs(jProb - condShare) >= 0.005;
@@ -926,7 +963,18 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                       </span>
                     </div>
                     <div className="outcome-right">
-                      <strong style={{ color: clr }}>{condTxt}</strong>
+                      <strong style={{ color: clr }}>
+                        {cumCondTxt ? (
+                          <>
+                            {cumCondTxt}{' '}
+                            <span className="muted" style={{ fontWeight: 500 }}>
+                              (+{condTxt})
+                            </span>
+                          </>
+                        ) : (
+                          condTxt
+                        )}
+                      </strong>
                       <span className="muted">
                         → {fmtTime(fb.scheduled_final_arr_min ?? fb.expected_final_arr_min)}
                         {later != null ? ` (${fmtLater(later)})` : ''}
@@ -937,6 +985,8 @@ export const UnifiedHistograms = memo(function UnifiedHistograms({
                 );
               })}
                   </div>
+                    );
+                  })()}
                 </>
               );
             })()}

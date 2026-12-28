@@ -84,6 +84,17 @@ fun UnifiedHistograms(
     modifier: Modifier = Modifier,
 ) {
     val peaks = itinerary.metrics.arrivalPeaks
+    val peakCumProbs = remember(peaks) {
+        PlannerDomain.cumulativeProbsByArrival(
+            peaks.map { pk ->
+                PlannerDomain.TimedProbability(
+                    arrMin = pk.arrMin,
+                    prob = pk.prob,
+                    isPrimary = pk.isPlanA,
+                )
+            }
+        )
+    }
     val tns = itinerary.transferNodes
     if (peaks.isEmpty() && tns.isEmpty()) return
 
@@ -402,8 +413,12 @@ fun UnifiedHistograms(
                         selPk.isTail -> "Severe fallback tail"
                         else -> "Fallback arrival"
                     }
+                    val selCumP = peakCumProbs.getOrNull(activePeak)
+                    val cumSuffix = if (selCumP != null && selCumP - selPk.prob >= 0.005) {
+                        " · ${PlannerDomain.fmtScenarioProb(selCumP)} by here"
+                    } else ""
                     Text(
-                        text = "$prefix: ${PlannerDomain.pct(selPk.prob)} arrive ~${BerlinClock.fmtTime(selPk.arrMin)} (${BerlinClock.fmtDur(selPk.durMin)})",
+                        text = "$prefix: ${PlannerDomain.pct(selPk.prob)} arrive ~${BerlinClock.fmtTime(selPk.arrMin)}$cumSuffix (${BerlinClock.fmtDur(selPk.durMin)})",
                         style = MaterialTheme.typography.bodySmall.tnum(),
                         color = cs.onSurfaceVariant,
                     )
@@ -625,7 +640,31 @@ fun UnifiedHistograms(
                     } else {
                         val fb = tn.fallbacks.getOrNull(activeOut - 1)
                         if (fb != null) {
-                            "Fallback $activeOut: ${PlannerDomain.formatFallbackTitle(fb)} (${PlannerDomain.pct(fb.triggerProb ?: fb.jointProb)})"
+                            val planSchedArr = if (itinerary.hasDelayedEarlierCatch == true) effArr else itinerary.scheduledArrMin.toDouble()
+                            val cumCondList = if (tn.catchProb != null) {
+                                PlannerDomain.cumulativeProbsByArrival(
+                                    listOf(
+                                        PlannerDomain.TimedProbability(
+                                            arrMin = planSchedArr,
+                                            prob = tn.catchProb,
+                                            isPrimary = true,
+                                        )
+                                    ) + tn.fallbacks.map { f ->
+                                        PlannerDomain.TimedProbability(
+                                            arrMin = (f.scheduledFinalArrMin?.toDouble() ?: f.expectedFinalArrMin),
+                                            prob = f.triggerProb,
+                                        )
+                                    }
+                                )
+                            } else emptyList()
+                            val fbCum = cumCondList.getOrNull(activeOut)
+                            val fbArr = fb.scheduledFinalArrMin?.toDouble() ?: fb.expectedFinalArrMin
+                            val probDetail = if (fbCum != null && fb.triggerProb != null) {
+                                "${PlannerDomain.fmtScenarioProb(fbCum)} by ${BerlinClock.fmtTime(fbArr)} · +${PlannerDomain.fmtScenarioProb(fb.triggerProb)}"
+                            } else {
+                                PlannerDomain.fmtScenarioProb(fb.triggerProb ?: fb.jointProb)
+                            }
+                            "Fallback $activeOut: ${PlannerDomain.formatFallbackTitle(fb)} ($probDetail)"
                         } else {
                             "Fallback scenario $activeOut"
                         }

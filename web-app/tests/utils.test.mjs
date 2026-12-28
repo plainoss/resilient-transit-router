@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   applyOptimisticSimCancel,
+  boardingExitLabel,
   boardingTierLabel,
   buildCascadeScenarios,
+  buildMiniCascadeBranches,
   canceledReasonCopy,
   canceledTimeFlags,
   classifyTransitProduct,
@@ -31,6 +33,7 @@ import {
   fmtTime,
   fmtTransferSpan,
   formatBoardingBucket,
+  formatBoardingCloser,
   formatBoardingLabel,
   formatBoardingSavings,
   formatCondensedAlternativesSummary,
@@ -39,12 +42,17 @@ import {
   formatOverviewFallbackLabel,
   formatTrainLabel,
   cumulativeFallbackProb,
+  cumulativeProbsByArrival,
+  fmtScenarioProb,
+  formatCascadeChipSub,
+  formatCascadeProbLabel,
   hasMiniCascadeFor,
   hasUnabsorbedChronicTrain,
   isItineraryCanceled,
   isItineraryInProgress,
   isItineraryPast,
   isStayOnBoardFallback,
+  isTightTransfer,
   isTransferWalkPending,
   itinPlanDur,
   itinTopDbDivergence,
@@ -68,6 +76,7 @@ import {
   shallowSearchEqual,
   shortHubName,
   shouldResetHubWalkOnStep,
+  shouldShowBoardingBadgeOnLeg,
   shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
   topFallbackOf,
@@ -1435,6 +1444,109 @@ test('formatBoardingSavings formats >= 60 s in minutes and < 60 s in seconds', (
     formatBoardingSavings({ estimated_savings_m: 50, estimated_savings_sec: 45 }),
     'saves ~50 m (~45 s)'
   );
+});
+
+test('boardingExitLabel and formatBoardingCloser match Android calm rail spine copy with word boundaries', () => {
+  assert.equal(
+    boardingExitLabel('Stuttgart Hbf is a terminus station (head concourse at buffer stop)'),
+    'head concourse'
+  );
+  assert.equal(
+    boardingExitLabel('Mannheim Hbf transfer central underpass is centrally positioned along the platform'),
+    'central underpass'
+  );
+  assert.equal(boardingExitLabel('Front coaches exit directly to Vaihingen underpass.'), 'underpass');
+  assert.equal(boardingExitLabel('Shortest walk to station overpass'), 'overpass');
+  assert.equal(boardingExitLabel('Close to escalator at Vaihingen'), 'escalator');
+  assert.equal(boardingExitLabel('Near elevator'), 'elevator');
+  assert.equal(boardingExitLabel('Closest to stairs'), 'stairs');
+  assert.equal(boardingExitLabel('Step-free ramp access'), 'ramp');
+  assert.equal(boardingExitLabel('No portal keyword here'), 'exit');
+  // Must match whole words so "trampoline" never matches "ramp"
+  assert.equal(boardingExitLabel('Trampoline park complexity'), 'exit');
+
+  assert.equal(
+    formatBoardingCloser({
+      estimated_savings_m: 317,
+      estimated_savings_sec: 280,
+      rationale: 'Mannheim Hbf central underpass',
+    }),
+    '317m closer to central underpass (~5 min)'
+  );
+  assert.equal(
+    formatBoardingCloser({
+      estimated_savings_m: 50,
+      estimated_savings_sec: 45,
+      rationale: 'Close to escalator',
+    }),
+    '50m closer to escalator (~45s)'
+  );
+});
+
+test('isTightTransfer and shouldShowBoardingBadgeOnLeg show collapsed pills only on tight transfers', () => {
+  const sug = {
+    bucket: 'front',
+    sector_range: 'A–C',
+    coach_range: '21–24',
+    estimated_savings_m: 200,
+    estimated_savings_sec: 160,
+    tier: 'tier_a',
+    rationale: 'Closest to underpass',
+  };
+  const makeBaseIt = (tnOverrides = {}, legOverrides = {}) => ({
+    id: 'it_tight_test',
+    dep_min: 600,
+    scheduled_arr_min: 700,
+    transfers: 1,
+    legs: [
+      makeLeg({ trip_id: 't1', dep_min: 600, arr_min: 640, boarding_suggestion: sug, ...legOverrides }),
+      makeLeg({ trip_id: 't2', dep_min: 650, arr_min: 700 }),
+    ],
+    transfer_nodes: [
+      {
+        station_id: 's_hub',
+        station_name: 'Mannheim Hbf',
+        scheduled_buffer_min: 10,
+        effective_buffer_min: 10,
+        min_transfer_min: 4,
+        catch_prob: 0.87,
+        fallbacks: [],
+        ...tnOverrides,
+      },
+    ],
+    metrics: {},
+  });
+
+  // Comfortable transfer (87% catch, +6m margin) stays calm when collapsed
+  const comfortable = makeBaseIt({ catch_prob: 0.87 });
+  assert.equal(isTightTransfer(comfortable, comfortable.transfer_nodes[0], 0), false);
+  assert.equal(shouldShowBoardingBadgeOnLeg(comfortable, 0, sug), false);
+
+  // Moderate transfer (78% >= 72%) stays calm when collapsed
+  const moderate = makeBaseIt({ catch_prob: 0.78 });
+  assert.equal(shouldShowBoardingBadgeOnLeg(moderate, 0, sug), false);
+
+  // Borderline tight (< 72%) shows collapsed pill
+  const tight71 = makeBaseIt({ catch_prob: 0.71 });
+  assert.equal(shouldShowBoardingBadgeOnLeg(tight71, 0, sug), true);
+
+  // Custom walk exceeding effective buffer shows collapsed pill
+  assert.equal(shouldShowBoardingBadgeOnLeg(comfortable, 0, sug, 11), true);
+
+  // Delayed earlier catch with >= 15% recovery miss risk shows collapsed pill
+  const decRisky = makeBaseIt({ catch_prob: 0.80, is_delayed_earlier_catch: true, recovery_miss_prob: 0.20 });
+  assert.equal(shouldShowBoardingBadgeOnLeg(decRisky, 0, sug), true);
+
+  // No-forecast live broken transfer shows collapsed pill
+  const noForecastBroken = makeBaseIt({ catch_prob: null, min_transfer_min: 5 }, { live_delay_min: 8 });
+  assert.equal(shouldShowBoardingBadgeOnLeg(noForecastBroken, 0, sug), true);
+
+  // No-forecast tight margin (effBuf - walk <= 2) shows collapsed pill
+  const noForecastTight = makeBaseIt({ catch_prob: null, effective_buffer_min: 6, min_transfer_min: 4 });
+  assert.equal(shouldShowBoardingBadgeOnLeg(noForecastTight, 0, sug), true);
+
+  // Null suggestion never shows a badge
+  assert.equal(shouldShowBoardingBadgeOnLeg(tight71, 0, null), false);
 });
 
 test('boardingTierLabel maps tier_a, tier_b, and tier_c cleanly', () => {
@@ -3196,4 +3308,344 @@ test('partitionAlternativesForFallback and Mini Cascade helpers match mobile par
   assert.equal(cumulativeFallbackProb(0.46, null), null);
   assert.equal(cumulativeFallbackProb(Number.NaN, 0.52), null);
   assert.equal(cumulativeFallbackProb(0.46, Number.POSITIVE_INFINITY), null);
+
+  const cumArr = cumulativeProbsByArrival([
+    { arrMin: 941, prob: 0.3, isPrimary: true },
+    { arrMin: 976, prob: 0.33 },
+    { arrMin: 946, prob: 0.27 },
+    { arrMin: 983, prob: 0.08 },
+    { arrMin: 995, prob: null },
+  ]);
+  assert.ok(Math.abs(cumArr[0] - 0.3) < 1e-9);
+  assert.ok(Math.abs(cumArr[1] - 0.9) < 1e-9);
+  assert.ok(Math.abs(cumArr[2] - 0.57) < 1e-9);
+  assert.ok(Math.abs(cumArr[3] - 0.98) < 1e-9);
+  assert.equal(cumArr[4], null);
+  assert.equal(fmtScenarioProb(0.002, true), '<1%');
+  assert.equal(fmtScenarioProb(0.57, false), '—');
+});
+
+test('buildCascadeScenarios attaches consistent cumulative probabilities across rare and arrival-ordered fallbacks', () => {
+  const tn = {
+    station_id: 's2',
+    station_name: 'Mannheim Hbf',
+    min_transfer_min: 4,
+    scheduled_buffer_min: 5,
+    effective_buffer_min: 5,
+    catch_prob: 0.3,
+    fallbacks: [
+      {
+        trigger_label: 'Miss S1',
+        next_trip_id: 'fb_rare',
+        next_route_short: 'RE 1',
+        next_dep_min: 928,
+        wait_added_min: 2,
+        scheduled_final_arr_min: 944,
+        expected_final_arr_min: 944,
+        expected_added_delay_min: 3,
+        trigger_prob: 0.014,
+        joint_prob: 0.01,
+        min_trigger_delay_min: 5,
+        catch_prob: 1,
+        expected_trigger_arr_min: 926,
+        missed_route_short: 'S1',
+        missed_dep_min: 926,
+        fallback_legs: [
+          { trip_id: 'fb_rare', from_id: 's2', to_id: 's3', route_short: 'RE 1', from_name: 'Mannheim Hbf', to_name: 'Schifferstadt', dep_min: 928, arr_min: 944 },
+        ],
+      },
+      {
+        trigger_label: 'Miss S1',
+        next_trip_id: 'fb_s3',
+        next_route_short: 'S3',
+        next_dep_min: 931,
+        wait_added_min: 5,
+        scheduled_final_arr_min: 946,
+        expected_final_arr_min: 948,
+        expected_added_delay_min: 7,
+        trigger_prob: 0.39,
+        joint_prob: 0.27,
+        min_trigger_delay_min: 5,
+        catch_prob: 1,
+        expected_trigger_arr_min: 926,
+        missed_route_short: 'S1',
+        missed_dep_min: 926,
+        fallback_legs: [
+          { trip_id: 'fb_s3', from_id: 's2', to_id: 's3', route_short: 'S3', from_name: 'Mannheim Hbf', to_name: 'Schifferstadt', dep_min: 931, arr_min: 946 },
+        ],
+      },
+      {
+        trigger_label: 'Miss S1',
+        next_trip_id: 'fb_s2',
+        next_route_short: 'S2',
+        next_dep_min: 956,
+        wait_added_min: 30,
+        scheduled_final_arr_min: 976,
+        expected_final_arr_min: 978,
+        expected_added_delay_min: 37,
+        trigger_prob: 0.47,
+        joint_prob: 0.33,
+        min_trigger_delay_min: 5,
+        catch_prob: 1,
+        expected_trigger_arr_min: 926,
+        missed_route_short: 'S1',
+        missed_dep_min: 926,
+        fallback_legs: [
+          { trip_id: 'fb_s2', from_id: 's2', to_id: 's3', route_short: 'S2', from_name: 'Mannheim Hbf', to_name: 'Schifferstadt', dep_min: 956, arr_min: 976 },
+        ],
+      },
+    ],
+  };
+  const it = makeItinerary({
+    dep_min: 794,
+    scheduled_arr_min: 941,
+    transfer_nodes: [tn],
+    metrics: {
+      ...makeItinerary().metrics,
+      has_forecast: true,
+      prob_no_missed_transfer: 0.3,
+    },
+  });
+  const scens = buildCascadeScenarios(it);
+  const planA = scens.find((s) => s.id === 'A');
+  const rare = scens.find((s) => s.arrMin === 944);
+  const s3 = scens.find((s) => s.arrMin === 946);
+  const s2 = scens.find((s) => s.arrMin === 976);
+  assert.equal(planA.cumProb, '30%');
+  assert.equal(rare.cumProb, '31%');
+  assert.equal(rare.isRare, true);
+  assert.equal(s3.cumProb, '58%');
+  assert.equal(s2.cumProb, '91%');
+  assert.equal(formatCascadeProbLabel(planA), '30%');
+  assert.equal(formatCascadeProbLabel(s3), '58% (+27%)');
+  assert.equal(formatCascadeProbLabel(s3, true), '58%');
+  assert.equal(formatCascadeChipSub(s3), '15:46 · +5m (+27%)');
+  assert.ok(s3.impact.startsWith('58% by 15:46 (+27%'));
+});
+
+test('buildMiniCascadeBranches folds same-departure alts chronologically with consistent cumulative odds', () => {
+  const ic = makeLeg({ trip_id: 't_ic2044', route_short: 'IC 2044', train_cat: 'IC', dep_min: 794, arr_min: 921 });
+  const s1 = makeLeg({ trip_id: 't_s1', route_short: 'S1', train_cat: 'S', dep_min: 926, arr_min: 941 });
+  const fbS3 = {
+    trigger_label: 'Miss S1',
+    next_trip_id: 't_s3',
+    next_route_short: 'S3',
+    next_dep_min: 931,
+    wait_added_min: 5,
+    scheduled_final_arr_min: 946,
+    expected_final_arr_min: 948,
+    expected_added_delay_min: 7,
+    trigger_prob: 0.39,
+    joint_prob: 0.27,
+    min_trigger_delay_min: 5,
+    catch_prob: 1.0,
+    expected_trigger_arr_min: 926,
+    missed_route_short: 'S1',
+    missed_dep_min: 926,
+    fallback_legs: [{ trip_id: 't_s3', from_id: 's2', to_id: 's3', route_short: 'S3', from_name: 'Mannheim Hbf', to_name: 'Dest', dep_min: 931, arr_min: 946 }],
+  };
+  const fbS2 = {
+    ...fbS3,
+    next_trip_id: 't_s2',
+    next_route_short: 'S2',
+    next_dep_min: 956,
+    wait_added_min: 30,
+    scheduled_final_arr_min: 976,
+    expected_final_arr_min: 978,
+    trigger_prob: 0.47,
+    joint_prob: 0.33,
+    fallback_legs: [{ trip_id: 't_s2', from_id: 's2', to_id: 's3', route_short: 'S2', from_name: 'Mannheim Hbf', to_name: 'Dest', dep_min: 956, arr_min: 976 }],
+  };
+  const fbRe4 = {
+    ...fbS3,
+    next_trip_id: 't_re4',
+    next_route_short: 'RE 4',
+    next_dep_min: 962,
+    wait_added_min: 36,
+    scheduled_final_arr_min: 983,
+    expected_final_arr_min: 985,
+    trigger_prob: 0.11,
+    joint_prob: 0.08,
+    catch_prob: 0.99,
+    fallback_legs: [{ trip_id: 't_re4', from_id: 's2', to_id: 's3', route_short: 'RE 4', from_name: 'Mannheim Hbf', to_name: 'Dest', dep_min: 962, arr_min: 983 }],
+  };
+  const primary = makeItinerary({
+    id: 'it_s1',
+    dep_min: 794,
+    scheduled_arr_min: 941,
+    transfers: 1,
+    legs: [ic, s1],
+    transfer_nodes: [{
+      station_id: 's_ma',
+      station_name: 'Mannheim Hbf',
+      scheduled_buffer_min: 5,
+      effective_buffer_min: 5,
+      min_transfer_min: 3,
+      catch_prob: 0.3,
+      fallbacks: [fbS2, fbS3, fbRe4],
+    }],
+    metrics: { ...makeItinerary().metrics, has_forecast: true, prob_no_missed_transfer: 0.3 },
+  });
+  const altS3 = makeItinerary({
+    id: 'it_s3',
+    dep_min: 794,
+    scheduled_arr_min: 946,
+    transfers: 1,
+    legs: [ic, makeLeg({ trip_id: 't_s3', route_short: 'S3', train_cat: 'S', dep_min: 931, arr_min: 946 })],
+    metrics: { ...makeItinerary().metrics, has_forecast: true, prob_no_missed_transfer: 0.55 },
+  });
+  const altS2 = makeItinerary({
+    id: 'it_s2',
+    dep_min: 794,
+    scheduled_arr_min: 976,
+    transfers: 1,
+    legs: [ic, makeLeg({ trip_id: 't_s2', route_short: 'S2', train_cat: 'S', dep_min: 956, arr_min: 976 })],
+    metrics: { ...makeItinerary().metrics, has_forecast: true, prob_no_missed_transfer: 0.9 },
+  });
+  const altRe4 = makeItinerary({
+    id: 'it_re4',
+    dep_min: 794,
+    scheduled_arr_min: 983,
+    transfers: 1,
+    legs: [ic, makeLeg({ trip_id: 't_re4', route_short: 'RE 4', train_cat: 'RE', dep_min: 962, arr_min: 983 })],
+    metrics: { ...makeItinerary().metrics, has_forecast: true, prob_no_missed_transfer: 0.98 },
+  });
+
+  const topFb = topFallbackOf(primary);
+  assert.equal(topFb.next_trip_id, 't_s2');
+
+  const m2 = buildMiniCascadeBranches(primary, [altS3], topFb);
+  assert.deepEqual(m2.branches.map((b) => b.arrMin), [946, 976]);
+  assert.deepEqual(m2.branches.map((b) => b.legItems[0].label), ['S3', 'S2']);
+  assert.deepEqual(m2.branches.map((b) => b.waitText), ['+5m', '+30m']);
+  assert.ok(Math.abs(m2.branches[0].cumProb - 0.57) < 1e-9);
+  assert.ok(Math.abs(m2.branches[1].cumProb - 0.90) < 1e-9);
+  assert.equal(m2.collapsedBranchIndex, 0);
+  assert.equal(m2.extraBranchCount, 1);
+  assert.equal(m2.branches[0].openDepId, 'it_s3');
+  assert.equal(m2.branches[1].openDepId, null);
+
+  const m3 = buildMiniCascadeBranches(primary, [altRe4, altS2, { ...altS2, id: 'it_s2_dup' }, altS3], topFb);
+  assert.deepEqual(m3.branches.map((b) => b.legItems[0].label), ['S3', 'S2', 'RE 4']);
+  assert.deepEqual(m3.branches.map((b) => b.openDepId), ['it_s3', 'it_s2', 'it_re4']);
+  assert.equal(m3.extraBranchCount, 2);
+
+  const diffFirst = makeItinerary({
+    id: 'it_diff',
+    dep_min: 794,
+    scheduled_arr_min: 950,
+    transfers: 0,
+    legs: [makeLeg({ trip_id: 't_ice999', route_short: 'ICE 999', train_cat: 'ICE', dep_min: 794, arr_min: 950 })],
+  });
+  const mDiff = buildMiniCascadeBranches(primary, [diffFirst], topFb);
+  assert.equal(mDiff.branches[0].isDifferentFirstTrain, true);
+  assert.equal(mDiff.branches[0].cumProb, null);
+  assert.equal(mDiff.branches[0].isDirect, true);
+  assert.equal(mDiff.collapsedBranchIndex, 1);
+  assert.ok(Math.abs(mDiff.branches[1].cumProb - 0.63) < 1e-9);
+
+  const noFbPrimary = {
+    ...primary,
+    transfer_nodes: [{ ...primary.transfer_nodes[0], fallbacks: [] }],
+  };
+  const mNoFb = buildMiniCascadeBranches(noFbPrimary, [altS3], null);
+  assert.equal(mNoFb.branches.length, 1);
+  assert.equal(mNoFb.trunkSplitIdx, 0);
+  assert.equal(mNoFb.branches[0].waitText, '+5m');
+  assert.equal(mNoFb.branches[0].cumProb, null);
+
+  assert.equal(buildMiniCascadeBranches({ ...primary, is_canceled: true }, [altS3], topFb), null);
+  assert.equal(buildMiniCascadeBranches(noFbPrimary, [], null), null);
+
+  const trigPrimary = {
+    ...primary,
+    transfer_nodes: [{ ...primary.transfer_nodes[0], fallbacks: [{ ...fbS2, joint_prob: null, trigger_prob: 0.45 }] }],
+  };
+  const mTrig = buildMiniCascadeBranches(trigPrimary, [], topFallbackOf(trigPrimary));
+  assert.equal(mTrig.branches[0].cumProb, null);
+  assert.equal(mTrig.branches[0].triggerProb, 0.45);
+});
+
+test('buildMiniCascadeBranches populates sharedPrefixLegs for multi-split trips without duplicating stay-on-board legs', () => {
+  const ice = makeLeg({ trip_id: 'mt_ice', route_short: 'ICE 596', train_cat: 'ICE', dep_min: 900, arr_min: 960 });
+  const re1 = makeLeg({ trip_id: 'mt_re1', route_short: 'RE 1', train_cat: 'RE', dep_min: 966, arr_min: 990 });
+  const s1 = makeLeg({ trip_id: 'mt_s1', route_short: 'S1', train_cat: 'S', dep_min: 996, arr_min: 1020 });
+  const fb0 = {
+    trigger_label: 'Miss RE 1',
+    next_trip_id: 'mt_re2',
+    next_route_short: 'RE 2',
+    next_dep_min: 980,
+    wait_added_min: 14,
+    scheduled_final_arr_min: 1035,
+    expected_final_arr_min: 1037,
+    trigger_prob: 0.3,
+    joint_prob: 0.25,
+    catch_prob: 0.95,
+    fallback_legs: [
+      { trip_id: 'mt_re2', route_short: 'RE 2', dep_min: 980, arr_min: 1010 },
+      { trip_id: 'mt_s9', route_short: 'S9', dep_min: 1015, arr_min: 1035 },
+    ],
+  };
+  const fb1 = {
+    trigger_label: 'Miss S1',
+    next_trip_id: 'mt_s3',
+    next_route_short: 'S3',
+    next_dep_min: 1026,
+    wait_added_min: 30,
+    scheduled_final_arr_min: 1050,
+    expected_final_arr_min: 1052,
+    trigger_prob: 0.4,
+    joint_prob: 0.2,
+    catch_prob: 0.98,
+    fallback_legs: [{ trip_id: 'mt_s3', route_short: 'S3', dep_min: 1026, arr_min: 1050 }],
+  };
+  const fb1Stay = {
+    trigger_label: 'Stay on RE 1',
+    next_trip_id: 'mt_re1',
+    next_route_short: 'RE 1',
+    next_dep_min: 990,
+    wait_added_min: 0,
+    scheduled_final_arr_min: 1045,
+    expected_final_arr_min: 1045,
+    trigger_prob: 0.1,
+    joint_prob: 0.05,
+    catch_prob: 1.0,
+    fallback_legs: [{ trip_id: 'mt_re1', route_short: 'RE 1', dep_min: 966, arr_min: 1045 }],
+  };
+  const primary = makeItinerary({
+    id: 'it_ms_a',
+    dep_min: 900,
+    scheduled_arr_min: 1020,
+    transfers: 2,
+    legs: [ice, re1, s1],
+    transfer_nodes: [
+      makeTransfer({ station_id: 's_ma', station_name: 'Mannheim Hbf', scheduled_buffer_min: 6, effective_buffer_min: 6, catch_prob: 0.7, fallbacks: [fb0] }),
+      makeTransfer({ station_id: 's_hd', station_name: 'Heidelberg Hbf', scheduled_buffer_min: 6, effective_buffer_min: 6, catch_prob: 0.7, fallbacks: [fb1, fb1Stay] }),
+    ],
+    metrics: { ...makeItinerary().metrics, has_forecast: true, prob_no_missed_transfer: 0.49 },
+  });
+  const altS3 = makeItinerary({
+    id: 'it_ms_s3',
+    dep_min: 900,
+    scheduled_arr_min: 1050,
+    transfers: 2,
+    legs: [ice, re1, makeLeg({ trip_id: 'mt_s3', route_short: 'S3', train_cat: 'S', dep_min: 1026, arr_min: 1050 })],
+  });
+  const altStay = makeItinerary({
+    id: 'it_ms_stay',
+    dep_min: 900,
+    scheduled_arr_min: 1045,
+    transfers: 1,
+    legs: [ice, makeLeg({ trip_id: 'mt_re1', route_short: 'RE 1', train_cat: 'RE', dep_min: 966, arr_min: 1045 })],
+  });
+  const m = buildMiniCascadeBranches(primary, [altS3, altStay], topFallbackOf(primary));
+  assert.equal(m.trunkSplitIdx, 0);
+  const b0 = m.branches.find((b) => b.splitIdx === 0);
+  const b1 = m.branches.find((b) => b.openDepId === 'it_ms_s3');
+  const bStay = m.branches.find((b) => b.openDepId === 'it_ms_stay');
+  assert.deepEqual(b0.sharedPrefixLegs, []);
+  assert.deepEqual(b1.sharedPrefixLegs.map((x) => x.label), ['RE 1']);
+  assert.deepEqual(b1.legItems.map((x) => x.label), ['S3']);
+  assert.deepEqual(bStay.sharedPrefixLegs, []);
+  assert.deepEqual(bStay.legItems.map((x) => x.label), ['RE 1']);
 });

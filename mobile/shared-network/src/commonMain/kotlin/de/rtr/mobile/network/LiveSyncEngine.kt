@@ -13,6 +13,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
@@ -23,6 +24,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.max
@@ -154,11 +157,15 @@ class LiveSyncEngine(
     private val initialPollMs: Long = 15_000L,
     private val maxPollMs: Long = 60_000L,
     private val sseRetryFromPollMs: Long = 60_000L,
+    private val coalesceMinMs: Long = DEFAULT_COALESCE_MIN_MS,
+    private val coalesceMaxMs: Long = DEFAULT_COALESCE_MAX_MS,
     private val random: Random = Random.Default,
 ) {
     companion object {
         const val DEFAULT_SILENCE_WATCHDOG_MS = 50_000L
         const val MAX_CONSECUTIVE_SSE_FAILURES = 3
+        const val DEFAULT_COALESCE_MIN_MS = 200L
+        const val DEFAULT_COALESCE_MAX_MS = 1_000L
     }
 
     private val _connectionState = MutableStateFlow(LiveConnectionState.CONNECTING)
@@ -180,6 +187,8 @@ class LiveSyncEngine(
     val overlayPulseSeq: StateFlow<Int> = _overlayPulseSeq.asStateFlow()
 
     private var runnerJob: Job? = null
+    private val activeCoalesceJob = MutableStateFlow<Job?>(null)
+    private val pendingWorldChange = MutableStateFlow<WorldChangeMeta?>(null)
     private var online: Boolean = true
 
     fun start() {
@@ -192,6 +201,8 @@ class LiveSyncEngine(
     fun stop() {
         runnerJob?.cancel()
         runnerJob = null
+        activeCoalesceJob.getAndUpdate { null }?.cancel()
+        pendingWorldChange.value = null
         _streamMode.value = StreamMode.IDLE
     }
 
@@ -237,20 +248,72 @@ class LiveSyncEngine(
         }
         val dataChanged = bootChanged || ttChanged || overlayChanged || forecastChanged || calibChanged
         if (prev != null && (dataChanged || healthChanged)) {
-            _worldChanges.tryEmit(
-                WorldChangeMeta(
-                    bootChanged = bootChanged,
-                    ttChanged = ttChanged,
-                    overlayChanged = overlayChanged,
-                    forecastChanged = forecastChanged,
-                    calibChanged = calibChanged,
-                    healthChanged = healthChanged,
-                    immediate = immediate,
-                    snap = snap,
-                )
+            val meta = WorldChangeMeta(
+                bootChanged = bootChanged,
+                ttChanged = ttChanged,
+                overlayChanged = overlayChanged,
+                forecastChanged = forecastChanged,
+                calibChanged = calibChanged,
+                healthChanged = healthChanged,
+                immediate = immediate || bootChanged,
+                snap = snap,
             )
+            dispatchWorldChange(meta)
         }
         return true
+    }
+
+    private fun dispatchWorldChange(meta: WorldChangeMeta) {
+        if (meta.immediate || coalesceMaxMs <= 0L) {
+            activeCoalesceJob.getAndUpdate { null }?.cancel()
+            pendingWorldChange.value = null
+            _worldChanges.tryEmit(meta)
+            return
+        }
+        pendingWorldChange.update { prev ->
+            if (prev == null) {
+                meta
+            } else {
+                WorldChangeMeta(
+                    bootChanged = prev.bootChanged || meta.bootChanged,
+                    ttChanged = prev.ttChanged || meta.ttChanged,
+                    overlayChanged = prev.overlayChanged || meta.overlayChanged,
+                    forecastChanged = prev.forecastChanged || meta.forecastChanged,
+                    calibChanged = prev.calibChanged || meta.calibChanged,
+                    healthChanged = prev.healthChanged || meta.healthChanged,
+                    immediate = false,
+                    snap = meta.snap,
+                )
+            }
+        }
+        if (activeCoalesceJob.value?.isActive == true) return
+        val minDelay = coalesceMinMs.coerceAtLeast(0L)
+        val maxDelay = coalesceMaxMs.coerceAtLeast(minDelay)
+        val delayMs = if (maxDelay > minDelay) {
+            random.nextLong(minDelay, maxDelay + 1L)
+        } else {
+            minDelay
+        }
+        lateinit var candidate: Job
+        candidate = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                delay(delayMs)
+                // Release slot BEFORE draining so concurrent writers never suffer a lost wakeup.
+                if (activeCoalesceJob.compareAndSet(candidate, null)) {
+                    val payload = pendingWorldChange.getAndUpdate { null }
+                    if (payload != null) {
+                        _worldChanges.tryEmit(payload)
+                    }
+                }
+            } finally {
+                activeCoalesceJob.compareAndSet(candidate, null)
+            }
+        }
+        if (activeCoalesceJob.compareAndSet(null, candidate)) {
+            candidate.start()
+        } else {
+            candidate.cancel()
+        }
     }
 
     suspend fun requestManualRefresh(): ApiResult<RtRefreshResponse> =

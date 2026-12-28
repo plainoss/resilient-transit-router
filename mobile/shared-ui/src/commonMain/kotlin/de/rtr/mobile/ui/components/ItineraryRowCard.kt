@@ -1,6 +1,7 @@
 package de.rtr.mobile.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -49,12 +50,12 @@ import de.rtr.mobile.domain.RiskLevel
 import de.rtr.mobile.domain.SemanticTone
 import de.rtr.mobile.domain.SimOverride
 import de.rtr.mobile.domain.StationUtils
-import de.rtr.mobile.domain.TopFallback
 import de.rtr.mobile.domain.TransitProductHelper
 import de.rtr.mobile.ui.charts.OverviewTimeline
 import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.theme.LocalRtrColors
 import de.rtr.mobile.ui.theme.RtrTokens
+import de.rtr.mobile.ui.theme.rtrTween
 import de.rtr.mobile.ui.theme.tnum
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -130,33 +131,15 @@ fun ItineraryRowCard(
     val topFallback = remember(itinerary, isCanceled) {
         if (isCanceled) null else PlannerDomain.topFallbackOf(itinerary)
     }
-    val topFbSplitIdx = remember(itinerary, topFallback) {
-        if (topFallback != null) PlannerDomain.resolveTopFallbackIndex(itinerary, topFallback) else -1
+    val miniCascade = remember(itinerary, alternatives, topFallback) {
+        PlannerDomain.buildMiniCascadeBranches(itinerary, alternatives, topFallback)
     }
-    val hasMiniCascade = topFallback != null && topFbSplitIdx >= 0 && itinerary.legs.isNotEmpty()
+    val hasMiniCascade = miniCascade != null
     val partitionedAlts = remember(itinerary, alternatives, topFallback) {
         PlannerDomain.partitionAlternativesForFallback(itinerary, alternatives, topFallback)
     }
-    val matchedFallbackAlt = partitionedAlts.matchedFallbackAlt
-    val extraAlternatives = partitionedAlts.extraAlternatives
-    val fbStayOnBoard = topFallback != null && topFbSplitIdx >= 0 &&
-        PlannerDomain.isStayOnBoardFallback(itinerary.legs.getOrNull(topFbSplitIdx), topFallback.option)
-    val fbTrainCats = remember(itinerary, topFbSplitIdx, matchedFallbackAlt, fbStayOnBoard) {
-        when {
-            topFbSplitIdx < 0 -> emptyList()
-            matchedFallbackAlt != null -> {
-                val prefixEnd = if (fbStayOnBoard) topFbSplitIdx else topFbSplitIdx + 1
-                if (prefixEnd < matchedFallbackAlt.legs.size) {
-                    matchedFallbackAlt.legs.subList(prefixEnd, matchedFallbackAlt.legs.size).map { it.trainCat }
-                } else {
-                    emptyList()
-                }
-            }
-            fbStayOnBoard -> listOfNotNull(itinerary.legs.getOrNull(topFbSplitIdx)?.trainCat)
-            else -> emptyList()
-        }
-    }
-    val fbTrainCat = fbTrainCats.firstOrNull()
+    val matchedFallbackAlt = miniCascade?.matchedTopFallbackAlt ?: partitionedAlts.matchedFallbackAlt
+    val extraAlternatives = if (hasMiniCascade) emptyList() else partitionedAlts.extraAlternatives
 
     var localAltsExpanded by remember(itinerary.id, fastestOnly) { mutableStateOf(false) }
     val isAltsExpanded = altsExpanded ?: localAltsExpanded
@@ -165,14 +148,14 @@ fun ItineraryRowCard(
     val effBestTradeoffId = if (allowAltBest) bestTradeoffId else null
     val effBestInWinId = if (allowAltBest) bestInWinId else null
     val primaryEffArrMin = PlannerDomain.itinEffArr(itinerary).roundToInt()
-    val altsSummary = remember(itinerary, extraAlternatives, effBestTradeoffId, effBestInWinId, hasMiniCascade) {
+    val altsSummary = remember(itinerary, extraAlternatives, effBestTradeoffId, effBestInWinId) {
         if (extraAlternatives.isNotEmpty()) {
             PlannerDomain.formatCondensedAlternativesSummary(
                 primary = itinerary,
                 alternatives = extraAlternatives,
                 bestTradeoffId = effBestTradeoffId,
                 bestInWinId = effBestInWinId,
-                otherPrefix = hasMiniCascade,
+                otherPrefix = false,
             )
         } else ""
     }
@@ -191,6 +174,50 @@ fun ItineraryRowCard(
         itinerary.metrics.probNoMissedTransfer != null -> PlannerDomain.pct(itinerary.metrics.probNoMissedTransfer)
         else -> "${itinerary.transfers} chg"
     }
+
+    val rowSimKey = remember(itinerary.legs, simOverrides) {
+        itinerary.legs.mapNotNull { lg ->
+            val ov = simOverrides[lg.tripId]
+            ov?.let { "${lg.tripId}:${if (it.canceled) "x" else it.delayMin}" }
+        }.joinToString(",")
+    }
+    val upstreamDelayRounded = if (!isCanceled && !depHasDb && !arrHasDb) {
+        upstreamLeg?.liveUpstreamDelayMin?.roundToInt()
+    } else null
+    val flashValues = remember(
+        itinerary,
+        isCanceled,
+        dbDepD,
+        dbArrD,
+        estDepD,
+        estArrD,
+        planDur,
+        expDur,
+        okPillText,
+        hasExpDur,
+        upstreamDelayRounded,
+    ) {
+        buildMap {
+            put("canceled", if (isCanceled) "1" else "0")
+            put("dbDep", dbDepD?.toString() ?: "")
+            put("dbArr", dbArrD?.toString() ?: "")
+            put("estDep", estDepD.toString())
+            put("estArr", estArrD.toString())
+            put("dur", if (hasExpDur) expDur.toString() else planDur.toString())
+            put("ok", okPillText)
+            put("upstream", upstreamDelayRounded?.toString() ?: "")
+            itinerary.transferNodes.forEachIndexed { idx, tn ->
+                val buf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
+                val cp = tn.catchProb?.let { (it * 100.0).roundToInt() } ?: -1
+                put("tn:$idx", "$buf:$cp:${tn.isDelayedEarlierCatch == true}")
+            }
+        }
+    }
+    val flashMap = rememberLiveFlashMap(
+        resetKey = "${itinerary.id}|$rowSimKey",
+        values = flashValues,
+    )
+    fun fTok(key: String): Int = flashMap[key] ?: 0
 
     Column(modifier = modifier.fillMaxWidth()) {
         if (showDeadlineDivider && dlCutoffMin != null) {
@@ -211,30 +238,41 @@ fun ItineraryRowCard(
             }
         }
 
-        val cardBg = if (isGlobalBest || isWinBest) {
+        val targetCardBg = if (isGlobalBest || isWinBest) {
             cs.primaryContainer.copy(alpha = if (rtr.isDark) 0.18f else 0.22f)
         } else if (dominated) {
             rtr.cardAltSurface.copy(alpha = 0.88f)
         } else {
             rtr.cardSurface
         }
+        val cardBg by animateColorAsState(targetCardBg, animationSpec = rtrTween(220))
+        val targetBorderColor = if (isGlobalBest || isWinBest) cs.primary else rtr.cardBorder
+        val cardBorderColor by animateColorAsState(targetBorderColor, animationSpec = rtrTween(220))
         Surface(
             shape = RoundedCornerShape(RtrTokens.CardRadius),
             color = cardBg,
             border = BorderStroke(
                 width = if (isGlobalBest || isWinBest) 1.5.dp else 1.dp,
-                color = if (isGlobalBest || isWinBest) cs.primary else rtr.cardBorder,
+                color = cardBorderColor,
             ),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .liveFlashHighlight(fTok("canceled"), cornerRadius = RtrTokens.CardRadius, maxAlpha = 0.14f, tintOverride = rtr.bad),
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
+                val cardA11y = "Connection ${BerlinClock.fmtTime(schedDepMin)} to ${BerlinClock.fmtTime(schedArrMin)}, ${BerlinClock.fmtDur(planDur)}, $okPillText"
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = !loading) { onOpen(itinerary.id) }
-                        .semantics {
-                            contentDescription = "Connection ${BerlinClock.fmtTime(schedDepMin)} to ${BerlinClock.fmtTime(schedArrMin)}, ${BerlinClock.fmtDur(planDur)}, $okPillText"
-                        }
+                        .then(
+                            if (!hasMiniCascade) {
+                                Modifier
+                                    .clickable(enabled = !loading) { onOpen(itinerary.id) }
+                                    .semantics { contentDescription = cardA11y }
+                            } else {
+                                Modifier
+                            }
+                        )
                         .padding(RtrTokens.CardPadding),
                 ) {
                 val fontScale = LocalDensity.current.fontScale
@@ -285,11 +323,29 @@ fun ItineraryRowCard(
                             Text("DB", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1, softWrap = false)
                             val depStr = if (dbDepD != null) BerlinClock.fmtTime(schedDepMin + dbDepD) else BerlinClock.fmtTime(schedDepMin)
                             val depClr = if (dbDepD != null) delayToneColor(PlannerDomain.delayTone(dbDepD.toDouble())) else cs.onSurfaceVariant
-                            Text(depStr, style = MaterialTheme.typography.bodySmall.tnum(), color = depClr, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                depStr,
+                                style = MaterialTheme.typography.bodySmall.tnum(),
+                                color = depClr,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.liveFlashHighlight(fTok("dbDep")),
+                            )
                             Text("–", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, softWrap = false)
                             val arrStr = if (dbArrD != null) BerlinClock.fmtTime(schedArrMin + dbArrD) else BerlinClock.fmtTime(schedArrMin)
                             val arrClr = if (dbArrD != null) delayToneColor(PlannerDomain.delayTone(dbArrD.toDouble())) else cs.onSurfaceVariant
-                            Text(arrStr, style = MaterialTheme.typography.bodySmall.tnum(), color = arrClr, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                arrStr,
+                                style = MaterialTheme.typography.bodySmall.tnum(),
+                                color = arrClr,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.liveFlashHighlight(fTok("dbArr")),
+                            )
                         }
                     }
                     if (!isCanceled && needEstRow) {
@@ -305,7 +361,16 @@ fun ItineraryRowCard(
                                 "~${BerlinClock.fmtTime(schedDepMin + estDepD)}"
                             }
                             val estDepClr = if (depAgrees) cs.onSurfaceVariant else delayToneColor(PlannerDomain.delayTone(estDepD.toDouble()))
-                            Text(estDepStr, style = MaterialTheme.typography.bodySmall.tnum(), color = estDepClr, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                estDepStr,
+                                style = MaterialTheme.typography.bodySmall.tnum(),
+                                color = estDepClr,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.liveFlashHighlight(fTok("estDep")),
+                            )
                             Text("–", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, softWrap = false)
                             val estArrStr = if (arrAgrees) {
                                 BerlinClock.fmtTime(schedArrMin + (dbArrD ?: 0))
@@ -313,18 +378,32 @@ fun ItineraryRowCard(
                                 "~${BerlinClock.fmtTime(schedArrMin + estArrD)}"
                             }
                             val estArrClr = if (arrAgrees) cs.onSurfaceVariant else delayToneColor(PlannerDomain.delayTone(estArrD.toDouble()))
-                            Text(estArrStr, style = MaterialTheme.typography.bodySmall.tnum(), color = estArrClr, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                estArrStr,
+                                style = MaterialTheme.typography.bodySmall.tnum(),
+                                color = estArrClr,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.liveFlashHighlight(fTok("estArr")),
+                            )
                         }
                     }
                 }
                 val durationTexts: @Composable () -> Unit = {
+                    val animDurColor by animateColorAsState(
+                        targetValue = if (isCanceled) cs.onSurfaceVariant else durColor,
+                        animationSpec = rtrTween(200),
+                    )
                     Text(
                         text = if (showDualDur) "${BerlinClock.fmtDur(expDur)} est" else BerlinClock.fmtDur(planDur),
                         style = MaterialTheme.typography.titleSmall.tnum(),
-                        color = if (isCanceled) cs.onSurfaceVariant else durColor,
+                        color = animDurColor,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         softWrap = false,
+                        modifier = Modifier.liveFlashHighlight(fTok("dur")),
                     )
                     if (showDualDur) {
                         Text(
@@ -337,14 +416,17 @@ fun ItineraryRowCard(
                     }
                 }
                 val okPillBadge: @Composable () -> Unit = {
+                    val animOkBg by animateColorAsState(okBg, animationSpec = rtrTween(220))
+                    val animOkFg by animateColorAsState(okFg, animationSpec = rtrTween(220))
                     Surface(
                         shape = RoundedCornerShape(RtrTokens.PillRadius),
-                        color = okBg,
+                        color = animOkBg,
+                        modifier = Modifier.liveFlashHighlight(fTok("ok"), cornerRadius = RtrTokens.PillRadius, maxAlpha = 0.28f),
                     ) {
                         Text(
                             text = okPillText,
                             style = MaterialTheme.typography.labelMedium.tnum(),
-                            color = okFg,
+                            color = animOkFg,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false,
@@ -354,7 +436,19 @@ fun ItineraryRowCard(
                 }
 
                 // Header: Times & Duration + On-plan pill
-                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (hasMiniCascade) {
+                                Modifier
+                                    .clickable(enabled = !loading) { onOpen(itinerary.id) }
+                                    .semantics { contentDescription = cardA11y }
+                            } else {
+                                Modifier
+                            }
+                        ),
+                ) {
                     val isCompactHeader = maxWidth < 340.dp || (fontScale >= 1.25f && maxWidth < 380.dp)
                     if (isCompactHeader) {
                         Column(
@@ -399,13 +493,18 @@ fun ItineraryRowCard(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
+                                    val animDurColor by animateColorAsState(
+                                        targetValue = if (isCanceled) cs.onSurfaceVariant else durColor,
+                                        animationSpec = rtrTween(200),
+                                    )
                                     Text(
                                         text = if (showDualDur) "${BerlinClock.fmtDur(expDur)} est" else BerlinClock.fmtDur(planDur),
                                         style = MaterialTheme.typography.titleSmall.tnum(),
-                                        color = if (isCanceled) cs.onSurfaceVariant else durColor,
+                                        color = animDurColor,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         softWrap = false,
+                                        modifier = Modifier.liveFlashHighlight(fTok("dur")),
                                     )
                                     okPillBadge()
                                 }
@@ -431,22 +530,33 @@ fun ItineraryRowCard(
                     warpMaskColor = cardBg.compositeOver(rtr.cardSurface),
                     fbExpanded = isFbExpanded,
                     onToggleFb = if (hasMiniCascade) toggleFb else null,
-                    fbTrainCat = fbTrainCat,
-                    fbTrainCats = fbTrainCats,
+                    miniCascade = miniCascade,
+                    onOpenBranch = onOpen,
+                    bestTradeoffId = effBestTradeoffId,
+                    bestInWinId = effBestInWinId,
+                    isPast = isPast,
+                    loading = loading,
                 )
 
                 Spacer(Modifier.height(8.dp))
 
                 // Footer badges, track & transfer summary
+                val footerClickMod = if (hasMiniCascade) {
+                    Modifier.clickable(enabled = !loading) { onOpen(itinerary.id) }
+                } else {
+                    Modifier
+                }
                 if (isCanceled) {
                     Text(
                         text = PlannerDomain.canceledReasonCopy(itinerary, simOverrides).label,
                         style = MaterialTheme.typography.bodySmall,
                         color = rtr.bad,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.fillMaxWidth().then(footerClickMod),
                     )
                 } else {
                     FlowRow(
+                        modifier = Modifier.fillMaxWidth().then(footerClickMod),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         itemVerticalAlignment = Alignment.CenterVertically,
@@ -467,10 +577,19 @@ fun ItineraryRowCard(
                             matchedFallbackAlt.id == bestTradeoffId && !isGlobalBest
                         val fbIsWinBest = matchedFallbackAlt != null && allowAltBest &&
                             matchedFallbackAlt.id == bestInWinId && !isWinBest && !isGlobalBest
+                        val otherBranchGlobalBest = !fbIsGlobalBest && allowAltBest && !isGlobalBest &&
+                            miniCascade?.branches?.any { !it.isTopFallback && it.openDepId == bestTradeoffId } == true
+                        val otherBranchWinBest = !fbIsGlobalBest && !fbIsWinBest && !otherBranchGlobalBest &&
+                            allowAltBest && !isWinBest && !isGlobalBest &&
+                            miniCascade?.branches?.any { !it.isTopFallback && it.openDepId == bestInWinId } == true
                         if (fbIsGlobalBest) {
                             TonalBadge("Plan B · Best", BadgeTone.BRAND, leadingSparkle = true)
                         } else if (fbIsWinBest) {
                             TonalBadge("Plan B · Window best", BadgeTone.BRAND)
+                        } else if (otherBranchGlobalBest) {
+                            TonalBadge("Alt · Best", BadgeTone.BRAND, leadingSparkle = true)
+                        } else if (otherBranchWinBest) {
+                            TonalBadge("Alt · Window best", BadgeTone.BRAND)
                         }
 
                         if (itinerary.hasDelayedEarlierCatch == true) {
@@ -488,6 +607,7 @@ fun ItineraryRowCard(
                             TonalBadge(
                                 "${TransitProductHelper.formatTrainLabel(upstreamLeg.routeShort, upstreamLeg.trainCat)} $upTxt live",
                                 upClr,
+                                modifier = Modifier.liveFlashHighlight(fTok("upstream"), cornerRadius = 8.dp, maxAlpha = 0.28f),
                             )
                         }
 
@@ -513,6 +633,7 @@ fun ItineraryRowCard(
                                     style = MaterialTheme.typography.bodySmall.tnum(),
                                     color = clr,
                                     fontWeight = if (risk.level == RiskLevel.BAD || risk.level == RiskLevel.MID) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.liveFlashHighlight(fTok("tn:$idx")),
                                 )
                             }
                         }
@@ -523,26 +644,6 @@ fun ItineraryRowCard(
                         }
                     }
                 }
-                }
-
-                if (topFallback != null && topFbSplitIdx >= 0 && itinerary.legs.isNotEmpty()) {
-                    AnimatedVisibility(visible = isFbExpanded) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            HorizontalDivider(color = rtr.cardBorder.copy(alpha = 0.55f))
-                            PlanBFallbackDrawer(
-                                primary = itinerary,
-                                topFallback = topFallback,
-                                splitIdx = topFbSplitIdx,
-                                matchedAlt = matchedFallbackAlt,
-                                isPast = isPast,
-                                isBest = matchedFallbackAlt != null && allowAltBest &&
-                                    (matchedFallbackAlt.id == bestTradeoffId || matchedFallbackAlt.id == bestInWinId),
-                                isGlobalBest = matchedFallbackAlt != null && matchedFallbackAlt.id == bestTradeoffId,
-                                loading = loading,
-                                onOpen = onOpen,
-                            )
-                        }
-                    }
                 }
 
                 if (extraAlternatives.isNotEmpty()) {
@@ -761,200 +862,5 @@ private fun CondensedAlternativeRow(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun PlanBFallbackDrawer(
-    primary: ResilientItinerary,
-    topFallback: TopFallback,
-    splitIdx: Int,
-    matchedAlt: ResilientItinerary?,
-    isPast: Boolean,
-    isBest: Boolean,
-    isGlobalBest: Boolean,
-    loading: Boolean,
-    onOpen: (String) -> Unit,
-) {
-    val cs = MaterialTheme.colorScheme
-    val rtr = LocalRtrColors.current
-    val fb = topFallback.option
-    val effDep = PlannerDomain.itinEffDep(primary)
-    val effArr = PlannerDomain.itinEffArr(primary)
-    val planSchedArr = if (primary.hasDelayedEarlierCatch == true) effArr.roundToInt() else primary.scheduledArrMin
-    val incLeg = primary.legs.getOrNull(splitIdx)
-    val stayOnBoard = PlannerDomain.isStayOnBoardFallback(incLeg, fb)
-    val fbTrainRaw = fb.fallbackLegs.firstOrNull()?.let { TransitProductHelper.formatTrainLabel(it.routeShort) }
-        ?.takeIf { it.isNotEmpty() }
-        ?: TransitProductHelper.formatTrainLabel(fb.nextRouteShort)
-            .ifEmpty { "Fallback" }
-    val fbTitleTrain = if (stayOnBoard) "stay on board $fbTrainRaw" else fbTrainRaw
-
-    val fbSchedArr = matchedAlt?.scheduledArrMin ?: fb.scheduledFinalArrMin ?: fb.expectedFinalArrMin.roundToInt()
-    val fbExpArr = matchedAlt?.metrics?.expectedArrMin?.roundToInt() ?: fb.expectedFinalArrMin.roundToInt()
-    val slip = ForecastDomain.fbLaterMin(fbSchedArr, fb.laterThanPlanMin, planSchedArr)
-    val slipPart = when {
-        slip == null || slip == 0 -> ""
-        slip > 0 -> ", +${slip}m"
-        else -> ", ${slip}m"
-    }
-    val showExpNote = abs(fbExpArr - fbSchedArr) >= 2
-
-    val pillTone = when {
-        isPast -> SemanticTone.MUTED
-        matchedAlt != null -> when {
-            matchedAlt.transfers == 0 -> SemanticTone.GOOD
-            else -> PlannerDomain.connectionOkTone(matchedAlt)
-        }
-        fb.catchProb >= 0.8 -> SemanticTone.GOOD
-        fb.catchProb >= 0.5 -> SemanticTone.MID
-        else -> SemanticTone.BAD
-    }
-    val (pillBg, pillFg) = semanticToneColors(pillTone)
-    val pillText = when {
-        matchedAlt != null -> when {
-            matchedAlt.transfers == 0 -> "Direct"
-            matchedAlt.metrics.probNoMissedTransfer != null -> "${PlannerDomain.pct(matchedAlt.metrics.probNoMissedTransfer)} full"
-            else -> "${matchedAlt.transfers} chg"
-        }
-        else -> "${PlannerDomain.pct(fb.catchProb)} catch"
-    }
-
-    val durText = if (matchedAlt != null) {
-        val altPlanDur = PlannerDomain.itinPlanDur(matchedAlt).roundToInt()
-        BerlinClock.fmtDur(maxOf(1, altPlanDur))
-    } else {
-        BerlinClock.fmtDur(maxOf(1, (fbSchedArr - effDep).roundToInt()))
-    }
-
-    val legChain = if (matchedAlt != null) {
-        matchedAlt.legs
-            .map { TransitProductHelper.formatTrainLabel(it.routeShort, it.trainCat) }
-            .filter { it.isNotEmpty() }
-            .joinToString(" → ")
-    } else {
-        val prefixEnd = if (stayOnBoard) splitIdx else splitIdx + 1
-        val prefixNames = primary.legs.take(prefixEnd.coerceIn(0, primary.legs.size))
-            .map { TransitProductHelper.formatTrainLabel(it.routeShort, it.trainCat) }
-        val tailNames = if (fb.fallbackLegs.isNotEmpty()) {
-            fb.fallbackLegs.map { TransitProductHelper.formatTrainLabel(it.routeShort) }
-        } else {
-            listOf(fbTrainRaw)
-        }
-        (prefixNames + tailNames).filter { it.isNotEmpty() }.joinToString(" → ")
-    }
-
-    val detailTail = if (matchedAlt != null) {
-        buildString {
-            append(durText)
-            if (showExpNote) append(" · exp ~${BerlinClock.fmtTime(fbExpArr)}")
-            if (legChain.isNotEmpty()) append(" · $legChain")
-            if (matchedAlt.transferNodes.isNotEmpty()) {
-                val xfers = matchedAlt.transferNodes.joinToString(" · ") { tn ->
-                    val buf = tn.effectiveBufferMin ?: tn.scheduledBufferMin
-                    val bufTxt = if (tn.isDelayedEarlierCatch == true) "~${buf}m*" else "${buf}m"
-                    val cpTxt = tn.catchProb?.let { " (${PlannerDomain.pct(it)})" }.orEmpty()
-                    "${StationUtils.shortHubName(tn.stationName)} $bufTxt$cpTxt"
-                }
-                append(" · $xfers")
-            }
-        }
-    } else {
-        val splitTn = primary.transferNodes.getOrNull(splitIdx)
-        val hubNote = splitTn?.let { tn ->
-            val hub = StationUtils.shortHubName(tn.stationName)
-            if (stayOnBoard) {
-                "stay on board at $hub"
-            } else {
-                val walk = fb.walkMin ?: tn.minTransferMin
-                if (walk > 0) "$hub ${walk}m walk" else hub
-            }
-        }.orEmpty()
-        buildString {
-            append(durText)
-            if (showExpNote) append(" · exp ~${BerlinClock.fmtTime(fbExpArr)}")
-            if (legChain.isNotEmpty()) append(" · $legChain")
-            if (hubNote.isNotEmpty()) append(" · $hubNote")
-        }
-    }
-
-    val drawerBg = if (rtr.isDark) cs.background else rtr.cardAltSurface
-    val rowModifier = if (matchedAlt != null) {
-        Modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = 48.dp)
-            .clickable(enabled = !loading) { onOpen(matchedAlt.id) }
-            .padding(horizontal = RtrTokens.CardPadding, vertical = 10.dp)
-    } else {
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = RtrTokens.CardPadding, vertical = 10.dp)
-    }
-
-    Surface(color = drawerBg, modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = rowModifier,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                FlowRow(
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Plan B · $fbTitleTrain (${BerlinClock.fmtTime(fbSchedArr)}$slipPart)",
-                        style = MaterialTheme.typography.bodySmall.tnum(),
-                        color = cs.onSurface,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    if (isBest) {
-                        TonalBadge(
-                            text = if (isGlobalBest) "Best" else "Window best",
-                            tone = BadgeTone.BRAND,
-                            leadingSparkle = isGlobalBest,
-                        )
-                    }
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(RtrTokens.PillRadius),
-                        color = pillBg,
-                    ) {
-                        Text(
-                            text = pillText,
-                            style = MaterialTheme.typography.labelSmall.tnum(),
-                            color = pillFg,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                    }
-                    if (matchedAlt != null) {
-                        Icon(
-                            imageVector = RtrIcons.ChevronRight,
-                            contentDescription = "Open Plan B details",
-                            tint = cs.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-            }
-            Text(
-                text = detailTail,
-                style = MaterialTheme.typography.bodySmall.tnum(),
-                color = cs.onSurfaceVariant,
-            )
-        }
     }
 }

@@ -242,7 +242,7 @@ fun CascadeSection(
             } else {
                 val rest = ForecastDomain.uncoveredMass(scenarios.map { it.probVal })
                 val over = scenarios.sumOf { it.probVal } - 1.0
-                val base = "Percentages are overall odds for the whole connection; \"later\" = scheduled arrival minus Plan A's"
+                val base = "Cumulative % = chance of arriving by that option (+X% = that option alone); \"later\" = scheduled arrival minus Plan A's"
                 when {
                     over > 0.03 -> "$base (scenarios overlap slightly: rounding or correlated delays)."
                     rest >= 0.02 -> "$base · other outcomes (cancellations etc.) ${PlannerDomain.pct(rest)}."
@@ -292,7 +292,7 @@ fun CascadeSection(
                                     softWrap = false,
                                 )
                                 Text(
-                                    text = sc.prob,
+                                    text = PlannerDomain.formatCascadeProbLabel(sc, compact = true),
                                     style = MaterialTheme.typography.labelMedium.tnum(),
                                     color = cs.primary,
                                     maxLines = 1,
@@ -300,7 +300,7 @@ fun CascadeSection(
                                 )
                             }
                             Text(
-                                text = "${BerlinClock.fmtTime(sc.arrMin)} · ${sc.delta}",
+                                text = PlannerDomain.formatCascadeChipSub(sc),
                                 style = MaterialTheme.typography.bodySmall.tnum(),
                                 color = cs.onSurfaceVariant,
                                 maxLines = 1,
@@ -398,7 +398,12 @@ fun CascadeSection(
                         modifier = Modifier
                             .fillMaxWidth()
                             .semantics {
-                                contentDescription = "${sc.title}, ${sc.prob}, arrives ${BerlinClock.fmtTime(sc.arrMin)}, ${sc.delta}"
+                                val probA11y = if (sc.cumProb != null && !(sc.id == "A" && sc.cumProb == sc.prob)) {
+                                    "${sc.cumProb} cumulative, ${sc.prob} chance"
+                                } else {
+                                    sc.prob
+                                }
+                                contentDescription = "${sc.title}, $probA11y, arrives ${BerlinClock.fmtTime(sc.arrMin)}, ${sc.delta}"
                             },
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
@@ -415,7 +420,10 @@ fun CascadeSection(
                                     if (isSel) {
                                         Icon(RtrIcons.Check, contentDescription = null, modifier = Modifier.size(14.dp), tint = cs.primary)
                                     }
-                                    Text("${sc.title} · ${sc.prob}", style = MaterialTheme.typography.titleSmall.tnum())
+                                    Text(
+                                        text = "${sc.title} · ${PlannerDomain.formatCascadeProbLabel(sc)}",
+                                        style = MaterialTheme.typography.titleSmall.tnum(),
+                                    )
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text(

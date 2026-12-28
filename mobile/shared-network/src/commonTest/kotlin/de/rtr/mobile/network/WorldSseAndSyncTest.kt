@@ -20,6 +20,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -312,5 +314,88 @@ class WorldSseAndSyncTest {
         assertEquals(health.bootId, snap.bootId)
         assertEquals(health.generations?.overlay, snap.overlayGen)
         assertEquals(health.live.matchedTrips, snap.matchedTrips)
+    }
+
+    @Test
+    fun coalescesBurstyWorldSnapshotsAndBypassesOnImmediateOrBootChange() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val client = createRtrHttpClient(MockEngine { respond("{}", HttpStatusCode.NotFound) })
+            val endpoint = MutableEndpointProvider(EndpointDefaults.DEBUG_TAILSCALE_URL)
+            val api = RtrApiClient(endpoint, client)
+            val sync = LiveSyncEngine(
+                apiClient = api,
+                endpointProvider = endpoint,
+                scope = scope,
+                httpClient = client,
+                coalesceMinMs = 80L,
+                coalesceMaxMs = 80L,
+            )
+
+            val received = mutableListOf<WorldChangeMeta>()
+            val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+                sync.worldChanges.collect { received.add(it) }
+            }
+
+            val s1 = RtrJson.decodeFromString<WorldEventSnapshot>(sampleWorldJson(overlayGen = 10, forecastGen = 5))
+            val s2 = RtrJson.decodeFromString<WorldEventSnapshot>(sampleWorldJson(overlayGen = 11, forecastGen = 5))
+            val s3 = RtrJson.decodeFromString<WorldEventSnapshot>(sampleWorldJson(overlayGen = 12, forecastGen = 6))
+            val sReboot = RtrJson.decodeFromString<WorldEventSnapshot>(sampleWorldJson(bootId = "boot-2", overlayGen = 1, forecastGen = 1))
+
+            assertTrue(sync.applyWorldSnapshot(s1))
+            assertTrue(sync.applyWorldSnapshot(s2))
+            assertTrue(sync.applyWorldSnapshot(s3))
+
+            // Both s2 and s3 should coalesce into a single merged emission after ~80ms
+            withContext(Dispatchers.Default.limitedParallelism(1)) {
+                withTimeout(1_000L) {
+                    while (received.isEmpty()) kotlinx.coroutines.delay(10L)
+                }
+                kotlinx.coroutines.delay(120L)
+                assertEquals(1, received.size)
+                assertTrue(received[0].overlayChanged)
+                assertTrue(received[0].forecastChanged)
+                assertEquals(12L, received[0].snap.overlayGen)
+                assertEquals(6L, received[0].snap.forecastGen)
+
+                // Boot change bypasses coalescing immediately
+                assertTrue(sync.applyWorldSnapshot(sReboot))
+                withTimeout(500L) {
+                    while (received.size < 2) kotlinx.coroutines.delay(5L)
+                }
+                assertTrue(received[1].bootChanged)
+                assertTrue(received[1].immediate)
+                assertEquals("boot-2", received[1].snap.bootId)
+
+                // Pending coalesced emission is canceled cleanly on stop()
+                val sAfter = RtrJson.decodeFromString<WorldEventSnapshot>(sampleWorldJson(bootId = "boot-2", overlayGen = 2, forecastGen = 1))
+                assertTrue(sync.applyWorldSnapshot(sAfter))
+                sync.stop()
+                kotlinx.coroutines.delay(140L)
+                assertEquals(2, received.size)
+            }
+
+            // Concurrent bursts coalesce into a single emission with the latest snapshot
+            val bursts = (3L..12L).map { ov ->
+                async(Dispatchers.Default) {
+                    sync.applyWorldSnapshot(
+                        RtrJson.decodeFromString<WorldEventSnapshot>(sampleWorldJson(bootId = "boot-2", overlayGen = ov, forecastGen = 1))
+                    )
+                }
+            }
+            bursts.awaitAll()
+            withContext(Dispatchers.Default.limitedParallelism(1)) {
+                withTimeout(1_000L) {
+                    while (received.size < 3) kotlinx.coroutines.delay(10L)
+                }
+                kotlinx.coroutines.delay(140L)
+                assertEquals(3, received.size)
+                assertEquals(12L, received[2].snap.overlayGen)
+            }
+
+            collector.cancel()
+        } finally {
+            scope.cancel()
+        }
     }
 }

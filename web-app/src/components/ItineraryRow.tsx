@@ -1,11 +1,12 @@
 import { memo, useCallback, useId, useMemo, useState } from 'react';
 import { IconChevronRight, IconExpandLess, IconExpandMore, IconSparkle } from './Icons';
 import { OverviewTimeline } from './OverviewTimeline';
-import { fbLaterMin, forecastLabel } from '../forecast';
+import { forecastLabel } from '../forecast';
 import { rtFlashClass, useLiveFlashMap } from '../rtFlash';
 import type { ResilientItinerary } from '../types';
 import type { SimMap } from '../context/RouteDataContext';
 import {
+  buildMiniCascadeBranches,
   canceledReasonCopy,
   canceledTimeFlags,
   connectionOkColor,
@@ -16,7 +17,6 @@ import {
   formatCondensedAlternativesSummary,
   formatTrainLabel,
   isItineraryCanceled,
-  isStayOnBoardFallback,
   itinEffArr,
   itinEffDep,
   itinPlanDur,
@@ -27,12 +27,10 @@ import {
   okToneClass,
   partitionAlternativesForFallback,
   pct,
-  resolveTopFallbackIndex,
   shortHubName,
   topFallbackOf,
   transferRiskAssessment,
 } from '../utils';
-import type { TopFallback } from '../utils';
 
 export interface ItineraryRowProps {
   r: ResilientItinerary;
@@ -262,35 +260,17 @@ export const ItineraryRow = memo(function ItineraryRow({
     () => (isCanceled ? null : topFallbackOf(r)),
     [r, isCanceled]
   );
-  const topFbSplitIdx = useMemo(
-    () => (topFallback ? resolveTopFallbackIndex(r, topFallback) : -1),
-    [r, topFallback]
+  const miniCascade = useMemo(
+    () => buildMiniCascadeBranches(r, alternatives, topFallback),
+    [r, alternatives, topFallback]
   );
-  const hasMiniCascade = Boolean(topFallback && topFbSplitIdx >= 0 && (r.legs || []).length > 0);
-  const { matchedFallbackAlt, extraAlternatives } = useMemo(
+  const hasMiniCascade = Boolean(miniCascade);
+  const { matchedFallbackAlt: partMatchedAlt, extraAlternatives: partExtras } = useMemo(
     () => partitionAlternativesForFallback(r, alternatives, topFallback),
     [r, alternatives, topFallback]
   );
-  const fbStayOnBoard = Boolean(
-    topFallback && topFbSplitIdx >= 0 && isStayOnBoardFallback(r.legs?.[topFbSplitIdx], topFallback)
-  );
-  const fbTrainCats = useMemo<string[]>(() => {
-    if (topFbSplitIdx < 0) return [];
-    if (matchedFallbackAlt) {
-      const prefixEnd = fbStayOnBoard ? topFbSplitIdx : topFbSplitIdx + 1;
-      const altLegs = matchedFallbackAlt.legs || [];
-      if (prefixEnd < altLegs.length) {
-        return altLegs.slice(prefixEnd).map((lg) => lg.train_cat || '');
-      }
-      return [];
-    }
-    if (fbStayOnBoard) {
-      const cat = r.legs?.[topFbSplitIdx]?.train_cat;
-      return cat ? [cat] : [];
-    }
-    return [];
-  }, [r.legs, topFbSplitIdx, matchedFallbackAlt, fbStayOnBoard]);
-  const fbTrainCat = fbTrainCats[0];
+  const matchedFallbackAlt = miniCascade?.matchedTopFallbackAlt ?? partMatchedAlt;
+  const extraAlternatives = hasMiniCascade ? [] : partExtras;
 
   const allowAltBest = !isPast && !isInProgress && !afterDeadline;
   const effBestTradeoffId = allowAltBest ? bestTradeoffId : null;
@@ -301,6 +281,21 @@ export const ItineraryRow = memo(function ItineraryRow({
   const fbIsWinBest = Boolean(
     matchedFallbackAlt && allowAltBest && matchedFallbackAlt.id === bestInWinId && !isWinBest && !isGlobalBest
   );
+  const otherBranchGlobalBest = Boolean(
+    !fbIsGlobalBest &&
+      allowAltBest &&
+      !isGlobalBest &&
+      miniCascade?.branches.some((b) => !b.isTopFallback && b.openDepId === bestTradeoffId)
+  );
+  const otherBranchWinBest = Boolean(
+    !fbIsGlobalBest &&
+      !fbIsWinBest &&
+      !otherBranchGlobalBest &&
+      allowAltBest &&
+      !isWinBest &&
+      !isGlobalBest &&
+      miniCascade?.branches.some((b) => !b.isTopFallback && b.openDepId === bestInWinId)
+  );
   const primaryEffArrMin = Math.round(itinEffArr(r));
   const altsSummary = useMemo(
     () =>
@@ -308,10 +303,10 @@ export const ItineraryRow = memo(function ItineraryRow({
         ? formatCondensedAlternativesSummary(r, extraAlternatives, {
             bestTradeoffId: effBestTradeoffId,
             bestInWinId: effBestInWinId,
-            otherPrefix: hasMiniCascade,
+            otherPrefix: false,
           })
         : '',
-    [r, extraAlternatives, effBestTradeoffId, effBestInWinId, hasMiniCascade]
+    [r, extraAlternatives, effBestTradeoffId, effBestInWinId]
   );
 
   const rowClassName = `u-rowbtn ${dom ? 'row-dominated' : ''} ${isCanceled ? 'row-canceled' : ''} ${isGlobalBest || isWinBest ? 'u-row-best' : ''}${hasMiniCascade ? ' has-mini-cascade' : ''}`;
@@ -505,8 +500,12 @@ export const ItineraryRow = memo(function ItineraryRow({
       fbExpanded={fbExpanded}
       onToggleFb={hasMiniCascade ? () => setFbExpanded((v) => !v) : undefined}
       fbDrawerId={fbDrawerId}
-      fbTrainCat={fbTrainCat}
-      fbTrainCats={fbTrainCats}
+      miniCascade={miniCascade}
+      onOpenBranch={onOpen}
+      bestTradeoffId={effBestTradeoffId}
+      bestInWinId={effBestInWinId}
+      isPast={isPast}
+      loading={loading}
     />
   );
 
@@ -526,6 +525,13 @@ export const ItineraryRow = memo(function ItineraryRow({
             </span>
           ) : fbIsWinBest ? (
             <span className="badge badge-brand">Plan B · Window best</span>
+          ) : otherBranchGlobalBest ? (
+            <span className="badge badge-brand">
+              <IconSparkle size={11} />
+              <span>Alt · Best</span>
+            </span>
+          ) : otherBranchWinBest ? (
+            <span className="badge badge-brand">Alt · Window best</span>
           ) : null}
           {r.has_delayed_earlier_catch && (
             <span
@@ -606,24 +612,6 @@ export const ItineraryRow = memo(function ItineraryRow({
           {timelineContent}
           {trsContent}
         </button>
-      )}
-      {hasMiniCascade && fbExpanded && topFallback && topFbSplitIdx >= 0 && (
-        <PlanBFallbackDrawer
-          id={fbDrawerId}
-          primary={r}
-          topFallback={topFallback}
-          splitIdx={topFbSplitIdx}
-          matchedAlt={matchedFallbackAlt}
-          isPast={isPast}
-          isBest={Boolean(
-            matchedFallbackAlt &&
-              allowAltBest &&
-              (matchedFallbackAlt.id === bestTradeoffId || matchedFallbackAlt.id === bestInWinId)
-          )}
-          isGlobalBest={Boolean(matchedFallbackAlt && matchedFallbackAlt.id === bestTradeoffId)}
-          loading={loading}
-          onOpen={onOpen}
-        />
       )}
       {extraAlternatives.length > 0 && (
         <div className="u-alts-wrap">
@@ -744,177 +732,3 @@ export const ItineraryRow = memo(function ItineraryRow({
     </div>
   );
 });
-
-function PlanBFallbackDrawer({
-  id,
-  primary,
-  topFallback,
-  splitIdx,
-  matchedAlt,
-  isPast,
-  isBest,
-  isGlobalBest,
-  loading,
-  onOpen,
-}: {
-  id: string;
-  primary: ResilientItinerary;
-  topFallback: TopFallback;
-  splitIdx: number;
-  matchedAlt: ResilientItinerary | null;
-  isPast: boolean;
-  isBest: boolean;
-  isGlobalBest: boolean;
-  loading: boolean;
-  onOpen: (depId: string) => void;
-}) {
-  const effDep = itinEffDep(primary);
-  const effArr = itinEffArr(primary);
-  const planSchedArr = primary.has_delayed_earlier_catch
-    ? Math.round(effArr)
-    : primary.scheduled_arr_min;
-  const incLeg = primary.legs?.[splitIdx];
-  const stayOnBoard = isStayOnBoardFallback(incLeg, topFallback);
-  const fbFirstLeg = topFallback.fallback_legs?.[0];
-  const fbTrainRaw =
-    (fbFirstLeg ? formatTrainLabel(fbFirstLeg.route_short) : '') ||
-    formatTrainLabel(topFallback.next_route_short) ||
-    'Fallback';
-  const fbTitleTrain = stayOnBoard ? `stay on board ${fbTrainRaw}` : fbTrainRaw;
-
-  const fbSchedArr =
-    matchedAlt?.scheduled_arr_min ??
-    topFallback.scheduled_final_arr_min ??
-    Math.round(topFallback.expected_final_arr_min);
-  const fbExpArr =
-    matchedAlt?.metrics?.expected_arr_min != null
-      ? Math.round(matchedAlt.metrics.expected_arr_min)
-      : Math.round(topFallback.expected_final_arr_min);
-  const slip = fbLaterMin(
-    {
-      scheduled_final_arr_min: fbSchedArr,
-      later_than_plan_min: topFallback.later_than_plan_min,
-    },
-    planSchedArr
-  );
-  const slipPart =
-    slip == null || slip === 0 ? '' : slip > 0 ? `, +${slip}m` : `, ${slip}m`;
-  const showExpNote = Math.abs(fbExpArr - fbSchedArr) >= 2;
-
-  const pillClr = isPast
-    ? 'var(--muted)'
-    : matchedAlt
-    ? matchedAlt.transfers === 0
-      ? 'var(--good)'
-      : connectionOkColor(matchedAlt)
-    : topFallback.catch_prob >= 0.8
-    ? 'var(--good)'
-    : topFallback.catch_prob >= 0.5
-    ? 'var(--mid)'
-    : 'var(--bad)';
-  const pillTone = okToneClass(pillClr);
-  const pillText = matchedAlt
-    ? matchedAlt.transfers === 0
-      ? 'Direct'
-      : matchedAlt.metrics?.prob_no_missed_transfer != null
-      ? `${pct(matchedAlt.metrics.prob_no_missed_transfer)} full`
-      : `${matchedAlt.transfers} chg`
-    : `${pct(topFallback.catch_prob)} catch`;
-
-  const durText = matchedAlt
-    ? fmtDur(Math.max(1, Math.round(itinPlanDur(matchedAlt))))
-    : fmtDur(Math.max(1, Math.round(fbSchedArr - effDep)));
-
-  const legChain = matchedAlt
-    ? (matchedAlt.legs || [])
-        .map((lg) => formatTrainLabel(lg.route_short, lg.train_cat))
-        .filter(Boolean)
-        .join(' → ')
-    : (() => {
-        const prefixEnd = Math.max(0, Math.min((primary.legs || []).length, stayOnBoard ? splitIdx : splitIdx + 1));
-        const prefixNames = (primary.legs || [])
-          .slice(0, prefixEnd)
-          .map((lg) => formatTrainLabel(lg.route_short, lg.train_cat));
-        const tailNames =
-          topFallback.fallback_legs && topFallback.fallback_legs.length > 0
-            ? topFallback.fallback_legs.map((fl) => formatTrainLabel(fl.route_short))
-            : [fbTrainRaw];
-        return [...prefixNames, ...tailNames].filter(Boolean).join(' → ');
-      })();
-
-  const detailParts: string[] = [durText];
-  if (showExpNote) detailParts.push(`exp ~${fmtTime(fbExpArr)}`);
-  if (legChain) detailParts.push(legChain);
-  if (matchedAlt) {
-    if ((matchedAlt.transfer_nodes || []).length > 0) {
-      const xfers = matchedAlt.transfer_nodes
-        .map((tn) => {
-          const buf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
-          const bufTxt = tn.is_delayed_earlier_catch ? `~${buf}m*` : `${buf}m`;
-          const cpTxt = tn.catch_prob != null ? ` (${pct(tn.catch_prob)})` : '';
-          return `${shortHubName(tn.station_name)} ${bufTxt}${cpTxt}`;
-        })
-        .join(' · ');
-      detailParts.push(xfers);
-    }
-  } else {
-    const splitTn = primary.transfer_nodes?.[splitIdx];
-    if (splitTn) {
-      const hub = shortHubName(splitTn.station_name);
-      if (stayOnBoard) {
-        detailParts.push(`stay on board at ${hub}`);
-      } else {
-        const walk = topFallback.walk_min ?? splitTn.min_transfer_min;
-        detailParts.push(walk > 0 ? `${hub} ${walk}m walk` : hub);
-      }
-    }
-  }
-  const detailTail = detailParts.join(' · ');
-
-  const content = (
-    <>
-      <div className="u-fb-drawer-top">
-        <span className="u-fb-drawer-title">
-          <strong>
-            Plan B · {fbTitleTrain} ({fmtTime(fbSchedArr)}
-            {slipPart})
-          </strong>
-          {isBest && (
-            <span className="badge badge-brand">
-              {isGlobalBest && <IconSparkle size={11} />}
-              <span>{isGlobalBest ? 'Best' : 'Window best'}</span>
-            </span>
-          )}
-        </span>
-        <span className="u-fb-drawer-right">
-          <span className={`u-ok-pill ${pillTone}`}>{pillText}</span>
-          {matchedAlt && <IconChevronRight size={16} />}
-        </span>
-      </div>
-      <div className="u-fb-drawer-tail">{detailTail}</div>
-    </>
-  );
-
-  return (
-    <div id={id} className="u-fb-drawer" role="region" aria-label="Plan B fallback details">
-      {matchedAlt ? (
-        <button
-          type="button"
-          className="u-fb-drawer-btn"
-          data-testid="itinerary-fb-drawer-open"
-          data-dep-id={matchedAlt.id}
-          disabled={loading}
-          onClick={() => {
-            if (!loading) onOpen(matchedAlt.id);
-          }}
-        >
-          {content}
-        </button>
-      ) : (
-        <div className="u-fb-drawer-static" data-testid="itinerary-fb-drawer-static">
-          {content}
-        </div>
-      )}
-    </div>
-  );
-}

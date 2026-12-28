@@ -967,4 +967,364 @@ class RtrAppControllerTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun plannerScrollDoesNotDeferLiveUpdatesAndUnchangedItinerariesShareReference() = runBlocking {
+        val baseRoute = sampleRouteResponse()
+        val sampleHotspots = """{"generations":{"timetable":1,"overlay":1,"forecast":1},"min_events_used":25,"rows":[{"station_key":"s_ma","name":"Mannheim Hbf","n_events":120,"avg_added_delay":2.4,"avg_delay":4.1,"p_gt5":0.2,"p_gt15":0.05,"cancel_rate":0.01,"rho":0.0}]}"""
+        var routeCalls = 0
+        var hotspotCalls = 0
+
+        val engine = MockEngine { req ->
+            when (req.url.encodedPath) {
+                "/api/route" -> {
+                    routeCalls += 1
+                    respond(
+                        content = RtrJson.encodeToString(baseRoute),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                    )
+                }
+                "/api/bottlenecks" -> {
+                    hotspotCalls += 1
+                    respond(
+                        content = sampleHotspots,
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                    )
+                }
+                "/api/health" -> respond(
+                    content = RtrJson.encodeToString(
+                        HealthResponse(status = "ok", defaultDate = BerlinClock.berlinTodayISO(), live = LiveOverlay(matchedTrips = 100))
+                    ),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                )
+                else -> respond("{}", HttpStatusCode.NotFound)
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val fs = FakeFileSystem()
+        val dir = "/rtr_smooth_test".toPath()
+        fs.createDirectories(dir)
+        val endpoint = MutableEndpointProvider("http://127.0.0.1:8084")
+        val client = createRtrHttpClient(engine)
+        val api = RtrApiClient(endpoint, client)
+        val diag = RedactedDiagnosticLog()
+        val liveSync = LiveSyncEngine(api, endpoint, scope, client, diag, coalesceMinMs = 0L, coalesceMaxMs = 0L)
+        val prefs = UserPreferencesRepository(
+            UserPreferencesRepository.createDataStore(
+                fileSystem = fs,
+                scope = scope,
+                producePath = { dir / "prefs.preferences_pb" },
+            ),
+            isDebug = true,
+        )
+        val cache = OfflineSnapshotCache(dir / "cache", fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = api,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefs,
+            offlineCache = cache,
+            locationProvider = FakeLocationProvider(),
+            diagnosticLog = diag,
+            platformServices = TestPlatformServices(isDebug = true),
+        )
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+            val initialItins = controller.state.value.planner.routeData!!.itineraries
+            assertEquals(1, routeCalls)
+
+            // Load hotspots and scroll BOTH planner and hotspots
+            controller.selectTab(RtrTab.HOTSPOTS)
+            awaitCondition { controller.state.value.hotspots.rows.isNotEmpty() }
+            assertEquals(1, hotspotCalls)
+
+            // Scroll on planner must NOT defer live updates (matches web).
+            controller.setListScrolled(true)
+            controller.setHotspotsScrolled(false)
+            val wm1 = de.rtr.mobile.domain.WorldEventSnapshot(
+                bootId = "b1", ttGen = 1, overlayGen = 10, forecastGen = 5, berlinDate = BerlinClock.berlinTodayISO(),
+            )
+            liveSync.applyWorldSnapshot(wm1, immediate = true)
+            liveSync.applyWorldSnapshot(wm1.copy(overlayGen = 11), immediate = true)
+            awaitCondition { routeCalls >= 2 && hotspotCalls >= 2 }
+            awaitCondition { !controller.state.value.planner.isRevalidating }
+            assertFalse(controller.state.value.planner.hasDeferredLiveUpdate)
+            assertFalse(controller.state.value.hotspots.hasDeferredUpdate)
+            // Identical response -> structural sharing keeps exact same itineraries list reference!
+            assertTrue(controller.state.value.planner.routeData!!.itineraries === initialItins)
+
+            // Scrolling hotspots MUST defer hotspots update independently of planner scroll
+            controller.setListScrolled(false)
+            controller.setHotspotsScrolled(true)
+            liveSync.applyWorldSnapshot(wm1.copy(overlayGen = 12), immediate = true)
+            awaitCondition { controller.state.value.hotspots.hasDeferredUpdate }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun silentFetchIsBlockedWhileLoudFetchIsPendingAndBootChangeClearsTripCache() = runBlocking {
+        val baseRoute = sampleRouteResponse()
+        val trip1 = sampleTripResponse().copy(tripDataHash = "hash-v1", generations = Generations(1, 10, 5))
+        var routeCalls = 0
+        var tripCalls = 0
+        val holdLoud = CompletableDeferred<Unit>()
+        val loudStarted = CompletableDeferred<Unit>()
+
+        val engine = MockEngine { req ->
+            when (req.url.encodedPath) {
+                "/api/route" -> {
+                    routeCalls += 1
+                    val callNum = routeCalls
+                    if (callNum == 2) {
+                        loudStarted.complete(Unit)
+                        holdLoud.await()
+                    }
+                    respond(
+                        content = RtrJson.encodeToString(baseRoute),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                    )
+                }
+                "/api/trip" -> {
+                    tripCalls += 1
+                    respond(
+                        content = RtrJson.encodeToString(trip1),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                    )
+                }
+                "/api/health" -> respond(
+                    content = RtrJson.encodeToString(
+                        HealthResponse(status = "ok", defaultDate = BerlinClock.berlinTodayISO(), live = LiveOverlay(matchedTrips = 100))
+                    ),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                )
+                else -> respond("{}", HttpStatusCode.NotFound)
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val fs = FakeFileSystem()
+        val dir = "/rtr_guard_test".toPath()
+        fs.createDirectories(dir)
+        val endpoint = MutableEndpointProvider("http://127.0.0.1:8084")
+        val client = createRtrHttpClient(engine)
+        val api = RtrApiClient(endpoint, client)
+        val diag = RedactedDiagnosticLog()
+        val liveSync = LiveSyncEngine(api, endpoint, scope, client, diag, coalesceMinMs = 0L, coalesceMaxMs = 0L)
+        val prefs = UserPreferencesRepository(
+            UserPreferencesRepository.createDataStore(
+                fileSystem = fs,
+                scope = scope,
+                producePath = { dir / "prefs.preferences_pb" },
+            ),
+            isDebug = true,
+        )
+        val cache = OfflineSnapshotCache(dir / "cache", fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = api,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefs,
+            offlineCache = cache,
+            locationProvider = FakeLocationProvider(),
+            diagnosticLog = diag,
+            platformServices = TestPlatformServices(isDebug = true),
+        )
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+
+            // Seed trip cache and verify tripDataHash reuses exact data instance on re-fetch
+            val today = BerlinClock.berlinTodayISO()
+            controller.loadTrip("t1", today, force = true)
+            awaitCondition { controller.state.value.tripCache.values.firstOrNull()?.data != null }
+            val cachedRef = controller.state.value.tripCache.values.first().data
+            assertNotNull(cachedRef)
+            controller.loadTrip("t1", today, force = true)
+            awaitCondition { tripCalls >= 2 && controller.state.value.tripCache.values.firstOrNull()?.isRevalidating == false }
+            assertTrue(controller.state.value.tripCache.values.first().data === cachedRef)
+
+            // Start a loud fetch that blocks, then fire silent fetches -> silent must be ignored!
+            controller.fetchRoutes(silent = false, fresh = true)
+            loudStarted.await()
+            val callsDuringLoud = routeCalls
+            controller.fetchRoutes(silent = true, carryOver = true)
+            delay(50L)
+            assertEquals(callsDuringLoud, routeCalls)
+            assertTrue(controller.state.value.planner.loading)
+            holdLoud.complete(Unit)
+            awaitCondition { !controller.state.value.planner.loading }
+
+            // Boot change must clear tripCache
+            val wm1 = de.rtr.mobile.domain.WorldEventSnapshot(
+                bootId = "boot-a", ttGen = 1, overlayGen = 10, forecastGen = 5, berlinDate = today,
+            )
+            liveSync.applyWorldSnapshot(wm1, immediate = true)
+            delay(30L)
+            assertTrue(controller.state.value.tripCache.isNotEmpty())
+            liveSync.applyWorldSnapshot(wm1.copy(bootId = "boot-b", overlayGen = 1), immediate = true)
+            awaitCondition { controller.state.value.tripCache.isEmpty() }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun tripCacheGuardsBootEpochLaggingOverlayGenTtChangeAndHotspotRace() = runBlocking {
+        val today = BerlinClock.berlinTodayISO()
+        val tomorrow = BerlinClock.addDaysISO(today, 1)
+        val baseRoute = sampleRouteResponse()
+        var tripCalls = 0
+        val holdStaleTrip = CompletableDeferred<Unit>()
+        val staleTripStarted = CompletableDeferred<Unit>()
+        var nextTripResp = sampleTripResponse().copy(tripDataHash = "h1", generations = Generations(1, 5, 1))
+        var hotspotCalls = 0
+        val holdSlowHotspot = CompletableDeferred<Unit>()
+        val slowHotspotStarted = CompletableDeferred<Unit>()
+
+        val engine = MockEngine { req ->
+            when (req.url.encodedPath) {
+                "/api/route" -> respond(
+                    content = RtrJson.encodeToString(baseRoute),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                )
+                "/api/trip" -> {
+                    val call = ++tripCalls
+                    if (call == 2) {
+                        staleTripStarted.complete(Unit)
+                        holdStaleTrip.await()
+                    }
+                    respond(
+                        content = RtrJson.encodeToString(nextTripResp),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                    )
+                }
+                "/api/bottlenecks" -> {
+                    val call = ++hotspotCalls
+                    if (call == 1) {
+                        slowHotspotStarted.complete(Unit)
+                        holdSlowHotspot.await()
+                        respond(
+                            content = """{"generations":{"timetable":1,"overlay":1,"forecast":1},"min_events_used":10,"rows":[{"station_key":"old","name":"Old Hub","n_events":50,"avg_added_delay":1.0,"avg_delay":2.0,"p_gt5":0.1,"p_gt15":0.02,"cancel_rate":0.0,"rho":0.0}]}""",
+                            status = HttpStatusCode.OK,
+                            headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                        )
+                    } else {
+                        respond(
+                            content = """{"generations":{"timetable":1,"overlay":2,"forecast":1},"min_events_used":25,"rows":[{"station_key":"new","name":"New Hub","n_events":120,"avg_added_delay":3.0,"avg_delay":5.0,"p_gt5":0.25,"p_gt15":0.08,"cancel_rate":0.01,"rho":0.0}]}""",
+                            status = HttpStatusCode.OK,
+                            headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                        )
+                    }
+                }
+                "/api/health" -> respond(
+                    content = RtrJson.encodeToString(
+                        HealthResponse(status = "ok", defaultDate = today, live = LiveOverlay(matchedTrips = 100))
+                    ),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                )
+                else -> respond("{}", HttpStatusCode.NotFound)
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val fs = FakeFileSystem()
+        val dir = "/rtr_epoch_test".toPath()
+        fs.createDirectories(dir)
+        val endpoint = MutableEndpointProvider("http://127.0.0.1:8084")
+        val client = createRtrHttpClient(engine)
+        val api = RtrApiClient(endpoint, client)
+        val diag = RedactedDiagnosticLog()
+        val liveSync = LiveSyncEngine(api, endpoint, scope, client, diag, coalesceMinMs = 0L, coalesceMaxMs = 0L)
+        val prefs = UserPreferencesRepository(
+            UserPreferencesRepository.createDataStore(
+                fileSystem = fs,
+                scope = scope,
+                producePath = { dir / "prefs.preferences_pb" },
+            ),
+            isDebug = true,
+        )
+        val cache = OfflineSnapshotCache(dir / "cache", fs)
+        val controller = RtrAppController(
+            scope = scope,
+            apiClient = api,
+            endpointProvider = endpoint,
+            liveSync = liveSync,
+            prefsRepo = prefs,
+            offlineCache = cache,
+            locationProvider = FakeLocationProvider(),
+            diagnosticLog = diag,
+            platformServices = TestPlatformServices(isDebug = true),
+        )
+        try {
+            controller.start()
+            awaitCondition { controller.state.value.planner.routeData != null }
+
+            val wm1 = de.rtr.mobile.domain.WorldEventSnapshot(
+                bootId = "b1", ttGen = 1, overlayGen = 10, forecastGen = 1, berlinDate = today,
+            )
+            liveSync.applyWorldSnapshot(wm1, immediate = true)
+            awaitCondition { controller.state.value.worldMeta?.bootId == "b1" }
+
+            // 1. checkedOverlayGen must NOT regress downward when response overlay (5) lags worldMeta (10)
+            controller.loadTrip("t1", today, force = true)
+            awaitCondition { controller.state.value.tripCache.values.firstOrNull()?.data != null }
+            assertEquals(10L, controller.state.value.tripCache.values.first().checkedOverlayGen)
+
+            // 2. ttChanged with unchanged overlayGen MUST revalidate open TripTrajectory
+            controller.openTripTrajectory(depId = null, tripId = "t1", date = today)
+            nextTripResp = sampleTripResponse().copy(tripDataHash = "h2", generations = Generations(2, 10, 1))
+            val beforeTtCall = tripCalls
+            // Launch a slow pre-reboot call first, then verify bootChanged drops it!
+            controller.loadTrip("t1", today, force = true)
+            staleTripStarted.await()
+            liveSync.applyWorldSnapshot(wm1.copy(bootId = "b2", ttGen = 2, overlayGen = 1), immediate = true)
+            awaitCondition { controller.state.value.worldMeta?.bootId == "b2" && controller.state.value.tripCache.isEmpty() }
+            // Release stale pre-reboot call -> must NOT resurrect tripCache!
+            holdStaleTrip.complete(Unit)
+            delay(60L)
+            // After bootChanged triggered a fresh loadTrip on b2, wait for it and verify it has h2/b2 (not overwritten by stale).
+            awaitCondition { controller.state.value.tripCache.values.firstOrNull()?.bootId == "b2" }
+            assertTrue(tripCalls > beforeTtCall)
+
+            // Verify ttChanged with unchanged overlayGen revalidates open TripTrajectory
+            val callsBeforeTtBump = tripCalls
+            liveSync.applyWorldSnapshot(wm1.copy(bootId = "b2", ttGen = 3, overlayGen = 1), immediate = true)
+            awaitCondition { tripCalls > callsBeforeTtBump }
+
+            // 3. onAppForegrounded on a future-date TripTrajectory skips RT catch-up
+            controller.openTripTrajectory(depId = null, tripId = "t-future", date = tomorrow)
+            awaitCondition { controller.state.value.tripCache["t-future|$tomorrow"]?.data != null }
+            val callsBeforeFg = tripCalls
+            controller.onAppForegrounded()
+            delay(50L)
+            assertEquals(callsBeforeFg, tripCalls)
+
+            // 4. Stale slow silent loadHotspots must NOT overwrite newer loud loadHotspots response
+            controller.loadHotspots(silent = true)
+            slowHotspotStarted.await()
+            controller.loadHotspots(silent = false)
+            awaitCondition { controller.state.value.hotspots.rows.firstOrNull()?.stationKey == "new" }
+            holdSlowHotspot.complete(Unit)
+            delay(60L)
+            assertEquals("new", controller.state.value.hotspots.rows.firstOrNull()?.stationKey)
+            awaitCondition { !controller.state.value.hotspots.isRevalidating }
+        } finally {
+            scope.cancel()
+        }
+    }
 }

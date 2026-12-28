@@ -82,6 +82,46 @@ data class PartitionedAlternatives(
     val extraAlternatives: List<ResilientItinerary>,
 )
 
+data class MiniCascadeLegItem(
+    val label: String,
+    val trainCat: String,
+)
+
+data class MiniCascadeBranch(
+    val key: String,
+    val splitIdx: Int,
+    val stayOnBoard: Boolean,
+    val waitText: String,
+    val sharedPrefixLegs: List<MiniCascadeLegItem> = emptyList(),
+    val legItems: List<MiniCascadeLegItem>,
+    val arrMin: Int,
+    val slipMin: Int?,
+    val jointProb: Double?,
+    val triggerProb: Double?,
+    val cumProb: Double?,
+    val ownOkProb: Double?,
+    val ownTransfers: Int?,
+    val isDirect: Boolean,
+    val isCanceled: Boolean,
+    val isTopFallback: Boolean,
+    val isMatchedFallback: Boolean,
+    val isDifferentFirstTrain: Boolean,
+    val openDepId: String?,
+    val fallbackOption: FallbackOption? = null,
+    val altItinerary: ResilientItinerary? = null,
+)
+
+data class MiniCascadeModel(
+    val branches: List<MiniCascadeBranch>,
+    val collapsedBranchIndex: Int,
+    val extraBranchCount: Int,
+    val trunkSplitIdx: Int,
+    val isHotRisk: Boolean,
+    val okProb: Double?,
+    val planSchedArr: Int,
+    val matchedTopFallbackAlt: ResilientItinerary?,
+)
+
 data class LedgerColumnLabels(
     val leftCol: String,
     val keyHint: String,
@@ -158,6 +198,8 @@ data class CascadeScenario(
     val sub: String,
     val probVal: Double,
     val prob: String,
+    val cumProbVal: Double? = null,
+    val cumProb: String? = null,
     val arrMin: Int,
     val expArrMin: Int? = null,
     val totalDurMin: Int,
@@ -697,6 +739,36 @@ object PlannerDomain {
             .takeIf { idx -> idx in it.transferNodes.indices } ?: -1
     }
 
+    private fun matchesFallbackOption(
+        primary: ResilientItinerary,
+        splitIdx: Int,
+        fb: FallbackOption,
+        alt: ResilientItinerary,
+    ): Boolean {
+        if (isItineraryCanceled(alt)) return false
+        val incLeg = primary.legs.getOrNull(splitIdx) ?: return false
+        val stayOnBoard = isStayOnBoardFallback(incLeg, fb)
+        val fbSchedArr = fb.scheduledFinalArrMin ?: fb.expectedFinalArrMin.roundToInt()
+        val prefixEnd = if (stayOnBoard) splitIdx else splitIdx + 1
+        if (alt.legs.size <= prefixEnd) return false
+        for (j in 0 until prefixEnd) {
+            val pTid = primary.legs[j].tripId
+            if (pTid.isEmpty() || alt.legs[j].tripId != pTid) return false
+        }
+        val altTail = alt.legs.subList(prefixEnd, alt.legs.size)
+        return if (fb.fallbackLegs.isNotEmpty()) {
+            altTail.size == fb.fallbackLegs.size &&
+                altTail.indices.all { i ->
+                    val fTid = fb.fallbackLegs[i].tripId
+                    fTid.isNotEmpty() && altTail[i].tripId == fTid
+                }
+        } else {
+            fb.nextTripId.isNotEmpty() &&
+                altTail.first().tripId == fb.nextTripId &&
+                (altTail.size == 1 || abs(alt.scheduledArrMin - fbSchedArr) <= 2)
+        }
+    }
+
     fun partitionAlternativesForFallback(
         primary: ResilientItinerary,
         alternatives: List<ResilientItinerary>,
@@ -710,37 +782,12 @@ object PlannerDomain {
             return PartitionedAlternatives(matchedFallbackAlt = null, extraAlternatives = alternatives)
         }
         val fb = topFallback.option
-        val incLeg = primary.legs[splitIdx]
-        val stayOnBoard = isStayOnBoardFallback(incLeg, fb)
-        val fbSchedArr = fb.scheduledFinalArrMin ?: fb.expectedFinalArrMin.roundToInt()
-
-        fun matchesFallback(alt: ResilientItinerary): Boolean {
-            if (isItineraryCanceled(alt)) return false
-            val prefixEnd = if (stayOnBoard) splitIdx else splitIdx + 1
-            if (alt.legs.size <= prefixEnd) return false
-            for (j in 0 until prefixEnd) {
-                val pTid = primary.legs[j].tripId
-                if (pTid.isEmpty() || alt.legs[j].tripId != pTid) return false
-            }
-            val altTail = alt.legs.subList(prefixEnd, alt.legs.size)
-            return if (fb.fallbackLegs.isNotEmpty()) {
-                altTail.size == fb.fallbackLegs.size &&
-                    altTail.indices.all { i ->
-                        val fTid = fb.fallbackLegs[i].tripId
-                        fTid.isNotEmpty() && altTail[i].tripId == fTid
-                    }
-            } else {
-                fb.nextTripId.isNotEmpty() &&
-                    altTail.first().tripId == fb.nextTripId &&
-                    (altTail.size == 1 || abs(alt.scheduledArrMin - fbSchedArr) <= 2)
-            }
-        }
 
         var matched: ResilientItinerary? = null
         var matchedTripIds: List<String>? = null
         val extras = ArrayList<ResilientItinerary>(alternatives.size)
         for (alt in alternatives) {
-            if (matchesFallback(alt)) {
+            if (matchesFallbackOption(primary, splitIdx, fb, alt)) {
                 val altTripIds = alt.legs.map { it.tripId }
                 if (matched == null) {
                     matched = alt
@@ -756,6 +803,316 @@ object PlannerDomain {
         return PartitionedAlternatives(matchedFallbackAlt = matched, extraAlternatives = extras)
     }
 
+    private fun buildFallbackWaitText(
+        primary: ResilientItinerary,
+        splitIdx: Int,
+        fb: FallbackOption,
+        stayOnBoard: Boolean,
+    ): String {
+        if (stayOnBoard) return "stay"
+        val missedLeg = primary.legs.getOrNull(splitIdx + 1)
+        val fbEffDep = fb.nextEffDepMin ?: fb.nextDepMin.toDouble()
+        val missedDep = fb.missedDepMin ?: missedLeg?.let { legEffDep(it).roundToInt() }
+        val addedWaitMin = when {
+            fb.waitAddedMin.isFinite() && fb.waitAddedMin.roundToInt() > 0 -> fb.waitAddedMin.roundToInt()
+            missedDep != null -> max(0, (fbEffDep - missedDep).roundToInt())
+            else -> 0
+        }
+        return formatFallbackWaitDelta(addedWaitMin)
+    }
+
+    private fun buildFallbackLegItems(
+        primary: ResilientItinerary,
+        splitIdx: Int,
+        fb: FallbackOption,
+        stayOnBoard: Boolean,
+        matchedAlt: ResilientItinerary?,
+    ): List<MiniCascadeLegItem> {
+        val incLeg = primary.legs.getOrNull(splitIdx)
+        val prefixEnd = if (stayOnBoard) splitIdx else splitIdx + 1
+        val tailLegs = if (matchedAlt != null && prefixEnd < matchedAlt.legs.size) {
+            matchedAlt.legs.subList(prefixEnd, matchedAlt.legs.size)
+        } else {
+            emptyList()
+        }
+        val fallbackFirstCat = tailLegs.firstOrNull()?.trainCat.orEmpty()
+            .ifEmpty { if (stayOnBoard) incLeg?.trainCat.orEmpty() else "" }
+        if (fb.fallbackLegs.isNotEmpty()) {
+            val paired = fb.fallbackLegs.mapIndexedNotNull { idx, fl ->
+                val cat = tailLegs.getOrNull(idx)?.trainCat.orEmpty()
+                    .ifEmpty { if (idx == 0) fallbackFirstCat else "" }
+                val lbl = formatTrainLabel(fl.routeShort, cat)
+                if (lbl.isEmpty()) null else MiniCascadeLegItem(lbl, cat)
+            }
+            if (paired.isNotEmpty()) return paired
+        }
+        if (tailLegs.isNotEmpty()) {
+            val fromAlt = tailLegs.mapNotNull { lg ->
+                val lbl = formatTrainLabel(lg.routeShort, lg.trainCat)
+                if (lbl.isEmpty()) null else MiniCascadeLegItem(lbl, lg.trainCat)
+            }
+            if (fromAlt.isNotEmpty()) return fromAlt
+        }
+        val lbl = formatTrainLabel(fb.nextRouteShort, fallbackFirstCat)
+        return listOf(MiniCascadeLegItem(lbl.ifEmpty { "Alt" }, fallbackFirstCat))
+    }
+
+    fun buildMiniCascadeBranches(
+        primary: ResilientItinerary,
+        alternatives: List<ResilientItinerary>,
+        topFallback: TopFallback?,
+    ): MiniCascadeModel? {
+        if (isItineraryCanceled(primary) || primary.legs.isEmpty()) return null
+        val topFbSplitIdx = if (topFallback != null) resolveTopFallbackIndex(primary, topFallback) else -1
+        val hasTopFb = topFallback != null && topFbSplitIdx >= 0
+        if (!hasTopFb && alternatives.isEmpty()) return null
+
+        val effArr = itinEffArr(primary)
+        val planSchedArr = if (primary.hasDelayedEarlierCatch == true) effArr.roundToInt() else primary.scheduledArrMin
+        val okProb = if (primary.transfers == 0) 1.0 else primary.metrics.probNoMissedTransfer
+
+        val draftBranches = ArrayList<MiniCascadeBranch>(1 + alternatives.size)
+        val consumedAltIds = HashSet<String>()
+        val seenFallbackTripKeys = HashSet<String>()
+        var matchedTopAlt: ResilientItinerary? = null
+        var isHotRisk = false
+
+        if (hasTopFb && topFallback != null) {
+            val fb = topFallback.option
+            val partitioned = partitionAlternativesForFallback(primary, alternatives, topFallback)
+            matchedTopAlt = partitioned.matchedFallbackAlt
+            val extraSet = partitioned.extraAlternatives.mapTo(HashSet()) { it.id }
+            for (alt in alternatives) {
+                if (alt.id !in extraSet) consumedAltIds.add(alt.id)
+            }
+            if (matchedTopAlt != null && matchedTopAlt.legs.all { it.tripId.isNotEmpty() }) {
+                seenFallbackTripKeys.add(matchedTopAlt.legs.joinToString("|") { it.tripId })
+            }
+            val stayOnBoard = isStayOnBoardFallback(primary.legs[topFbSplitIdx], fb)
+            val fbSchedArr = matchedTopAlt?.scheduledArrMin ?: fb.scheduledFinalArrMin ?: fb.expectedFinalArrMin.roundToInt()
+            val slip = fbSchedArr - planSchedArr
+            val jp = fb.jointProb ?: fb.triggerProb ?: 0.0
+            val fbDominates = okProb != null && fb.jointProb != null && fb.jointProb.isFinite() && fb.jointProb > okProb
+            isHotRisk = fbDominates || (jp >= 0.25 && slip >= 50) || hasUnabsorbedChronicTrain(primary)
+
+            draftBranches.add(
+                MiniCascadeBranch(
+                    key = "top:${topFbSplitIdx}:${fb.nextTripId}:${fbSchedArr}",
+                    splitIdx = topFbSplitIdx,
+                    stayOnBoard = stayOnBoard,
+                    waitText = buildFallbackWaitText(primary, topFbSplitIdx, fb, stayOnBoard),
+                    legItems = buildFallbackLegItems(primary, topFbSplitIdx, fb, stayOnBoard, matchedTopAlt),
+                    arrMin = fbSchedArr,
+                    slipMin = slip,
+                    jointProb = fb.jointProb?.takeIf { it.isFinite() },
+                    triggerProb = fb.triggerProb?.takeIf { it.isFinite() },
+                    cumProb = null,
+                    ownOkProb = matchedTopAlt?.let { if (it.transfers == 0) 1.0 else it.metrics.probNoMissedTransfer },
+                    ownTransfers = matchedTopAlt?.transfers,
+                    isDirect = matchedTopAlt?.transfers == 0,
+                    isCanceled = false,
+                    isTopFallback = true,
+                    isMatchedFallback = true,
+                    isDifferentFirstTrain = false,
+                    openDepId = matchedTopAlt?.id,
+                    fallbackOption = fb,
+                    altItinerary = matchedTopAlt,
+                )
+            )
+        }
+
+        for (alt in alternatives) {
+            if (alt.id in consumedAltIds) continue
+            val altTripKey = if (alt.legs.isNotEmpty() && alt.legs.all { it.tripId.isNotEmpty() }) {
+                alt.legs.joinToString("|") { it.tripId }
+            } else null
+
+            // Try matching against any transferNode fallback on primary to recover real jointProb & wait.
+            var bestMatchIdx = -1
+            var bestMatchFb: FallbackOption? = null
+            var bestMatchMass = -1.0
+            if (!isItineraryCanceled(alt)) {
+                primary.transferNodes.forEachIndexed { idx, tn ->
+                    if (idx !in primary.legs.indices) return@forEachIndexed
+                    for (fb in tn.fallbacks) {
+                        if (hasTopFb && topFallback != null && idx == topFbSplitIdx && fb === topFallback.option) continue
+                        if (matchesFallbackOption(primary, idx, fb, alt)) {
+                            val mass = fb.jointProb ?: fb.triggerProb ?: 0.0
+                            if (mass > bestMatchMass) {
+                                bestMatchMass = mass
+                                bestMatchIdx = idx
+                                bestMatchFb = fb
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (bestMatchFb != null && bestMatchIdx >= 0) {
+                if (altTripKey != null && !seenFallbackTripKeys.add(altTripKey)) {
+                    continue
+                }
+                val fb = bestMatchFb!!
+                val stayOnBoard = isStayOnBoardFallback(primary.legs[bestMatchIdx], fb)
+                val arrMin = alt.scheduledArrMin
+                draftBranches.add(
+                    MiniCascadeBranch(
+                        key = "alt:${alt.id}",
+                        splitIdx = bestMatchIdx,
+                        stayOnBoard = stayOnBoard,
+                        waitText = buildFallbackWaitText(primary, bestMatchIdx, fb, stayOnBoard),
+                        legItems = buildFallbackLegItems(primary, bestMatchIdx, fb, stayOnBoard, alt),
+                        arrMin = arrMin,
+                        slipMin = arrMin - planSchedArr,
+                        jointProb = fb.jointProb?.takeIf { it.isFinite() },
+                        triggerProb = fb.triggerProb?.takeIf { it.isFinite() },
+                        cumProb = null,
+                        ownOkProb = if (alt.transfers == 0) 1.0 else alt.metrics.probNoMissedTransfer,
+                        ownTransfers = alt.transfers,
+                        isDirect = alt.transfers == 0,
+                        isCanceled = false,
+                        isTopFallback = false,
+                        isMatchedFallback = true,
+                        isDifferentFirstTrain = false,
+                        openDepId = alt.id,
+                        fallbackOption = fb,
+                        altItinerary = alt,
+                    )
+                )
+            } else {
+                // Unmatched same-departure alternative (e.g. different earlier train or no fallback entry).
+                var prefix = 0
+                val maxPrefix = min(primary.legs.size, alt.legs.size)
+                while (prefix < maxPrefix) {
+                    val pTid = primary.legs[prefix].tripId
+                    val aTid = alt.legs[prefix].tripId
+                    if (pTid.isEmpty() || aTid.isEmpty() || pTid != aTid) break
+                    prefix++
+                }
+                val altCanc = isItineraryCanceled(alt)
+                val splitIdx: Int
+                val tailLegs: List<LegInfo>
+                val waitText: String
+                if (prefix >= 1 && prefix < alt.legs.size) {
+                    splitIdx = prefix - 1
+                    tailLegs = alt.legs.subList(prefix, alt.legs.size)
+                    val missedLeg = primary.legs.getOrNull(prefix)
+                    val waitMin = if (missedLeg != null) {
+                        max(0, (legEffDep(tailLegs[0]) - legEffDep(missedLeg)).roundToInt())
+                    } else 0
+                    waitText = formatFallbackWaitDelta(waitMin)
+                } else {
+                    splitIdx = -1
+                    tailLegs = alt.legs
+                    waitText = ""
+                }
+                val legItems = tailLegs.mapNotNull { lg ->
+                    val lbl = formatTrainLabel(lg.routeShort, lg.trainCat)
+                    if (lbl.isEmpty()) null else MiniCascadeLegItem(lbl, lg.trainCat)
+                }.ifEmpty { listOf(MiniCascadeLegItem("Alt", "")) }
+                val arrMin = if (altCanc) alt.scheduledArrMin else itinEffArr(alt).roundToInt()
+                draftBranches.add(
+                    MiniCascadeBranch(
+                        key = "alt:${alt.id}",
+                        splitIdx = splitIdx,
+                        stayOnBoard = false,
+                        waitText = waitText,
+                        legItems = legItems,
+                        arrMin = arrMin,
+                        slipMin = arrMin - planSchedArr,
+                        jointProb = null,
+                        triggerProb = null,
+                        cumProb = null,
+                        ownOkProb = if (altCanc) null else if (alt.transfers == 0) 1.0 else alt.metrics.probNoMissedTransfer,
+                        ownTransfers = alt.transfers,
+                        isDirect = !altCanc && alt.transfers == 0,
+                        isCanceled = altCanc,
+                        isTopFallback = false,
+                        isMatchedFallback = false,
+                        isDifferentFirstTrain = splitIdx < 0,
+                        openDepId = alt.id,
+                        fallbackOption = null,
+                        altItinerary = alt,
+                    )
+                )
+            }
+        }
+
+        if (draftBranches.isEmpty()) return null
+
+        val sortedBranches = draftBranches.withIndex().sortedWith(
+            compareBy<IndexedValue<MiniCascadeBranch>>(
+                { it.value.arrMin },
+                { if (it.value.isMatchedFallback) 0 else 1 },
+                { if (it.value.isTopFallback) 0 else 1 },
+                { -(it.value.jointProb ?: -1.0) },
+                { it.index },
+            )
+        ).map { it.value }
+
+        val cumProbs = if (okProb != null && okProb.isFinite()) {
+            val timed = ArrayList<TimedProbability>(1 + sortedBranches.size)
+            timed.add(TimedProbability(arrMin = planSchedArr.toDouble(), prob = okProb, isPrimary = true))
+            for (b in sortedBranches) {
+                timed.add(
+                    TimedProbability(
+                        arrMin = b.arrMin.toDouble(),
+                        prob = if (b.isMatchedFallback && b.jointProb != null && b.jointProb.isFinite()) b.jointProb else null,
+                        isPrimary = false,
+                    )
+                )
+            }
+            cumulativeProbsByArrival(timed)
+        } else {
+            emptyList()
+        }
+
+        val finalBranches = sortedBranches.mapIndexed { idx, b ->
+            val cp = cumProbs.getOrNull(idx + 1)
+            b.copy(cumProb = cp)
+        }
+
+        val collapsedIdx = finalBranches.indexOfFirst { it.cumProb != null }
+            .takeIf { it >= 0 }
+            ?: finalBranches.indexOfFirst { it.isTopFallback }.takeIf { it >= 0 }
+            ?: 0
+
+        val trunkSplitIdx = finalBranches.filter { it.splitIdx >= 0 }.minOfOrNull { it.splitIdx } ?: -1
+
+        val resolvedBranches = if (trunkSplitIdx >= 0) {
+            finalBranches.map { b ->
+                if (b.splitIdx > trunkSplitIdx) {
+                    val prefixEnd = if (b.stayOnBoard) b.splitIdx else b.splitIdx + 1
+                    val startIdx = trunkSplitIdx + 1
+                    val shared = if (startIdx < prefixEnd && prefixEnd <= primary.legs.size) {
+                        primary.legs.subList(startIdx, prefixEnd).mapNotNull { lg ->
+                            val lbl = formatTrainLabel(lg.routeShort, lg.trainCat)
+                            if (lbl.isEmpty()) null else MiniCascadeLegItem(lbl, lg.trainCat)
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    b.copy(sharedPrefixLegs = shared)
+                } else {
+                    b
+                }
+            }
+        } else {
+            finalBranches
+        }
+
+        return MiniCascadeModel(
+            branches = resolvedBranches,
+            collapsedBranchIndex = collapsedIdx,
+            extraBranchCount = max(0, resolvedBranches.size - 1),
+            trunkSplitIdx = trunkSplitIdx,
+            isHotRisk = isHotRisk,
+            okProb = okProb,
+            planSchedArr = planSchedArr,
+            matchedTopFallbackAlt = matchedTopAlt,
+        )
+    }
+
     fun formatFallbackWaitDelta(minutes: Int): String = when {
         minutes <= 0 -> ""
         minutes >= 120 -> "+${ForecastDomain.fmtOpensIn(minutes)}"
@@ -767,6 +1124,57 @@ object PlannerDomain {
             return null
         }
         return (max(0.0, okProb) + max(0.0, fallbackProb)).coerceIn(0.0, 1.0)
+    }
+
+    fun fmtScenarioProb(prob: Double?, known: Boolean = true): String = when {
+        !known || prob == null || !prob.isFinite() -> "—"
+        prob > 0.0 && prob < 0.005 -> "<1%"
+        else -> pct(prob)
+    }
+
+    data class TimedProbability(
+        val arrMin: Double,
+        val prob: Double?,
+        val isPrimary: Boolean = false,
+    )
+
+    /**
+     * Computes arrival-ordered cumulative probability (clamped to `[0, 1]`) for each item in
+     * original index order. Items with null/non-finite probabilities yield `null`.
+     */
+    fun cumulativeProbsByArrival(items: List<TimedProbability>): List<Double?> {
+        if (items.isEmpty()) return emptyList()
+        val out = MutableList<Double?>(items.size) { null }
+        val knownIndices = items.indices.filter { i ->
+            val p = items[i].prob
+            p != null && p.isFinite()
+        }.sortedWith(
+            compareBy<Int>(
+                { items[it].arrMin },
+                { if (items[it].isPrimary) 0 else 1 },
+                { it },
+            )
+        )
+        var running = 0.0
+        for (idx in knownIndices) {
+            running = (running + max(0.0, items[idx].prob ?: 0.0)).coerceIn(0.0, 1.0)
+            out[idx] = running
+        }
+        return out
+    }
+
+    fun formatCascadeProbLabel(sc: CascadeScenario, compact: Boolean = false): String {
+        val cum = sc.cumProb ?: return sc.prob
+        if (sc.id == "A" && cum == sc.prob) return sc.prob
+        return if (compact) cum else "$cum (+${sc.prob})"
+    }
+
+    fun formatCascadeChipSub(sc: CascadeScenario): String {
+        val time = BerlinClock.fmtTime(sc.arrMin)
+        val hasCumExtra = sc.cumProb != null && !(sc.id == "A" && sc.cumProb == sc.prob)
+        if (!hasCumExtra) return "$time · ${sc.delta}"
+        val shortDelta = sc.delta.removeSuffix(" later")
+        return "$time · $shortDelta (+${sc.prob})"
     }
 
     fun ledgerColumnLabels(hasAnyLive: Boolean, hasSimulated: Boolean = false): LedgerColumnLabels = when {
@@ -1148,11 +1556,6 @@ object PlannerDomain {
             it.transfers == 0 -> it.metrics.probNoMissedTransfer ?: 1.0
             else -> it.metrics.probNoMissedTransfer
         }
-        fun fmtScenarioProb(jp: Double, known: Boolean): String = when {
-            !known -> "—"
-            jp > 0.0 && jp < 0.005 -> "<1%"
-            else -> pct(jp)
-        }
 
         val scens = ArrayList<CascadeScenario>()
         scens.add(
@@ -1374,7 +1777,8 @@ object PlannerDomain {
                 val missedShort = formatTrainLabel(fb.missedRouteShort).ifEmpty { "plan" }
                 val incShort = formatTrainLabel(incLeg.routeShort, incLeg.trainCat)
                 val leadImpact = if (hasItinForecast) {
-                    "${pct(jp)} overall (${pct(condP)} if aboard $incShort): "
+                    val condPart = if (abs(jp - condP) >= 0.005) " · ${pct(condP)} if aboard $incShort" else ""
+                    "${fmtScenarioProb(jp)} overall$condPart: "
                 } else {
                     "If missed (forecast unavailable): "
                 }
@@ -1410,7 +1814,33 @@ object PlannerDomain {
                 )
             }
         }
-        return scens
+        val cumValues = cumulativeProbsByArrival(
+            scens.map { sc ->
+                TimedProbability(
+                    arrMin = sc.arrMin.toDouble(),
+                    prob = if (sc.prob == "—") null else sc.probVal,
+                    isPrimary = sc.id == "A",
+                )
+            }
+        )
+        return scens.mapIndexed { idx, sc ->
+            val cumVal = cumValues[idx]
+            val cumStr = if (cumVal != null) fmtScenarioProb(cumVal, true) else null
+            val updatedImpact = if (sc.id != "A" && sc.id != "C0" && hasItinForecast && cumStr != null && sc.prob != "—") {
+                val colonIdx = sc.impact.indexOf(": ")
+                if (colonIdx > 0) {
+                    val prefix = sc.impact.substring(0, colonIdx)
+                    val condIdx = prefix.indexOf(" · ")
+                    val condFull = if (condIdx >= 0) prefix.substring(condIdx) else ""
+                    "$cumStr by ${BerlinClock.fmtTime(sc.arrMin)} (+${sc.prob}$condFull)${sc.impact.substring(colonIdx)}"
+                } else sc.impact
+            } else sc.impact
+            sc.copy(
+                cumProbVal = cumVal,
+                cumProb = cumStr,
+                impact = updatedImpact,
+            )
+        }
     }
 
     fun deduplicateItineraries(itins: List<ResilientItinerary>): List<ResilientItinerary> {

@@ -2041,6 +2041,16 @@ a {
   gap: 11px;
 }
 
+.mc-box.is-open {
+  border-color: var(--md-sys-color-outline);
+  padding-bottom: 0;
+  gap: 6px;
+}
+
+.mc-box.is-open.has-overrun {
+  gap: 10px;
+}
+
 @media (prefers-color-scheme: dark) {
   .mc-box {
     background: var(--md-sys-color-surface);
@@ -2202,6 +2212,165 @@ a {
 
 .mc-fb-btn.is-open {
   background: color-mix(in srgb, var(--md-sys-color-primary) 6%, transparent);
+}
+
+.mc-branches {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mc-fb-btn.is-branch,
+.mc-fb-static.is-branch {
+  margin: 0 -8px 0 0;
+  padding: 4px 8px 4px 0;
+  min-height: 36px;
+  border-radius: 7px 0 0 7px;
+}
+
+.mc-fb-static.has-sub {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.mc-fb-static-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+
+.mc-fb-btn.is-diff-first,
+.mc-fb-static.is-diff-first {
+  border-radius: 7px;
+  margin-right: -8px;
+  padding-left: 4px;
+  padding-right: 8px;
+}
+
+.mc-alt-tag {
+  font-size: 10px;
+  line-height: 12px;
+  font-weight: 700;
+  color: var(--md-sys-color-on-surface-variant);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-right: 4px;
+  flex-shrink: 0;
+}
+
+.mc-alt-sep {
+  height: 1px;
+  margin: 2px 0;
+  background: color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent);
+}
+
+.mc-wait.is-after-prefix {
+  margin-left: 4px;
+}
+
+.mc-branch-sub {
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mc-arr {
+  font-size: 10.5px;
+  line-height: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--md-sys-color-on-surface);
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-left: 5px;
+}
+
+.mc-arr.is-bad {
+  color: var(--bad);
+}
+
+.mc-delta {
+  font-size: 10px;
+  line-height: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--md-sys-color-on-surface-variant);
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-right: 2px;
+}
+
+.mc-plus-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: 10px;
+  line-height: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
+.mc-chev-spacer {
+  display: inline-block;
+  width: 14px;
+  flex-shrink: 0;
+}
+
+.mc-pct.is-good {
+  color: var(--good);
+}
+
+.mc-pct.is-bad {
+  color: var(--bad);
+}
+
+.mc-collapse-btn {
+  width: calc(100% + 16px);
+  margin: 2px -8px 0;
+  min-height: 30px;
+  padding: 4px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
+  border-radius: 0 0 9px 9px;
+  background: transparent;
+  color: var(--md-sys-color-primary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 140ms ease-out;
+}
+
+.mc-collapse-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mc-collapse-btn:hover {
+    background: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent);
+  }
 }
 
 .mc-fb-content {
@@ -2519,6 +2688,10 @@ dialog.detail-dialog::backdrop {
   border: 0;
   background: transparent;
   pointer-events: none;
+}
+
+.detail-modal-body.has-live-pill {
+  padding-bottom: 64px;
 }
 
 .live-update-pill-bar.is-modal {
@@ -3082,6 +3255,60 @@ dialog.detail-dialog::backdrop {
   min-width: 0;
 }
 
+#detail-modal-title:focus {
+  outline: none;
+}
+
+.itin-leg-card.is-tappable {
+  cursor: pointer;
+}
+
+.itin-boarding-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.itin-boarding-guidance-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: color-mix(in srgb, var(--md-sys-color-primary-container) 55%, transparent);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-primary) 22%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  .itin-boarding-guidance-box {
+    background: color-mix(in srgb, var(--md-sys-color-primary-container) 25%, transparent);
+    border-color: color-mix(in srgb, var(--md-sys-color-primary) 28%, transparent);
+  }
+}
+
+.itin-boarding-guidance-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.itin-boarding-closer {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+  font-variant-numeric: tabular-nums;
+}
+
 .itin-boarding-primary {
   display: inline-flex;
   align-items: center;
@@ -3153,22 +3380,24 @@ dialog.detail-dialog::backdrop {
 
 .itin-portion-warning {
   margin-top: 0;
-  display: inline-flex;
+  display: flex;
   align-items: flex-start;
-  gap: 5px;
-  padding: 4px 8px;
+  gap: 6px;
+  padding: 5px 8px;
   border-radius: var(--md-sys-shape-corner-small);
-  background: var(--md-sys-color-surface-container-high);
-  border: 1px solid var(--md-sys-color-outline-variant);
-  color: var(--md-sys-color-on-surface-variant);
+  background: var(--md-sys-color-warn-container);
+  color: var(--md-sys-color-on-warn-container);
   font-size: 11.5px;
+  font-weight: 600;
   line-height: 1.35;
+  width: 100%;
   max-width: 100%;
   overflow-wrap: anywhere;
 }
 
 .itin-portion-warning .md-icon {
   margin-top: 1px;
+  flex-shrink: 0;
 }
 
 .itin-mid-body {
@@ -3825,6 +4054,10 @@ dialog.detail-dialog::backdrop {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
   gap: 16px;
+}
+
+.hist-split:has(> :only-child) {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .hist-panel {
@@ -4824,8 +5057,19 @@ td {
 .itin-transfer-wrap {
   display: flex;
   flex-direction: column;
+  border: 1px solid transparent;
   border-radius: var(--md-sys-shape-corner-medium);
   transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized);
+}
+
+.itin-transfer-wrap.is-risk-bad {
+  background: color-mix(in srgb, var(--md-sys-color-bad-container) 45%, transparent);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-bad) 32%, transparent);
+}
+
+.itin-transfer-wrap.is-risk-mid {
+  background: color-mix(in srgb, var(--md-sys-color-warn-container) 40%, transparent);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-warn) 28%, transparent);
 }
 
 .itin-transfer-wrap.is-selected {
@@ -4833,9 +5077,43 @@ td {
   color: var(--md-sys-color-on-secondary-container);
 }
 
-.itin-transfer-wrap.is-selected .itin-tr-sub,
-.itin-transfer-wrap.is-selected .ledger-span2-muted,
-.itin-transfer-wrap.is-selected .walk-note-txt {
+.itin-transfer-wrap.is-selected.is-risk-bad {
+  background: color-mix(in srgb, var(--md-sys-color-bad-container) 56%, transparent);
+  color: var(--md-sys-color-on-surface);
+  border-color: color-mix(in srgb, var(--md-sys-color-bad) 55%, transparent);
+}
+
+.itin-transfer-wrap.is-selected.is-risk-mid {
+  background: color-mix(in srgb, var(--md-sys-color-warn-container) 52%, transparent);
+  color: var(--md-sys-color-on-surface);
+  border-color: color-mix(in srgb, var(--md-sys-color-warn) 48%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  .itin-transfer-wrap.is-risk-bad {
+    background: color-mix(in srgb, var(--md-sys-color-bad-container) 28%, transparent);
+    border-color: color-mix(in srgb, var(--md-sys-color-bad) 36%, transparent);
+  }
+
+  .itin-transfer-wrap.is-risk-mid {
+    background: color-mix(in srgb, var(--md-sys-color-warn-container) 24%, transparent);
+    border-color: color-mix(in srgb, var(--md-sys-color-warn) 34%, transparent);
+  }
+
+  .itin-transfer-wrap.is-selected.is-risk-bad {
+    background: color-mix(in srgb, var(--md-sys-color-bad-container) 34%, transparent);
+    border-color: color-mix(in srgb, var(--md-sys-color-bad) 52%, transparent);
+  }
+
+  .itin-transfer-wrap.is-selected.is-risk-mid {
+    background: color-mix(in srgb, var(--md-sys-color-warn-container) 32%, transparent);
+    border-color: color-mix(in srgb, var(--md-sys-color-warn) 48%, transparent);
+  }
+}
+
+.itin-transfer-wrap.is-selected:not(.is-risk-bad):not(.is-risk-mid) .itin-tr-sub,
+.itin-transfer-wrap.is-selected:not(.is-risk-bad):not(.is-risk-mid) .ledger-span2-muted,
+.itin-transfer-wrap.is-selected:not(.is-risk-bad):not(.is-risk-mid) .walk-note-txt {
   color: var(--md-sys-color-on-secondary-container);
   opacity: 0.88;
 }
@@ -5002,7 +5280,7 @@ td {
 
 .walk-stepper-actions {
   display: inline-flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   margin-left: auto;
@@ -5023,12 +5301,12 @@ td {
 
 .walk-step-btn {
   position: relative;
-  width: 30px;
-  height: 28px;
+  width: 40px;
+  height: 40px;
   border: 0;
   background: transparent;
   color: var(--md-sys-color-on-surface);
-  font-size: 1rem;
+  font-size: 1.05rem;
   font-weight: 600;
   cursor: pointer;
   display: inline-flex;
@@ -5201,15 +5479,16 @@ td {
   .itin-ledger-head,
   .itin-ledger-ev,
   .itin-ledger-mid,
+  .itin-ledger-sub,
   .itin-inline-hdr,
   .itin-istop-row {
-    grid-template-columns: 78px 70px 10px minmax(0, 1fr);
-    gap: 0 6px;
+    grid-template-columns: 52px 54px 10px minmax(0, 1fr);
+    gap: 0 5px;
   }
 
   .itin-transfer-row {
-    grid-template-columns: 42px 10px minmax(0, 1fr);
-    gap: 0 8px;
+    grid-template-columns: 111px 10px minmax(0, 1fr);
+    gap: 0 5px;
   }
 
   .itin-transfer-row .ledger-span2-muted {
@@ -5236,17 +5515,11 @@ td {
   }
 
   .itin-ledger-sub {
-    display: block;
-    margin: 4px 0 2px;
-  }
-
-  .itin-ledger-sub .itin-spine-col,
-  .itin-ledger-sub .ledger-span2-muted {
-    display: none;
+    margin-top: 2px;
   }
 
   .itin-sub-body {
-    padding: 0;
+    padding: 2px 0 4px;
   }
 
   .ledger-time-db,

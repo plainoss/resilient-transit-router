@@ -778,6 +778,46 @@ export interface PartitionedAlternatives {
   extraAlternatives: ResilientItinerary[];
 }
 
+export interface MiniCascadeLegItem {
+  label: string;
+  trainCat: string;
+}
+
+export interface MiniCascadeBranch {
+  key: string;
+  splitIdx: number;
+  stayOnBoard: boolean;
+  waitText: string;
+  sharedPrefixLegs: MiniCascadeLegItem[];
+  legItems: MiniCascadeLegItem[];
+  arrMin: number;
+  slipMin: number | null;
+  jointProb: number | null;
+  triggerProb: number | null;
+  cumProb: number | null;
+  ownOkProb: number | null;
+  ownTransfers: number | null;
+  isDirect: boolean;
+  isCanceled: boolean;
+  isTopFallback: boolean;
+  isMatchedFallback: boolean;
+  isDifferentFirstTrain: boolean;
+  openDepId: string | null;
+  fallbackOption: FallbackOption | null;
+  altItinerary: ResilientItinerary | null;
+}
+
+export interface MiniCascadeModel {
+  branches: MiniCascadeBranch[];
+  collapsedBranchIndex: number;
+  extraBranchCount: number;
+  trunkSplitIdx: number;
+  isHotRisk: boolean;
+  okProb: number | null;
+  planSchedArr: number;
+  matchedTopFallbackAlt: ResilientItinerary | null;
+}
+
 export function topFallbackOf(it: ResilientItinerary): TopFallback | null {
   let best: TopFallback | null = null;
   let bestMass = 0.03;
@@ -824,6 +864,42 @@ export function hasMiniCascadeFor(it: ResilientItinerary): boolean {
   return fb != null && resolveTopFallbackIndex(it, fb) >= 0;
 }
 
+function matchesFallbackOption(
+  primary: ResilientItinerary,
+  splitIdx: number,
+  fb: FallbackOption,
+  alt: ResilientItinerary
+): boolean {
+  if (isItineraryCanceled(alt)) return false;
+  const primaryLegs = primary.legs || [];
+  const incLeg = primaryLegs[splitIdx];
+  if (!incLeg) return false;
+  const stayOnBoard = isStayOnBoardFallback(incLeg, fb);
+  const fbSchedArr = fb.scheduled_final_arr_min ?? Math.round(fb.expected_final_arr_min);
+  const fbLegs = fb.fallback_legs || [];
+  const altLegs = alt.legs || [];
+  const prefixEnd = stayOnBoard ? splitIdx : splitIdx + 1;
+  if (altLegs.length <= prefixEnd) return false;
+  for (let j = 0; j < prefixEnd; j++) {
+    const pTid = primaryLegs[j]?.trip_id;
+    if (!pTid || altLegs[j]?.trip_id !== pTid) return false;
+  }
+  const altTail = altLegs.slice(prefixEnd);
+  if (fbLegs.length > 0) {
+    if (altTail.length !== fbLegs.length) return false;
+    for (let i = 0; i < altTail.length; i++) {
+      const fTid = fbLegs[i]?.trip_id;
+      if (!fTid || altTail[i]?.trip_id !== fTid) return false;
+    }
+    return true;
+  }
+  return (
+    Boolean(fb.next_trip_id) &&
+    altTail[0]?.trip_id === fb.next_trip_id &&
+    (altTail.length === 1 || Math.abs(alt.scheduled_arr_min - fbSchedArr) <= 2)
+  );
+}
+
 export function partitionAlternativesForFallback(
   primary: ResilientItinerary,
   alternatives: readonly ResilientItinerary[],
@@ -836,42 +912,12 @@ export function partitionAlternativesForFallback(
   if (splitIdx < 0) {
     return { matchedFallbackAlt: null, extraAlternatives: [...alternatives] };
   }
-  const primaryLegs = primary.legs || [];
-  const incLeg = primaryLegs[splitIdx];
-  const stayOnBoard = isStayOnBoardFallback(incLeg, topFallback);
-  const fbSchedArr = topFallback.scheduled_final_arr_min ?? Math.round(topFallback.expected_final_arr_min);
-  const fbLegs = topFallback.fallback_legs || [];
-
-  const matchesFallback = (alt: ResilientItinerary): boolean => {
-    if (isItineraryCanceled(alt)) return false;
-    const altLegs = alt.legs || [];
-    const prefixEnd = stayOnBoard ? splitIdx : splitIdx + 1;
-    if (altLegs.length <= prefixEnd) return false;
-    for (let j = 0; j < prefixEnd; j++) {
-      const pTid = primaryLegs[j]?.trip_id;
-      if (!pTid || altLegs[j]?.trip_id !== pTid) return false;
-    }
-    const altTail = altLegs.slice(prefixEnd);
-    if (fbLegs.length > 0) {
-      if (altTail.length !== fbLegs.length) return false;
-      for (let i = 0; i < altTail.length; i++) {
-        const fTid = fbLegs[i]?.trip_id;
-        if (!fTid || altTail[i]?.trip_id !== fTid) return false;
-      }
-      return true;
-    }
-    return (
-      Boolean(topFallback.next_trip_id) &&
-      altTail[0]?.trip_id === topFallback.next_trip_id &&
-      (altTail.length === 1 || Math.abs(alt.scheduled_arr_min - fbSchedArr) <= 2)
-    );
-  };
 
   let matched: ResilientItinerary | null = null;
   let matchedTripIds: string[] | null = null;
   const extras: ResilientItinerary[] = [];
   for (const alt of alternatives) {
-    if (matchesFallback(alt)) {
+    if (matchesFallbackOption(primary, splitIdx, topFallback, alt)) {
       const altTripIds = (alt.legs || []).map((lg) => lg.trip_id);
       if (matched == null) {
         matched = alt;
@@ -891,6 +937,352 @@ export function partitionAlternativesForFallback(
   return { matchedFallbackAlt: matched, extraAlternatives: extras };
 }
 
+function buildFallbackWaitText(
+  primary: ResilientItinerary,
+  splitIdx: number,
+  fb: FallbackOption,
+  stayOnBoard: boolean
+): string {
+  if (stayOnBoard) return 'stay';
+  const missedLeg = (primary.legs || [])[splitIdx + 1];
+  const fbEffDep = fb.next_eff_dep_min ?? fb.next_dep_min;
+  const missedDep = fb.missed_dep_min ?? (missedLeg ? Math.round(legEffDep(missedLeg)) : null);
+  const addedWaitMin =
+    Number.isFinite(fb.wait_added_min) && Math.round(fb.wait_added_min) > 0
+      ? Math.round(fb.wait_added_min)
+      : missedDep != null
+      ? Math.max(0, Math.round(fbEffDep - missedDep))
+      : 0;
+  return formatFallbackWaitDelta(addedWaitMin);
+}
+
+function buildFallbackLegItems(
+  primary: ResilientItinerary,
+  splitIdx: number,
+  fb: FallbackOption,
+  stayOnBoard: boolean,
+  matchedAlt: ResilientItinerary | null
+): MiniCascadeLegItem[] {
+  const incLeg = (primary.legs || [])[splitIdx];
+  const prefixEnd = stayOnBoard ? splitIdx : splitIdx + 1;
+  const altLegs = matchedAlt?.legs || [];
+  const tailLegs = matchedAlt && prefixEnd < altLegs.length ? altLegs.slice(prefixEnd) : [];
+  const fallbackFirstCat =
+    tailLegs[0]?.train_cat || (stayOnBoard ? incLeg?.train_cat || '' : '');
+  const fLegs = fb.fallback_legs || [];
+  if (fLegs.length > 0) {
+    const paired = fLegs
+      .map((fl, idx) => {
+        const cat = tailLegs[idx]?.train_cat || (idx === 0 ? fallbackFirstCat : '');
+        const lbl = formatTrainLabel(fl.route_short, cat);
+        return lbl ? { label: lbl, trainCat: cat } : null;
+      })
+      .filter((x): x is MiniCascadeLegItem => x != null);
+    if (paired.length > 0) return paired;
+  }
+  if (tailLegs.length > 0) {
+    const fromAlt = tailLegs
+      .map((lg) => {
+        const lbl = formatTrainLabel(lg.route_short, lg.train_cat);
+        return lbl ? { label: lbl, trainCat: lg.train_cat || '' } : null;
+      })
+      .filter((x): x is MiniCascadeLegItem => x != null);
+    if (fromAlt.length > 0) return fromAlt;
+  }
+  const lbl = formatTrainLabel(fb.next_route_short, fallbackFirstCat);
+  return [{ label: lbl || 'Alt', trainCat: fallbackFirstCat }];
+}
+
+export function buildMiniCascadeBranches(
+  primary: ResilientItinerary,
+  alternatives: readonly ResilientItinerary[],
+  topFallback: TopFallback | null
+): MiniCascadeModel | null {
+  const primaryLegs = primary.legs || [];
+  if (isItineraryCanceled(primary) || primaryLegs.length === 0) return null;
+  const topFbSplitIdx = topFallback ? resolveTopFallbackIndex(primary, topFallback) : -1;
+  const hasTopFb = Boolean(topFallback && topFbSplitIdx >= 0);
+  if (!hasTopFb && alternatives.length === 0) return null;
+
+  const effArr = itinEffArr(primary);
+  const planSchedArr = primary.has_delayed_earlier_catch
+    ? Math.round(effArr)
+    : primary.scheduled_arr_min;
+  const okProb = primary.transfers === 0 ? 1.0 : primary.metrics?.prob_no_missed_transfer ?? null;
+
+  const draftBranches: MiniCascadeBranch[] = [];
+  const consumedAltIds = new Set<string>();
+  const seenFallbackTripKeys = new Set<string>();
+  let matchedTopAlt: ResilientItinerary | null = null;
+  let isHotRisk = false;
+
+  if (hasTopFb && topFallback) {
+    const partitioned = partitionAlternativesForFallback(primary, alternatives, topFallback);
+    matchedTopAlt = partitioned.matchedFallbackAlt;
+    const extraSet = new Set(partitioned.extraAlternatives.map((a) => a.id));
+    for (const alt of alternatives) {
+      if (!extraSet.has(alt.id)) consumedAltIds.add(alt.id);
+    }
+    if (
+      matchedTopAlt &&
+      (matchedTopAlt.legs || []).length > 0 &&
+      (matchedTopAlt.legs || []).every((lg) => Boolean(lg.trip_id))
+    ) {
+      seenFallbackTripKeys.add(matchedTopAlt.legs.map((lg) => lg.trip_id).join('|'));
+    }
+    const stayOnBoard = isStayOnBoardFallback(primaryLegs[topFbSplitIdx], topFallback);
+    const fbSchedArr =
+      matchedTopAlt?.scheduled_arr_min ??
+      topFallback.scheduled_final_arr_min ??
+      Math.round(topFallback.expected_final_arr_min);
+    const slip = fbSchedArr - planSchedArr;
+    const jp = topFallback.joint_prob ?? topFallback.trigger_prob ?? 0;
+    const fbDominates =
+      okProb != null &&
+      topFallback.joint_prob != null &&
+      Number.isFinite(topFallback.joint_prob) &&
+      topFallback.joint_prob > okProb;
+    isHotRisk = fbDominates || (jp >= 0.25 && slip >= 50) || hasUnabsorbedChronicTrain(primary);
+
+    draftBranches.push({
+      key: `top:${topFbSplitIdx}:${topFallback.next_trip_id}:${fbSchedArr}`,
+      splitIdx: topFbSplitIdx,
+      stayOnBoard,
+      waitText: buildFallbackWaitText(primary, topFbSplitIdx, topFallback, stayOnBoard),
+      sharedPrefixLegs: [],
+      legItems: buildFallbackLegItems(primary, topFbSplitIdx, topFallback, stayOnBoard, matchedTopAlt),
+      arrMin: fbSchedArr,
+      slipMin: slip,
+      jointProb:
+        topFallback.joint_prob != null && Number.isFinite(topFallback.joint_prob)
+          ? topFallback.joint_prob
+          : null,
+      triggerProb:
+        topFallback.trigger_prob != null && Number.isFinite(topFallback.trigger_prob)
+          ? topFallback.trigger_prob
+          : null,
+      cumProb: null,
+      ownOkProb: matchedTopAlt
+        ? matchedTopAlt.transfers === 0
+          ? 1.0
+          : matchedTopAlt.metrics?.prob_no_missed_transfer ?? null
+        : null,
+      ownTransfers: matchedTopAlt?.transfers ?? null,
+      isDirect: matchedTopAlt?.transfers === 0,
+      isCanceled: false,
+      isTopFallback: true,
+      isMatchedFallback: true,
+      isDifferentFirstTrain: false,
+      openDepId: matchedTopAlt?.id ?? null,
+      fallbackOption: topFallback,
+      altItinerary: matchedTopAlt,
+    });
+  }
+
+  for (const alt of alternatives) {
+    if (consumedAltIds.has(alt.id)) continue;
+    const altLegs = alt.legs || [];
+    const altTripKey =
+      altLegs.length > 0 && altLegs.every((lg) => Boolean(lg.trip_id))
+        ? altLegs.map((lg) => lg.trip_id).join('|')
+        : null;
+
+    let bestMatchIdx = -1;
+    let bestMatchFb: FallbackOption | null = null;
+    let bestMatchMass = -1;
+    if (!isItineraryCanceled(alt)) {
+      (primary.transfer_nodes || []).forEach((tn, idx) => {
+        if (idx >= primaryLegs.length) return;
+        for (const fb of tn?.fallbacks || []) {
+          if (
+            hasTopFb &&
+            topFallback &&
+            idx === topFbSplitIdx &&
+            fb.next_trip_id === topFallback.next_trip_id &&
+            fb.next_dep_min === topFallback.next_dep_min &&
+            fb.scheduled_final_arr_min === topFallback.scheduled_final_arr_min
+          ) {
+            continue;
+          }
+          if (matchesFallbackOption(primary, idx, fb, alt)) {
+            const mass = fb.joint_prob ?? fb.trigger_prob ?? 0;
+            if (mass > bestMatchMass) {
+              bestMatchMass = mass;
+              bestMatchIdx = idx;
+              bestMatchFb = fb;
+            }
+          }
+        }
+      });
+    }
+
+    if (bestMatchFb != null && bestMatchIdx >= 0) {
+      if (altTripKey != null) {
+        if (seenFallbackTripKeys.has(altTripKey)) continue;
+        seenFallbackTripKeys.add(altTripKey);
+      }
+      const fb = bestMatchFb as FallbackOption;
+      const stayOnBoard = isStayOnBoardFallback(primaryLegs[bestMatchIdx], fb);
+      const arrMin = alt.scheduled_arr_min;
+      draftBranches.push({
+        key: `alt:${alt.id}`,
+        splitIdx: bestMatchIdx,
+        stayOnBoard,
+        waitText: buildFallbackWaitText(primary, bestMatchIdx, fb, stayOnBoard),
+        sharedPrefixLegs: [],
+        legItems: buildFallbackLegItems(primary, bestMatchIdx, fb, stayOnBoard, alt),
+        arrMin,
+        slipMin: arrMin - planSchedArr,
+        jointProb:
+          fb.joint_prob != null && Number.isFinite(fb.joint_prob) ? fb.joint_prob : null,
+        triggerProb:
+          fb.trigger_prob != null && Number.isFinite(fb.trigger_prob) ? fb.trigger_prob : null,
+        cumProb: null,
+        ownOkProb: alt.transfers === 0 ? 1.0 : alt.metrics?.prob_no_missed_transfer ?? null,
+        ownTransfers: alt.transfers,
+        isDirect: alt.transfers === 0,
+        isCanceled: false,
+        isTopFallback: false,
+        isMatchedFallback: true,
+        isDifferentFirstTrain: false,
+        openDepId: alt.id,
+        fallbackOption: fb,
+        altItinerary: alt,
+      });
+    } else {
+      let prefix = 0;
+      const maxPrefix = Math.min(primaryLegs.length, altLegs.length);
+      while (prefix < maxPrefix) {
+        const pTid = primaryLegs[prefix]?.trip_id;
+        const aTid = altLegs[prefix]?.trip_id;
+        if (!pTid || !aTid || pTid !== aTid) break;
+        prefix++;
+      }
+      const altCanc = isItineraryCanceled(alt);
+      let splitIdx = -1;
+      let tailLegs = altLegs;
+      let waitText = '';
+      if (prefix >= 1 && prefix < altLegs.length) {
+        splitIdx = prefix - 1;
+        tailLegs = altLegs.slice(prefix);
+        const missedLeg = primaryLegs[prefix];
+        const waitMin = missedLeg
+          ? Math.max(0, Math.round(legEffDep(tailLegs[0]) - legEffDep(missedLeg)))
+          : 0;
+        waitText = formatFallbackWaitDelta(waitMin);
+      }
+      const legItemsRaw = tailLegs
+        .map((lg) => {
+          const lbl = formatTrainLabel(lg.route_short, lg.train_cat);
+          return lbl ? { label: lbl, trainCat: lg.train_cat || '' } : null;
+        })
+        .filter((x): x is MiniCascadeLegItem => x != null);
+      const legItems = legItemsRaw.length > 0 ? legItemsRaw : [{ label: 'Alt', trainCat: '' }];
+      const arrMin = altCanc ? alt.scheduled_arr_min : Math.round(itinEffArr(alt));
+      draftBranches.push({
+        key: `alt:${alt.id}`,
+        splitIdx,
+        stayOnBoard: false,
+        waitText,
+        sharedPrefixLegs: [],
+        legItems,
+        arrMin,
+        slipMin: arrMin - planSchedArr,
+        jointProb: null,
+        triggerProb: null,
+        cumProb: null,
+        ownOkProb: altCanc
+          ? null
+          : alt.transfers === 0
+          ? 1.0
+          : alt.metrics?.prob_no_missed_transfer ?? null,
+        ownTransfers: alt.transfers,
+        isDirect: !altCanc && alt.transfers === 0,
+        isCanceled: altCanc,
+        isTopFallback: false,
+        isMatchedFallback: false,
+        isDifferentFirstTrain: splitIdx < 0,
+        openDepId: alt.id,
+        fallbackOption: null,
+        altItinerary: alt,
+      });
+    }
+  }
+
+  if (draftBranches.length === 0) return null;
+
+  const sortedBranches = draftBranches
+    .map((b, i) => ({ b, i }))
+    .sort(
+      (a, b) =>
+        a.b.arrMin - b.b.arrMin ||
+        (a.b.isMatchedFallback ? 0 : 1) - (b.b.isMatchedFallback ? 0 : 1) ||
+        (a.b.isTopFallback ? 0 : 1) - (b.b.isTopFallback ? 0 : 1) ||
+        (b.b.jointProb ?? -1) - (a.b.jointProb ?? -1) ||
+        a.i - b.i
+    )
+    .map(({ b }) => b);
+
+  const cumProbs =
+    okProb != null && Number.isFinite(okProb)
+      ? cumulativeProbsByArrival([
+          { arrMin: planSchedArr, prob: okProb, isPrimary: true },
+          ...sortedBranches.map((b) => ({
+            arrMin: b.arrMin,
+            prob:
+              b.isMatchedFallback && b.jointProb != null && Number.isFinite(b.jointProb)
+                ? b.jointProb
+                : null,
+            isPrimary: false,
+          })),
+        ])
+      : [];
+
+  const finalBranches = sortedBranches.map((b, idx) => ({
+    ...b,
+    cumProb: cumProbs[idx + 1] ?? null,
+  }));
+
+  const firstCumIdx = finalBranches.findIndex((b) => b.cumProb != null);
+  const firstTopIdx = finalBranches.findIndex((b) => b.isTopFallback);
+  const collapsedBranchIndex =
+    firstCumIdx >= 0 ? firstCumIdx : firstTopIdx >= 0 ? firstTopIdx : 0;
+
+  const nonNegSplits = finalBranches.filter((b) => b.splitIdx >= 0).map((b) => b.splitIdx);
+  const trunkSplitIdx = nonNegSplits.length > 0 ? Math.min(...nonNegSplits) : -1;
+
+  const resolvedBranches =
+    trunkSplitIdx >= 0
+      ? finalBranches.map((b) => {
+          if (b.splitIdx > trunkSplitIdx) {
+            const prefixEnd = b.stayOnBoard ? b.splitIdx : b.splitIdx + 1;
+            const startIdx = trunkSplitIdx + 1;
+            const shared: MiniCascadeLegItem[] = [];
+            if (startIdx < prefixEnd && prefixEnd <= primaryLegs.length) {
+              for (let i = startIdx; i < prefixEnd; i++) {
+                const lg = primaryLegs[i];
+                const lbl = formatTrainLabel(lg.route_short, lg.train_cat);
+                if (lbl) shared.push({ label: lbl, trainCat: lg.train_cat || '' });
+              }
+            }
+            return { ...b, sharedPrefixLegs: shared };
+          }
+          return b;
+        })
+      : finalBranches;
+
+  return {
+    branches: resolvedBranches,
+    collapsedBranchIndex,
+    extraBranchCount: Math.max(0, resolvedBranches.length - 1),
+    trunkSplitIdx,
+    isHotRisk,
+    okProb,
+    planSchedArr,
+    matchedTopFallbackAlt: matchedTopAlt,
+  };
+}
+
 export function formatFallbackWaitDelta(minutes: number): string {
   if (!Number.isFinite(minutes) || minutes <= 0) return '';
   const m = Math.round(minutes);
@@ -906,6 +1298,58 @@ export function cumulativeFallbackProb(
     return null;
   }
   return Math.min(1, Math.max(0, Math.max(0, okProb) + Math.max(0, fallbackProb)));
+}
+
+export function fmtScenarioProb(prob: number | null | undefined, known = true): string {
+  if (!known || prob == null || !Number.isFinite(prob)) return '—';
+  if (prob > 0 && prob < 0.005) return '<1%';
+  return pct(prob);
+}
+
+export interface TimedProbability {
+  arrMin: number;
+  prob: number | null | undefined;
+  isPrimary?: boolean;
+}
+
+/**
+ * Computes arrival-ordered cumulative probability (clamped to `[0, 1]`) for each item in
+ * original index order. Items with null/non-finite probabilities yield `null`.
+ */
+export function cumulativeProbsByArrival(items: TimedProbability[]): Array<number | null> {
+  if (!items.length) return [];
+  const out: Array<number | null> = new Array(items.length).fill(null);
+  const knownIndices = items
+    .map((item, i) => ({ item, i }))
+    .filter(({ item }) => item.prob != null && Number.isFinite(item.prob))
+    .sort(
+      (a, b) =>
+        a.item.arrMin - b.item.arrMin ||
+        (a.item.isPrimary ? 0 : 1) - (b.item.isPrimary ? 0 : 1) ||
+        a.i - b.i
+    )
+    .map(({ i }) => i);
+
+  let running = 0;
+  for (const idx of knownIndices) {
+    running = Math.min(1, Math.max(0, running + Math.max(0, items[idx].prob ?? 0)));
+    out[idx] = running;
+  }
+  return out;
+}
+
+export function formatCascadeProbLabel(sc: CascadeScenario, compact = false): string {
+  if (sc.cumProb == null) return sc.prob;
+  if (sc.id === 'A' && sc.cumProb === sc.prob) return sc.prob;
+  return compact ? sc.cumProb : `${sc.cumProb} (+${sc.prob})`;
+}
+
+export function formatCascadeChipSub(sc: CascadeScenario): string {
+  const time = fmtTime(sc.arrMin);
+  const hasCumExtra = sc.cumProb != null && !(sc.id === 'A' && sc.cumProb === sc.prob);
+  if (!hasCumExtra) return `${time} · ${sc.delta}`;
+  const shortDelta = sc.delta.replace(/ later$/, '');
+  return `${time} · ${shortDelta} (+${sc.prob})`;
 }
 
 export function ledgerColumnLabels(
@@ -1303,6 +1747,8 @@ export interface CascadeScenario {
   sub: string;
   probVal: number;
   prob: string;
+  cumProbVal?: number | null;
+  cumProb?: string | null;
   arrMin: number;
   expArrMin?: number;
   totalDurMin: number;
@@ -1348,8 +1794,6 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
     : it.transfers === 0
     ? (it.metrics?.prob_no_missed_transfer ?? 1.0)
     : it.metrics?.prob_no_missed_transfer;
-  const fmtScenarioProb = (jp: number, known: boolean) =>
-    !known ? '—' : jp > 0 && jp < 0.005 ? '<1%' : pct(jp);
   const scens: CascadeScenario[] = [
     {
       id: 'A',
@@ -1538,7 +1982,11 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
         keepPrefix: ti + 1,
         impact: `${
           hasItinForecast
-            ? `${pct(jp)} overall (${pct(condP)} if aboard ${formatTrainLabel(incLeg.route_short, incLeg.train_cat)}): `
+            ? `${fmtScenarioProb(jp)} overall${
+                Math.abs(jp - condP) >= 0.005
+                  ? ` · ${pct(condP)} if aboard ${formatTrainLabel(incLeg.route_short, incLeg.train_cat)}`
+                  : ''
+              }: `
             : 'If missed (forecast unavailable): '
         }${
           fb.is_recovery_fallback
@@ -1554,7 +2002,33 @@ export function buildCascadeScenarios(it: ResilientItinerary): CascadeScenario[]
     });
   });
 
-  return scens;
+  const cumValues = cumulativeProbsByArrival(
+    scens.map((sc) => ({
+      arrMin: sc.arrMin,
+      prob: sc.prob === '—' ? null : sc.probVal,
+      isPrimary: sc.id === 'A',
+    }))
+  );
+  return scens.map((sc, idx) => {
+    const cumVal = cumValues[idx] ?? null;
+    const cumStr = cumVal != null ? fmtScenarioProb(cumVal, true) : null;
+    let updatedImpact = sc.impact;
+    if (sc.id !== 'A' && sc.id !== 'C0' && hasItinForecast && cumStr != null && sc.prob !== '—') {
+      const colonIdx = sc.impact.indexOf(': ');
+      if (colonIdx > 0) {
+        const prefix = sc.impact.slice(0, colonIdx);
+        const condIdx = prefix.indexOf(' · ');
+        const condFull = condIdx >= 0 ? prefix.slice(condIdx) : '';
+        updatedImpact = `${cumStr} by ${fmtTime(sc.arrMin)} (+${sc.prob}${condFull})${sc.impact.slice(colonIdx)}`;
+      }
+    }
+    return {
+      ...sc,
+      cumProbVal: cumVal,
+      cumProb: cumStr,
+      impact: updatedImpact,
+    };
+  });
 }
 
 function fbFirstDep(a?: number, b?: number): number {
@@ -2475,6 +2949,73 @@ export function formatBoardingSavings(
     return `saves ~${distM} m (~${mins} min)`;
   }
   return `saves ~${distM} m (~${sec} s)`;
+}
+
+const BOARDING_EXIT_PATTERNS: Array<[string, RegExp]> = [
+  'central underpass',
+  'head concourse',
+  'underpass',
+  'overpass',
+  'escalator',
+  'elevator',
+  'stairs',
+  'ramp',
+  'exit',
+].map((label) => [label, new RegExp(`\\b${label}\\b`)]);
+
+export function boardingExitLabel(rationale?: string | null): string {
+  const lower = (rationale || '').toLowerCase();
+  for (const [label, pattern] of BOARDING_EXIT_PATTERNS) {
+    if (pattern.test(lower)) return label;
+  }
+  return 'exit';
+}
+
+export function formatBoardingCloser(
+  suggestion: Pick<BoardingPositionSuggestion, 'estimated_savings_m' | 'estimated_savings_sec' | 'rationale'>
+): string {
+  const distM = Number.isFinite(suggestion.estimated_savings_m)
+    ? Math.max(0, Math.round(suggestion.estimated_savings_m))
+    : 0;
+  const sec = Number.isFinite(suggestion.estimated_savings_sec)
+    ? Math.max(0, Math.round(suggestion.estimated_savings_sec))
+    : 0;
+  const timeTxt = sec >= 60 ? `~${Math.max(1, Math.round(sec / 60))} min` : `~${sec}s`;
+  const exitLabel = boardingExitLabel(suggestion.rationale);
+  return `${distM}m closer to ${exitLabel} (${timeTxt})`;
+}
+
+export function isTightTransfer(
+  it: ResilientItinerary,
+  tn: TransferNode | null | undefined,
+  idx: number,
+  activeWalkMin?: number | null,
+  simulatedTripIds?: string[]
+): boolean {
+  if (!tn) return false;
+  const effBuf = tn.effective_buffer_min ?? tn.scheduled_buffer_min;
+  const walk = activeWalkMin ?? tn.min_transfer_min;
+  if (walk > effBuf) return true;
+  const cp = tn.catch_prob;
+  if (cp != null && cp < 0.72) return true;
+  const risk = transferRiskAssessment(it, tn, idx, simulatedTripIds);
+  if (risk.level === 'bad') return true;
+  if (tn.is_delayed_earlier_catch && (tn.recovery_miss_prob ?? 0) >= 0.15) return true;
+  if (cp == null && effBuf - walk <= 2) return true;
+  return false;
+}
+
+export function shouldShowBoardingBadgeOnLeg(
+  it: ResilientItinerary,
+  legIdx: number,
+  boardingSuggestion: BoardingPositionSuggestion | null | undefined,
+  activeWalkMin?: number | null,
+  simulatedTripIds?: string[]
+): boolean {
+  if (!boardingSuggestion) return false;
+  const tn = it.transfer_nodes?.[legIdx];
+  if (!tn) return false;
+  return isTightTransfer(it, tn, legIdx, activeWalkMin, simulatedTripIds);
 }
 
 export function boardingTierLabel(tier: BoardingTier): string {

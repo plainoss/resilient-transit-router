@@ -1,5 +1,6 @@
 package de.rtr.mobile.ui.charts
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -49,14 +50,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.rtr.mobile.domain.BerlinClock
 import de.rtr.mobile.domain.LegInfo
+import de.rtr.mobile.domain.MiniCascadeBranch
+import de.rtr.mobile.domain.MiniCascadeModel
 import de.rtr.mobile.domain.PlannerDomain
 import de.rtr.mobile.domain.ResilientItinerary
 import de.rtr.mobile.domain.RiskLevel
-import de.rtr.mobile.domain.TopFallback
+import de.rtr.mobile.domain.StationUtils
 import de.rtr.mobile.domain.TransitProductHelper
 import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.theme.LocalRtrColors
 import de.rtr.mobile.ui.theme.RtrTokens
+import de.rtr.mobile.ui.theme.rtrTween
 import de.rtr.mobile.ui.theme.tnum
 import kotlin.math.abs
 import kotlin.math.max
@@ -232,20 +236,36 @@ fun OverviewTimeline(
     onToggleFb: (() -> Unit)? = null,
     fbTrainCat: String? = null,
     fbTrainCats: List<String> = emptyList(),
+    miniCascade: MiniCascadeModel? = null,
+    onOpenBranch: ((String) -> Unit)? = null,
+    bestTradeoffId: String? = null,
+    bestInWinId: String? = null,
+    isPast: Boolean = false,
+    loading: Boolean = false,
 ) {
     val isCanceled = PlannerDomain.isItineraryCanceled(itinerary)
-    val fb = if (isCanceled) null else PlannerDomain.topFallbackOf(itinerary)
-    val splitIdx = if (fb != null) PlannerDomain.resolveTopFallbackIndex(itinerary, fb) else -1
-    if (fb != null && splitIdx >= 0 && itinerary.legs.isNotEmpty()) {
+    val resolvedModel = remember(itinerary, miniCascade, isCanceled) {
+        if (miniCascade != null) {
+            miniCascade
+        } else if (!isCanceled && itinerary.legs.isNotEmpty()) {
+            val fb = PlannerDomain.topFallbackOf(itinerary)
+            if (fb != null) PlannerDomain.buildMiniCascadeBranches(itinerary, emptyList(), fb) else null
+        } else {
+            null
+        }
+    }
+    if (resolvedModel != null && itinerary.legs.isNotEmpty()) {
         MiniCascadeTimeline(
             itinerary = itinerary,
-            topFallback = fb,
-            splitIdx = splitIdx,
+            model = resolvedModel,
             showDelayShadows = showDelayShadows,
             fbExpanded = fbExpanded,
             onToggleFb = onToggleFb,
-            fbTrainCat = fbTrainCat,
-            fbTrainCats = fbTrainCats,
+            onOpenBranch = onOpenBranch,
+            bestTradeoffId = bestTradeoffId,
+            bestInWinId = bestInWinId,
+            isPast = isPast,
+            loading = loading,
             modifier = modifier,
         )
         return
@@ -678,19 +698,30 @@ private fun FallbackLegsRow(
     pillStyle: TextStyle,
     badgeStyle: TextStyle,
     modifier: Modifier = Modifier,
+    leadingTag: String = "",
+    sharedPrefixItems: List<Pair<String, String>> = emptyList(),
+    trailingText: String = "",
+    trailingStyle: TextStyle = waitStyle,
+    trailingColor: Color? = null,
 ) {
     val rtrColors = LocalRtrColors.current
     val cs = MaterialTheme.colorScheme
     val density = LocalDensity.current
+    val tagGapPx = with(density) { 4.dp.roundToPx() }
     val waitGapPx = with(density) { 4.dp.roundToPx() }
     val dashPx = with(density) { 8.dp.roundToPx() }
     val badgeGapPx = with(density) { 4.dp.roundToPx() }
+    val trailingGapPx = with(density) { 5.dp.roundToPx() }
+    val minPillReservePx = with(density) { 36.dp.roundToPx() }
+    val hasTag = leadingTag.isNotEmpty()
+    val prefixCount = sharedPrefixItems.size
     val hasWait = waitText.isNotEmpty()
     val visibleCount = visibleItems.size
     val showBadge = hiddenCount > 0
+    val hasTrailing = trailingText.isNotEmpty()
     val connectorColor = cs.outline
 
-    val layoutGeom = remember(visibleCount) {
+    val layoutGeom = remember(prefixCount, visibleCount, hasWait) {
         object {
             var connectors: List<Pair<Float, Float>> = emptyList()
             var midY: Float = 0f
@@ -716,6 +747,23 @@ private fun FallbackLegsRow(
             }
         },
         content = {
+            if (hasTag) {
+                Text(
+                    text = leadingTag,
+                    style = badgeStyle.copy(fontWeight = FontWeight.Bold),
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            sharedPrefixItems.forEach { (label, trainCat) ->
+                MiniProductPill(
+                    label = label,
+                    trainCat = trainCat,
+                    compact = compactPills,
+                    textStyle = pillStyle,
+                )
+            }
             if (hasWait) {
                 Text(
                     text = waitText,
@@ -723,6 +771,7 @@ private fun FallbackLegsRow(
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
                     softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             visibleItems.forEach { (label, trainCat) ->
@@ -750,33 +799,72 @@ private fun FallbackLegsRow(
                     )
                 }
             }
+            if (hasTrailing) {
+                Text(
+                    text = trailingText,
+                    style = trailingStyle,
+                    color = trailingColor ?: cs.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         },
     ) { measurables, constraints ->
         val maxW = constraints.maxWidth.coerceAtLeast(1)
-        val waitIdx = if (hasWait) 0 else -1
-        val pillStart = if (hasWait) 1 else 0
+        val tagIdx = if (hasTag) 0 else -1
+        val prefixStart = if (hasTag) 1 else 0
+        val waitIdx = if (hasWait) prefixStart + prefixCount else -1
+        val pillStart = prefixStart + prefixCount + (if (hasWait) 1 else 0)
         val badgeIdx = if (showBadge) pillStart + visibleCount else -1
+        val trailingIdx = if (hasTrailing) (if (showBadge) badgeIdx + 1 else pillStart + visibleCount) else -1
 
-        val badgeP = if (showBadge) measurables[badgeIdx].measure(Constraints(0, maxW)) else null
+        val firstPillReserve = if (visibleCount > 0) {
+            min(
+                measurables[pillStart].maxIntrinsicWidth(Constraints.Infinity).coerceAtLeast(1),
+                minPillReservePx,
+            ).coerceAtMost((maxW * 0.45f).roundToInt().coerceAtLeast(1))
+        } else 0
+
+        val tagP = if (hasTag) measurables[tagIdx].measure(Constraints(0, (maxW - firstPillReserve).coerceAtLeast(1))) else null
+        val tagPart = if (tagP != null) tagP.width + tagGapPx else 0
+
+        val trailingMaxW = (maxW - tagPart - firstPillReserve - if (hasTrailing) trailingGapPx else 0).coerceAtLeast(1)
+        val trailingP = if (hasTrailing) measurables[trailingIdx].measure(Constraints(0, trailingMaxW)) else null
+        val trailingPart = if (trailingP != null) trailingGapPx + trailingP.width else 0
+
+        val badgeMaxW = (maxW - tagPart - trailingPart - firstPillReserve - if (showBadge) badgeGapPx else 0).coerceAtLeast(1)
+        val badgeP = if (showBadge) measurables[badgeIdx].measure(Constraints(0, badgeMaxW)) else null
         val badgePart = if (badgeP != null) badgeGapPx + badgeP.width else 0
 
-        val waitNatW = if (hasWait) {
-            measurables[waitIdx].maxIntrinsicWidth(Constraints.Infinity).coerceIn(0, maxW)
-        } else {
-            0
-        }
-        val waitP = if (hasWait) {
-            val waitMax = if (waitNatW + waitGapPx + badgePart + visibleCount <= maxW) {
-                maxW
-            } else {
-                (maxW - badgePart - visibleCount).coerceAtLeast(1)
+        val prefixPs = ArrayList<Placeable>(prefixCount)
+        var prefixUsedW = 0
+        if (prefixCount > 0) {
+            val prefixBudget = (maxW - tagPart - trailingPart - badgePart - firstPillReserve - (if (hasWait) waitGapPx else dashPx))
+                .coerceAtLeast(prefixCount)
+            val pNatWs = IntArray(prefixCount) { i ->
+                measurables[prefixStart + i].maxIntrinsicWidth(Constraints.Infinity).coerceAtLeast(1)
             }
-            measurables[waitIdx].measure(Constraints(0, waitMax))
+            val pGapTotal = max(0, prefixCount - 1) * dashPx
+            val pAvail = (prefixBudget - pGapTotal).coerceAtLeast(prefixCount)
+            val pSum = pNatWs.sum().coerceAtLeast(1)
+            for (i in 0 until prefixCount) {
+                val cap = if (pSum <= pAvail) pNatWs[i] else max(1, (pNatWs[i].toLong() * pAvail / pSum).toInt())
+                val p = measurables[prefixStart + i].measure(Constraints(0, cap))
+                prefixPs.add(p)
+                prefixUsedW += p.width
+            }
+            prefixUsedW += pGapTotal + if (hasWait) waitGapPx else dashPx
+        }
+
+        val waitMaxW = (maxW - tagPart - prefixUsedW - trailingPart - badgePart - firstPillReserve - if (hasWait) waitGapPx else 0).coerceAtLeast(1)
+        val waitP = if (hasWait) {
+            measurables[waitIdx].measure(Constraints(0, waitMaxW))
         } else {
             null
         }
         val waitPart = if (waitP != null) waitP.width + waitGapPx else 0
-        val availForPills = (maxW - waitPart - badgePart - max(0, visibleCount - 1) * dashPx)
+        val availForPills = (maxW - tagPart - prefixUsedW - waitPart - badgePart - trailingPart - max(0, visibleCount - 1) * dashPx)
             .coerceAtLeast(visibleCount)
 
         val pillPs = ArrayList<Placeable>(visibleCount)
@@ -830,17 +918,41 @@ private fun FallbackLegsRow(
         }
 
         val rowH = maxOf(
+            tagP?.height ?: 0,
+            prefixPs.maxOfOrNull { it.height } ?: 0,
             waitP?.height ?: 0,
             pillPs.maxOfOrNull { it.height } ?: 0,
             badgeP?.height ?: 0,
+            trailingP?.height ?: 0,
         )
         var cursor = 0
-        val waitX = 0
+        val newConnectors = ArrayList<Pair<Float, Float>>(max(0, prefixCount + visibleCount - 1))
+        val tagX = 0
+        if (tagP != null) {
+            cursor += tagP.width + tagGapPx
+        }
+        val prefixXs = IntArray(prefixCount)
+        for (i in 0 until prefixCount) {
+            prefixXs[i] = cursor
+            cursor += prefixPs[i].width
+            if (i < prefixCount - 1) {
+                newConnectors.add(cursor.toFloat() to (cursor + dashPx).toFloat())
+                cursor += dashPx
+            }
+        }
+        if (prefixCount > 0) {
+            if (waitP != null) {
+                cursor += waitGapPx
+            } else {
+                newConnectors.add(cursor.toFloat() to (cursor + dashPx).toFloat())
+                cursor += dashPx
+            }
+        }
+        val waitX = cursor
         if (waitP != null) {
             cursor += waitP.width + waitGapPx
         }
         val pillXs = IntArray(visibleCount)
-        val newConnectors = ArrayList<Pair<Float, Float>>(max(0, visibleCount - 1))
         for (i in 0 until visibleCount) {
             pillXs[i] = cursor
             cursor += pillPs[i].width
@@ -850,37 +962,72 @@ private fun FallbackLegsRow(
             }
         }
         val badgeX = if (badgeP != null) {
-            val rawBx = cursor + badgeGapPx
-            val clampedBx = rawBx.coerceAtMost((maxW - badgeP.width).coerceAtLeast(0))
-            cursor = clampedBx + badgeP.width
-            clampedBx
-        } else {
-            0
-        }
+            val bx = cursor + badgeGapPx
+            cursor = bx + badgeP.width
+            bx
+        } else 0
+        val trailingX = if (trailingP != null) {
+            val tx = cursor + trailingGapPx
+            cursor = tx + trailingP.width
+            tx
+        } else 0
         layoutGeom.connectors = newConnectors
         layoutGeom.midY = rowH / 2f
 
         val totalW = cursor.coerceAtMost(maxW)
         layout(totalW, rowH) {
+            tagP?.placeRelative(tagX, (rowH - tagP.height) / 2)
+            for (i in 0 until prefixCount) {
+                prefixPs[i].placeRelative(prefixXs[i], (rowH - prefixPs[i].height) / 2)
+            }
             waitP?.placeRelative(waitX, (rowH - waitP.height) / 2)
             for (i in 0 until visibleCount) {
                 pillPs[i].placeRelative(pillXs[i], (rowH - pillPs[i].height) / 2)
             }
             badgeP?.placeRelative(badgeX, (rowH - badgeP.height) / 2)
+            trailingP?.placeRelative(trailingX, (rowH - trailingP.height) / 2)
         }
     }
+}
+
+private fun buildStaticFallbackSubline(
+    primary: ResilientItinerary,
+    branch: MiniCascadeBranch,
+): String {
+    val fb = branch.fallbackOption ?: return ""
+    val effDep = PlannerDomain.itinEffDep(primary)
+    val durText = BerlinClock.fmtDur(max(1, (branch.arrMin - effDep).roundToInt()))
+    val fbExpArr = fb.expectedFinalArrMin.roundToInt()
+    val showExp = abs(fbExpArr - branch.arrMin) >= 2
+    val splitTn = primary.transferNodes.getOrNull(branch.splitIdx)
+    val hubNote = splitTn?.let { tn ->
+        val hub = StationUtils.shortHubName(tn.stationName)
+        if (branch.stayOnBoard) {
+            "stay at $hub"
+        } else {
+            val walk = fb.walkMin ?: tn.minTransferMin
+            if (walk > 0) "$hub ${walk}m walk" else hub
+        }
+    }.orEmpty()
+    val parts = ArrayList<String>(3)
+    parts.add(durText)
+    if (showExp) parts.add("exp ~${BerlinClock.fmtTime(fbExpArr)}")
+    if (hubNote.isNotEmpty()) parts.add(hubNote)
+    return parts.joinToString(" · ")
 }
 
 @Composable
 private fun MiniCascadeTimeline(
     itinerary: ResilientItinerary,
-    topFallback: TopFallback,
-    splitIdx: Int,
+    model: MiniCascadeModel,
     showDelayShadows: Boolean,
     fbExpanded: Boolean,
     onToggleFb: (() -> Unit)?,
-    fbTrainCat: String?,
-    fbTrainCats: List<String> = emptyList(),
+    onOpenBranch: ((String) -> Unit)?,
+    bestTradeoffId: String?,
+    bestInWinId: String?,
+    isPast: Boolean,
+    loading: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val rtrColors = LocalRtrColors.current
@@ -889,62 +1036,31 @@ private fun MiniCascadeTimeline(
 
     val legs = itinerary.legs
     val tns = itinerary.transferNodes
-    val fb = topFallback.option
-    val incLeg = legs[splitIdx]
-    val missedLeg = legs.getOrNull(splitIdx + 1)
-    val stayOnBoard = PlannerDomain.isStayOnBoardFallback(incLeg, fb)
-
-    val effArr = PlannerDomain.itinEffArr(itinerary)
-    val planSchedArr = if (itinerary.hasDelayedEarlierCatch == true) effArr.roundToInt() else itinerary.scheduledArrMin
-    val fbSchedArr = fb.scheduledFinalArrMin ?: fb.expectedFinalArrMin.roundToInt()
-    val slip = fbSchedArr - planSchedArr
-    val fbJointProb = fb.jointProb
-    val jp = fbJointProb ?: fb.triggerProb ?: 0.0
-    val okProb = if (itinerary.transfers == 0) 1.0 else itinerary.metrics.probNoMissedTransfer
-    // Only sum unconditional jointProb onto on-plan probability; triggerProb is conditional on reaching this transfer.
-    val cumulProb = PlannerDomain.cumulativeFallbackProb(okProb, fbJointProb)
-    val fbDominates = okProb != null && fbJointProb != null && fbJointProb > okProb
-    val isHotRisk = fbDominates || (jp >= 0.25 && slip >= 50) || PlannerDomain.hasUnabsorbedChronicTrain(itinerary)
+    val okProb = model.okProb
+    val isInteractive = onToggleFb != null
+    val displayBranches = remember(model, fbExpanded) {
+        if (fbExpanded) {
+            model.branches.withIndex().sortedWith(
+                compareBy<IndexedValue<MiniCascadeBranch>>(
+                    { if (it.value.isDifferentFirstTrain || it.value.splitIdx < 0) 1 else 0 },
+                    { it.index },
+                )
+            ).map { it.value }
+        } else {
+            listOf(model.branches[model.collapsedBranchIndex.coerceIn(0, model.branches.lastIndex)])
+        }
+    }
+    val hasAnyTrunkBranch = remember(displayBranches) {
+        displayBranches.any { !it.isDifferentFirstTrain && it.splitIdx >= 0 }
+    }
+    val extraBranchCount = model.extraBranchCount
+    val trunkSplitIdx = model.trunkSplitIdx
 
     val okPctTxt = when {
         itinerary.transfers == 0 -> "Direct"
         okProb != null -> PlannerDomain.pct(okProb)
         else -> "—"
     }
-    val fbPctTxt = when {
-        cumulProb != null -> PlannerDomain.pct(cumulProb)
-        else -> "—"
-    }
-
-    val fbEffDep = fb.nextEffDepMin ?: fb.nextDepMin.toDouble()
-    val missedDep = fb.missedDepMin ?: missedLeg?.let { PlannerDomain.legEffDep(it).roundToInt() }
-    val addedWaitMin = when {
-        fb.waitAddedMin.isFinite() && fb.waitAddedMin.roundToInt() > 0 -> fb.waitAddedMin.roundToInt()
-        missedDep != null -> max(0, (fbEffDep - missedDep).roundToInt())
-        else -> 0
-    }
-    val waitText = when {
-        stayOnBoard -> "stay"
-        addedWaitMin > 0 -> PlannerDomain.formatFallbackWaitDelta(addedWaitMin)
-        else -> ""
-    }
-
-    val fbLegItems = remember(fb, fbTrainCat, fbTrainCats, stayOnBoard, incLeg.trainCat) {
-        val fallbackFirstCat = fbTrainCat.orEmpty().ifEmpty { if (stayOnBoard) incLeg.trainCat else "" }
-        if (fb.fallbackLegs.isNotEmpty()) {
-            val paired = fb.fallbackLegs.mapIndexedNotNull { idx, fl ->
-                val cat = fbTrainCats.getOrNull(idx).orEmpty()
-                    .ifEmpty { if (idx == 0) fallbackFirstCat else "" }
-                val lbl = TransitProductHelper.formatTrainLabel(fl.routeShort, cat)
-                if (lbl.isEmpty()) null else lbl to cat
-            }
-            if (paired.isNotEmpty()) paired else listOf("Alt" to fallbackFirstCat)
-        } else {
-            val lbl = TransitProductHelper.formatTrainLabel(fb.nextRouteShort, fallbackFirstCat)
-            listOf((lbl.ifEmpty { "Alt" }) to fallbackFirstCat)
-        }
-    }
-    val isInteractive = onToggleFb != null
 
     val legA11y = remember(itinerary.id, legs, okPctTxt) {
         val chain = legs.joinToString(", ") { lg ->
@@ -954,27 +1070,18 @@ private fun MiniCascadeTimeline(
         }
         "Plan A: $chain, $okPctTxt on plan."
     }
-    val fbA11y = remember(fb, fbJointProb, cumulProb, waitText, fbLegItems, fbSchedArr, fbExpanded, isInteractive) {
-        val waitPart = if (waitText.isNotEmpty()) "$waitText wait, " else ""
-        val chainPart = fbLegItems.joinToString(", ") { it.first }
-        val probPart = when {
-            fbJointProb != null && cumulProb != null -> ", ${PlannerDomain.pct(fbJointProb)} chance, ${PlannerDomain.pct(cumulProb)} cumulative"
-            fbJointProb != null -> ", ${PlannerDomain.pct(fbJointProb)} chance"
-            fb.triggerProb != null -> ", ${PlannerDomain.pct(fb.triggerProb)} chance if reached"
-            else -> ""
-        }
-        val actPart = when {
-            !isInteractive -> ""
-            fbExpanded -> " Tap to hide full trip details."
-            else -> " Tap for full trip details."
-        }
-        "Plan B fallback: $waitPart$chainPart$probPart, arrives ${BerlinClock.fmtTime(fbSchedArr)}.$actPart"
-    }
 
     val boxBg = if (rtrColors.isDark) cs.background else rtrColors.cardAltSurface
-    val boxBorder = if (rtrColors.isDark) rtrColors.cardHighestSurface else rtrColors.cardBorder.copy(alpha = 0.7f)
-    val elbowColor = if (isHotRisk) rtrColors.bad.copy(alpha = 0.85f) else cs.outline
-    val fbPctColor = if (isHotRisk) cs.onSurface else cs.onSurfaceVariant
+    val boxBorder = when {
+        fbExpanded -> cs.outline
+        rtrColors.isDark -> rtrColors.cardHighestSurface
+        else -> rtrColors.cardBorder.copy(alpha = 0.7f)
+    }
+    val elbowColor = when {
+        model.isHotRisk -> rtrColors.bad.copy(alpha = 0.85f)
+        fbExpanded -> cs.primary
+        else -> cs.outline
+    }
 
     val connectorColors = remember(itinerary, tns, rtrColors, cs) {
         tns.mapIndexed { i, tn ->
@@ -1001,13 +1108,14 @@ private fun MiniCascadeTimeline(
     val hasAnyOverrun = legOverruns.any { it >= 4 }
 
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize(animationSpec = rtrTween(180)),
         shape = RoundedCornerShape(RtrTokens.StripRadius),
         color = boxBg,
         border = BorderStroke(1.dp, boxBorder),
     ) {
-        // Store computed coordinates between measure/layout and drawBehind.
-        val geom = remember(legs.size, splitIdx) {
+        val geom = remember(legs.size, trunkSplitIdx, displayBranches.size, fbExpanded) {
             object {
                 var legXs = IntArray(legs.size)
                 var legWs = IntArray(legs.size)
@@ -1015,10 +1123,11 @@ private fun MiniCascadeTimeline(
                 var row1Bottom = 0
                 var splitLegBottom = 0f
                 var row1MidY = 0f
-                var row2MidY = 0f
+                var branchMidYs = FloatArray(displayBranches.size)
+                var branchIsTrunk = BooleanArray(displayBranches.size)
+                var branchLeftXs = FloatArray(displayBranches.size)
                 var splitAnchorX = 0f
                 var elbowX = 0f
-                var fbContentLeft = 0f
                 var ready = false
             }
         }
@@ -1027,12 +1136,13 @@ private fun MiniCascadeTimeline(
         val pctGapPx = with(density) { 8.dp.roundToPx() }
         val elbowWPx = with(density) { 14.dp.roundToPx() }
         val elbowGapPx = with(density) { 5.dp.roundToPx() }
-        val rowGapPx = with(density) { (if (hasAnyOverrun) 10.dp else 7.dp).roundToPx() }
+        val rowGapPx = with(density) { (if (hasAnyOverrun) 10.dp else 6.dp).roundToPx() }
+        val branchGapPx = with(density) { 2.dp.roundToPx() }
         val padTopPx = with(density) { 7.dp.roundToPx() }
-        val padBottomPx = with(density) { 5.dp.roundToPx() }
+        val padBottomPx = with(density) { (if (fbExpanded) 2.dp else 5.dp).roundToPx() }
         val sidePadPx = with(density) { 8.dp.roundToPx() }
-        val fbTouchMinHPx = with(density) { 32.dp.roundToPx() }
-        val chevronReservePx = with(density) { (if (isInteractive) 15.dp else 0.dp).roundToPx() }
+        val fbTouchMinHPx = with(density) { (if (fbExpanded) 36.dp else 32.dp).roundToPx() }
+        val collapseMinHPx = with(density) { 32.dp.roundToPx() }
         val textMeasurer = rememberTextMeasurer()
         val fontScale = density.fontScale
 
@@ -1040,21 +1150,43 @@ private fun MiniCascadeTimeline(
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
         )
+        val margStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+        )
         val waitStyle = MaterialTheme.typography.labelSmall.tnum().copy(
             fontSize = 10.5.sp,
             fontWeight = FontWeight.Medium,
+        )
+        val arrStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
         )
         val badgeStyle = MaterialTheme.typography.labelSmall.tnum().copy(
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
         )
+        val plusBadgeStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        val subLineStyle = MaterialTheme.typography.labelSmall.tnum().copy(
+            fontSize = 10.sp,
+            lineHeight = 13.sp,
+            fontWeight = FontWeight.Normal,
+        )
         val waitGapPx = with(density) { 4.dp.roundToPx() }
         val fbDashPx = with(density) { 8.dp.roundToPx() }
         val badgeGapPx = with(density) { 4.dp.roundToPx() }
+        val arrGapPx = with(density) { 5.dp.roundToPx() }
         val badgePadHPx = with(density) { 4.dp.roundToPx() }
         val minElbowOffsetPx = with(density) { 2.dp.roundToPx() }
-        val chevronGapPx = if (isInteractive) with(density) { 2.dp.roundToPx() } else 0
-        val chevronPx = if (isInteractive) with(density) { 13.dp.roundToPx() } else 0
+        val chevronGapPx = with(density) { 3.dp.roundToPx() }
+        val chevronPx = with(density) { 13.dp.roundToPx() }
+        val plusGapPx = with(density) { 4.dp.roundToPx() }
+        val plusPadHPx = with(density) { 5.dp.roundToPx() }
+
+        val whitespaceRe = remember { Regex("""\s+""") }
 
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val useCompactLabels = legs.size >= 4 || (legs.size >= 3 && (maxWidth < 310.dp || fontScale >= 1.25f))
@@ -1066,51 +1198,227 @@ private fun MiniCascadeTimeline(
             )
             val fbPillPadHPx = with(density) { (if (compactFbPills) 4.dp else 6.dp).roundToPx() }
             val innerW = (constraints.maxWidth - sidePadPx * 2).coerceAtLeast(1)
+
+            data class BranchRenderSpec(
+                val branch: MiniCascadeBranch,
+                val pctTxt: String,
+                val margTxt: String,
+                val pctColor: Color,
+                val showChevron: Boolean,
+                val canTap: Boolean,
+                val isBest: Boolean,
+                val arrTxt: String,
+                val subTxt: String,
+                val leadingTag: String,
+                val sharedPrefixItems: List<Pair<String, String>>,
+                val visibleItems: List<Pair<String, String>>,
+                val hiddenCount: Int,
+                val showMarg: Boolean,
+                val isDiffFirst: Boolean,
+                val showAltSep: Boolean,
+                val a11y: String,
+            )
+
+            val showPlusBadge = !fbExpanded && extraBranchCount > 0
+            val plusBadgeTxt = "+$extraBranchCount"
+            val plusBadgeW = if (showPlusBadge) {
+                textMeasurer.measure(plusBadgeTxt, style = plusBadgeStyle, maxLines = 1, softWrap = false).size.width + plusPadHPx * 2 + plusGapPx
+            } else 0
+
+            val chevronSlotW = if (isInteractive || (fbExpanded && displayBranches.any { it.openDepId != null && onOpenBranch != null })) {
+                chevronGapPx + chevronPx
+            } else 0
             val okPctW = textMeasurer.measure(okPctTxt, style = pctStyle, maxLines = 1, softWrap = false).size.width
-            val fbPctW = textMeasurer.measure(fbPctTxt, style = pctStyle, maxLines = 1, softWrap = false).size.width
-            val rightColW = max(okPctW + chevronReservePx, fbPctW + chevronGapPx + chevronPx)
-            val chainW = (innerW - rightColW - pctGapPx).coerceAtLeast(1)
-            val maxFbLeftW = (sidePadPx + chainW - (sidePadPx + minElbowOffsetPx) - elbowWPx - elbowGapPx).coerceAtLeast(1)
-            val waitTotalPx = if (waitText.isNotEmpty()) {
-                textMeasurer.measure(waitText, style = waitStyle, maxLines = 1, softWrap = false).size.width + waitGapPx
-            } else {
-                0
-            }
-            val whitespaceRe = remember { Regex("""\s+""") }
-            fun measureChainLabels(labels: List<String>): Pair<Int, Boolean> {
-                val widths = labels.map { lbl ->
-                    textMeasurer.measure(lbl, style = fbPillStyle, maxLines = 1, softWrap = false).size.width + fbPillPadHPx * 2
+
+            data class RawBranchSpec(
+                val branch: MiniCascadeBranch,
+                val pctTxt: String,
+                val margTxt: String,
+                val arrTxt: String,
+                val subTxt: String,
+                val pctColor: Color,
+                val canTap: Boolean,
+                val showChevron: Boolean,
+                val isBest: Boolean,
+            )
+
+            val rawSpecs = displayBranches.map { b ->
+                val pctTxt = when {
+                    b.isCanceled -> "Canc"
+                    b.cumProb != null -> PlannerDomain.pct(b.cumProb)
+                    b.isDirect -> "Direct"
+                    b.ownOkProb != null -> PlannerDomain.pct(b.ownOkProb)
+                    b.ownTransfers != null -> "${b.ownTransfers} chg"
+                    else -> "—"
                 }
-                val m = labels.size
-                for (cand in m downTo 1) {
-                    var needed = waitTotalPx
-                    for (i in 0 until cand) needed += widths[i]
-                    needed += max(0, cand - 1) * fbDashPx
-                    if (cand < m) {
-                        val badgeW = textMeasurer.measure("+${m - cand}", style = badgeStyle, maxLines = 1, softWrap = false).size.width + badgePadHPx * 2
-                        needed += badgeGapPx + badgeW
-                    }
-                    if (needed <= maxFbLeftW) {
-                        return cand to (cand == m)
-                    }
+                val jp = b.jointProb
+                val margTxt = if (fbExpanded && b.cumProb != null && jp != null && jp > 0.0) {
+                    "+${PlannerDomain.fmtScenarioProb(jp)}"
+                } else ""
+                val pctColor = when {
+                    b.isCanceled -> rtrColors.bad
+                    isPast -> cs.onSurfaceVariant
+                    b.cumProb != null && model.isHotRisk -> cs.onSurface
+                    fbExpanded -> cs.onSurface
+                    b.isDirect -> rtrColors.good
+                    else -> cs.onSurfaceVariant
                 }
-                return 1 to (m == 1)
+                val canTap = fbExpanded && b.openDepId != null && onOpenBranch != null && !loading
+                val showChevron = fbExpanded && b.openDepId != null && onOpenBranch != null
+                val isBest = b.openDepId != null && !isPast && (b.openDepId == bestTradeoffId || b.openDepId == bestInWinId)
+                val arrTxt = if (fbExpanded) BerlinClock.fmtTime(b.arrMin) else ""
+                val subTxt = if (fbExpanded && b.openDepId == null) buildStaticFallbackSubline(itinerary, b) else ""
+                RawBranchSpec(
+                    branch = b,
+                    pctTxt = pctTxt,
+                    margTxt = margTxt,
+                    arrTxt = arrTxt,
+                    subTxt = subTxt,
+                    pctColor = pctColor,
+                    canTap = canTap,
+                    showChevron = showChevron,
+                    isBest = isBest,
+                )
             }
-            val baseLabels = fbLegItems.map { (raw, _) ->
-                if (useCompactLabels) raw.replace(whitespaceRe, "") else raw
-            }
-            val compactLabels = fbLegItems.map { (raw, _) -> raw.replace(whitespaceRe, "") }
-            val (baseVis, baseAllFit) = measureChainLabels(baseLabels)
-            val (chosenLabels, visibleFbCount) = if (!useCompactLabels && !baseAllFit) {
-                val (compactVis, compactAllFit) = measureChainLabels(compactLabels)
-                if (compactAllFit || compactVis > baseVis) compactLabels to compactVis else baseLabels to baseVis
+
+            // Decide whether marginal "+X%" fits comfortably alongside pills + arrTime on narrow screens / large font scales.
+            val hideMargGlobal = fbExpanded && (innerW < with(density) { 265.dp.roundToPx() } || fontScale >= 1.45f)
+            val margGapPx = with(density) { 4.dp.roundToPx() }
+            val rightColEst = max(
+                okPctW + chevronSlotW,
+                rawSpecs.maxOfOrNull { spec ->
+                    val pW = textMeasurer.measure(spec.pctTxt, style = pctStyle, maxLines = 1, softWrap = false).size.width
+                    val mW = if (!hideMargGlobal && spec.margTxt.isNotEmpty()) {
+                        textMeasurer.measure(spec.margTxt, style = margStyle, maxLines = 1, softWrap = false).size.width + margGapPx
+                    } else 0
+                    val plusPart = if (!fbExpanded && showPlusBadge) plusBadgeW else 0
+                    mW + pW + plusPart + chevronSlotW
+                } ?: 0,
+            )
+            val chainEstW = (innerW - rightColEst - pctGapPx).coerceAtLeast(1)
+            val maxFbLeftEstW = if (hasAnyTrunkBranch) {
+                (sidePadPx + chainEstW - (sidePadPx + minElbowOffsetPx) - elbowWPx - elbowGapPx).coerceAtLeast(1)
             } else {
-                baseLabels to baseVis
+                chainEstW
             }
-            val visibleFbItems = fbLegItems.take(visibleFbCount).mapIndexed { i, (_, cat) ->
-                chosenLabels[i] to cat
+
+            val branchSpecs = rawSpecs.mapIndexed { rIdx, spec ->
+                val b = spec.branch
+                val isDiffFirst = b.isDifferentFirstTrain || b.splitIdx < 0
+                val prevDiff = rIdx > 0 && (rawSpecs[rIdx - 1].branch.isDifferentFirstTrain || rawSpecs[rIdx - 1].branch.splitIdx < 0)
+                val showAltSep = fbExpanded && isDiffFirst && !prevDiff && rIdx > 0
+                val leadingTag = if (isDiffFirst) "Alt" else ""
+                val pctTxt = spec.pctTxt
+                val margTxt = if (!hideMargGlobal) spec.margTxt else ""
+                val arrTxt = spec.arrTxt
+                val subTxt = spec.subTxt
+                val pctColor = spec.pctColor
+                val canTap = spec.canTap
+                val showChevron = spec.showChevron
+                val isBest = spec.isBest
+
+                val tagTotalPx = if (leadingTag.isNotEmpty()) {
+                    textMeasurer.measure(leadingTag, style = badgeStyle.copy(fontWeight = FontWeight.Bold), maxLines = 1, softWrap = false).size.width + with(density) { 4.dp.roundToPx() }
+                } else 0
+                val sharedPrefixItems = b.sharedPrefixLegs.map { item ->
+                    (if (useCompactLabels) item.label.replace(whitespaceRe, "") else item.label) to item.trainCat
+                }
+                val prefixTotalPx = if (sharedPrefixItems.isNotEmpty()) {
+                    val pWs = sharedPrefixItems.sumOf { (lbl, _) ->
+                        textMeasurer.measure(lbl, style = fbPillStyle, maxLines = 1, softWrap = false).size.width + fbPillPadHPx * 2
+                    }
+                    pWs + max(0, sharedPrefixItems.size - 1) * fbDashPx + (if (b.waitText.isNotEmpty()) waitGapPx else fbDashPx)
+                } else 0
+                val waitTotalPx = if (b.waitText.isNotEmpty()) {
+                    textMeasurer.measure(b.waitText, style = waitStyle, maxLines = 1, softWrap = false).size.width + waitGapPx
+                } else 0
+                val arrTotalPx = if (arrTxt.isNotEmpty()) {
+                    textMeasurer.measure(arrTxt, style = arrStyle, maxLines = 1, softWrap = false).size.width + arrGapPx
+                } else 0
+
+                fun measureChainLabels(labels: List<String>): Pair<Int, Boolean> {
+                    val widths = labels.map { lbl ->
+                        textMeasurer.measure(lbl, style = fbPillStyle, maxLines = 1, softWrap = false).size.width + fbPillPadHPx * 2
+                    }
+                    val m = labels.size
+                    val rowBudget = if (isDiffFirst) chainEstW else maxFbLeftEstW
+                    for (cand in m downTo 1) {
+                        var needed = tagTotalPx + prefixTotalPx + waitTotalPx + arrTotalPx
+                        for (i in 0 until cand) needed += widths[i]
+                        needed += max(0, cand - 1) * fbDashPx
+                        if (cand < m) {
+                            val badgeW = textMeasurer.measure("+${m - cand}", style = badgeStyle, maxLines = 1, softWrap = false).size.width + badgePadHPx * 2
+                            needed += badgeGapPx + badgeW
+                        }
+                        if (needed <= rowBudget) {
+                            return cand to (cand == m)
+                        }
+                    }
+                    return 1 to (m == 1)
+                }
+
+                val baseLabels = b.legItems.map { item ->
+                    if (useCompactLabels) item.label.replace(whitespaceRe, "") else item.label
+                }
+                val compactLabels = b.legItems.map { item -> item.label.replace(whitespaceRe, "") }
+                val (baseVis, baseAllFit) = measureChainLabels(baseLabels)
+                val (chosenLabels, visibleCount) = if (!useCompactLabels && !baseAllFit) {
+                    val (compactVis, compactAllFit) = measureChainLabels(compactLabels)
+                    if (compactAllFit || compactVis > baseVis) compactLabels to compactVis else baseLabels to baseVis
+                } else {
+                    baseLabels to baseVis
+                }
+                val visibleItems = b.legItems.take(visibleCount).mapIndexed { i, item ->
+                    chosenLabels[i] to item.trainCat
+                }
+                val hiddenCount = b.legItems.size - visibleCount
+
+                val viaPart = if (b.sharedPrefixLegs.isNotEmpty()) {
+                    "via ${b.sharedPrefixLegs.joinToString(", ") { it.label }}, "
+                } else ""
+                val waitPart = if (b.waitText.isNotEmpty()) "${b.waitText} wait, " else ""
+                val chainPart = b.legItems.joinToString(", ") { it.label }
+                val probPart = when {
+                    b.isCanceled -> ", canceled"
+                    b.cumProb != null && b.jointProb != null ->
+                        ", ${PlannerDomain.fmtScenarioProb(b.jointProb)} chance, ${PlannerDomain.pct(b.cumProb)} cumulative"
+                    b.triggerProb != null && b.openDepId == null ->
+                        ", ${PlannerDomain.pct(b.triggerProb)} chance if reached"
+                    b.isDirect -> ", direct"
+                    b.ownOkProb != null -> ", ${PlannerDomain.pct(b.ownOkProb)} on plan"
+                    else -> ""
+                }
+                val actPart = when {
+                    !fbExpanded && isInteractive ->
+                        if (extraBranchCount > 0) " Plus $extraBranchCount more. Tap to expand branches." else " Tap to expand details."
+                    fbExpanded && canTap -> " Tap to open details."
+                    else -> ""
+                }
+                val a11y = "${if (b.isTopFallback) "Plan B fallback" else "Alternative"}: $viaPart$waitPart$chainPart$probPart, arrives ${BerlinClock.fmtTime(b.arrMin)}.$actPart"
+
+                BranchRenderSpec(
+                    branch = b,
+                    pctTxt = pctTxt,
+                    margTxt = margTxt,
+                    pctColor = pctColor,
+                    showChevron = showChevron,
+                    canTap = canTap,
+                    isBest = isBest,
+                    arrTxt = arrTxt,
+                    subTxt = subTxt,
+                    leadingTag = leadingTag,
+                    sharedPrefixItems = sharedPrefixItems,
+                    visibleItems = visibleItems,
+                    hiddenCount = hiddenCount,
+                    showMarg = margTxt.isNotEmpty(),
+                    isDiffFirst = isDiffFirst,
+                    showAltSep = showAltSep,
+                    a11y = a11y,
+                )
             }
-            val hiddenFbCount = fbLegItems.size - visibleFbCount
+
+            val rowCount = branchSpecs.size
+            val hasCollapseFooter = fbExpanded && isInteractive
 
             Layout(
                 modifier = Modifier
@@ -1137,7 +1445,7 @@ private fun MiniCascadeTimeline(
                             }
                         }
 
-                        // Delay overrun shadow bars beneath delayed legs when enabled (matching CascadeSection >= 4m threshold)
+                        // Delay overrun shadow bars beneath delayed legs when enabled
                         if (hasAnyOverrun) {
                             val barH = 2.5.dp.toPx()
                             val barY = geom.row1Bottom + 2.dp.toPx()
@@ -1157,7 +1465,6 @@ private fun MiniCascadeTimeline(
                                         cornerRadius = CornerRadius(barH / 2f, barH / 2f),
                                     )
                                 } else {
-                                    // Tight gap: tuck a crisp underline bar along the leg bottom edge.
                                     val ulW = min(geom.legWs[i].toFloat(), max(8.dp.toPx(), targetW))
                                     drawRoundRect(
                                         color = shClr.copy(alpha = if (ov >= 12) 0.92f else 0.75f),
@@ -1169,59 +1476,71 @@ private fun MiniCascadeTimeline(
                             }
                         }
 
-                        // Rounded dashed L-elbow (or dogleg if slid left) connecting Plan A split leg to Plan B row
-                        val anchorX = geom.splitAnchorX
-                        val ex = geom.elbowX
-                        val eyStart = geom.splitLegBottom
-                        val eyEnd = geom.row2MidY
-                        val targetX = geom.fbContentLeft - 3.dp.toPx()
-                        val elbowPath = Path().apply {
+                        // Dashed vertical trunk + rounded elbow stubs into each connected branch row
+                        val trunkIndices = geom.branchIsTrunk.indices.filter { geom.branchIsTrunk[it] }
+                        if (trunkIndices.isNotEmpty()) {
+                            val anchorX = geom.splitAnchorX
+                            val ex = geom.elbowX
+                            val eyStart = geom.splitLegBottom
+                            val lastEy = geom.branchMidYs[trunkIndices.last()]
+                            val firstEy = geom.branchMidYs[trunkIndices.first()]
+                            val cornerR = 5.dp.toPx()
+
+                            val trunkPath = Path()
                             if (anchorX > ex + 2.dp.toPx()) {
                                 val yMid = (geom.row1Bottom + (if (hasAnyOverrun) 6.5.dp else 3.5.dp).toPx())
-                                    .coerceAtMost(eyEnd - 4.dp.toPx())
+                                    .coerceAtMost(firstEy - 4.dp.toPx())
                                     .coerceAtLeast(eyStart + 2.dp.toPx())
                                 val r1 = min(3.dp.toPx(), min((yMid - eyStart) * 0.5f, (anchorX - ex) * 0.5f)).coerceAtLeast(1f)
-                                val r2 = min(4.dp.toPx(), min((eyEnd - yMid) * 0.5f, (anchorX - ex) * 0.5f)).coerceAtLeast(1f)
-                                moveTo(anchorX, eyStart)
-                                lineTo(anchorX, yMid - r1)
-                                quadraticTo(anchorX, yMid, anchorX - r1, yMid)
-                                lineTo(ex + r2, yMid)
-                                quadraticTo(ex, yMid, ex, yMid + r2)
-                                if (targetX > ex + 2.dp.toPx()) {
-                                    val r3 = min(5.dp.toPx(), min((eyEnd - yMid - r2) * 0.5f, (targetX - ex) * 0.5f)).coerceAtLeast(1f)
-                                    lineTo(ex, eyEnd - r3)
-                                    quadraticTo(ex, eyEnd, ex + r3, eyEnd)
-                                    lineTo(targetX, eyEnd)
-                                } else {
-                                    lineTo(ex, eyEnd)
-                                }
+                                val r2 = min(4.dp.toPx(), min((firstEy - yMid) * 0.5f, (anchorX - ex) * 0.5f)).coerceAtLeast(1f)
+                                trunkPath.moveTo(anchorX, eyStart)
+                                trunkPath.lineTo(anchorX, yMid - r1)
+                                trunkPath.quadraticTo(anchorX, yMid, anchorX - r1, yMid)
+                                trunkPath.lineTo(ex + r2, yMid)
+                                trunkPath.quadraticTo(ex, yMid, ex, yMid + r2)
+                                trunkPath.lineTo(ex, (lastEy - cornerR).coerceAtLeast(yMid + r2))
                             } else {
-                                moveTo(ex, eyStart)
+                                trunkPath.moveTo(ex, eyStart)
+                                trunkPath.lineTo(ex, (lastEy - cornerR).coerceAtLeast(eyStart))
+                            }
+                            drawPath(
+                                path = trunkPath,
+                                color = elbowColor,
+                                style = Stroke(
+                                    width = 1.5.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                    pathEffect = dashEffect,
+                                ),
+                            )
+
+                            for (bi in trunkIndices) {
+                                val ey = geom.branchMidYs[bi]
+                                val targetX = geom.branchLeftXs[bi] - 3.dp.toPx()
                                 if (targetX > ex + 2.dp.toPx()) {
-                                    val r = min(5.dp.toPx(), min((eyEnd - eyStart) * 0.5f, (targetX - ex) * 0.5f)).coerceAtLeast(1f)
-                                    lineTo(ex, eyEnd - r)
-                                    quadraticTo(ex, eyEnd, ex + r, eyEnd)
-                                    lineTo(targetX, eyEnd)
-                                } else {
-                                    lineTo(ex, eyEnd)
+                                    val r = min(cornerR, min((targetX - ex) * 0.5f, 6.dp.toPx())).coerceAtLeast(1f)
+                                    val stub = Path().apply {
+                                        moveTo(ex, ey - r)
+                                        quadraticTo(ex, ey, ex + r, ey)
+                                        lineTo(targetX, ey)
+                                    }
+                                    drawPath(
+                                        path = stub,
+                                        color = elbowColor,
+                                        style = Stroke(
+                                            width = 1.5.dp.toPx(),
+                                            cap = StrokeCap.Round,
+                                            pathEffect = dashEffect,
+                                        ),
+                                    )
                                 }
                             }
                         }
-                        drawPath(
-                            path = elbowPath,
-                            color = elbowColor,
-                            style = Stroke(
-                                width = 1.5.dp.toPx(),
-                                cap = StrokeCap.Round,
-                                pathEffect = dashEffect,
-                            ),
-                        )
                     },
                 content = {
-                    // Child legs.size: Row 1 leg pills
+                    // Children 0 until nLegs: Row 1 leg pills
                     legs.forEach { lg ->
                         val rawLabel = TransitProductHelper.formatTrainLabel(lg.routeShort, lg.trainCat)
-                        val compactLabel = rawLabel.replace(Regex("""\s+"""), "")
+                        val compactLabel = rawLabel.replace(whitespaceRe, "")
                         MiniProductPill(
                             label = if (useCompactLabels) compactLabel else rawLabel,
                             trainCat = lg.trainCat,
@@ -1234,7 +1553,7 @@ private fun MiniCascadeTimeline(
                         )
                     }
 
-                    // Child legs.size: Row 1 right-aligned probability
+                    // Child nLegs: Row 1 right-aligned probability
                     Text(
                         text = okPctTxt,
                         style = pctStyle,
@@ -1244,75 +1563,187 @@ private fun MiniCascadeTimeline(
                         modifier = Modifier.semantics { contentDescription = legA11y },
                     )
 
-                    // Child legs.size + 1: Row 2 fallback left content (+wait + pills, compacting with +N only if tight)
-                    FallbackLegsRow(
-                        waitText = waitText,
-                        visibleItems = visibleFbItems,
-                        hiddenCount = hiddenFbCount,
-                        compactPills = compactFbPills,
-                        waitStyle = waitStyle,
-                        pillStyle = fbPillStyle,
-                        badgeStyle = badgeStyle,
-                        modifier = if (isInteractive) Modifier.semantics { hideFromAccessibility() } else Modifier,
-                    )
-
-                    // Child legs.size + 2: Row 2 right-aligned probability + optional chevron affordance
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = if (isInteractive) Modifier.semantics { hideFromAccessibility() } else Modifier,
-                    ) {
-                        Text(
-                            text = fbPctTxt,
-                            style = pctStyle,
-                            color = fbPctColor,
-                            maxLines = 1,
-                            softWrap = false,
+                    // Children per branch row (4 children per row): left pills, right pct, optional full-width subline, clickable overlay
+                    branchSpecs.forEach { spec ->
+                        FallbackLegsRow(
+                            waitText = spec.branch.waitText,
+                            visibleItems = spec.visibleItems,
+                            hiddenCount = spec.hiddenCount,
+                            compactPills = compactFbPills,
+                            waitStyle = waitStyle,
+                            pillStyle = fbPillStyle,
+                            badgeStyle = badgeStyle,
+                            leadingTag = spec.leadingTag,
+                            sharedPrefixItems = spec.sharedPrefixItems,
+                            trailingText = spec.arrTxt,
+                            trailingStyle = arrStyle,
+                            trailingColor = if (spec.branch.isCanceled) rtrColors.bad else cs.onSurface,
+                            modifier = Modifier.semantics { hideFromAccessibility() },
                         )
-                        if (isInteractive) {
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.semantics { hideFromAccessibility() },
+                        ) {
+                            if (spec.showMarg) {
+                                Text(
+                                    text = spec.margTxt,
+                                    style = margStyle,
+                                    color = cs.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                            Text(
+                                text = spec.pctTxt,
+                                style = pctStyle,
+                                color = spec.pctColor,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            if (!fbExpanded && showPlusBadge) {
+                                Box(
+                                    modifier = Modifier.background(
+                                        color = cs.primaryContainer,
+                                        shape = RoundedCornerShape(999.dp),
+                                    ),
+                                ) {
+                                    Text(
+                                        text = plusBadgeTxt,
+                                        style = plusBadgeStyle,
+                                        color = cs.onPrimaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                            if (!fbExpanded && isInteractive) {
+                                Icon(
+                                    imageVector = RtrIcons.ExpandMore,
+                                    contentDescription = null,
+                                    tint = cs.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            } else if (fbExpanded && spec.showChevron) {
+                                Icon(
+                                    imageVector = RtrIcons.ChevronRight,
+                                    contentDescription = null,
+                                    tint = cs.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            } else if (chevronSlotW > 0) {
+                                Box(modifier = Modifier.size(13.dp))
+                            }
+                        }
+
+                        if (spec.subTxt.isNotEmpty()) {
+                            Text(
+                                text = spec.subTxt,
+                                style = subLineStyle,
+                                color = cs.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { hideFromAccessibility() },
+                            )
+                        } else {
+                            Box(modifier = Modifier.size(0.dp))
+                        }
+
+                        val openId = spec.branch.openDepId
+                        val rowClickModifier = when {
+                            !fbExpanded && onToggleFb != null -> Modifier.clickable(role = Role.Button, onClick = onToggleFb)
+                            fbExpanded && spec.canTap && openId != null -> Modifier.clickable(role = Role.Button) {
+                                onOpenBranch?.invoke(openId)
+                            }
+                            else -> Modifier
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(rowClickModifier)
+                                .then(
+                                    if (spec.showAltSep) {
+                                        Modifier.drawBehind {
+                                            drawLine(
+                                                color = cs.outlineVariant.copy(alpha = 0.45f),
+                                                start = Offset(sidePadPx.toFloat(), 0f),
+                                                end = Offset(size.width - sidePadPx.toFloat(), 0f),
+                                                strokeWidth = 1.dp.toPx(),
+                                            )
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .semantics {
+                                    contentDescription = spec.a11y
+                                    if (!fbExpanded && onToggleFb != null) {
+                                        stateDescription = "Collapsed"
+                                    }
+                                },
+                        )
+                    }
+
+                    // Optional final child: "Hide branches" footer button when expanded
+                    if (hasCollapseFooter) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .drawBehind {
+                                    drawLine(
+                                        color = cs.outlineVariant.copy(alpha = 0.55f),
+                                        start = Offset(0f, 0f),
+                                        end = Offset(size.width, 0f),
+                                        strokeWidth = 1.dp.toPx(),
+                                    )
+                                }
+                                .clickable(role = Role.Button, onClick = onToggleFb)
+                                .semantics {
+                                    contentDescription = "Hide fallback and alternative branches"
+                                    stateDescription = "Expanded"
+                                }
+                                .padding(vertical = 5.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Icon(
-                                imageVector = if (fbExpanded) RtrIcons.ExpandLess else RtrIcons.ExpandMore,
+                                imageVector = RtrIcons.ExpandLess,
                                 contentDescription = null,
-                                tint = if (fbExpanded) cs.primary else cs.onSurfaceVariant,
-                                modifier = Modifier.size(13.dp),
+                                tint = cs.primary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "Hide branches",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = cs.primary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(start = 3.dp),
                             )
                         }
                     }
-
-                    // Child legs.size + 3: Row 2 full-width clickable overlay ON TOP of Row 2 visuals
-                    // so tapping pills/wait/pct/whitespace always toggles Plan B (never bubbles to Plan A).
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .then(
-                                if (onToggleFb != null) {
-                                    Modifier.clickable(
-                                        role = Role.Button,
-                                        onClick = onToggleFb,
-                                    )
-                                } else {
-                                    Modifier
-                                }
-                            )
-                            .semantics {
-                                contentDescription = fbA11y
-                                if (onToggleFb != null) {
-                                    stateDescription = if (fbExpanded) "Expanded" else "Collapsed"
-                                }
-                            },
-                    )
                 },
             ) { measurables, constraints ->
                 val nLegs = legs.size
-                val innerW = (constraints.maxWidth - sidePadPx * 2).coerceAtLeast(1)
-                val loose = Constraints(minWidth = 0, maxWidth = innerW)
+                val maxW = (constraints.maxWidth - sidePadPx * 2).coerceAtLeast(1)
+                val loose = Constraints(minWidth = 0, maxWidth = maxW)
 
                 val okPctP = measurables[nLegs].measure(loose)
-                val fbRightP = measurables[nLegs + 2].measure(loose)
-                val rightColW = max(okPctP.width + chevronReservePx, fbRightP.width)
-                val chainW = (innerW - rightColW - pctGapPx).coerceAtLeast(1)
+                val rightPs = (0 until rowCount).map { rIdx ->
+                    measurables[nLegs + 1 + rIdx * 4 + 1].measure(loose)
+                }
+                val rightColW = max(
+                    okPctP.width + chevronSlotW,
+                    rightPs.maxOfOrNull { it.width } ?: 0,
+                )
+                val chainW = (maxW - rightColW - pctGapPx).coerceAtLeast(1)
 
-                // Measure each leg pill exactly once using intrinsic widths to cap proportionally if tight.
+                // Measure Plan A leg pills with water-fill allocation so short pills keep natural width.
                 val natLegWs = (0 until nLegs).map { i ->
                     measurables[i].maxIntrinsicWidth(Constraints.Infinity).coerceIn(1, chainW)
                 }
@@ -1323,7 +1754,6 @@ private fun MiniCascadeTimeline(
                 } else {
                     val tightDash = min(minDashPx, max(4, (chainW / max(1, nLegs * 6))))
                     val availForPills = (chainW - max(0, nLegs - 1) * tightDash).coerceAtLeast(nLegs)
-                    // Water-fill allocate so short pills (e.g. "S3") keep their natural width instead of collapsing to "...".
                     val caps = IntArray(nLegs) { natLegWs[it] }
                     var remaining = availForPills
                     val active = BooleanArray(nLegs) { true }
@@ -1386,31 +1816,94 @@ private fun MiniCascadeTimeline(
                     }
                 }
 
-                // Measure Row 2 fallback left content, capped so it fits inside chainW after elbow.
+                // Measure all branch left contents capped to fit after elbow (for trunked rows) & right column.
                 val minElbowX = sidePadPx + 2.dp.roundToPx()
-                val maxFbLeftW = (sidePadPx + chainW - minElbowX - elbowWPx - elbowGapPx).coerceAtLeast(1)
-                val fbLeftP = measurables[nLegs + 1].measure(Constraints(0, maxFbLeftW))
-                val row2ContentH = max(fbLeftP.height, fbRightP.height)
-                val row2BoxH = max(fbTouchMinHPx, row2ContentH + padBottomPx)
-                val hitP = measurables[nLegs + 3].measure(
-                    Constraints.fixed(constraints.maxWidth, row2BoxH),
-                )
+                val maxFbLeftW = if (hasAnyTrunkBranch) {
+                    (sidePadPx + chainW - minElbowX - elbowWPx - elbowGapPx).coerceAtLeast(1)
+                } else {
+                    chainW
+                }
+                val leftPs = (0 until rowCount).map { rIdx ->
+                    val cap = if (branchSpecs[rIdx].isDiffFirst) chainW else maxFbLeftW
+                    measurables[nLegs + 1 + rIdx * 4 + 0].measure(Constraints(0, cap))
+                }
+                val maxTrunkLeftW = leftPs.indices
+                    .filter { !branchSpecs[it].isDiffFirst }
+                    .maxOfOrNull { leftPs[it].width } ?: 0
 
-                // Dynamically anchor elbow under split leg, sliding left if needed so Row 2 never clips.
-                val safeSplit = splitIdx.coerceIn(0, nLegs - 1)
-                val splitLeft = xs[safeSplit]
-                val splitRight = xs[safeSplit] + ws[safeSplit]
-                val idealElbowX = (splitRight - 3.dp.roundToPx()).coerceAtLeast(splitLeft + 4.dp.roundToPx())
-                val maxElbowX = (sidePadPx + chainW - elbowWPx - elbowGapPx - fbLeftP.width).coerceAtLeast(minElbowX)
+                // Anchor elbow under trunkSplitIdx (or left edge of leg 0 if no trunked branch).
+                val idealElbowX = if (trunkSplitIdx >= 0) {
+                    val safeSplit = trunkSplitIdx.coerceIn(0, nLegs - 1)
+                    val splitLeft = xs[safeSplit]
+                    val splitRight = xs[safeSplit] + ws[safeSplit]
+                    (splitRight - 3.dp.roundToPx()).coerceAtLeast(splitLeft + 4.dp.roundToPx())
+                } else {
+                    xs[0] + 6.dp.roundToPx()
+                }
+                val maxElbowX = (sidePadPx + chainW - elbowWPx - elbowGapPx - maxTrunkLeftW).coerceAtLeast(minElbowX)
                 val elbowX = min(idealElbowX, maxElbowX)
-                val fbLeftX = (elbowX + elbowWPx + elbowGapPx).coerceAtMost(sidePadPx + chainW - fbLeftP.width)
+                val fbLeftX = if (hasAnyTrunkBranch) {
+                    (elbowX + elbowWPx + elbowGapPx).coerceAtMost(sidePadPx + chainW - maxTrunkLeftW).coerceAtLeast(minElbowX + elbowWPx + 2)
+                } else {
+                    sidePadPx
+                }
 
                 val row1Top = padTopPx
                 val row1Bottom = row1Top + row1H
-                val splitLegH = legPs[safeSplit].height
+                val splitLegH = if (trunkSplitIdx >= 0) legPs[trunkSplitIdx.coerceIn(0, nLegs - 1)].height else legPs[0].height
                 val splitLegBottom = row1Top + (row1H + splitLegH) / 2f
-                val row2Top = row1Bottom + rowGapPx
-                val totalH = row2Top + row2BoxH
+
+                val branchTops = IntArray(rowCount)
+                val branchMainHs = IntArray(rowCount)
+                val branchHeights = IntArray(rowCount)
+                val branchLeftXs = FloatArray(rowCount)
+                val branchMidYs = FloatArray(rowCount)
+                val branchIsTrunk = BooleanArray(rowCount)
+                val subPs = ArrayList<Placeable?>(rowCount)
+                val subGapPx = with(density) { 2.dp.roundToPx() }
+                val altSepPadPx = with(density) { 4.dp.roundToPx() }
+                val hitPs = ArrayList<Placeable>(rowCount)
+
+                var yCursor = row1Bottom + rowGapPx
+                for (rIdx in 0 until rowCount) {
+                    val spec = branchSpecs[rIdx]
+                    val lp = leftPs[rIdx]
+                    val rp = rightPs[rIdx]
+                    val rowStartX = if (spec.isDiffFirst) sidePadPx else fbLeftX
+                    val subMaxW = (constraints.maxWidth - sidePadPx - rowStartX).coerceAtLeast(1)
+                    val subP = if (spec.subTxt.isNotEmpty()) {
+                        measurables[nLegs + 1 + rIdx * 4 + 2].measure(Constraints(0, subMaxW))
+                    } else null
+                    subPs.add(subP)
+                    val mainContentH = max(lp.height, rp.height)
+                    val subPart = if (subP != null) subGapPx + subP.height else 0
+                    val sepExtra = if (spec.showAltSep) altSepPadPx else 0
+                    val rowContentH = mainContentH + subPart
+                    val rowBoxH = max(fbTouchMinHPx, rowContentH + if (fbExpanded) with(density) { 4.dp.roundToPx() } else padBottomPx) + sepExtra
+                    branchTops[rIdx] = yCursor
+                    branchMainHs[rIdx] = mainContentH
+                    branchHeights[rIdx] = rowBoxH
+                    val contentTop = yCursor + sepExtra + (rowBoxH - sepExtra - rowContentH) / 2
+                    val lpTop = contentTop + (mainContentH - lp.height) / 2
+                    branchMidYs[rIdx] = lpTop + lp.height / 2f
+                    branchLeftXs[rIdx] = rowStartX.toFloat()
+                    branchIsTrunk[rIdx] = !spec.isDiffFirst
+                    hitPs.add(
+                        measurables[nLegs + 1 + rIdx * 4 + 3].measure(
+                            Constraints.fixed(constraints.maxWidth, rowBoxH),
+                        ),
+                    )
+                    yCursor += rowBoxH + if (rIdx < rowCount - 1) branchGapPx else 0
+                }
+
+                val collapseP = if (hasCollapseFooter) {
+                    yCursor += with(density) { 2.dp.roundToPx() }
+                    measurables[nLegs + 1 + rowCount * 4].measure(
+                        Constraints(minWidth = constraints.maxWidth, maxWidth = constraints.maxWidth, minHeight = collapseMinHPx),
+                    )
+                } else null
+                val collapseTop = yCursor
+                val totalH = if (collapseP != null) collapseTop + collapseP.height else yCursor + if (fbExpanded) padBottomPx else 0
 
                 geom.legXs = xs
                 geom.legWs = ws
@@ -1418,10 +1911,11 @@ private fun MiniCascadeTimeline(
                 geom.row1Bottom = row1Bottom
                 geom.splitLegBottom = splitLegBottom
                 geom.row1MidY = row1Top + row1H / 2f
-                geom.row2MidY = row2Top + row2BoxH / 2f
+                geom.branchMidYs = branchMidYs
+                geom.branchIsTrunk = branchIsTrunk
+                geom.branchLeftXs = branchLeftXs
                 geom.splitAnchorX = idealElbowX.toFloat()
                 geom.elbowX = elbowX.toFloat()
-                geom.fbContentLeft = fbLeftX.toFloat()
                 geom.ready = true
 
                 layout(constraints.maxWidth, totalH) {
@@ -1429,15 +1923,30 @@ private fun MiniCascadeTimeline(
                         legPs[i].placeRelative(xs[i], row1Top + (row1H - legPs[i].height) / 2)
                     }
                     okPctP.placeRelative(
-                        x = constraints.maxWidth - sidePadPx - chevronReservePx - okPctP.width,
+                        x = constraints.maxWidth - sidePadPx - chevronSlotW - okPctP.width,
                         y = row1Top + (row1H - okPctP.height) / 2,
                     )
-                    fbLeftP.placeRelative(fbLeftX, row2Top + (row2BoxH - fbLeftP.height) / 2)
-                    fbRightP.placeRelative(
-                        x = constraints.maxWidth - sidePadPx - fbRightP.width,
-                        y = row2Top + (row2BoxH - fbRightP.height) / 2,
-                    )
-                    hitP.placeRelative(0, row2Top)
+                    for (rIdx in 0 until rowCount) {
+                        val spec = branchSpecs[rIdx]
+                        val bTop = branchTops[rIdx]
+                        val bH = branchHeights[rIdx]
+                        val mainH = branchMainHs[rIdx]
+                        val lp = leftPs[rIdx]
+                        val rp = rightPs[rIdx]
+                        val subP = subPs[rIdx]
+                        val rowStartX = if (spec.isDiffFirst) sidePadPx else fbLeftX
+                        val sepExtra = if (spec.showAltSep) altSepPadPx else 0
+                        val subPart = if (subP != null) subGapPx + subP.height else 0
+                        val contentTop = bTop + sepExtra + (bH - sepExtra - (mainH + subPart)) / 2
+                        lp.placeRelative(rowStartX, contentTop + (mainH - lp.height) / 2)
+                        rp.placeRelative(
+                            x = constraints.maxWidth - sidePadPx - rp.width,
+                            y = contentTop + (mainH - rp.height) / 2,
+                        )
+                        subP?.placeRelative(rowStartX, contentTop + mainH + subGapPx)
+                        hitPs[rIdx].placeRelative(0, bTop)
+                    }
+                    collapseP?.placeRelative(0, collapseTop)
                 }
             }
         }

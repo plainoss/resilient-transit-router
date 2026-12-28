@@ -1,15 +1,14 @@
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { IconExpandLess, IconExpandMore } from './Icons';
+import { IconChevronRight, IconExpandLess, IconExpandMore } from './Icons';
 import type { LegInfo, ResilientItinerary } from '../types';
 import {
+  buildMiniCascadeBranches,
   classifyTransitProduct,
-  cumulativeFallbackProb,
+  fmtDur,
+  fmtScenarioProb,
   fmtTime,
-  formatFallbackWaitDelta,
   formatTrainLabel,
-  hasUnabsorbedChronicTrain,
   isItineraryCanceled,
-  isStayOnBoardFallback,
   itinEffArr,
   itinEffDep,
   legDbAgrees,
@@ -19,11 +18,11 @@ import {
   legShadowOverrun,
   pct,
   productColors,
-  resolveTopFallbackIndex,
+  shortHubName,
   topFallbackOf,
   transferRiskAssessment,
 } from '../utils';
-import type { TopFallback } from '../utils';
+import type { MiniCascadeBranch, MiniCascadeModel } from '../utils';
 
 interface OverviewTimelineProps {
   it: ResilientItinerary;
@@ -35,8 +34,12 @@ interface OverviewTimelineProps {
   fbExpanded?: boolean;
   onToggleFb?: () => void;
   fbDrawerId?: string;
-  fbTrainCat?: string;
-  fbTrainCats?: readonly string[];
+  miniCascade?: MiniCascadeModel | null;
+  onOpenBranch?: (depId: string) => void;
+  bestTradeoffId?: string | null;
+  bestInWinId?: string | null;
+  isPast?: boolean;
+  loading?: boolean;
 }
 
 function estTextWidth(text: string, fontSize: number): number {
@@ -173,98 +176,87 @@ function buildCompactTimeMapper(
   return { xFn, isTailWarped };
 }
 
-interface ElbowGeom {
+interface MultiElbowGeom {
   w: number;
   h: number;
-  path: string;
+  paths: string[];
   fbBtnMarginLeft: number;
   fbContentOffset: number;
-  visibleFbCount: number;
+  visibleCounts: number[];
   useCompactLabels: boolean;
+  hideMarg: boolean;
+}
+
+function buildStaticFallbackSubline(
+  primary: ResilientItinerary,
+  branch: MiniCascadeBranch
+): string {
+  const fb = branch.fallbackOption;
+  if (!fb) return '';
+  const effDep = itinEffDep(primary);
+  const durText = fmtDur(Math.max(1, Math.round(branch.arrMin - effDep)));
+  const fbExpArr = Math.round(fb.expected_final_arr_min);
+  const showExp = Math.abs(fbExpArr - branch.arrMin) >= 2;
+  const splitTn = primary.transfer_nodes?.[branch.splitIdx];
+  let hubNote = '';
+  if (splitTn) {
+    const hub = shortHubName(splitTn.station_name);
+    if (branch.stayOnBoard) {
+      hubNote = `stay at ${hub}`;
+    } else {
+      const walk = fb.walk_min ?? splitTn.min_transfer_min;
+      hubNote = walk > 0 ? `${hub} ${walk}m walk` : hub;
+    }
+  }
+  const parts = [durText];
+  if (showExp) parts.push(`exp ~${fmtTime(fbExpArr)}`);
+  if (hubNote) parts.push(hubNote);
+  return parts.join(' · ');
 }
 
 function MiniCascadeTimeline({
   it,
-  topFallback,
-  splitIdx,
+  model,
   showDelayShadows,
   fbExpanded,
   onToggleFb,
-  fbDrawerId,
-  fbTrainCat,
-  fbTrainCats,
+  onOpenBranch,
+  isPast = false,
+  loading = false,
 }: {
   it: ResilientItinerary;
-  topFallback: TopFallback;
-  splitIdx: number;
+  model: MiniCascadeModel;
   showDelayShadows: boolean;
   fbExpanded: boolean;
   onToggleFb?: () => void;
-  fbDrawerId?: string;
-  fbTrainCat?: string;
-  fbTrainCats?: readonly string[];
+  onOpenBranch?: (depId: string) => void;
+  isPast?: boolean;
+  loading?: boolean;
 }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const splitPillRef = useRef<HTMLSpanElement>(null);
   const rowARef = useRef<HTMLDivElement>(null);
-  const fbRowRef = useRef<HTMLElement>(null);
-  const fbContentRef = useRef<HTMLSpanElement>(null);
-  const fbRightRef = useRef<HTMLSpanElement>(null);
+  const branchRowRefs = useRef<Array<HTMLElement | null>>([]);
+  const branchContentRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const branchRightRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const fbMeasureRef = useRef<HTMLDivElement>(null);
 
   const legs = it.legs || [];
   const tns = it.transfer_nodes || [];
-  const incLeg = legs[splitIdx];
-  const missedLeg = legs[splitIdx + 1];
-  const stayOnBoard = isStayOnBoardFallback(incLeg, topFallback);
-
-  const effArr = itinEffArr(it);
-  const planSchedArr = it.has_delayed_earlier_catch ? Math.round(effArr) : it.scheduled_arr_min;
-  const fbSchedArr = topFallback.scheduled_final_arr_min ?? Math.round(topFallback.expected_final_arr_min);
-  const slip = fbSchedArr - planSchedArr;
-  const fbJointProb = topFallback.joint_prob;
-  const jp = fbJointProb ?? topFallback.trigger_prob ?? 0;
-  const okProb = it.transfers === 0 ? 1.0 : it.metrics?.prob_no_missed_transfer ?? null;
-  const cumulProb = cumulativeFallbackProb(okProb, fbJointProb);
-  const fbDominates =
-    okProb != null && fbJointProb != null && Number.isFinite(fbJointProb) && fbJointProb > okProb;
-  const isHotRisk =
-    fbDominates || (jp >= 0.25 && slip >= 50) || hasUnabsorbedChronicTrain(it);
-
+  const okProb = model.okProb;
+  const trunkSplitIdx = model.trunkSplitIdx;
   const okPctTxt =
     it.transfers === 0 ? 'Direct' : okProb != null ? pct(okProb) : '—';
-  const fbPctTxt = cumulProb != null ? pct(cumulProb) : '—';
 
-  const fbEffDep = topFallback.next_eff_dep_min ?? topFallback.next_dep_min;
-  const missedDep = topFallback.missed_dep_min ?? (missedLeg ? Math.round(legEffDep(missedLeg)) : null);
-  const addedWaitMin =
-    Number.isFinite(topFallback.wait_added_min) && Math.round(topFallback.wait_added_min) > 0
-      ? Math.round(topFallback.wait_added_min)
-      : missedDep != null
-      ? Math.max(0, Math.round(fbEffDep - missedDep))
-      : 0;
-  const waitText = stayOnBoard
-    ? 'stay'
-    : addedWaitMin > 0
-    ? formatFallbackWaitDelta(addedWaitMin)
-    : '';
-
-  const fbLegItems = useMemo(() => {
-    const fallbackFirstCat = fbTrainCat || (stayOnBoard ? incLeg?.train_cat || '' : '');
-    const fLegs = topFallback.fallback_legs || [];
-    if (fLegs.length > 0) {
-      const paired = fLegs
-        .map((fl, idx) => {
-          const cat = fbTrainCats?.[idx] || (idx === 0 ? fallbackFirstCat : '');
-          const lbl = formatTrainLabel(fl.route_short, cat);
-          return lbl ? { label: lbl, trainCat: cat } : null;
-        })
-        .filter((x): x is { label: string; trainCat: string } => x != null);
-      if (paired.length > 0) return paired;
-    }
-    const lbl = formatTrainLabel(topFallback.next_route_short, fallbackFirstCat);
-    return [{ label: lbl || 'Alt', trainCat: fallbackFirstCat }];
-  }, [topFallback, fbTrainCat, fbTrainCats, stayOnBoard, incLeg?.train_cat]);
+  const displayBranches = useMemo(
+    () =>
+      fbExpanded
+        ? model.branches
+        : [model.branches[Math.min(Math.max(0, model.collapsedBranchIndex), model.branches.length - 1)]],
+    [model, fbExpanded]
+  );
+  const showPlusBadge = !fbExpanded && model.extraBranchCount > 0;
+  const isInteractive = Boolean(onToggleFb);
 
   const legOverruns = useMemo(
     () =>
@@ -275,7 +267,6 @@ function MiniCascadeTimeline({
   );
   const hasAnyOverrun = legOverruns.some((ov) => ov >= 4);
 
-  const isInteractive = Boolean(onToggleFb);
   const legA11y = useMemo(() => {
     const chain = legs
       .map((lg) => {
@@ -287,47 +278,47 @@ function MiniCascadeTimeline({
     return `Plan A: ${chain}, ${okPctTxt} on plan.`;
   }, [legs, okPctTxt]);
 
-  const fbA11y = useMemo(() => {
-    const waitPart = waitText ? `${waitText} wait, ` : '';
-    const chainPart = fbLegItems.map((x) => x.label).join(', ');
-    const probPart =
-      fbJointProb != null && cumulProb != null
-        ? `, ${pct(fbJointProb)} chance, ${pct(cumulProb)} cumulative`
-        : fbJointProb != null
-        ? `, ${pct(fbJointProb)} chance`
-        : topFallback.trigger_prob != null
-        ? `, ${pct(topFallback.trigger_prob)} chance if reached`
-        : '';
-    const actPart = !isInteractive
-      ? ''
-      : fbExpanded
-      ? ' Hide Plan B details.'
-      : ' Show Plan B details.';
-    return `Plan B fallback: ${waitPart}${chainPart}${probPart}, arrives ${fmtTime(fbSchedArr)}.${actPart}`;
-  }, [fbJointProb, cumulProb, topFallback.trigger_prob, waitText, fbLegItems, fbSchedArr, fbExpanded, isInteractive]);
-
-  const [geom, setGeom] = useState<ElbowGeom>({
+  const [geom, setGeom] = useState<MultiElbowGeom>({
     w: 0,
     h: 0,
-    path: '',
+    paths: [],
     fbBtnMarginLeft: 0,
     fbContentOffset: 0,
-    visibleFbCount: fbLegItems.length,
+    visibleCounts: displayBranches.map((b) => b.legItems.length),
     useCompactLabels: legs.length >= 4,
+    hideMarg: false,
   });
 
   const compactChain = legs.length >= 4;
   const useCompactLabels = compactChain || geom.useCompactLabels;
-  const displayFbLegItems = useMemo(
+  const displayItemsPerBranch = useMemo(
     () =>
-      useCompactLabels
-        ? fbLegItems.map((item) => ({ ...item, label: item.label.replace(/\s+/g, '') }))
-        : fbLegItems,
-    [fbLegItems, useCompactLabels]
+      displayBranches.map((b) => {
+        const prefix = useCompactLabels
+          ? b.sharedPrefixLegs.map((item) => ({ ...item, label: item.label.replace(/\s+/g, '') }))
+          : b.sharedPrefixLegs;
+        const legs = useCompactLabels
+          ? b.legItems.map((item) => ({ ...item, label: item.label.replace(/\s+/g, '') }))
+          : b.legItems;
+        return { prefix, legs };
+      }),
+    [displayBranches, useCompactLabels]
   );
 
-  const splitHasOverrun = (legOverruns[splitIdx] ?? 0) >= 4;
-  const legLabelKey = legs.map((lg) => `${lg.route_short}|${lg.train_cat || ''}|${lg.live_canceled ? 1 : 0}`).join(',');
+  const splitHasOverrun = trunkSplitIdx >= 0 && (legOverruns[trunkSplitIdx] ?? 0) >= 4;
+  const legLabelKey = legs
+    .map((lg) => `${lg.route_short}|${lg.train_cat || ''}|${lg.live_canceled ? 1 : 0}`)
+    .join(',');
+  const branchKey = displayBranches
+    .map(
+      (b) =>
+        `${b.key}:${b.arrMin}:${b.cumProb ?? ''}:${b.jointProb ?? ''}:${b.isCanceled ? 1 : 0}:${
+          b.isDifferentFirstTrain ? 1 : 0
+        }:${b.waitText}:${b.sharedPrefixLegs.map((x) => x.label).join(',')}:${b.legItems
+          .map((x) => x.label)
+          .join(',')}`
+    )
+    .join('|');
 
   useLayoutEffect(() => {
     const box = boxRef.current;
@@ -337,24 +328,27 @@ function MiniCascadeTimeline({
       const boxRect = box.getBoundingClientRect();
       const splitEl = splitPillRef.current;
       const rowAEl = rowARef.current;
-      const fbRowEl = fbRowRef.current;
-      const fbContentEl = fbContentRef.current;
-      const fbRightEl = fbRightRef.current;
       const measureEl = fbMeasureRef.current;
-      if (!splitEl || !rowAEl || !fbRowEl || box.clientWidth <= 0) return;
+      if (!splitEl || !rowAEl || box.clientWidth <= 0) return;
 
-      // Measure everything relative to .mc-box's padding box so .mc-elbow-svg (inset: 0) aligns pixel-for-pixel.
       const originLeft = boxRect.left + box.clientLeft;
       const originTop = boxRect.top + box.clientTop;
       const svgW = box.clientWidth;
       const svgH = box.clientHeight;
 
       const nextCompactLabels = legs.length >= 4 || (legs.length >= 3 && svgW < 310);
+      const nextHideMarg = fbExpanded && svgW < 280;
 
       const splitRect = splitEl.getBoundingClientRect();
       const rowARect = rowAEl.getBoundingClientRect();
-      const fbRowRect = fbRowEl.getBoundingClientRect();
-      const rightW = Math.ceil(fbRightEl ? fbRightEl.getBoundingClientRect().width : 40);
+
+      let maxRightW = 40;
+      for (let i = 0; i < displayBranches.length; i++) {
+        const rEl = branchRightRefs.current[i];
+        if (rEl) {
+          maxRightW = Math.max(maxRightW, Math.ceil(rEl.getBoundingClientRect().width));
+        }
+      }
 
       const sidePad = 8;
       const pctGap = 8;
@@ -364,112 +358,173 @@ function MiniCascadeTimeline({
       const minElbowX = sidePad + 2;
       const chainRight = Math.max(
         minElbowX + minElbowW + minElbowGap + 24,
-        svgW - sidePad - rightW - pctGap
+        svgW - sidePad - maxRightW - pctGap
       );
-      const maxFbContentW = Math.max(24, chainRight - minElbowX - minElbowW - minElbowGap);
+      const hasAnyTrunkBranch = displayBranches.some((b) => !b.isDifferentFirstTrain && b.splitIdx >= 0);
+      const maxFbContentW = hasAnyTrunkBranch
+        ? Math.max(24, chainRight - minElbowX - minElbowW - minElbowGap)
+        : Math.max(24, chainRight - sidePad);
 
-      // Measure natural widths of wait text + each fallback pill + "+N" badge to compact if tight
-      let visibleCount = displayFbLegItems.length;
-      let fbContentW = 0;
-      if (measureEl) {
-        const waitNode = measureEl.querySelector<HTMLElement>('[data-mc-m="wait"]');
-        const waitW = waitNode ? Math.ceil(waitNode.getBoundingClientRect().width) + 4 : 0;
-        const pillNodes = Array.from(measureEl.querySelectorAll<HTMLElement>('[data-mc-m="pill"]'));
-        const pillWs = pillNodes.map((n) => Math.ceil(n.getBoundingClientRect().width));
-        const dashW = 8; // Exact: .mc-fb-content has gap: 0 and .mc-fb-dash is 8px wide.
-        const badgeGap = 4;
-        const badgeEst = (hidden: number) => 16 + String(hidden).length * 6;
+      const visibleCounts: number[] = [];
+      let maxFbContentWNeeded = 0;
+      const dashW = 8;
+      const badgeGap = 4;
+      const arrGap = 5;
+      const badgeEst = (hidden: number) => 16 + String(hidden).length * 6;
 
-        visibleCount = 1;
-        fbContentW = Math.min(
-          maxFbContentW,
-          waitW +
-            (pillWs[0] ?? 24) +
-            (displayFbLegItems.length > 1 ? badgeGap + badgeEst(displayFbLegItems.length - 1) : 0) +
-            1
-        );
-        for (let cand = displayFbLegItems.length; cand >= 1; cand--) {
-          let needed = waitW;
-          for (let i = 0; i < cand; i++) needed += pillWs[i] ?? 24;
-          needed += Math.max(0, cand - 1) * dashW;
-          if (cand < displayFbLegItems.length) needed += badgeGap + badgeEst(displayFbLegItems.length - cand);
-          needed += 1; // Guard against subpixel clipping inside overflow: hidden
-          if (needed <= maxFbContentW) {
-            visibleCount = cand;
-            fbContentW = needed;
-            break;
+      for (let bi = 0; bi < displayItemsPerBranch.length; bi++) {
+        const { prefix, legs: items } = displayItemsPerBranch[bi];
+        const b = displayBranches[bi];
+        const isDiffFirst = b.isDifferentFirstTrain || b.splitIdx < 0;
+        let vis = items.length;
+        let neededW = 36;
+        if (measureEl) {
+          const bMeasure = measureEl.querySelector<HTMLElement>(`[data-mc-b="${bi}"]`);
+          if (bMeasure) {
+            const altNode = bMeasure.querySelector<HTMLElement>('[data-mc-m="alt"]');
+            const waitNode = bMeasure.querySelector<HTMLElement>('[data-mc-m="wait"]');
+            const arrNode = bMeasure.querySelector<HTMLElement>('[data-mc-m="arr"]');
+            const altW = altNode ? Math.ceil(altNode.getBoundingClientRect().width) + 4 : 0;
+            const waitW = waitNode ? Math.ceil(waitNode.getBoundingClientRect().width) + 4 : 0;
+            const arrW = arrNode ? Math.ceil(arrNode.getBoundingClientRect().width) + arrGap : 0;
+            const prefixNodes = Array.from(bMeasure.querySelectorAll<HTMLElement>('[data-mc-m="prefix-pill"]'));
+            const prefixWs = prefixNodes.map((n) => Math.ceil(n.getBoundingClientRect().width));
+            const prefixTotalW =
+              prefixWs.reduce((acc, w) => acc + w, 0) +
+              (prefixWs.length > 0 ? Math.max(0, prefixWs.length - 1) * dashW + (waitW > 0 ? 4 : dashW) : 0);
+            const pillNodes = Array.from(bMeasure.querySelectorAll<HTMLElement>('[data-mc-m="pill"]'));
+            const pillWs = pillNodes.map((n) => Math.ceil(n.getBoundingClientRect().width));
+            const fixedW = altW + prefixTotalW + waitW + arrW;
+
+            vis = 1;
+            neededW = Math.min(
+              maxFbContentW,
+              fixedW +
+                (pillWs[0] ?? 24) +
+                (items.length > 1 ? badgeGap + badgeEst(items.length - 1) : 0) +
+                1
+            );
+            for (let cand = items.length; cand >= 1; cand--) {
+              let needed = fixedW;
+              for (let j = 0; j < cand; j++) needed += pillWs[j] ?? 24;
+              needed += Math.max(0, cand - 1) * dashW;
+              if (cand < items.length) needed += badgeGap + badgeEst(items.length - cand);
+              needed += 1;
+              if (needed <= maxFbContentW) {
+                vis = cand;
+                neededW = needed;
+                break;
+              }
+            }
           }
+        }
+        visibleCounts.push(vis);
+        if (!isDiffFirst) {
+          maxFbContentWNeeded = Math.max(maxFbContentWNeeded, neededW);
         }
       }
 
       const splitLeft = splitRect.left - originLeft;
       const splitRight = splitRect.right - originLeft;
-      const idealAnchorX = Math.max(splitLeft + 6, splitRight - 6);
-      const availForElbow = chainRight - fbContentW - idealAnchorX - minElbowGap;
-      const elbowW =
-        availForElbow >= maxElbowW
-          ? maxElbowW
-          : availForElbow >= minElbowW
-          ? availForElbow
-          : minElbowW;
-      const maxElbowX = Math.max(minElbowX, chainRight - elbowW - minElbowGap - fbContentW);
-      const elbowX = Math.min(idealAnchorX, maxElbowX);
-      const fbBtnLeftInBox = Math.max(sidePad, Math.floor(elbowX - 4));
-      const fbBtnMarginLeft = Math.max(0, fbBtnLeftInBox - sidePad);
-      const fbContentAbsX = Math.ceil(elbowX + elbowW + minElbowGap);
-      const fbContentOffset = Math.max(0, fbContentAbsX - fbBtnLeftInBox);
+      const idealAnchorX =
+        trunkSplitIdx >= 0 ? Math.max(splitLeft + 6, splitRight - 6) : splitLeft + 6;
+      let fbBtnMarginLeft = 0;
+      let fbContentOffset = 0;
+      const paths: string[] = [];
 
-      const eyStart = Math.max(0, splitRect.bottom - originTop + (splitHasOverrun ? 6 : 0));
-      const row1Bottom = rowARect.bottom - originTop;
-      const eyEnd = fbContentEl
-        ? fbContentEl.getBoundingClientRect().top - originTop + fbContentEl.getBoundingClientRect().height / 2
-        : fbRowRect.top - originTop + fbRowRect.height / 2;
-      const targetX = fbContentAbsX - 4.5;
+      if (hasAnyTrunkBranch) {
+        const availForElbow = chainRight - maxFbContentWNeeded - idealAnchorX - minElbowGap;
+        const elbowW =
+          availForElbow >= maxElbowW
+            ? maxElbowW
+            : availForElbow >= minElbowW
+            ? availForElbow
+            : minElbowW;
+        const maxElbowX = Math.max(minElbowX, chainRight - elbowW - minElbowGap - maxFbContentWNeeded);
+        const elbowX = Math.min(idealAnchorX, maxElbowX);
+        const fbBtnLeftInBox = Math.max(sidePad, Math.floor(elbowX - 4));
+        fbBtnMarginLeft = Math.max(0, fbBtnLeftInBox - sidePad);
+        const fbContentAbsX = Math.ceil(elbowX + elbowW + minElbowGap);
+        fbContentOffset = Math.max(0, fbContentAbsX - fbBtnLeftInBox);
 
-      let path = '';
-      if (idealAnchorX > elbowX + 2) {
-        const yMid = Math.max(
-          eyStart + 2,
-          Math.min(eyEnd - 4, row1Bottom + (hasAnyOverrun ? 7 : 3.5))
-        );
-        const r1 = Math.max(1, Math.min(3, (yMid - eyStart) * 0.5, (idealAnchorX - elbowX) * 0.5));
-        const r2 = Math.max(1, Math.min(4, (eyEnd - yMid) * 0.5, (idealAnchorX - elbowX) * 0.5));
-        const r3 = Math.max(1, Math.min(5, (eyEnd - yMid - r2) * 0.5, (targetX - elbowX) * 0.5));
-        path =
-          `M ${idealAnchorX.toFixed(1)} ${eyStart.toFixed(1)} ` +
-          `L ${idealAnchorX.toFixed(1)} ${(yMid - r1).toFixed(1)} ` +
-          `Q ${idealAnchorX.toFixed(1)} ${yMid.toFixed(1)} ${(idealAnchorX - r1).toFixed(1)} ${yMid.toFixed(1)} ` +
-          `L ${(elbowX + r2).toFixed(1)} ${yMid.toFixed(1)} ` +
-          `Q ${elbowX.toFixed(1)} ${yMid.toFixed(1)} ${elbowX.toFixed(1)} ${(yMid + r2).toFixed(1)} ` +
-          `L ${elbowX.toFixed(1)} ${(eyEnd - r3).toFixed(1)} ` +
-          `Q ${elbowX.toFixed(1)} ${eyEnd.toFixed(1)} ${(elbowX + r3).toFixed(1)} ${eyEnd.toFixed(1)} ` +
-          `L ${targetX.toFixed(1)} ${eyEnd.toFixed(1)}`;
-      } else {
-        const r = Math.max(1, Math.min(5, (eyEnd - eyStart) * 0.5, (targetX - elbowX) * 0.5));
-        path =
-          `M ${elbowX.toFixed(1)} ${eyStart.toFixed(1)} ` +
-          `L ${elbowX.toFixed(1)} ${(eyEnd - r).toFixed(1)} ` +
-          `Q ${elbowX.toFixed(1)} ${eyEnd.toFixed(1)} ${(elbowX + r).toFixed(1)} ${eyEnd.toFixed(1)} ` +
-          `L ${targetX.toFixed(1)} ${eyEnd.toFixed(1)}`;
+        const eyStart = Math.max(0, splitRect.bottom - originTop + (splitHasOverrun ? 6 : 0));
+        const row1Bottom = rowARect.bottom - originTop;
+        const trunkBranchMids: number[] = [];
+        for (let i = 0; i < displayBranches.length; i++) {
+          const b = displayBranches[i];
+          if (b.isDifferentFirstTrain || b.splitIdx < 0) continue;
+          const cEl = branchContentRefs.current[i];
+          const rEl = branchRowRefs.current[i];
+          if (cEl) {
+            const cr = cEl.getBoundingClientRect();
+            trunkBranchMids.push(cr.top - originTop + cr.height / 2);
+          } else if (rEl) {
+            const rr = rEl.getBoundingClientRect();
+            trunkBranchMids.push(rr.top - originTop + rr.height / 2);
+          }
+        }
+
+        if (trunkBranchMids.length > 0) {
+          const firstEy = trunkBranchMids[0];
+          const lastEy = trunkBranchMids[trunkBranchMids.length - 1];
+          const targetX = fbContentAbsX - 4.5;
+          const cornerR = 5;
+
+          if (idealAnchorX > elbowX + 2) {
+            const yMid = Math.max(
+              eyStart + 2,
+              Math.min(firstEy - 4, row1Bottom + (hasAnyOverrun ? 7 : 3.5))
+            );
+            const r1 = Math.max(1, Math.min(3, (yMid - eyStart) * 0.5, (idealAnchorX - elbowX) * 0.5));
+            const r2 = Math.max(1, Math.min(4, (firstEy - yMid) * 0.5, (idealAnchorX - elbowX) * 0.5));
+            const trunkEnd = Math.max(yMid + r2, lastEy - cornerR);
+            paths.push(
+              `M ${idealAnchorX.toFixed(1)} ${eyStart.toFixed(1)} ` +
+                `L ${idealAnchorX.toFixed(1)} ${(yMid - r1).toFixed(1)} ` +
+                `Q ${idealAnchorX.toFixed(1)} ${yMid.toFixed(1)} ${(idealAnchorX - r1).toFixed(1)} ${yMid.toFixed(1)} ` +
+                `L ${(elbowX + r2).toFixed(1)} ${yMid.toFixed(1)} ` +
+                `Q ${elbowX.toFixed(1)} ${yMid.toFixed(1)} ${elbowX.toFixed(1)} ${(yMid + r2).toFixed(1)} ` +
+                `L ${elbowX.toFixed(1)} ${trunkEnd.toFixed(1)}`
+            );
+          } else {
+            const trunkEnd = Math.max(eyStart, lastEy - cornerR);
+            paths.push(
+              `M ${elbowX.toFixed(1)} ${eyStart.toFixed(1)} L ${elbowX.toFixed(1)} ${trunkEnd.toFixed(1)}`
+            );
+          }
+
+          for (const ey of trunkBranchMids) {
+            const r = Math.max(1, Math.min(cornerR, (targetX - elbowX) * 0.5));
+            paths.push(
+              `M ${elbowX.toFixed(1)} ${(ey - r).toFixed(1)} ` +
+                `Q ${elbowX.toFixed(1)} ${ey.toFixed(1)} ${(elbowX + r).toFixed(1)} ${ey.toFixed(1)} ` +
+                `L ${targetX.toFixed(1)} ${ey.toFixed(1)}`
+            );
+          }
+        }
       }
 
       setGeom((prev) =>
-        prev.path === path &&
+        prev.w === svgW &&
+        prev.h === svgH &&
         prev.fbBtnMarginLeft === fbBtnMarginLeft &&
         prev.fbContentOffset === fbContentOffset &&
-        prev.visibleFbCount === visibleCount &&
         prev.useCompactLabels === nextCompactLabels &&
-        prev.w === svgW &&
-        prev.h === svgH
+        prev.hideMarg === nextHideMarg &&
+        prev.paths.length === paths.length &&
+        prev.paths.every((p, i) => p === paths[i]) &&
+        prev.visibleCounts.length === visibleCounts.length &&
+        prev.visibleCounts.every((v, i) => v === visibleCounts[i])
           ? prev
           : {
               w: svgW,
               h: svgH,
-              path,
+              paths,
               fbBtnMarginLeft,
               fbContentOffset,
-              visibleFbCount: visibleCount,
+              visibleCounts,
               useCompactLabels: nextCompactLabels,
+              hideMarg: nextHideMarg,
             }
       );
     };
@@ -491,93 +546,98 @@ function MiniCascadeTimeline({
       cancelled = true;
       ro?.disconnect();
     };
-  }, [displayFbLegItems, hasAnyOverrun, splitHasOverrun, splitIdx, legs.length, legLabelKey, okPctTxt, fbPctTxt, waitText, isInteractive]);
+  }, [
+    displayBranches,
+    displayItemsPerBranch,
+    fbExpanded,
+    geom.hideMarg,
+    hasAnyOverrun,
+    splitHasOverrun,
+    trunkSplitIdx,
+    legs.length,
+    legLabelKey,
+    branchKey,
+    okPctTxt,
+    isInteractive,
+    showPlusBadge,
+  ]);
 
-  const visibleFbItems = displayFbLegItems.slice(0, Math.max(1, geom.visibleFbCount));
-  const hiddenFbCount = Math.max(0, displayFbLegItems.length - visibleFbItems.length);
-
-  const fbInner = (
-    <>
-      <span
-        ref={fbContentRef}
-        className="mc-fb-content"
-        style={{ marginLeft: `${geom.fbContentOffset.toFixed(1)}px` }}
-      >
-        {waitText && <span className="mc-wait">{waitText}</span>}
-        {visibleFbItems.map((item, idx) => {
-          const prod = classifyTransitProduct(item.label, item.trainCat);
-          const clr = productColors(prod);
-          return (
-            <span key={`${item.label}-${idx}`} className="mc-fb-leg-seg">
-              {idx > 0 && <span className="mc-fb-dash" aria-hidden="true" />}
-              <span
-                className={`mc-pill${compactChain ? ' is-compact' : ''}`}
-                style={{ background: clr.bg, color: clr.fg }}
-              >
-                {item.label}
-              </span>
-            </span>
-          );
-        })}
-        {hiddenFbCount > 0 && (
-          <span className="mc-more-badge">+{hiddenFbCount}</span>
-        )}
-      </span>
-      <span
-        ref={fbRightRef}
-        className={`mc-fb-right${isHotRisk ? ' is-hot' : ''}`}
-      >
-        <span className="mc-pct">{fbPctTxt}</span>
-        {isInteractive &&
-          (fbExpanded ? (
-            <IconExpandLess size={14} className="mc-chev is-open" />
-          ) : (
-            <IconExpandMore size={14} className="mc-chev" />
-          ))}
-      </span>
-    </>
-  );
+  const elbowStroke = model.isHotRisk
+    ? 'var(--bad)'
+    : fbExpanded
+    ? 'var(--md-sys-color-primary)'
+    : 'var(--md-sys-color-outline)';
 
   return (
     <div className="overview-tl-wrap">
       <div
         ref={boxRef}
-        className={`mc-box${hasAnyOverrun ? ' has-overrun' : ''}`}
+        className={`mc-box${hasAnyOverrun ? ' has-overrun' : ''}${fbExpanded ? ' is-open' : ''}`}
         data-testid="mini-cascade"
       >
         {/* Offscreen natural-width ruler for fallback pill compaction */}
         <div ref={fbMeasureRef} className="mc-measure" aria-hidden="true">
-          {waitText && (
-            <span data-mc-m="wait" className="mc-wait">
-              {waitText}
-            </span>
-          )}
-          {displayFbLegItems.map((item, idx) => (
-            <span
-              key={`m-${idx}`}
-              data-mc-m="pill"
-              className={`mc-pill${compactChain ? ' is-compact' : ''}`}
-            >
-              {item.label}
-            </span>
-          ))}
+          {displayItemsPerBranch.map(({ prefix, legs: items }, bi) => {
+            const b = displayBranches[bi];
+            const isDiffFirst = b.isDifferentFirstTrain || b.splitIdx < 0;
+            return (
+              <div key={`bm-${bi}`} data-mc-b={bi} style={{ display: 'inline-flex', alignItems: 'center' }}>
+                {isDiffFirst && (
+                  <span data-mc-m="alt" className="mc-alt-tag">
+                    Alt
+                  </span>
+                )}
+                {prefix.map((item, idx) => (
+                  <span
+                    key={`mp-${bi}-${idx}`}
+                    data-mc-m="prefix-pill"
+                    className={`mc-pill${compactChain ? ' is-compact' : ''}`}
+                  >
+                    {item.label}
+                  </span>
+                ))}
+                {b.waitText && (
+                  <span data-mc-m="wait" className="mc-wait">
+                    {b.waitText}
+                  </span>
+                )}
+                {items.map((item, idx) => (
+                  <span
+                    key={`m-${bi}-${idx}`}
+                    data-mc-m="pill"
+                    className={`mc-pill${compactChain ? ' is-compact' : ''}`}
+                  >
+                    {item.label}
+                  </span>
+                ))}
+                {fbExpanded && (
+                  <span data-mc-m="arr" className="mc-arr">
+                    {fmtTime(b.arrMin)}
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
 
-        {geom.path && geom.w > 0 && geom.h > 0 && (
+        {geom.paths.length > 0 && geom.w > 0 && geom.h > 0 && (
           <svg
             className="mc-elbow-svg"
             viewBox={`0 0 ${geom.w.toFixed(1)} ${geom.h.toFixed(1)}`}
             aria-hidden="true"
           >
-            <path
-              d={geom.path}
-              fill="none"
-              stroke={isHotRisk ? 'var(--bad)' : 'var(--md-sys-color-outline)'}
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeDasharray="3 2"
-              opacity={isHotRisk ? 0.85 : 1}
-            />
+            {geom.paths.map((d, i) => (
+              <path
+                key={i}
+                d={d}
+                fill="none"
+                stroke={elbowStroke}
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeDasharray="3 2"
+                opacity={model.isHotRisk ? 0.85 : 1}
+              />
+            ))}
           </svg>
         )}
 
@@ -592,7 +652,7 @@ function MiniCascadeTimeline({
               const risk = i < tns.length && tn ? transferRiskAssessment(it, tn, i) : null;
               const buf = tn ? tn.effective_buffer_min ?? tn.scheduled_buffer_min : 10;
               const dashWeight = Math.min(32, Math.max(6, buf));
-              const isSplit = i === splitIdx;
+              const isSplit = trunkSplitIdx >= 0 ? i === trunkSplitIdx : i === 0;
               const isDashed = Boolean(lg.live_canceled || lg.is_delayed_earlier_catch);
               const dashBorderClr = lg.live_canceled ? 'var(--bad)' : 'var(--mid)';
               const ovW = Math.min(24, Math.max(6, Math.round(ov * 0.9)));
@@ -643,33 +703,239 @@ function MiniCascadeTimeline({
           </span>
         </div>
 
-        {isInteractive ? (
+        <div className={fbExpanded ? 'mc-branches' : undefined}>
+          {displayBranches
+            .map((b, bi) => ({ b, bi }))
+            .sort((x, y) => {
+              const xDiff = x.b.isDifferentFirstTrain || x.b.splitIdx < 0 ? 1 : 0;
+              const yDiff = y.b.isDifferentFirstTrain || y.b.splitIdx < 0 ? 1 : 0;
+              return xDiff - yDiff || x.bi - y.bi;
+            })
+            .map(({ b, bi }, renderIdx, arr) => {
+              const prevDiff =
+                renderIdx > 0 &&
+                (arr[renderIdx - 1].b.isDifferentFirstTrain || arr[renderIdx - 1].b.splitIdx < 0);
+              const curDiff = b.isDifferentFirstTrain || b.splitIdx < 0;
+              const showAltSep = fbExpanded && curDiff && !prevDiff && renderIdx > 0;
+              const { prefix: prefixItems, legs: items } = displayItemsPerBranch[bi];
+              const isDiffFirst = curDiff;
+            const visCount = Math.max(1, geom.visibleCounts[bi] ?? items.length);
+            const visibleItems = items.slice(0, visCount);
+            const hiddenCount = Math.max(0, items.length - visibleItems.length);
+            const pctTxt = b.isCanceled
+              ? 'Canc'
+              : b.cumProb != null
+              ? pct(b.cumProb)
+              : b.isDirect
+              ? 'Direct'
+              : b.ownOkProb != null
+              ? pct(b.ownOkProb)
+              : b.ownTransfers != null
+              ? `${b.ownTransfers} chg`
+              : '—';
+            const margTxt =
+              fbExpanded && !geom.hideMarg && b.cumProb != null && b.jointProb != null && b.jointProb > 0
+                ? `+${fmtScenarioProb(b.jointProb)}`
+                : '';
+            const staticSub =
+              fbExpanded && b.openDepId == null ? buildStaticFallbackSubline(it, b) : '';
+            const canOpen = fbExpanded && b.openDepId != null && Boolean(onOpenBranch) && !loading;
+            const showChevron = fbExpanded && b.openDepId != null && Boolean(onOpenBranch);
+            const viaPart =
+              b.sharedPrefixLegs.length > 0
+                ? `via ${b.sharedPrefixLegs.map((x) => x.label).join(', ')}, `
+                : '';
+            const waitPart = b.waitText ? `${b.waitText} wait, ` : '';
+            const chainPart = b.legItems.map((x) => x.label).join(', ');
+            const probPart = b.isCanceled
+              ? ', canceled'
+              : b.cumProb != null && b.jointProb != null
+              ? `, ${fmtScenarioProb(b.jointProb)} chance, ${pct(b.cumProb)} cumulative`
+              : b.triggerProb != null && b.openDepId == null
+              ? `, ${pct(b.triggerProb)} chance if reached`
+              : b.isDirect
+              ? ', direct'
+              : b.ownOkProb != null
+              ? `, ${pct(b.ownOkProb)} on plan`
+              : '';
+            const actPart = !fbExpanded && isInteractive
+              ? model.extraBranchCount > 0
+                ? ` Plus ${model.extraBranchCount} more. Show branches.`
+                : ' Show details.'
+              : canOpen
+              ? ' Open details.'
+              : '';
+            const a11y = `${b.isTopFallback ? 'Plan B fallback' : 'Alternative'}: ${viaPart}${waitPart}${chainPart}${probPart}, arrives ${fmtTime(b.arrMin)}.${actPart}`;
+
+            const pctCls = `mc-pct${b.isCanceled ? ' is-bad' : !isPast && b.isDirect && !fbExpanded ? ' is-good' : ''}`;
+            const rowMarginLeft = isDiffFirst ? -4 : geom.fbBtnMarginLeft;
+            const contentOffset = isDiffFirst ? 0 : geom.fbContentOffset;
+            const inner = (
+              <>
+                <span
+                  ref={(el) => {
+                    branchContentRefs.current[bi] = el;
+                  }}
+                  className="mc-fb-content"
+                  style={{ marginLeft: `${contentOffset.toFixed(1)}px` }}
+                >
+                  {isDiffFirst && <span className="mc-alt-tag">Alt</span>}
+                  {prefixItems.map((item, idx) => {
+                    const prod = classifyTransitProduct(item.label, item.trainCat);
+                    const clr = productColors(prod);
+                    return (
+                      <span key={`p-${item.label}-${idx}`} className="mc-fb-leg-seg">
+                        {idx > 0 && <span className="mc-fb-dash" aria-hidden="true" />}
+                        <span
+                          className={`mc-pill${compactChain ? ' is-compact' : ''}`}
+                          style={{ background: clr.bg, color: clr.fg }}
+                        >
+                          {item.label}
+                        </span>
+                      </span>
+                    );
+                  })}
+                  {prefixItems.length > 0 && !b.waitText && (
+                    <span className="mc-fb-dash" aria-hidden="true" />
+                  )}
+                  {b.waitText && (
+                    <span className={`mc-wait${prefixItems.length > 0 ? ' is-after-prefix' : ''}`}>
+                      {b.waitText}
+                    </span>
+                  )}
+                  {visibleItems.map((item, idx) => {
+                    const prod = classifyTransitProduct(item.label, item.trainCat);
+                    const clr = productColors(prod);
+                    return (
+                      <span key={`${item.label}-${idx}`} className="mc-fb-leg-seg">
+                        {idx > 0 && <span className="mc-fb-dash" aria-hidden="true" />}
+                        <span
+                          className={`mc-pill${compactChain ? ' is-compact' : ''}`}
+                          style={{ background: clr.bg, color: clr.fg }}
+                        >
+                          {item.label}
+                        </span>
+                      </span>
+                    );
+                  })}
+                  {hiddenCount > 0 && <span className="mc-more-badge">+{hiddenCount}</span>}
+                  {fbExpanded && (
+                    <span className={`mc-arr${b.isCanceled ? ' is-bad' : ''}`}>
+                      {fmtTime(b.arrMin)}
+                    </span>
+                  )}
+                </span>
+                <span
+                  ref={(el) => {
+                    branchRightRefs.current[bi] = el;
+                  }}
+                  className={`mc-fb-right${fbExpanded || (b.cumProb != null && model.isHotRisk) ? ' is-hot' : ''}`}
+                  title={
+                    b.cumProb != null && b.jointProb != null
+                      ? `${pct(b.cumProb)} cumulative (+${fmtScenarioProb(b.jointProb)} this branch)`
+                      : undefined
+                  }
+                >
+                  {margTxt && <span className="mc-delta">{margTxt}</span>}
+                  <span className={pctCls}>{pctTxt}</span>
+                  {showPlusBadge && (
+                    <span className="mc-plus-badge">+{model.extraBranchCount}</span>
+                  )}
+                  {!fbExpanded && isInteractive ? (
+                    <IconExpandMore size={14} className="mc-chev" />
+                  ) : showChevron ? (
+                    <IconChevronRight size={14} className="mc-chev" />
+                  ) : (
+                    <span className="mc-chev-spacer" aria-hidden="true" />
+                  )}
+                </span>
+              </>
+            );
+
+            if (!fbExpanded && isInteractive) {
+              return (
+                <button
+                  key={b.key}
+                  ref={(el) => {
+                    branchRowRefs.current[bi] = el;
+                  }}
+                  type="button"
+                  className={`mc-fb-btn${isDiffFirst ? ' is-diff-first' : ''}`}
+                  style={{ marginLeft: `${rowMarginLeft.toFixed(1)}px` }}
+                  data-testid="itinerary-fb-toggle"
+                  aria-expanded={false}
+                  aria-label={a11y}
+                  onClick={onToggleFb}
+                >
+                  {inner}
+                </button>
+              );
+            }
+            const branchNode =
+              fbExpanded && b.openDepId != null && onOpenBranch ? (
+                <button
+                  key={b.key}
+                  ref={(el) => {
+                    branchRowRefs.current[bi] = el;
+                  }}
+                  type="button"
+                  disabled={loading}
+                  className={`mc-fb-btn is-branch${isDiffFirst ? ' is-diff-first' : ''}`}
+                  style={{ marginLeft: `${rowMarginLeft.toFixed(1)}px` }}
+                  data-testid="mini-cascade-branch"
+                  data-dep-id={b.openDepId}
+                  aria-label={a11y}
+                  onClick={() => {
+                    if (!loading && b.openDepId) onOpenBranch(b.openDepId);
+                  }}
+                >
+                  {inner}
+                </button>
+              ) : (
+                <div
+                  key={b.key}
+                  ref={(el) => {
+                    branchRowRefs.current[bi] = el;
+                  }}
+                  className={`mc-fb-static${fbExpanded ? ' is-branch' : ''}${staticSub ? ' has-sub' : ''}${isDiffFirst ? ' is-diff-first' : ''}`}
+                  style={{ marginLeft: `${rowMarginLeft.toFixed(1)}px` }}
+                  data-testid={fbExpanded ? 'mini-cascade-branch-static' : undefined}
+                  aria-label={a11y}
+                >
+                  <div className="mc-fb-static-row">{inner}</div>
+                  {staticSub && (
+                    <div
+                      className="mc-branch-sub"
+                      style={{ marginLeft: `${contentOffset.toFixed(1)}px` }}
+                    >
+                      {staticSub}
+                    </div>
+                  )}
+                </div>
+              );
+            return showAltSep ? (
+              <Fragment key={`altsep-${b.key}`}>
+                <div className="mc-alt-sep" aria-hidden="true" />
+                {branchNode}
+              </Fragment>
+            ) : (
+              branchNode
+            );
+          })}
+        </div>
+
+        {fbExpanded && isInteractive && (
           <button
-            ref={(el) => {
-              fbRowRef.current = el;
-            }}
             type="button"
-            className={`mc-fb-btn${fbExpanded ? ' is-open' : ''}`}
-            style={{ marginLeft: `${geom.fbBtnMarginLeft.toFixed(1)}px` }}
+            className="mc-collapse-btn"
             data-testid="itinerary-fb-toggle"
-            aria-expanded={fbExpanded}
-            aria-controls={fbExpanded ? fbDrawerId : undefined}
-            aria-label={fbA11y}
+            aria-expanded={true}
+            aria-label="Hide fallback and alternative branches"
             onClick={onToggleFb}
           >
-            {fbInner}
+            <IconExpandLess size={14} />
+            <span>Hide branches</span>
           </button>
-        ) : (
-          <div
-            ref={(el) => {
-              fbRowRef.current = el;
-            }}
-            className="mc-fb-static"
-            style={{ marginLeft: `${geom.fbBtnMarginLeft.toFixed(1)}px` }}
-            aria-label={fbA11y}
-          >
-            {fbInner}
-          </div>
         )}
       </div>
     </div>
@@ -685,25 +951,30 @@ export function OverviewTimeline({
   compact: compactProp,
   fbExpanded = false,
   onToggleFb,
-  fbDrawerId,
-  fbTrainCat,
-  fbTrainCats,
+  miniCascade,
+  onOpenBranch,
+  isPast = false,
+  loading = false,
 }: OverviewTimelineProps) {
   const isCanceled = isItineraryCanceled(it);
-  const topFb = isCanceled ? null : topFallbackOf(it);
-  const splitIdx = topFb ? resolveTopFallbackIndex(it, topFb) : -1;
-  if (topFb && splitIdx >= 0 && (it.legs || []).length > 0) {
+  const resolvedModel = useMemo(() => {
+    if (miniCascade != null) return miniCascade;
+    if (isCanceled || !(it.legs || []).length) return null;
+    const topFb = topFallbackOf(it);
+    return topFb ? buildMiniCascadeBranches(it, [], topFb) : null;
+  }, [it, miniCascade, isCanceled]);
+
+  if (resolvedModel && (it.legs || []).length > 0) {
     return (
       <MiniCascadeTimeline
         it={it}
-        topFallback={topFb}
-        splitIdx={splitIdx}
+        model={resolvedModel}
         showDelayShadows={showDelayShadows}
         fbExpanded={fbExpanded}
         onToggleFb={onToggleFb}
-        fbDrawerId={fbDrawerId}
-        fbTrainCat={fbTrainCat}
-        fbTrainCats={fbTrainCats}
+        onOpenBranch={onOpenBranch}
+        isPast={isPast}
+        loading={loading}
       />
     );
   }

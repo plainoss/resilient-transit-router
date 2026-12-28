@@ -42,7 +42,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -64,8 +63,10 @@ import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -105,6 +106,8 @@ import de.rtr.mobile.ui.charts.ResilienceChart
 import de.rtr.mobile.ui.components.ItineraryRowCard
 import de.rtr.mobile.ui.components.RtrCompactPillButton
 import de.rtr.mobile.ui.components.RtrDeferredUpdatePill
+import de.rtr.mobile.ui.components.RtrFloatingPillOverlay
+import de.rtr.mobile.ui.components.RtrRevalidateHairline
 import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.state.AutocompleteUiState
 import de.rtr.mobile.ui.state.PlannerUiState
@@ -121,6 +124,9 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.time.Instant
+
+private class PlannerFreezeRef(var key: String = "", var ids: List<String> = emptyList())
+private class PlannerPinnedRef(var key: String = "", val ids: LinkedHashSet<String> = LinkedHashSet())
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -141,8 +147,9 @@ fun PlannerScreen(
     var datePickerOpen by remember { mutableStateOf(false) }
     var timePickerOpen by remember { mutableStateOf(false) }
     var saveCorridorDialogOpen by remember { mutableStateOf(false) }
-    var frozenOrderIds by remember { mutableStateOf<List<String>>(emptyList()) }
-    var lastFreezeKey by remember { mutableStateOf("") }
+    val freezeRef = remember { PlannerFreezeRef() }
+    val pinnedRef = remember { PlannerPinnedRef() }
+    var sortTick by remember { mutableIntStateOf(0) }
 
     val listState = rememberLazyListState()
     val isScrolled by remember {
@@ -208,8 +215,28 @@ fun PlannerScreen(
     }
 
     val shownBase = if (fastestOnly) fastestInWin else allInWin
-    val shown = if (paretoOnly) shownBase.filter { PlannerDomain.isTopTier(it) } else shownBase
-    val shownIds = shown.map { it.id }.toSet()
+    val shownFiltered = if (paretoOnly) shownBase.filter { PlannerDomain.isTopTier(it) } else shownBase
+    val pinKey = "${planner.dataKey}|$fastestOnly|$paretoOnly"
+    if (pinnedRef.key != pinKey) {
+        pinnedRef.key = pinKey
+        pinnedRef.ids.clear()
+    }
+    val baseIdSet = remember(shownFiltered) { shownFiltered.mapTo(HashSet(shownFiltered.size)) { it.id } }
+    val followsClock = search.winStart == null
+    val pinnedExtra = remember(pinKey, allItins, baseIdSet, fastestOnly, hiddenBy, paretoOnly, followsClock, baseStart) {
+        allItins.filter { r ->
+            r.id in pinnedRef.ids &&
+                r.id !in baseIdSet &&
+                !(fastestOnly && r.id in hiddenBy) &&
+                !(paretoOnly && !PlannerDomain.isTopTier(r)) &&
+                !(followsClock && r.depMin < baseStart)
+        }
+    }
+    val shown = if (pinnedExtra.isNotEmpty()) shownFiltered + pinnedExtra else shownFiltered
+    SideEffect {
+        for (it in shown) pinnedRef.ids.add(it.id)
+    }
+    val shownIds = remember(shown) { shown.mapTo(HashSet(shown.size)) { it.id } }
     val hiddenInWin = allInWin.count { it.id !in shownIds }
 
     val dlState = PlannerDomain.deadlineBannerState(routeData?.deadlineMin, allItins)
@@ -252,20 +279,23 @@ fun PlannerScreen(
     }
 
     val freezeKey = "${planner.dataKey}|$sortMode|$fastestOnly|$paretoOnly"
-    val freshIds = freshOrdered.map { it.id }
-    val (ordered, rankingsPendingResort) = if (sortMode == SortMode.BEST && isScrolled && lastFreezeKey == freezeKey && frozenOrderIds.isNotEmpty()) {
-        val frozenSet = frozenOrderIds.toSet()
-        val freshSet = freshIds.toSet()
-        val commonFresh = freshIds.filter { it in frozenSet }
-        val commonFrozen = frozenOrderIds.filter { it in freshSet }
-        val pending = commonFresh != commonFrozen
-        val rankMap = frozenOrderIds.withIndex().associate { (i, id) -> id to i }
-        val sorted = freshOrdered.sortedBy { rankMap[it.id] ?: Int.MAX_VALUE }
-        sorted to pending
-    } else {
-        lastFreezeKey = freezeKey
-        frozenOrderIds = freshIds
-        freshOrdered to false
+    val freshIds = remember(freshOrdered) { freshOrdered.map { it.id } }
+    val (ordered, rankingsPendingResort) = remember(freshOrdered, freshIds, sortMode, isScrolled, freezeKey, sortTick) {
+        if (sortMode == SortMode.BEST && isScrolled && freezeRef.key == freezeKey && freezeRef.ids.isNotEmpty()) {
+            val frozenIds = freezeRef.ids
+            val frozenSet = frozenIds.toSet()
+            val freshSet = freshIds.toSet()
+            val commonFresh = freshIds.filter { it in frozenSet }
+            val commonFrozen = frozenIds.filter { it in freshSet }
+            val pending = commonFresh != commonFrozen
+            val rankMap = frozenIds.withIndex().associate { (i, id) -> id to i }
+            val sorted = freshOrdered.sortedBy { rankMap[it.id] ?: Int.MAX_VALUE }
+            sorted to pending
+        } else {
+            freezeRef.key = freezeKey
+            freezeRef.ids = freshIds
+            freshOrdered to false
+        }
     }
 
     val condensedGroups = remember(ordered, fastestOnly, activeDataDate, todayISO, nowMin, dlCutoffMin) {
@@ -321,16 +351,21 @@ fun PlannerScreen(
     val isDefaultNowView = isToday && search.time == null && (search.timeMode ?: TimeMode.DEP) == TimeMode.DEP &&
         search.winStart == null && search.winSpan == null
 
+    val hasFloatingPill = planner.dayRolloverPending || planner.hasDeferredLiveUpdate || rankingsPendingResort
+
     PullToRefreshBox(
         isRefreshing = planner.loading && hasResults,
         onRefresh = { controller.refreshRoute() },
         modifier = modifier.fillMaxSize(),
     ) {
+        Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(
-                horizontal = RtrTokens.ScreenPadding,
-                vertical = RtrTokens.ScreenPadding,
+                start = RtrTokens.ScreenPadding,
+                top = RtrTokens.ScreenPadding,
+                end = RtrTokens.ScreenPadding,
+                bottom = if (hasFloatingPill) 84.dp else RtrTokens.ScreenPadding,
             ),
             verticalArrangement = Arrangement.spacedBy(RtrTokens.ScreenItemSpacing),
             modifier = Modifier.fillMaxSize(),
@@ -529,45 +564,9 @@ fun PlannerScreen(
                 }
             }
 
-            // Live deferred / Day rollover / Resort chips
-            if (planner.dayRolloverPending || planner.hasDeferredLiveUpdate || rankingsPendingResort) {
-                item(key = "live-pills-bar") {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        if (planner.dayRolloverPending) {
-                            RtrDeferredUpdatePill(
-                                text = strings.newDayRollover,
-                                onClick = { controller.dismissDayRolloverAndJumpNow() },
-                            )
-                        }
-                        if (planner.hasDeferredLiveUpdate) {
-                            RtrDeferredUpdatePill(
-                                text = strings.liveUpdateApply,
-                                onClick = { controller.applyDeferredLiveUpdate() },
-                            )
-                        }
-                        if (rankingsPendingResort) {
-                            RtrDeferredUpdatePill(
-                                text = strings.rankingsUpdatedResort,
-                                onClick = {
-                                    frozenOrderIds = freshIds
-                                    lastFreezeKey = freezeKey
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Toolbar + Loading bar
+            // Toolbar
             item(key = "toolbar") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (planner.loading) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
                     val countLabel = when {
                         planner.loading && ordered.isEmpty() -> "Searching…"
                         planner.loading -> "Searching… · $rangeLabel"
@@ -836,6 +835,9 @@ fun PlannerScreen(
                     showDelayShadows = showShadows,
                     simOverrides = uiState.simOverrides,
                     onOpen = { depId -> controller.openConnectionDetail(depId) },
+                    modifier = Modifier.animateItem(
+                        placementSpec = rtrSpring(),
+                    ),
                 )
             }
 
@@ -900,6 +902,43 @@ fun PlannerScreen(
                     }
                 }
             }
+        }
+
+        // Overlaid non-shifting loading hairline for loud searches
+        RtrRevalidateHairline(
+            visible = planner.loading,
+            immediate = true,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
+
+        // Floating deferred update / rollover / re-sort pills (always visible while scrolled)
+        RtrFloatingPillOverlay(
+            visible = hasFloatingPill,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            if (planner.dayRolloverPending) {
+                RtrDeferredUpdatePill(
+                    text = strings.newDayRollover,
+                    onClick = { controller.dismissDayRolloverAndJumpNow() },
+                )
+            }
+            if (planner.hasDeferredLiveUpdate) {
+                RtrDeferredUpdatePill(
+                    text = strings.liveUpdateApply,
+                    onClick = { controller.applyDeferredLiveUpdate() },
+                )
+            }
+            if (rankingsPendingResort) {
+                RtrDeferredUpdatePill(
+                    text = strings.rankingsUpdatedResort,
+                    onClick = {
+                        freezeRef.key = freezeKey
+                        freezeRef.ids = freshIds
+                        sortTick += 1
+                    },
+                )
+            }
+        }
         }
     }
 

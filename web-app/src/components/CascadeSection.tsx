@@ -3,6 +3,8 @@ import type { ResilientItinerary } from '../types';
 import {
   classifyTransitProduct,
   fmtTime,
+  formatCascadeChipSub,
+  formatCascadeProbLabel,
   itinEffArr,
   itinEffDep,
   legEffDep,
@@ -192,7 +194,7 @@ export const CascadeSection = memo(function CascadeSection({
   const svgH = 40;
 
   return (
-    <section className="detail-section-card cascade-card" aria-label="Fallback cascade scenarios">
+    <section id="cascade-section" className="detail-section-card cascade-card" aria-label="Fallback cascade scenarios">
       <div className="section-head">
         <h4>Fallback scenarios</h4>
         {rareScens.length > 0 && (
@@ -216,7 +218,7 @@ export const CascadeSection = memo(function CascadeSection({
           }
           const rest = uncoveredMass(scenarios.map((s) => s.probVal || 0));
           const over = scenarios.reduce((a, s) => a + (s.probVal || 0), 0) - 1;
-          const base = 'Percentages are overall odds for the whole connection; "later" = scheduled arrival minus Plan A\'s';
+          const base = 'Cumulative % = chance of arriving by that option (+X% = that option alone); "later" = scheduled arrival minus Plan A\'s';
           if (over > 0.03) return `${base} (scenarios overlap slightly: rounding or correlated delays).`;
           return rest >= 0.02 ? `${base} · other outcomes (cancellations etc.) ${pct(rest)}.` : `${base}.`;
         })()}
@@ -242,10 +244,10 @@ export const CascadeSection = memo(function CascadeSection({
                   {isSel && <IconCheck size={14} />}
                   <span>{sc.title}</span>
                 </strong>
-                <span className="cascade-pill-prob">{sc.prob}</span>
+                <span className="cascade-pill-prob">{formatCascadeProbLabel(sc, true)}</span>
               </div>
               <div className="cascade-pill-sub muted">
-                {fmtTime(sc.arrMin)} · {sc.delta}
+                {formatCascadeChipSub(sc)}
               </div>
             </button>
           );
@@ -327,7 +329,7 @@ export const CascadeSection = memo(function CascadeSection({
                 <span className="cascade-sc-title">
                   {isSel && <IconCheck size={13} />}
                   <span>
-                    {sc.title} · {sc.prob}
+                    {sc.title} · {formatCascadeProbLabel(sc)}
                   </span>
                 </span>
                 <span className={`cascade-sc-arr ${isGreenArr ? 'is-good' : ''}`}>

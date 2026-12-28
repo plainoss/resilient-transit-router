@@ -1167,5 +1167,367 @@ class DomainParityTest {
         assertNull(PlannerDomain.cumulativeFallbackProb(0.46, null))
         assertNull(PlannerDomain.cumulativeFallbackProb(Double.NaN, 0.52))
         assertNull(PlannerDomain.cumulativeFallbackProb(0.46, Double.POSITIVE_INFINITY))
+
+        // Arrival-ordered cumulative probability helpers
+        val cumArr = PlannerDomain.cumulativeProbsByArrival(
+            listOf(
+                PlannerDomain.TimedProbability(arrMin = 941.0, prob = 0.30, isPrimary = true),
+                PlannerDomain.TimedProbability(arrMin = 976.0, prob = 0.33),
+                PlannerDomain.TimedProbability(arrMin = 946.0, prob = 0.27),
+                PlannerDomain.TimedProbability(arrMin = 983.0, prob = 0.08),
+                PlannerDomain.TimedProbability(arrMin = 995.0, prob = null),
+            )
+        )
+        assertEquals(0.30, cumArr[0]!!, 1e-9)
+        assertEquals(0.90, cumArr[1]!!, 1e-9)
+        assertEquals(0.57, cumArr[2]!!, 1e-9)
+        assertEquals(0.98, cumArr[3]!!, 1e-9)
+        assertNull(cumArr[4])
+
+        // buildCascadeScenarios attaches consistent cumulative odds in arrival order (including rare scenarios)
+        val scA = CascadeScenario(
+            id = "A", title = "Plan A", sub = "On schedule", probVal = 0.30, prob = "30%",
+            cumProbVal = 0.30, cumProb = "30%", arrMin = 941, totalDurMin = 147, delta = "On plan",
+            isRare = false, impact = "Holds", segs = emptyList(), waits = emptyList(),
+        )
+        val scB = scA.copy(id = "T0F0", title = "S3 15:31", probVal = 0.27, prob = "27%", cumProbVal = 0.57, cumProb = "57%", arrMin = 946, delta = "+5m later")
+        assertEquals("30%", PlannerDomain.formatCascadeProbLabel(scA))
+        assertEquals("30%", PlannerDomain.formatCascadeProbLabel(scA, compact = true))
+        assertEquals("57% (+27%)", PlannerDomain.formatCascadeProbLabel(scB))
+        assertEquals("57%", PlannerDomain.formatCascadeProbLabel(scB, compact = true))
+        assertEquals("15:46 · +5m (+27%)", PlannerDomain.formatCascadeChipSub(scB))
+        assertEquals("15:41 · On plan", PlannerDomain.formatCascadeChipSub(scA))
+        assertEquals("—", PlannerDomain.formatCascadeProbLabel(scB.copy(prob = "—", cumProbVal = null, cumProb = null)))
+    }
+
+    @Test
+    fun cascadeScenariosAttachCumulativeProbabilitiesAcrossRareAndOutOfOrderFallbacks() {
+        val tn = TransferNode(
+            stationId = "s2",
+            stationName = "Mannheim Hbf",
+            minTransferMin = 4,
+            scheduledBufferMin = 5,
+            effectiveBufferMin = 5,
+            catchProb = 0.30,
+            fallbacks = listOf(
+                FallbackOption(
+                    triggerLabel = "Miss S1",
+                    nextTripId = "fb_rare",
+                    nextRouteShort = "RE 1",
+                    nextDepMin = 928,
+                    waitAddedMin = 2.0,
+                    scheduledFinalArrMin = 944, // earlier than S3 15:31, rare (1%)
+                    expectedFinalArrMin = 944.0,
+                    expectedAddedDelayMin = 3.0,
+                    triggerProb = 0.014,
+                    jointProb = 0.01,
+                    catchProb = 1.0,
+                    fallbackLegs = listOf(FallbackLeg("fb_rare", "s2", "s3", "RE 1", "Mannheim Hbf", "Schifferstadt", 928, 944)),
+                ),
+                FallbackOption(
+                    triggerLabel = "Miss S1",
+                    nextTripId = "fb_s3",
+                    nextRouteShort = "S3",
+                    nextDepMin = 931,
+                    waitAddedMin = 5.0,
+                    scheduledFinalArrMin = 946,
+                    expectedFinalArrMin = 948.0,
+                    expectedAddedDelayMin = 7.0,
+                    triggerProb = 0.39,
+                    jointProb = 0.27,
+                    catchProb = 1.0,
+                    fallbackLegs = listOf(FallbackLeg("fb_s3", "s2", "s3", "S3", "Mannheim Hbf", "Schifferstadt", 931, 946)),
+                ),
+                FallbackOption(
+                    triggerLabel = "Miss S1",
+                    nextTripId = "fb_s2",
+                    nextRouteShort = "S2",
+                    nextDepMin = 956,
+                    waitAddedMin = 30.0,
+                    scheduledFinalArrMin = 976,
+                    expectedFinalArrMin = 978.0,
+                    expectedAddedDelayMin = 37.0,
+                    triggerProb = 0.47,
+                    jointProb = 0.33,
+                    catchProb = 1.0,
+                    fallbackLegs = listOf(FallbackLeg("fb_s2", "s2", "s3", "S2", "Mannheim Hbf", "Schifferstadt", 956, 976)),
+                ),
+            ),
+        )
+        val it = makeItinerary(
+            depMin = 794,
+            scheduledArrMin = 941,
+            transferNodes = listOf(tn),
+            metrics = makeMetrics(hasForecast = true, probNoMissedTransfer = 0.30),
+        )
+        val scens = PlannerDomain.buildCascadeScenarios(it)
+        val planA = scens.first { it.id == "A" }
+        val rare = scens.first { it.arrMin == 944 }
+        val s3 = scens.first { it.arrMin == 946 }
+        val s2 = scens.first { it.arrMin == 976 }
+        assertEquals("30%", planA.cumProb)
+        assertEquals("31%", rare.cumProb)
+        assertTrue(rare.isRare)
+        assertEquals("58%", s3.cumProb)
+        assertEquals("91%", s2.cumProb)
+        assertTrue(s3.impact.startsWith("58% by 15:46 (+27%"))
+        assertEquals("58% (+27%)", PlannerDomain.formatCascadeProbLabel(s3))
+    }
+
+    @Test
+    fun buildMiniCascadeBranchesFoldsAndOrdersChronologically() {
+        val ic = makeLeg(tripId = "t_ic2044", routeShort = "IC 2044", trainCat = "IC", depMin = 794, arrMin = 921)
+        val s1 = makeLeg(tripId = "t_s1", routeShort = "S1", trainCat = "S", depMin = 926, arrMin = 941)
+        val fbS3 = FallbackOption(
+            triggerLabel = "Miss S1",
+            nextTripId = "t_s3",
+            nextRouteShort = "S3",
+            nextDepMin = 931,
+            waitAddedMin = 5.0,
+            scheduledFinalArrMin = 946,
+            expectedFinalArrMin = 948.0,
+            triggerProb = 0.39,
+            jointProb = 0.27,
+            catchProb = 1.0,
+            fallbackLegs = listOf(FallbackLeg(tripId = "t_s3", routeShort = "S3", depMin = 931, arrMin = 946)),
+        )
+        val fbS2 = FallbackOption(
+            triggerLabel = "Miss S1",
+            nextTripId = "t_s2",
+            nextRouteShort = "S2",
+            nextDepMin = 956,
+            waitAddedMin = 30.0,
+            scheduledFinalArrMin = 976,
+            expectedFinalArrMin = 978.0,
+            triggerProb = 0.47,
+            jointProb = 0.33,
+            catchProb = 1.0,
+            fallbackLegs = listOf(FallbackLeg(tripId = "t_s2", routeShort = "S2", depMin = 956, arrMin = 976)),
+        )
+        val fbRe4 = FallbackOption(
+            triggerLabel = "Miss S1",
+            nextTripId = "t_re4",
+            nextRouteShort = "RE 4",
+            nextDepMin = 962,
+            waitAddedMin = 36.0,
+            scheduledFinalArrMin = 983,
+            expectedFinalArrMin = 985.0,
+            triggerProb = 0.11,
+            jointProb = 0.08,
+            catchProb = 0.99,
+            fallbackLegs = listOf(FallbackLeg(tripId = "t_re4", routeShort = "RE 4", depMin = 962, arrMin = 983)),
+        )
+        val primary = makeItinerary(
+            id = "it_s1",
+            depMin = 794,
+            scheduledArrMin = 941,
+            transfers = 1,
+            legs = listOf(ic, s1),
+            transferNodes = listOf(
+                makeTransfer(
+                    stationId = "s_ma",
+                    stationName = "Mannheim Hbf",
+                    scheduledBufferMin = 5,
+                    effectiveBufferMin = 5,
+                    catchProb = 0.30,
+                    fallbacks = listOf(fbS2, fbS3, fbRe4),
+                ),
+            ),
+            metrics = makeMetrics(hasForecast = true, probNoMissedTransfer = 0.30),
+        )
+        val altS3 = makeItinerary(
+            id = "it_s3",
+            depMin = 794,
+            scheduledArrMin = 946,
+            transfers = 1,
+            legs = listOf(ic, makeLeg(tripId = "t_s3", routeShort = "S3", trainCat = "S", depMin = 931, arrMin = 946)),
+            metrics = makeMetrics(hasForecast = true, probNoMissedTransfer = 0.55),
+        )
+        val altS2 = makeItinerary(
+            id = "it_s2",
+            depMin = 794,
+            scheduledArrMin = 976,
+            transfers = 1,
+            legs = listOf(ic, makeLeg(tripId = "t_s2", routeShort = "S2", trainCat = "S", depMin = 956, arrMin = 976)),
+            metrics = makeMetrics(hasForecast = true, probNoMissedTransfer = 0.90),
+        )
+        val altS2Dup = altS2.copy(id = "it_s2_dup")
+        val altRe4 = makeItinerary(
+            id = "it_re4",
+            depMin = 794,
+            scheduledArrMin = 983,
+            transfers = 1,
+            legs = listOf(ic, makeLeg(tripId = "t_re4", routeShort = "RE 4", trainCat = "RE", depMin = 962, arrMin = 983)),
+            metrics = makeMetrics(hasForecast = true, probNoMissedTransfer = 0.98),
+        )
+
+        val topFb = PlannerDomain.topFallbackOf(primary)
+        assertNotNull(topFb)
+        assertEquals("t_s2", topFb.option.nextTripId) // highest mass is S2 (0.33)
+
+        // Screenshot scenario: topFallback is S2, S3 is in alternatives -> S3 comes FIRST chronologically!
+        val model2 = PlannerDomain.buildMiniCascadeBranches(primary, listOf(altS3), topFb)
+        assertNotNull(model2)
+        assertEquals(2, model2.branches.size)
+        assertEquals(listOf(946, 976), model2.branches.map { it.arrMin })
+        assertEquals(listOf("S3", "S2"), model2.branches.map { it.legItems.first().label })
+        assertEquals(listOf("+5m", "+30m"), model2.branches.map { it.waitText })
+        assertEquals(0.57, model2.branches[0].cumProb!!, 1e-9)
+        assertEquals(0.27, model2.branches[0].jointProb!!, 1e-9)
+        assertEquals(0.90, model2.branches[1].cumProb!!, 1e-9)
+        assertEquals(0.33, model2.branches[1].jointProb!!, 1e-9)
+        assertEquals(0, model2.collapsedBranchIndex)
+        assertEquals(1, model2.extraBranchCount)
+        assertEquals("it_s3", model2.branches[0].openDepId)
+        assertNull(model2.branches[1].openDepId) // S2 unbacked when not in alternatives
+
+        // 3-branch scenario with duplicate S2 filtered out
+        val model3 = PlannerDomain.buildMiniCascadeBranches(primary, listOf(altRe4, altS2, altS2Dup, altS3), topFb)
+        assertNotNull(model3)
+        assertEquals(3, model3.branches.size)
+        assertEquals(listOf("S3", "S2", "RE 4"), model3.branches.map { it.legItems.first().label })
+        assertEquals(0.57, model3.branches[0].cumProb!!, 1e-9)
+        assertEquals(0.90, model3.branches[1].cumProb!!, 1e-9)
+        assertEquals(0.98, model3.branches[2].cumProb!!, 1e-9)
+        assertEquals(listOf("it_s3", "it_s2", "it_re4"), model3.branches.map { it.openDepId })
+        assertEquals(2, model3.extraBranchCount)
+
+        // Unmatched same-departure alt (different first train) stays separate from cumulative odds
+        val diffFirst = makeItinerary(
+            id = "it_diff",
+            depMin = 794,
+            scheduledArrMin = 950,
+            transfers = 0,
+            legs = listOf(makeLeg(tripId = "t_ice999", routeShort = "ICE 999", trainCat = "ICE", depMin = 794, arrMin = 950)),
+        )
+        val modelDiff = PlannerDomain.buildMiniCascadeBranches(primary, listOf(diffFirst), topFb)
+        assertNotNull(modelDiff)
+        assertEquals(2, modelDiff.branches.size)
+        assertEquals("it_diff", modelDiff.branches[0].openDepId)
+        assertTrue(modelDiff.branches[0].isDifferentFirstTrain)
+        assertNull(modelDiff.branches[0].cumProb)
+        assertNull(modelDiff.branches[0].jointProb)
+        assertTrue(modelDiff.branches[0].isDirect)
+        assertEquals(1, modelDiff.collapsedBranchIndex) // prefers primary fallback with cumulative %
+        assertEquals(0.63, modelDiff.branches[1].cumProb!!, 1e-9)
+
+        // No topFallback + alternatives still builds expandable MiniCascadeModel
+        val noFbPrimary = primary.copy(
+            transferNodes = listOf(primary.transferNodes[0].copy(fallbacks = emptyList())),
+        )
+        val modelNoFb = PlannerDomain.buildMiniCascadeBranches(noFbPrimary, listOf(altS3), null)
+        assertNotNull(modelNoFb)
+        assertEquals(1, modelNoFb.branches.size)
+        assertEquals("it_s3", modelNoFb.branches[0].openDepId)
+        assertEquals(0, modelNoFb.extraBranchCount)
+        assertEquals(0, modelNoFb.trunkSplitIdx)
+        assertEquals("+5m", modelNoFb.branches[0].waitText)
+        assertNull(modelNoFb.branches[0].cumProb)
+
+        // Canceled primary or empty alternatives without topFallback returns null
+        assertNull(PlannerDomain.buildMiniCascadeBranches(primary.copy(isCanceled = true), listOf(altS3), topFb))
+        assertNull(PlannerDomain.buildMiniCascadeBranches(noFbPrimary, emptyList(), null))
+
+        // triggerProb-only fallback must NOT sum into cumProb
+        val trigOnlyFb = fbS2.copy(jointProb = null, triggerProb = 0.45)
+        val trigPrimary = primary.copy(
+            transferNodes = listOf(primary.transferNodes[0].copy(fallbacks = listOf(trigOnlyFb))),
+        )
+        val modelTrig = PlannerDomain.buildMiniCascadeBranches(trigPrimary, emptyList(), PlannerDomain.topFallbackOf(trigPrimary))
+        assertNotNull(modelTrig)
+        assertNull(modelTrig.branches[0].cumProb)
+        assertEquals(0.45, modelTrig.branches[0].triggerProb!!, 1e-9)
+
+        // Unknown primary okProb must yield null cumProb on all branches
+        val noFcPrimary = primary.copy(metrics = makeMetrics(hasForecast = false, probNoMissedTransfer = null))
+        val modelNoFc = PlannerDomain.buildMiniCascadeBranches(noFcPrimary, listOf(altS3), PlannerDomain.topFallbackOf(noFcPrimary))
+        assertNotNull(modelNoFc)
+        assertTrue(modelNoFc.branches.all { it.cumProb == null })
+    }
+
+    @Test
+    fun buildMiniCascadeBranchesPopulatesSharedPrefixLegsForMultiSplit() {
+        val ice = makeLeg(tripId = "mt_ice", routeShort = "ICE 596", trainCat = "ICE", depMin = 900, arrMin = 960)
+        val re1 = makeLeg(tripId = "mt_re1", routeShort = "RE 1", trainCat = "RE", depMin = 966, arrMin = 990)
+        val s1 = makeLeg(tripId = "mt_s1", routeShort = "S1", trainCat = "S", depMin = 996, arrMin = 1020)
+        val fb0 = FallbackOption(
+            triggerLabel = "Miss RE 1",
+            nextTripId = "mt_re2",
+            nextRouteShort = "RE 2",
+            nextDepMin = 980,
+            waitAddedMin = 14.0,
+            scheduledFinalArrMin = 1035,
+            expectedFinalArrMin = 1037.0,
+            triggerProb = 0.3,
+            jointProb = 0.25,
+            catchProb = 0.95,
+            fallbackLegs = listOf(
+                FallbackLeg(tripId = "mt_re2", routeShort = "RE 2", depMin = 980, arrMin = 1010),
+                FallbackLeg(tripId = "mt_s9", routeShort = "S9", depMin = 1015, arrMin = 1035),
+            ),
+        )
+        val fb1 = FallbackOption(
+            triggerLabel = "Miss S1",
+            nextTripId = "mt_s3",
+            nextRouteShort = "S3",
+            nextDepMin = 1026,
+            waitAddedMin = 30.0,
+            scheduledFinalArrMin = 1050,
+            expectedFinalArrMin = 1052.0,
+            triggerProb = 0.4,
+            jointProb = 0.2,
+            catchProb = 0.98,
+            fallbackLegs = listOf(FallbackLeg(tripId = "mt_s3", routeShort = "S3", depMin = 1026, arrMin = 1050)),
+        )
+        val fb1Stay = FallbackOption(
+            triggerLabel = "Stay on RE 1",
+            nextTripId = "mt_re1",
+            nextRouteShort = "RE 1",
+            nextDepMin = 990,
+            waitAddedMin = 0.0,
+            scheduledFinalArrMin = 1045,
+            expectedFinalArrMin = 1045.0,
+            triggerProb = 0.1,
+            jointProb = 0.05,
+            catchProb = 1.0,
+            fallbackLegs = listOf(FallbackLeg(tripId = "mt_re1", routeShort = "RE 1", depMin = 966, arrMin = 1045)),
+        )
+        val primary = makeItinerary(
+            id = "it_ms_a",
+            depMin = 900,
+            scheduledArrMin = 1020,
+            transfers = 2,
+            legs = listOf(ice, re1, s1),
+            transferNodes = listOf(
+                makeTransfer(stationId = "s_ma", stationName = "Mannheim Hbf", scheduledBufferMin = 6, effectiveBufferMin = 6, catchProb = 0.7, fallbacks = listOf(fb0)),
+                makeTransfer(stationId = "s_hd", stationName = "Heidelberg Hbf", scheduledBufferMin = 6, effectiveBufferMin = 6, catchProb = 0.7, fallbacks = listOf(fb1, fb1Stay)),
+            ),
+            metrics = makeMetrics(hasForecast = true, probNoMissedTransfer = 0.49),
+        )
+        val altS3 = makeItinerary(
+            id = "it_ms_s3",
+            depMin = 900,
+            scheduledArrMin = 1050,
+            transfers = 2,
+            legs = listOf(ice, re1, makeLeg(tripId = "mt_s3", routeShort = "S3", trainCat = "S", depMin = 1026, arrMin = 1050)),
+        )
+        val altStay = makeItinerary(
+            id = "it_ms_stay",
+            depMin = 900,
+            scheduledArrMin = 1045,
+            transfers = 1,
+            legs = listOf(ice, makeLeg(tripId = "mt_re1", routeShort = "RE 1", trainCat = "RE", depMin = 966, arrMin = 1045)),
+        )
+        val m = PlannerDomain.buildMiniCascadeBranches(primary, listOf(altS3, altStay), PlannerDomain.topFallbackOf(primary))
+        assertNotNull(m)
+        assertEquals(0, m.trunkSplitIdx)
+        val b0 = m.branches.first { it.splitIdx == 0 }
+        val b1 = m.branches.first { it.openDepId == "it_ms_s3" }
+        val bStay = m.branches.first { it.openDepId == "it_ms_stay" }
+        assertEquals(emptyList(), b0.sharedPrefixLegs)
+        assertEquals(listOf("RE 1"), b1.sharedPrefixLegs.map { it.label })
+        assertEquals(listOf("S3"), b1.legItems.map { it.label })
+        assertEquals(emptyList(), bStay.sharedPrefixLegs)
+        assertEquals(listOf("RE 1"), bStay.legItems.map { it.label })
     }
 }

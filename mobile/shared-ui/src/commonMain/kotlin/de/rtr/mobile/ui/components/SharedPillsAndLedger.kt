@@ -2,10 +2,18 @@ package de.rtr.mobile.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -39,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +55,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -79,10 +91,12 @@ import de.rtr.mobile.network.StreamMode
 import de.rtr.mobile.ui.icons.RtrIcons
 import de.rtr.mobile.ui.state.ActiveTrackingUi
 import de.rtr.mobile.ui.strings.LocalRtrStrings
+import de.rtr.mobile.ui.theme.LocalReducedMotion
 import de.rtr.mobile.ui.theme.LocalRtrColors
 import de.rtr.mobile.ui.theme.RtrTokens
 import de.rtr.mobile.ui.theme.rtrTween
 import de.rtr.mobile.ui.theme.tnum
+import kotlinx.coroutines.delay
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -148,19 +162,146 @@ fun RtrDeferredUpdatePill(
     val cs = MaterialTheme.colorScheme
     val rtr = LocalRtrColors.current
     Box(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier,
         contentAlignment = Alignment.Center,
     ) {
-        RtrCompactPillButton(
-            text = text,
-            onClick = onClick,
-            containerColor = cs.primaryContainer,
-            contentColor = cs.onPrimaryContainer,
+        Surface(
+            shape = RoundedCornerShape(RtrTokens.PillRadius),
+            shadowElevation = 4.dp,
+            color = cs.primaryContainer,
             border = BorderStroke(1.dp, cs.primary.copy(alpha = if (rtr.isDark) 0.45f else 0.25f)),
-            leadingIcon = RtrIcons.Refresh,
-            minHeight = RtrTokens.CompactPillMinHeight,
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
-        )
+            onClick = onClick,
+            modifier = Modifier.defaultMinSize(minHeight = RtrTokens.CompactPillMinHeight),
+        ) {
+            Row(
+                modifier = Modifier.padding(PaddingValues(horizontal = 14.dp, vertical = 7.dp)),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+            ) {
+                Icon(
+                    RtrIcons.Refresh,
+                    contentDescription = null,
+                    tint = cs.onPrimaryContainer,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = cs.onPrimaryContainer,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Overlaid 2dp shimmering revalidation hairline that never shifts layout.
+ * Mirrors web `.revalidate-hairline`: delays reveal by [revealDelayMs] (400ms by default)
+ * so fast ETag 304 / live revalidations cause zero visual chrome flicker.
+ */
+@Composable
+fun RtrRevalidateHairline(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+    immediate: Boolean = false,
+    revealDelayMs: Long = 400L,
+) {
+    val reducedMotion = LocalReducedMotion.current
+    val cs = MaterialTheme.colorScheme
+    var showHairline by remember { mutableStateOf(false) }
+
+    LaunchedEffect(visible, immediate, revealDelayMs) {
+        if (!visible) {
+            showHairline = false
+        } else if (immediate || revealDelayMs <= 0L) {
+            showHairline = true
+        } else {
+            delay(revealDelayMs)
+            showHairline = true
+        }
+    }
+
+    val fadeInSpec = rtrTween<Float>(120)
+    val fadeOutSpec = rtrTween<Float>(180)
+    AnimatedVisibility(
+        visible = showHairline,
+        enter = fadeIn(animationSpec = fadeInSpec),
+        exit = fadeOut(animationSpec = fadeOutSpec),
+        modifier = modifier
+            .fillMaxWidth()
+            .height(2.dp),
+    ) {
+        if (reducedMotion) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(cs.primary.copy(alpha = 0.55f)),
+            )
+        } else {
+            val transition = rememberInfiniteTransition(label = "revalidate_hairline")
+            val progress by transition.animateFloat(
+                initialValue = -0.45f,
+                targetValue = 1.45f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1_100, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "hairline_sweep",
+            )
+            val trackColor = cs.primaryContainer.copy(alpha = 0.55f)
+            val primaryColor = cs.primary
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(trackColor)
+                    .drawWithContent {
+                        val w = size.width
+                        val band = w * 0.45f
+                        val center = progress * w
+                        drawRect(
+                            brush = Brush.linearGradient(
+                                colors = listOf(Color.Transparent, primaryColor, Color.Transparent),
+                                start = Offset(center - band, 0f),
+                                end = Offset(center + band, 0f),
+                            ),
+                        )
+                    },
+            )
+        }
+    }
+}
+
+/**
+ * Animated floating bottom overlay for deferred live update / rollover / re-sort pills.
+ * Keeps pills visible while scrolled without pushing list items.
+ */
+@Composable
+fun RtrFloatingPillOverlay(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val fadeInSpec = rtrTween<Float>(160)
+    val fadeOutSpec = rtrTween<Float>(140)
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(fadeInSpec) + slideInVertically(initialOffsetY = { it / 2 }),
+        exit = fadeOut(fadeOutSpec) + slideOutVertically(targetOffsetY = { it / 2 }),
+        modifier = modifier
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            content()
+        }
     }
 }
 
@@ -245,15 +386,24 @@ fun TrackBadge(
     track: String,
     changed: Boolean,
     modifier: Modifier = Modifier,
+    flashToken: Int = 0,
 ) {
     val rtr = LocalRtrColors.current
     val cs = MaterialTheme.colorScheme
-    val bg = if (changed) rtr.warnContainer else rtr.cardHighestSurface
-    val fg = if (changed) rtr.onWarnContainer else cs.onSurfaceVariant
+    val bg by animateColorAsState(
+        targetValue = if (changed) rtr.warnContainer else rtr.cardHighestSurface,
+        animationSpec = rtrTween(200),
+    )
+    val fg by animateColorAsState(
+        targetValue = if (changed) rtr.onWarnContainer else cs.onSurfaceVariant,
+        animationSpec = rtrTween(200),
+    )
     Surface(
-        modifier = modifier.semantics {
-            contentDescription = if (changed) "Platform changed to track $track" else "Track $track"
-        },
+        modifier = modifier
+            .liveFlashHighlight(flashToken, cornerRadius = 6.dp, maxAlpha = 0.28f)
+            .semantics {
+                contentDescription = if (changed) "Platform changed to track $track" else "Track $track"
+            },
         shape = RoundedCornerShape(6.dp),
         color = bg,
     ) {
@@ -367,6 +517,9 @@ fun LedgerTimeCells(
     dbDelayRaw: Double?,
     canceled: Boolean = false,
     hasOvernight: Boolean = false,
+    flashDb: Int = 0,
+    flashEst: Int = 0,
+    flashCanceled: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val rtr = LocalRtrColors.current
@@ -410,7 +563,8 @@ fun LedgerTimeCells(
                 )
             }
             Column(
-                modifier = if (kind != null) Modifier.weight(1f) else Modifier.fillMaxWidth(),
+                modifier = (if (kind != null) Modifier.weight(1f) else Modifier.fillMaxWidth())
+                    .liveFlashHighlight(if (canceled) flashCanceled else flashDb, cornerRadius = 4.dp),
                 horizontalAlignment = Alignment.End,
             ) {
                 Text(
@@ -438,7 +592,9 @@ fun LedgerTimeCells(
 
         // Right column: Est, right-aligned numbers
         Box(
-            modifier = Modifier.width(metrics.estWidth),
+            modifier = Modifier
+                .width(metrics.estWidth)
+                .liveFlashHighlight(if (canceled) flashCanceled else flashEst, cornerRadius = 4.dp),
             contentAlignment = Alignment.CenterEnd,
         ) {
             if (canceled) {
@@ -746,6 +902,16 @@ fun LiveStatusPill(
         }
     }
 
+    var showSyncingLabel by remember { mutableStateOf(false) }
+    LaunchedEffect(isRevalidating) {
+        if (!isRevalidating) {
+            showSyncingLabel = false
+        } else {
+            delay(400L)
+            showSyncingLabel = true
+        }
+    }
+
     if (simsCount == 0) {
         when {
             connectionState == LiveConnectionState.OFFLINE -> {
@@ -754,7 +920,7 @@ fun LiveStatusPill(
             connectionState == LiveConnectionState.RECONNECTING -> {
                 bg = rtr.warnContainer; fg = rtr.onWarnContainer; dot = rtr.warn; label = "Retry…"
             }
-            isRevalidating && badge.kind != LiveBadgeKind.SCHEDULED && badge.kind != LiveBadgeKind.FORECAST_ONLY -> {
+            showSyncingLabel && badge.kind != LiveBadgeKind.SCHEDULED && badge.kind != LiveBadgeKind.FORECAST_ONLY -> {
                 bg = cs.secondaryContainer; fg = cs.onSecondaryContainer; dot = cs.primary; label = "Sync…"
             }
             worldMeta?.degraded == true && badge.kind == LiveBadgeKind.LIVE -> {
@@ -763,7 +929,9 @@ fun LiveStatusPill(
         }
     }
 
-    val animBg by animateColorAsState(bg, animationSpec = rtrTween())
+    val animBg by animateColorAsState(bg, animationSpec = rtrTween(200))
+    val animDot by animateColorAsState(dot, animationSpec = rtrTween(200))
+    val animFg by animateColorAsState(fg, animationSpec = rtrTween(200))
     Surface(
         onClick = onClick,
         modifier = modifier
@@ -782,15 +950,15 @@ fun LiveStatusPill(
                 modifier = Modifier
                     .size(8.dp)
                     .clip(CircleShape)
-                    .background(dot),
+                    .background(animDot),
             )
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium.tnum(),
-                    color = fg,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.tnum(),
+                color = animFg,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }

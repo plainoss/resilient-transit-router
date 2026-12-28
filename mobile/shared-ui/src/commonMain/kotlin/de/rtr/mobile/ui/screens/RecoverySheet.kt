@@ -209,6 +209,33 @@ fun RecoverySheet(
                     color = cs.onSurfaceVariant,
                 )
 
+                val serverFbProbs = remember(state.transferNode, state.planScheduledArrMin) {
+                    val tn = state.transferNode
+                    val planArr = state.planScheduledArrMin?.toDouble()
+                    if (tn?.catchProb != null && planArr != null) {
+                        val timed = listOf(
+                            PlannerDomain.TimedProbability(arrMin = planArr, prob = tn.catchProb, isPrimary = true),
+                        ) + tn.fallbacks.map { fb ->
+                            PlannerDomain.TimedProbability(
+                                arrMin = fb.scheduledFinalArrMin?.toDouble() ?: fb.expectedFinalArrMin,
+                                prob = fb.triggerProb,
+                            )
+                        }
+                        val cumList = PlannerDomain.cumulativeProbsByArrival(timed)
+                        val byTripId = HashMap<String, Double>()
+                        tn.fallbacks.forEachIndexed { idx, fb ->
+                            val tid = fb.nextTripId.ifBlank { fb.fallbackLegs.firstOrNull()?.tripId.orEmpty() }
+                            val c = cumList.getOrNull(idx + 1)
+                            if (tid.isNotBlank() && c != null) {
+                                byTripId[tid] = c
+                            }
+                        }
+                        byTripId
+                    } else {
+                        emptyMap()
+                    }
+                }
+
                 recoveryOptions.forEach { cand ->
                     val isMatched = cand.source == RecoverySource.MATCHED_BOTH && !cand.liveCanceled
                     Surface(
@@ -295,8 +322,18 @@ fun RecoverySheet(
                                 cand.laterThanPlanMin?.let { m ->
                                     TonalBadge(if (m >= 0) "+${m}m vs plan" else "${m}m vs plan", BadgeTone.NEUTRAL)
                                 }
-                                cand.jointProb?.let { p ->
-                                    TonalBadge("Likely ${PlannerDomain.pct(p)}", BadgeTone.NEUTRAL)
+                                val cumCond = serverFbProbs[cand.tripId]
+                                val probBadgeText = when {
+                                    cumCond != null && cand.triggerProb != null -> {
+                                        val arrMin = cand.scheduledFinalArrMin?.toDouble() ?: cand.expectedFinalArrMin
+                                        val byTxt = arrMin?.let { " by ${BerlinClock.fmtTime(it)}" }.orEmpty()
+                                        "${PlannerDomain.fmtScenarioProb(cumCond)}$byTxt (+${PlannerDomain.fmtScenarioProb(cand.triggerProb)})"
+                                    }
+                                    cand.jointProb != null -> "${PlannerDomain.fmtScenarioProb(cand.jointProb)} overall"
+                                    else -> null
+                                }
+                                probBadgeText?.let { txt ->
+                                    TonalBadge(txt, BadgeTone.NEUTRAL)
                                 }
                                 cand.track?.takeIf { it.isNotBlank() }?.let { tr ->
                                     TonalBadge(

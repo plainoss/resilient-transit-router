@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity(), AndroidPlatformServices.PermissionRequ
 
     private var pendingLocationDeferred: CompletableDeferred<LocationPermissionStatus>? = null
     private var pendingNotifDeferred: CompletableDeferred<Boolean>? = null
+    private var wentToBackground: Boolean = false
 
     private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -144,6 +145,19 @@ class MainActivity : ComponentActivity(), AndroidPlatformServices.PermissionRequ
             }
             is RtrRoute.Tab -> Unit
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (wentToBackground) {
+            wentToBackground = false
+            (application as RtrApplication).container.controller.onAppForegrounded()
+        }
+    }
+
+    override fun onStop() {
+        wentToBackground = true
+        super.onStop()
     }
 
     override fun onDestroy() {

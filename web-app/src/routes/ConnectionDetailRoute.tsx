@@ -45,11 +45,12 @@ import {
   fmtTime,
   fmtTransferSpan,
   formatBoardingBucket,
+  formatBoardingCloser,
   formatBoardingLabel,
-  formatBoardingSavings,
   formatTrainLabel,
   isItineraryInProgress,
   isItineraryPast,
+  isTightTransfer,
   isTransferWalkPending,
   itinEstArrMin,
   itinEstDepMin,
@@ -66,6 +67,7 @@ import {
   productColors,
   shortHubName,
   shouldResetHubWalkOnStep,
+  shouldShowBoardingBadgeOnLeg,
   shouldShowGuidedCatchHint,
   simulatedLegDelayMin,
   simulatedTransferGapMin,
@@ -188,7 +190,6 @@ export function ConnectionDetailRoute() {
   const [histTab, setHistTab] = useState<'arrival' | 'transfer'>('arrival');
   const [editingWalkIdx, setEditingWalkIdx] = useState<number | null>(null);
   const [expandedInlineLegs, setExpandedInlineLegs] = useState<Record<number, boolean>>({});
-  const [expandedBoardingLegs, setExpandedBoardingLegs] = useState<Record<number, boolean>>({});
   const [tripCacheTick, setTripCacheTick] = useState(0);
 
   // Defer background live updates while the user is actively editing What-if or walk times.
@@ -336,7 +337,6 @@ export function ConnectionDetailRoute() {
     setHistTab('arrival');
     setEditingWalkIdx(null);
     setExpandedInlineLegs({});
-    setExpandedBoardingLegs({});
     transferInitForRef.current = '';
     setSelectedTransferIdx(0);
   }, [depId, tripDate]);
@@ -387,10 +387,15 @@ export function ConnectionDetailRoute() {
       }
     }
     if (!dlg.contains(document.activeElement)) {
-      const target = Array.from(
-        dlg.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input, select, [tabindex="0"]')
-      ).find((el) => el.offsetParent !== null);
-      target?.focus();
+      const titleEl = dlg.querySelector<HTMLElement>('#detail-modal-title');
+      if (titleEl) {
+        titleEl.focus({ preventScroll: true });
+      } else {
+        const target = Array.from(
+          dlg.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input, select, [tabindex="0"]')
+        ).find((el) => el.offsetParent !== null);
+        target?.focus();
+      }
     }
     return () => {
       if (dlg.open) dlg.close();
@@ -649,7 +654,7 @@ export function ConnectionDetailRoute() {
             </button>
 
             <div className="detail-modal-title-wrap">
-              <h3 id="detail-modal-title">
+              <h3 id="detail-modal-title" tabIndex={-1}>
                 {routeData
                   ? `${shortHubName(routeData.origin_name)} → ${shortHubName(routeData.dest_name)}`
                   : 'Connection details'}
@@ -687,7 +692,7 @@ export function ConnectionDetailRoute() {
             </div>
           </header>
 
-          <div ref={modalBodyRef} id="detail-modal-body" className="detail-modal-body">
+          <div ref={modalBodyRef} id="detail-modal-body" className={`detail-modal-body${hasDeferredLiveUpdate ? ' has-live-pill' : ''}`}>
             {/* Collapsible Inline What-If Simulator Drawer (scrolls with body so it never clips hero on 390px) */}
             {(hasSim || (it && simOpen)) && (
               <div id="sim-drawer" className={`sim-drawer ${it && simOpen ? 'is-open' : 'is-banner'}`}>
@@ -1166,7 +1171,7 @@ export function ConnectionDetailRoute() {
                         ? null
                         : legPortionWarningText(lg, Boolean(boardingSug));
                       const interCount = lg.intermediate_stops_count;
-                      const hasInlineStops = interCount == null || interCount > 0;
+                      const hasInlineStops = interCount == null || interCount > 0 || Boolean(boardingSug);
                       const isInlineOpen = Boolean(expandedInlineLegs[li]);
                       const inlineEntry = getInlineEntry(lg);
                       if (isInlineOpen) {
@@ -1175,6 +1180,34 @@ export function ConnectionDetailRoute() {
                       const activeSimTripIds = Array.from(
                         new Set([...Object.keys(simOverrides), ...(live?.simulated_trip_ids || [])])
                       );
+                      const ovKeyForLeg = tn ? tn.override_key || tn.station_id : null;
+                      const ovWalkForLeg = ovKeyForLeg ? hubWalks[ovKeyForLeg]?.walkMin : undefined;
+                      const defWalkForLeg = tn ? tn.default_walk_min ?? tn.min_transfer_min : 0;
+                      const isResettingForLeg = Boolean(
+                        tn && ovWalkForLeg == null && tn.is_user_override && loading
+                      );
+                      const activeWalkForLeg = tn
+                        ? ovWalkForLeg ?? (isResettingForLeg ? defWalkForLeg : tn.min_transfer_min)
+                        : null;
+                      const showCollapsedBoardingBadge = shouldShowBoardingBadgeOnLeg(
+                        it,
+                        li,
+                        boardingSug,
+                        activeWalkForLeg,
+                        activeSimTripIds
+                      );
+                      const handleLegRowClick = (e: React.MouseEvent<HTMLDivElement>) => {
+                        if (!hasInlineStops) return;
+                        const target = e.target as HTMLElement | null;
+                        if (
+                          target?.closest(
+                            'button, a, input, select, [role="button"], .itin-boarding-guidance-box, .itin-inline-stops'
+                          )
+                        ) {
+                          return;
+                        }
+                        toggleInlineStops(li, lg);
+                      };
                       const risk = tn ? transferRiskAssessment(it, tn, li, activeSimTripIds) : null;
                       const effBuf = tn ? tn.effective_buffer_min ?? tn.scheduled_buffer_min : 0;
                       const puf = tn ? effBuf - tn.min_transfer_min : 0;
@@ -1207,8 +1240,9 @@ export function ConnectionDetailRoute() {
                       return (
                         <div key={lg.trip_id + li} className="itin-block">
                           <div
-                            className="itin-leg-card"
+                            className={`itin-leg-card${hasInlineStops ? ' is-tappable' : ''}`}
                             style={{ '--leg-c': prod.stroke } as React.CSSProperties}
+                            onClick={handleLegRowClick}
                           >
                             {/* Departure endpoint row */}
                             <div className="itin-ledger-ev">
@@ -1243,84 +1277,17 @@ export function ConnectionDetailRoute() {
                               </div>
                             </div>
 
-                            {(boardingSug || portionWarn) && (
+                            {!boardingSug && portionWarn && (
                               <div className="itin-ledger-sub">
                                 <div className="ledger-span2-muted" aria-hidden="true" />
                                 <div className="itin-spine-col" aria-hidden="true">
                                   <span className="itin-track" style={{ background: prod.stroke }} />
                                 </div>
                                 <div className="itin-sub-body">
-                                  {boardingSug ? (() => {
-                                    const sector = boardingSug.sector_range?.trim();
-                                    const coach = boardingSug.coach_range?.trim();
-                                    const portionNote = boardingSug.portion_note?.trim();
-                                    const savingsTxt = formatBoardingSavings(boardingSug);
-                                    const isBoardingOpen = Boolean(expandedBoardingLegs[li]);
-                                    const boardingDetailsId = `boarding-details-${li}`;
-                                    return (
-                                      <div
-                                        className="itin-boarding-strip"
-                                        data-testid="boarding-suggestion"
-                                        data-boarding-tier={boardingSug.tier}
-                                        data-expanded={isBoardingOpen ? 'true' : 'false'}
-                                      >
-                                        <button
-                                          type="button"
-                                          className="itin-boarding-toggle"
-                                          aria-expanded={isBoardingOpen}
-                                          aria-controls={boardingDetailsId}
-                                          title={!isBoardingOpen && boardingSug.rationale ? boardingSug.rationale : undefined}
-                                          onClick={() =>
-                                            setExpandedBoardingLegs((prev) => ({
-                                              ...prev,
-                                              [li]: !prev[li],
-                                            }))
-                                          }
-                                        >
-                                          <span className="itin-boarding-main">
-                                            <span className="itin-boarding-primary">
-                                              <IconBoarding size={13} />
-                                              <span>{formatBoardingBucket(boardingSug.bucket)}</span>
-                                            </span>
-                                            <span className="itin-boarding-savings">{savingsTxt}</span>
-                                          </span>
-                                          <IconExpandMore size={16} className="itin-boarding-chevron" />
-                                        </button>
-                                        <div
-                                          id={boardingDetailsId}
-                                          className={`itin-boarding-collapse${isBoardingOpen ? ' is-open' : ''}`}
-                                          aria-hidden={!isBoardingOpen}
-                                        >
-                                          <div className="itin-boarding-collapse-inner">
-                                            <div className="itin-boarding-details">
-                                              <div className="itin-boarding-meta">
-                                                <span className={`itin-boarding-tier is-${boardingSug.tier}`}>
-                                                  {boardingTierLabel(boardingSug.tier)}
-                                                </span>
-                                                {sector && (
-                                                  <span className="itin-boarding-detail">Sectors {sector}</span>
-                                                )}
-                                                {coach && (
-                                                  <span className="itin-boarding-detail">Coaches {coach}</span>
-                                                )}
-                                                {portionNote && (
-                                                  <span className="itin-boarding-portion">{portionNote}</span>
-                                                )}
-                                              </div>
-                                              {boardingSug.rationale && (
-                                                <div className="itin-boarding-rationale">{boardingSug.rationale}</div>
-                                              )}
-                                            </div>
-                                          </div>
-                                        </div>
-                                      </div>
-                                    );
-                                  })() : portionWarn ? (
-                                    <div className="itin-portion-warning" data-testid="portion-warning" role="note">
-                                      <IconWarning size={13} />
-                                      <span>{portionWarn}</span>
-                                    </div>
-                                  ) : null}
+                                  <div className="itin-portion-warning" data-testid="portion-warning" role="note">
+                                    <IconWarning size={13} />
+                                    <span>{portionWarn}</span>
+                                  </div>
                                 </div>
                               </div>
                             )}
@@ -1374,6 +1341,18 @@ export function ConnectionDetailRoute() {
                                   {lg.is_delayed_earlier_catch && (
                                     <span className="badge badge-mid">Earlier delayed train</span>
                                   )}
+                                  {showCollapsedBoardingBadge && boardingSug && !isInlineOpen && (
+                                    <span
+                                      className="itin-boarding-pill"
+                                      data-testid="boarding-suggestion"
+                                      data-boarding-tier={boardingSug.tier}
+                                      title={`${formatBoardingBucket(boardingSug.bucket)} · ${formatBoardingCloser(boardingSug)}`}
+                                      aria-label={`${formatBoardingBucket(boardingSug.bucket)}, ${formatBoardingCloser(boardingSug)}`}
+                                    >
+                                      <IconBoarding size={12} />
+                                      <span>{formatBoardingBucket(boardingSug.bucket)}</span>
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="itin-mid-actions">
                                   {hasInlineStops ? (
@@ -1414,6 +1393,47 @@ export function ConnectionDetailRoute() {
                             {/* Inline Expanded Intermediate Stops (SEPARATE arr & dep rows) */}
                             {isInlineOpen && (
                               <div className="itin-inline-stops">
+                                {boardingSug && (() => {
+                                  const sector = boardingSug.sector_range?.trim();
+                                  const coach = boardingSug.coach_range?.trim();
+                                  const portionNote = boardingSug.portion_note?.trim();
+                                  const closerTxt = formatBoardingCloser(boardingSug);
+                                  return (
+                                    <div
+                                      className="itin-boarding-guidance-box"
+                                      data-testid="boarding-suggestion"
+                                      data-boarding-tier={boardingSug.tier}
+                                    >
+                                      <div className="itin-boarding-guidance-head">
+                                        <span className="itin-boarding-primary">
+                                          <IconBoarding size={13} />
+                                          <span>{formatBoardingBucket(boardingSug.bucket)}</span>
+                                        </span>
+                                        <span className="itin-boarding-closer">{closerTxt}</span>
+                                      </div>
+                                      <div className="itin-boarding-meta">
+                                        <span className={`itin-boarding-tier is-${boardingSug.tier}`}>
+                                          {boardingTierLabel(boardingSug.tier)}
+                                        </span>
+                                        {sector && (
+                                          <span className="itin-boarding-detail">Sectors {sector}</span>
+                                        )}
+                                        {coach && (
+                                          <span className="itin-boarding-detail">Coaches {coach}</span>
+                                        )}
+                                      </div>
+                                      {boardingSug.rationale && (
+                                        <div className="itin-boarding-rationale">{boardingSug.rationale}</div>
+                                      )}
+                                      {portionNote && (
+                                        <div className="itin-portion-warning" data-testid="portion-warning" role="note">
+                                          <IconWarning size={13} />
+                                          <span>{portionNote}</span>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
                                 {inlineEntry?.isRevalidating && !inlineEntry?.data && (
                                   <div aria-busy="true">
                                     <span className="sr-only">Loading intermediate stops…</span>
@@ -1638,8 +1658,8 @@ export function ConnectionDetailRoute() {
                               : hubShort;
                             const defWalk = tn.default_walk_min ?? tn.min_transfer_min;
                             const floorWalk = tn.floor_walk_min ?? 2;
-                            const ovWalkMin = hubWalks[ovKey]?.walkMin;
-                            const isResettingWalk = ovWalkMin == null && Boolean(tn.is_user_override && loading);
+                            const ovWalkMin = ovWalkForLeg;
+                            const isResettingWalk = isResettingForLeg;
                             const isWalkPending = isTransferWalkPending(tn, ovWalkMin, loading);
                             const activeWalkMin = ovWalkMin ?? (isResettingWalk ? defWalk : tn.min_transfer_min);
                             const isCustomWalk = ovWalkMin != null || Boolean(tn.is_user_override && !loading);
@@ -1714,15 +1734,42 @@ export function ConnectionDetailRoute() {
                                     Math.min(100, Math.round((activeWalkMin / Math.max(effBuf, activeWalkMin)) * 100))
                                   );
                             const marginPct = 100 - walkPct;
+                            const isTight = isTightTransfer(it, tn, li, activeWalkMin, activeSimTripIds);
+                            const isBadRisk = isWalkTooLong || isSimBrokenTransfer || risk?.level === 'bad';
+                            const isMidRisk = !isBadRisk && risk?.level === 'mid';
+                            const isRisky = isBadRisk || isMidRisk;
+                            const hasFallbackForTransfer =
+                              (tn.fallbacks?.length || 0) > 0 &&
+                              scenarios.some((s) => s.id === `T${li}F0`);
                             const selectTransfer = () => {
                               setSelectedTransferIdx(li);
                               setSelectedHistOutcome(0);
                               setHistTab('transfer');
                             };
+                            const openRiskyFallback = () => {
+                              setSelectedTransferIdx(li);
+                              if (hasFallbackForTransfer) {
+                                setSelectedCaseId(`T${li}F0`);
+                                setSelectedHistOutcome(1);
+                                document.getElementById('cascade-section')?.scrollIntoView({
+                                  behavior: 'smooth',
+                                  block: 'nearest',
+                                });
+                              } else {
+                                setSelectedHistOutcome(0);
+                                setHistTab('transfer');
+                              }
+                            };
+                            const rawBarReason =
+                              isWalkTooLong && risk?.reason && !risk.reason.toLowerCase().includes('walk')
+                                ? `Walk (${activeWalkMin}m) exceeds ${effBuf}m buffer · ${risk.reason}`
+                                : isWalkTooLong
+                                ? `Walk (${activeWalkMin}m) exceeds ${effBuf}m buffer`
+                                : risk?.reason || '';
                             const barNote =
                               tn.is_delayed_earlier_catch
-                                ? risk?.level === 'bad' && risk.reason
-                                  ? { text: risk.reason, color: trClr, bold: true }
+                                ? (risk?.level === 'bad' || isWalkTooLong) && rawBarReason
+                                  ? { text: rawBarReason, color: trClr, bold: true }
                                   : (tn.recovery_miss_prob ?? 0) > 0.02
                                   ? {
                                       text: `${pct(tn.recovery_miss_prob || 0)} miss risk if train recovers`,
@@ -1730,12 +1777,16 @@ export function ConnectionDetailRoute() {
                                       bold: false,
                                     }
                                   : null
-                                : risk?.reason
-                                ? { text: risk.reason, color: trClr, bold: risk.level === 'bad' }
+                                : rawBarReason
+                                ? { text: rawBarReason, color: trClr, bold: risk?.level === 'bad' || isWalkTooLong }
                                 : null;
 
                             return (
-                              <div className={`itin-transfer-wrap ${li === selectedTransferIdx ? 'is-selected' : ''}`}>
+                              <div
+                                className={`itin-transfer-wrap${li === selectedTransferIdx ? ' is-selected' : ''}${
+                                  isBadRisk && !hasCanceledLeg ? ' is-risk-bad' : isMidRisk && !hasCanceledLeg ? ' is-risk-mid' : ''
+                                }`}
+                              >
                                 <div className="itin-transfer-row itin-transfer-ledger">
                                   <div className="ledger-span2-muted">
                                     {isSimDelayDropped
@@ -1795,22 +1846,32 @@ export function ConnectionDetailRoute() {
                                                 : trTone
                                             } itin-catch-btn`}
                                             aria-busy={isWalkPending && !hasCanceledLeg && !isSimDelayDropped ? true : undefined}
-                                            onClick={selectTransfer}
-                                            aria-label={`Select ${hubShort} transfer risk (${
-                                              hasCanceledLeg
-                                                ? risk?.reason || 'Canceled'
-                                                : isSimDelayDropped
-                                                ? isSimBrokenTransfer
-                                                  ? 'Missed under what-if delay'
-                                                  : 'Unavailable under what-if delay'
-                                                : isWalkPending
-                                                ? 'Updating transfer odds'
-                                                : isWalkTooLong
-                                                ? 'Infeasible with custom walk'
-                                                : tn.catch_prob != null
-                                                ? `${pct(tn.catch_prob)} catch`
-                                                : fcLabel.short
-                                            })`}
+                                            onClick={isRisky && hasFallbackForTransfer && !hasCanceledLeg && !isSimDelayDropped ? openRiskyFallback : selectTransfer}
+                                            aria-label={
+                                              isRisky && hasFallbackForTransfer && !hasCanceledLeg && !isSimDelayDropped
+                                                ? `View Plan B recovery for ${hubShort} (${
+                                                    isWalkTooLong
+                                                      ? 'Too tight'
+                                                      : tn.catch_prob != null
+                                                      ? `${pct(tn.catch_prob)} catch`
+                                                      : fcLabel.short
+                                                  })`
+                                                : `Select ${hubShort} transfer risk (${
+                                                    hasCanceledLeg
+                                                      ? risk?.reason || 'Canceled'
+                                                      : isSimDelayDropped
+                                                      ? isSimBrokenTransfer
+                                                        ? 'Missed under what-if delay'
+                                                        : 'Unavailable under what-if delay'
+                                                      : isWalkPending
+                                                      ? 'Updating transfer odds'
+                                                      : isWalkTooLong
+                                                      ? 'Infeasible with custom walk'
+                                                      : tn.catch_prob != null
+                                                      ? `${pct(tn.catch_prob)} catch`
+                                                      : fcLabel.short
+                                                  })`
+                                            }
                                           >
                                             {hasCanceledLeg
                                               ? 'Unavailable'
@@ -1821,15 +1882,24 @@ export function ConnectionDetailRoute() {
                                               : isWalkPending
                                               ? 'Updating…'
                                               : isWalkTooLong
-                                              ? 'Too tight'
+                                              ? hasFallbackForTransfer
+                                                ? 'Too tight · Alt'
+                                                : 'Too tight'
                                               : tn.catch_prob != null
-                                              ? `${pct(tn.catch_prob)} catch`
+                                              ? isRisky && hasFallbackForTransfer
+                                                ? `${pct(tn.catch_prob)} · Alt`
+                                                : `${pct(tn.catch_prob)} catch`
+                                              : isBadRisk && hasFallbackForTransfer
+                                              ? 'At risk · Alt'
+                                              : isRisky && hasFallbackForTransfer
+                                              ? `${fcLabel.short} · Alt`
                                               : fcLabel.short}
                                           </button>
                                           {!hasCanceledLeg &&
                                             !isSimDelayDropped &&
                                             !isWalkPending &&
                                             !isWalkTooLong &&
+                                            isTight &&
                                             showBoardingTips &&
                                             shouldShowGuidedCatchHint(tn) && (
                                             <span
@@ -1847,8 +1917,8 @@ export function ConnectionDetailRoute() {
                                       type="button"
                                       className="itin-tr-bar-btn"
                                       data-tr-idx={li}
-                                      aria-pressed={li === selectedTransferIdx}
-                                      aria-label={`Inspect ${hubShort} transfer risk: ${
+                                      aria-expanded={isEditingWalk}
+                                      aria-label={`Inspect ${hubShort} transfer options: ${
                                         hasCanceledLeg
                                           ? risk?.reason || 'Canceled'
                                           : isSimDelayDropped
@@ -1859,7 +1929,10 @@ export function ConnectionDetailRoute() {
                                           ? marginLabel
                                           : `${fmtTransferSpan(effBuf)} transfer, ${marginLabel}`
                                       }`}
-                                      onClick={selectTransfer}
+                                      onClick={() => {
+                                        selectTransfer();
+                                        setEditingWalkIdx(isEditingWalk ? null : li);
+                                      }}
                                     >
                                       <div className="itin-tr-split-bar" aria-hidden="true">
                                         <span className="itin-tr-bar-walk" style={{ width: `${walkPct}%` }} />
@@ -1945,6 +2018,15 @@ export function ConnectionDetailRoute() {
                                           default {defWalk}m · min ~{floorWalk}m
                                         </span>
                                         <span className="walk-stepper-actions">
+                                          {hasFallbackForTransfer && !hasCanceledLeg && !isSimDelayDropped && (
+                                            <button
+                                              type="button"
+                                              className="btn btn-tonal btn-sm walk-planb-btn"
+                                              onClick={openRiskyFallback}
+                                            >
+                                              Plan B recovery
+                                            </button>
+                                          )}
                                           {isCustomWalk && (
                                             <button
                                               type="button"
