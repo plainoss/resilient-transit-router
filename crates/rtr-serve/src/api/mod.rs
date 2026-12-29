@@ -62,6 +62,11 @@ pub async fn livez() -> Json<serde_json::Value> {
     Json(json!({"status": "alive"}))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ReadyzParams {
+    pub mode: Option<String>,
+}
+
 #[derive(Serialize)]
 struct ReadyBody {
     ready: bool,
@@ -76,33 +81,74 @@ struct ReadyBody {
     rt: RtStatus,
     generations: Generations,
     mode: &'static str,
+    draining: bool,
 }
 
 /// `GET /readyz` — 503 with explicit `degraded_reason` when not ready.
-pub async fn readyz(State(state): Shared) -> Response {
-    let a = assess(&state, state.now());
-    state.note_readiness(a.ready, a.degraded_reason);
-    let status = if a.ready {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
+///
+/// Accepts optional `?mode=strict|traffic` (default `strict`, backward compatible).
+/// In `traffic` mode, `ready` tracks `timetable_loaded` (while keeping truthful
+/// `degraded`, `degraded_reason`, and `degraded_flags`). When the process is
+/// draining, `/readyz` always returns `503` with `draining: true`.
+pub async fn readyz(
+    State(state): Shared,
+    Query(params): Query<ReadyzParams>,
+) -> Result<Response, ApiError> {
+    let traffic_mode = match params.mode.as_deref().map(str::trim) {
+        None | Some("") => false,
+        Some(raw) if raw.eq_ignore_ascii_case("strict") => false,
+        Some(raw) if raw.eq_ignore_ascii_case("traffic") => true,
+        Some(raw) => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid mode {raw:?}: expected strict or traffic"
+            )));
+        }
     };
+    let a = assess(&state, state.now());
+    // Always track the strict assessment so alternating ?mode=strict/traffic probes never flap health_rev.
+    state.note_readiness(a.ready, a.degraded_reason);
     let mode = if a.degraded_flags.contains(&"no_forecast_allowed") {
         "no_forecast_allowed"
     } else {
         "full"
     };
-    let degraded_reason = a.degraded_reason_str();
     let far_tier_ready = state.world.far_tier_ready();
     let forecast_warming = !far_tier_ready;
-    (
+    let draining = state.is_draining();
+    let (ready, degraded, degraded_reason, degraded_flags) = if draining {
+        let mut flags = a.degraded_flags;
+        if !flags.contains(&"draining") {
+            flags.push("draining");
+        }
+        (false, true, "draining", flags)
+    } else if traffic_mode {
+        (
+            a.timetable_loaded,
+            a.degraded,
+            a.degraded_reason_str(),
+            a.degraded_flags,
+        )
+    } else {
+        (
+            a.ready,
+            a.degraded,
+            a.degraded_reason_str(),
+            a.degraded_flags,
+        )
+    };
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    Ok((
         status,
         [(header::CACHE_CONTROL, "no-store")],
         Json(ReadyBody {
-            ready: a.ready,
-            degraded: a.degraded,
+            ready,
+            degraded,
             degraded_reason,
-            degraded_flags: a.degraded_flags,
+            degraded_flags,
             inference_failed: a.inference_failed,
             far_tier_ready,
             forecast_warming,
@@ -111,9 +157,10 @@ pub async fn readyz(State(state): Shared) -> Response {
             rt: a.rt,
             generations: a.generations,
             mode,
+            draining,
         }),
     )
-        .into_response()
+        .into_response())
 }
 
 #[derive(Serialize)]
@@ -542,10 +589,10 @@ pub async fn rt_refresh(State(state): Shared) -> Response {
     state.emit_world_event();
     let now = state.now();
     let a = assess(&state, now);
-    let overlay = state.world.overlay();
-    let canceled_trips = overlay.count_cancelled();
-    let skipped_stop_events = overlay.count_skipped_stop_events();
-    let trips_with_skipped_stops = overlay.count_trips_with_skipped_stops();
+    let counts = state.world.overlay_counts();
+    let canceled_trips = counts.cancelled_trips;
+    let skipped_stop_events = counts.skipped_stop_events;
+    let trips_with_skipped_stops = counts.trips_with_skipped_stops;
     let body = RtRefreshBody {
         status: "accepted",
         triggered: true,
@@ -859,13 +906,22 @@ pub async fn trip(
             is_horizon = true;
             Some((tidx, juid))
         } else if let Some(d) = parsed_date.filter(|&d| horizon.covers_date(d)) {
-            let tt_cfg = state.world.transfer_times();
-            let pl = state.world.platform_layouts();
+            let state_for_horizon = Arc::clone(&state);
             let tid_owned = trip_id_raw.map(str::to_string);
             let juid_owned = juid_raw.map(str::to_string);
             let h_clone = Arc::clone(&horizon);
             let loaded = tokio::task::spawn_blocking(move || {
-                h_clone.get_or_materialize(d, false, tt_cfg.as_deref(), pl.as_ref())
+                let (tt_cfg, pl, expected_epoch) = state_for_horizon
+                    .world
+                    .horizon_configs_for(&h_clone)
+                    .map_err(map_snapshot_err)?;
+                h_clone.get_or_materialize_at_epoch(
+                    d,
+                    false,
+                    tt_cfg.as_deref(),
+                    pl.as_ref(),
+                    Some(expected_epoch),
+                )
             })
             .await
             .map_err(|e| ApiError::Internal(format!("horizon trip task failed: {e}")))??;
@@ -1283,123 +1339,129 @@ pub async fn bottlenecks(
         return Ok(resp);
     }
 
-    let tt = &snapshot.timetable;
-    let overlay = &snapshot.overlay;
+    let min_events_param = params.min_events;
+    let boot_id = state.world.boot_id().to_string();
+    let (json_str, etag) =
+        tokio::task::spawn_blocking(move || -> Result<(String, String), ApiError> {
+            let tt = &snapshot.timetable;
+            let overlay = &snapshot.overlay;
 
-    let mut aggs: Vec<StationAgg> = vec![StationAgg::default(); tt.clusters().len()];
-    for (&trip_idx, tr) in &overlay.trips {
-        let stops = tt.stops_of_trip(trip_idx);
-        let trip_canceled = tr.state.is_unavailable();
-        let mut prev_delay_min: Option<f64> = None;
-        for (pos, &stop_idx) in stops.iter().enumerate() {
-            let Some(cidx) = tt.cluster_of(stop_idx) else {
-                continue;
-            };
-            let ev_unavailable = trip_canceled || overlay.is_unavailable(trip_idx, pos);
-            let delay_sec = if ev_unavailable {
-                None
+            let mut aggs: Vec<StationAgg> = vec![StationAgg::default(); tt.clusters().len()];
+            for (&trip_idx, tr) in &overlay.trips {
+                let stops = tt.stops_of_trip(trip_idx);
+                let trip_canceled = tr.state.is_unavailable();
+                let mut prev_delay_min: Option<f64> = None;
+                for (pos, &stop_idx) in stops.iter().enumerate() {
+                    let Some(cidx) = tt.cluster_of(stop_idx) else {
+                        continue;
+                    };
+                    let ev_unavailable = trip_canceled || overlay.is_unavailable(trip_idx, pos);
+                    let delay_sec = if ev_unavailable {
+                        None
+                    } else {
+                        overlay
+                            .dep_delay_sec(trip_idx, pos)
+                            .or_else(|| overlay.arr_delay_sec(trip_idx, pos))
+                    };
+                    if !ev_unavailable && delay_sec.is_none() {
+                        continue;
+                    }
+                    let Some(agg) = aggs.get_mut(cidx.idx()) else {
+                        continue;
+                    };
+                    agg.n_events = agg.n_events.saturating_add(1);
+                    if ev_unavailable {
+                        agg.n_canceled = agg.n_canceled.saturating_add(1);
+                        prev_delay_min = None;
+                    } else if let Some(d_sec) = delay_sec {
+                        let d_min = f64::from(d_sec) / 60.0;
+                        agg.n_delayed_obs = agg.n_delayed_obs.saturating_add(1);
+                        agg.delay_sum_min += d_min.max(0.0);
+                        if d_min > 5.0 {
+                            agg.n_gt5 = agg.n_gt5.saturating_add(1);
+                        }
+                        if d_min > 15.0 {
+                            agg.n_gt15 = agg.n_gt15.saturating_add(1);
+                        }
+                        let added = prev_delay_min.map_or(0.0, |p| (d_min - p).max(0.0));
+                        agg.added_delay_sum_min += added;
+                        prev_delay_min = Some(d_min);
+                    }
+                }
+            }
+
+            let (chosen_min_events, min_events_filter) = if auto {
+                let picked = AUTO_BOTTLENECK_THRESHOLDS
+                    .into_iter()
+                    .find(|&thr| aggs.iter().any(|a| a.n_events >= thr));
+                (picked, picked.unwrap_or(u64::MAX))
             } else {
-                overlay
-                    .dep_delay_sec(trip_idx, pos)
-                    .or_else(|| overlay.arr_delay_sec(trip_idx, pos))
+                let m = min_events_param.unwrap_or(1);
+                (Some(m), m)
             };
-            if !ev_unavailable && delay_sec.is_none() {
-                continue;
-            }
-            let Some(agg) = aggs.get_mut(cidx.idx()) else {
-                continue;
+
+            let mut rows: Vec<BottleneckRow> = aggs
+                .into_iter()
+                .enumerate()
+                .filter(|(_, a)| a.n_events >= min_events_filter)
+                .filter_map(|(ci, a)| {
+                    let cl = tt.cluster(rtr_timetable::ClusterIdx(ci as u32))?;
+                    let n_total = a.n_events.max(1) as f64;
+                    let n_obs = a.n_delayed_obs.max(1) as f64;
+                    Some(BottleneckRow {
+                        station_key: cl.id.canonical_key(),
+                        name: cl.name.clone(),
+                        n_events: a.n_events,
+                        avg_delay: if a.n_delayed_obs > 0 {
+                            a.delay_sum_min / n_obs
+                        } else {
+                            0.0
+                        },
+                        avg_added_delay: if a.n_delayed_obs > 0 {
+                            a.added_delay_sum_min / n_obs
+                        } else {
+                            0.0
+                        },
+                        p_gt5: a.n_gt5 as f64 / n_total,
+                        p_gt15: a.n_gt15 as f64 / n_total,
+                        cancel_rate: a.n_canceled as f64 / n_total,
+                        rho: 0.0,
+                    })
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                b.avg_added_delay
+                    .total_cmp(&a.avg_added_delay)
+                    .then_with(|| b.avg_delay.total_cmp(&a.avg_delay))
+                    .then_with(|| b.n_events.cmp(&a.n_events))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            rows.truncate(limit);
+
+            let mode_tag = if auto {
+                "auto".to_string()
+            } else {
+                min_events_filter.to_string()
             };
-            agg.n_events = agg.n_events.saturating_add(1);
-            if ev_unavailable {
-                agg.n_canceled = agg.n_canceled.saturating_add(1);
-                prev_delay_min = None;
-            } else if let Some(d_sec) = delay_sec {
-                let d_min = f64::from(d_sec) / 60.0;
-                agg.n_delayed_obs = agg.n_delayed_obs.saturating_add(1);
-                agg.delay_sum_min += d_min.max(0.0);
-                if d_min > 5.0 {
-                    agg.n_gt5 = agg.n_gt5.saturating_add(1);
-                }
-                if d_min > 15.0 {
-                    agg.n_gt15 = agg.n_gt15.saturating_add(1);
-                }
-                let added = prev_delay_min.map_or(0.0, |p| (d_min - p).max(0.0));
-                agg.added_delay_sum_min += added;
-                prev_delay_min = Some(d_min);
-            }
-        }
-    }
-
-    let (chosen_min_events, min_events_filter) = if auto {
-        let picked = AUTO_BOTTLENECK_THRESHOLDS
-            .into_iter()
-            .find(|&thr| aggs.iter().any(|a| a.n_events >= thr));
-        (picked, picked.unwrap_or(u64::MAX))
-    } else {
-        let m = params.min_events.unwrap_or(1);
-        (Some(m), m)
-    };
-
-    let mut rows: Vec<BottleneckRow> = aggs
-        .into_iter()
-        .enumerate()
-        .filter(|(_, a)| a.n_events >= min_events_filter)
-        .filter_map(|(ci, a)| {
-            let cl = tt.cluster(rtr_timetable::ClusterIdx(ci as u32))?;
-            let n_total = a.n_events.max(1) as f64;
-            let n_obs = a.n_delayed_obs.max(1) as f64;
-            Some(BottleneckRow {
-                station_key: cl.id.canonical_key(),
-                name: cl.name.clone(),
-                n_events: a.n_events,
-                avg_delay: if a.n_delayed_obs > 0 {
-                    a.delay_sum_min / n_obs
-                } else {
-                    0.0
-                },
-                avg_added_delay: if a.n_delayed_obs > 0 {
-                    a.added_delay_sum_min / n_obs
-                } else {
-                    0.0
-                },
-                p_gt5: a.n_gt5 as f64 / n_total,
-                p_gt15: a.n_gt15 as f64 / n_total,
-                cancel_rate: a.n_canceled as f64 / n_total,
-                rho: 0.0,
-            })
+            let etag = format!(
+                "W/\"bn-{boot_id}-{}-{}-{limit}-{mode_tag}\"",
+                snapshot.generations.timetable, snapshot.generations.overlay,
+            );
+            let json_str = if auto {
+                let env = BottlenecksEnvelope {
+                    generations: snapshot.generations,
+                    feed_ts: overlay.snapshot_ts.map_or(0, EpochSec::get),
+                    min_events_used: chosen_min_events,
+                    rows,
+                };
+                serde_json::to_string(&env).map_err(|e| ApiError::Internal(e.to_string()))?
+            } else {
+                serde_json::to_string(&rows).map_err(|e| ApiError::Internal(e.to_string()))?
+            };
+            Ok((json_str, etag))
         })
-        .collect();
-    rows.sort_by(|a, b| {
-        b.avg_added_delay
-            .total_cmp(&a.avg_added_delay)
-            .then_with(|| b.avg_delay.total_cmp(&a.avg_delay))
-            .then_with(|| b.n_events.cmp(&a.n_events))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    rows.truncate(limit);
-
-    let mode_tag = if auto {
-        "auto".to_string()
-    } else {
-        min_events_filter.to_string()
-    };
-    let etag = format!(
-        "W/\"bn-{}-{}-{}-{limit}-{mode_tag}\"",
-        state.world.boot_id(),
-        snapshot.generations.timetable,
-        snapshot.generations.overlay,
-    );
-    let json_str = if auto {
-        let env = BottlenecksEnvelope {
-            generations: snapshot.generations,
-            feed_ts: overlay.snapshot_ts.map_or(0, EpochSec::get),
-            min_events_used: chosen_min_events,
-            rows,
-        };
-        serde_json::to_string(&env).map_err(|e| ApiError::Internal(e.to_string()))?
-    } else {
-        serde_json::to_string(&rows).map_err(|e| ApiError::Internal(e.to_string()))?
-    };
+        .await
+        .map_err(|e| ApiError::Internal(format!("bottlenecks task failed: {e}")))??;
     let json_arc: Arc<str> = Arc::from(json_str.as_str());
     let etag_arc: Arc<str> = Arc::from(etag.as_str());
     state
@@ -6094,11 +6156,15 @@ fn apply_non_today_live_scoping(
     }
 }
 
-pub(crate) fn snapshot_or_err(state: &AppState) -> Result<WorldSnapshot, ApiError> {
-    state.world.snapshot().map_err(|e| match e {
+fn map_snapshot_err(e: SnapshotError) -> ApiError {
+    match e {
         SnapshotError::Unloaded => ApiError::Unavailable("timetable not loaded".to_string()),
         SnapshotError::Busy => ApiError::Unavailable("timetable swap in progress".to_string()),
-    })
+    }
+}
+
+pub(crate) fn snapshot_or_err(state: &AppState) -> Result<WorldSnapshot, ApiError> {
+    state.world.snapshot().map_err(map_snapshot_err)
 }
 
 /// `POST /api/route` — body is a typed [`QueryRequest`] (strict; `400` on any
@@ -6462,18 +6528,22 @@ async fn execute_route(
 
     let (snapshot, req, permit, horizon_day) = if let Some((horizon, h_date)) = horizon_candidate {
         let include_next_day = req.max_dep.get() >= day_anchor.saturating_add(86_400);
-        let tt_cfg = state.world.transfer_times();
-        let pl = state.world.platform_layouts();
+        let state_for_horizon = Arc::clone(state);
         let primary_tt = Arc::clone(&snapshot.timetable);
         let base_fc = Arc::clone(&snapshot.forecast);
         let orig_req = req;
         let h_clone = Arc::clone(&horizon);
         let (h_snap, h_req, permit, day) = tokio::task::spawn_blocking(move || {
-            let day = h_clone.get_or_materialize(
+            let (tt_cfg, pl, expected_epoch) = state_for_horizon
+                .world
+                .horizon_configs_for(&h_clone)
+                .map_err(map_snapshot_err)?;
+            let day = h_clone.get_or_materialize_at_epoch(
                 h_date,
                 include_next_day,
                 tt_cfg.as_deref(),
                 pl.as_ref(),
+                Some(expected_epoch),
             )?;
             let h_origin = crate::horizon::resolve_cluster_on_horizon(
                 &primary_tt,
@@ -6535,36 +6605,16 @@ async fn execute_route(
     const MAX_API_ITINERARIES: usize = 40;
     let effective_limit = req.limit.unwrap_or(MAX_API_ITINERARIES);
     let has_sim = !req.sim.is_empty();
-    let sim_rt = if has_sim {
-        Some(build_simulated_rt(&snapshot, &req.sim, now))
-    } else {
-        None
-    };
-    let effective_overlay = sim_rt
-        .as_ref()
-        .map_or_else(|| Arc::clone(&snapshot.overlay), |s| Arc::clone(&s.overlay));
-    let effective_extra = sim_rt.as_ref().map_or_else(
-        || Arc::clone(&snapshot.extra_routes),
-        |s| Arc::clone(&s.extra_routes),
-    );
-    let effective_pos = sim_rt.as_ref().map_or_else(
-        || Arc::clone(&snapshot.route_max_pos_delay),
-        |s| Arc::clone(&s.route_max_pos_delay),
-    );
-    let effective_neg = sim_rt.as_ref().map_or_else(
-        || Arc::clone(&snapshot.route_max_neg_delay),
-        |s| Arc::clone(&s.route_max_neg_delay),
-    );
-    let job_overlay = Arc::clone(&effective_overlay);
-    let job_extra = Arc::clone(&effective_extra);
-    let job_pos = Arc::clone(&effective_pos);
-    let job_neg = Arc::clone(&effective_neg);
-    let job_sim_trip_idxs = sim_rt
-        .as_ref()
-        .map_or_else(HashSet::new, |s| s.simulated_trip_idxs.clone());
-    let job_sim_juids = sim_rt
-        .as_ref()
-        .map_or_else(HashSet::new, |s| s.simulated_juids.clone());
+
+    struct PhaseTimings {
+        corridor_ms: f64,
+        discover_ms: f64,
+        prune_ms: f64,
+        mc_ms: f64,
+        hub_fallback_ms: f64,
+        n_raw: usize,
+        n_pruned: usize,
+    }
 
     let job_state = Arc::clone(state);
     let job_snapshot = snapshot.clone();
@@ -6572,267 +6622,297 @@ async fn execute_route(
     let job_future_scorer = future_scorer;
     let job_horizon_day = horizon_day;
     let job_primary_epoch = if is_horizon { 0 } else { state.world.epoch() };
-    let (route, boarding_by_itin, phase_timings, anchored_overrides, hub_fallbacks) =
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let t_corr = Instant::now();
-            let view = TimetableRtView::new_cached(
-                &job_snapshot.timetable,
-                &job_overlay,
-                &job_snapshot.coupling_index,
-                &job_extra,
-                &job_pos,
-                &job_neg,
-            )
-            .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
-            .with_user_hub_walks(has_user_walks.then_some(&*job_user_walks))
-            .with_platform_layouts(job_snapshot.platform_layouts.as_deref())
-            .with_trip_juids(Some(&job_snapshot.trip_juids));
-            let dest_key = job_req.destination.canonical_key();
-            let bypass_corridor_cache = has_user_walks || has_sim;
-            let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
-                // Requests WITH user walk overrides or stateless `sim` bypass `CorridorCache`
-                // entirely (neither read nor written): the cache key is `(destination, mode)`.
-                let cached = if bypass_corridor_cache {
-                    None
-                } else {
-                    job_snapshot.corridor_cache.get(&dest_key, job_req.mode)
-                };
-                if let Some(cached) = cached {
-                    Some(cached)
-                } else {
-                    let built = match job_snapshot.static_corridors.for_mode(job_req.mode) {
-                        Some(static_g) if !has_sim => {
-                            Arc::new(compute_backward_corridor_bound_with_static(
-                                &view,
-                                &static_g,
-                                &job_req.destination,
-                                job_state.routing_config.raptor.corridor_config,
-                            ))
-                        }
-                        _ => Arc::new(compute_backward_corridor_bound(
+    let (
+        route,
+        boarding_by_itin,
+        phase_timings,
+        anchored_overrides,
+        hub_fallbacks,
+        effective_overlay,
+        sim_cancelled,
+        simulated_trip_ids,
+    ) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let sim_rt = if has_sim {
+            Some(build_simulated_rt(&job_snapshot, &job_req.sim, now))
+        } else {
+            None
+        };
+        let (
+            job_overlay,
+            job_extra,
+            job_pos,
+            job_neg,
+            sim_cancelled,
+            simulated_trip_ids,
+            job_sim_trip_idxs,
+            job_sim_juids,
+        ) = match sim_rt {
+            Some(s) => (
+                s.overlay,
+                s.extra_routes,
+                s.route_max_pos_delay,
+                s.route_max_neg_delay,
+                Some(s.cancelled_trips),
+                s.simulated_trip_ids,
+                s.simulated_trip_idxs,
+                s.simulated_juids,
+            ),
+            None => (
+                Arc::clone(&job_snapshot.overlay),
+                Arc::clone(&job_snapshot.extra_routes),
+                Arc::clone(&job_snapshot.route_max_pos_delay),
+                Arc::clone(&job_snapshot.route_max_neg_delay),
+                None,
+                Vec::new(),
+                HashSet::new(),
+                HashSet::new(),
+            ),
+        };
+        let t_corr = Instant::now();
+        let view = TimetableRtView::new_cached(
+            &job_snapshot.timetable,
+            &job_overlay,
+            &job_snapshot.coupling_index,
+            &job_extra,
+            &job_pos,
+            &job_neg,
+        )
+        .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
+        .with_user_hub_walks(has_user_walks.then_some(&*job_user_walks))
+        .with_platform_layouts(job_snapshot.platform_layouts.as_deref())
+        .with_trip_juids(Some(&job_snapshot.trip_juids));
+        let dest_key = job_req.destination.canonical_key();
+        let bypass_corridor_cache = has_user_walks || has_sim;
+        let corridor = if job_state.routing_config.raptor.enable_corridor_pruning {
+            // Requests WITH user walk overrides or stateless `sim` bypass `CorridorCache`
+            // entirely (neither read nor written): the cache key is `(destination, mode)`.
+            let cached = if bypass_corridor_cache {
+                None
+            } else {
+                job_snapshot.corridor_cache.get(&dest_key, job_req.mode)
+            };
+            if let Some(cached) = cached {
+                Some(cached)
+            } else {
+                let built = match job_snapshot.static_corridors.for_mode(job_req.mode) {
+                    Some(static_g) if !has_sim => {
+                        Arc::new(compute_backward_corridor_bound_with_static(
                             &view,
+                            &static_g,
                             &job_req.destination,
-                            job_req.mode,
                             job_state.routing_config.raptor.corridor_config,
-                        )),
-                    };
-                    if !bypass_corridor_cache {
-                        job_snapshot.corridor_cache.insert(
-                            dest_key,
-                            job_req.mode,
-                            Arc::clone(&built),
-                        );
+                        ))
                     }
-                    Some(built)
-                }
-            } else {
-                None
-            };
-            struct PhaseTimings {
-                corridor_ms: f64,
-                discover_ms: f64,
-                prune_ms: f64,
-                mc_ms: f64,
-                hub_fallback_ms: f64,
-                n_raw: usize,
-                n_pruned: usize,
-            }
-            let corridor_ms = t_corr.elapsed().as_secs_f64() * 1e3;
-            let mut routing_cfg = (*job_state.routing_config).clone();
-            if job_req.deadline_min.is_some() {
-                routing_cfg.day_anchor = Some(EpochSec::new(day_anchor));
-            }
-            let forecast = Arc::clone(&job_snapshot.forecast);
-            let noop_formation = NoopFormationProvider;
-            let boarding_ctx = job_snapshot.platform_layouts.as_deref().map(|pl| {
-                BoardingScoringContext::new(&view, pl, &noop_formation)
-                    .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
-            });
-            let (cands, advices_per_cand, discover_ms, prune_ms, n_raw, n_pruned) =
-                job_state.pool.install(|| -> Result<_, ApiError> {
-                    let t_disc = Instant::now();
-                    let mut cands = discover_candidates_with_corridor(
+                    _ => Arc::new(compute_backward_corridor_bound(
                         &view,
-                        &*forecast,
-                        &job_req,
-                        &routing_cfg.raptor,
-                        corridor.as_deref(),
-                    )?;
-                    let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
-                    let n_raw = cands.len();
-                    let t_prune = Instant::now();
-                    let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
-                    let has_resolved_sim =
-                        !job_sim_trip_idxs.is_empty() || !job_sim_juids.is_empty();
-                    if pre_mc_cap <= MAX_PRE_MC_CANDIDATES && !has_resolved_sim {
-                        prune_candidates_pre_mc(&mut cands);
-                    } else {
-                        prune_candidates_pre_mc_to_cap(
-                            &mut cands,
-                            pre_mc_cap,
-                            &job_sim_trip_idxs,
-                            &job_sim_juids,
-                        );
-                    }
-                    let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
-                    let n_pruned = cands.len();
-                    let advices_per_cand: Vec<Vec<LegBoardingAdvice>> = match boarding_ctx.as_ref()
-                    {
-                        Some(bctx) => cands
-                            .iter()
-                            .map(|cand| {
-                                compute_itinerary_boarding_advice(
-                                    bctx,
-                                    &cand.legs,
-                                    job_req.walk_pace,
-                                )
-                            })
-                            .collect(),
-                        None => Vec::new(),
-                    };
-                    Ok((
-                        cands,
-                        advices_per_cand,
-                        discover_ms,
-                        prune_ms,
-                        n_raw,
-                        n_pruned,
-                    ))
-                })?;
-            // Run on-demand future ML scoring outside `job_state.pool.install(...)` so
-            // blocking on `RtrmEngine`'s dedicated rayon pool never ties up a routing worker.
-            let t_mc = Instant::now();
-            let future_cache_ref = match job_horizon_day.as_deref() {
-                Some(day) => Some(&day.future_forecasts),
-                None => Some(job_state.world.future_forecasts()),
-            };
-            let future_lock_ref = match job_horizon_day.as_deref() {
-                Some(day) => Some(&day.future_score_lock),
-                None => Some(job_state.world.future_score_lock()),
-            };
-            let mut combined_overrides = collect_future_forecast_overrides(
-                &job_snapshot.timetable,
-                &job_snapshot.trip_juids,
-                &cands,
-                &*forecast,
-                job_future_scorer.as_deref(),
-                future_cache_ref,
-                future_lock_ref,
-                job_primary_epoch,
-                is_horizon,
-                !forecast_warming,
-                now,
-                job_state.config.forecast_horizon_sec,
-            );
-            let anchored = if !combined_overrides.is_empty() {
-                let with_future =
-                    AnchoredForecastSource::from_overrides(&*forecast, combined_overrides);
-                let live_ov = build_anchored_forecast(
-                    &job_snapshot.timetable,
-                    &job_overlay,
-                    &cands,
-                    &with_future,
-                )
-                .map(AnchoredForecastSource::into_overrides);
-                combined_overrides = with_future.into_overrides();
-                if let Some(ov) = live_ov {
-                    combined_overrides.extend(ov);
-                }
-                Some(AnchoredForecastSource::from_overrides(
-                    &*forecast,
-                    combined_overrides,
-                ))
-            } else {
-                build_anchored_forecast(&job_snapshot.timetable, &job_overlay, &cands, &*forecast)
-            };
-            let (resp, boarding_by_itin) = job_state.pool.install(|| {
-                let precomputed_advices =
-                    (!advices_per_cand.is_empty()).then_some(advices_per_cand.as_slice());
-                let resp = match anchored {
-                    Some(ref a) => score_candidates_with_advices(
-                        cands,
-                        a,
-                        &job_req,
-                        now,
-                        &routing_cfg,
-                        boarding_ctx.as_ref(),
-                        precomputed_advices,
-                    ),
-                    None => score_candidates_with_advices(
-                        cands,
-                        &*forecast,
-                        &job_req,
-                        now,
-                        &routing_cfg,
-                        boarding_ctx.as_ref(),
-                        precomputed_advices,
-                    ),
+                        &job_req.destination,
+                        job_req.mode,
+                        job_state.routing_config.raptor.corridor_config,
+                    )),
                 };
-                let boarding_by_itin: HashMap<String, Vec<LegBoardingAdvice>> = resp
-                    .itineraries
-                    .iter()
-                    .zip(advices_per_cand)
-                    .map(|(it, adv)| (it.id.clone(), adv))
-                    .collect();
-                (resp, boarding_by_itin)
-            });
-            let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
-            // Run hub fallback sub-queries outside `job_state.pool.install(...)` so
-            // `pool.map_parallel` never nests inside an active pool worker.
-            let resp_keep_id = if job_req.include_alternatives {
-                None
-            } else {
-                resp.best_tradeoff_id
-                    .as_deref()
-                    .or_else(|| resp.itineraries.first().map(|i| i.id.as_str()))
-            };
-            let t_hub = Instant::now();
-            let hub_fallbacks = match anchored {
-                Some(ref a) => collect_timetable_hub_fallbacks(
-                    &job_snapshot.timetable,
-                    Some(&job_overlay),
-                    &view,
-                    a,
-                    &job_req,
-                    &routing_cfg.raptor,
-                    corridor.as_deref(),
-                    &resp,
-                    resp_keep_id,
-                    Some(job_state.pool.as_ref()),
-                ),
-                None => collect_timetable_hub_fallbacks(
-                    &job_snapshot.timetable,
-                    Some(&job_overlay),
+                if !bypass_corridor_cache {
+                    job_snapshot
+                        .corridor_cache
+                        .insert(dest_key, job_req.mode, Arc::clone(&built));
+                }
+                Some(built)
+            }
+        } else {
+            None
+        };
+        let corridor_ms = t_corr.elapsed().as_secs_f64() * 1e3;
+        let mut routing_cfg = (*job_state.routing_config).clone();
+        if job_req.deadline_min.is_some() {
+            routing_cfg.day_anchor = Some(EpochSec::new(day_anchor));
+        }
+        let forecast = Arc::clone(&job_snapshot.forecast);
+        let noop_formation = NoopFormationProvider;
+        let boarding_ctx = job_snapshot.platform_layouts.as_deref().map(|pl| {
+            BoardingScoringContext::new(&view, pl, &noop_formation)
+                .with_hub_transfers(job_snapshot.hub_transfers.as_deref())
+        });
+        let (cands, advices_per_cand, discover_ms, prune_ms, n_raw, n_pruned) =
+            job_state.pool.install(|| -> Result<_, ApiError> {
+                let t_disc = Instant::now();
+                let mut cands = discover_candidates_with_corridor(
                     &view,
                     &*forecast,
                     &job_req,
                     &routing_cfg.raptor,
                     corridor.as_deref(),
-                    &resp,
-                    resp_keep_id,
-                    Some(job_state.pool.as_ref()),
-                ),
-            };
-            let hub_fallback_ms = t_hub.elapsed().as_secs_f64() * 1e3;
-            Ok::<_, ApiError>((
-                resp,
-                boarding_by_itin,
-                PhaseTimings {
-                    corridor_ms,
+                )?;
+                let discover_ms = t_disc.elapsed().as_secs_f64() * 1e3;
+                let n_raw = cands.len();
+                let t_prune = Instant::now();
+                let pre_mc_cap = MAX_PRE_MC_CANDIDATES.max(effective_limit);
+                let has_resolved_sim = !job_sim_trip_idxs.is_empty() || !job_sim_juids.is_empty();
+                if pre_mc_cap <= MAX_PRE_MC_CANDIDATES && !has_resolved_sim {
+                    prune_candidates_pre_mc(&mut cands);
+                } else {
+                    prune_candidates_pre_mc_to_cap(
+                        &mut cands,
+                        pre_mc_cap,
+                        &job_sim_trip_idxs,
+                        &job_sim_juids,
+                    );
+                }
+                let prune_ms = t_prune.elapsed().as_secs_f64() * 1e3;
+                let n_pruned = cands.len();
+                let advices_per_cand: Vec<Vec<LegBoardingAdvice>> = match boarding_ctx.as_ref() {
+                    Some(bctx) => cands
+                        .iter()
+                        .map(|cand| {
+                            compute_itinerary_boarding_advice(bctx, &cand.legs, job_req.walk_pace)
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                Ok((
+                    cands,
+                    advices_per_cand,
                     discover_ms,
                     prune_ms,
-                    mc_ms,
-                    hub_fallback_ms,
                     n_raw,
                     n_pruned,
-                },
-                anchored.map(AnchoredForecastSource::into_overrides),
-                hub_fallbacks,
+                ))
+            })?;
+        // Run on-demand future ML scoring outside `job_state.pool.install(...)` so
+        // blocking on `RtrmEngine`'s dedicated rayon pool never ties up a routing worker.
+        let t_mc = Instant::now();
+        let future_cache_ref = match job_horizon_day.as_deref() {
+            Some(day) => Some(&day.future_forecasts),
+            None => Some(job_state.world.future_forecasts()),
+        };
+        let future_lock_ref = match job_horizon_day.as_deref() {
+            Some(day) => Some(&day.future_score_lock),
+            None => Some(job_state.world.future_score_lock()),
+        };
+        let mut combined_overrides = collect_future_forecast_overrides(
+            &job_snapshot.timetable,
+            &job_snapshot.trip_juids,
+            &cands,
+            &*forecast,
+            job_future_scorer.as_deref(),
+            future_cache_ref,
+            future_lock_ref,
+            job_primary_epoch,
+            is_horizon,
+            !forecast_warming,
+            now,
+            job_state.config.forecast_horizon_sec,
+        );
+        let anchored = if !combined_overrides.is_empty() {
+            let with_future =
+                AnchoredForecastSource::from_overrides(&*forecast, combined_overrides);
+            let live_ov = build_anchored_forecast(
+                &job_snapshot.timetable,
+                &job_overlay,
+                &cands,
+                &with_future,
+            )
+            .map(AnchoredForecastSource::into_overrides);
+            combined_overrides = with_future.into_overrides();
+            if let Some(ov) = live_ov {
+                combined_overrides.extend(ov);
+            }
+            Some(AnchoredForecastSource::from_overrides(
+                &*forecast,
+                combined_overrides,
             ))
-        })
-        .await
-        .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
+        } else {
+            build_anchored_forecast(&job_snapshot.timetable, &job_overlay, &cands, &*forecast)
+        };
+        let (resp, boarding_by_itin) = job_state.pool.install(|| {
+            let precomputed_advices =
+                (!advices_per_cand.is_empty()).then_some(advices_per_cand.as_slice());
+            let resp = match anchored {
+                Some(ref a) => score_candidates_with_advices(
+                    cands,
+                    a,
+                    &job_req,
+                    now,
+                    &routing_cfg,
+                    boarding_ctx.as_ref(),
+                    precomputed_advices,
+                ),
+                None => score_candidates_with_advices(
+                    cands,
+                    &*forecast,
+                    &job_req,
+                    now,
+                    &routing_cfg,
+                    boarding_ctx.as_ref(),
+                    precomputed_advices,
+                ),
+            };
+            let boarding_by_itin: HashMap<String, Vec<LegBoardingAdvice>> = resp
+                .itineraries
+                .iter()
+                .zip(advices_per_cand)
+                .map(|(it, adv)| (it.id.clone(), adv))
+                .collect();
+            (resp, boarding_by_itin)
+        });
+        let mc_ms = t_mc.elapsed().as_secs_f64() * 1e3;
+        // Run hub fallback sub-queries outside `job_state.pool.install(...)` so
+        // `pool.map_parallel` never nests inside an active pool worker.
+        let resp_keep_id = if job_req.include_alternatives {
+            None
+        } else {
+            resp.best_tradeoff_id
+                .as_deref()
+                .or_else(|| resp.itineraries.first().map(|i| i.id.as_str()))
+        };
+        let t_hub = Instant::now();
+        let hub_fallbacks = match anchored {
+            Some(ref a) => collect_timetable_hub_fallbacks(
+                &job_snapshot.timetable,
+                Some(&job_overlay),
+                &view,
+                a,
+                &job_req,
+                &routing_cfg.raptor,
+                corridor.as_deref(),
+                &resp,
+                resp_keep_id,
+                Some(job_state.pool.as_ref()),
+            ),
+            None => collect_timetable_hub_fallbacks(
+                &job_snapshot.timetable,
+                Some(&job_overlay),
+                &view,
+                &*forecast,
+                &job_req,
+                &routing_cfg.raptor,
+                corridor.as_deref(),
+                &resp,
+                resp_keep_id,
+                Some(job_state.pool.as_ref()),
+            ),
+        };
+        let hub_fallback_ms = t_hub.elapsed().as_secs_f64() * 1e3;
+        Ok::<_, ApiError>((
+            resp,
+            boarding_by_itin,
+            PhaseTimings {
+                corridor_ms,
+                discover_ms,
+                prune_ms,
+                mc_ms,
+                hub_fallback_ms,
+                n_raw,
+                n_pruned,
+            },
+            anchored.map(AnchoredForecastSource::into_overrides),
+            hub_fallbacks,
+            job_overlay,
+            sim_cancelled,
+            simulated_trip_ids,
+        ))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("routing task failed: {e}")))??;
 
     // Shadow challenger sees the same pre-MC pruned candidate cap and snapshot,
     // and is skipped when the route gate is saturated so it never contends with
@@ -6872,12 +6952,10 @@ async fn execute_route(
     let a = assess_for_snapshot(state, Some(&snapshot), now);
     let route_degraded = !route.forecast_availability.is_available();
     let live_source = live_refresh_source_label(&a.rt.active_sources, a.rt.matched_trips);
-    let live_cancelled = sim_rt
-        .as_ref()
-        .map_or(snapshot.cancelled_trips, |s| s.cancelled_trips);
+    let live_cancelled = sim_cancelled.unwrap_or(snapshot.cancelled_trips);
     let mut live = build_live_overlay(&a, live_cancelled, date.clone(), live_source);
-    if let Some(s) = sim_rt {
-        live.simulated_trip_ids = s.simulated_trip_ids;
+    if !simulated_trip_ids.is_empty() {
+        live.simulated_trip_ids = simulated_trip_ids;
     }
     let mut flags = a.degraded_flags;
     if matches!(route.forecast_availability, ForecastAvailability::Missing)
@@ -7164,6 +7242,7 @@ async fn execute_route(
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     state.counters.served.fetch_add(1, Ordering::Relaxed);
+    state.counters.observe_route_duration(started.elapsed());
     state.audit.emit(AuditEvent::RouteServed {
         origin: route.origin.clone(),
         destination: route.destination.clone(),

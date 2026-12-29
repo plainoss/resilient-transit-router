@@ -77,6 +77,6 @@ pub use state::{
 };
 pub use world::{
     BottlenecksCacheKey, Generations, LiveSourceFreshness, LiveSourcesSnapshot,
-    OpenBoardsPublishStats, PlatformLayoutsExtras, RuntimeObservability,
+    OpenBoardsPublishStats, OverlayCounts, PlatformLayoutsExtras, RuntimeObservability,
     RuntimeObservabilitySnapshot, SnapshotError, World, WorldEventSnapshot, WorldSnapshot,
 };

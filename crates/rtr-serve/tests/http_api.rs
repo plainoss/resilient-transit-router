@@ -4825,3 +4825,202 @@ async fn future_horizon_and_primary_beyond_horizon_routes_get_ml_forecasts_and_c
 
     h.stop().await;
 }
+
+#[tokio::test]
+async fn readyz_supports_strict_traffic_invalid_and_draining_without_health_rev_flap() {
+    let h = Harness::default().await;
+    // Timetable is loaded, forecast is missing -> strict is 503, traffic is 200.
+    let strict_default = h.get("/readyz").await;
+    assert_eq!(strict_default.status, 503);
+    assert_eq!(strict_default.json()["ready"], false);
+    assert_eq!(strict_default.json()["draining"], false);
+    assert_eq!(strict_default.json()["degraded_reason"], "forecast_stale");
+    assert_eq!(strict_default.json()["mode"], "full");
+    let rev_after_first = h.state.world.health_rev();
+
+    let strict_explicit = h.get("/readyz?mode=strict").await;
+    assert_eq!(strict_explicit.status, 503);
+    assert_eq!(h.get("/readyz?mode=").await.status, 503);
+    assert_eq!(h.get("/readyz?mode=STRICT").await.status, 503);
+
+    let traffic = h.get("/readyz?mode=traffic").await;
+    assert_eq!(traffic.status, 200, "{}", traffic.body);
+    let tj = traffic.json();
+    assert_eq!(tj["ready"], true);
+    assert_eq!(tj["degraded"], true);
+    assert_eq!(tj["degraded_reason"], "forecast_stale");
+    assert_eq!(tj["draining"], false);
+    assert_eq!(tj["mode"], "full");
+    assert_eq!(
+        tj["degraded_flags"],
+        strict_default.json()["degraded_flags"]
+    );
+    assert_eq!(h.get("/readyz?mode=TRAFFIC").await.status, 200);
+    // Alternating strict/traffic must not flap health_rev.
+    assert_eq!(h.state.world.health_rev(), rev_after_first);
+
+    let bogus = h.get("/readyz?mode=bogus").await;
+    assert_eq!(bogus.status, 400, "{}", bogus.body);
+
+    // Even in traffic mode and with fresh forecast, draining always forces 503.
+    fresh_forecast(&h);
+    assert_eq!(h.get("/readyz").await.status, 200);
+    let rev_before_drain = h.state.world.health_rev();
+    h.state.set_draining();
+    let drained_strict = h.get("/readyz").await;
+    assert_eq!(drained_strict.status, 503);
+    let dj = drained_strict.json();
+    assert_eq!(dj["ready"], false);
+    assert_eq!(dj["degraded"], true);
+    assert_eq!(dj["degraded_reason"], "draining");
+    assert_eq!(dj["draining"], true);
+    assert!(
+        dj["degraded_flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "draining")
+    );
+    let drained_traffic = h.get("/readyz?mode=traffic").await;
+    assert_eq!(drained_traffic.status, 503);
+    let dtj = drained_traffic.json();
+    assert_eq!(dtj["ready"], false);
+    assert_eq!(dtj["draining"], true);
+    assert_eq!(dtj["degraded_reason"], "draining");
+    assert!(
+        dtj["degraded_flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "draining")
+    );
+    assert_eq!(h.state.world.health_rev(), rev_before_drain);
+    let metrics = h.admin_get("/metrics").await;
+    assert!(metrics.body.contains("rtr_ready 0"));
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn route_sim_delay_cancel_populates_live_counts_and_bypasses_etag() {
+    let h = Harness::default().await;
+    fresh_forecast(&h);
+
+    let route_url = h.route_path("");
+    let base = h.get(&route_url).await;
+    assert_eq!(base.status, 200, "{}", base.body);
+    let base_etag = base
+        .headers
+        .get("etag")
+        .cloned()
+        .expect("baseline /api/route must emit an etag");
+    let base_json = base.json();
+    assert_eq!(base_json["live"]["canceled_trips"], 0);
+    assert_eq!(
+        base_json["live"]["simulated_trip_ids"],
+        serde_json::json!([])
+    );
+
+    let cached = http(
+        h.public,
+        "GET",
+        &route_url,
+        None,
+        &[("If-None-Match", &base_etag)],
+    )
+    .await;
+    assert_eq!(cached.status, 304);
+
+    // Delay sim with a matching baseline ETag must bypass 304, omit ETag, and leave world overlay clean.
+    let sim_delay = http(
+        h.public,
+        "GET",
+        &h.route_path("&sim=t_ice22:20"),
+        None,
+        &[("If-None-Match", &base_etag)],
+    )
+    .await;
+    assert_eq!(sim_delay.status, 200, "{}", sim_delay.body);
+    assert!(
+        !sim_delay.headers.contains_key("etag"),
+        "sim response must omit etag"
+    );
+    let dj = sim_delay.json();
+    assert_eq!(dj["live"]["canceled_trips"], 0);
+    assert_eq!(
+        dj["live"]["simulated_trip_ids"],
+        serde_json::json!(["t_ice22"])
+    );
+    let delayed_ice22 = dj["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_ice22")
+        .expect("ICE 22 itinerary");
+    assert_eq!(delayed_ice22["is_canceled"], false);
+    assert_eq!(delayed_ice22["legs"][0]["dep_delay_sec"], 1200);
+    assert_eq!(delayed_ice22["legs"][0]["arr_delay_sec"], 1200);
+    assert_eq!(h.state.world.overlay_counts().cancelled_trips, 0);
+
+    // Cancel + delay sim updates live.canceled_trips and simulated_trip_ids without mutating shared state.
+    let sim_cancel = http(
+        h.public,
+        "GET",
+        &h.route_path("&sim=t_ice22:cancel&sim=t_re70:15"),
+        None,
+        &[("If-None-Match", &base_etag)],
+    )
+    .await;
+    assert_eq!(sim_cancel.status, 200, "{}", sim_cancel.body);
+    assert!(!sim_cancel.headers.contains_key("etag"));
+    let cj = sim_cancel.json();
+    assert_eq!(cj["live"]["canceled_trips"], 1);
+    assert_eq!(
+        cj["live"]["simulated_trip_ids"],
+        serde_json::json!(["t_ice22", "t_re70"])
+    );
+    let canceled_ice22 = cj["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_ice22")
+        .expect("ICE 22 itinerary");
+    let delayed_re70 = cj["itineraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["legs"][0]["trip_id"] == "t_re70")
+        .expect("RE 70 itinerary");
+    assert_eq!(canceled_ice22["is_canceled"], true);
+    assert_eq!(delayed_re70["is_canceled"], false);
+    assert_eq!(delayed_re70["legs"][0]["dep_delay_sec"], 900);
+    assert_eq!(h.state.world.overlay_counts().cancelled_trips, 0);
+
+    // Unmatched sim trip ID still bypasses ETag without fabricating simulated_trip_ids.
+    let sim_unknown = http(
+        h.public,
+        "GET",
+        &h.route_path("&sim=unknown_trip:10"),
+        None,
+        &[("If-None-Match", &base_etag)],
+    )
+    .await;
+    assert_eq!(sim_unknown.status, 200, "{}", sim_unknown.body);
+    assert!(!sim_unknown.headers.contains_key("etag"));
+    let uj = sim_unknown.json();
+    assert_eq!(uj["live"]["canceled_trips"], 0);
+    assert_eq!(uj["live"]["simulated_trip_ids"], serde_json::json!([]));
+
+    // Subsequent non-sim request with the baseline ETag still resolves to 304.
+    let after = http(
+        h.public,
+        "GET",
+        &route_url,
+        None,
+        &[("If-None-Match", &base_etag)],
+    )
+    .await;
+    assert_eq!(after.status, 304);
+
+    h.stop().await;
+}

@@ -89,7 +89,7 @@ pub struct StatusBody {
 /// `GET /admin/status`.
 pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusBody> {
     let now = state.now();
-    let overlay = state.world.overlay();
+    let overlay_counts = state.world.overlay_counts();
     let spa_enabled = state
         .config
         .web_dist
@@ -123,8 +123,8 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusBody> {
         uptime_sec: now.get().saturating_sub(state.started_at.get()),
         assessment,
         observability,
-        skipped_stop_events: overlay.count_skipped_stop_events(),
-        trips_with_skipped_stops: overlay.count_trips_with_skipped_stops(),
+        skipped_stop_events: overlay_counts.skipped_stop_events,
+        trips_with_skipped_stops: overlay_counts.trips_with_skipped_stops,
         routes: state.route_counters(),
         refresh: state.refresh.stats(),
         shadow: state.shadow.stats(),
@@ -233,10 +233,22 @@ fn push_opt_metric(out: &mut String, name: &str, kind: &str, help: &str, value: 
 /// Renders all serving metrics in Prometheus exposition format `0.0.4`.
 pub fn render_prometheus_metrics(state: &AppState) -> String {
     let now = state.now();
-    let overlay = state.world.overlay();
+    let overlay_counts = state.world.overlay_counts();
     let assessment = assess(state, now);
     let obs = state.world.observability_snapshot(now);
     let routes = state.route_counters();
+    let route_duration = state.route_duration_snapshot();
+    let route_permits_available = state.route_gate.available_permits();
+    let route_in_flight = state
+        .config
+        .max_concurrent_routes
+        .max(1)
+        .saturating_sub(route_permits_available);
+    let sse_clients_active = state
+        .config
+        .max_sse_clients
+        .max(1)
+        .saturating_sub(state.sse_gate.available_permits());
     let route_requests_total = routes
         .served
         .saturating_add(routes.rejected)
@@ -276,6 +288,75 @@ pub fn render_prometheus_metrics(state: &AppState) -> String {
     );
     push_metric(
         &mut out,
+        "rtr_route_in_flight",
+        "gauge",
+        "Current number of /api/route requests executing or waiting inside the route gate.",
+        route_in_flight,
+    );
+    push_metric(
+        &mut out,
+        "rtr_route_permits_available",
+        "gauge",
+        "Available concurrency permits in the /api/route semaphore gate.",
+        route_permits_available,
+    );
+    push_metric(
+        &mut out,
+        "rtr_sse_clients_active",
+        "gauge",
+        "Current number of active /api/events SSE client streams.",
+        sse_clients_active,
+    );
+    push_metric(
+        &mut out,
+        "rtr_sse_rejected_total",
+        "counter",
+        "Total /api/events SSE connection attempts shed with 503.",
+        routes.sse_rejected,
+    );
+    let _ = writeln!(
+        out,
+        "# HELP rtr_route_duration_seconds Latency distribution of served /api/route requests in seconds."
+    );
+    let _ = writeln!(out, "# TYPE rtr_route_duration_seconds histogram");
+    for (bound_ms, cum) in crate::state::ROUTE_DURATION_BUCKETS_MS
+        .iter()
+        .zip(route_duration.cumulative_buckets.iter())
+    {
+        let le_label = match bound_ms {
+            10 => "0.01",
+            25 => "0.025",
+            50 => "0.05",
+            100 => "0.1",
+            250 => "0.25",
+            500 => "0.5",
+            1000 => "1",
+            2500 => "2.5",
+            5000 => "5",
+            _ => continue,
+        };
+        let _ = writeln!(
+            out,
+            "rtr_route_duration_seconds_bucket{{le=\"{le_label}\"}} {cum}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "rtr_route_duration_seconds_bucket{{le=\"+Inf\"}} {}",
+        route_duration.count
+    );
+    let _ = writeln!(
+        out,
+        "rtr_route_duration_seconds_sum {}",
+        route_duration.sum_sec
+    );
+    let _ = writeln!(
+        out,
+        "rtr_route_duration_seconds_count {}",
+        route_duration.count
+    );
+    push_metric(
+        &mut out,
         "rtr_active_delayed_trips",
         "gauge",
         "Trips with at least one unpassed stop delayed > 0s.",
@@ -307,14 +388,14 @@ pub fn render_prometheus_metrics(state: &AppState) -> String {
         "rtr_skipped_stop_events",
         "gauge",
         "Stop-level GTFS-RT SKIPPED events across non-cancelled trips in the current overlay snapshot.",
-        overlay.count_skipped_stop_events(),
+        overlay_counts.skipped_stop_events,
     );
     push_metric(
         &mut out,
         "rtr_trips_with_skipped_stops",
         "gauge",
         "Non-cancelled trips with at least one stop-level GTFS-RT SKIPPED event in the current overlay snapshot.",
-        overlay.count_trips_with_skipped_stops(),
+        overlay_counts.trips_with_skipped_stops,
     );
     push_metric(
         &mut out,
@@ -332,10 +413,31 @@ pub fn render_prometheus_metrics(state: &AppState) -> String {
     );
     push_metric(
         &mut out,
+        "rtr_timetable_generation",
+        "gauge",
+        "Generation id of the active Timetable snapshot.",
+        assessment.generations.timetable,
+    );
+    push_metric(
+        &mut out,
+        "rtr_overlay_generation",
+        "gauge",
+        "Generation id of the active served RtOverlay snapshot.",
+        assessment.generations.overlay,
+    );
+    push_metric(
+        &mut out,
         "rtr_forecast_generation",
         "gauge",
         "Generation id of the active champion ForecastSnapshot.",
         assessment.forecast.generation,
+    );
+    push_metric(
+        &mut out,
+        "rtr_snapshot_busy_total",
+        "counter",
+        "Total World::snapshot() attempts that returned Busy after exhausting spin budget.",
+        state.world.snapshot_busy_total(),
     );
     push_metric(
         &mut out,
@@ -370,7 +472,7 @@ pub fn render_prometheus_metrics(state: &AppState) -> String {
         "rtr_ready",
         "gauge",
         "1 when /readyz is healthy (ready), 0 otherwise.",
-        u8::from(assessment.ready),
+        u8::from(assessment.ready && !state.is_draining()),
     );
     push_metric(
         &mut out,
@@ -665,5 +767,79 @@ mod tests {
                 "missing metric line `{expected}` in:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn prometheus_metrics_include_capacity_generation_and_monotonic_histogram() {
+        use crate::audit::AuditBus;
+        use crate::config::ServeConfig;
+        use rtr_core::{Clock, EpochSec};
+        use std::time::Duration;
+
+        struct TestClock(i64);
+        impl Clock for TestClock {
+            fn now_epoch_sec(&self) -> EpochSec {
+                EpochSec::new(self.0)
+            }
+        }
+
+        let clock: Arc<dyn Clock> = Arc::new(TestClock(2000));
+        let (audit, _rx) = AuditBus::new(16, Arc::clone(&clock));
+        let cfg = ServeConfig {
+            max_concurrent_routes: 0, // tests .max(1) clamp matching semaphore
+            max_sse_clients: 0,
+            ..ServeConfig::default()
+        };
+        let state = AppState::new(cfg, clock, audit, None).unwrap();
+
+        let _route_permit = state.route_gate.try_acquire().unwrap();
+        let _sse_permit = state.sse_gate.try_acquire().unwrap();
+        state
+            .counters
+            .sse_rejected
+            .fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        state
+            .counters
+            .observe_route_duration(Duration::from_micros(10_000)); // le="0.01"
+        state
+            .counters
+            .observe_route_duration(Duration::from_micros(10_001)); // le="0.025"
+        state
+            .counters
+            .observe_route_duration(Duration::from_millis(6_000)); // +Inf only
+
+        let rendered = render_prometheus_metrics(&state);
+        for expected in [
+            "rtr_route_in_flight 1",
+            "rtr_route_permits_available 0",
+            "rtr_sse_clients_active 1",
+            "rtr_sse_rejected_total 3",
+            "rtr_timetable_generation 0",
+            "rtr_overlay_generation 0",
+            "rtr_snapshot_busy_total 0",
+            "rtr_route_duration_seconds_bucket{le=\"0.01\"} 1",
+            "rtr_route_duration_seconds_bucket{le=\"0.025\"} 2",
+            "rtr_route_duration_seconds_bucket{le=\"5\"} 2",
+            "rtr_route_duration_seconds_bucket{le=\"+Inf\"} 3",
+            "rtr_route_duration_seconds_count 3",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing metric line `{expected}` in:\n{rendered}"
+            );
+        }
+
+        let snap = state.route_duration_snapshot();
+        for pair in snap.cumulative_buckets.windows(2) {
+            if let [a, b] = *pair {
+                assert!(a <= b, "buckets not monotonic: {snap:?}");
+            }
+        }
+        assert_eq!(snap.count, 3);
+        assert!(snap.sum_sec > 6.0);
+
+        state.set_draining();
+        let drained = render_prometheus_metrics(&state);
+        assert!(drained.contains("rtr_ready 0"));
     }
 }

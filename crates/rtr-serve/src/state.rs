@@ -1,8 +1,9 @@
 //! Shared application state.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use chrono::NaiveDate;
 use rtr_core::{Clock, DegradedReason, EpochSec, JourneyUidV2};
@@ -89,12 +90,69 @@ pub trait FutureForecastScorer: Send + Sync {
     >;
 }
 
-/// Route request counters.
+/// Upper bounds (in milliseconds) for `/api/route` latency histogram buckets.
+pub const ROUTE_DURATION_BUCKETS_MS: [u64; 9] = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
+
+/// Snapshot of the lock-free `/api/route` latency histogram (cumulative buckets).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouteDurationSnapshot {
+    pub cumulative_buckets: [u64; ROUTE_DURATION_BUCKETS_MS.len()],
+    pub count: u64,
+    pub sum_sec: f64,
+}
+
+/// Route request and SSE admission counters.
 #[derive(Debug, Default)]
 pub struct RouteCounters {
     pub served: AtomicU64,
     pub rejected: AtomicU64,
     pub overloaded: AtomicU64,
+    pub sse_rejected: AtomicU64,
+    /// Non-cumulative per-bucket counts corresponding to [`ROUTE_DURATION_BUCKETS_MS`].
+    duration_buckets: [AtomicU64; ROUTE_DURATION_BUCKETS_MS.len()],
+    /// Observations strictly above the largest finite bucket bound.
+    duration_overflow: AtomicU64,
+    /// Cumulative duration sum in microseconds.
+    duration_sum_us: AtomicU64,
+}
+
+impl RouteCounters {
+    /// Records one served `/api/route` duration into a single non-cumulative bucket.
+    ///
+    /// Bucket boundaries are evaluated in microseconds so sub-millisecond rounding
+    /// cannot misclassify values right at a millisecond edge.
+    pub fn observe_route_duration(&self, elapsed: Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.duration_sum_us.fetch_add(us, Ordering::Relaxed);
+        for (bound_ms, slot) in ROUTE_DURATION_BUCKETS_MS
+            .iter()
+            .zip(self.duration_buckets.iter())
+        {
+            if us <= bound_ms.saturating_mul(1_000) {
+                slot.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.duration_overflow.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns a guaranteed-monotonic cumulative histogram snapshot where
+    /// `count == sum(buckets) + overflow >= last finite cumulative bucket`.
+    pub fn route_duration_snapshot(&self) -> RouteDurationSnapshot {
+        let mut cumulative = [0u64; ROUTE_DURATION_BUCKETS_MS.len()];
+        let mut running = 0u64;
+        for (slot, out) in self.duration_buckets.iter().zip(cumulative.iter_mut()) {
+            running = running.saturating_add(slot.load(Ordering::Relaxed));
+            *out = running;
+        }
+        let count = running.saturating_add(self.duration_overflow.load(Ordering::Relaxed));
+        let sum_us = self.duration_sum_us.load(Ordering::Relaxed);
+        RouteDurationSnapshot {
+            cumulative_buckets: cumulative,
+            count,
+            sum_sec: (sum_us as f64) / 1_000_000.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -102,6 +160,7 @@ pub struct RouteCountersSnapshot {
     pub served: u64,
     pub rejected: u64,
     pub overloaded: u64,
+    pub sse_rejected: u64,
 }
 
 pub struct AppState {
@@ -124,6 +183,7 @@ pub struct AppState {
     world_observer: RwLock<Option<Arc<dyn WorldUpdateObserver>>>,
     future_forecast_scorer: RwLock<Option<Arc<dyn FutureForecastScorer>>>,
     last_readiness: AtomicU8,
+    draining: AtomicBool,
 }
 
 impl std::fmt::Debug for AppState {
@@ -202,6 +262,7 @@ impl AppState {
             world_observer: RwLock::new(None),
             future_forecast_scorer: RwLock::new(None),
             last_readiness: AtomicU8::new(u8::MAX),
+            draining: AtomicBool::new(false),
             clock,
             config,
         });
@@ -332,12 +393,25 @@ impl AppState {
         self.clock.now_epoch_sec()
     }
 
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn set_draining(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
     pub fn route_counters(&self) -> RouteCountersSnapshot {
         RouteCountersSnapshot {
             served: self.counters.served.load(Ordering::Relaxed),
             rejected: self.counters.rejected.load(Ordering::Relaxed),
             overloaded: self.counters.overloaded.load(Ordering::Relaxed),
+            sse_rejected: self.counters.sse_rejected.load(Ordering::Relaxed),
         }
+    }
+
+    pub fn route_duration_snapshot(&self) -> RouteDurationSnapshot {
+        self.counters.route_duration_snapshot()
     }
 
     pub fn set_model_reloader(&self, reloader: Arc<dyn ModelReloader>) {

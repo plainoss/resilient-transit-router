@@ -26,9 +26,9 @@ Environment=RTR_RT_ETAG_FILE=/opt/resilient-transit-router/data/live/rt_etag.jso
 # Environment=RTR_HORIZON_CACHE_DAYS=4
 # Offline/local snapshot override: rtr rejects combining RTR_RT_FILE with RTR_RT_URL or
 # setting RTR_RT_ETAG_FILE without RTR_RT_URL. Because this unit sets Environment= defaults
-# above, clear both RTR_RT_URL and RTR_RT_ETAG_FILE in a systemd drop-in when using
-# RTR_RT_FILE (setting RTR_RT_ETAG_FILE= empty in .env is still rejected as Some("")).
-# Similarly, RTR_RT_SIRI_ETAG_FILE requires RTR_RT_SIRI_URL to be non-empty.
+# above, clear both RTR_RT_URL= and RTR_RT_ETAG_FILE= (in .env or a systemd drop-in) when
+# using RTR_RT_FILE; blank/whitespace values normalize to unset.
+# Similarly, a non-empty RTR_RT_SIRI_ETAG_FILE requires RTR_RT_SIRI_URL to be non-empty.
 # Environment=RTR_RT_FILE=/opt/resilient-transit-router/data/live/realtime-free.pb
 Environment=RTR_DATA_DIR=/opt/resilient-transit-router/data
 Environment=RTR_WEB_DIST=/opt/resilient-transit-router/web-app/dist
