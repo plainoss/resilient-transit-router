@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use arc_swap::ArcSwapOption;
 use rtr_core::{Clock, DegradedReason};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
@@ -102,8 +103,7 @@ pub struct AuditStats {
     pub by_kind: BTreeMap<String, u64>,
 }
 
-struct Inner {
-    tx: mpsc::Sender<AuditEnvelope>,
+struct AuditCore {
     capacity: usize,
     clock: Arc<dyn Clock>,
     seq: AtomicU64,
@@ -115,14 +115,46 @@ struct Inner {
     by_kind: Mutex<BTreeMap<&'static str, u64>>,
 }
 
+impl AuditCore {
+    fn stats(&self) -> AuditStats {
+        let by_kind = self
+            .by_kind
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), *v))
+            .collect();
+        AuditStats {
+            capacity: self.capacity,
+            emitted: self.emitted.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            written: self.written.load(Ordering::Relaxed),
+            write_errors: self.write_errors.load(Ordering::Relaxed),
+            jsonl_sink: self.jsonl_sink.load(Ordering::Relaxed),
+            by_kind,
+        }
+    }
+
+    fn record_kind(&self, kind: &'static str) {
+        let mut map = self
+            .by_kind
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *map.entry(kind).or_insert(0) += 1;
+    }
+}
+
 /// Cheap-to-clone producer handle.
 #[derive(Clone)]
-pub struct AuditBus(Arc<Inner>);
+pub struct AuditBus {
+    core: Arc<AuditCore>,
+    tx: Arc<ArcSwapOption<mpsc::Sender<AuditEnvelope>>>,
+}
 
 impl std::fmt::Debug for AuditBus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuditBus")
-            .field("capacity", &self.0.capacity)
+            .field("capacity", &self.core.capacity)
             .finish_non_exhaustive()
     }
 }
@@ -135,18 +167,20 @@ impl AuditBus {
     pub fn new(capacity: usize, clock: Arc<dyn Clock>) -> (Self, AuditReceiver) {
         let capacity = capacity.max(1);
         let (tx, rx) = mpsc::channel(capacity);
-        let bus = Self(Arc::new(Inner {
-            tx,
-            capacity,
-            clock,
-            seq: AtomicU64::new(0),
-            emitted: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-            written: AtomicU64::new(0),
-            write_errors: AtomicU64::new(0),
-            jsonl_sink: std::sync::atomic::AtomicBool::new(false),
-            by_kind: Mutex::new(BTreeMap::new()),
-        }));
+        let bus = Self {
+            core: Arc::new(AuditCore {
+                capacity,
+                clock,
+                seq: AtomicU64::new(0),
+                emitted: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+                written: AtomicU64::new(0),
+                write_errors: AtomicU64::new(0),
+                jsonl_sink: std::sync::atomic::AtomicBool::new(false),
+                by_kind: Mutex::new(BTreeMap::new()),
+            }),
+            tx: Arc::new(ArcSwapOption::from_pointee(tx)),
+        };
         (bus, AuditReceiver(rx))
     }
 
@@ -157,64 +191,56 @@ impl AuditBus {
         jsonl_path: Option<PathBuf>,
     ) -> (Self, JoinHandle<()>) {
         let (bus, rx) = Self::new(capacity, clock);
-        let consumer = bus.clone();
-        let handle = tokio::spawn(async move { drain(rx, consumer, jsonl_path).await });
+        let core = Arc::clone(&bus.core);
+        let handle = tokio::spawn(async move { drain_core(rx, core, jsonl_path).await });
         (bus, handle)
+    }
+
+    /// Closes the producer side so the drain loop flushes buffered events and
+    /// exits cleanly, even if cloned `AuditBus` handles remain alive.
+    pub fn close(&self) {
+        self.tx.store(None);
     }
 
     /// Non-blocking emit. Returns `true` when the event was queued.
     pub fn emit(&self, event: AuditEvent) -> bool {
-        let seq = self.0.seq.fetch_add(1, Ordering::Relaxed);
+        let tx_guard = self.tx.load();
+        let Some(tx) = tx_guard.as_ref() else {
+            self.core.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let seq = self.core.seq.fetch_add(1, Ordering::Relaxed);
         let envelope = AuditEnvelope {
             seq,
-            ts: self.0.clock.now_epoch_sec().get(),
+            ts: self.core.clock.now_epoch_sec().get(),
             event,
         };
-        match self.0.tx.try_send(envelope) {
+        match tx.try_send(envelope) {
             Ok(()) => {
-                self.0.emitted.fetch_add(1, Ordering::Relaxed);
+                self.core.emitted.fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(_) => {
-                self.0.dropped.fetch_add(1, Ordering::Relaxed);
+                self.core.dropped.fetch_add(1, Ordering::Relaxed);
                 false
             }
         }
     }
 
     pub fn stats(&self) -> AuditStats {
-        let by_kind = self
-            .0
-            .by_kind
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), *v))
-            .collect();
-        AuditStats {
-            capacity: self.0.capacity,
-            emitted: self.0.emitted.load(Ordering::Relaxed),
-            dropped: self.0.dropped.load(Ordering::Relaxed),
-            written: self.0.written.load(Ordering::Relaxed),
-            write_errors: self.0.write_errors.load(Ordering::Relaxed),
-            jsonl_sink: self.0.jsonl_sink.load(Ordering::Relaxed),
-            by_kind,
-        }
-    }
-
-    fn record_kind(&self, kind: &'static str) {
-        let mut map = self
-            .0
-            .by_kind
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *map.entry(kind).or_insert(0) += 1;
+        self.core.stats()
     }
 }
 
 /// Consumer loop: counts events per kind and appends JSONL lines when a sink
 /// path is configured. Sink I/O failures are counted, never propagated.
-pub async fn drain(mut rx: AuditReceiver, bus: AuditBus, jsonl_path: Option<PathBuf>) {
+pub async fn drain(rx: AuditReceiver, bus: AuditBus, jsonl_path: Option<PathBuf>) {
+    let core = Arc::clone(&bus.core);
+    drop(bus);
+    drain_core(rx, core, jsonl_path).await;
+}
+
+async fn drain_core(mut rx: AuditReceiver, core: Arc<AuditCore>, jsonl_path: Option<PathBuf>) {
     let mut file = match jsonl_path {
         Some(path) => {
             match tokio::fs::OpenOptions::new()
@@ -224,12 +250,12 @@ pub async fn drain(mut rx: AuditReceiver, bus: AuditBus, jsonl_path: Option<Path
                 .await
             {
                 Ok(f) => {
-                    bus.0.jsonl_sink.store(true, Ordering::Relaxed);
+                    core.jsonl_sink.store(true, Ordering::Relaxed);
                     Some(f)
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "audit JSONL sink unavailable; events will only be counted");
-                    bus.0.write_errors.fetch_add(1, Ordering::Relaxed);
+                    core.write_errors.fetch_add(1, Ordering::Relaxed);
                     None
                 }
             }
@@ -246,7 +272,7 @@ pub async fn drain(mut rx: AuditReceiver, bus: AuditBus, jsonl_path: Option<Path
         }
         let mut pending_ok = 0u64;
         for env in &batch {
-            bus.record_kind(env.event.kind());
+            core.record_kind(env.event.kind());
             if let Some(f) = file.as_mut() {
                 match serde_json::to_vec(env) {
                     Ok(mut line) => {
@@ -254,11 +280,11 @@ pub async fn drain(mut rx: AuditReceiver, bus: AuditBus, jsonl_path: Option<Path
                         if f.write_all(&line).await.is_ok() {
                             pending_ok += 1;
                         } else {
-                            bus.0.write_errors.fetch_add(1, Ordering::Relaxed);
+                            core.write_errors.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     Err(_) => {
-                        bus.0.write_errors.fetch_add(1, Ordering::Relaxed);
+                        core.write_errors.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -267,9 +293,9 @@ pub async fn drain(mut rx: AuditReceiver, bus: AuditBus, jsonl_path: Option<Path
             if f.flush().await.is_ok() {
                 // Counted only once durable in the OS file, so observers that
                 // poll `written` can immediately read the lines back.
-                bus.0.written.fetch_add(pending_ok, Ordering::Relaxed);
+                core.written.fetch_add(pending_ok, Ordering::Relaxed);
             } else {
-                bus.0.write_errors.fetch_add(pending_ok, Ordering::Relaxed);
+                core.write_errors.fetch_add(pending_ok, Ordering::Relaxed);
             }
         }
     }

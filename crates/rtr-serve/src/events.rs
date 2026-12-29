@@ -92,6 +92,10 @@ pub async fn events(
     let permit = match Arc::clone(&state.sse_gate).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
+            state
+                .counters
+                .sse_rejected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut resp = (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [

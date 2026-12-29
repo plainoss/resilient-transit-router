@@ -395,3 +395,35 @@ async fn shadow_dispatch_skipped_when_route_gate_saturated() {
     drop(held);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn audit_bus_spawn_flushes_jsonl_and_exits_promptly_on_close() {
+    let dir = TempDir::new("audit_close");
+    let path = dir.path().join("audit.jsonl");
+    let (bus, handle) =
+        AuditBus::spawn(64, Arc::new(ManualClock::new(at(9, 0))), Some(path.clone()));
+    let clone_held = bus.clone();
+    for i in 0..10 {
+        assert!(bus.emit(event(i)));
+    }
+    // Even while another clone (`clone_held`) remains alive, `close()` drops
+    // the shared sender so `drain_core` flushes all buffered events and exits.
+    bus.close();
+    assert!(!clone_held.emit(event(999)));
+
+    tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("audit drain task must finish promptly after close()")
+        .expect("audit drain task must not panic");
+
+    let stats = clone_held.stats();
+    assert_eq!(stats.emitted, 10);
+    assert_eq!(stats.dropped, 1);
+    assert_eq!(stats.written, 10);
+    assert_eq!(stats.write_errors, 0);
+    assert!(stats.jsonl_sink);
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 10);
+}

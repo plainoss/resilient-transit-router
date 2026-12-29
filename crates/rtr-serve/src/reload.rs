@@ -20,7 +20,7 @@ use crate::config::{
 };
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::world::PlatformLayoutsExtras;
+use crate::world::{PlatformLayoutsExtras, StaticGtfsLoadMeta};
 
 /// Summary of a completed reload.
 #[derive(Debug, Clone, Serialize)]
@@ -293,21 +293,30 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
     };
     let (loaded_dates, min_date, max_date, days_remaining) =
         summarize_service_dates(effective_dates, today);
-    let horizon_config_changed =
-        pending_transfer_times.is_some() || pending_platform_layouts.is_some();
-    if let Some(cfg) = pending_transfer_times {
-        state.world.set_transfer_times(cfg);
-    }
-    if let Some((cfg, extras)) = pending_platform_layouts {
-        state.world.set_platform_layouts_with_extras(cfg, extras);
-    }
-    if horizon_config_changed && let Some(h) = state.world.horizon() {
-        h.invalidate_cache();
-    }
-    let transfer_times_hubs = state.world.transfer_times_hubs();
+    let static_meta = StaticGtfsLoadMeta {
+        loaded_ts: now.get(),
+        dates: loaded_dates.clone(),
+        min_date,
+        max_date,
+        days_remaining,
+    };
     let tt = Arc::new(tt);
+    let tt_for_install = Arc::clone(&tt);
+    let state_clone = Arc::clone(state);
+    let (generation, transfer_times_hubs) = tokio::task::spawn_blocking(move || {
+        let generation = state_clone.world.install_timetable_with_bundle(
+            tt_for_install,
+            pending_transfer_times,
+            pending_platform_layouts,
+            Some(static_meta),
+        );
+        let hubs = state_clone.world.transfer_times_hubs();
+        (generation, hubs)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("reload install task failed: {e}")))?;
     let out = ReloadReport {
-        timetable_generation: 0,
+        timetable_generation: generation,
         stops: tt.n_stops(),
         clusters: tt.clusters().len(),
         trips: tt.n_trips(),
@@ -316,19 +325,11 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
             .iter()
             .map(|f| (f.id.to_string(), f.content_sha256.clone()))
             .collect(),
-        service_dates: loaded_dates.clone(),
+        service_dates: loaded_dates,
         transfer_times_hubs,
         bad_rows,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
-    let generation = state.world.install_timetable(tt);
-    state.world.record_static_gtfs_loaded(
-        now.get(),
-        loaded_dates,
-        min_date,
-        max_date,
-        days_remaining,
-    );
     state.audit.emit(AuditEvent::TimetableReloaded {
         timetable_generation: generation,
         stops: out.stops,
@@ -339,10 +340,7 @@ pub async fn reload_timetable(state: &Arc<AppState>) -> Result<ReloadReport, Api
     if state.config.future_gtfs_path.is_some() || state.config.enable_template_horizon {
         spawn_horizon_load(Arc::clone(state));
     }
-    Ok(ReloadReport {
-        timetable_generation: generation,
-        ..out
-    })
+    Ok(out)
 }
 
 fn path_stamp(path: &Path) -> Option<(std::path::PathBuf, u64, u64, u32)> {

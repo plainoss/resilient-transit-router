@@ -123,14 +123,33 @@ impl HorizonStore {
         self.generation.load(Ordering::Acquire)
     }
 
+    pub fn cache_epoch(&self) -> u64 {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .epoch
+    }
+
+    /// Clears cached horizon days and bumps `epoch` and `generation`, returning
+    /// the displaced day `Arc`s so callers holding an outer seqlock can drop
+    /// heavy allocations after releasing locks.
+    pub(crate) fn invalidate_cache_deferred(&self) -> (u64, Vec<Arc<CachedHorizonDay>>) {
+        let displaced = {
+            let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.epoch = guard.epoch.saturating_add(1);
+            guard.entries.drain(..).map(|(_, day)| day).collect()
+        };
+        let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        (new_gen, displaced)
+    }
+
     /// Drops all materialized cached days and bumps generation (e.g. after
     /// `transfer_times.json` or `platform_layouts.json` changes without
     /// replacing the underlying DELFI zip).
     pub fn invalidate_cache(&self) -> u64 {
-        let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.epoch = guard.epoch.saturating_add(1);
-        guard.entries.clear();
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        let (new_gen, displaced) = self.invalidate_cache_deferred();
+        drop(displaced);
+        new_gen
     }
 
     pub fn source_label(&self) -> &str {
@@ -217,6 +236,27 @@ impl HorizonStore {
         transfer_times: Option<&TransferTimesConfig>,
         platform_layouts: Option<&Arc<PlatformLayoutIndex>>,
     ) -> Result<Arc<CachedHorizonDay>, ApiError> {
+        self.get_or_materialize_at_epoch(
+            date,
+            include_next_day,
+            transfer_times,
+            platform_layouts,
+            None,
+        )
+    }
+
+    /// Like [`Self::get_or_materialize`], but only inserts the newly
+    /// materialized day into the LRU cache when `guard.epoch` still matches
+    /// `expected_epoch` (or the local `start_epoch` if `None`), preventing
+    /// stale pre-swap configs from poisoning a post-invalidation cache epoch.
+    pub fn get_or_materialize_at_epoch(
+        &self,
+        date: NaiveDate,
+        include_next_day: bool,
+        transfer_times: Option<&TransferTimesConfig>,
+        platform_layouts: Option<&Arc<PlatformLayoutIndex>>,
+        expected_epoch: Option<u64>,
+    ) -> Result<Arc<CachedHorizonDay>, ApiError> {
         let want_next = include_next_day
             && date
                 .succ_opt()
@@ -246,6 +286,7 @@ impl HorizonStore {
             }
             guard.epoch
         };
+        let target_epoch = expected_epoch.unwrap_or(start_epoch);
 
         let mut dates = vec![date];
         if want_next && let Some(next_d) = date.succ_opt() {
@@ -295,7 +336,7 @@ impl HorizonStore {
             guard.inflight.remove(&key);
         }
         let day = build_res?;
-        if guard.epoch == start_epoch {
+        if guard.epoch == target_epoch {
             if let Some(pos) = guard.entries.iter().position(|(k, _)| *k == key) {
                 guard.entries.remove(pos);
             }
@@ -763,5 +804,101 @@ mod tests {
             resolve_cluster_on_horizon(&primary, p_a, &horizon).is_none(),
             "single generic token 'hbf' must not match unrelated stops"
         );
+    }
+
+    fn make_test_horizon_store() -> HorizonStore {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rtr_horizon_test_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agency.txt"),
+            "agency_id,agency_name,agency_url,agency_timezone\n80,DB,https://bahn.de,Europe/Berlin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("stops.txt"),
+            "stop_id,stop_name,stop_lat,stop_lon\ns1,Frankfurt Hbf,50.107,8.663\ns2,Muenchen Hbf,48.140,11.558\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("routes.txt"),
+            "route_id,agency_id,route_short_name,route_type\nr1,80,ICE 1,101\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("calendar.txt"),
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+             daily,1,1,1,1,1,1,1,20270101,20270110\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("trips.txt"),
+            "route_id,service_id,trip_id\nr1,daily,t1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("stop_times.txt"),
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+             t1,10:00:00,10:00:00,s1,1\nt1,12:00:00,12:00:00,s2,2\n",
+        )
+        .unwrap();
+
+        let feed = rtr_ingest::FeedInput::from_dir(
+            FeedId::new("delfi").unwrap(),
+            OpenLicense::CcBy4,
+            &dir,
+        );
+        let (th, _) =
+            TemplateHorizon::from_gtfs_feeds(&[feed], &rtr_ingest::HorizonOptions::default())
+                .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        HorizonStore::new(Arc::new(th), "test".to_string(), true, 1, 4)
+    }
+
+    #[test]
+    fn get_or_materialize_at_epoch_does_not_poison_cache_on_stale_epoch() {
+        let store = make_test_horizon_store();
+        let day = NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
+        let stale_epoch = store.cache_epoch();
+
+        // Simulate a concurrent config invalidation bumping cache epoch E0 -> E1.
+        let (gen_after, displaced) = store.invalidate_cache_deferred();
+        assert_eq!(gen_after, 2);
+        assert!(displaced.is_empty());
+        let current_epoch = store.cache_epoch();
+        assert_eq!(current_epoch, stale_epoch + 1);
+
+        // Stale-epoch request still gets its own materialized day, without
+        // inserting it into `guard.entries` at the newer epoch.
+        let stale_day = store
+            .get_or_materialize_at_epoch(day, false, None, None, Some(stale_epoch))
+            .unwrap();
+        assert_eq!(stale_day.date, day);
+        assert_eq!(store.cached_day_count(), 0);
+
+        // Current-epoch request populates the cache normally.
+        let fresh_day = store
+            .get_or_materialize_at_epoch(day, false, None, None, Some(current_epoch))
+            .unwrap();
+        assert_eq!(store.cached_day_count(), 1);
+        assert!(!Arc::ptr_eq(&stale_day, &fresh_day));
+
+        // Subsequent lookup hits the cached entry.
+        let hit = store
+            .get_or_materialize_at_epoch(day, false, None, None, Some(current_epoch))
+            .unwrap();
+        assert!(Arc::ptr_eq(&fresh_day, &hit));
+
+        // Deferred invalidation returns displaced days and bumps epoch/gen.
+        let (gen_after_2, displaced_2) = store.invalidate_cache_deferred();
+        assert_eq!(gen_after_2, 3);
+        assert_eq!(store.cache_epoch(), current_epoch + 1);
+        assert_eq!(store.cached_day_count(), 0);
+        assert_eq!(displaced_2.len(), 1);
+        assert!(Arc::ptr_eq(displaced_2.first().unwrap(), &fresh_day));
     }
 }

@@ -54,7 +54,17 @@ struct OverlayBundle {
     route_max_pos_delay: Arc<Vec<i32>>,
     route_max_neg_delay: Arc<Vec<i32>>,
     cancelled_trips: u64,
+    skipped_stop_events: u64,
+    trips_with_skipped_stops: u64,
     corridor_cache: Arc<CorridorCache>,
+}
+
+/// Cached aggregate overlay counts read lock-free from the active [`OverlayBundle`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlayCounts {
+    pub cancelled_trips: u64,
+    pub skipped_stop_events: u64,
+    pub trips_with_skipped_stops: u64,
 }
 
 impl OverlayBundle {
@@ -67,6 +77,8 @@ impl OverlayBundle {
             route_max_pos_delay: Arc::new(Vec::new()),
             route_max_neg_delay: Arc::new(Vec::new()),
             cancelled_trips: 0,
+            skipped_stop_events: 0,
+            trips_with_skipped_stops: 0,
             corridor_cache: Arc::new(CorridorCache::default()),
         }
     }
@@ -619,11 +631,7 @@ fn store_opt_f64(slot: &AtomicU64, value: Option<f64>) {
 /// live-accuracy metrics exposed via `/metrics` and `/admin/status`.
 #[derive(Debug)]
 pub struct RuntimeObservability {
-    static_gtfs_loaded_ts: AtomicI64,
-    static_gtfs_days_remaining: AtomicI64,
-    static_gtfs_min_date: RwLock<Option<String>>,
-    static_gtfs_max_date: RwLock<Option<String>>,
-    loaded_service_dates: RwLock<Vec<String>>,
+    static_gtfs_meta: ArcSwap<StaticGtfsLoadMeta>,
     transfer_times: RwLock<Option<Arc<TransferTimesConfig>>>,
     transfer_times_loaded_hubs: AtomicU64,
     rt_unmatched_ratio_bits: AtomicU64,
@@ -643,11 +651,7 @@ impl Default for RuntimeObservability {
     fn default() -> Self {
         let nan = f64::NAN.to_bits();
         Self {
-            static_gtfs_loaded_ts: AtomicI64::new(0),
-            static_gtfs_days_remaining: AtomicI64::new(-1),
-            static_gtfs_min_date: RwLock::new(None),
-            static_gtfs_max_date: RwLock::new(None),
-            loaded_service_dates: RwLock::new(Vec::new()),
+            static_gtfs_meta: ArcSwap::from_pointee(StaticGtfsLoadMeta::default()),
             transfer_times: RwLock::new(None),
             transfer_times_loaded_hubs: AtomicU64::new(0),
             rt_unmatched_ratio_bits: AtomicU64::new(nan),
@@ -661,6 +665,36 @@ impl Default for RuntimeObservability {
             live_scored_n: AtomicU64::new(0),
             feature_imputed_ratio_bits: AtomicU64::new(nan),
             owner_unk_ratio_bits: AtomicU64::new(nan),
+        }
+    }
+}
+
+/// Consistent `(transfer_times, platform_layouts, horizon_cache_epoch)` tuple
+/// returned by [`World::horizon_configs_for`].
+pub type HorizonConfigs = (
+    Option<Arc<TransferTimesConfig>>,
+    Option<Arc<PlatformLayoutIndex>>,
+    u64,
+);
+
+/// Static GTFS freshness metadata committed atomically with a timetable swap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticGtfsLoadMeta {
+    pub loaded_ts: i64,
+    pub dates: Vec<String>,
+    pub min_date: Option<String>,
+    pub max_date: Option<String>,
+    pub days_remaining: i64,
+}
+
+impl Default for StaticGtfsLoadMeta {
+    fn default() -> Self {
+        Self {
+            loaded_ts: 0,
+            dates: Vec::new(),
+            min_date: None,
+            max_date: None,
+            days_remaining: -1,
         }
     }
 }
@@ -980,6 +1014,7 @@ pub struct World {
     rt_siri_feed_id: RwLock<Option<String>>,
     swap_epoch: AtomicU64,
     swap_lock: Mutex<()>,
+    snapshot_busy_total: AtomicU64,
     tt_generation: AtomicU64,
     horizon_generation: AtomicU64,
     overlay_generation: AtomicU64,
@@ -1047,6 +1082,7 @@ impl World {
             rt_siri_feed_id: RwLock::new(None),
             swap_epoch: AtomicU64::new(0),
             swap_lock: Mutex::new(()),
+            snapshot_busy_total: AtomicU64::new(0),
             tt_generation: AtomicU64::new(0),
             horizon_generation: AtomicU64::new(0),
             overlay_generation: AtomicU64::new(0),
@@ -1472,6 +1508,10 @@ impl World {
         self.swap_epoch.load(Ordering::SeqCst)
     }
 
+    pub fn snapshot_busy_total(&self) -> u64 {
+        self.snapshot_busy_total.load(Ordering::Relaxed)
+    }
+
     pub fn health(&self) -> Arc<HealthCounters> {
         self.health.load_full()
     }
@@ -1505,72 +1545,53 @@ impl World {
     }
 
     pub fn static_gtfs_loaded_ts(&self) -> i64 {
-        self.observability
-            .static_gtfs_loaded_ts
-            .load(Ordering::Acquire)
+        self.observability.static_gtfs_meta.load().loaded_ts
     }
 
     pub fn set_static_gtfs_loaded_ts(&self, ts: i64) {
-        self.observability
-            .static_gtfs_loaded_ts
-            .store(ts, Ordering::Release);
+        self.observability.static_gtfs_meta.rcu(|cur| {
+            let mut next = (**cur).clone();
+            next.loaded_ts = ts;
+            Arc::new(next)
+        });
     }
 
     pub fn static_gtfs_days_remaining(&self) -> i64 {
-        self.observability
-            .static_gtfs_days_remaining
-            .load(Ordering::Acquire)
+        self.observability.static_gtfs_meta.load().days_remaining
     }
 
     pub fn set_static_gtfs_days_remaining(&self, days: i64) {
-        self.observability
-            .static_gtfs_days_remaining
-            .store(days, Ordering::Release);
+        self.observability.static_gtfs_meta.rcu(|cur| {
+            let mut next = (**cur).clone();
+            next.days_remaining = days;
+            Arc::new(next)
+        });
     }
 
     pub fn static_gtfs_date_bounds(&self) -> (Option<String>, Option<String>) {
-        let min_date = self
-            .observability
-            .static_gtfs_min_date
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let max_date = self
-            .observability
-            .static_gtfs_max_date
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        (min_date, max_date)
+        let meta = self.observability.static_gtfs_meta.load();
+        (meta.min_date.clone(), meta.max_date.clone())
     }
 
     pub fn set_static_gtfs_date_bounds(&self, min_date: Option<String>, max_date: Option<String>) {
-        *self
-            .observability
-            .static_gtfs_min_date
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = min_date;
-        *self
-            .observability
-            .static_gtfs_max_date
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = max_date;
+        self.observability.static_gtfs_meta.rcu(|cur| {
+            let mut next = (**cur).clone();
+            next.min_date = min_date.clone();
+            next.max_date = max_date.clone();
+            Arc::new(next)
+        });
     }
 
     pub fn loaded_service_dates(&self) -> Vec<String> {
-        self.observability
-            .loaded_service_dates
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.observability.static_gtfs_meta.load().dates.clone()
     }
 
     pub fn set_loaded_service_dates(&self, dates: Vec<String>) {
-        *self
-            .observability
-            .loaded_service_dates
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = dates;
+        self.observability.static_gtfs_meta.rcu(|cur| {
+            let mut next = (**cur).clone();
+            next.dates = dates.clone();
+            Arc::new(next)
+        });
     }
 
     /// Atomically updates static GTFS freshness metadata after a reload.
@@ -1582,10 +1603,15 @@ impl World {
         max_date: Option<String>,
         days_remaining: i64,
     ) {
-        self.set_loaded_service_dates(dates);
-        self.set_static_gtfs_date_bounds(min_date, max_date);
-        self.set_static_gtfs_days_remaining(days_remaining);
-        self.set_static_gtfs_loaded_ts(loaded_ts);
+        self.observability
+            .static_gtfs_meta
+            .store(Arc::new(StaticGtfsLoadMeta {
+                loaded_ts,
+                dates,
+                min_date,
+                max_date,
+                days_remaining,
+            }));
     }
 
     pub fn set_transfer_times(&self, config: TransferTimesConfig) {
@@ -1593,39 +1619,59 @@ impl World {
             .swap_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // odd: swap in flight
         let hubs = config.hub_count() as u64;
         let rules = config.to_hub_transfer_rules();
-        *self
-            .observability
-            .transfer_times
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(config));
-        self.observability
-            .transfer_times_loaded_hubs
-            .store(hubs, Ordering::Release);
-        let compiled = self
-            .timetable
-            .load_full()
-            .map(|tt| Arc::new(rules.compile_for(&tt)));
+        let new_cfg = Arc::new(config);
+        let tt_opt = self.timetable.load_full();
+        let compiled = tt_opt.as_ref().map(|tt| Arc::new(rules.compile_for(tt)));
         let couplings = self.coupling_index.load_full();
-        let corridors = self
-            .timetable
-            .load_full()
-            .map(|tt| StaticCorridorPair::build(&tt, compiled.as_deref(), &couplings))
-            .unwrap_or_default();
-        self.hub_transfers.store(compiled);
-        self.static_corridors.store(Arc::new(corridors));
+        let new_corridors = Arc::new(
+            tt_opt
+                .as_ref()
+                .map(|tt| StaticCorridorPair::build(tt, compiled.as_deref(), &couplings))
+                .unwrap_or_default(),
+        );
         let cur_bundle = self.overlay_bundle.load_full();
-        self.overlay_bundle.store(Arc::new(OverlayBundle {
+        let new_bundle = Arc::new(OverlayBundle {
             overlay: Arc::clone(&cur_bundle.overlay),
             extra_routes: Arc::clone(&cur_bundle.extra_routes),
             route_max_pos_delay: Arc::clone(&cur_bundle.route_max_pos_delay),
             route_max_neg_delay: Arc::clone(&cur_bundle.route_max_neg_delay),
             cancelled_trips: cur_bundle.cancelled_trips,
+            skipped_stop_events: cur_bundle.skipped_stop_events,
+            trips_with_skipped_stops: cur_bundle.trips_with_skipped_stops,
             corridor_cache: Arc::new(CorridorCache::default()),
-        }));
+        });
+
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // odd: swap in flight
+        let old_cfg = self
+            .observability
+            .transfer_times
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(new_cfg);
+        self.observability
+            .transfer_times_loaded_hubs
+            .store(hubs, Ordering::Release);
+        let old_hubs = self.hub_transfers.swap(compiled);
+        let old_corridors = self.static_corridors.swap(new_corridors);
+        let old_bundle = self.overlay_bundle.swap(new_bundle);
+        let horizon_opt = self.horizon.load_full();
+        let displaced_horizon = horizon_opt.as_ref().map(|h| h.invalidate_cache_deferred());
         self.swap_epoch.fetch_add(1, Ordering::SeqCst); // even: stable
+
+        drop(_guard);
+        drop((
+            old_cfg,
+            old_hubs,
+            old_corridors,
+            old_bundle,
+            tt_opt,
+            couplings,
+            cur_bundle,
+            horizon_opt,
+            displaced_horizon,
+        ));
     }
 
     pub fn transfer_times(&self) -> Option<Arc<TransferTimesConfig>> {
@@ -1647,19 +1693,26 @@ impl World {
             .swap_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.swap_epoch.fetch_add(1, Ordering::SeqCst);
         let extras = self
             .platform_layouts_extras
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let compiled = Arc::new(compile_platform_layouts(&config, &extras));
-        *self
+
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // odd: swap in flight
+        let old_cfg = self
             .platform_layouts_config
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(config);
-        self.platform_layouts.store(Some(compiled));
-        self.swap_epoch.fetch_add(1, Ordering::SeqCst);
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(config);
+        let old_layouts = self.platform_layouts.swap(Some(compiled));
+        let horizon_opt = self.horizon.load_full();
+        let displaced_horizon = horizon_opt.as_ref().map(|h| h.invalidate_cache_deferred());
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // even: stable
+
+        drop(_guard);
+        drop((old_cfg, old_layouts, extras, horizon_opt, displaced_horizon));
     }
 
     pub fn set_platform_layouts_with_extras(
@@ -1671,18 +1724,34 @@ impl World {
             .swap_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.swap_epoch.fetch_add(1, Ordering::SeqCst);
         let compiled = Arc::new(compile_platform_layouts(&config, &extras));
-        *self
-            .platform_layouts_extras
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = extras;
-        *self
+
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // odd: swap in flight
+        let old_extras = std::mem::replace(
+            &mut *self
+                .platform_layouts_extras
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            extras,
+        );
+        let old_cfg = self
             .platform_layouts_config
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(config);
-        self.platform_layouts.store(Some(compiled));
-        self.swap_epoch.fetch_add(1, Ordering::SeqCst);
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(config);
+        let old_layouts = self.platform_layouts.swap(Some(compiled));
+        let horizon_opt = self.horizon.load_full();
+        let displaced_horizon = horizon_opt.as_ref().map(|h| h.invalidate_cache_deferred());
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // even: stable
+
+        drop(_guard);
+        drop((
+            old_extras,
+            old_cfg,
+            old_layouts,
+            horizon_opt,
+            displaced_horizon,
+        ));
     }
 
     pub fn platform_layouts(&self) -> Option<Arc<PlatformLayoutIndex>> {
@@ -1743,16 +1812,16 @@ impl World {
     }
 
     pub fn observability_snapshot(&self, now: EpochSec) -> RuntimeObservabilitySnapshot {
-        let loaded_ts = self.static_gtfs_loaded_ts();
+        let gtfs = self.observability.static_gtfs_meta.load();
+        let loaded_ts = gtfs.loaded_ts;
         let static_gtfs_age_sec = (loaded_ts > 0).then(|| now.get().saturating_sub(loaded_ts));
-        let (static_gtfs_min_date, static_gtfs_max_date) = self.static_gtfs_date_bounds();
         RuntimeObservabilitySnapshot {
             static_gtfs_loaded_ts: loaded_ts,
             static_gtfs_age_sec,
-            static_gtfs_days_remaining: self.static_gtfs_days_remaining(),
-            static_gtfs_min_date,
-            static_gtfs_max_date,
-            loaded_service_dates: self.loaded_service_dates(),
+            static_gtfs_days_remaining: gtfs.days_remaining,
+            static_gtfs_min_date: gtfs.min_date.clone(),
+            static_gtfs_max_date: gtfs.max_date.clone(),
+            loaded_service_dates: gtfs.dates.clone(),
             transfer_times_loaded_hubs: self.transfer_times_hubs(),
             rt_unmatched_ratio: self.rt_unmatched_ratio(),
             calib_offset_min: load_opt_f64(&self.observability.calib_offset_min_bits),
@@ -1809,30 +1878,58 @@ impl World {
     }
 
     /// Atomically (w.r.t. [`Self::snapshot`]) installs a new timetable together
-    /// with a fresh empty overlay and reset health counters. Returns the new
-    /// timetable generation.
-    pub fn install_timetable(&self, tt: Arc<Timetable>) -> u64 {
+    /// with optional updated `transfer_times`, `platform_layouts`, and static
+    /// GTFS observability metadata, a fresh empty overlay, and reset health
+    /// counters. Returns the new timetable generation.
+    ///
+    /// All derived indices and replacement `Arc`s are compiled **before** flipping
+    /// `swap_epoch` odd, and all displaced `Arc`/history allocations are dropped
+    /// **after** flipping even and releasing `swap_lock`.
+    pub fn install_timetable_with_bundle(
+        &self,
+        tt: Arc<Timetable>,
+        transfer_times: Option<TransferTimesConfig>,
+        platform_layouts: Option<(PlatformLayoutsConfig, PlatformLayoutsExtras)>,
+        static_gtfs_meta: Option<StaticGtfsLoadMeta>,
+    ) -> u64 {
         let _guard = self
             .swap_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // odd: swap in flight
-        let generation = self.tt_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let compiled_hubs = self
-            .transfer_times()
-            .map(|cfg| Arc::new(cfg.to_hub_transfer_rules().compile_for(&tt)));
-        let compiled_layouts = {
-            let cfg_opt = self
-                .platform_layouts_config
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            let extras = self
-                .platform_layouts_extras
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            cfg_opt.map(|cfg| Arc::new(compile_platform_layouts(&cfg, &extras)))
+        let invalidate_horizon = transfer_times.is_some() || platform_layouts.is_some();
+
+        let (new_transfer_times, new_transfer_hubs, compiled_hubs) = match transfer_times {
+            Some(cfg) => {
+                let hubs = cfg.hub_count() as u64;
+                let compiled = Arc::new(cfg.to_hub_transfer_rules().compile_for(&tt));
+                (Some(Arc::new(cfg)), hubs, Some(compiled))
+            }
+            None => {
+                let compiled = self
+                    .transfer_times()
+                    .map(|cfg| Arc::new(cfg.to_hub_transfer_rules().compile_for(&tt)));
+                (None, 0, compiled)
+            }
+        };
+        let (new_platform_layouts, compiled_layouts) = match platform_layouts {
+            Some((cfg, extras)) => {
+                let compiled = Arc::new(compile_platform_layouts(&cfg, &extras));
+                (Some((cfg, extras)), Some(compiled))
+            }
+            None => {
+                let cfg_opt = self
+                    .platform_layouts_config
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let extras = self
+                    .platform_layouts_extras
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let compiled = cfg_opt.map(|cfg| Arc::new(compile_platform_layouts(&cfg, &extras)));
+                (None, compiled)
+            }
         };
         let couplings = Arc::new(TimetableCouplingIndex::build(&tt));
         let station_idx = Arc::new(StationSearchIndex::build(&tt));
@@ -1842,59 +1939,164 @@ impl World {
             &couplings,
         ));
         let (juids, by_juid) = build_trip_juids_and_map(&tt);
-        self.hub_transfers.store(compiled_hubs);
-        if compiled_layouts.is_some() {
-            self.platform_layouts.store(compiled_layouts);
-        }
-        self.coupling_index.store(couplings);
-        self.station_index.store(Some(station_idx));
-        self.static_corridors.store(corridors);
-        self.trip_juids.store(Arc::new(juids));
-        self.trips_by_juid.store(Arc::new(by_juid));
-        self.timetable.store(Some(tt));
-        self.rt_history_base
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.rt_history_siri
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.rt_history_gated
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.rt_history_gated_skips
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        let juids = Arc::new(juids);
+        let by_juid = Arc::new(by_juid);
         let ov_gen = self.next_overlay_generation();
         let mut empty_open = RtOverlay::empty();
         empty_open.generation = ov_gen;
         let empty_open = Arc::new(empty_open);
-        self.rt_base_overlay.store(Arc::clone(&empty_open));
-        self.rt_siri_overlay.store(None);
-        self.open_base_overlay.store(empty_open);
-        self.gated_overlay.store(None);
+        let empty_open_base = Arc::clone(&empty_open);
+        let new_bundle = Arc::new(OverlayBundle::empty(ov_gen));
+        let new_health = Arc::new(HealthCounters::new(self.rt_freeze_threshold_sec));
+
+        self.swap_epoch.fetch_add(1, Ordering::SeqCst); // odd: swap in flight
+        let generation = self.tt_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let old_tt_cfg = if let Some(cfg_arc) = new_transfer_times {
+            let prev = self
+                .observability
+                .transfer_times
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(cfg_arc);
+            self.observability
+                .transfer_times_loaded_hubs
+                .store(new_transfer_hubs, Ordering::Release);
+            prev
+        } else {
+            None
+        };
+        let (old_pl_cfg, old_pl_extras) = if let Some((pl_cfg, pl_extras)) = new_platform_layouts {
+            let prev_extras = std::mem::replace(
+                &mut *self
+                    .platform_layouts_extras
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner),
+                pl_extras,
+            );
+            let prev_cfg = self
+                .platform_layouts_config
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(pl_cfg);
+            (prev_cfg, Some(prev_extras))
+        } else {
+            (None, None)
+        };
+        let old_gtfs_meta =
+            static_gtfs_meta.map(|meta| self.observability.static_gtfs_meta.swap(Arc::new(meta)));
+        let old_hubs = self.hub_transfers.swap(compiled_hubs);
+        let old_layouts = if compiled_layouts.is_some() {
+            self.platform_layouts.swap(compiled_layouts)
+        } else {
+            None
+        };
+        let old_couplings = self.coupling_index.swap(couplings);
+        let old_station_idx = self.station_index.swap(Some(station_idx));
+        let old_corridors = self.static_corridors.swap(corridors);
+        let old_juids = self.trip_juids.swap(juids);
+        let old_by_juid = self.trips_by_juid.swap(by_juid);
+        let old_tt = self.timetable.swap(Some(tt));
+        let old_rt_base = self.rt_base_overlay.swap(empty_open_base);
+        let old_rt_siri = self.rt_siri_overlay.swap(None);
+        let old_open_base = self.open_base_overlay.swap(empty_open);
+        let old_gated = self.gated_overlay.swap(None);
+        let old_bundle = self.overlay_bundle.swap(new_bundle);
+        let old_health = self.health.swap(new_health);
+        let old_hist_base = std::mem::take(
+            &mut *self
+                .rt_history_base
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let old_hist_siri = std::mem::take(
+            &mut *self
+                .rt_history_siri
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let old_hist_gated = std::mem::take(
+            &mut *self
+                .rt_history_gated
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let old_hist_skips = std::mem::take(
+            &mut *self
+                .rt_history_gated_skips
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let old_lane_health = std::mem::take(
+            &mut *self
+                .lane_health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         self.rt_sources
             .fallback_active
             .store(false, Ordering::Release);
         self.rt_sources
             .commercial_gated_active
             .store(false, Ordering::Release);
-        self.overlay_bundle
-            .store(Arc::new(OverlayBundle::empty(ov_gen)));
-        self.health
-            .store(Arc::new(HealthCounters::new(self.rt_freeze_threshold_sec)));
-        *self
-            .lane_health
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = LaneHealthState::default();
+        let horizon_opt = if invalidate_horizon {
+            self.horizon.load_full()
+        } else {
+            None
+        };
+        let displaced_horizon = horizon_opt.as_ref().map(|h| h.invalidate_cache_deferred());
         self.swap_epoch.fetch_add(1, Ordering::SeqCst); // even: stable
+
         self.health_rev.fetch_add(1, Ordering::AcqRel);
         drop(_guard);
+        drop((
+            old_tt_cfg,
+            old_pl_cfg,
+            old_pl_extras,
+            old_gtfs_meta,
+            old_hubs,
+            old_layouts,
+            old_couplings,
+            old_station_idx,
+            old_corridors,
+            old_juids,
+            old_by_juid,
+            old_tt,
+            old_rt_base,
+            old_rt_siri,
+            old_open_base,
+            old_gated,
+            old_bundle,
+            old_health,
+            old_hist_base,
+            old_hist_siri,
+            old_hist_gated,
+            old_hist_skips,
+            old_lane_health,
+            horizon_opt,
+            displaced_horizon,
+        ));
         self.notify_event();
         generation
+    }
+
+    /// Atomically (w.r.t. [`Self::snapshot`]) installs a new timetable together
+    /// with optional updated `transfer_times` and `platform_layouts` configs, a
+    /// fresh empty overlay, and reset health counters. Returns the new timetable
+    /// generation.
+    pub fn install_timetable_with_configs(
+        &self,
+        tt: Arc<Timetable>,
+        transfer_times: Option<TransferTimesConfig>,
+        platform_layouts: Option<(PlatformLayoutsConfig, PlatformLayoutsExtras)>,
+    ) -> u64 {
+        self.install_timetable_with_bundle(tt, transfer_times, platform_layouts, None)
+    }
+
+    /// Atomically (w.r.t. [`Self::snapshot`]) installs a new timetable together
+    /// with a fresh empty overlay and reset health counters. Returns the new
+    /// timetable generation.
+    pub fn install_timetable(&self, tt: Arc<Timetable>) -> u64 {
+        self.install_timetable_with_configs(tt, None, None)
     }
 
     /// Guarantees strictly monotonically increasing overlay generation ids
@@ -2154,6 +2356,8 @@ impl World {
             } else {
                 served.count_cancelled()
             };
+        let skipped_stop_events = served.count_skipped_stop_events();
+        let trips_with_skipped_stops = served.count_trips_with_skipped_stops();
 
         let (extra_routes, route_max_pos_delay, route_max_neg_delay) =
             if let Some(tt) = tt_opt.as_deref() {
@@ -2179,6 +2383,8 @@ impl World {
             route_max_pos_delay,
             route_max_neg_delay,
             cancelled_trips: cancelled,
+            skipped_stop_events,
+            trips_with_skipped_stops,
             corridor_cache: Arc::new(CorridorCache::default()),
         }));
         self.rebuild_health_locked(tt_opt.as_deref(), &served_arc);
@@ -2597,8 +2803,17 @@ impl World {
         }
     }
 
+    pub fn overlay_counts(&self) -> OverlayCounts {
+        let bundle = self.overlay_bundle.load();
+        OverlayCounts {
+            cancelled_trips: bundle.cancelled_trips,
+            skipped_stop_events: bundle.skipped_stop_events,
+            trips_with_skipped_stops: bundle.trips_with_skipped_stops,
+        }
+    }
+
     pub fn overlay_cancelled_trips(&self) -> u64 {
-        self.overlay_bundle.load().cancelled_trips
+        self.overlay_counts().cancelled_trips
     }
 
     /// Clones `(Arc<Timetable>, Arc<RtOverlay>, Arc<ForecastSnapshot>)`.
@@ -2647,6 +2862,32 @@ impl World {
                 generations,
             });
         }
+        self.snapshot_busy_total.fetch_add(1, Ordering::Relaxed);
+        Err(SnapshotError::Busy)
+    }
+
+    /// Reads `(transfer_times, platform_layouts, horizon.cache_epoch())`
+    /// consistently under the `swap_epoch` seqlock so an in-flight config swap
+    /// and deferred horizon invalidation cannot tear or poison the horizon LRU.
+    pub fn horizon_configs_for(
+        &self,
+        horizon: &crate::horizon::HorizonStore,
+    ) -> Result<HorizonConfigs, SnapshotError> {
+        for _ in 0..SNAPSHOT_SPINS {
+            let e1 = self.swap_epoch.load(Ordering::SeqCst);
+            if e1 & 1 == 1 {
+                std::thread::yield_now();
+                continue;
+            }
+            let transfer_times = self.transfer_times();
+            let platform_layouts = self.platform_layouts();
+            let cache_epoch = horizon.cache_epoch();
+            if self.swap_epoch.load(Ordering::SeqCst) != e1 {
+                continue;
+            }
+            return Ok((transfer_times, platform_layouts, cache_epoch));
+        }
+        self.snapshot_busy_total.fetch_add(1, Ordering::Relaxed);
         Err(SnapshotError::Busy)
     }
 }
@@ -3733,5 +3974,415 @@ mod tests {
         let snap = world.snapshot().unwrap();
         let pl = snap.platform_layouts.as_ref().expect("compiled layouts");
         assert!(pl.stations().len() >= 37);
+    }
+
+    #[test]
+    fn install_timetable_with_configs_bumps_once_and_readers_never_busy() {
+        let (tt, _tidx) = test_timetable();
+        let world = Arc::new(World::new(900, EpochSec::new(1000)));
+        let tt_cfg = crate::config::parse_transfer_times_json(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../data/transfer_times.json"),
+        )
+        .unwrap();
+        let expected_hubs = tt_cfg.hub_count() as u64;
+        let raw_pl = include_str!("../../../data/platform_layouts.json");
+        let pl_cfg = PlatformLayoutsConfig::from_json_str(raw_pl).unwrap();
+
+        let e0 = world.epoch();
+        let g1 = world.install_timetable_with_configs(
+            Arc::clone(&tt),
+            Some(tt_cfg.clone()),
+            Some((pl_cfg.clone(), PlatformLayoutsExtras::default())),
+        );
+        assert_eq!(g1, 1);
+        assert_eq!(world.current_tt_generation(), 1);
+        assert_eq!(world.epoch(), e0 + 2);
+        assert_eq!(world.transfer_times_hubs(), expected_hubs);
+        assert!(world.platform_layouts().is_some());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let w = Arc::clone(&world);
+            let s = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut ok_reads = 0u64;
+                while !s.load(Ordering::Relaxed) {
+                    let snap = w.snapshot().expect("snapshot must not return Busy");
+                    assert!(snap.generations.timetable >= 1);
+                    ok_reads += 1;
+                }
+                ok_reads
+            }));
+        }
+
+        for _ in 0..25 {
+            world.install_timetable_with_configs(
+                Arc::clone(&tt),
+                Some(tt_cfg.clone()),
+                Some((pl_cfg.clone(), PlatformLayoutsExtras::default())),
+            );
+            world.set_transfer_times(tt_cfg.clone());
+            world.set_platform_layouts(pl_cfg.clone());
+            world
+                .set_platform_layouts_with_extras(pl_cfg.clone(), PlatformLayoutsExtras::default());
+        }
+        stop.store(true, Ordering::Relaxed);
+        let total_reads: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(total_reads > 0);
+        assert_eq!(world.snapshot_busy_total(), 0);
+    }
+
+    #[test]
+    fn overlay_counts_matches_overlay_scans_and_survives_set_transfer_times() {
+        let (tt, tidx) = test_timetable();
+        let world = World::new(900, EpochSec::new(1000));
+        world.install_timetable(tt);
+        let epoch = world.epoch();
+
+        let mut ov = RtOverlay::empty();
+        ov.snapshot_ts = Some(EpochSec::new(1010));
+        ov.set_trip(
+            tidx,
+            TripRt {
+                trip_delay_sec: Some(60),
+                state: RealtimeState::Delayed(60),
+                stop_events: vec![
+                    StopEventRt {
+                        state: RealtimeState::Skipped,
+                        ..StopEventRt::NO_DATA
+                    },
+                    StopEventRt {
+                        state: RealtimeState::Skipped,
+                        ..StopEventRt::NO_DATA
+                    },
+                ],
+                update_ts: Some(EpochSec::new(1010)),
+                track_overrides: Vec::new(),
+                ..TripRt::NO_DATA
+            },
+        );
+        assert!(world.publish_overlay(epoch, ov, HealthCounters::new(900)));
+        let served = world.overlay();
+        let expected = OverlayCounts {
+            cancelled_trips: served.count_cancelled(),
+            skipped_stop_events: served.count_skipped_stop_events(),
+            trips_with_skipped_stops: served.count_trips_with_skipped_stops(),
+        };
+        assert_eq!(expected.skipped_stop_events, 2);
+        assert_eq!(expected.trips_with_skipped_stops, 1);
+        assert_eq!(world.overlay_counts(), expected);
+        assert_eq!(world.overlay_cancelled_trips(), expected.cancelled_trips);
+
+        let tt_cfg = crate::config::parse_transfer_times_json(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../data/transfer_times.json"),
+        )
+        .unwrap();
+        world.set_transfer_times(tt_cfg);
+        assert_eq!(world.overlay_counts(), expected);
+    }
+
+    #[test]
+    fn snapshot_busy_total_increments_when_epoch_stays_odd() {
+        let (tt, _) = test_timetable();
+        let world = World::new(900, EpochSec::new(1000));
+        world.install_timetable(tt);
+        world.swap_epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(world.snapshot().unwrap_err(), SnapshotError::Busy);
+        assert_eq!(world.snapshot_busy_total(), 1);
+        world.swap_epoch.fetch_add(1, Ordering::SeqCst);
+        assert!(world.snapshot().is_ok());
+    }
+
+    fn test_horizon_store() -> Arc<crate::horizon::HorizonStore> {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rtr_world_horizon_test_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agency.txt"),
+            "agency_id,agency_name,agency_url,agency_timezone\n80,DB,https://bahn.de,Europe/Berlin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("stops.txt"),
+            "stop_id,stop_name,stop_lat,stop_lon\ns1,Frankfurt Hbf,50.107,8.663\ns2,Muenchen Hbf,48.140,11.558\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("routes.txt"),
+            "route_id,agency_id,route_short_name,route_type\nr1,80,ICE 1,101\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("calendar.txt"),
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+             daily,1,1,1,1,1,1,1,20270101,20270110\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("trips.txt"),
+            "route_id,service_id,trip_id\nr1,daily,t1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("stop_times.txt"),
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+             t1,10:00:00,10:00:00,s1,1\nt1,12:00:00,12:00:00,s2,2\n",
+        )
+        .unwrap();
+
+        let feed = rtr_ingest::FeedInput::from_dir(
+            FeedId::new("delfi").unwrap(),
+            OpenLicense::CcBy4,
+            &dir,
+        );
+        let (th, _) = rtr_ingest::TemplateHorizon::from_gtfs_feeds(
+            &[feed],
+            &rtr_ingest::HorizonOptions::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        Arc::new(crate::horizon::HorizonStore::new(
+            Arc::new(th),
+            "test".to_string(),
+            true,
+            1,
+            4,
+        ))
+    }
+
+    #[test]
+    fn config_mutations_and_install_invalidate_horizon_cache() {
+        let (tt, _) = test_timetable();
+        let world = World::new(900, EpochSec::new(1000));
+        let horizon = test_horizon_store();
+        world.set_horizon(Arc::clone(&horizon));
+
+        let day = NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
+        let populate = || {
+            let (tt_cfg, pl, ep) = world.horizon_configs_for(&horizon).unwrap();
+            let _ = horizon
+                .get_or_materialize_at_epoch(day, false, tt_cfg.as_deref(), pl.as_ref(), Some(ep))
+                .unwrap();
+            assert_eq!(horizon.cached_day_count(), 1);
+            ep
+        };
+
+        let tt_cfg = crate::config::parse_transfer_times_json(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../data/transfer_times.json"),
+        )
+        .unwrap();
+        let raw_pl = include_str!("../../../data/platform_layouts.json");
+        let pl_cfg = PlatformLayoutsConfig::from_json_str(raw_pl).unwrap();
+
+        // 1. set_transfer_times invalidates horizon cache.
+        let ep0 = populate();
+        let gen0 = horizon.generation();
+        world.set_transfer_times(tt_cfg.clone());
+        assert_eq!(horizon.cached_day_count(), 0);
+        assert_eq!(horizon.cache_epoch(), ep0 + 1);
+        assert_eq!(horizon.generation(), gen0 + 1);
+
+        // 2. set_platform_layouts invalidates horizon cache.
+        let ep1 = populate();
+        let gen1 = horizon.generation();
+        world.set_platform_layouts(pl_cfg.clone());
+        assert_eq!(horizon.cached_day_count(), 0);
+        assert_eq!(horizon.cache_epoch(), ep1 + 1);
+        assert_eq!(horizon.generation(), gen1 + 1);
+
+        // 3. set_platform_layouts_with_extras invalidates horizon cache.
+        let ep2 = populate();
+        let gen2 = horizon.generation();
+        world.set_platform_layouts_with_extras(pl_cfg.clone(), PlatformLayoutsExtras::default());
+        assert_eq!(horizon.cached_day_count(), 0);
+        assert_eq!(horizon.cache_epoch(), ep2 + 1);
+        assert_eq!(horizon.generation(), gen2 + 1);
+
+        // 4. install_timetable_with_configs(None, None) keeps cached horizon entries intact,
+        //    whereas Some(...) invalidates them.
+        let ep3 = populate();
+        let gen3 = horizon.generation();
+        world.install_timetable_with_configs(Arc::clone(&tt), None, None);
+        assert_eq!(horizon.cached_day_count(), 1);
+        assert_eq!(horizon.cache_epoch(), ep3);
+        assert_eq!(horizon.generation(), gen3);
+
+        world.install_timetable_with_configs(
+            tt,
+            Some(tt_cfg),
+            Some((pl_cfg, PlatformLayoutsExtras::default())),
+        );
+        assert_eq!(horizon.cached_day_count(), 0);
+        assert_eq!(horizon.cache_epoch(), ep3 + 1);
+        assert_eq!(horizon.generation(), gen3 + 1);
+    }
+
+    #[test]
+    fn horizon_configs_for_stays_seqlock_consistent_and_counts_busy() {
+        let (tt, _) = test_timetable();
+        let world = Arc::new(World::new(900, EpochSec::new(1000)));
+        world.install_timetable(tt);
+        let horizon = test_horizon_store();
+        world.set_horizon(Arc::clone(&horizon));
+
+        let tt_cfg = crate::config::parse_transfer_times_json(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../data/transfer_times.json"),
+        )
+        .unwrap();
+        let raw_pl = include_str!("../../../data/platform_layouts.json");
+        let pl_cfg = PlatformLayoutsConfig::from_json_str(raw_pl).unwrap();
+
+        // Busy error when swap_epoch stays odd.
+        world.swap_epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            world.horizon_configs_for(&horizon).unwrap_err(),
+            SnapshotError::Busy
+        );
+        assert_eq!(world.snapshot_busy_total(), 1);
+        world.swap_epoch.fetch_add(1, Ordering::SeqCst);
+
+        // Concurrent readers always see `cache_epoch >= 1` once `set_transfer_times` runs,
+        // and never see `Busy` under normal swaps.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let w = Arc::clone(&world);
+            let h = Arc::clone(&horizon);
+            let s = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut prev_ep = 0u64;
+                let mut reads = 0u64;
+                while !s.load(Ordering::Relaxed) {
+                    let (cfg, pl, ep) = w
+                        .horizon_configs_for(&h)
+                        .expect("horizon_configs_for must not return Busy");
+                    assert!(
+                        ep >= prev_ep,
+                        "cache_epoch regressed from {prev_ep} to {ep}"
+                    );
+                    if ep > 0 {
+                        assert!(cfg.is_some() || pl.is_some());
+                    }
+                    prev_ep = ep;
+                    reads += 1;
+                }
+                reads
+            }));
+        }
+
+        for _ in 0..20 {
+            world.set_transfer_times(tt_cfg.clone());
+            world.set_platform_layouts(pl_cfg.clone());
+        }
+        stop.store(true, Ordering::Relaxed);
+        let total: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(total > 0);
+        assert_eq!(world.snapshot_busy_total(), 1);
+    }
+
+    #[test]
+    fn install_timetable_with_bundle_commits_static_gtfs_meta_before_notify() {
+        let (tt, _) = test_timetable();
+        let world = Arc::new(World::new(900, EpochSec::new(1000)));
+        let observed = Arc::new(Mutex::new(None));
+
+        let w_hook = Arc::clone(&world);
+        let obs_hook = Arc::clone(&observed);
+        world.set_event_hook(Arc::new(move || {
+            let snap = w_hook.observability_snapshot(EpochSec::new(2050));
+            *obs_hook.lock().unwrap() = Some((w_hook.current_tt_generation(), snap));
+        }));
+
+        let meta = StaticGtfsLoadMeta {
+            loaded_ts: 2000,
+            dates: vec!["2026-12-23".to_string(), "2026-12-24".to_string()],
+            min_date: Some("2026-12-23".to_string()),
+            max_date: Some("2026-12-24".to_string()),
+            days_remaining: 1,
+        };
+        let generation = world.install_timetable_with_bundle(tt, None, None, Some(meta));
+        assert_eq!(generation, 1);
+
+        let (hook_gen, hook_snap) = observed
+            .lock()
+            .unwrap()
+            .take()
+            .expect("notify_event hook must have fired");
+        assert_eq!(hook_gen, 1);
+        assert_eq!(hook_snap.static_gtfs_loaded_ts, 2000);
+        assert_eq!(hook_snap.static_gtfs_age_sec, Some(50));
+        assert_eq!(hook_snap.static_gtfs_days_remaining, 1);
+        assert_eq!(
+            hook_snap.static_gtfs_min_date.as_deref(),
+            Some("2026-12-23")
+        );
+        assert_eq!(
+            hook_snap.static_gtfs_max_date.as_deref(),
+            Some("2026-12-24")
+        );
+        assert_eq!(
+            hook_snap.loaded_service_dates,
+            vec!["2026-12-23".to_string(), "2026-12-24".to_string()]
+        );
+    }
+
+    #[test]
+    fn observability_snapshot_never_sees_torn_static_gtfs_meta_under_concurrent_swaps() {
+        let (tt, _) = test_timetable();
+        let world = Arc::new(World::new(900, EpochSec::new(1000)));
+        let make_meta = |idx: usize| {
+            let d = format!("2027-{:02}-{:02}", (idx / 28) + 1, (idx % 28) + 1);
+            StaticGtfsLoadMeta {
+                loaded_ts: 2000 + i64::try_from(idx).unwrap(),
+                dates: vec![d.clone()],
+                min_date: Some(d.clone()),
+                max_date: Some(d),
+                days_remaining: i64::try_from(idx).unwrap(),
+            }
+        };
+        world.install_timetable_with_bundle(Arc::clone(&tt), None, None, Some(make_meta(0)));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let w = Arc::clone(&world);
+            let s = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while !s.load(Ordering::Relaxed) {
+                    let snap = w.observability_snapshot(EpochSec::new(10_000));
+                    let idx = usize::try_from(snap.static_gtfs_loaded_ts - 2000).unwrap();
+                    let expected_d = format!("2027-{:02}-{:02}", (idx / 28) + 1, (idx % 28) + 1);
+                    assert_eq!(snap.static_gtfs_days_remaining, i64::try_from(idx).unwrap());
+                    assert_eq!(
+                        snap.static_gtfs_min_date.as_deref(),
+                        Some(expected_d.as_str())
+                    );
+                    assert_eq!(
+                        snap.static_gtfs_max_date.as_deref(),
+                        Some(expected_d.as_str())
+                    );
+                    assert_eq!(snap.loaded_service_dates, vec![expected_d]);
+                    reads += 1;
+                }
+                reads
+            }));
+        }
+
+        for idx in 1..=30 {
+            world.install_timetable_with_bundle(Arc::clone(&tt), None, None, Some(make_meta(idx)));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let total: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(total > 0);
     }
 }
